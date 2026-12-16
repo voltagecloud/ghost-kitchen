@@ -22,7 +22,7 @@ Ask the operator to confirm the settings for each service in use.
   `allowed_repos` includes that repository. This controls which records
   the caller sees. It grants no Git access.
 - **Signed dispatch.** If already enabled, the controller's
-  [`ORDER_UP_DISPATCH_SCOPE`](https://github.com/tee8z/order-up/blob/388cc0662ff7c23c9928fec29c9476e3428c0faf/docs/operations.md)
+  [`ORDER_UP_DISPATCH_SCOPE`](https://github.com/tee8z/order-up/blob/b2c8c4651c3a6f163cb5e1049c95ff3033a85ede/docs/operations.md)
   must match the relay enrollment for this target and repository. Leave
   dispatch off where it is disabled.
 
