@@ -28,10 +28,14 @@ class PackageTest(unittest.TestCase):
                 self.assertEqual(metadata['arch'], 'arm64')
                 self.assertEqual(archive.getmember('buzz-setup/bin/buzz').mode & 0o777, 0o755)
                 self.assertEqual(archive.extractfile('buzz-setup/bin/buzz').read(), binary.read_bytes())
-                self.assertIn('buzz-setup/paseo-plugin.json', archive.getnames())
+                # Keep existing Paseo installations addressable after the rename.
+                plugin = json.load(archive.extractfile('buzz-setup/paseo-plugin.json'))
+                self.assertEqual(plugin['id'], 'buzz-setup')
+                self.assertEqual(plugin['name'], 'Ghost Kitchen Setup')
                 self.assertIn('buzz-setup/index.server.ts', archive.getnames())
                 self.assertIn('buzz-setup/index.client.tsx', archive.getnames())
-                self.assertIn('buzz-setup/install.sh', archive.getnames())
+                installer = archive.extractfile('buzz-setup/install.sh').read().splitlines()
+                self.assertIn(b'REPO="${BUZZ_SETUP_REPO:-voltagecloud/ghost-kitchen}"', installer)
                 self.assertFalse(any(name.startswith('buzz-setup/test-') for name in archive.getnames()))
 
     def test_optional_sign_in_helper_is_digest_bound_with_notices(self):
