@@ -202,7 +202,8 @@ impl NostrWsConnection {
     /// Sends a raw JSON value as a WebSocket text frame.
     pub async fn send_raw(&mut self, value: &Value) -> Result<(), WsClientError> {
         let text = serde_json::to_string(value)?;
-        debug!("→ relay: {text}");
+        // Even encrypted events can carry signed grants and private routing tags.
+        debug!(frame_bytes = text.len(), "sending frame to relay");
         self.ws.send(Message::Text(text.into())).await?;
         Ok(())
     }

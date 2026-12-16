@@ -634,6 +634,9 @@ impl AcpClient {
             };
         cmd.envs(launch_env.iter().cloned());
         cmd.env_remove(launch::PREFIX_ENV);
+        // Tools submit observations through the local socket only.
+        cmd.env_remove("BUZZ_JOB_EVENT_GRANT");
+        cmd.env_remove("BUZZ_JOB_EVENT_SCOPE");
         let claude_thinking_summaries = standard_adapter == Some(StandardAdapterKind::Claude)
             && !launch_prefixed
             && claude_cli_accepts_thinking_display(&cmd).await;
