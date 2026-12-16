@@ -1859,7 +1859,7 @@ or reused, and a new refusal gets a new code. They are defined in
 | `lifecycle_unknown` | The lifecycle annotation has a value this provider does not know. | update Buzz |
 | `session_deleting` | The Sandbox has a `deletionTimestamp`. | retry once it is gone |
 | `session_not_running` | `operatingMode` is not `Running` and there is no lifecycle record. | explicit recovery |
-| `config_differs` | The live session's launch fingerprint differs from this deploy. | end the session, then explicit recovery |
+| `config_differs` | The launch fingerprint differs, or the `BUZZ_JOB_EVENT_` keys or values in the live session's launch Secret differ from this deploy. | end the session, then explicit recovery |
 | `identity_mismatch` | The Sandbox belongs to a different agent, owner, or thread, or lacks the management marker or binding version `2`. | none (use a new thread) |
 | `credentials_mismatch` | The launch Secret is bound to a different Pod or agent. | explicit recovery |
 | `relay_differs` | The session was launched against a different relay. | new thread or explicit recovery |
