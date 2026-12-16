@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { PAUSED, REFRESH_FAILED, UNAVAILABLE, watchHandoff } from "./channels/client/handoff-watch.mjs";
-import { registerHandoffs, reusedProviders } from "./channels/server/handoffs.mjs";
+import { liveBinding, registerHandoffs, reusedProviders } from "./channels/server/handoffs.mjs";
 import { BLOCKER_KEY, PULLS_KEY, THREAD_KEY, reportedBlocker, summarizeHandoff } from "./channels/shared/handoffs.mjs";
 
 const before = "2026-12-01T00:00:00Z";
@@ -185,6 +185,49 @@ for (const callId of ["forged", `buzz-thread:${otherRoot}`, `buzz-thread:${root}
   const replaced = await endTurn(rows, { metadata: mark(283, "e0") });
   assert.deepEqual(replaced.writes[0][PULLS_KEY], [pullUrl(3), pullUrl(2), pullUrl(1)]);
 }
+
+{
+  const pending = fakeChild({ rows: [{ turnId: "live", item: { type: "tool_call", status: "completed",
+    metadata: { title: "Buzz prompt signed" }, callId: `buzz-thread:signed:${channel}:${root}:${prompt}` } },
+    ...manyTools(60)], agent: childAgent({ provider: "builder" }) });
+  const pendingTimeline = pending.paseo.agents.ref("child").timeline;
+  const fetch = pendingTimeline.refetch;
+  pendingTimeline.refetch = async (options) => {
+    const page = await fetch(options);
+    if (options.direction === "before") pending.state.rows.push(link(`buzz-thread:${otherRoot}`, otherUrl, "live"));
+    return page;
+  };
+  await assert.rejects(liveBinding(pending.paseo, "child"), /unavailable/);
+  const idle = childAgent({ activeTurn: null, status: "idle" });
+  const old = fakeChild({ rows: [thread, ...manyTools(600)], agent: idle });
+  assert.equal((await liveBinding(old.paseo, "child")).recorded, url);
+  const timeline = old.paseo.agents.ref("child").timeline;
+  const read = timeline.refetch;
+  timeline.refetch = async (options) => options.direction === "before"
+    ? { ...await read(options), entries: [], hasOlder: false } : read(options);
+  await assert.rejects(liveBinding(old.paseo, "child"), /unavailable/);
+  await assert.rejects(endTurn(null, { fake: old }), /incomplete/);
+  assert.equal(old.state.writes.length, 0);
+  for (const persistent of [false, true]) {
+    const failed = fakeChild({ rows: [turnEnd], agent: idle });
+    const timeline = failed.paseo.agents.ref("child").timeline;
+    const read = timeline.refetch;
+    let count = 0;
+    timeline.refetch = (options) => {
+      count++;
+      if (count === 2 || (persistent && count === 4)) throw new Error("confirmation failed");
+      return read(options);
+    };
+    const result = endTurn(null, { fake: failed });
+    if (persistent) await assert.rejects(result, /confirmation failed/);
+    else assert.equal((await result).agent.metadata[THREAD_KEY], url);
+  }
+  const quick = fakeChild({ rows: [turnEnd], agent: idle });
+  quick.state.failWrites = 1;
+  await endTurn(null, { fake: quick });
+  assert.equal(quick.state.agent.metadata[THREAD_KEY], url);
+}
+
 {
   // A failed write is caught up by the next turn: its pull request is still
   // in the rows since the last record.
@@ -250,17 +293,116 @@ for (const callId of ["forged", `buzz-thread:${otherRoot}`, `buzz-thread:${root}
 {
   // A session with no recorded thread gets the link the bridge reports while
   // its first turn still runs; reads back off and stop when the hook's signal
-  // aborts. A recorded thread, or a provider that is not a bridge, reads nothing.
+  // aborts. A provider that is not a bridge reads nothing.
   const onStart = hooks["agent.turn.before"];
   const start = async (fake, { metadata = {}, provider = "brokkr", signal = new AbortController().signal } = {}) => {
     await onStart({ agent: { ...agent, provider, parentAgentId: null, metadata }, turnId: "live" }, { paseo: fake.paseo, signal });
     return fake.state;
   };
   const rows = () => [tool(1), link(`buzz-thread:${root}`, url, "live"), tool(2)];
-  assert.deepEqual((await start(fakeChild({ rows: rows(), agent: childAgent() }), { metadata: { [THREAD_KEY]: otherUrl } })).reads, []);
+  const confirmed = { [THREAD_KEY]: url, "buzz-channels.confirmed-turn": {
+    epoch: "e1", turnId: "live", promptAt: now, link: url,
+  } };
+  for (const provider of ["builder", "buzz-threads"]) {
+    const literal = fakeChild({
+      agent: childAgent({ provider, metadata: { ...confirmed,
+        "buzz-channels.confirmed-turn": { epoch: "e1", turnId: "old", promptAt: before, link: url } } }),
+      rows: [thread, ...manyTools(550),
+        { turnId: "live", item: { type: "user_message", text: "/fresh ideas" } },
+        { turnId: "live", item: { type: "tool_call", metadata: { title: "Buzz prompt signed" },
+          status: "completed", callId: `buzz-thread:signed:${channel}:${root}:${prompt}` } }],
+    });
+    const resolve = () => liveBinding(literal.paseo, "child");
+    assert.equal((await resolve()).recorded, url);
+    const marker = literal.state.rows.pop();
+    await assert.rejects(resolve(), /unavailable/);
+    literal.state.rows.push({ ...marker, item: { ...marker.item, callId: marker.item.callId.replace(root, otherRoot) } });
+    await assert.rejects(resolve(), /unavailable/);
+    literal.state.rows.pop();
+    literal.state.rows.push(marker);
+    delete literal.state.agent.metadata["buzz-channels.confirmed-turn"];
+    await assert.rejects(resolve(), /unavailable/);
+    literal.state.rows.push(link(`buzz-thread:${root}`, url, "live"));
+    assert.equal((await resolve()).recorded, url, "relay confirmation repairs a pre-upgrade chat");
+  }
+  const old = { [THREAD_KEY]: otherUrl };
+  const moved = fakeChild({ rows: rows(), agent: childAgent({ metadata: old }) });
+  await start(moved, { metadata: old });
+  assert.deepEqual(moved.state.writes, [confirmed]);
+  moved.state.rows.push(...manyTools(550));
+  const binding = () => liveBinding(moved.paseo, "child");
+  assert.equal((await binding()).recorded, url, "a confirmed running turn outlives the bounded window");
+  moved.state.agent.activeTurn = null;
+  moved.state.agent.status = "idle";
+  assert.equal((await binding()).recorded, url, "peer activity after the turn does not invalidate the link");
+  moved.state.agent.activeTurn = { turnId: "switch" };
+  moved.state.agent.lastUserMessageAt = "2026-12-01T00:00:03Z";
+  moved.state.rows.push({ turnId: "switch", item: { type: "user_message", text: "/fresh" } }, ...manyTools(550));
+  await assert.rejects(binding(), /unavailable/);
+  moved.state.agent.activeTurn = null;
+  await assert.rejects(binding(), /unavailable/, "a failed switch cannot restore the old proof");
   assert.deepEqual((await start(fakeChild({ rows: rows(), agent: childAgent() }), { provider: "codex" })).reads, []);
+  for (const provider of ["brokkr", "buzz-threads"]) {
+    const follow = fakeChild({ rows: [thread, { turnId: "live", item: { type: "user_message", text: "continue" } }],
+      agent: childAgent({ provider, metadata: { [THREAD_KEY]: url } }) });
+    if (provider === "brokkr") follow.state.rows.push({ turnId: "live", item: {
+      type: "tool_call", metadata: { title: "Buzz prompt signed" }, status: "completed",
+      callId: `buzz-thread:signed:${channel}:${root}:${prompt}`,
+    } });
+    await start(follow, { provider, metadata: follow.state.agent.metadata });
+    follow.state.rows.push(...manyTools(600));
+    assert.equal((await liveBinding(follow.paseo, "child")).recorded, url);
+    follow.state.agent.activeTurn = null;
+    follow.state.agent.status = "idle";
+    await endTurn(null, { fake: follow, provider });
+    assert.equal((await liveBinding(follow.paseo, "child")).recorded, url);
+  }
+  // No-mention replies can finish before the first delayed probe fires.
+  for (const text of ["quick reply", "/fresh unresolved", "imported"]) {
+    const quick = fakeChild({ rows: [thread, { turnId: "live", item: { type: "user_message", text } }],
+      agent: childAgent({ provider: "buzz-threads", status: "idle", activeTurn: null,
+        metadata: { [THREAD_KEY]: url } }) });
+    if (text === "imported") {
+      quick.state.rows[0] = { item: { type: "user_message", text: "/fresh from history" } };
+      quick.state.agent.persistence = { provider: "buzz-threads", sessionId: root };
+      quick.state.agent.metadata["buzz-channels.import-position"] = { seq: 0, epoch: "e1", link: url };
+    }
+    await endTurn(null, { fake: quick, provider: "buzz-threads" });
+    quick.state.rows.push(...manyTools(550));
+    const reopen = () => liveBinding(quick.paseo, "child");
+    if (text.startsWith("/fresh")) await assert.rejects(reopen(), /unavailable/);
+    else assert.equal((await reopen()).recorded, url);
+  }
+  // The recorder already covered row 64. Only route verification needs
+  // the older page, so the append happens during that check.
+  for (const change of ["peer", "turn", "epoch", "route", "burst"]) {
+    const quick = fakeChild({ rows: [thread, ...manyTools(65),
+      { turnId: "live", item: { type: "user_message", text: "reply" } }],
+      agent: childAgent({ provider: "buzz-threads", status: "idle", activeTurn: null,
+        metadata: { ...mark(64), [THREAD_KEY]: url } }) });
+    const timeline = quick.paseo.agents.ref("child").timeline;
+    const read = timeline.refetch;
+    let appended = false;
+    timeline.refetch = async (options) => {
+      const page = await read(options);
+      if (!appended && options.direction === "before") {
+        appended = true;
+        quick.state.rows.push({ item: { type: "assistant_message", text: "peer" } });
+        if (change === "turn") quick.state.agent = { ...quick.state.agent, lastUserMessageAt: "later" };
+        if (change === "epoch") quick.state.epoch = "new";
+        if (change === "burst") quick.state.rows.push(link(`buzz-thread:${otherRoot}`, otherUrl, "later"), ...manyTools(80));
+        if (change === "route") quick.state.rows.push(link(`buzz-thread:${otherRoot}`, otherUrl, "later"));
+      }
+      return page;
+    };
+    await endTurn(null, { fake: quick, provider: "buzz-threads" });
+    assert.ok(appended);
+    quick.state.rows.push(...manyTools(550));
+    if (change === "peer") assert.equal((await liveBinding(quick.paseo, "child")).recorded, url);
+    else assert.equal(quick.state.agent.metadata["buzz-channels.confirmed-turn"], undefined, change);
+  }
   const found = await start(fakeChild({ rows: rows(), agent: childAgent() }));
-  assert.deepEqual(found.writes, [{ [THREAD_KEY]: url }]);
+  assert.deepEqual(found.writes, [confirmed]);
   assert.deepEqual(found.reads, ["tail", "tail"], "one read finds the link, one checks for a newer record");
   // The relay accepts the root after the first read: the next read finds it.
   const late = fakeChild({ rows: [tool(1)], agent: childAgent() });
@@ -272,7 +414,7 @@ for (const callId of ["forged", `buzz-thread:${otherRoot}`, `buzz-thread:${root}
     return page;
   };
   const lateState = await start(late);
-  assert.deepEqual([lateState.reads, lateState.writes], [["tail", "tail", "tail"], [{ [THREAD_KEY]: url }]]);
+  assert.deepEqual([lateState.reads, lateState.writes], [["tail", "tail", "tail"], [confirmed]]);
   const none = await start(fakeChild({ rows: [tool(1), link("forged", url, "live")], agent: childAgent() }));
   assert.deepEqual([none.reads.length, none.writes], [3, []], "three backed-off reads, no forged link");
   const stopping = new AbortController();
@@ -333,7 +475,21 @@ assert.equal(reportedBlocker([note("Blocked: x", "old"), note("done", "live")], 
 assert.equal(reportedBlocker([note("done", "old"), note("blocked:   y\nmore", "live")], {}), "blocked:   y");
 assert.equal(reportedBlocker([note("Blocked: x", "live"), note("   ", "live")], {}), "Blocked: x", "an empty message is skipped");
 assert.equal(reportedBlocker([note("Blocked: x", "old")], { activeTurn: { turnId: "live" } }), null, "the running turn has no message yet");
-stop();
+{
+  const pending = fakeChild({ rows: [turnEnd], agent: childAgent() });
+  let release;
+  const timeline = pending.paseo.agents.ref("child").timeline;
+  const read = timeline.refetch;
+  timeline.refetch = (options) => new Promise((resolve) => { release = () => resolve(read(options)); });
+  const first = endTurn(null, { fake: pending, provider: "buzz-threads" });
+  const second = endTurn(null, { fake: pending, provider: "buzz-threads" });
+  await tick();
+  stop();
+  release();
+  await Promise.all([first, second]);
+  assert.deepEqual(pending.state.reads, ["tail"], "queued recorder stopped before reading");
+  assert.deepEqual(pending.state.writes, [], "paused recorder stopped before writing");
+}
 assert.equal(stopped, 3, "cleanup removes every hook");
 
 // --- The card summary ---------------------------------------------------------
@@ -440,17 +596,51 @@ assert.deepEqual(summarizeHandoff(active, [pr(1), pr(2), pr(3), pr(4)]).pulls, [
 
 
 {
+  const fake = fakeChild({ rows: [thread, ...manyTools(60)], agent: childAgent({ metadata: { [THREAD_KEY]: url } }) });
+  const card = watch(fake);
+  await tick();
+  assert.equal(card.last().progress.thread, url);
+  fake.state.agent.activeTurn = { turnId: "fresh" };
+  fake.emit({ type: "timeline" });
+  await tick();
+  assert.equal(card.last().progress.thread, url);
+  fake.state.rows.push(link(`buzz-thread:${otherRoot}`, otherUrl, "fresh"), ...manyTools(150));
+  fake.emit({ type: "timeline" });
+  await tick();
+  assert.equal(card.last().progress.thread, otherUrl, "a new turn backfills past stale metadata");
+  card.stop();
+}
+{
+  // A confirmation can arrive after both the turn and its idle refresh.
+  const fake = fakeChild({ rows: [thread, ...manyTools(60)],
+    agent: childAgent({ activeTurn: null, status: "idle", metadata: { [THREAD_KEY]: url } }) });
+  const card = watch(fake);
+  await tick();
+  assert.equal(card.last().progress.thread, url);
+  fake.state.rows.push(link(`buzz-thread:${otherRoot}`, otherUrl, "late"), ...manyTools(150));
+  fake.emit({ type: "timeline" });
+  await tick();
+  assert.equal(card.last().progress.thread, otherUrl, "idle card recovers the missed link");
+  fake.state.reads = [];
+  fake.state.rows.push(note("more"));
+  fake.emit({ type: "timeline" });
+  await tick();
+  assert.deepEqual(fake.state.reads, ["tail"], "overlapping updates need no backfill");
+  assert.equal(card.last().progress.thread, otherUrl);
+  card.stop();
+}
+{
   // Cold mount after a long turn: the root link and the reported pull
-  // request are 200 rows back, beyond the 120 rows a card reads. The
+  // request are 500 rows back, beyond the 400 rows a card reads. The
   // daemon's record keeps them.
-  const fake = fakeChild({ rows: [thread, pr(12), ...manyTools(200)],
+  const fake = fakeChild({ rows: [thread, pr(12), ...manyTools(500)],
     agent: childAgent({ metadata: { [THREAD_KEY]: url, [PULLS_KEY]: [pullUrl(12)] } }) });
   const card = watch(fake);
   await tick();
   assert.equal(card.last().progress.thread, url);
   assert.deepEqual(card.last().progress.pulls, [pullUrl(12)]);
   assert.equal(card.last().error, null);
-  assert.deepEqual(fake.state.reads, ["tail", "before", "before"], "the older window is bounded");
+  assert.equal(fake.state.reads.length, 10, "the older window is bounded");
   card.stop();
   // Without the record the card shows no link rather than a guess, and a
   // remount reads again from scratch.
@@ -459,7 +649,7 @@ assert.deepEqual(summarizeHandoff(active, [pr(1), pr(2), pr(3), pr(4)]).pulls, [
   const remount = watch(fake);
   await tick();
   assert.equal(remount.last().progress.thread, null);
-  assert.equal(fake.state.reads.length, 3);
+  assert.equal(fake.state.reads.length, 10);
   // A turn that ends adds its link to the tail, which the next change reads.
   fake.state.rows.push(note("done"), turnEnd);
   fake.emit({ type: "timeline" });
@@ -586,7 +776,7 @@ assert.deepEqual(summarizeHandoff(active, [pr(1), pr(2), pr(3), pr(4)]).pulls, [
 }
 {
   // A failed read of older rows is retried by the next change, not skipped.
-  const fake = fakeChild({ rows: [thread, ...manyTools(60)], agent: childAgent() });
+  const fake = fakeChild({ rows: [{ ...thread, turnId: "live" }, ...manyTools(60)], agent: childAgent() });
   fake.state.failBefore = "older rows unavailable";
   const card = watch(fake);
   await tick();

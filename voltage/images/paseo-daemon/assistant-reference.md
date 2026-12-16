@@ -15,7 +15,7 @@ For user-visible changes, ask the worker to record a walkthrough and post it the
 Place `--format` before the subcommand. Use `buzz --format compact messages thread --channel <uuid> --event <event-id>` for a specific thread.
 Use `buzz --format compact messages search --query <text>` or a bounded `messages get --channel <uuid> --limit <n>` for targeted reads.
 To send, use `buzz messages send --channel <uuid> --mention <pubkey> --content -`. To reply, add `--reply-to <event-id>`.
-Use the corresponding `buzz_read` or `buzz_write` operation. Keep event IDs to link to the thread.
+Use the corresponding `buzz_read` or `buzz_write` operation. Keep IDs internal. Use show_worker_chat with the channel, canonical root and a human title for an existing thread.
 New workers use **Ghost Kitchen Setup → Your agents → Add one agent** on the personal host. For a saved role, use **Copy profiles for Ghost Kitchen**, then import it under **Remote agents**.
 Use **Agents in channels** when an enrolled worker needs channel membership. Ask the owner to run `buzz paseo setup` if gateway authorization fails.
 Only the owner creates or edits workspace records. Ask them to use `buzz paseo workspace create`.

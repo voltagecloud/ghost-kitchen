@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createThreads } from "./channels/server/threads.mjs";
 import { FIRST_LIMIT, FIRST_SECS, MAX_LIVE, createThreadWatch } from "./channels/server/thread-watch.mjs";
+import { THREAD_KEY } from "./channels/shared/handoffs.mjs";
 import { PROVIDER } from "./channels/shared/threads.mjs";
 
 const hex = (n) => n.toString(16).padStart(64, "0");
@@ -542,22 +543,43 @@ test("after capacity returns an existing chat leaves the free slot for a queued 
   assert.deepEqual(f.imports, [{ cwd: `${home}/workspaces/pay`, sessionId: waiting }]);
 });
 
-test("a session rediscovered after an import timeout consumes the last bridge slot", async () => {
+for (const mode of ["normal", "stalled alias", "moved"]) test(`a timed-out import consumes the last bridge slot (${mode})`, async () => {
   const f = await fixture();
   f.live(MAX_LIVE - 1);
-  const first = f.root(owned, NOW - 1), waiting = f.root(owned, NOW - 2);
+  const first = f.root(owned, NOW - 1, owner), waiting = f.root(owned, NOW - 2);
+  f.events[owned][0].tags.push(["d", `buzz-acp:${shared}`]);
+  const alias = { id: "alias", provider: PROVIDER, metadata: {}, persistence: { provider: PROVIDER, sessionId: shared } };
+  const ref = f.paseo.agents.ref;
+  let reads = 0;
+  f.paseo.agents.ref = id => id !== alias.id ? {
+    ...ref(id),
+    timeline: { refetch: async () => {
+      const agent = { ...f.agents.find(a => a.id === id), provider: PROVIDER, lastUserMessageAt: null };
+      if (mode === "moved") agent.metadata = { [THREAD_KEY]: `buzz://message?channel=${owned}&id=${hex(50)}` };
+      return { agent, entries: [], epoch: "live" };
+    } },
+  } : { timeline: { refetch() {
+    reads++;
+    return new Promise(() => {});
+  } } };
   f.threads = createThreads({
     owner, home,
     exec: async (command, args) => {
       const result = await f.exec(command, args);
+      if (mode === "stalled alias" && command === "paseo") f.agents[0] = alias;
       return command === "paseo" ? { code: -1, stdout: "", stderr: "timeout" } : result;
     },
   });
   const watch = f.watch();
   await settle(watch);
   await watch.close();
+  assert.equal(reads, 0);
   assert.deepEqual(f.imports.map(({ sessionId }) => sessionId), [first]);
-  assert.ok(JSON.parse(await readFile(f.stateFile, "utf8")).channels[owned].work[waiting]);
+  const state = JSON.parse(await readFile(f.stateFile, "utf8")).channels[owned];
+  assert.ok(state.work[waiting]);
+  assert.equal(first in state.work, mode === "moved");
+  assert.equal(first in state.handled, mode !== "moved");
+  if (mode !== "moved") assert.equal(f.agents.at(-1).metadata[THREAD_KEY], `buzz://message?channel=${owned}&id=${first}`);
 });
 
 function managed(f, capacity) {
@@ -811,6 +833,35 @@ test("restore counts native creation before or during its probe, and imports onc
     assert.equal(result.state, attempts ? "imported" : "capacity");
     assert.equal((await readdir(dir)).length, 2000);
     if (!attempts) await rm(file);
+  }
+});
+
+test("a moved hex alias does not block older managed imports, and is rechecked under the lock", async () => {
+  for (const changed of [false, true, "full"]) {
+    const f = await fixture();
+    if (changed === "full") f.live(1998, "claude");
+    const original = hex(84), moved = hex(85);
+    const root = f.root(owned, NOW - 1, owner);
+    f.events[owned][0].tags.push(["d", `buzz-acp:${original}`]);
+    const older = f.root(owned, NOW - 2);
+    const agent = { id: "switched", provider: PROVIDER, metadata: {}, persistence: { provider: PROVIDER, sessionId: original } };
+    f.agents.push(agent);
+    let probes = 0;
+    const ref = f.paseo.agents.ref;
+    f.paseo.agents.ref = (id) => id !== agent.id ? ref(id) : { timeline: { refetch: async () => {
+      if (probes === 2 && changed === "full") f.agents.push({ id: "native", provider: "claude" });
+      const live = probes >= 2 && changed === true ? root : moved;
+      return { agent, entries: [{ item: { type: "tool_call", status: "completed", metadata: { title: "Buzz thread" },
+        callId: `buzz-thread:${live}`, detail: { type: "unknown", output: { url: `buzz://message?channel=${owned}&id=${live}` } } } }] };
+    } } };
+    const watch = f.watch({ admission: true, exec: async (command, args) => {
+      if (args[0] !== "bridge-capacity") return f.exec(command, args);
+      probes++;
+      return ok({ limit: 40, free: 3, contention: owned });
+    } });
+    await settle(watch);
+    await watch.close();
+    assert.deepEqual(f.imports.map(item => item.sessionId), changed === "full" ? [] : changed ? [older] : [root, older]);
   }
 });
 

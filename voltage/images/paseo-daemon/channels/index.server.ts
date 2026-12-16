@@ -1,7 +1,8 @@
+import { registerWorkerChat, registerChatNavigation } from "./server/worker-chat";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 // runAcpProvider is exported from server/acp, not from server (0.19 to 0.21).
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
-import { activity, channelMembers, channelViewerRole, threadOpen, threadSpeaker, threadState } from "./shared/contracts";
+import { activity, channelMembers, channelViewerRole, threadSpeaker, threadState } from "./shared/contracts";
 // A plain module keeps the server logic testable with node.
 import { createActivity, run } from "./server/activity.mjs";
 import { createThreads } from "./server/threads.mjs";
@@ -78,18 +79,18 @@ export default function contribute(server: PluginServerContext) {
       return { teammates: await addTeammates({ cli, owner, channel, teammates }) };
     } finally { sending = false; }
   });
-  const threads = createThreads({ owner });
+  // Starts at once through the paseo CLI; hooks feed it turns, and any handler's API lets it update cards.
+  // BUZZ_PASEO_WATCH_INTERVAL_MS (at least 1 s) shortens the minute between passes for the daemon test.
+  const interval = Number(process.env.BUZZ_PASEO_WATCH_INTERVAL_MS);
+  const delegated = createDelegatedWatch({ owner, notifications: server.notifications, log,
+    ...(Number.isFinite(interval) && interval >= 1000 ? { intervalMs: interval } : {}) });
+  const threads = createThreads({ owner, startupReceiptLookup: delegated.startupReceiptLookup });
   // Paseo 0.19 hands its API to handlers, not to the plugin's start: the
   // first app subscription or thread open starts the watcher.
   const watch = createThreadWatch({
     owner, threads, log,
     stateFile: path.join(process.env.PASEO_HOME ?? path.join(process.env.HOME ?? "", ".paseo"), "buzz-thread-watch.json"),
   });
-  // Starts at once through the paseo CLI; hooks feed it turns, and any handler's API lets it update cards.
-  // BUZZ_PASEO_WATCH_INTERVAL_MS (at least 1 s) shortens the minute between passes for the daemon test.
-  const interval = Number(process.env.BUZZ_PASEO_WATCH_INTERVAL_MS);
-  const delegated = createDelegatedWatch({ owner, notifications: server.notifications, log,
-    ...(Number.isFinite(interval) && interval >= 1000 ? { intervalMs: interval } : {}) });
   const stopDelegated = delegated.register(server);
   delegated.start();
   const feed = createActivity({ owner, log });
@@ -116,11 +117,11 @@ export default function contribute(server: PluginServerContext) {
     });
     context.signal.addEventListener("abort", stop, { once: true });
   });
-  server.handle(threadOpen, (input, context) => {
+  registerChatNavigation(server, owner, feed.viewerRole, (input, context) => {
     watch.attach(context.paseo);
     delegated.attach(context.paseo);
     return threads.open(input, context.paseo);
-  });
+  }, undefined, requests.signal, delegated.startupReceiptLookup);
   server.handle(channelViewerRole, async ({ channel }) => ({ role: await feed.viewerRole(channel) }));
   server.handle(channelMembers, (input) => threads.members(input));
   const people = createPeople({ cli, owner, members: (input: { channel: string }) => threads.members(input) });
@@ -139,9 +140,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(threadSpeaker, (input, context) => speakers.speaker(input, context.paseo));
 
   const stopHandoffs = registerHandoffs(server);
+  const stopWorkerChat = registerWorkerChat(server, delegated.launchRoute);
   return async () => {
     requests.abort();
     stopHandoffs();
+    stopWorkerChat();
     stopDelegated();
     // The watcher stops first, so the helpers threads.close() stops count as no failed import.
     const watching = watch.close();

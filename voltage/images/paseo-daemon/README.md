@@ -49,11 +49,21 @@ After a change to `CLAUDE_CODE_OAUTH_TOKEN` or `CODEX_ACCESS_TOKEN`, an operator
 ### Delegated Ghost Kitchen work
 
 When the assistant creates a Ghost Kitchen agent on the same daemon, its conversation shows a handoff card.
-The card reads the child agent's status and recent activity. It shows the Ghost Kitchen thread after the relay accepts the post and links pull requests the agent reports.
+The card reads the child agent's status and recent activity. Select **Open worker chat** to follow that child in Paseo, even before it reports a thread. Pull requests still open on GitHub.
 For a single worker, **Awaiting pickup** starts when the bridge signs the prompt. **Picked up** requires a worker turn triggered by that prompt. **Running** follows tool activity. **Turn completed** requires a successful remote turn. The assistant still checks the requested result. When only the local callback finishes, **Unconfirmed** leaves the outcome open until stronger evidence arrives.
 After each turn of any Ghost Kitchen session, delegated or not, the daemon records the thread link, the newest reported pull requests, and a blocker the turn reported on the agent, so the card keeps them after long turns.
 A session with no recorded thread gets its link while its first turn still runs, as soon as the relay accepts the root.
 Expand recent activity for more detail. If a live subscription pauses, select **Refresh status**.
+### Walkthrough for worker chats
+
+1. In a paired Paseo web or desktop app, open an assistant conversation with a delegated worker. Select **Open worker chat**. Check the existing transcript and follow a new reply. Return and repeat. The same session should open without sending a prompt.
+2. Ask the assistant to show an older direct handoff by task name. The assistant reads the original thread and calls `show_worker_chat`. The button alone performs no import. Tap it to open the existing session or import its history in the bound workspace through `thread.open`. Open it twice and check that the session list grows by at most one.
+3. Try an inaccessible thread or disconnect the daemon. Check for an in-app error, restore access and use **Try again**. If the child is unavailable, refresh its status or ask the assistant for the existing thread by name. Never resend the task for navigation.
+
+After `/fresh`, a saved alias can refer to a newer conversation. Archived opens use the requested root directly. If a moved session still occupies that root as its native handle, Paseo refuses the open. Refresh the card or ask for the current conversation. Opening a chat never resends the task.
+
+Roll out the updated daemon image and reload the plugin in paired apps. Reopen assistant sessions to load the new tool and instructions.
+
 
 ### Selected attachments
 
@@ -441,13 +451,13 @@ The `buzz-channels` plugin closes these gaps (`channels/server/delegated-watch.m
 - The thread through the gateway's `buzz messages thread`: worker posts, and the Sandbox manager's notices. The manager signs them with the agent key and replies to the prompt they answer.
 - Turn transcripts through `buzz agents turn`.
 
-It queues each notice into the parent as a message from the child (`paseo agent send --behavior queue` with `PASEO_AGENT_ID` set to the child). That wakes an idle parent and waits for a running turn to end. A notice names the worker, the task, the thread link, what was observed, and the action:
+It queues each notice into the parent as a message from the child (`paseo agent send --behavior queue` with `PASEO_AGENT_ID` set to the child). That wakes an idle parent and waits for a running turn to end. A notice names the worker, the task, where to open the worker chat, what was observed, and the action:
 
 | Notice | When | Ends with |
 | --- | --- | --- |
 | **Waiting on an answer** | The worker's newest post after its last prompt asks something: a line ending in `?` outside code and quotes, `Question`, `Blocked`, `Decision needed` or `Needs your …`, a mention of the owner, or a `waiting`, `needs-you` or `blocked` progress summary. The worker has been quiet for 60 seconds, nobody else has posted since, and the turn's timeline did not already show the post. | Anyone else posts, the worker is prompted again, or it posts something that is not a question. |
 | **Lost contact (unconfirmed)** | A turn failed (for example the bridge's 120-second silence error). Or a turn vanished: seen running, then idle with no end after 2 minutes, and no transcript of that prompt's turn. Or the manager replied to the prompt "Agent startup could not be confirmed". | **Contact restored** on a matching successful transcript, even during the bridge’s silence gap. **Ended (confirmed)** on a manager notice replying to the prompt. A new prompt clears the alert. |
-| **Ended (confirmed)** | A manager notice replying to the current prompt: the session ended, or the worker did not start. A delayed reply to an earlier prompt does not count. When the completed turn already showed a session-ended notice, the card records it but the parent is not told twice. | A new prompt. |
+| **Ended (confirmed)** | A manager notice replying to the current prompt: the session ended, or the worker did not start. A delayed reply to an earlier prompt does not change the current card. A verified abandonment still alerts the original parent once and offers the original chat. When the completed turn already showed a session-ended notice, the card records it but the parent is not told twice. | A new prompt. |
 
 Before submission the single-agent bridge emits a reserved `Buzz prompt signed` timeline item with the channel, thread and prompt IDs. This identifies the request across restarts without claiming the relay accepted it. The watcher requires the bridge prompt ID in the transcript’s triggering events and a successful stop reason. When prompt timing is available, the turn must start no more than 10 seconds before the prompt and end after it. If the ID is missing, the watcher retries the timeline lookup and keeps the alert and its escalation active. Worker posts alone cannot confirm recovery.
 
@@ -457,7 +467,7 @@ A completed or canceled turn, a running turn however quiet, and a reconnect insi
 
 The handoff card shows the open state (**Waiting on an answer**, **Lost contact**, **Ended**) once Paseo has handed the plugin its API (any hook or app subscription).
 
-The owner gets one Paseo notification with the state and link when:
+The owner gets one Paseo notification with the state and a native session target when:
 - the worker posts a `needs-you` summary
 - the parent is archived or gone
 - a notice fails five deliveries

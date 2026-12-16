@@ -1004,8 +1004,8 @@ node "$(dirname "$0")/test-status.mjs"
 if docker run --rm --entrypoint buzz "$IMAGE" paseo inbox --help > "$stubs/inbox-help" 2>/dev/null; then
   grep -q -- '--watch' "$stubs/inbox-help"
   docker run --rm --entrypoint buzz "$IMAGE" paseo inbox read --help >/dev/null
-  docker run --rm --entrypoint buzz "$IMAGE" paseo speakers --help | grep -q -- '--event'
-  docker run --rm --entrypoint buzz "$IMAGE" paseo thread-control --help | grep -q -- '--action'
+  docker run --rm --entrypoint buzz "$IMAGE" paseo speakers --help | grep -- '--event' >/dev/null
+  docker run --rm --entrypoint buzz "$IMAGE" paseo thread-control --help | grep -- '--action' >/dev/null
 fi
 node "$(dirname "$0")/test-inbox.mjs"
 node "$(dirname "$0")/test-handoffs.mjs"

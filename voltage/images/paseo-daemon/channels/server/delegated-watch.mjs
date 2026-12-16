@@ -40,7 +40,7 @@
 import { open, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import { run } from "./activity.mjs";
-import { bridgeProvider, reusedProviders } from "./handoffs.mjs";
+import { bridgeProvider, reusedProviders, workerKey } from "./handoffs.mjs";
 import { WAITING_KEY, threadLink } from "../shared/handoffs.mjs";
 import { isTagged, parseSummary } from "../shared/progress.mjs";
 
@@ -149,19 +149,24 @@ export function asksQuestion(text) {
 export const isNotice = (event) => event?.content === ABANDONED || event?.content === SETTINGS ||
   (typeof event?.content === "string" && NOTICES.some((start) => event.content.startsWith(start)));
 
-// A terminal receipt is handled independently of the child's mutable current turn.
-// Never treat an unversioned, mis-scoped or ambiguous reply as proof.
-function abandonedLaunch(event, origin) {
-  if (event.pubkey !== origin.agent || event.content !== ABANDONED) return null;
-  const [, channel, root] = LINK.exec(origin.link);
+// Match the manager's exact channel, root and reply tags. A matching
+// prompt alone cannot prove that a saved route belongs to this child.
+function matchesPrompt(event, link, prompt) {
+  const route = LINK.exec(link ?? "");
+  if (!route) return false;
   const tags = tagsOf(event);
   const h = tags.filter(([name]) => name === "h");
   const e = tags.filter(([name]) => name === "e");
-  const outcome = tags.filter(([name]) => name === "buzz-bind-abandoned");
-  if (h.length !== 1 || h[0][1] !== channel || e.length !== 2 ||
-      !e.some((t) => t[3] === "root" && t[1] === root) ||
-      !e.some((t) => t[3] === "reply" && t[1] === origin.prompt) ||
-      outcome.length !== 1 || outcome[0].length !== 3 || outcome[0][1] !== "1") return null;
+  return h.length === 1 && h[0][1] === route[1] && e.length === 2 &&
+    e.some(t => t[3] === "root" && t[1] === route[2]) &&
+    e.some(t => t[3] === "reply" && t[1] === prompt);
+}
+
+// A terminal receipt is handled independently of the child's mutable current turn.
+function abandonedLaunch(event, origin) {
+  if (event.pubkey !== origin.agent || event.content !== ABANDONED || !matchesPrompt(event, origin.link, origin.prompt)) return null;
+  const outcome = tagsOf(event).filter(([name]) => name === "buzz-bind-abandoned");
+  if (outcome.length !== 1 || outcome[0].length !== 3 || outcome[0][1] !== "1") return null;
   return HEX64.test(outcome[0][2]) ? outcome[0][2] : null;
 }
 
@@ -267,6 +272,11 @@ export function parseState(text) {
         ...(["completed", "failed", "canceled", "vanished"].includes(t.outcome) && { outcome: t.outcome }),
         ...(str(t.error, 500) !== undefined && { error: str(t.error, 500) }) }
       : null;
+    if (turn?.promptId && turn.promptLink && HEX64.test(t.launch ?? "") && int(t.confirmedAt) !== undefined) {
+      turn.launch = t.launch;
+      turn.confirmedAt = t.confirmedAt;
+    }
+    if (turn?.promptId && turn.promptLink && HEX64.test(t.busyReceipt ?? "")) turn.busyReceipt = t.busyReceipt;
     const pending = t?.pendingClosure;
     if (turn?.promptId && record(pending) && pending.promptId === turn.promptId &&
         typeof pending.id === "string" && HEX64.test(pending.id) && int(pending.at) !== undefined &&
@@ -293,14 +303,6 @@ export function parseState(text) {
     };
   }
   return { children, origins, windows };
-}
-
-/** The worker key of an owned, single-agent bridge provider, or null; a `--threads` bridge names no agent. */
-function workerKey(provider, owner) {
-  const command = provider?.command ?? [];
-  const at = command.indexOf("--agent"), by = command.indexOf("--owner");
-  const agent = at > 0 ? command[at + 1] : null;
-  return HEX64.test(agent ?? "") && by > 0 && command[by + 1] === owner ? agent : null;
 }
 
 /**
@@ -457,7 +459,7 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
       preserveWindow(id, state.children[id]);
       delete state.children[id];
     };
-    const quiet = (entry) => !entry.alert && entry.outbox.length === 0 && !entry.card;
+    const quiet = (entry) => !entry.turn?.launch && !entry.alert && entry.outbox.length === 0 && !entry.card;
     const last = (entry) => entry.turn?.endedAt ?? entry.turn?.startedAt ?? entry.trackedAt;
     const cutoff = nowSecs() - RETAIN_SECS;
     for (const [id, entry] of Object.entries(state.children)) if (quiet(entry) && last(entry) < cutoff) evict(id);
@@ -492,10 +494,11 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
     if (entry.alert?.kind === "lost") entry.alert = null;
   };
 
-  const notice = (entry, { state: title, evidence, action, link, key }) => [
+  const notice = (entry, { state: title, evidence, action, key }) => [
     `[Buzz worker] ${entry.label}: ${title}`,
     `Task: ${entry.task ?? "untitled"}`,
-    `Thread: ${link ?? entry.link ?? "unknown"}`,
+    key.startsWith("abandoned:") ? "Thread: Use Original worker chat. If missing, call show_worker_chat with the launch from the abandoned marker and title Original worker chat."
+      : entry.link ? "Thread: Open worker chat on the handoff card in Paseo." : "Thread: unknown",
     `Observed: ${evidence}`,
     `Action: ${action}`,
     marker(key),
@@ -540,7 +543,7 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
     try {
       const result = await notifications.send({
         title: `${entry.label}: ${KINDS[alert.kind]}`,
-        body: `${singleLine(alert.text, 300)}\n${alert.link ?? entry.link ?? ""}`.trim(),
+        body: singleLine(alert.text, 300),
         key: `buzz-watch:${alert.key}`,
         open: { type: "agent", agentId: parentAvailable ? entry.parent : childId },
       });
@@ -561,7 +564,8 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
     const parent = await cli.inspect(entry.parent, signal);
     // A confirmed origin has no fallback escalation. Keep its one notice
     // pinned to the original parent through outages and restarts.
-    if (entry.launch && (!parent || parent.archived)) return false;
+    if (entry.launch && parent?.archived) return false;
+    if (!parent && entry.launch) delete entry.chatPending;
     // A deleted parent can never take them; the owner is told instead.
     if (!parent) { entry.outbox = []; if (entry.alert) entry.alert.undelivered = true; return false; }
     if (parent.archived) return false;
@@ -603,9 +607,12 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
   };
 
   /** Keep the handoff card in step with the alert; needs the plugin API. */
-  const showCard = async (childId, entry, live = () => !closed) => {
+  const showCard = async (childId, entry, live = () => !closed, clear = false) => {
     if (!api || !live()) return;
-    const desired = entry.alert
+    const receipt = clear ? null : abandoned(entry);
+    const desired = receipt
+      ? { kind: "ended", state: KINDS.ended, text: ABANDONED, link: receipt.link, at: receipt.confirmedAt }
+      : entry.alert
       ? { kind: entry.alert.kind, state: KINDS[entry.alert.kind], text: singleLine(entry.alert.text, MAX_CARD),
         link: entry.alert.link ?? entry.link ?? null, at: entry.alert.at ?? entry.alert.since }
       : null;
@@ -666,7 +673,11 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
       // Empty can mean awaiting confirmation or already delivered. Keep
       // both attribution and deduplication through the full receipt window.
       const cutoff = nowSecs() - RETAIN_SECS;
-      const free = state.origins.findIndex((o) => !o.outbox.length && (o.confirmedAt ?? o.at) < cutoff);
+      // Prefer keeping undelivered buttons, but once their receipt window
+      // expires they cannot displace attribution for a new launch.
+      const expired = o => !o.outbox.length && (o.confirmedAt ?? o.at) < cutoff;
+      let free = state.origins.findIndex(o => !o.chatPending && expired(o));
+      if (free === -1) free = state.origins.findIndex(expired);
       if (free === -1) {
         log("delegated watch: origin capacity exhausted, retaining queued deliveries");
         return false;
@@ -725,10 +736,10 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
       if (known) continue;
       const key = `abandoned:${launch}`;
       const text = notice({ label: "Sandbox" }, { key, state: KINDS.ended,
-        link: origin.link.replace(/id=[a-f0-9]{64}$/, `id=${origin.prompt}`),
         evidence: "Startup failed. The manager abandoned this launch before the worker started.",
         action: `Check available capacity before any retry in a new thread. ${REASSIGN}` });
       origin.outbox.push({ key, text, state: "pending", failures: 0 });
+      origin.chatPending = true;
     }
   };
 
@@ -763,8 +774,20 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
     Array.isArray(done.triggers) && done.triggers.includes(promptId) && done.stopReason === "end_turn" &&
     done.started >= promptAt - CORRELATE_SECS && done.ended > promptAt);
 
-  const abandoned = (entry) => state.origins.some((o) => o.launch && o.prompt === entry.turn?.promptId &&
-    o.agent === entry.agent && o.link === entry.link);
+  // The origin journal rotates. Keep the current turn's proof with its
+  // child until a new turn supersedes it or the child is removed.
+  const abandoned = (entry) => {
+    const turn = entry.turn;
+    if (!turn?.promptId || turn.promptLink !== entry.link) return null;
+    if (turn.launch) return { link: turn.promptLink, confirmedAt: turn.confirmedAt };
+    const receipt = state.origins.find(o => o.launch && o.prompt === turn.promptId &&
+      o.agent === entry.agent && o.link === entry.link);
+    if (receipt) {
+      turn.launch = receipt.launch;
+      turn.confirmedAt = receipt.confirmedAt;
+    }
+    return receipt;
+  };
 
   /**
    * One child: reconcile a draft of its record with Paseo and the relay,
@@ -780,9 +803,10 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
     if (child.archived) {
       retire(entry);
       entry.alert = null;
-      await showCard(childId, entry, live);
-      // Kept until its card is cleared, or the API never comes.
-      if (!entry.card || !api) { preserveWindow(childId, entry); delete state.children[childId]; }
+      await showCard(childId, entry, live, true);
+      // A new turn can start while the archive clear is in flight.
+      if (!live()) return;
+      if (!entry.card) { preserveWindow(childId, entry); delete state.children[childId]; }
       return;
     }
     const draft = structuredClone(entry);
@@ -915,6 +939,12 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
       ? posts(events).find((event) => event.id === promptId)?.created_at ?? 0
       : promptAt);
     const note = turn?.pendingClosure ?? managerNotice(events, { agent: draft.agent, promptId });
+    // A busy refusal has no launch tag. Keep its evidence on this turn
+    // only, without scheduling another notice or retrying the assignment.
+    if (note?.text === BUSY && events.some(event => event.id === note.id && event.pubkey === draft.agent &&
+        event.kind === 9 && event.content === BUSY && matchesPrompt(event, turn.promptLink, promptId))) {
+      turn.busyReceipt = note.id;
+    }
     if (note && !note.confirmed) {
       lost(draft, `startup:${note.id}`, `The Sandbox manager could not confirm the worker started: "${singleLine(note.text, 300)}"`);
     } else if (note && !draft.handled.includes(`ended:${note.id}`)) {
@@ -935,7 +965,7 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
         // This one notice also resolves a bridge timeout. Keep questions open.
         retireLost(draft);
         enqueue(draft, key, notice(draft, {
-          state: "Completed (session closed)", key, link: link(note.id),
+          state: "Completed (session closed)", key,
           evidence: "The worker completed this prompt before the session closed.",
           action: "None needed.",
         }));
@@ -949,7 +979,7 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
         // completion: then the card and escalation record it, but the parent is not told twice.
         const told = turn?.outcome === "completed" && await shown(note.text);
         raise(draft, { kind: "ended", key, text: evidence, id: note.id, at: note.at, link: link(note.id) }, told ? null : notice(draft, {
-          state: KINDS.ended, key, link: link(note.id),
+          state: KINDS.ended, key,
           evidence: exhausted ? evidence : `The Sandbox manager posted: "${singleLine(note.text, 400)}"`,
           action: endAction(note.text),
         }));
@@ -978,10 +1008,48 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
       raise(draft, { kind: "question", key, text: current.text, id: current.id, at: current.at, link: link(current.id), needsYou: current.needsYou,
         // The mentions inbox already pushes a mention of the owner.
         notify: current.mentionsOwner ? "done" : "no" }, notice(draft, {
-        state: KINDS.question, key, link: link(current.id),
+        state: KINDS.question, key,
         evidence: `It asked after its last turn ended, so no completion callback reported it:\n${current.text.split("\n").map((line) => `> ${line}`).join("\n")}`,
         action: "Answer the worker with send_agent_prompt, or ask the developer when the decision is theirs.",
       }));
+    }
+  };
+
+  // A stalled optional action must not hold up the next notice pass.
+  const buttons = new Map();
+  let detached = false;
+  const appendButton = async (origin) => {
+    try {
+      if (!await cli.inspect(origin.parent, signal)) {
+        delete origin.chatPending;
+        return;
+      }
+      if (closed || signal.aborted) return;
+      const [, channel, root] = LINK.exec(origin.link);
+      // Paseo cannot cancel an append. Hold its slot until it settles,
+      // even when the next retry interval has already elapsed.
+      await api.agents.ref(origin.parent).timeline.append({
+        type: "plugin", kind: "buzz-worker-chat", version: 1,
+        id: `worker-chat:${origin.launch}`,
+        data: { channel, root, title: "Original worker chat" },
+      });
+      delete origin.chatPending;
+      delete origin.chatRetryAt;
+      delete origin.chatFailures;
+    } catch {
+      origin.chatFailures = Math.min((origin.chatFailures ?? 0) + 1, 5);
+      origin.chatRetryAt = nowSecs() + RESEND_AFTER_SECS * 2 ** (origin.chatFailures - 1);
+      log("delegated watch: could not save worker chat action, retrying");
+    } finally {
+      if (!detached) await save();
+    }
+  };
+  const scheduleButtons = () => {
+    if (!api || closed) return;
+    for (const origin of state.origins) {
+      if (buttons.size >= 4) break;
+      if (!origin.chatPending || !origin.launch || origin.chatRetryAt > nowSecs() || buttons.has(origin)) continue;
+      buttons.set(origin, appendButton(origin).finally(() => buttons.delete(origin)));
     }
   };
 
@@ -1023,6 +1091,7 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
           try { await deliverChild(result); }
           catch (error) { log(`delegated watch: ${error?.message ?? error}`); }
         }
+        // Deliver every notice before waiting for optional timeline actions.
         for (const origin of state.origins) {
           if (!origin.outbox.length || origin.retryAt > nowSecs()) continue;
           try {
@@ -1033,6 +1102,7 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
           origin.retries = Math.min((origin.retries ?? 0) + 1, MAX_ATTEMPTS + 3);
           origin.retryAt = nowSecs() + RESEND_AFTER_SECS * 2 ** Math.max(0, origin.retries - MAX_ATTEMPTS + 1);
         }
+        scheduleButtons();
         for (const id of readAt.keys()) if (!state.children[id]) readAt.delete(id);
         await save();
       } catch (error) {
@@ -1095,6 +1165,23 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
 
   return {
     tick, turnStarted, turnEnded,
+    // A receipt corroborates only the exact signed prompt in the original child.
+    async startupReceiptLookup() {
+      const { children, origins } = await ensure();
+      return (child, link, prompt) => {
+        const turn = children[child]?.turn;
+        if ((turn?.launch || turn?.busyReceipt) && turn.promptLink === link && (prompt === undefined || turn.promptId === prompt)) return true;
+        return origins.some(o => o.launch && o.confirmedAt && o.child === child && o.link === link &&
+          (prompt === undefined || o.prompt === prompt));
+      };
+    },
+    /** Resolve a delayed notice in its original parent, even after child reassignment. */
+    async launchRoute(parent, launch) {
+      const { origins } = await ensure();
+      const origin = origins.find((o) => o.parent === parent && o.launch === launch && o.confirmedAt);
+      const match = LINK.exec(origin?.link ?? "");
+      return match ? { channel: match[1], root: match[2] } : null;
+    },
     /** Begin the ticks, independent of any hook or app. */
     start() {
       if (started || closed) return;
@@ -1129,6 +1216,8 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
       abort.abort();
       const bounded = (promise) => Promise.race([promise, new Promise((resolve) => setTimeout(resolve, CLOSE_TIMEOUT_MS).unref?.())]);
       await bounded(running);
+      await bounded(Promise.allSettled(buttons.values()));
+      detached = true;
       await bounded(saving);
     },
   };

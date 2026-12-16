@@ -208,6 +208,7 @@ export function summarizeHandoff(agent, entries, previous = null) {
   const storedList = storedPulls(agent);
   const recordedList = previous && storedList.join() !== (previous.storedPulls ?? []).join() ? storedList : [];
   return {
+    archived: Boolean(agent.archivedAt),
     status, detail, updatedAt: agent.updatedAt ?? activity[0]?.timestamp,
     title: typeof agent.title === "string" ? agent.title.slice(0, 200) : null,
     thread: latestThread(entries) ?? recorded ?? previous?.thread ?? stored,

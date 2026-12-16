@@ -129,25 +129,31 @@ function useRequestedThread(client: PluginClientContext, navigation: PluginScree
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const run = async (target: ThreadRequest) => {
+  const run = async (target: ThreadRequest, current = false) => {
     const id = ++generation.current;
     setState({ request: target, error: null });
     try {
       if (!navigation) throw new Error("This Paseo app cannot open sessions; update the app");
-      const agentId = target.agentId ?? (await client.rpc(threadOpen, {
-        channel: target.channel, root: target.root, ...(target.directory ? { directory: target.directory } : {}),
+      const agentId = "child" in target ? await target.child(current) : target.agentId ?? (await client.rpc(threadOpen, {
+        channel: target.channel, root: target.root, ...(target.worker && { worker: true }), ...(target.directory ? { directory: target.directory } : {}),
       })).agentId;
       if (id !== generation.current || !mounted.current) return;
       setState(null);
       navigation.openAgent({ agentId });
     } catch (error) {
-      if (id === generation.current && mounted.current) setState({ request: target, error: describe(error) });
+      if (id === generation.current && mounted.current) setState({
+        request: target,
+        error: "child" in target && target.hasRoute
+          ? "The worker chat may have changed. Open the current chat to check again."
+          : target.worker ? "Paseo could not confirm this worker chat. Check workspace access or wait for the chat to finish switching, then try again." : describe(error),
+      });
     }
   };
   useEffect(() => {
     if (request && takeThreadRequest(request)) void run(request);
   }, [request]);
-  return { state, retry: () => { if (state) void run(state.request); } };
+  const action = state && "child" in state.request && state.request.hasRoute ? "Open current worker chat" : "Try again";
+  return { state, action, retry: () => { if (state) void run(state.request, true); } };
 }
 
 /** One subscription feeds the inbox screen and mentions sidebar item. */
@@ -211,9 +217,9 @@ export function contributeInbox(client: PluginClientContext, useActivity: () => 
               <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>
                 Could not open “{opening.state.request.title}”: {opening.state.error}
               </Text>
-              <Pressable accessibilityRole="button" accessibilityLabel={`Try again to open ${opening.state.request.title}`}
+              <Pressable accessibilityRole="button" accessibilityLabel={`${opening.action === "Try again" ? "Try again to open" : "Open current worker chat for"} ${opening.state.request.title}`}
                 onPress={opening.retry} style={({ pressed }) => [styles.retry, { borderColor: colors.border, opacity: pressed ? 0.65 : 1 }]}>
-                <Text accessible={false} style={[styles.label, foreground]}>Try again</Text>
+                <Text accessible={false} style={[styles.label, foreground]}>{opening.action}</Text>
               </Pressable>
             </View>
           )

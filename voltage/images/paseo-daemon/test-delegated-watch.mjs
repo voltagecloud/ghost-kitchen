@@ -8,6 +8,7 @@ import {
   CONFIRM_SECS, ESCALATE_SECS, MAX_ATTEMPTS, QUIET_SECS, RESEND_AFTER_SECS, SKEW_SECS, VANISH_SECS,
   asksQuestion, createDelegatedWatch, managerNotice, marker, openQuestion, parseState, paseoCli,
 } from "./channels/server/delegated-watch.mjs";
+import { createThreads } from "./channels/server/threads.mjs";
 import { THREAD_KEY, WAITING_KEY, summarizeHandoff } from "./channels/shared/handoffs.mjs";
 
 const OWNER = "0".repeat(63) + "1";
@@ -198,7 +199,8 @@ try {
     assert.match(text, /^\[Buzz worker\] Brokkr: Waiting on an answer$/m);
     assert.match(text, /^Task: Fix flaky test$/m);
     assert.match(text, /Which base branch should the fix target\?/);
-    assert.ok(text.includes(`Thread: buzz://message?channel=${CHANNEL}&id=${question.id}`), "the notice carries the source link");
+    assert.match(text, /Open worker chat/);
+    assert.doesNotMatch(text, /buzz:\/\//);
     assert.match(text, /^Action: Answer the worker/m);
     assert.ok(text.includes(marker(`question:${question.id}`)));
     assert.equal(world.metadata[CHILD][WAITING_KEY].kind, "question");
@@ -220,7 +222,7 @@ try {
     await tickAt(again, world, T0 + 360 + ESCALATE_SECS);
     assert.equal(world.pushes.length, 1);
     assert.equal(world.pushes[0].open.agentId, PARENT);
-    assert.ok(world.pushes[0].body.includes(`id=${question.id}`));
+    assert.doesNotMatch(world.pushes[0].body, /buzz:\/\/|[0-9a-f]{64}/);
 
     // A reply resolves it; a deleted reply does not reopen a handled question.
     world.thread.push(post(OWNER, T0 + 2000, "Target main."));
@@ -717,7 +719,7 @@ try {
     assert.equal(unresolved, 0);
     assert.ok(queries.every((args) => args.includes(root) && !args.includes(ROOT)));
     assert.ok(world.sends.every(({ text }) => !text.includes(THREAD)));
-    assert.ok(lastSend(world).includes(THREAD.replace(ROOT, root)));
+    assert.match(lastSend(world), /Open worker chat/);
     assert.deepEqual(world.turnArgs.slice(-5), ["--thread", root, AGENT, "--trigger", root]);
     await resumed.close();
   }
@@ -765,7 +767,7 @@ try {
     world.turnResult.turn.triggering_event_ids = [root];
     await tickAt(resumed, world, T0 + VANISH_SECS + 60);
     assert.match(lastSend(world), /Contact restored/);
-    assert.ok(lastSend(world).includes(root));
+    assert.match(lastSend(world), /Open worker chat/);
     await resumed.close();
   }
 
@@ -995,7 +997,7 @@ try {
     assert.ok(lastSend(world).includes("without a saved checkpoint"));
     assert.match(lastSend(world), /Action: .*\/fresh/);
     assert.doesNotMatch(lastSend(world), /Action: .*(restore|recover)/);
-    assert.ok(lastSend(world).includes(`id=${ended.id}`));
+    assert.ok(lastSend(world).includes(ended.id));
     assert.equal(summarizeHandoff({ id: CHILD, status: "idle", metadata: world.metadata[CHILD], lastUserMessageAt: "x" }, []).status, "Ended");
     await tickAt(watch, world, T0 + 300);
     assert.equal(world.sends.length, 2);
@@ -1131,6 +1133,32 @@ try {
     assert.equal(world.metadata[CHILD][WAITING_KEY], null);
     assert.equal(parseState(await readFile(stateFile, "utf8")).children[CHILD], undefined);
     await watch.close();
+  }
+
+  // A revived worker can start a new turn while its archive cleanup waits.
+  {
+    const world = fakeWorld();
+    const { watch, stateFile } = await start(world);
+    world.thread = [post(AGENT, T0 + 100, "Which region?")];
+    await tickAt(watch, world, T0 + 300);
+    world.child.archived = true;
+    const ref = world.api.agents.ref;
+    let release;
+    const clearing = new Promise(resolve => {
+      world.api.agents.ref = id => ({ async setMetadata(patch) {
+        if (!release) await new Promise(done => { release = done; resolve(); });
+        await ref(id).setMetadata(patch);
+      } });
+    });
+    const archived = tickAt(watch, world, T0 + 400);
+    await clearing;
+    world.child.archived = false;
+    world.at(T0 + 401);
+    await watch.turnStarted(hookAgent);
+    release();
+    await archived;
+    await watch.close();
+    assert.equal(parseState(await readFile(stateFile, "utf8")).children[CHILD]?.turn.startedAt, T0 + 401);
   }
 
   // A card that cannot be updated never holds up delivery.
@@ -1623,10 +1651,190 @@ try {
     world.thread = [event];
     world.child.status = "running";
     const resumed = watcher(world, stateFile);
+    const actions = [];
+    resumed.attach({ agents: { ref: (parent) => ({ timeline: { append: (item) => actions.push({ parent, item }) } }) } });
     await tickAt(resumed, world, T0 + 100);
+    await tickAt(resumed, world, T0 + 110);
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].parent, PARENT);
+    assert.deepEqual(actions[0].item.data, { channel: CHANNEL, root: ROOT, title: "Original worker chat" });
     assert.equal(world.sends.length, 1);
-    assert.ok(lastSend(world).includes(old) && !lastSend(world).includes(next));
+    assert.ok(lastSend(world).includes(marker(`abandoned:${event.tags.at(-1)[2]}`)));
+    assert.ok(!lastSend(world).includes(old) && !lastSend(world).includes(next));
+    assert.match(lastSend(world), /show_worker_chat/);
+    assert.deepEqual(await resumed.launchRoute(PARENT, event.tags.at(-1)[2]), { channel: CHANNEL, root: ROOT });
+    assert.equal(await resumed.launchRoute("other", event.tags.at(-1)[2]), null);
     await resumed.close();
+  }
+  // A matching prompt in a different thread or an ambiguous envelope
+  // must not turn a signed marker into a confirmed route.
+  for (const invalid of ["channel", "root", "extra reply", "unconfirmed"]) {
+    const world = fakeWorld(), prompt = id();
+    world.child.logs.push(inTurn({ type: "tool_call", status: "completed", metadata: { title: "Buzz prompt signed" },
+      callId: `buzz-thread:signed:${CHANNEL}:${ROOT}:${prompt}` }));
+    const { watch } = await start(world);
+    const event = notice(T0 + 25, invalid === "unconfirmed" ? "Agent startup could not be confirmed."
+      : "I did not start: Another thread has reserved this worker's Claude subscription. Wait for it to finish or choose another available worker.",
+      { id: prompt });
+    if (invalid === "channel") event.tags[0][1] = PARENT;
+    if (invalid === "root") event.tags[1][1] = id();
+    if (invalid === "extra reply") event.tags.push(["e", prompt, "", "reply"]);
+    world.thread = [event];
+    await tickAt(watch, world, T0 + 30);
+    assert.equal((await watch.startupReceiptLookup())(CHILD, THREAD, prompt), false, invalid);
+    await watch.close();
+  }
+  // Restart after signing and before the bridge wrote the link. The
+  // confirmed receipt binds the original child without replaying its prompt.
+  for (const busy of [false, true]) {
+    const world = fakeWorld(), stateFile = fresh(), prompt = id();
+    const signed = inTurn({ type: "tool_call", status: "completed", metadata: { title: "Buzz prompt signed" },
+      callId: `buzz-thread:signed:${CHANNEL}:${ROOT}:${prompt}` });
+    world.child.logs.push(signed);
+    const { watch } = await start(world, { stateFile });
+    await watch.close();
+    const event = notice(T0 + 25, busy
+      ? "I did not start: Another thread has reserved this worker's Claude subscription. Wait for it to finish or choose another available worker."
+      : "Sandbox startup failed before the worker started. Check capacity and retry in a new thread.", { id: prompt });
+    if (!busy) event.tags.push(["buzz-bind-abandoned", "1", id()]);
+    world.thread = [event];
+    const resumed = watcher(world, stateFile);
+    const actions = [];
+    resumed.attach({ agents: { ref: parent => ({ ...world.api.agents.ref(parent),
+      timeline: { append: item => actions.push(item) } }) } });
+    await tickAt(resumed, world, T0 + 30);
+    assert.equal(actions.length, busy ? 0 : 1);
+    const agent = { id: CHILD, provider: "brokkr", status: "idle", metadata: world.metadata[CHILD],
+      persistence: { provider: "brokkr", sessionId: CHILD } };
+    const entries = [{ turnId: "failed", item: signed }];
+    assert.equal(summarizeHandoff(agent, entries).status, "Ended");
+    // Simulate turnover of the bounded delivery journal, then restart.
+    await resumed.close();
+    const evicted = fresh();
+    const disk = JSON.parse(await readFile(stateFile, "utf8"));
+    await writeFile(evicted, JSON.stringify({ ...disk, origins: [] }));
+    const restored = watcher(world, evicted);
+    const threads = createThreads({ owner: OWNER, providers, startupReceiptLookup: restored.startupReceiptLookup,
+      exec: async (command, args) => {
+        assert.equal(command, "buzz", "must not create a chat or send a prompt");
+        const ok = value => ({ code: 0, stdout: JSON.stringify(value), stderr: "" });
+        if (args[0] === "paseo") return ok([{ channel: CHANNEL, directory: "dev" }]);
+        assert.deepEqual(args.slice(2, 4), ["messages", "thread"]);
+        return ok([{ id: ROOT, kind: 9, tags: [["h", CHANNEL]], pubkey: OWNER }]);
+      } });
+    const api = { agents: { list: async () => ({ entries: [{ agent }], pageInfo: { hasMore: false } }),
+      ref: () => ({ timeline: { refetch: async () => ({ agent, entries }) } }) } };
+    const route = busy ? { channel: CHANNEL, root: ROOT } : actions[0].data;
+    const proof = await restored.startupReceiptLookup();
+    assert.ok(proof(CHILD, THREAD, prompt));
+    assert.ok(!proof(PARENT, THREAD, prompt) && !proof(CHILD, THREAD, id()));
+    const open = () => threads.open({ ...route, worker: true }, api);
+    for (const result of [await open(), await open()]) assert.deepEqual(result, { agentId: CHILD, imported: false });
+    entries.push({ turnId: "later", item: { type: "user_message", text: "/fresh" } });
+    await assert.rejects(open(), /unavailable/);
+    assert.equal(world.sends.length, 1);
+    await threads.close();
+    await restored.close();
+    const archival = watcher(world, stateFile);
+    world.child.archived = true;
+    await tickAt(archival, world, T0 + 40);
+    assert.ok(parseState(await readFile(stateFile, "utf8")).children[CHILD].card);
+    archival.attach(world.api);
+    await tickAt(archival, world, T0 + 50);
+    assert.equal(world.metadata[CHILD][WAITING_KEY], null);
+    if (!busy) assert.deepEqual(await archival.launchRoute(PARENT, event.tags.at(-1)[2]), { channel: CHANNEL, root: ROOT });
+    await archival.close();
+    assert.ok(!parseState(await readFile(stateFile, "utf8")).children[CHILD]);
+  }
+  // A delivered notice and its pending button have independent lifetimes.
+  {
+    const world = fakeWorld(), stateFile = fresh(), launch = id();
+    const pending = { child: CHILD, parent: PARENT, agent: AGENT, at: 1, confirmedAt: 1,
+      link: THREAD, prompt: id(), launch, chatPending: true,
+      outbox: [{ key: `abandoned:${launch}`, text: "startup notice", state: "pending", failures: 0 }] };
+    const backlog = fakeWorld(), backlogFile = fresh();
+    const jobs = Array.from({ length: 12 }, () => ({ ...pending, launch: id(), prompt: id(), outbox: [] }));
+    await writeFile(backlogFile, JSON.stringify({ version: 2, children: {}, origins: [
+      ...jobs, { ...pending, retryAt: T0 + 1 },
+    ] }));
+    const busy = watcher(backlog, backlogFile);
+    const release = [];
+    busy.attach({ agents: { ref: () => ({ timeline: { append: () => new Promise(done => release.push(done)) } }) } });
+    await tickAt(busy, backlog, T0);
+    assert.equal(release.length, 4);
+    assert.equal(backlog.sends.length, 0);
+    await tickAt(busy, backlog, T0 + 1);
+    assert.equal(backlog.sends.length, 1, "a new notice is delivered while earlier button writes are stalled");
+    assert.equal(release.length, 4);
+    await tickAt(busy, backlog, T0 + RESEND_AFTER_SECS + 1);
+    assert.equal(release.length, 4, "a stalled append retains its slot across retry intervals");
+    release.forEach(done => done());
+    await busy.close();
+    assert.equal(parseState(await readFile(backlogFile, "utf8")).origins.filter(o => o.chatPending).length, 9);
+    // Expired optional actions cannot starve a new launch of a receipt slot.
+    const full = fakeWorld(), fullFile = fresh();
+    await writeFile(fullFile, JSON.stringify({ version: 2, children: {}, origins:
+      Array.from({ length: 512 }, () => ({ ...pending, launch: id(), prompt: id(), outbox: [] })) }));
+    const freshPrompt = id();
+    full.child.logs.push(inTurn({ type: "tool_call", status: "completed", metadata: { title: "Buzz prompt signed" },
+      callId: `buzz-thread:signed:${CHANNEL}:${ROOT}:${freshPrompt}` }));
+    const { watch: crowded } = await start(full, { stateFile: fullFile, api: false });
+    const failure = notice(T0 + 25, "Sandbox startup failed before the worker started. Check capacity and retry in a new thread.", { id: freshPrompt });
+    failure.tags.push(["buzz-bind-abandoned", "1", id()]);
+    full.thread = [failure];
+    await tickAt(crowded, full, T0 + 30);
+    assert.equal(full.sends.length, 1);
+    assert.match(lastSend(full), /Ended \(confirmed\)/);
+    await crowded.close();
+    const stopping = fakeWorld(), stoppingFile = fresh();
+    await writeFile(stoppingFile, JSON.stringify({ version: 2, children: {}, origins: [pending] }));
+    const closing = watcher(stopping, stoppingFile);
+    let stopped, appends = 0;
+    stopping.onParentInspect = () => { stopped = closing.close(); };
+    closing.attach({ agents: { ref: () => ({ timeline: { append() { appends++; } } }) } });
+    await tickAt(closing, stopping, T0);
+    assert.ok(stopped);
+    await stopped;
+    assert.equal(appends, 0);
+    const deleted = fakeWorld(), deletedFile = fresh();
+    deleted.agents.delete(PARENT);
+    await writeFile(deletedFile, JSON.stringify({ version: 2, children: {}, origins: [pending] }));
+    const orphan = watcher(deleted, deletedFile);
+    orphan.attach({ agents: { ref() { assert.fail("deleted parent"); } } });
+    await tickAt(orphan, deleted, T0);
+    await orphan.close();
+    const [retired] = parseState(await readFile(deletedFile, "utf8")).origins;
+    assert.ok(!retired.chatPending && !retired.outbox.length);
+    assert.equal(deleted.sends.length, 0);
+    const origins = [pending, ...Array.from({ length: 511 }, () =>
+      ({ child: CHILD, parent: PARENT, agent: AGENT, at: 1, link: THREAD, prompt: id(), outbox: [] }))];
+    await writeFile(stateFile, JSON.stringify({ version: 2, children: {}, origins }));
+    const first = watcher(world, stateFile);
+    let attempts = 0;
+    first.attach({ agents: { ref: () => ({ timeline: { append() { attempts++; throw new Error("offline"); } } }) } });
+    await tickAt(first, world, T0);
+    await tickAt(first, world, T0 + 1);
+    assert.equal(attempts, 1, "append retry backs off independently");
+    assert.equal(world.sends.length, 1);
+    await first.close();
+    const again = watcher(world, stateFile);
+    const prompt = id();
+    await again.turnStarted(hookAgent);
+    world.child.logs.push(inTurn({ type: "tool_call", status: "completed", metadata: { title: "Buzz prompt signed" },
+      callId: `buzz-thread:signed:${CHANNEL}:${ROOT}:${prompt}` }));
+    await again.turnEnded(hookAgent, { kind: "completed" });
+    const saved = parseState(await readFile(stateFile, "utf8")).origins;
+    assert.ok(saved.some((o) => o.prompt === prompt), "capacity pressure actually replaced an entry");
+    assert.ok(saved.some((o) => o.launch === launch && o.chatPending && !o.outbox.length));
+    const actions = [];
+    again.attach({ agents: { ref: (parent) => ({ timeline: { append: (item) => actions.push({ parent, item }) } }) } });
+    await tickAt(again, world, T0 + RESEND_AFTER_SECS + 1);
+    await again.close();
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].parent, PARENT);
+    assert.equal(actions[0].item.data.root, ROOT);
+    assert.equal(world.sends.length, 1, "recovery does not resend the notice");
+    assert.ok(!parseState(await readFile(stateFile, "utf8")).origins.find((o) => o.launch === launch).chatPending);
   }
   // The daemon dies after signing. A new parent retries before the first
   // reconciliation. The old signed marker must stay inside the old window.
@@ -1668,7 +1876,7 @@ try {
     await tickAt(restored, world, T0 + 400);
     assert.equal(world.sends.length, 1);
     assert.equal(world.sends[0].parent, PARENT);
-    assert.ok(lastSend(world).includes(first));
+    assert.ok(parseState(await readFile(stateFile, "utf8")).origins.some((o) => o.prompt === first && o.launch));
     const again = id(), agent = { ...hookAgent, id: sibling };
     world.agents.set(sibling, { status: "idle", logs: [signed(again)] });
     await restored.turnStarted(agent);
@@ -1707,7 +1915,7 @@ try {
     assert.equal(parseState(await readFile(stateFile, "utf8")).children[CHILD], undefined);
     await tickAt(watch, world, T0 + 100);
     assert.equal(world.sends[0].text, "pending");
-    assert.ok(lastSend(world).includes(first));
+    assert.ok(parseState(await readFile(stateFile, "utf8")).origins.some((o) => o.prompt === first && o.launch));
     await watch.close();
     const replay = watcher(world, stateFile);
     for (const [prompt, launch] of [[origins[2].prompt, id()], [origins[3].prompt, origins[1].launch]]) {
@@ -1717,7 +1925,7 @@ try {
     }
     await tickAt(replay, world, T0 + 500);
     assert.equal(world.sends.length, 3);
-    assert.ok(lastSend(world).includes(origins[2].prompt));
+    assert.ok(parseState(await readFile(stateFile, "utf8")).origins.some((o) => o.prompt === origins[2].prompt && o.launch));
     await replay.close();
   }
   // Three signed prompts on one launch. The first parent retries, then a
@@ -1769,7 +1977,8 @@ try {
       assert.match(text, /Ended \(confirmed\)/);
       assert.match(text, /retry in a new thread/);
       assert.match(text, /reassign once/);
-      assert.ok(text.includes(prompts[parent === PARENT ? 0 : 2].id));
+      assert.ok(text.includes(marker(`abandoned:${launch}`)));
+      assert.ok(!text.includes(prompts[parent === PARENT ? 0 : 2].id));
       assert.ok(!text.includes(prompts[parent === PARENT ? 2 : 0].id));
       assert.ok(!text.includes(second) && !text.includes(PARENT) && !text.includes("private task"));
     }
@@ -1804,7 +2013,7 @@ try {
     assert.equal(world.sends.length, 1, scenario);
     assert.equal(world.sends[0].parent, PARENT);
     assert.match(lastSend(world), /Ended \(confirmed\)/);
-    assert.ok(lastSend(world).includes(prompt.id));
+    assert.match(lastSend(world), /show_worker_chat/);
   }
   // A settings mismatch can accompany a successful answer. It must also
   // leave a genuine refusal visible even when the advisory arrived last.

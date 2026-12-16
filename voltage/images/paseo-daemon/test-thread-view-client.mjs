@@ -1029,8 +1029,8 @@ test("registered handoff cards and pill share retry, revocation and late-read ha
   globalThis.threadViewAgents[read.parentId] = { provider: "buzz-threads", metadata: {
     "buzz-channels.channel": channel, "buzz-channels.thread": link(channel, read.root) } };
   const subscribe = () => () => {};
-  globalThis.goalPaseo = { agents: { ref: () => ({ subscribe, timeline: { subscribe, refetch: async () => ({
-    agent: { labels: { "paseo.parent-agent-id": read.parentId } }, entries: [], epoch: "a" }) } }) } };
+  globalThis.goalPaseo = { agents: { ref: (id) => ({ subscribe, timeline: { subscribe, refetch: async () => ({
+    agent: { id, labels: { "paseo.parent-agent-id": read.parentId } }, entries: [], epoch: "a" }) } }) } };
   const { begin, useRead } = goalReads(async (input) => {
     requests.push(input);
     if (answer instanceof Error) throw answer;
@@ -1206,8 +1206,8 @@ for (const synthetic of [false, true]) test(synthetic ? "shared activity refresh
   globalThis.threadViewAgents[parentId] = { provider: "buzz-threads", metadata: {
     "buzz-channels.channel": channel, "buzz-channels.thread": link(channel, root) } };
   const subscribe = () => () => {};
-  globalThis.goalPaseo = { agents: { ref: () => ({ subscribe, timeline: { subscribe, refetch: async () => ({
-    agent: { labels: { "paseo.parent-agent-id": parentId } }, entries: [], epoch: "a" }) } }) } };
+  globalThis.goalPaseo = { agents: { ref: (id) => ({ subscribe, timeline: { subscribe, refetch: async () => ({
+    agent: { id, labels: { "paseo.parent-agent-id": parentId } }, entries: [], epoch: "a" }) } }) } };
   const requests = [];
   const fetchRead = async (args) => {
     requests.push(args);

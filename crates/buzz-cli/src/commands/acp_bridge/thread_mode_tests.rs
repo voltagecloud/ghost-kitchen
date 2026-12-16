@@ -240,6 +240,30 @@ async fn thread_mode_joins_a_teammates_thread_and_waits_only_for_mentioned_agent
     let (done, _) = h.client.response(30).await;
     assert_eq!(done["result"]["stopReason"], "end_turn");
 
+    // A literal /fresh in a healthy session signs a reply to the
+    // existing root. Navigation can distinguish it from a new root.
+    h.client.send(prompt(78, &root_id, "/fresh ideas")).await;
+    let literal = recv(&mut h.submitted).await;
+    assert_eq!(literal.content, "/fresh ideas");
+    let (done, notes) = h.client.response(78).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
+    let signed = format!(
+        "buzz-thread:signed:{team}:{root_id}:{}",
+        literal.id.to_hex()
+    );
+    assert!(notes.iter().any(|note| {
+        let update = &note["params"]["update"];
+        update["toolCallId"] == signed && update["title"] == "Buzz prompt signed"
+    }));
+
+    // The earlier /sync already linked this root. Require another
+    // confirmation now, distinct from the prompt-specific turn-end link.
+    let confirmed = format!("buzz-thread:{root_id}");
+    assert!(notes.iter().any(|note| {
+        let update = &note["params"]["update"];
+        update["toolCallId"] == confirmed && update["title"] == "Buzz thread"
+    }));
+
     // Similar prefixes are ordinary channel replies, not local commands.
     h.client
         .send(prompt(34, &root_id, "/syncing is broken"))
