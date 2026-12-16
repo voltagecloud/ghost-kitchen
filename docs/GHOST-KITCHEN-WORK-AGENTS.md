@@ -1,46 +1,20 @@
 # Ghost Kitchen work agent handoff
 
-**Private source handoff · December 16, 2026**
+Use the public [voltagecloud/ghost-kitchen](https://github.com/voltagecloud/ghost-kitchen)
+repository on `main` for new work. The Order Up target and preferred CLI
+are both `ghost-kitchen`. Start with the [signed import](#start-from-the-signed-import)
+and follow the [contribution rules](../CONTRIBUTING.md#license) when porting work.
 
-Use [voltagecloud/ghost-kitchen](https://github.com/voltagecloud/ghost-kitchen)
-on `main` for new work. The Order Up target and preferred CLI are both
-`ghost-kitchen`. This handoff lives on a separate branch for sharing.
+## Check hosted access
 
-[GitHub CI passed](https://github.com/voltagecloud/ghost-kitchen/actions/runs/49897743900)
-on the merged revision. The optional live Order Up rehearsal was deferred.
-GitHub requires `CI Result` on a current branch. A passing isolated Order Up
-receipt has not been demonstrated. Keep the original and new repositories private.
-
-## Deployment scope
-
-Build from [the verified merge](https://github.com/voltagecloud/ghost-kitchen/commit/da7f8e79b6bfaa688587326a440be841849dcd6a)
-at `da7f8e79b6bfaa688587326a440be841849dcd6a`. The reviewed change in
-[PR #2](https://github.com/voltagecloud/ghost-kitchen/pull/2) adds package
-identity assertions. The application comes from the signed import.
-The SDK and worker changes in [PR #3](https://github.com/voltagecloud/ghost-kitchen/pull/3) and [PR #4](https://github.com/voltagecloud/ghost-kitchen/pull/4) are outside this revision.
-
-The repository move does not publish images or deploy a cluster. The operator
-can follow [remote agent setup](https://github.com/voltagecloud/ghost-kitchen/blob/da7f8e79b6bfaa688587326a440be841849dcd6a/voltage/remote-agents.md)
-to [build and pin images](https://github.com/voltagecloud/ghost-kitchen/blob/da7f8e79b6bfaa688587326a440be841849dcd6a/voltage/images/README.md).
-The [Helm chart](https://github.com/voltagecloud/ghost-kitchen/tree/da7f8e79b6bfaa688587326a440be841849dcd6a/deploy/charts/buzz)
-covers the relay. Verify a private thread using the
-[onboarding guide](https://github.com/voltagecloud/ghost-kitchen/blob/da7f8e79b6bfaa688587326a440be841849dcd6a/voltage/onboarding.md).
-
-The scheduled dependency check flagged `lru` 0.16.4 (RUSTSEC-2026-0253)
-and `tokio` 1.52.3 (RUSTSEC-2026-0386). Resolve the findings and rerun
-the dependency check before production use.
-
-## Check hosted Voltage access
-
-The builder registry is configured. Hosted Voltage permissions still need
-confirmation in each worker environment. Adding a workspace source does
-not grant GitHub access. Use a worker with its own authorized branch access.
+Adding a workspace source does not grant GitHub access. Use a worker with
+its own authorized branch access.
 Report missing access to the operator without sending credentials.
 
 Ask the operator to confirm the settings for each service in use.
 
 - **Controller reads.** The [GitHub App grant and
-  `GITHUB_READ_TOKEN_REPOSITORIES`](https://github.com/voltagecloud/ghost-kitchen/blob/da7f8e79b6bfaa688587326a440be841849dcd6a/voltage/images/paseo-daemon/order-up.md)
+  `GITHUB_READ_TOKEN_REPOSITORIES`](../voltage/images/paseo-daemon/order-up.md)
   both include `voltagecloud/ghost-kitchen`. Keep the reader read-only.
   Use the enrolled builder for verification status writes.
 - **Fleet visibility.** The source's `target_repositories` maps
@@ -64,16 +38,7 @@ test "$(git rev-list --max-parents=0 origin/main)" = 18336fd7cce1e141e0a3e66899e
 
 Stop if the clone or root check fails. GitHub verified the
 [signed import](https://github.com/voltagecloud/ghost-kitchen/commit/18336fd7cce1e141e0a3e66899e0f8a0135b15a1).
-The root stays fixed as `main` advances. For a reproducible deployment build,
-run the following in the clean clone. For development, branch from current
-`origin/main` instead.
-
-```sh
-revision=da7f8e79b6bfaa688587326a440be841849dcd6a
-git merge-base --is-ancestor "$revision" origin/main &&
-git switch --detach "$revision" &&
-test "$(git rev-parse HEAD^{tree})" = 47fd7e44d39e67c591f552d0fc174044e2b166df
-```
+The root stays fixed as `main` advances. Branch from current `origin/main`.
 
 Keep previous checkouts intact. Port only reviewed file changes. Leave old
 history, tags, artifacts, credentials and private deployment configuration
@@ -82,9 +47,8 @@ the `buzz-setup` plugin ID remain compatible. Keep existing identities.
 
 ## Submit one task per branch
 
-1. Read [AGENTS.md](https://github.com/voltagecloud/ghost-kitchen/blob/main/AGENTS.md),
-   [CONTRIBUTING.md](https://github.com/voltagecloud/ghost-kitchen/blob/main/CONTRIBUTING.md)
-   and the [Order Up workflow](https://github.com/voltagecloud/ghost-kitchen/blob/main/docs/order-up.md).
+1. Read [AGENTS.md](../AGENTS.md), [CONTRIBUTING.md](../CONTRIBUTING.md)
+   and the [Order Up workflow](order-up.md).
 2. Branch from current `origin/main`. Run targeted tests and `just ci` before
    pushing a signed commit. Open a draft PR against `main`.
 3. Obtain an independent review comment naming the reviewer and full commit
@@ -112,5 +76,11 @@ If the base branch advances before queueing, rebase and verify the new tree.
 Check which jobs ran. GitHub's `CI Result` accepts path-based skips, so
 report the local `just ci` outcome separately.
 
-This handoff authorizes no releases, deployments or access changes.
-Leave installed agents unchanged until the operator schedules the rollout.
+## Operator rollout
+
+Merging a PR does not publish images or deploy a cluster. Choose a reviewed
+revision, check its dependency scan and follow [remote agent setup](../voltage/remote-agents.md)
+to [build and pin images](../voltage/images/README.md). The
+[Helm chart](../deploy/charts/buzz/README.md) covers the relay. Verify a
+private thread using the [onboarding guide](../voltage/onboarding.md)
+before switching installed agents.

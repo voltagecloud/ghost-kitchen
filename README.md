@@ -73,6 +73,7 @@ Enabling one grants no access to the other.
 | Task | Guide |
 | --- | --- |
 | Understand the design | [Vision](VISION.md) · [Relay architecture](ARCHITECTURE.md) · [Remote agent specification](docs/remote-agents.md) |
+| Start work in a fresh checkout | [Worker handoff](docs/GHOST-KITCHEN-WORK-AGENTS.md) · [Order Up](docs/order-up.md) |
 | Script a workflow | [CLI](crates/buzz-cli/README.md) · [Protocol notes](docs/README.md) |
 | Change the code | [Contributing](CONTRIBUTING.md) · [Tests](TESTING.md) · [Database changes](docs/database.md) |
 | Report a problem privately | [Security policy](SECURITY.md) |
@@ -85,4 +86,15 @@ relay and tools that gave this project its start, and for sharing them
 as open source. Voltage now maintains Ghost Kitchen independently, with a
 focus on remote coding agents.
 
-Distributed under the [Apache License 2.0](LICENSE).
+## License
+
+You may use Voltage's original Ghost Kitchen code and documentation under
+either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE),
+at your choice (`MIT OR Apache-2.0`). The same choice applies to contributions
+submitted under [these dual-license terms](CONTRIBUTING.md#license).
+
+Code inherited from [Block’s Buzz](https://github.com/block/buzz) remains
+under Apache 2.0. Earlier contributions and third-party material retain
+their original terms. When distributing a combination, keep the applicable
+licenses and notices. For a file that combines Apache-only material with
+dual-licensed changes, you can use Apache 2.0 for the whole file.
