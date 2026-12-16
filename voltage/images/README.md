@@ -23,3 +23,23 @@ Push reviewed images to a registry you control. Record the resulting
 relay repository and digest to Helm and the agent reference to the manager's
 `provider_config.image`. Test a new session before retiring older images.
 Keep old digests available for rollback and checkpoint recovery.
+
+## CI validation and opt-in publishing
+
+[`.github/workflows/images.yml`](../../.github/workflows/images.yml) builds
+and contract-tests changed images natively on `linux/arm64` on pull requests
+with read-only permissions, no cloud credentials, and an empty skills context.
+
+Publishing requires a manual `workflow_dispatch` run on `main` with
+`publish=true` and the repository variable `GHOST_KITCHEN_STAGING_PUBLISH=true`.
+Operators supply cloud credentials and target repository names through
+repository secrets (`GHOST_KITCHEN_PUBLISH_ROLE`, `GHOST_KITCHEN_AWS_REGION`,
+`GHOST_KITCHEN_AGENT_REPO`, `GHOST_KITCHEN_PASEO_DAEMON_REPO`,
+`GHOST_KITCHEN_REAPER_REPO`, and `GHOST_KITCHEN_FLEET_REPO`), plus optional
+main-locked skills settings (`GHOST_KITCHEN_SKILLS_ENVIRONMENT` variable and
+environment secrets `GHOST_KITCHEN_SKILLS_OWNER`, `GHOST_KITCHEN_SKILLS_REPO`,
+`AGENT_IMAGE_APP_CLIENT_ID`, and `AGENT_IMAGE_APP_PRIVATE_KEY`). The publish
+job runs the full contract and packaged-tool test suite before assuming cloud
+credentials, writes immutable `gk-<sha>` tags, and deploys nothing. Keep
+`buzz_sandbox_reaper` off until shared-task attestation (`BUZZ_AUTH_TAG`),
+gateway adoption, and rollback are verified.

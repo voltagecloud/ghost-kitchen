@@ -1,0 +1,581 @@
+name: Ghost Kitchen images
+
+# Builds and contract-tests native linux/arm64 remote-agent images on pull
+# requests (read-only, no cloud credentials, empty skills context).
+#
+# Publishing is strictly opt-in: manual workflow_dispatch on refs/heads/main
+# with inputs.publish=true and repository variable GHOST_KITCHEN_STAGING_PUBLISH=true.
+# Operators supply cloud role, region, and target ECR repository names via
+# repository secrets so no private deployment settings live in this repository.
+# Publishing writes immutable gk-<commit> tags only and deploys nothing.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/images.yml
+      - voltage/images/image-inputs.py
+      - voltage/images/buzz-agent/**
+      - voltage/images/buzz-sandbox-reaper/**
+      - voltage/images/paseo-daemon/**
+      - voltage/images/order-up-fleet/**
+      - voltage/paseo-setup/**
+      - scripts/with-sccache.sh
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish selected images from main to private staging ECR (requires GHOST_KITCHEN_STAGING_PUBLISH=true)"
+        type: boolean
+        default: false
+      paseo_daemon_order_up:
+        description: "Build paseo-daemon with pinned Order Up"
+        type: boolean
+        default: true
+      buzz_agent:
+        description: "Build buzz-agent (worker and heavy gate)"
+        type: boolean
+        default: true
+      paseo_daemon:
+        description: "Build stock paseo-daemon (without Order Up)"
+        type: boolean
+        default: false
+      buzz_sandbox_reaper:
+        description: "Build buzz-sandbox-reaper (verify BUZZ_AUTH_TAG before staging promotion)"
+        type: boolean
+        default: false
+      order_up_fleet:
+        description: "Build order-up-fleet from the shared Order Up pin"
+        type: boolean
+        default: false
+      republish_skills:
+        description: "Append -skills-<sha> to buzz-agent tag to publish updated skills for the same commit"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ghost-kitchen-images-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+  PLATFORM: linux/arm64
+  SCCACHE_WEBDAV_RW_MODE: ${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}
+  IMAGE_BUILD_ARGS: |
+    CARGO_BUILD_JOBS=4
+
+jobs:
+  changes:
+    name: Select images
+    if: github.repository == 'voltagecloud/ghost-kitchen'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      any: ${{ steps.select.outputs.any }}
+      build: ${{ steps.select.outputs.build }}
+      agent: ${{ steps.select.outputs.agent }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Image input filters
+        id: inputs
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          {
+            echo 'filters<<EOF'
+            python3 voltage/images/image-inputs.py pr
+            echo 'workflow:'
+            echo "  - '.github/workflows/images.yml'"
+            echo 'fleet:'
+            echo "  - 'voltage/images/order-up-fleet/**'"
+            echo "  - 'voltage/images/paseo-daemon/order-up-source.env'"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          token: ${{ github.token }}
+          filters: ${{ steps.inputs.outputs.filters }}
+      - name: Build image matrix
+        id: select
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+          WORKFLOW_CHANGED: ${{ steps.filter.outputs.workflow }}
+          AGENT_CHANGED: ${{ steps.filter.outputs.agent }}
+          REAPER_CHANGED: ${{ steps.filter.outputs.reaper }}
+          PASEO_CHANGED: ${{ steps.filter.outputs.paseo_daemon }}
+          FLEET_CHANGED: ${{ steps.filter.outputs.fleet }}
+          IN_PASEO: ${{ inputs.paseo_daemon }}
+          IN_PASEO_OU: ${{ inputs.paseo_daemon_order_up }}
+          IN_AGENT: ${{ inputs.buzz_agent }}
+          IN_REAPER: ${{ inputs.buzz_sandbox_reaper }}
+          IN_FLEET: ${{ inputs.order_up_fleet }}
+        run: |
+          set -euo pipefail
+          selected=()
+          if [ "$IS_PR" = true ]; then
+            if [ "$WORKFLOW_CHANGED" = true ]; then
+              selected=(paseo-daemon-order-up buzz-agent buzz-sandbox-reaper order-up-fleet)
+            else
+              if [ "$AGENT_CHANGED" = true ]; then selected+=(buzz-agent); fi
+              if [ "$REAPER_CHANGED" = true ]; then selected+=(buzz-sandbox-reaper); fi
+              if [ "$PASEO_CHANGED" = true ]; then selected+=(paseo-daemon paseo-daemon-order-up); fi
+              if [ "$FLEET_CHANGED" = true ]; then selected+=(order-up-fleet); fi
+            fi
+          else
+            if [ "$IN_PASEO" = true ]; then selected+=(paseo-daemon); fi
+            if [ "$IN_PASEO_OU" = true ]; then selected+=(paseo-daemon-order-up); fi
+            if [ "$IN_AGENT" = true ]; then selected+=(buzz-agent); fi
+            if [ "$IN_REAPER" = true ]; then selected+=(buzz-sandbox-reaper); fi
+            if [ "$IN_FLEET" = true ]; then selected+=(order-up-fleet); fi
+            if [ "${#selected[@]}" -eq 0 ]; then
+              echo "::error::Select at least one image"
+              exit 1
+            fi
+          fi
+          images=$(jq -cn '{
+            "paseo-daemon": {"file": "voltage/images/paseo-daemon/Dockerfile"},
+            "paseo-daemon-order-up": {"file": "voltage/images/paseo-daemon/Dockerfile"},
+            "buzz-agent": {"file": "voltage/images/buzz-agent/Dockerfile"},
+            "buzz-sandbox-reaper": {"file": "voltage/images/buzz-sandbox-reaper/Dockerfile"},
+            "order-up-fleet": {"file": "voltage/images/order-up-fleet/Dockerfile"}
+          }')
+          build=$(jq -cn --argjson images "$images" \
+            '{include: [$ARGS.positional[] as $image | {image: $image} + $images[$image]]}' \
+            --args "${selected[@]}")
+          {
+            echo "any=$([ "${#selected[@]}" -gt 0 ] && echo true || echo false)"
+            echo "agent=$([[ " ${selected[*]} " == *" buzz-agent "* ]] && echo true || echo false)"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+          echo "Selected images: ${selected[*]:-none}"
+
+  lint:
+    name: Lint Dockerfiles
+    needs: changes
+    if: needs.changes.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Hadolint buzz-agent
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/buzz-agent/Dockerfile
+          failure-threshold: error
+      - name: Hadolint buzz-sandbox-reaper
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/buzz-sandbox-reaper/Dockerfile
+          failure-threshold: error
+      - name: Hadolint paseo-daemon
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/paseo-daemon/Dockerfile
+          failure-threshold: error
+      - name: Hadolint order-up-fleet
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/order-up-fleet/Dockerfile
+          failure-threshold: error
+      - name: BuildKit checks
+        run: |
+          set -euo pipefail
+          sh voltage/images/buzz-agent/select-skills.sh --none "$RUNNER_TEMP/engineering-skills"
+          for file in voltage/images/buzz-agent/Dockerfile voltage/images/buzz-sandbox-reaper/Dockerfile voltage/images/paseo-daemon/Dockerfile voltage/images/order-up-fleet/Dockerfile; do
+            echo "==> $file"
+            docker buildx build --check \
+              --build-context engineering-skills="$RUNNER_TEMP/engineering-skills" \
+              -f "$file" .
+          done
+
+  # Pull requests and non-publishing dispatches: native ARM64 build + contract tests only.
+  build:
+    name: Build ${{ matrix.image }}
+    needs: [changes, lint]
+    if: >-
+      needs.changes.outputs.any == 'true' && (
+        github.event_name == 'pull_request' ||
+        github.ref != 'refs/heads/main' ||
+        !inputs.publish ||
+        vars.GHOST_KITCHEN_STAGING_PUBLISH != 'true'
+      )
+    runs-on: ${{ vars.GHOST_KITCHEN_IMAGE_RUNNER || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.build) }}
+    env:
+      IMAGE: gk-${{ matrix.image }}:ci
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        with:
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 2
+      - name: Verify native arm64 runner
+        run: test "$(uname -m)" = "aarch64"
+      - name: Empty skills context
+        run: sh voltage/images/buzz-agent/select-skills.sh --none "$RUNNER_TEMP/engineering-skills"
+      - &install_sccache
+        name: Install sccache
+        id: install_sccache
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+          disable_annotations: 'true'
+      - &compiler_cache
+        name: Compiler cache for image builds
+        env:
+          INSTALLED: ${{ steps.install_sccache.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sccache"
+          : > "$RUNNER_TEMP/sccache.env"
+          if [ "$INSTALLED" = true ] && [ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" ]; then
+            install -m 0755 "$(command -v sccache)" "$RUNNER_TEMP/sccache/sccache"
+            env | grep '^SCCACHE_' > "$RUNNER_TEMP/sccache.env"
+          else
+            echo '::notice::Shared compiler cache unavailable; images compile without it'
+          fi
+      - &order_up_pin
+        name: Validate the Order Up source pin
+        id: order_up
+        if: matrix.image == 'paseo-daemon-order-up' || matrix.image == 'order-up-fleet'
+        run: |
+          set -euo pipefail
+          mapfile -t pin < voltage/images/paseo-daemon/order-up-source.env
+          [[ ${#pin[@]} == 3 && ${pin[0]} == ORDER_UP_REQUIRED=1 ]]
+          [[ ${pin[1]} =~ ^ORDER_UP_TARBALL_URL=https://codeload[.]github[.]com/tee8z/order-up/tar[.]gz/([0-9a-f]{40})$ ]]
+          revision=${BASH_REMATCH[1]}
+          [[ ${pin[2]} =~ ^ORDER_UP_TARBALL_SHA256=([0-9a-f]{64})$ ]]
+          {
+            echo "revision=$revision"
+            echo "sha256=${BASH_REMATCH[1]}"
+            echo 'args<<EOF'
+            printf '%s\n' "${pin[@]}"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+      - name: Build
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          platforms: ${{ env.PLATFORM }}
+          build-args: |
+            ${{ env.IMAGE_BUILD_ARGS }}
+            ${{ matrix.image == 'paseo-daemon-order-up' && steps.order_up.outputs.args || '' }}
+          build-contexts: |
+            engineering-skills=${{ runner.temp }}/engineering-skills
+            sccache=${{ runner.temp }}/sccache
+          secret-files: &cache_secret ${{ matrix.image != 'paseo-daemon-order-up' && matrix.image != 'order-up-fleet' && format('sccache_env={0}/sccache.env', runner.temp) || '' }}
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}
+      - &verify_arch
+        name: Verify linux/arm64 architecture
+        run: |
+          set -euo pipefail
+          arch=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")
+          test "$arch" = "linux/arm64"
+      - &reaper_smoke
+        name: Reaper smoke test
+        if: matrix.image == 'buzz-sandbox-reaper'
+        run: |
+          set -euo pipefail
+          docker run --rm --network none "$IMAGE" --help
+          docker run --rm --network none "$IMAGE" reconcile --help
+          docker run --rm --network none "$IMAGE" serve --help | grep -- '--mention-launch'
+      - &daemon_smoke
+        name: Paseo daemon contract test
+        if: matrix.image == 'paseo-daemon' || matrix.image == 'paseo-daemon-order-up'
+        env:
+          EXPECT_ORDER_UP: ${{ matrix.image == 'paseo-daemon-order-up' && '1' || '0' }}
+        run: bash voltage/images/paseo-daemon/test-image.sh "$IMAGE"
+      - &fleet_smoke
+        name: Order Up Fleet contract test
+        if: matrix.image == 'order-up-fleet'
+        run: bash voltage/images/order-up-fleet/test-image.sh "$IMAGE"
+      - &agent_contract_tests
+        name: Agent image contract tests
+        if: matrix.image == 'buzz-agent'
+        env:
+          REQUIRE_SKILLS: ${{ env.SKILLS_ENABLED == 'true' && '1' || '0' }}
+        run: |
+          bash voltage/images/buzz-agent/test-image.sh "$IMAGE"
+          bash voltage/images/buzz-agent/test-harness.sh "$IMAGE"
+          bash voltage/images/buzz-agent/test-walkthrough.sh "$IMAGE"
+      - &agent_tool_tests
+        name: Agent packaged tool tests
+        if: matrix.image == 'buzz-agent'
+        working-directory: voltage/images/buzz-agent
+        env:
+          REQUIRE_SKILLS: ${{ env.SKILLS_ENABLED == 'true' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          python3 -O test-native-agent.py "$IMAGE"
+          for test in policy accounts deny-only gitleaks checkpoint checkpoint-shallow checkpoint-storage restore gate worker cache subagent-tls; do
+            echo "==> test-$test.py"
+            python3 "test-$test.py" "$IMAGE"
+          done
+          python3 test-codex-login.py "$IMAGE"
+          python3 -O test-profile.py "$IMAGE"
+          python3 test-cluster.py "$IMAGE"
+          python3 test-environment.py "$IMAGE"
+          python3 test-skills.py "$IMAGE"
+
+  # Optional main-only skills resolution when operator configures a main-locked skills environment.
+  skills:
+    name: Resolve agent skills
+    needs: changes
+    if: >-
+      needs.changes.outputs.agent == 'true' &&
+      github.repository == 'voltagecloud/ghost-kitchen' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish &&
+      vars.GHOST_KITCHEN_STAGING_PUBLISH == 'true' &&
+      vars.GHOST_KITCHEN_SKILLS_ENVIRONMENT != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ vars.GHOST_KITCHEN_SKILLS_ENVIRONMENT }}
+    outputs:
+      revision: ${{ steps.resolve.outputs.revision }}
+    steps:
+      - name: Skills token
+        id: token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.AGENT_IMAGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AGENT_IMAGE_APP_PRIVATE_KEY }}
+          owner: ${{ secrets.GHOST_KITCHEN_SKILLS_OWNER }}
+          repositories: ${{ secrets.GHOST_KITCHEN_SKILLS_REPO }}
+          permission-contents: read
+      - name: Resolve skills commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          OWNER: ${{ secrets.GHOST_KITCHEN_SKILLS_OWNER }}
+          REPO: ${{ secrets.GHOST_KITCHEN_SKILLS_REPO }}
+          REF: ${{ vars.GHOST_KITCHEN_SKILLS_REF || 'master' }}
+        run: |
+          set -euo pipefail
+          test -n "$OWNER"
+          test -n "$REPO"
+          revision=$(gh api "repos/${OWNER}/${REPO}/commits/${REF}" --jq .sha)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "Resolved skills revision: $revision"
+
+  # Main-only opt-in publishing: build and contract-test BEFORE assuming AWS credentials.
+  publish:
+    name: Publish ${{ matrix.image }}
+    needs: [changes, lint, skills]
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      needs.lint.result == 'success' &&
+      needs.skills.result != 'cancelled' &&
+      needs.changes.outputs.any == 'true' &&
+      github.repository == 'voltagecloud/ghost-kitchen' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish &&
+      vars.GHOST_KITCHEN_STAGING_PUBLISH == 'true'
+    runs-on: ${{ vars.GHOST_KITCHEN_IMAGE_RUNNER || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 120
+    environment: ${{ matrix.image == 'buzz-agent' && vars.GHOST_KITCHEN_SKILLS_ENVIRONMENT || '' }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.build) }}
+    env:
+      IMAGE: gk-${{ matrix.image }}:ci
+      MATRIX_IMAGE: ${{ matrix.image }}
+      SKILLS_ENABLED: ${{ matrix.image == 'buzz-agent' && vars.GHOST_KITCHEN_SKILLS_ENVIRONMENT != '' }}
+      TAG: ${{ matrix.image == 'paseo-daemon-order-up' && format('gk-{0}-order-up', github.sha) || matrix.image == 'buzz-agent' && inputs.republish_skills && vars.GHOST_KITCHEN_SKILLS_ENVIRONMENT != '' && format('gk-{0}-skills-{1}', github.sha, needs.skills.outputs.revision) || format('gk-{0}', github.sha) }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        with:
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 2
+      - name: Verify native arm64 runner, target repository secret, and republish_skills
+        env:
+          REPO_PASEO_DAEMON: ${{ secrets.GHOST_KITCHEN_PASEO_DAEMON_REPO }}
+          REPO_AGENT: ${{ secrets.GHOST_KITCHEN_AGENT_REPO }}
+          REPO_REAPER: ${{ secrets.GHOST_KITCHEN_REAPER_REPO }}
+          REPO_FLEET: ${{ secrets.GHOST_KITCHEN_FLEET_REPO }}
+          REPUBLISH_SKILLS: ${{ inputs.republish_skills }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "aarch64"
+          if [ "$MATRIX_IMAGE" = "buzz-agent" ] && [ "$REPUBLISH_SKILLS" = true ] && [ "$SKILLS_ENABLED" != true ]; then
+            echo "::error::republish_skills requires GHOST_KITCHEN_SKILLS_ENVIRONMENT to be configured"
+            exit 1
+          fi
+          case "$MATRIX_IMAGE" in
+            paseo-daemon|paseo-daemon-order-up) test -n "$REPO_PASEO_DAEMON" ;;
+            buzz-agent) test -n "$REPO_AGENT" ;;
+            buzz-sandbox-reaper) test -n "$REPO_REAPER" ;;
+            order-up-fleet) test -n "$REPO_FLEET" ;;
+            *) echo "::error::Unknown image $MATRIX_IMAGE"; exit 1 ;;
+          esac
+      - name: Require resolved skills revision when enabled
+        if: env.SKILLS_ENABLED == 'true'
+        env:
+          REVISION: ${{ needs.skills.outputs.revision }}
+          SKILLS_RESULT: ${{ needs.skills.result }}
+        run: |
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::skills revision was not resolved (skills job: $SKILLS_RESULT)"; exit 1; }
+      - name: Skills token
+        id: skills-token
+        if: env.SKILLS_ENABLED == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.AGENT_IMAGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AGENT_IMAGE_APP_PRIVATE_KEY }}
+          owner: ${{ secrets.GHOST_KITCHEN_SKILLS_OWNER }}
+          repositories: ${{ secrets.GHOST_KITCHEN_SKILLS_REPO }}
+          permission-contents: read
+      - name: Check out skills
+        if: env.SKILLS_ENABLED == 'true'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: ${{ secrets.GHOST_KITCHEN_SKILLS_OWNER }}/${{ secrets.GHOST_KITCHEN_SKILLS_REPO }}
+          ref: ${{ needs.skills.outputs.revision }}
+          token: ${{ steps.skills-token.outputs.token }}
+          path: .engineering-skills
+          persist-credentials: false
+      - name: Select skills
+        id: skills
+        env:
+          EXPECTED: ${{ needs.skills.outputs.revision }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/engineering-skills"
+          if [ "$SKILLS_ENABLED" = true ]; then
+            sh voltage/images/buzz-agent/select-skills.sh .engineering-skills "$out"
+            rm -rf .engineering-skills
+            [ "$(cat "$out/REVISION")" = "$EXPECTED" ]
+          else
+            sh voltage/images/buzz-agent/select-skills.sh --none "$out"
+          fi
+          echo "revision=$(cat "$out/REVISION")" >> "$GITHUB_OUTPUT"
+      - *install_sccache
+      - *compiler_cache
+      - *order_up_pin
+      # Build and contract-test before assuming cloud credentials.
+      - name: Build
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          platforms: ${{ env.PLATFORM }}
+          build-args: |
+            ${{ env.IMAGE_BUILD_ARGS }}
+            ${{ matrix.image == 'paseo-daemon-order-up' && steps.order_up.outputs.args || '' }}
+          build-contexts: |
+            engineering-skills=${{ runner.temp }}/engineering-skills
+            sccache=${{ runner.temp }}/sccache
+          secret-files: *cache_secret
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            cloud.ghost-kitchen.skills.revision=${{ steps.skills.outputs.revision }}
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}
+      - *verify_arch
+      - *reaper_smoke
+      - *daemon_smoke
+      - *fleet_smoke
+      - *agent_contract_tests
+      - *agent_tool_tests
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.GHOST_KITCHEN_PUBLISH_ROLE }}
+          aws-region: ${{ secrets.GHOST_KITCHEN_AWS_REGION }}
+          mask-aws-account-id: true
+      - uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+        id: login
+      - name: Publish tested image under immutable commit tag
+        id: publish_image
+        env:
+          REGISTRY: ${{ steps.login.outputs.registry }}
+          REPO_PASEO_DAEMON: ${{ secrets.GHOST_KITCHEN_PASEO_DAEMON_REPO }}
+          REPO_AGENT: ${{ secrets.GHOST_KITCHEN_AGENT_REPO }}
+          REPO_REAPER: ${{ secrets.GHOST_KITCHEN_REAPER_REPO }}
+          REPO_FLEET: ${{ secrets.GHOST_KITCHEN_FLEET_REPO }}
+        run: |
+          set -euo pipefail
+          case "$MATRIX_IMAGE" in
+            paseo-daemon|paseo-daemon-order-up) repo="$REPO_PASEO_DAEMON" ;;
+            buzz-agent) repo="$REPO_AGENT" ;;
+            buzz-sandbox-reaper) repo="$REPO_REAPER" ;;
+            order-up-fleet) repo="$REPO_FLEET" ;;
+            *) echo "::error::Unknown image $MATRIX_IMAGE"; exit 1 ;;
+          esac
+          test -n "$repo"
+          if digest=$(aws ecr describe-images --repository-name "$repo" \
+              --image-ids imageTag="$TAG" --query 'imageDetails[0].imageDigest' \
+              --output text 2>/tmp/describe-error); then
+            echo "::warning::Tag $TAG already exists ($digest); not replaced"
+            result="Tag already existed; kept the existing image"
+          elif grep -q ImageNotFoundException /tmp/describe-error; then
+            target="$REGISTRY/$repo:$TAG"
+            docker tag "$IMAGE" "$target"
+            docker push "$target"
+            digest=$(aws ecr describe-images --repository-name "$repo" \
+              --image-ids imageTag="$TAG" --query 'imageDetails[0].imageDigest' \
+              --output text)
+            result="Published"
+          else
+            cat /tmp/describe-error >&2
+            exit 1
+          fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          {
+            echo "digest=$digest"
+            echo "result=$result"
+          } >> "$GITHUB_OUTPUT"
+      - name: Summary
+        env:
+          NAME: ${{ matrix.image }}
+          DIGEST: ${{ steps.publish_image.outputs.digest }}
+          RESULT: ${{ steps.publish_image.outputs.result }}
+          ORDER_UP_REVISION: ${{ steps.order_up.outputs.revision }}
+          ORDER_UP_SHA256: ${{ steps.order_up.outputs.sha256 }}
+        run: |
+          {
+            echo "### $NAME"
+            echo "$RESULT."
+            echo '```'
+            echo "Commit $GITHUB_SHA"
+            if [ -n "$ORDER_UP_REVISION" ]; then
+              echo "OrderUp revision $ORDER_UP_REVISION"
+              echo "Archive SHA256 $ORDER_UP_SHA256"
+            fi
+            echo "Tag $TAG"
+            echo "Digest $DIGEST"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$NAME $TAG $DIGEST"
