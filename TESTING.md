@@ -21,6 +21,11 @@ cargo test -p buzz-test-client -- --ignored
 Run these from the repository root. GitHub Actions and Order Up use the same
 scripts for test selection. The runner supplies tools, caches and services.
 
+The file-size tests in `scripts/ci/repo.sh` need Git with SSH signing support
+and `ssh-keygen` from OpenSSH. They generate a temporary identity outside the
+fixture repositories and verify a signed commit locally. They need no personal
+key, SSH agent or network access.
+
 | Command | Requirements and scope |
 | --- | --- |
 | `bash scripts/ci/repo.sh` | Node, Python 3 and a Git checkout with a comparison base. Runs helper tests and the file-size policy. |
