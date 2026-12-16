@@ -53,24 +53,30 @@ existing installations on their trusted bundle until a release is available.
    with a matching controller revision and a read-only mirror of the new repo.
    Omit the forge-only job setting in that mode. Rebuild the verifier when
    its lockfiles, manifests or other seed inputs change.
-4. Run a same-repository draft PR through the isolated verifier before requiring
-   its status. Use a change that selects a stage, such as a CLI test. Substitute
-   the actual PR number below.
+4. Run a same-repository draft PR through the isolated verifier. For example,
+   a change under `voltage/paseo-setup/` selects the `paseo-setup` packaging
+   tests. Keep the test runner and policy unchanged. The verifier blocks
+   ordinary PRs that edit protected paths such as `scripts/` or `.order-up.toml`.
+   Fetch the current base, check out the draft head and use its PR number.
 
 ```sh
 repo=voltagecloud/ghost-kitchen
 pr=123
 order-up-pr plan --base origin/main --rev HEAD --tier verification
 order-up-pr verify "$pr" --repo "$repo"
-order-up-pr receipts "$pr" --repo "$repo"
+order-up-pr receipts "$pr" --repo "$repo" --tree "$(git rev-parse 'HEAD^{tree}')"
 order-up-pr status "$pr" --repo "$repo"
 ```
 
-Match the receipt to the proposed tree and check the status on the latest
-commit. Confirm that a failing test blocks verification. Only then add
-`order-up/verification` to branch protection. Keep existing checks until
-their replacements cover the same cases. Queue only a reviewed, ready PR.
-If verification fails, leave the PR open and keep the existing checks in force.
+Verification runs asynchronously. Check that the receipt covers the expected
+stage and that GitHub reports `order-up/verification` on the latest commit.
+A docs-only receipt can skip every stage. Use a separate draft
+to confirm that a failing test blocks verification. Check the failure reason
+and close that draft without merging it.
+
+Before requiring the status on every PR, confirm how maintainers will land
+reviewed changes to protected paths. Keep existing checks until their
+replacements cover the same cases. Queue only a reviewed, ready PR.
 
 ## What runs where
 

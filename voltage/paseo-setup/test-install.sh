@@ -187,19 +187,43 @@ grep -q 'invalid manager public key' "$root/out" || die "an invalid manager key 
 ok "an invalid manager key is rejected"
 
 mkdir "$root/bin"
+unset BUZZ_SETUP_REPO
 cat > "$root/bin/gh" <<'STUB'
 #!/usr/bin/env bash
+record_repo() {
+  local action="$2"
+  while [ "$#" -gt 0 ] && [ "$1" != -R ]; do shift; done
+  printf '%s %s\n' "$action" "${2:-missing}" >> "$STUB_STATE/repos"
+}
 case "$1 $2" in
   "auth status") exit 0 ;;
-  "release list") printf '%s\n' buzz-cli-new buzz-cli-old ;;
+  "release list")
+    record_repo "$@"
+    printf '%s\n' buzz-cli-new buzz-cli-old ;;
   "release view")
-    if [ "$3" = buzz-cli-new ]; then exit 1; fi
-    touch "$STUB_STATE/used-older-release" ;;
+    record_repo "$@"
+    if [ "$3" != buzz-cli-new ]; then touch "$STUB_STATE/used-older-release"; fi
+    if [ -e "$STUB_STATE/view-error" ]; then exit 1; fi
+    printf 'buzz-setup-%s.tar.gz\n' linux-x86_64 linux-aarch64 macos-arm64 ;;
+  "release download")
+    record_repo "$@"
+    exit 1 ;; # Stop before any installation.
   *) exit 64 ;;
 esac
 STUB
 chmod +x "$root/bin/gh"
 export PATH="$root/bin:$PATH"
+check_release_repo() {
+  : > "$STUB_STATE/repos"
+  if run; then die "the stub download must stop the install"; fi
+  [ "$(cat "$STUB_STATE/repos")" = "$(printf '%s %s\n' list "$1" view "$1" download "$1")" ] \
+    || die "all release requests must use $1"
+}
+check_release_repo voltagecloud/ghost-kitchen
+BUZZ_SETUP_REPO=example/mirror check_release_repo example/mirror
+ok "release discovery and download use Ghost Kitchen or the configured mirror"
+
+touch "$STUB_STATE/view-error"
 if run; then die "a release API error stops the install"; fi
 grep -q 'could not inspect release buzz-cli-new' "$root/out" || die "the release API error is reported"
 [ ! -e "$STUB_STATE/used-older-release" ] || die "the installer does not select an older release after an API error"
