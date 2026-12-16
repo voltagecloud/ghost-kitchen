@@ -1,0 +1,114 @@
+# Build outputs
+target/
+**/target/
+desktop/src-tauri/target/
+
+# Native non-relay UI builds (not part of the public image)
+desktop/
+mobile/
+
+# Node artifacts (built inside the image; host outputs would invalidate cache)
+node_modules/
+**/node_modules/
+web/dist/
+
+# VCS, IDE, scratch
+.git/
+.github/
+.gitignore
+.gitattributes
+.vscode/
+.idea/
+.scratch/
+
+# Local environment / secrets — never want these in the build context
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# CI artifacts and tooling that the image doesn't need
+.cache/
+coverage/
+dist/
+playwright-report/
+test-results/
+bin/
+sidecars/
+
+# Docs the image doesn't ship. Markdown files
+# inside crates (Cargo.toml `readme = ...`) likewise need to be present to
+# avoid manifest warnings; the savings from excluding them are negligible.
+docs/
+
+# Old Dockerfile noise (this Dockerfile is THE source of truth now)
+docker-compose.yml
+docker-compose.*.yml
+prometheus.yml
+
+# --- Voltage agent images ---------------------------------------------------
+# The lines above copy the root .dockerignore. The lines below also exclude
+# what `cargo build --locked` does not read. Keep the workspace manifest and
+# lockfile, .cargo/, rust-toolchain.toml, every root workspace member (crates/,
+# examples/), and scripts/ and test-fixtures/, which crates include at
+# compile time.
+web/
+apps/
+admin-web/
+benchmarks/
+deploy/
+migrations/
+perf/
+PLANS/
+patches/
+schema/
+script/
+.agents/
+.claude/
+.codex/
+.config/
+.goose/
+.hermit/
+.intersect/
+.release/
+**/__pycache__/
+voltage/
+# This image also packages the files below. The other files in
+# voltage/images/buzz-agent (tests, docs, examples) stay out of the context.
+!voltage/images/buzz-agent/package.json
+!voltage/images/buzz-agent/package-lock.json
+!voltage/images/buzz-agent/entrypoint.sh
+!voltage/images/buzz-agent/account.py
+!voltage/images/buzz-agent/profile.py
+!voltage/images/buzz-agent/tool-isolation.py
+!voltage/images/buzz-agent/buzz_gemini.py
+!voltage/images/buzz-agent/claude-signin.py
+!voltage/images/buzz-agent/claude-managed-settings.json
+!voltage/images/buzz-agent/cache.py
+!voltage/images/buzz-agent/checkpoint.py
+!voltage/images/buzz-agent/review.py
+!voltage/images/buzz-agent/checkpoint-gitleaks.toml
+!voltage/images/buzz-agent/gh.sh
+!voltage/images/buzz-agent/via.sh
+!voltage/images/buzz-agent/op.sh
+!voltage/images/buzz-agent/heavy.py
+!voltage/images/buzz-agent/heavy-bin/
+!voltage/images/buzz-agent/worker.py
+!voltage/images/buzz-agent/subagent.py
+!voltage/images/buzz-agent/buzz_job.py
+!voltage/images/buzz-agent/subagents.md
+!voltage/images/buzz-agent/cluster.md
+!voltage/images/buzz-agent/environment.md
+!voltage/images/buzz-agent/remote-base.md
+!voltage/images/buzz-agent/silverbullet.py
+!voltage/images/buzz-agent/install-agy.sh
+
+
+!crates/buzz-cli/src/bin/
+!crates/buzz-cli/src/bin/buzz-read-proof.rs

@@ -1,0 +1,39 @@
+model_reasoning_effort = "medium"
+# Only diagnostics use the optional memory volume. Sessions stay in CODEX_HOME.
+log_dir = "/home/paseo/.codex-logs/private"
+# Bound repeated history in long coordination sessions.
+model_auto_compact_token_limit = 131072
+
+# Shell processes receive no credentials. Authenticated operations use the
+# scoped MCP bridge.
+[shell_environment_policy]
+inherit = "all"
+ignore_default_excludes = true
+include_only = [
+  "HOME", "PATH", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "USER",
+]
+
+[features]
+shell_snapshot = false
+
+[mcp_servers.buzz]
+command = "/usr/local/bin/node"
+args = ["/usr/local/lib/paseo-buzz/tools.mjs"]
+env_vars = ["BUZZ_RELAY_URL", "BUZZ_PRIVATE_KEY", "BUZZ_PASEO_OWNER", "BUZZ_AUTH_TAG", "GITHUB_READ_TOKEN", "GITHUB_READ_TOKEN_REPOSITORIES", "ORDER_UP_SERVER_API", "ORDER_UP_API_TOKEN"]
+default_tools_approval_mode = "approve"
+
+# Keep the hosted engineering assistant's skill catalog focused.
+[skills]
+config = [
+  { name = "pages:maintain-space", enabled = false },
+  { name = "pages:manage-schedules", enabled = false },
+  { name = "pages:organize-space", enabled = false },
+  { name = "pages:page-comments", enabled = false },
+  { name = "pages:write-page", enabled = false },
+  { name = "sites:sites", enabled = false },
+  { name = "sites:sites-remix", enabled = false },
+  { name = "visualize:visualize", enabled = false },
+  { name = "work-pets:create-pet", enabled = false },
+  { name = "work-pets:pets", enabled = false },
+  { name = "work-pets:update-pet", enabled = false },
+]

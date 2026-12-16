@@ -1,0 +1,123 @@
+[package]
+name = "buzz-cli"
+default-run = "ghost-kitchen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ghost Kitchen CLI for remote coding agents"
+
+[lib]
+name = "buzz_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ghost-kitchen"
+path = "src/main.rs"
+
+[[bin]]
+name = "buzz"
+path = "src/bin/buzz.rs"
+
+[dependencies]
+# Cross-process inbox writer lock, compatible with the workspace MSRV.
+fs2 = "0.4.3"
+# CLI argument parsing — derive macros + env var support (BUZZ_API_TOKEN auto-wired)
+clap = { version = "4", features = ["derive", "env"] }
+
+# HTTP client — async REST calls to the relay
+reqwest = { workspace = true, features = ["json"] }
+
+# Async runtime — tokio macros + multi-thread for reqwest; io-std for acp-bridge stdio
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-std"] }
+
+# Serialization — JSON body building and response passthrough
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = "1.0"
+regex = "1"
+
+# Structured error types with exit code mapping
+thiserror = { workspace = true }
+
+# Nostr event signing — used in `buzz auth`, auto-mint, and signed event writes
+nostr = { workspace = true, features = ["nip59"] }
+
+# UUID parsing for validate_uuid + event building
+uuid = { workspace = true }
+
+# RFC3339 observer timestamps for owner-reviewed agent draft requests
+chrono = { workspace = true }
+
+# Terminal QR code for `paseo pairing`
+qrcode = { version = "0.14", default-features = false }
+
+# Typed event builders for all write operations
+buzz-sdk = { workspace = true }
+buzz-core = { workspace = true }
+buzz-session-control = { path = "../buzz-session-control" }
+zeroize = { workspace = true }
+
+# Base64 encoding — NIP-98 event serialization for Authorization header
+base64 = "0.22"
+
+# SHA-256 — NIP-98 payload hash tag, Blossom file hash, mem patch base-hash
+sha2 = "0.11"
+
+# Unified-diff parser and strict applier — `mem patch`
+diffy = "0.5"
+
+# Hex encoding — SHA-256 hash output for Blossom uploads
+hex = { workspace = true }
+
+# Byte buffers returned by authenticated media downloads
+bytes = "1"
+
+# MIME type detection via magic bytes — file upload validation
+infer = "0.19"
+
+# PNG attachment preparation and integrity checks
+png = "0.18"
+crc32fast = "1"
+
+# URL parsing — extract server domain for Blossom auth tag
+url = { workspace = true }
+
+# Persona pack parsing, validation, and resolution
+buzz-persona = { path = "../buzz-persona" }
+
+# Platform app-data dir resolution — locates the desktop app's
+# channel-templates.json store for `channels create --template`
+dirs = "6"
+
+# WebSocket client — ephemeral event publish (kind:20001 is WS-only on the relay)
+buzz-ws-client = { path = "../buzz-ws-client" }
+
+# Explicit rustls dep with ring provider — required to install the process-level
+# CryptoProvider at startup. Without this the standalone `buzz` binary panics when
+# a multi-package release build (buzz-acp + buzz-dev-mcp + buzz-cli in one cargo
+# invocation) unifies both ring and aws-lc-rs features, leaving rustls unable to
+# auto-select a provider. See crates/buzz-acp/Cargo.toml for the same dependency.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+# Random number generation — full jitter for exponential backoff in with_retry
+rand = { workspace = true }
+
+# `buzz paseo setup`: hidden credential prompts, a private directory for
+# the new signing key, and the pairing QR code
+ssh-key = { version = "=0.7.0-rc.13", default-features = false, features = ["std", "ed25519"] }
+rpassword = "7"
+tempfile = "3"
+
+# Process-group kill for acp-bridge's background `paseo-code view` runs
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["signal"] }
+
+[dev-dependencies]
+futures-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
+# Minimal HTTP test server for retry/policy integration tests
+axum = { workspace = true }
+# `test-util` enables paused-time control for deterministic timeout tests
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

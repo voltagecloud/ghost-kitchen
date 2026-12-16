@@ -1,0 +1,44 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "minimumReleaseAge": "3 days",
+  "minimumReleaseAgeBehaviour": "timestamp-required",
+  "internalChecksFilter": "strict",
+  "prCreation": "immediate",
+  "automerge": true,
+  "rebaseWhen": "conflicted",
+  "recreateWhen": "always",
+  "separateMinorPatch": true,
+  "postUpdateOptions": ["cargo:updateLockfile"],
+  "packageRules": [
+    {
+      "description": "Major version bumps often require code changes — require human review.",
+      "matchUpdateTypes": ["major"],
+      "automerge": false
+    },
+    {
+      "description": "Keep Rust crate updates isolated because 0.x minor releases often contain breaking changes. Group all minor updates per crate (don't split by individual version).",
+      "matchManagers": ["cargo"],
+      "groupName": null,
+      "separateMinorPatch": true,
+      "separateMultipleMinor": false
+    },
+    {
+      "description": "rust-cache v2.9.2 cleanup can preserve sherpa's prebuilt directory after removing its static archive, poisoning warm Unit Tests caches. Keep v2.9.1 until the action or sherpa validates the archive before reuse.",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["Swatinem/rust-cache"],
+      "allowedVersions": "<=2.9.1"
+    },
+    {
+      "description": "evalexpr v13 relicensed from MIT to AGPL-3.0 — pin below v13 until migrated to an MIT alternative.",
+      "matchPackageNames": ["evalexpr"],
+      "allowedVersions": "<13"
+    },
+    {
+      "description": "deadpool-redis re-exports redis types — version mismatch causes trait incompatibility.",
+      "matchPackageNames": ["redis", "deadpool-redis"],
+      "matchManagers": ["cargo"],
+      "groupName": "redis"
+    }
+  ]
+}

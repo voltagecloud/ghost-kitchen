@@ -1,0 +1,71 @@
+name: ghost-kitchen Helm chart
+
+# Lints, unit-tests, and render-checks deploy/charts/buzz when it changes.
+# Validation only. This workflow never publishes a chart.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "deploy/charts/buzz/**"
+      - ".github/workflows/helm-chart.yml"
+      - "scripts/package-chart.sh"
+      - "scripts/test-chart-packaging.sh"
+      - "ct.yaml"
+  pull_request:
+    paths:
+      - "deploy/charts/buzz/**"
+      - ".github/workflows/helm-chart.yml"
+      - "scripts/package-chart.sh"
+      - "scripts/test-chart-packaging.sh"
+      - "ct.yaml"
+
+permissions: {}
+
+jobs:
+  lint-and-unittest:
+    name: lint + unittest + render matrix
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4  # v4.3.1
+        with:
+          version: v3.16.4
+
+      - name: Install helm-unittest plugin
+        run: helm plugin install --version 0.8.2 https://github.com/helm-unittest/helm-unittest
+
+      - name: Set up Python (for chart-testing)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up chart-testing
+        uses: helm/chart-testing-action@0d28d3144d3a25ea2cc349d6e59901c4ff469b3b  # v2.7.0
+
+      - name: Build chart dependencies
+        run: helm dependency build deploy/charts/buzz
+
+      - name: Verify packaged image defaults
+        run: scripts/test-chart-packaging.sh deploy/charts/buzz
+
+      - name: ct lint
+        run: ct lint --config ct.yaml --all
+
+      - name: helm-unittest
+        run: helm unittest deploy/charts/buzz
+
+      - name: helm template (render every fixture)
+        run: |
+          set -euo pipefail
+          for f in deploy/charts/buzz/ci/*-values.yaml deploy/charts/buzz/tests/fixtures/*-values.yaml deploy/charts/buzz/examples/*-values.yaml; do
+            echo "Checking $f"
+            # Rendered manifests include Secret values. Keep only Helm diagnostics.
+            helm template ghost-kitchen deploy/charts/buzz -f "$f" >/dev/null
+          done

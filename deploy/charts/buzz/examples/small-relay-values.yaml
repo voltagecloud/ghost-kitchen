@@ -1,0 +1,178 @@
+# A small Buzz relay: one community on one relay pod.
+#
+# The chart README, section "Small relay", explains each choice and the
+# infrastructure you provide outside the chart: PostgreSQL, an S3 bucket, the
+# Secret in secret-sample.yaml, DNS, and TLS at the ingress.
+#
+# CI renders this file on every chart change, so it stays valid.
+
+relayUrl: wss://buzz.example.com
+mediaBaseUrl: https://buzz.example.com/media
+# The operator's Nostr public key (64 lowercase hex). Replace it.
+ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+
+image:
+  # Build the relay image from the repository root Dockerfile (target
+  # `runtime`) and pin it by digest. Replace both values.
+  repository: registry.example.com/buzz-relay
+  digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+# One pod. The git volume is ReadWriteOnce, so stop the old pod before the new
+# one starts; expect about a minute without a relay on each rollout.
+replicaCount: 1
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 0
+    maxUnavailable: 1
+autoscaling:
+  enabled: false
+
+# DATABASE_URL, REDIS_URL, redis-password, the relay key, the git hook secret,
+# and the S3 keys. See secret-sample.yaml.
+secrets:
+  existingSecret: buzz-secrets
+
+relay:
+  # Voltage publishes linux/arm64 images only. Remove this for a multi-arch image.
+  nodeSelector:
+    kubernetes.io/arch: arm64
+  # Closed community: only admitted keys connect (`buzz-admin add-member`).
+  # Agents authenticate through their owner's membership (NIP-OA).
+  requireAuthToken: true
+  requireRelayMembership: true
+  allowNipOaAuth: true
+  corsOrigins:
+    - https://buzz.example.com
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+      ephemeral-storage: 2Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+      ephemeral-storage: 10Gi
+
+# DATABASE_URL comes from the Secret. Use a managed PostgreSQL instance.
+externalPostgresql:
+  url: ""
+
+# Redis in the cluster, without a volume: it holds only presence, typing, and
+# pub/sub state. Messages stay in PostgreSQL and S3 across a Redis restart.
+redis:
+  enabled: true
+  architecture: standalone
+  useDeployment: true
+  persistence:
+    enabled: false
+  auth:
+    existingSecret: buzz-secrets
+    existingSecretPasswordKey: redis-password
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 100m
+      memory: 256Mi
+  extraConfig: |
+    maxmemory 192mb
+    maxmemory-policy allkeys-lru
+  networkPolicy:
+    enabled: true
+    allowExternal: false
+    egressEnabled: true
+
+# Media and git objects. The S3 keys come from the Secret.
+s3:
+  endpoint: https://s3.us-west-2.amazonaws.com
+  bucket: buzz-media-example
+  region: us-west-2
+  addressingStyle: virtual
+
+persistence:
+  git:
+    enabled: true
+    accessMode: ReadWriteOnce
+    size: 20Gi
+
+# Routing is the Traefik IngressRoute below, not a chart Ingress.
+ingress:
+  enabled: false
+
+# Device pairing (NIP-AB) on the same host, at /pair.
+pairingRelay:
+  enabled: true
+  url: wss://buzz.example.com/pair
+
+# Traefik routes. These assume the release name `buzz` (Services `buzz` and
+# `buzz-pairing`). Voltage's Traefik serves the `traefik.containo.us` API and
+# selects the public controller with an ingress-class annotation; on Traefik
+# v3 use `apiVersion: traefik.io/v1alpha1`.
+extraManifests:
+  # Browsers preflight the signed invite endpoints.
+  - apiVersion: traefik.containo.us/v1alpha1
+    kind: Middleware
+    metadata:
+      name: invite-preflight-headers
+      namespace: buzz
+    spec:
+      headers:
+        customResponseHeaders:
+          Access-Control-Allow-Headers: "authorization,content-type"
+  # Pairing is unauthenticated by design, so cap concurrent sockets per client
+  # IP. This needs client IPs preserved (externalTrafficPolicy: Local).
+  - apiVersion: traefik.containo.us/v1alpha1
+    kind: Middleware
+    metadata:
+      name: pairing-inflight-limit
+      namespace: buzz
+    spec:
+      inFlightReq:
+        amount: 4
+        sourceCriterion:
+          ipStrategy:
+            depth: 0
+  - apiVersion: traefik.containo.us/v1alpha1
+    kind: IngressRoute
+    metadata:
+      name: buzz
+      namespace: buzz
+    spec:
+      entryPoints:
+        - secure
+      routes:
+        - kind: Rule
+          match: Host(`buzz.example.com`) && Method(`OPTIONS`) && (Path(`/api/invites`) || Path(`/api/invites/claim`))
+          priority: 100
+          middlewares:
+            - name: invite-preflight-headers
+          services:
+            - name: buzz
+              port: 3000
+        - kind: Rule
+          match: Host(`buzz.example.com`) && Path(`/pair`)
+          priority: 90
+          middlewares:
+            - name: pairing-inflight-limit
+          services:
+            - name: buzz-pairing
+              port: 5000
+        - kind: Rule
+          match: Host(`buzz.example.com`)
+          services:
+            - name: buzz
+              port: 3000
+      tls:
+        store:
+          name: default
+
+# Run migrations at relay startup. Snapshot the database before each upgrade.
+migrate:
+  autoMigrate: true
+
+# Prometheus Operator scraping. Needs the ServiceMonitor CRD.
+serviceMonitor:
+  enabled: true
+  namespace: buzz

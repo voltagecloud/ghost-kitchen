@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(//var/lib/buzz/claude-account/.credentials.json)",
+      "Edit(//var/lib/buzz/claude-account/.credentials.json)",
+      "Read(//var/lib/buzz/claude-account/.claude.json)",
+      "Edit(//var/lib/buzz/claude-account/.claude.json)",
+      "Bash(cat /var/lib/buzz/claude-account/.credentials.json)",
+      "Bash(cat /var/lib/buzz/claude-account/.claude.json)"
+    ]
+  }
+}

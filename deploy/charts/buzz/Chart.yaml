@@ -1,0 +1,42 @@
+apiVersion: v2
+name: buzz
+description: |
+  Ghost Kitchen relay for remote coding agents.
+
+  A single relay binary serving WebSocket + REST + web UI, backed by
+  PostgreSQL and Redis. Configurable for single-node evaluation
+  (subcharts on) and HA production (external services, existingSecret).
+type: application
+version: 0.1.12
+appVersion: "0.1.0"
+home: https://github.com/voltagecloud/ghost-kitchen
+sources:
+  - https://github.com/voltagecloud/ghost-kitchen
+keywords:
+  - nostr
+  - relay
+  - messaging
+  - websocket
+  - chat
+maintainers:
+  - name: Voltage
+    url: https://github.com/voltagecloud
+annotations:
+  artifacthub.io/changes: |
+    - kind: changed
+      description: Chart-managed Pods derive tags.datadoghq.com/version from the deployed image identity instead of operator-supplied labels.
+  artifacthub.io/license: Apache-2.0
+
+# Optional eval-only subcharts. Production deploys disable both and point
+# externalPostgresql / externalRedis (or secrets.existingSecret) at managed
+# services.
+dependencies:
+  - name: postgres
+    version: "0.19.x"
+    repository: oci://registry-1.docker.io/cloudpirates
+    condition: postgresql.enabled
+    alias: postgresql
+  - name: redis
+    version: "0.30.x"
+    repository: oci://registry-1.docker.io/cloudpirates
+    condition: redis.enabled

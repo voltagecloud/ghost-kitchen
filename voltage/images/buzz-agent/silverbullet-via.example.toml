@@ -1,0 +1,20 @@
+# Merge into the isolated private-worker profile only. Never enroll in the shared
+# developer profile. Replace references with the pilot's separately scoped vault.
+[services.silverbullet]
+description = "Private SilverBullet pilot: Team reads and agent-owned notes"
+provider = "onepassword"
+hint = "buzz knowledge read --space team --page Welcome.md"
+
+[services.silverbullet.secrets]
+team_auth = "op://Example Notes/Buzz Team/token"
+agent_auth = "op://Example Notes/Buzz Agents/token"
+
+[services.silverbullet.commands.pilot]
+mode = "delegated"
+program = "/usr/local/libexec/buzz-silverbullet"
+
+[services.silverbullet.commands.pilot.inject.env.SB_TEAM_AUTH]
+secret = "team_auth"
+
+[services.silverbullet.commands.pilot.inject.env.SB_AGENT_AUTH]
+secret = "agent_auth"

@@ -1,0 +1,141 @@
+import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { openExternalUrl } from "@getpaseo/plugin/client";
+import { useCallback, useSyncExternalStore } from "react";
+import { WorkspaceRequestForm } from "./client/workspace-request";
+import { workspaceStatusItem } from "./client/workspace-row";
+import { useNowSecs } from "./client/clock";
+import * as contracts from "./shared/contracts";
+import { freshness } from "./shared/thread-status.mjs";
+import { goalHistory, goalReads, useLinkedGoals, type GoalRead } from "./client/linked-goals";
+import { contributeHandoffs } from "./client/handoffs";
+import { contributeSpeakers } from "./client/speakers";
+import { contributeThreadView, goalHook } from "./client/thread-view";
+import { contributeMentions } from "./client/mentions";
+import { activity, type ActivitySnapshot } from "./shared/contracts";
+import { contributeInbox, inboxEntries, needsYouThreads, useInbox, INBOX_SCREEN } from "./client/inbox";
+import { contributeRecentSidebar } from "./client/recent";
+import { contributePeople } from "./client/people";
+
+// One subscription per host feeds every surface of this plugin.
+let snapshot: ActivitySnapshot | null = null;
+const listeners = new Set<() => void>();
+const store = {
+  subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+  read: () => snapshot,
+};
+const useActivity = () => useSyncExternalStore(store.subscribe, store.read, store.read);
+
+function MentionsSidebar({ openScreen, currentScreen }: PluginSidebarItemProps) {
+  const inbox = useInbox();
+  const current = useActivity();
+  const nowSecs = useNowSecs();
+  const needs = needsYouThreads(current, nowSecs);
+  // Unread mentions count only where the CLI supports the inbox; threads that need you come from activity.
+  const unread = inboxEntries(inbox?.supported === true ? inbox.items : [], needs).filter((entry) => entry.unread).length;
+  const label = inbox?.supported === true || needs.length > 0 ? `Ghost Kitchen mentions · ${unread} unread` : "Ghost Kitchen mentions";
+  return <SidebarRow icon="AtSign" label={label} active={currentScreen?.screenId === INBOX_SCREEN}
+    onPress={() => openScreen({ screenId: INBOX_SCREEN })} />;
+}
+
+// A hoisted declaration: the host copies CommonJS exports before later statements run.
+export default function contribute(client: PluginClientContext) {
+  // Standalone builds lack #455. Only use the registered contract and its schema.
+  const rpc = Reflect.get(contracts, "linkedRuns");
+  return registerClient(client, rpc ? sharedReads(async (input) =>
+    rpc.output.parse(await client.rpc(rpc, input))) : undefined);
+}
+
+export function registerClient(client: PluginClientContext, useRead?: Parameters<typeof goalHook>[2]) {
+  const useGoals = useRead ? goalHook(useActivity, store.read, useRead) : useLinkedGoals;
+  const handle = client.subscribe(activity, {}, (event) => {
+    snapshot = event;
+    for (const listener of listeners) listener();
+  });
+  const cleanups = [
+    contributeInbox(client, useActivity),
+    contributeRecentSidebar(client),
+    ...(typeof client.addNewWorkspaceItem === "function"
+      ? [client.addNewWorkspaceItem({ id: "buzz-workspace-request", Component: WorkspaceRequestForm })]
+      : []),
+    client.addSidebarHeaderItem({ id: "buzz-mentions", title: "Ghost Kitchen mentions", Component: MentionsSidebar }),
+    // The id stays, so a row item someone hid in the sidebar's Show menu stays hidden.
+    client.addWorkspaceRowBadgeItem({
+      id: "buzz-channel-activity", title: "Ghost Kitchen thread status", icon: "MessagesSquare",
+      Component: workspaceStatusItem(client, useActivity, useInbox),
+    }),
+    contributeMentions(client),
+    contributeHandoffs(client, useGoals),
+    contributeSpeakers(client),
+    contributeThreadView(client, useActivity, {}, useInbox, useGoals),
+    contributePeople(client, useActivity, useInbox),
+  ];
+  return () => {
+    handle();
+    for (const cleanup of cleanups) cleanup();
+    snapshot = null;
+    for (const listener of listeners) listener();
+  };
+}
+
+// All mounted cards and the roster share one stream per recorded route.
+// Refresh on the existing activity feed, with no new timer or notification.
+export function sharedReads(fetchRead: Parameters<typeof goalReads>[0]) {
+  type Input = Parameters<typeof fetchRead>[0];
+  const history = goalHistory();
+  function stream(input: Input) {
+    const reads = goalReads(fetchRead, (url) => { void openExternalUrl(url).catch(() => {}); }, history);
+    const refresh = async () => {
+      const activity = store.read();
+      const prior = reads.get();
+      if (prior && (prior.viewer !== activity?.viewer || prior.epoch !== activity?.marker?.epoch)) reads.begin()(null);
+      const finish = reads.begin();
+      if (activity?.status !== "live" || denied.get(activity)?.has(input.channel) || !activity.viewer || !activity.marker?.epoch ||
+          freshness(activity, Date.now() / 1000).stale ||
+          !activity.channels.some((c) => c.channel === input.channel && c.canPost === true)) return finish(null);
+      try {
+        const read = await fetchRead(input);
+        finish(read && read.viewer === activity.viewer && read.epoch === activity.marker.epoch &&
+          read.channel === input.channel && read.root === input.root && read.parentId === input.parentId &&
+          read.generation === input.generation ? read : null);
+      } catch { finish(null); }
+    };
+    const stop = store.subscribe(refresh);
+    void refresh();
+    return { reads, stop, input, count: 0 };
+  }
+  const streams = new Map<string, ReturnType<typeof stream>>();
+  const denied = new WeakMap<ActivitySnapshot, Set<string>>();
+  function useRead(parentId: string, generation: number, route: Pick<GoalRead, "channel" | "root"> | null) {
+    const channel = route?.channel, root = route?.root;
+    const key = JSON.stringify([parentId, channel, root, generation]);
+    const subscribe = useCallback((notify: () => void) => {
+      if (!channel || !root) return () => {};
+      let entry = streams.get(key);
+      if (!entry) {
+        entry = stream({ parentId, channel, root, generation });
+        streams.set(key, entry);
+      }
+      entry.count++;
+      const unsubscribe = entry.reads.subscribe(notify);
+      return () => {
+        unsubscribe();
+        if (--entry.count === 0) {
+          entry.stop();
+          entry.reads.begin()(null);
+          streams.delete(key);
+        }
+      };
+    }, [key, parentId, channel, root, generation]);
+    const get = () => streams.get(key)?.reads.get() ?? null;
+    return useSyncExternalStore(subscribe, get, get);
+  }
+  useRead.revoke = (channel: string) => {
+    const current = store.read();
+    if (current) denied.set(current, new Set([...(denied.get(current) ?? []), channel]));
+    for (const entry of streams.values()) {
+      if (entry.input.channel === channel) entry.reads.begin()(null);
+    }
+  };
+  return useRead;
+}

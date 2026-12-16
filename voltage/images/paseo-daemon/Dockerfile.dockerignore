@@ -1,0 +1,144 @@
+# Build outputs
+target/
+**/target/
+desktop/src-tauri/target/
+
+# Native non-relay UI builds (not part of the public image)
+desktop/
+mobile/
+
+# Node artifacts (built inside the image; host outputs would invalidate cache)
+node_modules/
+**/node_modules/
+web/dist/
+
+# VCS, IDE, scratch
+.git/
+.github/
+.gitignore
+.gitattributes
+.vscode/
+.idea/
+.scratch/
+
+# Local environment / secrets — never want these in the build context
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# CI artifacts and tooling that the image doesn't need
+.cache/
+coverage/
+dist/
+playwright-report/
+test-results/
+bin/
+sidecars/
+
+# Docs the image doesn't ship. Markdown files
+# inside crates (Cargo.toml `readme = ...`) likewise need to be present to
+# avoid manifest warnings; the savings from excluding them are negligible.
+docs/
+
+# Old Dockerfile noise (this Dockerfile is THE source of truth now)
+docker-compose.yml
+docker-compose.*.yml
+prometheus.yml
+
+# --- Voltage agent images ---------------------------------------------------
+# The lines above copy the root .dockerignore. The lines below also exclude
+# what `cargo build --locked` does not read. Keep the workspace manifest and
+# lockfile, .cargo/, rust-toolchain.toml, every root workspace member (crates/,
+# examples/), and scripts/ and test-fixtures/, which crates include at
+# compile time.
+web/
+apps/
+admin-web/
+benchmarks/
+deploy/
+migrations/
+perf/
+PLANS/
+patches/
+schema/
+script/
+.agents/
+.claude/
+.codex/
+.config/
+.goose/
+.hermit/
+.intersect/
+.release/
+**/__pycache__/
+voltage/
+# This image also packages the wrapper, the PA instructions, and the PA
+# runtime pins. The other files in voltage/images/paseo-daemon (tests, docs)
+# stay out of the context.
+!voltage/images/paseo-daemon/entrypoint.sh
+!voltage/images/paseo-daemon/codex-requirements.toml
+!voltage/images/paseo-daemon/codex-config.toml
+!voltage/images/paseo-daemon/claude-managed-settings.json
+!voltage/images/paseo-daemon/annotate-activity.mjs
+!voltage/images/paseo-daemon/filter-workspaces.mjs
+!voltage/images/paseo-daemon/approve-codex-mcp.mjs
+!voltage/images/paseo-daemon/seccomp.mjs
+!voltage/images/paseo-daemon/tools.mjs
+!voltage/images/paseo-daemon/via.sh
+!voltage/images/paseo-daemon/assistant.md
+!voltage/images/paseo-daemon/assistant-reference.md
+!voltage/images/paseo-daemon/code.mjs
+!voltage/images/paseo-daemon/workspaces.mjs
+!voltage/images/paseo-daemon/unwrap-buzz-prompts.mjs
+!voltage/images/paseo-daemon/providers.mjs
+!voltage/images/paseo-daemon/agents-watch.mjs
+!voltage/images/paseo-daemon/assistant-providers.mjs
+!voltage/images/paseo-daemon/work-account-launch.mjs
+!voltage/images/paseo-daemon/restore.mjs
+
+!voltage/images/paseo-daemon/recorder/**
+!voltage/images/paseo-daemon/profile/**
+!voltage/images/paseo-daemon/channels/**
+
+# Ghost Kitchen Setup supplies the thread-agent panel. Keep only its runtime sources;
+# installer bundles, tests, local dependencies, and private host files stay out.
+!voltage/paseo-setup/paseo-plugin.json
+!voltage/paseo-setup/index.client.tsx
+!voltage/paseo-setup/index.server.ts
+!voltage/paseo-setup/client/*.ts
+!voltage/paseo-setup/client/*.tsx
+!voltage/paseo-setup/server/*.ts
+!voltage/paseo-setup/server/*.mjs
+!voltage/paseo-setup/shared/*.ts
+!voltage/paseo-setup/shared/chatgpt-target.json
+!voltage/paseo-setup/shared/release.json
+!voltage/paseo-setup/shared/starter.team.json
+
+# Shared, integrity-locked native assistant runtimes.
+!voltage/images/buzz-agent/package.json
+!voltage/images/buzz-agent/package-lock.json
+!voltage/images/buzz-agent/claude-signin.py
+!voltage/images/buzz-agent/install-agy.sh
+
+!voltage/images/paseo-daemon/uploaded-files.mjs
+!voltage/images/paseo-daemon/read-uploaded-document.py
+!voltage/images/paseo-daemon/patch-uploaded-files.mjs
+!voltage/images/paseo-daemon/patch-finish-cycles.mjs
+
+!voltage/images/paseo-daemon/native-profiles.mjs
+!voltage/images/paseo-daemon/managed-config.mjs
+!voltage/images/paseo-daemon/patch-native-profiles.mjs
+
+!voltage/images/paseo-daemon/usage/**
+
+!voltage/images/paseo-daemon/build-order-up.sh
+!voltage/images/paseo-daemon/order-up.mjs
+!voltage/images/paseo-daemon/order-up-start.sh
+!voltage/images/paseo-daemon/check-order-up-agents.mjs

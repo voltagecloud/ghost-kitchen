@@ -1,0 +1,6 @@
+{
+  "id": "buzz-setup",
+  "name": "Ghost Kitchen Setup",
+  "description": "Connect your personal host to Ghost Kitchen, review workspace requests, and manage workspaces, channels, and agents.",
+  "requirements": { "paseo": ">=0.19.0 <0.22.0" }
+}

@@ -1,0 +1,262 @@
+[
+  {
+    "name": "TZ",
+    "value": "fixture",
+    "allowed": true
+  },
+  {
+    "name": "LANG",
+    "value": "fixture",
+    "allowed": true
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "fixture",
+    "allowed": true
+  },
+  {
+    "name": "FLAG_WITH_TOKENIZER",
+    "value": "fixture",
+    "allowed": true
+  },
+  {
+    "name": "CUSTOM_SERVICE_URL",
+    "value": "https://service.example.test/public",
+    "allowed": true
+  },
+  {
+    "name": "BUZZ_PRIVATE_KEY",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "buzz_acp_model",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "NOSTR_PRIVATE_KEY",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "LD_PRELOAD",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "DYLD_LIBRARY_PATH",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "ANTHROPIC_MODEL",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "HOME",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "CODEX_HOME",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "ENV",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "BASH_ENV",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "NODE_OPTIONS",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "PYTHONPATH",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "PATH",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "EDITOR",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "VISUAL",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "PAGER",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "SHELL",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "BROWSER",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "GIT_SSH",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "GIT_EXTERNAL_DIFF",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "CUSTOM_COMMAND",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "CUSTOM_CMD",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "GIT_EDITOR",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "CUSTOMPAGER",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "SSH_ASKPASS",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "OPENAI_API_KEY",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "service_TOKEN",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "AUTH_TAG",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "NOT-A-NAME",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "9NAME",
+    "value": "SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "https://user:synthetic@example.test",
+    "allowed": false
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "postgresql://fixture:synthetic@example.test/db",
+    "allowed": false
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "pwd=synthetic",
+    "allowed": false
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "https://example.test?%70assword=synthetic",
+    "allowed": false
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "-----BEGIN PRIVATE KEY-----",
+    "allowed": false
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "ghp_SYNTHETICONLY1234567890",
+    "allowed": false
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "ops_SYNTHETIC_ONLY_1234567890",
+    "allowed": false
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "eyJaaaaaaaaaa.bbbbbbbbbb.synthetic",
+    "allowed": false
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "line\nbreak",
+    "allowed": false
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢",
+    "allowed": false
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢",
+    "allowed": true
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "postgres://us%3Aer@db/x",
+    "allowed": true
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "postgres://db/x?password=",
+    "allowed": true
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "postgres://db/x?passwords=1&sslmode=require",
+    "allowed": true
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "https://example.test/?q=a%26password%3Db",
+    "allowed": true
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "postgres://db/x?pass%77ord=%26SYNTHETIC_ONLY",
+    "allowed": false
+  },
+  {
+    "name": "FEATURE_FLAG",
+    "value": "postgres://db/x?sslmode=require;PWD=SYNTHETIC_ONLY",
+    "allowed": false
+  }
+]

@@ -1,0 +1,71 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+function replaceOnce(source, marker, replacement) {
+  if (source.split(marker).length !== 2) throw new Error("Review Paseo native profile adapter: " + marker);
+  return source.replace(marker, replacement);
+}
+
+/** Validate the stock persistence seams before installing the adapter. */
+export function patchNativeProfiles(store, persisted) {
+  if (store.includes("reconcileManagedConfig")) throw new Error("Native profile patch already applied");
+  const marker = "        const persisted = await loadPersistedConfigAsync(this.paseoHome, this.logger);\n        const resolved = this.reloadSource.resolve(persisted);";
+  const replacement = `        const previousPersisted = await loadPersistedConfigAsync(this.paseoHome, this.logger);
+        const persisted = await reconcileManagedConfig(previousPersisted);
+        const resolved = this.reloadSource.resolve(persisted);
+        if (JSON.stringify(persisted) !== JSON.stringify(previousPersisted)) {
+            await savePersistedConfigAsync(this.paseoHome, persisted, this.logger);
+        }`;
+  let nextStore = 'import { reconcileManagedConfig, preserveOmittedManagedProfiles, preserveEditedNotes } from "/usr/local/lib/paseo-buzz/managed-config.mjs";\n' + replaceOnce(store, marker, replacement);
+  const patchMarker = '        return this.enqueue(() => this.applySupportedPatch(pickSupportedPatchFields(MutableDaemonConfigPatchSchema.parse(typeof partial === "function" ? partial(this.current) : partial))));';
+  nextStore = replaceOnce(nextStore, patchMarker, `        return this.enqueue(async () => {
+            let submitted = typeof partial === "function" ? partial(this.current) : partial;
+            if (Array.isArray(submitted?.agentProfiles)) {
+                const persisted = await loadPersistedConfigAsync(this.paseoHome, this.logger);
+                submitted = preserveOmittedManagedProfiles(this.current, submitted, persisted);
+            }
+            return this.applySupportedPatch(pickSupportedPatchFields(MutableDaemonConfigPatchSchema.parse(submitted)));
+        });`);
+  nextStore = replaceOnce(nextStore,
+    "    const daemon = mergeMutableDaemonPatch(persisted.daemon, patch, persistRelayEnabled);",
+    "    const daemon = preserveEditedNotes(persisted.daemon, mergeMutableDaemonPatch(persisted.daemon, patch, persistRelayEnabled), patch);");
+  return { store: nextStore, persisted: patchPersistedSchema(persisted) };
+}
+
+function patchPersistedSchema(persisted) {
+  const schemaMarker = "agentProfiles: z.array(AgentProfileSchema).optional(),";
+  return replaceOnce(persisted, schemaMarker, schemaMarker + `
+        buzzManagedAgentProfiles: z.object({
+            version: z.literal(1),
+            owner: z.string(),
+            profiles: z.array(z.object({
+                id: z.string(), agent: z.string(), defaultName: z.string(), notesSeeded: z.boolean().optional(), enrollment: z.string().optional(),
+            }).strict()).max(64),
+            retired: z.array(z.object({
+                id: z.string(), owner: z.string(), agent: z.string(),
+            }).strict()).optional(),
+        }).strict().optional(),`);
+}
+
+/** Validate both stock compilation trees before changing either one. */
+export function patchPackageRoots(roots) {
+  const changes = roots.map((root, index) => {
+    const store = path.join(root, "daemon-config-store.js");
+    const persisted = path.join(root, "persisted-config.js");
+    const schema = readFileSync(persisted, "utf8");
+    // The supervisor tree carries persisted-config but no DaemonConfigStore.
+    return index === 0
+      ? { store, persisted, next: patchNativeProfiles(readFileSync(store, "utf8"), schema) }
+      : { persisted, next: { persisted: patchPersistedSchema(schema) } };
+  });
+  for (const { store, persisted, next } of changes) {
+    if (store) writeFileSync(store, next.store);
+    writeFileSync(persisted, next.persisted);
+  }
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+  const root = process.argv[2] ?? "/usr/local/lib/node_modules/@getpaseo/server/dist/server/server";
+  patchPackageRoots([root, path.resolve(root, "../../src/server")]);
+}

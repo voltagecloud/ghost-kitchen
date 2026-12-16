@@ -1,0 +1,8 @@
+#!/bin/sh
+# Each claim receives an empty /tmp. Keep the image's caches immutable and
+# the per-claim copies disposable. The verifier clears stage environments.
+set -eu
+if [ "${1:-}" = sandbox ] && [ -n "${ORDER_UP_VERIFY:-}" ]; then
+    cp -R /opt/seeds/. /tmp/
+fi
+exec /opt/order-up-verifier "$@"

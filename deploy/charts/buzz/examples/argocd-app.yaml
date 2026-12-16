@@ -1,0 +1,38 @@
+#
+# - The chart comes from this repository at the same commit the relay image
+#   was built from. Pin a full commit SHA, never a branch.
+# - The values live in your own GitOps repository (the `values` source), for
+#   example a copy of small-relay-values.yaml with your names filled in.
+# - `project: buzz` is an Argo CD AppProject you create first, limited to
+#   this repository, your values repository, and the `buzz` namespace.
+#   `namespace: argo` is where Voltage's Argo CD keeps Applications.
+# - Create the `buzz-secrets` Secret first (secret-sample.yaml). Argo CD
+#   renders with `helm template`, so chart-generated secrets would rotate on
+#   every sync; always use `secrets.existingSecret`.
+# - Sync by hand: each relay upgrade can run migrations, so snapshot the
+#   database, then sync.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: buzz
+  namespace: argo
+spec:
+  project: buzz
+  sources:
+    - repoURL: https://github.com/voltagecloud/ghost-kitchen
+      path: deploy/charts/buzz
+      targetRevision: 0000000000000000000000000000000000000000  # the image's commit
+      helm:
+        releaseName: buzz
+        valueFiles:
+          - $values/buzz/values.yaml
+    - repoURL: https://github.com/example/gitops
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: buzz
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true

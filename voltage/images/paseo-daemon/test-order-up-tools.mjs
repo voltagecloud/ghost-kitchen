@@ -1,0 +1,252 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+
+const require = createRequire("/usr/local/lib/node_modules/@getpaseo/server/package.json");
+const { Client } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/client/index.js")));
+const { StdioClientTransport } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/client/stdio.js")));
+
+const key = "a".repeat(64);
+const owner = "c".repeat(64);
+const apiToken = "order-up-secret-token-test";
+const requests = [];
+
+const mockServer = http.createServer((req, res) => {
+  const chunks = [];
+  req.on("data", (chunk) => chunks.push(chunk));
+  req.on("end", () => {
+    const rawBody = Buffer.concat(chunks).toString("utf8");
+    let body = null;
+    if (rawBody) {
+      try { body = JSON.parse(rawBody); } catch { body = rawBody; }
+    }
+    requests.push({
+      method: req.method,
+      url: req.url,
+      localHeader: req.headers["x-order-up-local"],
+      tokenHeader: req.headers["x-order-up-token"],
+      body,
+    });
+    if (req.url === "/api/v1/summary") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, leaked_token_must_be_redacted: apiToken }));
+      return;
+    }
+    if (req.url === "/api/v1/tests") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ tests: [] }));
+      return;
+    }
+    if (req.url === "/api/v1/digest?hours=48") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ window_hours: 48 }));
+      return;
+    }
+    if (req.url === "/api/v1/fleet/digest?hours=24" || req.url === "/api/v1/fleet/digest?hours=72") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        observed_at: "2026-12-12T12:00:00+00:00",
+        window_hours: req.url.endsWith("72") ? 72 : 24,
+        digest: {
+          items: [
+            { source: "alice", run_id: "r1", repository: "org/alpha", stage: "coding", active: true, needs_you: false, title: `Work ${apiToken}` },
+            { source: "bob", run_id: "r2", repository: "org/beta", stage: "merged", active: false, needs_you: false, title: "Done" },
+          ],
+        },
+        land_queue: [
+          { source: "alice", repository: "org/alpha", pr_number: 10, state: "verifying" },
+          { source: "bob", repository: "org/beta", pr_number: 20, state: "merged" },
+        ],
+        test_health: {
+          window_days: 14,
+          tests: [
+            { repository: "org/alpha", test_name: "t_flake", health_status: "flaky" },
+            { repository: "org/beta", test_name: "t_broken", health_status: "broken" },
+          ],
+        },
+        replicas: [{ dev_id: "alice", health: "healthy", lag_secs: 2 }],
+      }));
+      return;
+    }
+    if (req.url === "/api/v1/fleet/analytics?window=7d&repo=org%2Falpha&dev=alice") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ window: "7d", throughput: { merged: 3 } }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/v1/runs") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ run_id: "11111111-1111-4111-8111-111111111111" }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/v1/runs/attach") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ attached: true }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/v1/rpc") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, action: body?.action }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/v1/cluster/sandboxes/sb-1/stop") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, sandbox: "sb-1" }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/v1/cluster/workers/spawn") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ claim_name: "worker-t1" }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/v1/cluster/workers/worker-t1/cancel") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, claim: "worker-t1" }));
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: `unexpected ${req.method} ${req.url}` }));
+  });
+});
+
+await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+const { port } = mockServer.address();
+const baseUrl = `http://127.0.0.1:${port}`;
+
+async function withClient(extraEnv, fn) {
+  const client = new Client({ name: "order-up-tools-test", version: "1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ["/usr/local/lib/paseo-buzz/tools.mjs"],
+    env: {
+      ...process.env,
+      BUZZ_PRIVATE_KEY: key,
+      BUZZ_PASEO_OWNER: owner,
+      ...extraEnv,
+    },
+  });
+  try {
+    await client.connect(transport);
+    await fn(client);
+  } finally {
+    await client.close();
+  }
+}
+
+try {
+  // Non-loopback or credentialed URLs must silently keep order_up tools disabled.
+  for (const badUrl of ["", "https://127.0.0.1:8741", "http://example.com:8741", "http://user:pass@127.0.0.1:8741", "http://127.0.0.1:8741/sub"]) {
+    await withClient({ ORDER_UP_SERVER_API: badUrl }, async (client) => {
+      const list = await client.listTools();
+      assert.deepEqual(list.tools.map((t) => t.name), ["buzz_read", "buzz_write"], `unexpected order_up tool for ${badUrl}`);
+    });
+  }
+
+  await withClient({ ORDER_UP_SERVER_API: baseUrl, ORDER_UP_API_TOKEN: apiToken }, async (client) => {
+    const list = await client.listTools();
+    assert.deepEqual(list.tools.map((t) => t.name), ["buzz_read", "buzz_write", "order_up_read", "order_up_write"]);
+
+    const call = (name, operation, args = [], text) =>
+      client.callTool({ name, arguments: { operation, arguments: args, ...(text === undefined ? {} : { text }) } });
+
+    const summary = await call("order_up_read", "summary");
+    assert.ok(!summary.isError);
+    assert.ok(!summary.content[0].text.includes(apiToken), "ORDER_UP_API_TOKEN leaked into tool output");
+    assert.ok(summary.content[0].text.includes("[redacted]"));
+    assert.equal(requests.at(-1).localHeader, "1");
+    assert.equal(requests.at(-1).tokenHeader, apiToken);
+
+    const tests = await call("order_up_read", "test_health");
+    assert.ok(!tests.isError);
+    assert.equal(requests.at(-1).url, "/api/v1/tests");
+
+    const digest = await call("order_up_read", "digest", ["48"]);
+    assert.ok(!digest.isError);
+    assert.equal(requests.at(-1).url, "/api/v1/digest?hours=48");
+
+    const fleetDigest = await call("order_up_read", "fleet_digest", ["72"]);
+    assert.ok(!fleetDigest.isError);
+    assert.equal(requests.at(-1).url, "/api/v1/fleet/digest?hours=72");
+    assert.ok(!fleetDigest.content[0].text.includes(apiToken), "token leaked in fleet_digest");
+
+    const activeWork = await call("order_up_read", "active_work", ["--repo", "org/alpha"]);
+    assert.ok(!activeWork.isError);
+    const activeParsed = JSON.parse(activeWork.content[0].text);
+    assert.equal(activeParsed.active_count, 1);
+    assert.equal(activeParsed.items[0].run_id, "r1");
+    assert.ok(!activeWork.content[0].text.includes(apiToken), "token leaked in active_work");
+
+    const usage = await call("order_up_read", "company_usage", ["--window", "7d", "--repo", "org/alpha", "--dev", "alice"]);
+    assert.ok(!usage.isError);
+    assert.equal(requests.at(-1).url, "/api/v1/fleet/analytics?window=7d&repo=org%2Falpha&dev=alice");
+    assert.equal(JSON.parse(usage.content[0].text).throughput.merged, 3);
+
+    const fleetTests = await call("order_up_read", "fleet_test_health", ["--repo", "org/alpha", "--status", "flaky"]);
+    assert.ok(!fleetTests.isError);
+    const fleetTestsParsed = JSON.parse(fleetTests.content[0].text);
+    assert.equal(fleetTestsParsed.count, 1);
+    assert.equal(fleetTestsParsed.tests[0].test_name, "t_flake");
+
+    const fleetLq = await call("order_up_read", "fleet_land_queue", ["--active-only", "true"]);
+    assert.ok(!fleetLq.isError);
+    const fleetLqParsed = JSON.parse(fleetLq.content[0].text);
+    assert.equal(fleetLqParsed.count, 1);
+    assert.equal(fleetLqParsed.items[0].pr_number, 10);
+
+    const dispatchStart = requests.length;
+    const enq = await call("order_up_write", "enqueue_run", [], JSON.stringify({ target: "demo", title: "Fix it", instructions: "Do the thing" }));
+    assert.equal(requests.length, dispatchStart + 1);
+    assert.ok(!enq.isError);
+    assert.equal(requests.at(-1).method, "POST");
+    assert.equal(requests.at(-1).url, "/api/v1/runs");
+    assert.equal(requests.at(-1).body.target, "demo");
+
+    const att = await call("order_up_write", "attach_session", [], JSON.stringify({ target: "demo", session_id: "11111111-1111-4111-8111-111111111111" }));
+    assert.equal(requests.length, dispatchStart + 2);
+    assert.ok(!att.isError);
+    assert.equal(requests.at(-1).url, "/api/v1/runs/attach");
+
+    const runId = "22222222-2222-4222-8222-222222222222";
+    assert.ok(!(await call("order_up_write", "cancel_run", [runId])).isError);
+    assert.deepEqual(requests.at(-1).body, { action: "cancel", run_id: runId });
+
+    assert.ok(!(await call("order_up_write", "retry_run", [runId])).isError);
+    assert.deepEqual(requests.at(-1).body, { action: "retry", run_id: runId });
+
+    assert.ok(!(await call("order_up_write", "stop_sandbox", ["sb-1"])).isError);
+    assert.equal(requests.at(-1).url, "/api/v1/cluster/sandboxes/sb-1/stop");
+
+    assert.ok(!(await call("order_up_write", "spawn_worker", [], JSON.stringify({ task_id: "t1", prompt: "run tests" }))).isError);
+    assert.equal(requests.at(-1).url, "/api/v1/cluster/workers/spawn");
+
+    assert.ok(!(await call("order_up_write", "cancel_worker", ["worker-t1"])).isError);
+    assert.equal(requests.at(-1).url, "/api/v1/cluster/workers/worker-t1/cancel");
+
+    const countBeforeRejections = requests.length;
+    for (const bad of [
+      ["order_up_read", "summary", ["extra"]],
+      ["order_up_read", "summary", [], "{}"],
+      ["order_up_read", "digest", ["999"]],
+      ["order_up_read", "fleet_digest", ["999"]],
+      ["order_up_read", "company_usage", ["--window", "365d"]],
+      ["order_up_read", "company_usage", ["--repo", "../etc/passwd"]],
+      ["order_up_read", "company_usage", ["--dev", "../alice"]],
+      ["order_up_read", "active_work", ["--repo", "not-a-repo"]],
+      ["order_up_read", "fleet_test_health", ["--status", "invalid"]],
+      ["order_up_read", "fleet_land_queue", ["--active-only", "maybe"]],
+      ["order_up_read", "enqueue_run", [], "{}"],
+      ["order_up_write", "enqueue_run", [], "not-json"],
+      ["order_up_write", "enqueue_run", [], "[]"],
+      ["order_up_write", "cancel_run", ["not-a-uuid"]],
+      ["order_up_write", "stop_sandbox", ["../etc/passwd"]],
+      ["order_up_write", "cancel_worker", ["Bad_Name"]],
+    ]) {
+      assert.equal((await call(...bad)).isError, true, `expected rejection for ${JSON.stringify(bad)}`);
+    }
+    assert.equal(requests.length, countBeforeRejections, "rejected calls reached order-up-server");
+  });
+} finally {
+  mockServer.close();
+}
+
+console.log("PASS: order_up MCP tools enforce opt-in loopback URL, local headers, token redaction, and strict input validation");

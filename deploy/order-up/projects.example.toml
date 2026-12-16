@@ -1,0 +1,11 @@
+# Merge just the target table into the trusted controller and verifier registries.
+# Replace GK with your tracker project key. Keep credentials outside this file.
+version = 2
+
+[targets.ghost-kitchen]
+name = "Ghost Kitchen"
+project = "GK"
+repository = "voltagecloud/ghost-kitchen"
+branch = "main"
+status_context = "order-up/verification"
+deployment = "Open a draft pull request. Merging does not publish images or deploy a cluster."

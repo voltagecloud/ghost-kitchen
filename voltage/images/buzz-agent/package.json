@@ -1,0 +1,15 @@
+{
+  "name": "buzz-agent-runtimes",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.88.0",
+    "@agentclientprotocol/codex-acp": "2.1.1",
+    "@anthropic-ai/claude-code": "2.1.325",
+    "@openai/codex": "0.177.4"
+  },
+  "overrides": {
+    "@openai/codex": "$@openai/codex",
+    "zod@4.6.5": "4.6.6"
+  }
+}

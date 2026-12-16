@@ -1,0 +1,434 @@
+name: ghost-kitchen CI
+
+# The Rust jobs run in parallel, and each compiles only what it runs: lint
+# (fmt, cargo-deny, clippy), unit (`just test-unit`), the PostgreSQL lane as
+# two jobs (buzz-db, and every other package), and integration (backend
+# regressions and relay e2e against one set of services and a live relay).
+# To benchmark Depot after connecting the repository, set the repository
+# variable GHOST_KITCHEN_RUST_TEST_RUNNER to depot-ubuntu-24.04-8.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ghost-kitchen-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  SCCACHE_WEBDAV_RW_MODE: ${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}
+
+jobs:
+  # The gate for the Rust jobs: only the path filter, so they start as soon as
+  # possible. The repository checks run beside them in `checks`.
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      # GitHub's PR-files endpoint returns at most 3,000 files. Never trust a
+      # possibly truncated list to skip the suites.
+      rust: ${{ steps.filter.outputs.rust == 'true' || github.event.pull_request.changed_files >= 3000 }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          # A push of several commits (a stack merge) compares against
+          # github.event.before, which a shallow clone may not hold, and the
+          # uncredentialed checkout cannot fetch it later, so pushes fetch the
+          # full history. Pull requests list their files through the API.
+          fetch-depth: ${{ github.event_name != 'push' && 1 || 0 }}
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          token: ${{ github.token }}
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'scripts/ci/**'
+              - '.env.example'
+              - '.order-up.toml'
+              - 'test-fixtures/**'
+              - 'scripts/ensure-local-relay-key.sh'
+              - 'migrations/**'
+              - 'schema/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.cargo/**'
+              - '.config/nextest.toml'
+              - 'scripts/postgres-test-*.sh'
+              - 'scripts/reconcile-schema-after-pgschema.sql'
+              - 'scripts/repair-events-pkey.sql'
+              - 'scripts/start-relay-for-tests.sh'
+              - 'scripts/check-postgres-test-discovery.py'
+              - 'scripts/test-postgres-test-*.sh'
+              - 'scripts/test-ensure-local-relay-key.sh'
+              - 'scripts/run-tests.sh'
+              - 'scripts/model-capabilities.json'
+              - 'scripts/normative-corpus.json'
+              - 'bin/pgschema'
+              - 'bin/.pgschema-*.pkg'
+              - 'deny.toml'
+              - 'docker-compose.yml'
+              - 'Justfile'
+              - '.github/workflows/ci.yml'
+
+  checks:
+    name: Repository Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [changes]
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          # The file-size policy compares HEAD with HEAD^1 in GitHub Actions.
+          fetch-depth: 2
+          persist-credentials: false
+      - &hermit
+        uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+        # Restore Hermit and its packages from the cache: bootstrapping from
+        # GitHub Releases fails intermittently (HTTP 618 on 2026-11-30/12-01).
+        with:
+          cache: true
+      # The first call of each Hermit tool downloads it; retry a stalled fetch.
+      - name: Fetch Hermit tools
+        run: scripts/ci-hermit-retry.sh ./bin/node --version
+      # Runs whenever the Rust jobs do, including the 3,000-file fallback.
+      - name: Validate PostgreSQL test discovery
+        if: needs.changes.outputs.rust == 'true'
+        run: bash scripts/ci/discovery.sh
+      - name: CI helper tests and file size policy
+        run: |
+          # The initial import has no parent for the differential size check.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$(git rev-list --count HEAD)" == 1 ]]; then
+            export CHECK_FILE_SIZES_BASE=HEAD
+          fi
+          bash scripts/ci/repo.sh
+
+  lint:
+    name: Rust Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    steps:
+      - &checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - *hermit
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Dependency policy
+        run: cargo-deny check
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Clippy
+        run: bash scripts/ci/clippy.sh full
+
+  unit:
+    name: Unit Tests
+    runs-on: ${{ vars.GHOST_KITCHEN_RUST_TEST_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    env:
+      # The unit lane builds many combinations of workspace features. Keep
+      # their debug symbols from exhausting the runner's disk.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - *checkout
+      - *hermit
+      - &setup_mold
+        uses: rui314/setup-mold@7e4f20ad28a2e8ca6fd0892ccf72e2abb706b9c3 # v1
+        # Run the same tests with the runner's linker if the release download fails.
+        continue-on-error: true
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - &install_nextest
+        name: Install cargo-nextest
+        uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
+        with:
+          tool: cargo-nextest@0.9.136
+      - &install_sccache
+        name: Install sccache
+        id: install_sccache
+        if: startsWith(vars.GHOST_KITCHEN_RUST_TEST_RUNNER, 'depot-')
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+          disable_annotations: 'true'
+      - &enable_depot_cache
+        name: Enable Depot compiler cache
+        if: steps.install_sccache.outcome == 'success'
+        run: |
+          # Depot injects the WebDAV endpoint and short-lived credentials.
+          if [[ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" ]] && sccache --start-server; then
+            printf '%s\n' 'RUSTC_WRAPPER=sccache' 'SCCACHE_IGNORE_SERVER_IO_ERROR=1' >> "$GITHUB_ENV"
+          else
+            echo '::warning::Depot compiler cache unavailable; using rustc directly'
+          fi
+      - name: Unit tests
+        run: bash scripts/ci/unit.sh full
+      - &sccache_stats
+        name: Report compiler cache stats
+        if: ${{ !cancelled() && env.RUSTC_WRAPPER == 'sccache' }}
+        continue-on-error: true
+        run: |
+          stats="$(sccache --show-stats)"
+          printf '%s\n' "$stats"
+          {
+            printf '### Rust compiler cache\n\n'
+            printf '%s\n' "$stats" | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The PostgreSQL lane runs as two jobs, split where the measured test time
+  # divides evenly: buzz-db's tests, and every other package's. Each job starts
+  # its own services and builds only its packages' test binaries, so the lanes
+  # share no database, Redis, or MinIO state.
+  postgres:
+    name: PostgreSQL (${{ matrix.lane.name }})
+    runs-on: ${{ vars.GHOST_KITCHEN_RUST_TEST_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      # One lane's failure must not hide the other's results.
+      fail-fast: false
+      matrix:
+        lane:
+          - { id: buzz-db, name: database }
+          - { id: other, name: other packages }
+    env: &integration_env
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGUSER: buzz
+      PGPASSWORD: buzz_dev
+      PG_BIN_DIR: /usr/bin
+      REDIS_URL: redis://localhost:6379
+      # Desired-state planning uses the running Postgres instead of
+      # downloading an embedded one.
+      PGSCHEMA_PLAN_HOST: localhost
+      PGSCHEMA_PLAN_PORT: "5432"
+      PGSCHEMA_PLAN_USER: buzz
+      PGSCHEMA_PLAN_PASSWORD: buzz_dev
+      DB_TEST_BINARIES: target/ci/postgres-test-binaries.json
+      E2E_TEST_BINARIES: target/ci/e2e-test-binaries.json
+    steps:
+      - *checkout
+      - *hermit
+      # pgschema has no --version; --help exits 0 once Hermit has fetched it.
+      - &fetch_pgschema
+        name: Fetch Hermit tools
+        run: scripts/ci-hermit-retry.sh ./bin/pgschema --help
+      - &start_services
+        name: Start services
+        run: |
+          for attempt in 1 2 3; do
+            if docker compose up -d postgres redis minio minio-init; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "docker compose up failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "docker compose up failed (attempt $attempt), retrying in $((attempt * 5))s..." >&2
+            sleep $((attempt * 5))
+          done
+          for container in buzz-postgres buzz-redis buzz-minio; do
+            for attempt in $(seq 1 60); do
+              [ "$(docker inspect --format='{{.State.Health.Status}}' "$container")" = healthy ] && break
+              if [ "$attempt" -eq 60 ]; then
+                docker logs "$container"
+                exit 1
+              fi
+              sleep 2
+            done
+          done
+      - &tune_postgres
+        name: Tune disposable PostgreSQL
+        run: |
+          # Database-per-test cloning forces checkpoints. Durability is redundant
+          # for this disposable server and makes runtime depend on runner disk I/O.
+          psql --dbname postgres --set ON_ERROR_STOP=1 <<'SQL'
+          ALTER SYSTEM SET fsync = off;
+          ALTER SYSTEM SET full_page_writes = off;
+          ALTER SYSTEM SET synchronous_commit = off;
+          SELECT pg_reload_conf();
+          SQL
+      - *setup_mold
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          # The three integration jobs share one dependency cache under the
+          # key the single Integration job used. The lane that builds the
+          # most dependencies saves it.
+          shared-key: integration
+          save-if: ${{ github.event_name != 'pull_request' && matrix.lane.id == 'other' }}
+      - *install_nextest
+      - *install_sccache
+      - *enable_depot_cache
+      - name: PostgreSQL-backed tests
+        env:
+          LANE: ${{ matrix.lane.id }}
+          BUZZ_POSTGRES_ADMIN_URL: postgres://buzz:buzz_dev@localhost:5432/postgres
+        run: bash scripts/ci/postgres.sh "$LANE"
+      - *sccache_stats
+
+  integration:
+    name: Integration
+    runs-on: ${{ vars.GHOST_KITCHEN_RUST_TEST_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    env: *integration_env
+    steps:
+      - *checkout
+      - *hermit
+      # pgschema has no --version; --help exits 0 once Hermit has fetched it.
+      - *fetch_pgschema
+      - *start_services
+      - *tune_postgres
+      - *setup_mold
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          shared-key: integration
+          save-if: false
+      - *install_nextest
+      - *install_sccache
+      - *enable_depot_cache
+      - name: Build integration tests, relay, CLI and Git credential helper
+        run: bash scripts/ci/integration.sh build
+      - *sccache_stats
+
+      - name: Apply schema and seed deployment community
+        # The reminder scheduler binds the deployment community once at boot
+        # and exits on an unmapped host, so 'localhost:3000' must exist before
+        # the relay starts.
+        env:
+          PGDATABASE: buzz
+          PGSCHEMA_PLAN_DB: buzz
+        run: |
+          ./bin/pgschema apply --file schema/schema.sql --auto-approve
+          psql -v ON_ERROR_STOP=1 < scripts/reconcile-schema-after-pgschema.sql
+          psql -qtA -c "
+          INSERT INTO communities (id, host)
+          VALUES ('00000000-0000-4000-8000-00000000c0de', 'localhost:3000')
+          ON CONFLICT (lower(host)) DO NOTHING;"
+      - name: Git default-branch route and clone regressions
+        env:
+          # The preceding step already applied and reconciled schema/schema.sql.
+          BUZZ_TEST_SCHEMA_MODE: desired
+          BUZZ_TEST_DATABASE_URL: postgres://buzz:buzz_dev@localhost:5432/buzz
+          BUZZ_TEST_REDIS_URL: redis://localhost:6379
+          BUZZ_TEST_S3_ENDPOINT: http://localhost:9000
+          BUZZ_TEST_S3_BUCKET: buzz-media
+        run: bash scripts/ci/integration.sh git
+      - name: Admin attachment access-log regression
+        env:
+          # Config::for_test() reads the relay's own DATABASE_URL and BUZZ_S3_*.
+          DATABASE_URL: postgres://buzz:buzz_dev@localhost:5432/buzz
+          BUZZ_S3_ENDPOINT: http://localhost:9000
+          BUZZ_S3_BUCKET: buzz-media
+        run: bash scripts/ci/integration.sh attachments
+      - name: Relay quota accounting and rejection regressions
+        env:
+          BUZZ_TEST_REDIS_URL: redis://localhost:6379
+        run: bash scripts/ci/integration.sh quota
+      - name: NIP-FI cross-pod command replay regressions
+        env:
+          BUZZ_TEST_REDIS_URL: redis://localhost:6379
+        run: bash scripts/ci/integration.sh replay
+      - name: Workflow message provenance unit tests
+        # Not selected by the infra-free unit job; its ignored database cases
+        # run in the PostgreSQL jobs.
+        run: bash scripts/ci/integration.sh workflow
+      - name: Start relay with a 1-second reminder scheduler
+        run: |
+          nohup env \
+            DATABASE_URL=postgres://buzz:buzz_dev@localhost:5432/buzz \
+            RELAY_URL=ws://localhost:3000 \
+            BUZZ_BIND_ADDR=0.0.0.0:3000 \
+            BUZZ_RELAY_PRIVATE_KEY="$(openssl rand -hex 32)" \
+            BUZZ_REQUIRE_AUTH_TOKEN=false \
+            BUZZ_RECONCILE_CHANNELS=true \
+            BUZZ_GIT_PROBE_WRITERS=8 \
+            SPROUT_REMINDER_SCHEDULER_INTERVAL_SECS=1 \
+            ./target/ci/buzz-relay > /tmp/buzz-relay-scheduler.log 2>&1 &
+          echo $! > /tmp/buzz-relay.pid
+          for _ in $(seq 1 60); do
+            if ! kill -0 "$(cat /tmp/buzz-relay.pid)" 2>/dev/null; then
+              cat /tmp/buzz-relay-scheduler.log
+              exit 1
+            fi
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/_readiness || true)" = 200 ]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat /tmp/buzz-relay-scheduler.log
+          exit 1
+      - name: NIP-ER reminder, author-only deletion, and existence-oracle e2e
+        env:
+          RELAY_URL: ws://localhost:3000
+          # schema/schema.sql (applied above) indexes kind:5 content.
+          BUZZ_TEST_SEARCH_INDEXES_DELETIONS: "1"
+        run: bash scripts/ci/integration.sh scheduler
+      - name: Stop relay and reset its state
+        run: |
+          pid="$(cat /tmp/buzz-relay.pid)"
+          kill "$pid"
+          while kill -0 "$pid" 2>/dev/null; do sleep 1; done
+          psql --dbname postgres -v ON_ERROR_STOP=1 \
+            -c 'DROP DATABASE buzz WITH (FORCE)' -c 'CREATE DATABASE buzz'
+          docker exec buzz-redis redis-cli FLUSHALL
+
+      # start-relay-for-tests.sh re-applies the schema and the community seed.
+      - name: Start relay
+        run: ./scripts/start-relay-for-tests.sh --no-build
+      - name: Relay e2e
+        env:
+          RELAY_URL: ws://localhost:3000
+          RELAY_HTTP_URL: http://localhost:3000
+          GIT_CREDENTIAL_NOSTR_BIN: ${{ github.workspace }}/target/ci/git-credential-nostr
+          BUZZ_CLI_BIN: ${{ github.workspace }}/target/ci/buzz
+        run: bash scripts/ci/integration.sh relay
+      - name: Upload relay logs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ghost-kitchen-integration-relay-logs
+          path: /tmp/buzz-relay*.log
+          if-no-files-found: ignore
+          retention-days: 3
+
+  # The single required check on main. When a path filter skips the
+  # PostgreSQL matrix, GitHub reports it under its unexpanded name
+  # (`PostgreSQL (${{ matrix.lane.name }})`), so the lanes cannot be required
+  # one by one. This job always runs and fails when any job failed or was
+  # cancelled; a job the path filter skipped counts as passing.
+  result:
+    name: CI Result
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: always()
+    needs: [changes, checks, lint, unit, postgres, integration]
+    permissions: {}
+    steps:
+      - name: Check job results
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")' > /dev/null

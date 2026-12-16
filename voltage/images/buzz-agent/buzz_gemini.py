@@ -1,0 +1,24 @@
+#!/usr/bin/python3 -I
+"""The pinned Google sign-in and launch environment for Antigravity."""
+import os
+
+AGY = '/usr/local/bin/agy'
+ACP = '/usr/local/lib/buzz-gemini/agy'
+# The image supplies the system CA bundle. No inherited provider, proxy,
+# keyring, loader, or settings variables reach agy.
+GOOGLE_ENV = {
+    'HOME': '/home/agent',
+    'PATH': '/usr/local/bin:/usr/bin:/bin',
+    'LANG': 'C.UTF-8',
+}
+GIT_IDENTITY = ('GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL')
+
+
+def runtime_env(env):
+    return GOOGLE_ENV | {key: env[key] for key in GIT_IDENTITY if key in env}
+
+
+if __name__ == '__main__':
+    # The harness's command identity remains agy for default args and quota
+    # handling. The wrapper always runs native ACP with the image's settings.
+    os.execve(AGY, [AGY, 'acp', '--disable-telemetry'], runtime_env(os.environ))

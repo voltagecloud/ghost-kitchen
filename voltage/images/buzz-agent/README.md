@@ -1,0 +1,336 @@
+# Remote developer agent image
+
+Run the Ghost Kitchen harness and developer tools inside a Kubernetes [Agent Sandbox](https://agent-sandbox.sigs.k8s.io/docs/sandbox/custom_sandbox/image/).
+Each developer supplies their own accounts at runtime.
+
+The image contains Codex and Claude ACP adapters, Rust, Node, Go, Python, Git, GitHub CLI, `via`, `kubectl`, and SQL clients.
+It also contains the Antigravity CLI (`agy` 1.5.29), whose `agy acp` server runs Gemini workers. `install-agy.sh` pins Google's release by SHA-512 for each architecture, and the paseo-daemon image installs the same release. The binary is root-owned, so its background updater cannot replace it.
+For the `rust-crap-score` engineering skill, it also has `cargo-llvm-cov` 0.8.5 (checksum-pinned release), `knots` 1.16.0 (built from crates.io with its published lockfile), and the toolchain's `llvm-tools-preview` component. The skill rejects other versions.
+For browser tests and the `walkthrough-video` skill, it also contains Chromium's system libraries, ffmpeg, and Piper with two voices in `/opt/walkthrough-video` (`WALKTHROUGH_CACHE`).
+Each Playwright version needs its own browser build, so the image has no browser. Install the one that matches the repository's Playwright at runtime, for example `npx playwright install chromium` in the project's `packages/e2e`.
+Ghost Kitchen selects the runtime, model, persona, and arguments for each session.
+The image builds the Ghost Kitchen source of the commit it is built from; npm dependencies use the committed lockfile.
+
+## Build and test
+
+The build context is the repository root. `Dockerfile.dockerignore` next to the Dockerfile selects it.
+From the repository root:
+
+```bash
+sh voltage/images/buzz-agent/select-skills.sh --none /tmp/engineering-skills
+docker build --platform linux/amd64 -f voltage/images/buzz-agent/Dockerfile \
+  --build-context engineering-skills=/tmp/engineering-skills -t buzz-agent:local .
+cd voltage/images/buzz-agent
+bash test-image.sh buzz-agent:local
+bash test-harness.sh buzz-agent:local
+bash test-walkthrough.sh buzz-agent:local
+python3 -O test-native-agent.py buzz-agent:local
+python3 test-policy.py buzz-agent:local
+python3 test-accounts.py buzz-agent:local
+python3 test-gitleaks.py buzz-agent:local
+python3 test-checkpoint.py buzz-agent:local
+python3 test-checkpoint-shallow.py buzz-agent:local
+python3 test-checkpoint-storage.py buzz-agent:local
+python3 test-restore.py buzz-agent:local
+python3 test-gate.py buzz-agent:local
+python3 test-worker.py buzz-agent:local
+python3 test-cache.py buzz-agent:local
+python3 -O test-profile.py buzz-agent:local
+python3 test-cluster.py buzz-agent:local
+python3 test-skills.py buzz-agent:local
+python3 test-environment.py buzz-agent:local
+```
+
+To build with the engineering skills, replace `--none` with a local checkout:
+`sh voltage/images/buzz-agent/select-skills.sh ../engineering-skills /tmp/engineering-skills`.
+
+`test-image.sh` also runs `test-review.py`; run the Python script directly for focused review checks.
+These checks use synthetic tasks and accounts. Live GitHub, signing, `via`, cache, and staging behavior require end-to-end validation.
+Run the bundled Rust suites with `docker build --platform linux/amd64 --target package-checks -f voltage/images/buzz-agent/Dockerfile .`.
+Build and test `linux/arm64` on an arm64 host.
+
+## Sandbox contract
+
+The Sandbox starts Ghost Kitchen ACP with a short guide. The full Ghost Kitchen procedures are available in `/etc/buzz-agent/buzz-reference.md`. Explicit base prompt settings take precedence. Agent handoffs carry the objective, constraints, evidence and result.
+
+Use an immutable registry digest in `spec.podTemplate.spec.containers[].image`.
+Mount a disk-backed workspace at `/home/agent`; configure resource bounds and a shutdown grace period in the Pod template.
+Set `BUZZ_ACP_ACTIVITY_LOG=true` to emit tool and lifecycle records for external Alloy collection.
+Alloy retains sanitized events in Loki; workspace deletion must not delete the collected history.
+
+The provider supplies `BUZZ_SANDBOX_POD_UID` through the downward API and binds its Secret to `BUZZ_SANDBOX_INITIAL_POD_UID`.
+If these UIDs differ, the entrypoint refuses startup. A replacement Pod requires explicit workspace recovery.
+New sessions load the developer's current account profile.
+Checkpoints use the developer's S3 prefix and service account from Terraform.
+The harness stops adapter processes before invoking `buzz-agent-checkpoint save`, including cancellation during startup.
+Each full snapshot records shallow Git boundaries and validates its bundle in an independent repository before upload.
+Full-snapshot restore preserves these boundaries, local branches, tags, and remote-tracking refs without contacting the forge.
+For older full snapshots without boundary metadata, restore reconstructs missing parent boundaries and then runs `git fsck`.
+Missing trees, missing blobs, and other integrity failures stop recovery and remove the staged destination.
+Full snapshots retain manifest version 1. Older images restore complete histories, but cannot restore shallow bundles.
+Publish and promote the updated agent image before recovering a session with shallow repositories.
+A failed final save is quarantined (below). Only if the quarantine also fails does the reaper hold the Sandbox for 24 hours; do not delete its workspace then.
+
+**Quarantine.** When the final save on stop fails, the harness runs `buzz-agent-checkpoint quarantine` (90-second limit).
+It packs the workspace like a save, but runs no secret scan and validates no bundle, and stores it as `<prefix><session>/quarantine/<uuid>.tar.gz`.
+Excluded paths (private runtime files, `.env*`, and the credential names in `PRIVATE_NAMES`) stay out. A credential the agent wrote into other files is kept.
+A repository without a usable origin is saved whole. One whose HEAD has no commit (a new `git init`, an orphan checkout) keeps its other branches, its latest stash, and every file, unstaged.
+Restoring a repository without a usable origin clears the origin URL but keeps its remote-tracking refs.
+If restore refuses a quarantined repository's saved history (for example a replace ref or a commit that fails `git fsck`), it restores that repository's files on its branch with no commits and keeps the history at `.git/quarantined-history.bundle`. The other repositories restore normally, and `restore-once` reports the count as `history_refused`.
+The harness still exits non-zero, writes no termination receipt, and reports `checkpoint_quarantined` or `checkpoint_quarantine_failed` in activity.
+The Pod's `emptyDir` lives only as long as its node: spot interruptions and autoscaler scale-down remove it within minutes. The quarantine archive is the copy that survives.
+A checkpoint holds at most 256 MiB of source and 50,000 files.
+It also carries the harness's handoff-return claims, `.buzz/handoff-returns/<agent hex>.json` (at most 16 files of 1 MiB each, secret-scanned like source), so a restored deny-only gate still drops a return to a handoff it already claimed. A restore of the previous session's final save (`BUZZ_CHECKPOINT_RESTORE_SOURCE` is `receipt` or `quarantine`) keeps full coverage. Any other restore, including one with no source, may predate a lost session's claims, so its first start refuses a return to any unclaimed handoff sent before it, with a `Return outcome unknown` notice that links the handoff. Lock files, temporary files and the rest of `.buzz` stay behind. An image that does not carry them leaves the store missing, and the harness then refuses a return to any handoff sent before it started.
+A repository whose HTTPS `origin` shares a branch tip with it, as `git ls-remote` reports at save time, is saved against origin: only commits beyond origin's branches, changed and untracked files, deletions, local branches, and tags origin lacks (annotated tag objects by content).
+The save asks every origin at once, using the normalized URL and global Git configuration that restore uses, with one 20-second deadline for all of them.
+Its restore clones `origin` with the Sandbox's GitHub credential, so pushed content of any size does not count against the budget.
+The bundle holds only what the agent owns: HEAD, local branches, the stash, and tags origin lacks, beyond origin's branch tips.
+If a branch the checkpoint builds on was deleted or force-pushed after the save, restore fetches its commit from origin by name, which GitHub still serves; restore fails only if origin no longer has the commit.
+Any other repository (no remote, an SSH origin, origin unreachable in time, or nothing pushed) is saved whole: full history and every file.
+A checkpoint without an origin-based repository keeps manifest version 1, which older images restore.
+Origin-based snapshots do not save Git notes (`refs/notes`) or stash entries other than the latest.
+
+Explicit checkpoint recovery sets `BUZZ_CHECKPOINT_RESTORE_KEY` in the launch Secret; it is empty otherwise.
+After the developer profile bootstrap and before the harness starts, the entrypoint runs `buzz-agent-checkpoint restore-once`.
+The key must be under the developer's `BUZZ_CHECKPOINT_PREFIX`. A failed restore stops startup; the harness never starts with an empty workspace.
+A key under a session's `quarantine/` prefix restores without the restore-time secret scan, which would refuse it again. The key decides this, not the archive's manifest.
+The restore moves repositories into `/home/agent` without overwriting existing paths, places the harness's claim files file by file (an identical file is kept, a different one stops the restore), then writes `.config/buzz-agent/checkpoint-restored.json`.
+A container restart with that marker skips the restore and keeps newer edits.
+After a successful save, the harness writes `{"version":1,"checkpoint":"<key>"}` to `/dev/termination-log` for the reaper.
+
+`buzz-subagent review` runs an independent static review of committed local work without publishing it.
+Quality, security, and independent roles use fresh Codex or Claude sessions in separate checkouts.
+Codex uses bounded MCP file reads, disables shell tools, and retains read-only sandbox enforcement.
+Claude exposes only `Read`, `Grep`, and `Glob`, with external MCP servers disabled.
+The supervisor bounds runtime and captured output, and reaps detached descendants on every exit path.
+Reviews reject changed source revisions, dirty worktrees, malformed results, and contradictory verdicts.
+A per-session lock permits one review at a time; reviews need no Kubernetes token or additional Pod.
+See [the agent guide](subagents.md) for commands and exit statuses.
+
+Implementation sub-agents run as short-lived worker Sandboxes, each in its own Pod, so one busy or failing worker does not stop the others.
+An orchestrating session with the Ghost Kitchen `subagent_token` Pod option gets `buzz-subagent` credentials at `/var/run/secrets/buzz-subagents`; `buzz-agent-profile run` then links `/etc/buzz-agent/subagents.md` from the Claude Code and Codex global instructions.
+`buzz-subagent spawn` creates a SandboxClaim against the developer's `agent-worker` pool with `BUZZ_WORKER_*` variables; `list`, `status`, `wait`, `result`, and `cancel` follow it.
+A worker runs `buzz-agent-profile work`: the same profile bootstrap, then `buzz-agent-worker`, which clones the repository, works on `worker/<task>` from the base branch with Claude Code or Codex non-interactively, commits any remaining edits, pushes the branch, writes `<developer>/workers/<task>/result.json`, and exits with the runtime's status.
+Worker activity records carry metadata only, not the focus or runtime output.
+Headless Codex workers store diagnostics in `/home/agent/.codex-logs/private`. The optional memory volume lasts for the life of the Pod.
+Worker lifetimes must be at least three minutes, including two minutes reserved for publishing results.
+The runner retains only the final 4,000 output characters and stops the runtime process group before inspecting the checkout.
+Timeouts return 124; SIGTERM returns 143 after stopping the runtime's children.
+Result reads distinguish missing results from AWS permission or connection failures.
+
+The image includes Debian's `bubblewrap` (`/usr/bin/bwrap`, without the setuid bit), so build jobs can run a checkout command in separate user, mount, PID, and network namespaces.
+Bubblewrap works only where the worker Pod permits unprivileged user namespaces and an unmasked `/proc`.
+The staging worker template in the infrastructure configuration enables this; interactive session Pods keep the default restricted profile, where `bwrap` fails to create namespaces.
+
+### Build and test jobs
+
+A thread-bound Sandbox can wake on a terminal result when the submission
+includes `--wake-from` with the event ID of the request that authorized the
+job. The request must be an event of the current turn: the harness records
+each turn's events before the prompt starts, and `job submit` stores the
+harness's turn nonce with the job. A retry from a later turn replays the
+recorded binding. The harness checks that request, its turn, and the thread
+before publishing the signed completion and again before starting a turn. A
+busy recipient receives the completion after its current turn ends.
+
+A registered wake holds idle shutdown until the completion is queued, or until
+five minutes after the wake deadline (worker shutdown plus two minutes). This
+hold stays on while job status or the inbox is unreadable. A missing worker
+outcome (`lost` or `unknown`) does not wake the recipient before the deadline,
+so a late outcome record can still arrive. After the deadline, the unresolved
+state is the wake. Once a wake is queued, its request and signed event are
+deleted; the newest 64 queue and ACP receipts stay for `job status`.
+A wake that is not queued by the end of that hold, for example because its
+source lost access, is retired: the harness stops polling it, and `job status`
+reports `wake_delivery: expired`. Read the outcome there; no wake follows.
+
+A queued wake is checked again before its turn starts. If the relay cannot
+answer that check, the wake stays queued and is retried. A wake is delivered at
+most once: if its prompt fails after dispatch (the agent exits, or an idle or
+hard timeout), it is not requeued, and `job status` reports
+`wake_delivery: outcome_unknown`. A turn the harness interrupts for a new
+message keeps the wake in its merged re-prompt. When that re-prompt finishes,
+the wake is `acknowledged`. With interrupt framing, the new message supersedes
+the interrupted request, so `acknowledged` means the result was shown to the
+agent, not that the agent acted on it.
+
+Use `buzz-subagent job` from the normal agent shell. Submit the trusted
+`voltagecloud/ghost-kitchen` repository at a full commit SHA. Reuse the job ID if a
+submission acknowledgement is lost.
+
+```sh
+job_id="job-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+buzz-subagent job submit --id "$job_id" --repo https://github.com/voltagecloud/ghost-kitchen \
+  --revision "$published_sha" --wake-from "$request_event_id" -- git diff --check HEAD^ HEAD
+buzz-subagent job status "$job_id"
+```
+
+Omit `--wake-from` for a job that you will inspect or return manually. Use
+`buzz-subagent job cancel "$job_id"` to record cancellation before deleting its
+claim. A missing worker outcome can report `lost` or `unknown`. If the ACP
+request has no durable acknowledgement, status reports
+`wake_delivery: outcome_unknown` once a wake was reserved. Check the prior
+recipient turn before asking for another wake.
+
+The worker checks durable admission before cloning and takes a
+`buzz-heavy` slot before execution. The command runs in a private namespace
+with the checkout and image tools mounted, and no network. It cannot create
+nested user namespaces. Of `/etc`, only `/etc/alternatives` is mounted, so
+Debian's `cc`, `c++`, `awk` and similar symlinks resolve. Jobs require an
+image and worker kernel that support this namespace. If the checkout has
+`Cargo.toml` and `Cargo.lock`, the worker first runs `cargo fetch --locked`
+without credentials, from outside the checkout, into a per-job Cargo home. It
+mounts the fetched registry and Git dependencies read-only and sets
+`CARGO_NET_OFFLINE=true`. A failed fetch is `unavailable` with no tested
+revision. Cargo commands also need the checkout's pinned toolchain in the
+image; the preflight runs `cargo -V` offline and reports `unavailable` if it
+is missing. Other package managers get no prefetch, so their inputs must
+already be in the checkout.
+The controller keeps the output tail in `work/<job-id>/job.log` and records
+the tested revision when execution is established. Bubblewrap reports through
+`--json-status-fd` whether it executed the command. If it did not, the outcome
+is `unavailable` with no tested revision or exit code, even if Bubblewrap
+exited 1. A command exit of 126 or 127 is `failed`. The outcome's `log` field
+is `retained`, `truncated` (only the final 16,000 bytes), or `none` (no log
+was written).
+
+Run `python3 voltage/images/buzz-agent/test-job.py` for local protocol
+fixtures. `test-image.sh` runs the same fixtures inside the image in CI. The
+real Bubblewrap test skips there, because Docker denies nested user
+namespaces. Set `BUZZ_REQUIRE_ISOLATION_TEST=1` on a worker with Bubblewrap,
+so it fails instead of skipping, to verify the command cannot read controller
+fixtures during execution.
+
+Heavy jobs share each worker through a node-local gate. `/opt/buzz-heavy/bin` is first on `PATH`; its `cargo` and `go` wrappers run compiling commands (`build`, `check`, `clippy`, `test`, `run`, and similar) through `buzz-heavy`, which holds one of the node's slots while the command runs.
+Other heavy commands, such as browser test suites, can use `buzz-heavy -- <command>` directly. Nested calls reuse the outer slot.
+The gate is the same image run as `buzz-agent-gate` by a DaemonSet on agent workers (`BUZZ_HEAVY_SLOTS`, default 2), reached at `BUZZ_HEAVY_GATE` (default `agent-gate.buzz-agent-gate.svc.cluster.local:7070`).
+A slot is released when its connection closes, including when the job crashes. If the gate is unreachable, the command runs without admission and prints a warning.
+
+After the entrypoint verifies the Kubernetes Sandbox Pod binding, it uses
+`BUZZ_ACP_AGENT_COMMAND` to default `BUZZ_ACP_PERMISSION_MODE` to
+`agent-full-access` for Codex and `bypassPermissions` for Claude.
+An explicit mode takes precedence. The harness negotiates the mode when it
+creates a session. If the requested mode is `agent-full-access`, Codex must
+advertise and confirm it before the harness sends a prompt.
+Claude can still enforce managed permission settings and explicit tool rules.
+
+## Developer accounts
+
+Each developer enrolls one profile with `buzz paseo setup`, through the Sandbox manager over the relay. Every one of their Sandboxes and workers loads it.
+Terraform creates the empty Secrets Manager secret per developer; the manager writes it, and the developer's `agent-workspace` and `agent-worker` service accounts can only read its exact ARN.
+The manager sets `BUZZ_DEVELOPER_ID`, `BUZZ_DEVELOPER_PROFILE_ARN`, `BUZZ_CHECKPOINT_BUCKET`, and `BUZZ_CHECKPOINT_PREFIX` (`<id>/`) in each launch from its developer config, replacing any value the request sends, and fills in the profile's `developer` from the signing owner's entry.
+[profile.example.json](profile.example.json) shows the stored shape.
+
+The bootstrap checks the profile against Ghost Kitchen's verified owner, then writes Git identity, GitHub, via, the agent signing key, and the vault's Depot credential to private workspace files.
+Missing profiles, owner mismatches, and unsafe paths refuse startup. A new enrollment takes effect for new sessions; running sessions keep their credentials, so revoke upstream tokens when required.
+Credential files are excluded from checkpoints, including quarantines. The image test uses a Secrets Manager emulator.
+
+`models` accepts these optional credentials:
+
+| Field | Account | Runtime |
+| --- | --- | --- |
+| `openai_api_key` | OpenAI API billing | `OPENAI_API_KEY`; Codex login through its CLI |
+| `codex_access_token` | ChatGPT Business or Enterprise seat | `CODEX_ACCESS_TOKEN` |
+| `anthropic_api_key` | Anthropic API billing | `ANTHROPIC_API_KEY` |
+| `claude_oauth_token` | Claude subscription seat | `CLAUDE_CODE_OAUTH_TOKEN` |
+| `openrouter_api_key` | OpenRouter billing | `OPENROUTER_API_KEY`; `BUZZ_AGENT_PROVIDER=openrouter` unless the agent sets one |
+
+To use both subscriptions in parallel, enroll `codex_access_token` and `claude_oauth_token` together. Neither has a refresh token, so any number of Sandboxes can use them at once.
+- **Codex:** a workspace owner allows [Codex access tokens](https://learn.chatgpt.com/docs/enterprise/access-tokens); the developer creates one (`at-…`) at `chatgpt.com/admin/access-tokens`, within the workspace's expiry limit. Re-enroll before it expires.
+- **Claude:** run `claude setup-token` on the developer workstation and store the one-year token.
+
+A profile can contain `openai_api_key` or `codex_access_token`, not both: Codex reads the access token first, so mixing them would hide which account runs.
+A profile can contain `anthropic_api_key` or `claude_oauth_token`, not both. Claude Code prefers an API key, so mixing them would bill the API silently.
+`openrouter_api_key` serves the Ghost Kitchen agent runtime (`buzz-agent`), which can run any OpenRouter model: set the agent's model to an OpenRouter model ID such as `qwen/qwen3-coder`.
+For a [routed Codex worker](../../../docs/work-account-routing.md#codex-subscription), the manager selects a workspace token for one Sandbox generation.
+The bootstrap requires the packaged adapter and a routed profile without model credentials.
+It removes the launch token before running helpers and sets `CODEX_ACCESS_TOKEN` when starting the harness.
+An absent token, mixed credentials or a mismatched profile stops the launch.
+
+The bootstrap refuses an inherited `OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, or `AGY_ADC_AUTH`.
+
+### Gemini
+
+The `gemini` runtime runs the pinned Antigravity CLI (`agy acp`) under `buzz-acp`. It requires a manager-authorized Gemini work-account launch. Unrouted Sandboxes and standalone subagent claims have no Gemini credential delivery.
+
+- **Storage and delivery:** the manager keeps native Google sign-in in its Kubernetes work-account store and delivers the chosen account through that Sandbox generation's Secret. Sandbox identities can read the AWS developer profile, which contains no Gemini sign-in. Kubernetes diagnostics exclude Secrets.
+- **Startup:** the bootstrap consumes the launch credential, runs the pinned `/usr/local/bin/agy` against the fixed `voltage.cloud` domain, and refuses Gemini startup if the credential is missing or rejected. ACP uses fixed arguments, a controlled environment, and the system CA bundle.
+- **Pre-release profiles:** if a prerelease build ever enrolled Gemini into a shared AWS profile, revoke that Google sign-in before enrolling it again through work accounts. A successful profile update removes the legacy field from the current AWS version. Earlier AWS versions can remain readable under existing permissions, so updating the profile alone does not revoke the old sign-in.
+- **Trust limit:** the cached email helps a trusted developer catch accidental account selection. It provides no independent identity verification. A token refresh does not re-derive it. The Sandbox and its tools run as the same user as agy, so they can replace the auth state after startup.
+- **Validation limits:** live Google sign-in, real quota exhaustion, and Gemini Team seat entitlement still need verification.
+- **Limits:** `buzz-acp` maps agy's "You've reached your … quota limit" and "N-hour usage limit reached" errors to the `account_limit` stop (`usage_limit`).
+Model credentials stay in process environments and are never written to workspace files or command lines. Tools that the agent runs inherit them: the agent's tool shell can start from a cleared environment, so the bootstrap lists them in `BUZZ_ACP_MCP_FORWARD_ENV`, which `buzz-acp` forwards into that shell through a 0600 file outside the workspace. `buzz-agent-review` uses them to run its reviewer.
+The profile bootstrap also forwards present pod identity settings: `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_REGION`, `AWS_DEFAULT_REGION`, and `AWS_STS_REGIONAL_ENDPOINTS`.
+For EKS Pod Identity, it forwards `AWS_CONTAINER_CREDENTIALS_FULL_URI` and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`.
+Unset or empty settings are skipped. The projected tokens stay in pod-local files; only their paths and identity configuration are forwarded.
+Tool shells use the same pod identity as native harness shells.
+This requires an agent-image rebuild and deployment, followed by Pod recreation.
+The entrypoint path without `BUZZ_DEVELOPER_PROFILE_ARN` does not generate this forward list and is unchanged.
+The checkpoint secret scan also refuses Claude subscription tokens and the agent's Nostr private key, as an `nsec` anywhere or as hex after `BUZZ_PRIVATE_KEY`, `BUZZ_ACP_PRIVATE_KEY`, or `NOSTR_PRIVATE_KEY`.
+Its allowlist names only the public test keys in this repository, by exact value; `test-gitleaks.py` fails if a tracked file holds any other.
+
+When the manager config sets `paseo_daemons`, it generates pairing and gateway credentials only in the narrow Secret `paseo-daemon-<id>`.
+The profile carries no Paseo or gateway fields. Sandbox images need no profile-schema change for daemon provisioning.
+The manager preserves existing credentials on enrollment and returns only the password, server ID, offer URL, and gateway public key.
+
+### Commit signing
+
+Every commit and tag is signed with an agent-only SSH key, `git.ssh_signing_key` in the profile: one OpenSSH Ed25519 private key.
+The GPUI enroll form generates it with `ssh-keygen`. Once the manager stores the profile, the developer's local GitHub CLI (`gh`) adds the public half to their GitHub account as a signing key; otherwise the form shows the key and the steps to add it. Commits then show as Verified with the developer's verified Git email. The agents' GitHub token needs no account permission.
+The bootstrap writes it to `.config/buzz-agent/ssh-signing-key` (mode `0600`, excluded from checkpoints), and `buzz-agent-account init` configures `gpg.format ssh` with `commit.gpgsign` and `tag.gpgsign`. Without the key, Git refuses to commit.
+The developer's own GPG key never leaves their device. Revoke agent signing by deleting that key under GitHub → Settings → SSH and GPG keys; enrolling again creates a new one.
+
+### Depot build cache
+
+Every developer's agents share one Depot organization token, kept in the development vault.
+The via profile names it with a `depot` service; at startup the bootstrap reads both values with the profile's 1Password service account token:
+
+```toml
+[services.depot]
+description = "Depot build cache"
+provider = "onepassword"
+secrets.organization = "op://Example Agents/Depot/organization"
+secrets.token = "op://Example Agents/Depot/credential"
+```
+
+Without the service, or when the vault read fails, the session starts without the remote cache and logs `Depot cache unavailable`.
+The harness and its tools inherit the cache configuration.
+The image pins Depot CLI and sccache; each repository selects its Turborepo version.
+Rust uses sccache's WebDAV backend, Turborepo uses `TURBO_API`, and Go 1.24+ uses `depot gocache`.
+Credentials stay in private runtime files and are excluded from workspace checkpoints.
+[Depot cache authentication](https://depot.dev/docs/cache/authentication) requires a user or organization token; project tokens do not work.
+
+For acceptance, build the same revision twice from separate empty build directories or fresh Sandboxes.
+Record elapsed time and remote hits/misses for Rust, Turborepo, and Go. Match compiler versions, build flags, and paths.
+Verify that a revoked token cannot read or write the cache. A successful local build alone does not prove remote reuse.
+
+To test the Rust cache with an existing private Depot environment file:
+
+```bash
+python3 voltage/images/buzz-agent/test-depot.py buzz-agent:local \
+  --depot-env "$HOME/.config/depot/sccache.env"
+```
+
+This builds a unique fixture in two fresh containers. The first must upload; the second must report a remote hit without cache errors.
+The test prints only counts and elapsed time. It does not persist credentials outside the disposable containers.
+
+## Shared ChatGPT login
+
+A profile may select `codex_login` instead of `openai_api_key` or `codex_access_token`.
+Its fields are the fixed internal broker URL, its public CA certificate, and a broker credential.
+The real upstream refresh token stays with the manager.
+Both interactive and worker bootstrap call the broker before starting their harness.
+Revoked or unavailable credentials stop startup with a fixed refusal that contains no token values.
+
+Bootstrap writes a private `.codex/auth.json` with short-lived tokens and a versioned broker credential,
+plus `config.toml` selecting file storage. It sets `CODEX_REFRESH_TOKEN_URL_OVERRIDE` and
+`CODEX_CA_CERTIFICATE` (system trust roots plus the broker CA). These files are excluded from checkpoints.
+Codex 0.159.3 refreshes through that override and persists the returned broker credential.
+Do not upgrade Codex without checking this contract. See the
+[broker rollout and recovery guide](../buzz-sandbox-reaper/codex-login.md).
+
+Run the local TLS bootstrap test with synthetic credentials:
+
+```sh
+python3 voltage/images/buzz-agent/test-codex-login.py buzz-agent:local
+```

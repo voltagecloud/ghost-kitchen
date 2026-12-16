@@ -1,0 +1,472 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const prefix = process.env.PASEO_TEST_PREFIX;
+assert.ok(prefix, "Install the stock Paseo test dependencies under PASEO_TEST_PREFIX");
+const load = createRequire(join(prefix, "package.json"));
+const { build } = load("esbuild");
+const React = load("react");
+const { create, act } = load("react-test-renderer");
+
+const dir = await mkdtemp(join(tmpdir(), "buzz-channels-client-"));
+after(() => rm(dir, { recursive: true, force: true }));
+const output = join(dir, "plugin.cjs");
+const host = {
+  "react-native": 'export const Pressable = "Pressable", Text = "Text", View = "View", ScrollView = "ScrollView";'
+    + 'export const StyleSheet = { create: (styles) => styles }, Linking = {};'
+    + 'export const Platform = { OS: "web", select: (options) => options.web ?? options.default };',
+  "@getpaseo/plugin/client": `export const ${["openExternalUrl", "useAgent", "useComposer", "useComposers", "usePaseo"]
+    .map((name) => `${name} = () => { throw new Error("Unexpected call to ${name}"); }`).join(", ")};
+    // The host's live sessions and workspaces, as a test sets them in globalThis.paseoHost.
+    export const useAgents = (query) => (globalThis.paseoHost?.agents ?? []).filter((agent) => !query.hosts || query.hosts.includes(agent.hostId ?? "host"))
+      .filter((agent) => query.where(agent)).reduce((groups, agent) => {
+        const key = query.groupBy(agent);
+        const group = groups.find((entry) => entry.key === key);
+        if (group) group.items.push({ id: agent.id }); else groups.push({ key, items: [{ id: agent.id }] });
+        return groups;
+      }, []);
+    export const useWorkspace = (id, select) => {
+      const workspace = globalThis.paseoHost?.workspaces?.[id];
+      return workspace ? (select ? select(workspace) : workspace) : null;
+    };
+    export const useWorkspaces = (query) => Object.values(globalThis.paseoHost?.workspaces ?? {}).filter((workspace) => query.where(workspace))
+      .map((workspace) => ({ id: workspace.id, key: workspace.id }));
+    export const useRpc = (contract) => (input) => globalThis.workspaceRequestRpc(contract.name, contract.input.parse(input));`,
+  "@getpaseo/plugin/client/ui": `import React from "react";
+    export const ${["Action", "Combobox", "ComposerPill", "Icon", "Markdown", "ScrollView", "SettingsAction", "SettingsCard", "SettingsInput", "SettingsRow", "SettingsSelect", "SettingsSwitch", "SidebarRow", "TextInput", "WorkspaceRowBadge"]
+      .map((name) => `${name} = "${name}"`).join(", ")};
+    export const Modal = Object.assign(({ children, ...props }) => React.createElement("Modal", props, children), { Content: "ModalContent" });
+    export const useToast = () => ({ error() {}, show() {} });
+    export function FlatList({ data, renderItem, keyExtractor }) {
+      return data.map((item) => React.createElement(React.Fragment, { key: keyExtractor(item) }, renderItem({ item })));
+    }`,
+};
+await build({
+  entryPoints: [fileURLToPath(new URL("./channels/index.client.tsx", import.meta.url))],
+  outfile: output, bundle: true, platform: "node", format: "cjs", jsx: "automatic",
+  nodePaths: [join(prefix, "node_modules")],
+  plugins: [{ name: "paseo-host", setup(builder) {
+    builder.onResolve({ filter: /^react(\/jsx-runtime)?$/ }, ({ path }) => ({ path: load.resolve(path), external: true }));
+    builder.onResolve({ filter: /^(react-native|@getpaseo\/plugin\/client(\/ui)?)$/ }, ({ path }) => ({ path, namespace: "host" }));
+    builder.onLoad({ filter: /.*/, namespace: "host" }, ({ path }) => ({ contents: host[path] }));
+  } }],
+});
+const contribute = load(output).default;
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+after(() => { delete globalThis.IS_REACT_ACT_ENVIRONMENT; });
+
+const theme = { colors: { foreground: "#111", foregroundMuted: "#555" } };
+const start = () => () => {};
+/**
+ * The plugin contributed to a fake client. `opened` records each screen and
+ * panel the client opened and each RPC it called; `rpc(name, input)` answers
+ * RPCs (by default it rejects).
+ */
+function fixture({ rpc = async (name) => { throw new Error(`Unexpected RPC ${name}`); } } = {}) {
+  const screens = new Map(), sidebar = new Map(), badges = new Map(), views = new Map(), subscriptions = new Map();
+  const newWorkspaceItems = new Map(), panels = new Map();
+  const opened = [];
+  const register = (items) => (entry) => { items.set(entry.id, entry); return () => items.delete(entry.id); };
+  const cleanup = contribute({
+    addScreen: register(screens),
+    addSidebarHeaderItem: register(sidebar),
+    addWorkspaceRowBadgeItem: register(badges),
+    addSidebarView: register(views),
+    addNewWorkspaceItem: register(newWorkspaceItems),
+    addWorkspacePanel: register(panels),
+    addComposerItem: start,
+    openScreen: (input) => opened.push({ screen: input }),
+    openPanel: (panel, options) => opened.push({ panel, options }),
+    rpc: (contract, input) => { opened.push({ rpc: contract.name, input: contract.input.parse(input) }); return rpc(contract.name, input); },
+    subscribe(contract, input, onEvent) {
+      contract.input.parse(input);
+      subscriptions.set(contract.name, (event) => onEvent(contract.event.parse(event)));
+      return () => subscriptions.delete(contract.name);
+    },
+  });
+  return { screens, sidebar, badges, views, panels, newWorkspaceItems, opened, publish: (name, event) => act(() => subscriptions.get(name)(event)), cleanup };
+}
+
+const hex = (n) => n.toString(16).padStart(64, "0");
+const id = (n) => `11111111-1111-4111-8111-${String(n).padStart(12, "0")}`;
+const thread = (n) => ({
+  root: hex(n), messages: 1, people: ["Taylor"], starter: null, participants: [],
+  openable: true, lastAt: 100, lastAuthor: "Taylor", lastPreview: `Preview ${n}`,
+});
+const channel = (n, name, threads = []) => ({
+  channel: id(n), name, directory: name, path: `/home/fixture/workspaces/${name}`, people: [], threads,
+});
+const quiet = channel(1, "quiet");
+const payments = channel(2, "payments", [thread(1), thread(2)]);
+const agents = channel(3, "agents", [thread(3)]);
+const activity = { status: "live", error: null, refreshedAt: 100_000, channels: [quiet, payments, agents] };
+
+// The image's daemon stays on one Paseo version while apps update ahead of it.
+// CI runs this file with each supported app version's packages.
+test("the Paseo app under test accepts this plugin's client bundle", async () => {
+  const { assertPluginCompatibility } = await import(pathToFileURL(load.resolve("@getpaseo/protocol/plugin-requirements")).href);
+  const { version } = JSON.parse(await readFile(join(prefix, "node_modules/@getpaseo/protocol/package.json"), "utf8"));
+  const manifest = JSON.parse(await readFile(new URL("./channels/paseo-plugin.json", import.meta.url), "utf8"));
+  // Before it runs a client bundle, an app checks requirements.app, or requirements.paseo without it.
+  assertPluginCompatibility({ ...manifest, version, runtime: "app" });
+});
+
+const sidebarRows = (view) => view.root.findAllByType("SidebarRow").map(({ props }) => props);
+const rendered = (view) => JSON.stringify(view.toJSON());
+/** The text a rendered node shows, its nested texts joined. */
+const textOf = (node) => typeof node === "string" ? node : node.children.map(textOf).join("");
+
+test("the sidebar has Ghost Kitchen mentions and no Ghost Kitchen channels section; the plugin has no channels screen", async (t) => {
+  const app = fixture();
+  const opened = [];
+  const props = { theme, currentScreen: null, openScreen: (destination) => opened.push(destination) };
+  const Mentions = app.sidebar.get("buzz-mentions").Component;
+  assert.deepEqual([...app.sidebar.keys()], ["buzz-mentions"]);
+  assert.deepEqual([...app.screens.keys()], ["inbox"]);
+  assert.deepEqual([...app.badges.keys()], ["buzz-channel-activity"]);
+  assert.deepEqual([...app.views.keys()], ["recent-workspaces"]);
+  // No work board panel: OrderUp owns it. The only panel is People.
+  assert.deepEqual([...app.panels.keys()], ["buzz-people"]);
+  assert.equal(app.sidebar.get("buzz-mentions").title, "Ghost Kitchen mentions");
+  assert.equal(app.screens.get("inbox").title, "Ghost Kitchen mentions");
+  let view;
+  t.after(async () => {
+    if (view) await act(() => view.unmount());
+    app.cleanup();
+  });
+  await act(() => { view = create(React.createElement(Mentions, props)); });
+  const labels = () => sidebarRows(view).map(({ label }) => label);
+  assert.deepEqual(labels(), ["Ghost Kitchen mentions"]);
+  await app.publish("channels.activity", activity);
+  assert.deepEqual(labels(), ["Ghost Kitchen mentions"]);
+  assert.doesNotMatch(rendered(view), /Ghost Kitchen channels|All channels|\d+ active/);
+  await act(() => sidebarRows(view)[0].onPress());
+  assert.deepEqual(opened, [{ screenId: "inbox" }]);
+  await act(() => view.update(React.createElement(Mentions, { ...props, currentScreen: { screenId: "inbox", params: {} } })));
+  assert.equal(sidebarRows(view)[0].active, true);
+  await act(() => view.update(React.createElement(Mentions, props)));
+
+  const item = { type: "thread", channel: payments.channel, root_id: hex(1), latest_event_id: hex(2),
+    latest_event_time: 100, mentioning_author: hex(3), mentioned_key: hex(4), preview: "Please check this", unread: true };
+  for (const [supported, label] of [[null, "Ghost Kitchen mentions"], [false, "Ghost Kitchen mentions"], [true, "Ghost Kitchen mentions · 1 unread"]]) {
+    await app.publish("inbox.items", { status: "live", error: null, supported,
+      items: [item, { ...item, root_id: hex(3), unread: false }] });
+    assert.deepEqual(labels(), [label]);
+  }
+  // First-time team setup stays in Paseo's New workspace menu.
+  assert.ok(app.newWorkspaceItems.has("buzz-workspace-request"), "workspace creation stays in New workspace");
+});
+
+// The New workspace form, both the direct create and the approval request, is tested in
+// test-workspace-create-client.mjs.
+
+// Slice 1f (voltage/paseo-public-workspaces.md, "Finding threads"): the
+// workspace row opens its thread, and needs-you goes to Ghost Kitchen mentions, whose
+// screen also opens what a row asked for. There is no Ghost Kitchen channels screen.
+const nowSecs = () => Math.floor(Date.now() / 1000);
+const link = (channelId, root) => `buzz://message?channel=${channelId}&id=${root}`;
+/** A live Paseo session of workspace `ws1` that recorded `root` of `channelId` as its thread. */
+const session = (agentId, channelId, root, status = "running") => ({
+  id: agentId, hostId: "host", workspaceId: "ws1", status, title: "Payments fix",
+  lastActivityAt: new Date().toISOString(), metadata: { "buzz-channels.thread": link(channelId, root) },
+});
+/** An agent row by the reader rule: a fresh summary of a public owner in `state`, `age` seconds old. */
+const summaryAgent = (n, state, owner, age = 30) => ({
+  pubkey: hex(700 + n), name: `Agent ${n}`, owner, state, reason: "", source: "summary", at: nowSecs() - age, text: "",
+});
+const avery = { pubkey: hex(901), name: "Avery" };
+const sam = { pubkey: hex(902), name: "Sam" };
+const colorsFull = { ...theme.colors, border: "#ddd", surface0: "#fafafa", surface1: "#fff", surface2: "#eee", accent: "#00f", statusDanger: "#f00", statusWarning: "#fa0" };
+const inboxFor = (Inbox, props) => React.createElement(Inbox, { theme: { colors: colorsFull }, params: {}, host: { id: "host", label: "Host" }, ...props });
+const alerts = (view) => view.root.findAll((node) => node.props?.accessibilityRole === "alert" && node.type === "Text").map((node) => textOf(node));
+
+test("the workspace row opens its thread's session through Ghost Kitchen mentions; a failure keeps Try again", async (t) => {
+  let answer = async () => ({ agentId: "imported-1", imported: true });
+  const app = fixture({ rpc: (name, input) => answer(name, input) });
+  const Badge = app.badges.get("buzz-channel-activity").Component;
+  const Inbox = app.screens.get("inbox").Component;
+  const fresh = { ...thread(60), lastAt: nowSecs() - 60, rootPreview: "Fix the payments retry" };
+  const work = { ...payments, threads: [fresh] };
+  globalThis.paseoHost = { workspaces: { ws1: { id: "ws1", directory: work.path } }, agents: [session("agent-1", work.channel, fresh.root)] };
+  const views = [];
+  t.after(async () => {
+    for (const view of views) await act(() => view.unmount());
+    delete globalThis.paseoHost;
+    app.cleanup();
+  });
+  const mount = async (element) => { let view; await act(() => { view = create(element); }); views.push(view); return view; };
+  await app.publish("channels.activity", { ...activity, channels: [work] });
+  const badge = await mount(React.createElement(Badge, { workspaceId: "ws1", host: { id: "host", label: "Host" }, theme }));
+  const press = () => act(async () => { badge.root.findByType("Pressable").props.onPress({ stopPropagation() {} }); });
+  const pressable = badge.root.findByType("Pressable");
+  assert.equal(pressable.props.accessibilityRole, "link");
+  assert.equal(pressable.props.accessibilityHint, "Opens this thread's session");
+  assert.match(pressable.props.accessibilityLabel, /^Ghost Kitchen thread Running, .*: Payments fix$/);
+
+  // With a session bound to the thread, the row opens that session through the Ghost Kitchen mentions screen.
+  await press();
+  assert.deepEqual(app.opened, [{ screen: { screenId: "inbox" } }]);
+  const agentsOpened = [];
+  const navigation = { openAgent: (input) => agentsOpened.push(input.agentId), openWorkspace() {} };
+  const screen = await mount(inboxFor(Inbox, { navigation }));
+  await act(async () => {});
+  assert.deepEqual(agentsOpened, ["agent-1"]);
+  assert.ok(!app.opened.some((entry) => entry.panel || entry.rpc), "no panel opens and no thread is imported");
+  // Back on the screen later, the taken request does not open the session again.
+  await act(async () => { screen.update(inboxFor(Inbox, { navigation, params: { again: true } })); });
+  assert.deepEqual(agentsOpened, ["agent-1"]);
+
+  // Without a session, it opens the thread as a session (`thread.open`); a failure stays with Try again.
+  globalThis.paseoHost.agents = [];
+  await app.publish("channels.activity", { ...activity, channels: [{ ...work }] });
+  answer = async () => { throw new Error("no workspace for the channel"); };
+  await press();
+  assert.deepEqual(app.opened.at(-1), { rpc: "thread.open", input: { channel: work.channel, root: fresh.root, directory: "payments" } });
+  assert.deepEqual(alerts(screen), ["Could not open “Fix the payments retry”: no workspace for the channel"]);
+  assert.doesNotMatch(rendered(screen), /channel panel/);
+  const button = (label) => screen.root.find((node) => node.type === "Pressable" && node.props.accessibilityLabel === label);
+  answer = async () => ({ agentId: "imported-1", imported: true });
+  await act(async () => { button("Try again to open Fix the payments retry").props.onPress(); });
+  assert.deepEqual(agentsOpened, ["agent-1", "imported-1"]);
+  assert.deepEqual(alerts(screen), []);
+  assert.ok(!app.opened.some((entry) => entry.panel), "no channel panel opens");
+});
+
+test("only the newest open navigates, a stale request does not open later, and a late open after close goes nowhere", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-12T12:00:00Z") });
+  const pending = [];
+  const app = fixture({ rpc: () => new Promise((resolve) => { pending.push(resolve); }) });
+  const Badge = app.badges.get("buzz-channel-activity").Component;
+  const Inbox = app.screens.get("inbox").Component;
+  const older = { ...thread(70), lastAt: nowSecs() - 120, rootPreview: "Deploy plan" };
+  const newer = { ...thread(71), lastAt: nowSecs() - 60, rootPreview: "Retry storm" };
+  globalThis.paseoHost = { workspaces: { ws1: { id: "ws1", directory: payments.path } }, agents: [] };
+  const agentsOpened = [];
+  const navigation = { openAgent: (input) => agentsOpened.push(input.agentId), openWorkspace() {} };
+  const views = [];
+  t.after(async () => {
+    for (const view of views) await act(() => view.unmount());
+    delete globalThis.paseoHost;
+    app.cleanup();
+  });
+  const mount = async (element) => { let view; await act(() => { view = create(element); }); views.push(view); return view; };
+  const show = (threads) => app.publish("channels.activity", { ...activity, channels: [{ ...payments, threads }] });
+  const badge = await mount(React.createElement(Badge, { workspaceId: "ws1", host: { id: "host", label: "Host" }, theme }));
+  const press = () => act(async () => { badge.root.findByType("Pressable").props.onPress({ stopPropagation() {} }); });
+  const screen = await mount(inboxFor(Inbox, { navigation }));
+
+  // Two opens overlap and the older one finishes last: only the newer navigates.
+  await show([older]);
+  await press();
+  await show([newer]);
+  await press();
+  assert.match(textOf(screen.root), /Opening “Retry storm”…/);
+  await act(async () => { pending[1]({ agentId: "newer", imported: true }); });
+  await act(async () => { pending[0]({ agentId: "older", imported: true }); });
+  assert.deepEqual(agentsOpened, ["newer"]);
+
+  // A request the screen did not take within 10 s does not apply when it mounts later.
+  const views0 = views.length;
+  await act(() => screen.unmount());
+  views.splice(views.indexOf(screen), 1);
+  await press();
+  t.mock.timers.tick(10_001);
+  await mount(inboxFor(Inbox, { navigation }));
+  assert.equal(pending.length, 2, "the stale request opened nothing");
+  assert.equal(views.length, views0);
+
+  // An open that finishes after the screen closed takes the user nowhere.
+  const late = views.at(-1);
+  await press();
+  assert.equal(pending.length, 3);
+  await act(() => late.unmount());
+  views.pop();
+  await act(async () => { pending[2]({ agentId: "late", imported: true }); });
+  assert.deepEqual(agentsOpened, ["newer"]);
+});
+
+test("needs-you reaches only the owner whose agent asks: two people with their own agents in one thread", async (t) => {
+  const app = fixture();
+  const Mentions = app.sidebar.get("buzz-mentions").Component;
+  const Inbox = app.screens.get("inbox").Component;
+  let view;
+  t.after(async () => {
+    if (view) await act(() => view.unmount());
+    app.cleanup();
+  });
+  const meeting = { ...thread(80), rootPreview: "Pair on the payments outage", meeting: true,
+    starter: avery, agents: [summaryAgent(1, "working", avery), summaryAgent(2, "stopped", sam)] };
+  const as = (viewer, threads) => app.publish("channels.activity", { ...activity, ...(viewer ? { viewer: viewer.pubkey } : {}), channels: [{ ...payments, threads }] });
+  await as(avery, [meeting]);
+  await act(() => { view = create(React.createElement(React.Fragment, null,
+    React.createElement(Mentions, { theme, currentScreen: null, openScreen: start }),
+    inboxFor(Inbox, { navigation: { openAgent() {}, openWorkspace() {} } }))); });
+  const label = () => sidebarRows(view)[0].label;
+  const needsCards = () => view.root.findAll((node) => node.props?.testID === "buzz-inbox-needs-you" && typeof node.type === "string");
+  assert.equal(label(), "Ghost Kitchen mentions");
+
+  // Sam's agent waits on Sam, not on Avery: nothing reaches her inbox.
+  const samAsks = { ...meeting, agents: [summaryAgent(1, "working", avery), summaryAgent(2, "needs-you", sam)] };
+  await as(avery, [samAsks]);
+  assert.equal(label(), "Ghost Kitchen mentions");
+  assert.equal(needsCards().length, 0);
+  // On Sam's daemon the same thread needs him.
+  await as(sam, [samAsks]);
+  assert.equal(label(), "Ghost Kitchen mentions · 1 unread");
+  assert.equal(needsCards().length, 1);
+
+  // Avery's own agent waits on her.
+  const averyAsks = { ...meeting, agents: [summaryAgent(1, "needs-you", avery), summaryAgent(2, "stopped", sam)] };
+  await as(avery, [averyAsks]);
+  assert.equal(label(), "Ghost Kitchen mentions · 1 unread");
+  assert.match(textOf(needsCards()[0]), /Avery's agent Agent 1 is waiting on a decision/);
+
+  // A snapshot without a viewer (an older daemon) routes nothing.
+  await as(null, [averyAsks]);
+  assert.equal(label(), "Ghost Kitchen mentions");
+  assert.equal(needsCards().length, 0);
+});
+
+test("the viewer's own needs-you threads go to Ghost Kitchen mentions and its unread count, merged with a mention of the same thread", async (t) => {
+  const { personColor } = await import("./channels/shared/colors.mjs");
+  const app = fixture({ rpc: async () => ({ agentId: "imported-3", imported: true }) });
+  const Mentions = app.sidebar.get("buzz-mentions").Component;
+  const Inbox = app.screens.get("inbox").Component;
+  const agentsOpened = [];
+  const navigation = { openAgent: (input) => agentsOpened.push(input.agentId), openWorkspace() {} };
+  let view;
+  t.after(async () => {
+    if (view) await act(() => view.unmount());
+    app.cleanup();
+  });
+  const decide = { ...thread(90), rootPreview: "Choose the retry budget", agents: [summaryAgent(3, "needs-you", sam), summaryAgent(4, "working", avery)] };
+  const both = { ...thread(91), rootPreview: "Rollback window", agents: [summaryAgent(5, "needs-you", sam)] };
+  // A decision asked more than a day ago is not fresh, nor is one dated past the clock skew; a paused thread's question still waits.
+  const old = { ...thread(92), rootPreview: "Old question", agents: [summaryAgent(6, "needs-you", sam, 86_401)] };
+  const future = { ...thread(89), rootPreview: "Future question", agents: [summaryAgent(8, "needs-you", sam, -120)] };
+  const paused = { ...thread(93), rootPreview: "Paused question", paused: avery, agents: [summaryAgent(7, "needs-you", sam, 120)] };
+  // Avery's agent waits on Avery, not on the viewer Sam.
+  const theirs = { ...thread(88), rootPreview: "Avery's question", agents: [summaryAgent(9, "needs-you", avery)] };
+  const plain = { ...thread(94), rootPreview: "Just chatting" };
+  const work = { ...payments, threads: [decide, both, old, future, paused, theirs, plain] };
+  const page = () => React.createElement(React.Fragment, null,
+    React.createElement(Mentions, { theme, currentScreen: null, openScreen: start }),
+    inboxFor(Inbox, { navigation }));
+  // The same channel bound to two workspaces lists each thread once. Sam is the viewer: this daemon's owner.
+  const asSam = (channels) => app.publish("channels.activity", { ...activity, viewer: sam.pubkey, channels });
+  await asSam([work, { ...work, directory: "other" }]);
+  await act(() => { view = create(page()); });
+  // Without inbox support, the needs-you threads still count.
+  assert.deepEqual(sidebarRows(view).map((row) => row.label), ["Ghost Kitchen mentions · 3 unread"]);
+
+  const cards = () => view.root.findAll((node) => ["buzz-inbox-needs-you", "buzz-inbox-card"].includes(node.props?.testID) && typeof node.type === "string");
+  assert.deepEqual(cards().map((node) => [node.props.testID, textOf(node.find((child) => child.props?.accessibilityRole === "header"))]), [
+    ["buzz-inbox-needs-you", "Choose the retry budget"],
+    ["buzz-inbox-needs-you", "Rollback window"],
+    ["buzz-inbox-needs-you", "Paused question"],
+  ]);
+  const line = (card) => card.find((node) => node.props?.testID === "buzz-inbox-needs-you-line" && node.type === "Text");
+  assert.equal(textOf(line(cards()[0])), "Sam's agent Agent 3 is waiting on a decision");
+  assert.equal(line(cards()[0]).find((node) => node.type === "Text" && node.props.style?.fontWeight === "600").props.style.color,
+    personColor(sam.pubkey, colorsFull));
+  assert.match(rendered(view), /"Needs your attention"/);
+  // A needs-you card opens its thread and cannot be marked read: it clears when the agent reports another state.
+  const buttons = (card) => card.findAll((node) => node.type === "Pressable").map((node) => node.props.accessibilityLabel);
+  assert.deepEqual(buttons(cards()[0]), ["Open thread: Choose the retry budget in #payments"]);
+  await act(async () => { cards()[0].find((node) => node.type === "Pressable").props.onPress(); });
+  assert.deepEqual(app.opened.at(-1), { rpc: "thread.open", input: { channel: work.channel, root: decide.root } });
+  assert.deepEqual(agentsOpened, ["imported-3"]);
+
+  // A mention of a needs-you thread is one card that says both, and counts once.
+  const item = { type: "thread", channel: work.channel, root_id: both.root, latest_event_id: hex(95),
+    latest_event_time: 100, mentioning_author: hex(3), mentioned_key: hex(4), preview: "Can you look?", unread: false };
+  await app.publish("inbox.items", { status: "live", error: null, supported: true, items: [item, { ...item, root_id: hex(96), latest_event_id: hex(97), unread: true }] });
+  assert.equal(sidebarRows(view).at(-1).label, "Ghost Kitchen mentions · 4 unread");
+  const merged = cards().find((node) => node.props.testID === "buzz-inbox-card" && /Rollback window/.test(textOf(node)));
+  assert.equal(textOf(line(merged)), "Sam's agent Agent 5 is waiting on a decision");
+  assert.equal(cards().filter((node) => /Rollback window/.test(textOf(node))).length, 1);
+  const unreadFilter = view.root.find((node) => node.type === "Pressable" && /^Unread, /.test(node.props.accessibilityLabel ?? ""));
+  assert.equal(unreadFilter.props.accessibilityLabel, "Unread, 4 threads");
+
+  // When the agents report another state, the threads leave the inbox.
+  await asSam([{ ...work, threads: [plain, { ...decide, agents: [summaryAgent(3, "working", sam)] }] }]);
+  assert.equal(view.root.findAll((node) => node.props?.testID === "buzz-inbox-needs-you" && typeof node.type === "string").length, 0);
+  assert.equal(sidebarRows(view).at(-1).label, "Ghost Kitchen mentions · 1 unread");
+});
+
+test("Ghost Kitchen mentions renders again each minute: a decision that turns a day old leaves without a new snapshot", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.parse("2026-12-12T12:00:00Z") });
+  const app = fixture();
+  const Mentions = app.sidebar.get("buzz-mentions").Component;
+  let view;
+  t.after(async () => {
+    if (view) await act(() => view.unmount());
+    app.cleanup();
+  });
+  // Fresh for 30 s more: a decision stops counting after a day.
+  const asks = { ...thread(30), agents: [summaryAgent(1, "needs-you", sam, 86_370)] };
+  await app.publish("channels.activity", { ...activity, viewer: sam.pubkey, channels: [{ ...payments, threads: [asks] }] });
+  await act(() => { view = create(React.createElement(Mentions, { theme, currentScreen: null, openScreen: start })); });
+  assert.equal(sidebarRows(view)[0].label, "Ghost Kitchen mentions · 1 unread");
+  // A minute passes and the subscription stays quiet: no snapshot is published.
+  await act(() => { t.mock.timers.tick(60_000); });
+  assert.equal(sidebarRows(view)[0].label, "Ghost Kitchen mentions");
+});
+
+test("the inbox hides Reply and says Read-only in a channel where the viewer cannot post", async (t) => {
+  const app = fixture();
+  const Inbox = app.screens.get("inbox").Component;
+  let view;
+  t.after(async () => {
+    if (view) await act(() => view.unmount());
+    app.cleanup();
+  });
+  const item = { type: "thread", channel: payments.channel, root_id: hex(94), latest_event_id: hex(95),
+    latest_event_time: 100, mentioning_author: hex(3), mentioned_key: sam.pubkey, preview: "Can you look?", unread: true };
+  const mount = async (canPost) => {
+    if (view) await act(() => view.unmount());
+    await app.publish("channels.activity", { ...activity, viewer: sam.pubkey, channels: [{ ...payments, ...(canPost === undefined ? {} : { canPost }), threads: [thread(94)] }] });
+    await app.publish("inbox.items", { status: "live", error: null, supported: true, items: [item] });
+    await act(() => { view = create(inboxFor(Inbox, { navigation: { openAgent() {}, openWorkspace() {} } })); });
+    await act(async () => { view.root.find((node) => node.type === "Pressable" && /^Show /.test(node.props.accessibilityLabel ?? "")).props.onPress(); });
+    return {
+      reply: view.root.findAll((node) => node.type === "Pressable" && /^Reply/.test(textOf(node))).length,
+      note: view.root.findAll((node) => node.props?.testID === "buzz-inbox-read-only" && typeof node.type === "string").map(textOf),
+    };
+  };
+  assert.deepEqual(await mount(false), { reply: 0, note: ["Read-only in this channel"] });
+  assert.deepEqual(await mount(true), { reply: 1, note: [] });
+  // An unknown role hides nothing: the relay stays the authority.
+  assert.deepEqual(await mount(undefined), { reply: 1, note: [] });
+});
+
+test("at phone width the inbox's buttons keep a 44-point target", async (t) => {
+  const app = fixture({ rpc: async () => { throw new Error("offline"); } });
+  const Badge = app.badges.get("buzz-channel-activity").Component;
+  const Inbox = app.screens.get("inbox").Component;
+  const fresh = { ...thread(60), lastAt: nowSecs() - 60, rootPreview: "Fix the payments retry", agents: [summaryAgent(1, "needs-you", sam)] };
+  globalThis.paseoHost = { workspaces: { ws1: { id: "ws1", directory: payments.path } }, agents: [] };
+  const views = [];
+  t.after(async () => {
+    for (const view of views) await act(() => view.unmount());
+    delete globalThis.paseoHost;
+    app.cleanup();
+  });
+  const mount = async (element) => { let view; await act(() => { view = create(element); }); views.push(view); return view; };
+  await app.publish("channels.activity", { ...activity, viewer: sam.pubkey, channels: [{ ...payments, threads: [fresh] }] });
+  await app.publish("inbox.items", { status: "live", error: null, supported: true, items: [] });
+  const badge = await mount(React.createElement(Badge, { workspaceId: "ws1", host: { id: "host", label: "Host" }, theme }));
+  const screen = await mount(inboxFor(Inbox, { navigation: { openAgent() {}, openWorkspace() {} }, layout: { compact: true, platform: "ios" } }));
+  await act(async () => { badge.root.findByType("Pressable").props.onPress({ stopPropagation() {} }); });
+  const height = (node) => [typeof node.props.style === "function" ? node.props.style({ pressed: false }) : node.props.style].flat()
+    .reduce((min, style) => style?.minHeight ?? min, undefined);
+  const buttons = screen.root.findAll((node) => node.type === "Pressable");
+  assert.deepEqual(buttons.map((node) => node.props.accessibilityLabel),
+    ["Try again to open Fix the payments retry", "All, 1 thread", "Unread, 1 thread", "Open thread: Fix the payments retry in #payments"]);
+  assert.deepEqual(buttons.map(height), [44, 44, 44, 44]);
+});

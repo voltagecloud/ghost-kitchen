@@ -1,0 +1,208 @@
+# Order Up reads this manifest from the frozen base commit.
+# Keep scope changes under review. Relay changes require the full unit suite.
+version = 2
+
+[scope]
+cargo_workspace = true
+# Warn on workspace library pub items left with no non-test caller (warn mode preserves external buzz-sdk consumers).
+dead_dependency_items = "warn"
+dead_dependency_items_scheduled = "warn"
+ignore = ["**/*.md", "docs/**", "PLANS/**", "LICENSE*"]
+escalate_all = [
+  "scripts/ci/**",
+  ".order-up.toml",
+  ".github/workflows/ci.yml",
+  "deploy/order-up/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".cargo/**",
+  ".config/nextest.toml",
+  "deny.toml",
+  "flake.nix",
+  "flake.lock",
+  "Justfile",
+  "migrations/**",
+  "schema/**",
+  ".env.example",
+  "scripts/run-tests.sh",
+  "scripts/ensure-local-relay-key.sh",
+  "scripts/test-ensure-local-relay-key.sh",
+  "scripts/model-capabilities.json",
+  "scripts/normative-corpus.json",
+  "test-fixtures/**",
+]
+
+[stages.fmt]
+name = "Rust formatting"
+trigger = ["quick", "extended", "scheduled", "pre-release"]
+argv = ["cargo", "fmt", "--all", "--", "--check"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 2
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**"]
+
+[stages.deny]
+name = "Dependency policy (cargo-deny)"
+trigger = ["quick", "extended", "scheduled", "pre-release"]
+argv = ["cargo-deny", "check"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 2
+paths = ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "deny.toml"]
+
+[stages.clippy]
+name = "Rust clippy"
+trigger = ["quick", "extended", "scheduled", "pre-release"]
+argv = ["bash", "scripts/ci/clippy.sh", "order-up"]
+hours = 1
+jobs_per_shard = 6
+mem_per_shard_gb = 8
+paths = [
+  "crates/**",
+  "migrations/**",
+  "schema/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".cargo/**",
+  "scripts/model-capabilities.json",
+  "scripts/normative-corpus.json",
+  "test-fixtures/**",
+]
+
+[stages.repo-checks]
+name = "Repository helper and file-size checks"
+trigger = ["quick"]
+argv = ["bash", "scripts/ci/repo.sh"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 2
+paths = [
+  "scripts/ci/**",
+  "deploy/order-up/**",
+  ".github/workflows/**",
+  ".order-up.toml",
+  "scripts/ci-hermit-retry*",
+  "scripts/check-file-sizes*",
+  "web/scripts/check-file-sizes.mjs",
+  "web/scripts/file-size-policy.mjs",
+  "crates/**",
+  "web/src/**",
+  "admin-web/src/**",
+]
+
+[stages.postgres-discovery]
+name = "PostgreSQL test discovery checks"
+trigger = ["quick"]
+argv = ["bash", "scripts/ci/discovery.sh"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 2
+paths = [
+  "crates/**/*.rs",
+  "crates/**/Cargo.toml",
+  "scripts/postgres-test-*.sh",
+  "scripts/check-postgres-test-discovery.py",
+  "scripts/test-postgres-test-*.sh",
+  "migrations/**",
+  "schema/**",
+]
+
+[stages.unit]
+name = "Scoped infra-free Rust unit tests"
+trigger = ["verification", "extended", "scheduled", "pre-release"]
+argv = ["bash", "scripts/ci/unit.sh", "order-up"]
+hours = 2
+jobs_per_shard = 6
+mem_per_shard_gb = 8
+paths = [
+  "crates/**",
+  "migrations/**",
+  "schema/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".cargo/**",
+  ".config/nextest.toml",
+  "scripts/ensure-local-relay-key.sh",
+  "scripts/test-ensure-local-relay-key.sh",
+  ".env.example",
+  "scripts/run-tests.sh",
+  "scripts/model-capabilities.json",
+  "scripts/normative-corpus.json",
+  "test-fixtures/**",
+  "deny.toml",
+  "Justfile",
+]
+
+[stages.web-check]
+name = "Web lint and typecheck"
+trigger = ["verification"]
+argv = ["sh", "-c", "set -eu; pnpm -C web check && pnpm -C web typecheck"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 4
+paths = [
+  "web/**",
+  "patches/**",
+  "biome.json",
+  "package.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+]
+
+[stages.admin-web-check]
+name = "Admin web lint check"
+trigger = ["verification"]
+argv = ["pnpm", "-C", "admin-web", "check"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 2
+paths = [
+  "admin-web/**",
+  "patches/**",
+  "biome.json",
+  "package.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+]
+
+[stages.paseo-setup]
+name = "Paseo setup packaging tests"
+trigger = ["verification", "scheduled", "pre-release"]
+argv = ["python3", "-m", "unittest", "scripts/test_package_paseo_setup.py"]
+hours = 1
+jobs_per_shard = 1
+mem_per_shard_gb = 1
+paths = [
+  "scripts/package-paseo-setup.py",
+  "scripts/test_package_paseo_setup.py",
+  "voltage/paseo-setup/**",
+]
+
+[stages.image-inputs]
+name = "Ghost Kitchen image path filters"
+trigger = ["verification", "scheduled", "pre-release"]
+argv = [
+  "sh", "-c",
+  "set -eu; python3 voltage/images/image-inputs.py pr >/dev/null && python3 voltage/images/image-inputs.py main >/dev/null",
+]
+hours = 1
+jobs_per_shard = 1
+mem_per_shard_gb = 1
+paths = ["voltage/images/**"]
+
+[stages.helm-chart]
+name = "Helm chart packaging verification"
+trigger = ["verification"]
+argv = ["bash", "scripts/test-chart-packaging.sh", "deploy/charts/buzz"]
+hours = 1
+jobs_per_shard = 1
+mem_per_shard_gb = 2
+paths = [
+  "deploy/charts/buzz/**",
+  "scripts/package-chart.sh",
+  "scripts/test-chart-packaging.sh",
+  "ct.yaml",
+]

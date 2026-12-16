@@ -1,0 +1,19 @@
+[package]
+name = "buzz-session-control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Kind 24210 Sandbox session control events between a remote-agent provider and its session manager (docs/remote-agents.md)"
+
+# No Kubernetes and no async runtime: the client-side provider links this crate.
+[dependencies]
+buzz-core = { workspace = true }
+buzz-sdk = { workspace = true }
+nostr = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+zeroize = { workspace = true }

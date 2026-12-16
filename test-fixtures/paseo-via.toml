@@ -1,0 +1,8 @@
+version = 1
+[providers.fixture]
+type = "1password"
+[services.fixture]
+provider = "fixture"
+[services.fixture.commands.api]
+mode = "rest"
+base_url = "https://localhost:1"

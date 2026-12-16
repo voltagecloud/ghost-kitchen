@@ -1,0 +1,509 @@
+{
+ "_comment": "Decision 5 thread controls: buzz_sdk::thread_control::paused_by and progress.mjs pauseOf must agree on every case. `who` is the person a control counts as (a live gateway's control counts as its owner). `id` is the event id as a number; lower ids order later in a second, as decides_over orders them. `complete_from` is the second from which the reader has every control. `paused_by` is the id of the stop that pauses the thread, or null.",
+ "cases": [
+  {
+   "name": "no controls: not paused",
+   "complete_from": 0,
+   "controls": [],
+   "paused_by": null
+  },
+  {
+   "name": "a stop pauses",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 100
+    }
+   ],
+   "paused_by": 1
+  },
+  {
+   "name": "another member's resume after the stop resumes",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 100
+    },
+    {
+     "id": 2,
+     "who": "sam",
+     "action": "resume",
+     "at": 110
+    }
+   ],
+   "paused_by": null
+  },
+  {
+   "name": "a stop and a resume in the same second resolve to stop",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 2,
+     "who": "sam",
+     "action": "resume",
+     "at": 100
+    },
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 100
+    }
+   ],
+   "paused_by": 1
+  },
+  {
+   "name": "a stop wins a same-second tie even when the resume has the lower id",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 2,
+     "who": "avery",
+     "action": "stop",
+     "at": 100
+    },
+    {
+     "id": 1,
+     "who": "sam",
+     "action": "resume",
+     "at": 100
+    }
+   ],
+   "paused_by": 2
+  },
+  {
+   "name": "a stop after a resume pauses, even within the interval",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 100
+    },
+    {
+     "id": 2,
+     "who": "sam",
+     "action": "resume",
+     "at": 110
+    },
+    {
+     "id": 3,
+     "who": "avery",
+     "action": "stop",
+     "at": 111
+    }
+   ],
+   "paused_by": 3
+  },
+  {
+   "name": "the same member's second resume within 60 s does not count",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 100
+    },
+    {
+     "id": 2,
+     "who": "sam",
+     "action": "resume",
+     "at": 110
+    },
+    {
+     "id": 3,
+     "who": "avery",
+     "action": "stop",
+     "at": 120
+    },
+    {
+     "id": 4,
+     "who": "sam",
+     "action": "resume",
+     "at": 130
+    }
+   ],
+   "paused_by": 3
+  },
+  {
+   "name": "a different member's resume has its own budget",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 100
+    },
+    {
+     "id": 2,
+     "who": "sam",
+     "action": "resume",
+     "at": 110
+    },
+    {
+     "id": 3,
+     "who": "avery",
+     "action": "stop",
+     "at": 120
+    },
+    {
+     "id": 4,
+     "who": "sam",
+     "action": "resume",
+     "at": 130
+    },
+    {
+     "id": 5,
+     "who": "carol",
+     "action": "resume",
+     "at": 131
+    }
+   ],
+   "paused_by": null
+  },
+  {
+   "name": "a resume exactly 60 s after the member's last one counts",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 100
+    },
+    {
+     "id": 2,
+     "who": "sam",
+     "action": "resume",
+     "at": 110
+    },
+    {
+     "id": 3,
+     "who": "avery",
+     "action": "stop",
+     "at": 120
+    },
+    {
+     "id": 4,
+     "who": "sam",
+     "action": "resume",
+     "at": 170
+    }
+   ],
+   "paused_by": null
+  },
+  {
+   "name": "a resume 59 s after the member's last one does not count",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 100
+    },
+    {
+     "id": 2,
+     "who": "sam",
+     "action": "resume",
+     "at": 110
+    },
+    {
+     "id": 3,
+     "who": "avery",
+     "action": "stop",
+     "at": 120
+    },
+    {
+     "id": 4,
+     "who": "sam",
+     "action": "resume",
+     "at": 169
+    }
+   ],
+   "paused_by": 3
+  },
+  {
+   "name": "an ignored resume still limits the next one",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 100
+    },
+    {
+     "id": 2,
+     "who": "sam",
+     "action": "resume",
+     "at": 110
+    },
+    {
+     "id": 3,
+     "who": "avery",
+     "action": "stop",
+     "at": 120
+    },
+    {
+     "id": 4,
+     "who": "sam",
+     "action": "resume",
+     "at": 130
+    },
+    {
+     "id": 5,
+     "who": "sam",
+     "action": "resume",
+     "at": 171
+    }
+   ],
+   "paused_by": 3
+  },
+  {
+   "name": "60 s after the member's last resume attempt, a resume counts",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 100
+    },
+    {
+     "id": 2,
+     "who": "sam",
+     "action": "resume",
+     "at": 110
+    },
+    {
+     "id": 3,
+     "who": "avery",
+     "action": "stop",
+     "at": 120
+    },
+    {
+     "id": 4,
+     "who": "sam",
+     "action": "resume",
+     "at": 130
+    },
+    {
+     "id": 5,
+     "who": "sam",
+     "action": "resume",
+     "at": 190
+    }
+   ],
+   "paused_by": null
+  },
+  {
+   "name": "a member's resume before the stop limits their resume after it",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 2,
+     "who": "sam",
+     "action": "resume",
+     "at": 100
+    },
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 110
+    },
+    {
+     "id": 3,
+     "who": "sam",
+     "action": "resume",
+     "at": 150
+    }
+   ],
+   "paused_by": 1
+  },
+  {
+   "name": "two resumes by one member in one second: the first in order counts",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 100
+    },
+    {
+     "id": 9,
+     "who": "sam",
+     "action": "resume",
+     "at": 110
+    },
+    {
+     "id": 8,
+     "who": "sam",
+     "action": "resume",
+     "at": 110
+    }
+   ],
+   "paused_by": null
+  },
+  {
+   "name": "the newest stop decides; older stops do not matter",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 100
+    },
+    {
+     "id": 2,
+     "who": "sam",
+     "action": "resume",
+     "at": 101
+    },
+    {
+     "id": 3,
+     "who": "carol",
+     "action": "stop",
+     "at": 200
+    }
+   ],
+   "paused_by": 3
+  },
+  {
+   "name": "beyond the old 8-control startup window: an older resume still limits",
+   "complete_from": 0,
+   "controls": [
+    {
+     "id": 20,
+     "who": "sam",
+     "action": "resume",
+     "at": 100
+    },
+    {
+     "id": 30,
+     "who": "carol",
+     "action": "resume",
+     "at": 101
+    },
+    {
+     "id": 31,
+     "who": "carol",
+     "action": "resume",
+     "at": 102
+    },
+    {
+     "id": 32,
+     "who": "carol",
+     "action": "resume",
+     "at": 103
+    },
+    {
+     "id": 33,
+     "who": "carol",
+     "action": "resume",
+     "at": 104
+    },
+    {
+     "id": 34,
+     "who": "carol",
+     "action": "resume",
+     "at": 105
+    },
+    {
+     "id": 35,
+     "who": "carol",
+     "action": "resume",
+     "at": 106
+    },
+    {
+     "id": 36,
+     "who": "carol",
+     "action": "resume",
+     "at": 107
+    },
+    {
+     "id": 37,
+     "who": "carol",
+     "action": "resume",
+     "at": 108
+    },
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 109
+    },
+    {
+     "id": 21,
+     "who": "sam",
+     "action": "resume",
+     "at": 150
+    }
+   ],
+   "paused_by": 1
+  },
+  {
+   "name": "partial read: a resume without 60 s of history before it does not count",
+   "complete_from": 961,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 1000
+    },
+    {
+     "id": 2,
+     "who": "sam",
+     "action": "resume",
+     "at": 1010
+    }
+   ],
+   "paused_by": 1
+  },
+  {
+   "name": "partial read: history from 59 s before the resume is enough",
+   "complete_from": 951,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 1000
+    },
+    {
+     "id": 2,
+     "who": "sam",
+     "action": "resume",
+     "at": 1010
+    }
+   ],
+   "paused_by": null
+  },
+  {
+   "name": "partial read: a stop needs no history",
+   "complete_from": 1000,
+   "controls": [
+    {
+     "id": 1,
+     "who": "avery",
+     "action": "stop",
+     "at": 1000
+    }
+   ],
+   "paused_by": 1
+  }
+ ]
+}

@@ -1,0 +1,311 @@
+//! Private dispatch commands. Only immutable event watermarks persist.
+//! Never pass a decision through normal message insertion or publication.
+use super::{denied, lock_grant, members::active_role};
+use crate::{
+    channel_members::{get_channel_tx, lock_channel_for_member_put},
+    replaceable::lock_parameterized_coordinate,
+    AdmittedTx, Db, Result,
+};
+use buzz_core::{
+    channel::MemberRole,
+    dispatch::{DispatchAction::*, DispatchRequest},
+    kind::KIND_DISPATCH_CONTROL,
+    CommunityId,
+};
+use buzz_sdk::gateway::Permission;
+use nostr::{Event, EventId, PublicKey, Timestamp};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+const KIND: i32 = KIND_DISPATCH_CONTROL as i32;
+const TTL: u64 = 3600;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Task {
+    operation: String,
+    channel: Uuid,
+    root: EventId,
+    owner: String,
+    target: String,
+    repository: String,
+    title: String,
+    instructions: String,
+}
+
+fn unavailable() -> crate::DbError {
+    denied("reservation unavailable")
+}
+
+// Withdrawal is possible even when membership or a delegation has expired.
+// The handoff ID already commits to the signed intent including its thread.
+fn withdrawal_scope(req: &DispatchRequest) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(&req.scope).map_err(|_| unavailable())?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+async fn mark(tx: &mut AdmittedTx, event: &Event, coordinate: &str) -> Result<bool> {
+    let result = sqlx::query(
+        "INSERT INTO parameterized_event_watermarks
+        (community_id,kind,pubkey,d_tag,created_at,event_id)
+        VALUES ($1,$2,$3,$4,to_timestamp($5),$6) ON CONFLICT DO NOTHING",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(KIND)
+    .bind(event.pubkey.to_bytes().as_slice())
+    .bind(coordinate)
+    .bind(event.created_at.as_secs() as f64)
+    .bind(event.id.as_bytes().as_slice())
+    .execute(tx.conn())
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+async fn head(
+    tx: &mut AdmittedTx,
+    key: PublicKey,
+    coordinate: &str,
+) -> Result<Option<(i64, Vec<u8>)>> {
+    Ok(sqlx::query_as("SELECT extract(epoch from created_at)::bigint,event_id
+        FROM parameterized_event_watermarks WHERE community_id=$1 AND kind=$2 AND pubkey=$3 AND d_tag=$4")
+        .bind(tx.community().as_uuid()).bind(KIND).bind(key.to_bytes().as_slice())
+        .bind(coordinate).fetch_optional(tx.conn()).await?)
+}
+
+// Reconstruct the signed commitment from the current policy. The only
+// unknown bit is whether the owner also authorized reading the result.
+fn approved(
+    req: &DispatchRequest,
+    grant: buzz_sdk::gateway::Live,
+    at: i64,
+    stored: &[u8],
+) -> Option<bool> {
+    let mut approval = req.clone();
+    approval.delivery_id = None;
+    approval.nonce = Uuid::nil();
+    [true, false].into_iter().find(|&result_read| {
+        approval.action = Reserve {
+            grant_created: grant.created_at(),
+            grant_id: grant.event_id(),
+            result_read,
+        };
+        approval
+            .commitment(req.scope.owner_key, Timestamp::from(at as u64))
+            .is_some_and(|id| id.as_bytes().as_slice() == stored)
+    })
+}
+
+// Return a pointer only. No history scan may claim or create work.
+// The take transaction below rechecks the pointer under its approval lock.
+async fn pending(
+    tx: &mut AdmittedTx,
+    req: &DispatchRequest,
+    grant: buzz_sdk::gateway::Live,
+) -> Result<Value> {
+    let s = &req.scope;
+    use futures_util::TryStreamExt;
+    let mut rows=sqlx::query_as::<_,(String,i64,Vec<u8>,String)>(
+       "SELECT substr(a.d_tag,9,64),extract(epoch from a.created_at)::bigint,a.event_id,substr(a.d_tag,74)
+        FROM parameterized_event_watermarks a
+        JOIN events e ON e.community_id=a.community_id AND e.pubkey=a.pubkey
+          AND e.id=decode(CASE WHEN a.kind=$2 AND a.d_tag LIKE 'approve:%' AND length(a.d_tag)=137 THEN substr(a.d_tag,9,64) END,'hex') AND e.kind=9 AND e.channel_id=$4 AND e.deleted_at IS NULL
+        WHERE a.community_id=$1 AND a.kind=$2 AND a.pubkey=$3 AND a.d_tag LIKE 'approve:%' AND length(a.d_tag)=137
+          AND a.created_at > clock_timestamp()-interval '1 hour'
+          AND NOT EXISTS (SELECT 1 FROM parameterized_event_watermarks m
+            WHERE m.community_id=a.community_id AND m.kind=a.kind
+            AND ((m.pubkey=$5 AND m.d_tag='take:'||substr(a.d_tag,9,64))
+              OR (m.pubkey=$3 AND m.d_tag=$6||':stop:'||substr(a.d_tag,9))))
+        ORDER BY a.created_at,a.d_tag")
+        .bind(s.community).bind(KIND).bind(s.owner_key.to_bytes().to_vec()).bind(s.channel)
+        .bind(s.gateway.to_bytes().to_vec()).bind(withdrawal_scope(req)?).fetch(tx.conn());
+    while let Some((id, at, digest, root)) = rows.try_next().await? {
+        let mut candidate = req.clone();
+        candidate.handoff_id = EventId::from_hex(&id).map_err(|_| unavailable())?;
+        candidate.root = EventId::from_hex(&root).map_err(|_| unavailable())?;
+        if approved(&candidate, grant, at, &digest).is_some() {
+            return Ok(json!({"handoff_id":id,"root":candidate.root}));
+        }
+    }
+    Ok(Value::Null)
+}
+impl Db {
+    async fn dispatch_access(
+        tx: &mut AdmittedTx,
+        owner: PublicKey,
+        gateway: PublicKey,
+        channel: Uuid,
+    ) -> Result<buzz_sdk::gateway::Live> {
+        let community = tx.community();
+        let live = lock_grant(tx, owner, gateway).await?;
+        let permissions = live.permissions();
+        if owner == gateway
+            || !(permissions.contains(Permission::ChannelMembers)
+                || permissions.contains(Permission::ChannelAdmins))
+        {
+            return Err(denied("dispatch unavailable"));
+        }
+        lock_channel_for_member_put(tx, channel).await?;
+        let record = get_channel_tx(tx.conn(), community, channel).await?;
+        if record.archived_at.is_some()
+            || !matches!(record.channel_type.as_str(), "stream" | "forum")
+            || !active_role(tx, channel, &owner).await?.is_some_and(|role| role.can_post() && role != MemberRole::Bot)
+            || !active_role(tx, channel, &gateway).await?.is_some_and(|role| role.can_post())
+            // Time can advance while waiting for the membership lock.
+            || live.expires_at() <= Timestamp::now().as_secs()
+        {
+            return Err(denied("dispatch unavailable"));
+        }
+        Ok(live)
+    }
+
+    /// Apply a private signed command from the authenticated event path.
+    pub async fn dispatch_control(
+        &self,
+        community: CommunityId,
+        event: &Event,
+        req: &DispatchRequest,
+    ) -> Result<Value> {
+        let s = &req.scope;
+        event.verify().map_err(|_| unavailable())?;
+        let owner_action = matches!(req.action, Reserve { .. } | RevokeDispatch | RevokeRead);
+        if community.as_uuid() != &s.community
+            || s.gateway == s.owner_key
+            || s.destination.is_nil()
+            || req.nonce.is_nil() != matches!(req.action, Reserve { .. })
+            || event.pubkey != if owner_action { s.owner_key } else { s.gateway }
+            || event
+                .created_at
+                .as_secs()
+                .abs_diff(Timestamp::now().as_secs())
+                > 60
+            || req.commitment(event.pubkey, event.created_at) != Some(event.id)
+        {
+            return Err(unavailable());
+        }
+        let id = req.handoff_id.to_hex();
+        let mut tx = self.begin_event_write_transaction(community).await?;
+        let scope = withdrawal_scope(req)?;
+        let approval = format!("approve:{id}:{}", req.root);
+        lock_parameterized_coordinate(&mut tx, KIND, &s.owner_key.to_bytes(), &approval).await?;
+        // Withdrawal is terminal, even if it wins a race with approval.
+        if matches!(req.action, RevokeDispatch | RevokeRead) {
+            mark(
+                &mut tx,
+                event,
+                &format!("{scope}:{}:{}", req.coordinate(), req.root),
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(Value::Null);
+        }
+        for key in [s.owner_key, s.gateway] {
+            if !crate::relay_members::lock_active_relay_member(&mut tx, &key.to_hex()).await? {
+                return Err(unavailable());
+            }
+        }
+        let grant = Self::dispatch_access(&mut tx, s.owner_key, s.gateway, s.channel).await?;
+
+        if matches!(req.action, Channel) {
+            return Ok(json!({"allowed":true}));
+        }
+        if matches!(req.action, Pending) {
+            return pending(&mut tx, req, grant).await;
+        }
+        let row = sqlx::query(
+            "SELECT id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id FROM events WHERE community_id=$1 AND id=$2 AND kind=9
+            AND channel_id=$3 AND pubkey=$4 AND deleted_at IS NULL FOR SHARE",
+        )
+        .bind(s.community)
+        .bind(req.handoff_id.as_bytes().as_slice())
+        .bind(s.channel)
+        .bind(s.owner_key.to_bytes().as_slice())
+        .fetch_optional(tx.conn())
+        .await?
+        .ok_or_else(unavailable)?;
+        let intent = crate::event::row_to_stored_event(row)?
+            .ok_or_else(unavailable)?
+            .event;
+        intent.verify().map_err(|_| unavailable())?;
+        let task: Task = serde_json::from_str(&intent.content).map_err(|_| unavailable())?;
+        let mut tags = intent.tags.iter().map(|t| t.as_slice());
+        let mut channels = tags.clone().filter(|t| t[0] == "h");
+        for marker in ["root", "reply"] {
+            if tags
+                .clone()
+                .filter(|t| t[0] == "e" && t.get(3).is_some_and(|m| m == marker))
+                .nth(1)
+                .is_some()
+            {
+                return Err(unavailable());
+            }
+        }
+        let (root, _) = buzz_core::nip10::parse_thread_markers(&intent.tags)
+            .resolve()
+            .ok_or_else(unavailable)?;
+        if channels.next().and_then(|t| t.get(1)) != Some(&s.channel.to_string())
+            || channels.next().is_some()
+            || root != req.root.to_hex()
+            || tags.any(|t| t[0] == "auth" || t[0] == "expiration")
+            || task.operation != "order-up.enqueue.v1"
+            || task.channel != s.channel
+            || task.root != req.root
+            || task.owner != s.owner
+            || task.target != s.target
+            || task.repository != s.repository
+            || task.title.trim().is_empty()
+            || task.instructions.trim().is_empty()
+        {
+            return Err(unavailable());
+        }
+
+        if matches!(req.action, Reserve { .. }) {
+            mark(&mut tx, event, &approval).await?;
+        }
+        let (at, digest) = head(&mut tx, s.owner_key, &approval)
+            .await?
+            .ok_or_else(unavailable)?;
+        let readable = approved(req, grant, at, &digest).ok_or_else(unavailable)?;
+        let receipt = Uuid::from_slice(digest.get(..16).ok_or_else(unavailable)?)
+            .map_err(|_| unavailable())?;
+        let dispatch = head(
+            &mut tx,
+            s.owner_key,
+            &format!("{scope}:stop:{id}:{}", req.root),
+        )
+        .await?
+        .is_none();
+        let read = readable
+            && head(
+                &mut tx,
+                s.owner_key,
+                &format!("{scope}:hide:{id}:{}", req.root),
+            )
+            .await?
+            .is_none();
+        let taken = head(&mut tx, s.gateway, &format!("take:{id}"))
+            .await?
+            .is_some();
+        let allowed = match req.action {
+            Reserve { .. } => event.id.as_bytes().as_slice() == digest && dispatch,
+            Take => {
+                dispatch
+                    && !taken
+                    && req.delivery_id.is_none()
+                    && mark(&mut tx, event, &req.coordinate()).await?
+            }
+            Original => taken && req.delivery_id.is_none() && (dispatch || read),
+            Dispatch => taken && dispatch && req.delivery_id == Some(receipt),
+            Lookup | ReadRun(_) => taken && read && req.delivery_id == Some(receipt),
+            _ => false,
+        };
+        let now = Timestamp::now().as_secs();
+        let expiry = (at as u64 + TTL).min(grant.expires_at());
+        if !allowed || now >= expiry {
+            return Err(unavailable());
+        }
+        tx.commit().await?;
+        Ok(json!({"delivery_id":receipt,"expires":expiry.min(now+10)}))
+    }
+}

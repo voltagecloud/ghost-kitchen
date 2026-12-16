@@ -1,0 +1,55 @@
+{
+  "source": "example daemon authorization policy",
+  "role": {
+    "apiVersion": "rbac.authorization.k8s.io/v1",
+    "kind": "Role",
+    "metadata": {
+      "name": "buzz-sandbox-manager",
+      "namespace": "buzz-paseo"
+    },
+    "rules": [
+      {
+        "apiGroups": [
+          ""
+        ],
+        "resources": [
+          "secrets"
+        ],
+        "verbs": [
+          "create"
+        ]
+      },
+      {
+        "apiGroups": [
+          ""
+        ],
+        "resources": [
+          "secrets"
+        ],
+        "verbs": [
+          "get",
+          "update"
+        ],
+        "resourceNames": [
+          "paseo-daemon-dev",
+          "paseo-daemon-sandbox"
+        ]
+      }
+    ]
+  },
+  "required_runtime_keys": [
+    "PASEO_PASSWORD",
+    "PASEO_SERVER_ID",
+    "PASEO_DAEMON_KEYPAIR",
+    "BUZZ_PRIVATE_KEY"
+  ],
+  "developer_slots": {
+    "dev": {
+      "paseo": true
+    },
+    "sandbox": {
+      "paseo": false
+    }
+  },
+  "note": "Terraform grants get/update for all configured developers, regardless of which have a Paseo Deployment (paseo.tf lines 124-151)."
+}

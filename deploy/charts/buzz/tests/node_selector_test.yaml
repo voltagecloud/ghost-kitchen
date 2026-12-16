@@ -1,0 +1,74 @@
+suite: relay nodeSelector reaches every pod that runs the relay image
+templates:
+  - templates/deployment.yaml
+  - templates/pairing-relay.yaml
+  - templates/storage-accounting-cronjob.yaml
+  - templates/deletion-drain-cronjob.yaml
+  - templates/secret-chart.yaml
+tests:
+  - it: pins the relay, pairing relay, storage accounting, and operator jobs
+    set:
+      relayUrl: wss://buzz.example.com
+      ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+      externalPostgresql.url: postgres://u:p@h:5432/d
+      externalRedis.url: redis://h:6379
+      s3.endpoint: https://s3.example.com
+      s3.bucket: buzz-media-example
+      s3.region: us-west-2
+      s3.addressingStyle: virtual
+      s3.accessKey: test
+      s3.secretKey: test
+      relay.nodeSelector:
+        kubernetes.io/arch: arm64
+      pairingRelay.enabled: true
+      pairingRelay.url: wss://pairing.buzz.example.com
+      storageAccounting:
+        enabled: true
+        relayMode: external
+      operatorJobs.deletionDrain.enabled: true
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            kubernetes.io/arch: arm64
+        template: templates/deployment.yaml
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            kubernetes.io/arch: arm64
+        template: templates/pairing-relay.yaml
+        documentSelector:
+          path: kind
+          value: Deployment
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.nodeSelector
+          value:
+            kubernetes.io/arch: arm64
+        template: templates/storage-accounting-cronjob.yaml
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.nodeSelector
+          value:
+            kubernetes.io/arch: arm64
+        template: templates/deletion-drain-cronjob.yaml
+
+  - it: renders no nodeSelector by default
+    set:
+      relayUrl: wss://buzz.example.com
+      ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+      externalPostgresql.url: postgres://u:p@h:5432/d
+      externalRedis.url: redis://h:6379
+      s3.endpoint: https://s3.example.com
+      s3.accessKey: test
+      s3.secretKey: test
+      pairingRelay.enabled: true
+      pairingRelay.url: wss://pairing.buzz.example.com
+    asserts:
+      - notExists:
+          path: spec.template.spec.nodeSelector
+        template: templates/deployment.yaml
+      - notExists:
+          path: spec.template.spec.nodeSelector
+        template: templates/pairing-relay.yaml
+        documentSelector:
+          path: kind
+          value: Deployment

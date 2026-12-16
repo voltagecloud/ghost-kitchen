@@ -1,0 +1,17 @@
+#!/bin/sh
+# Both web checks share one checkout. Never resolve dependencies in a claim.
+set -eu
+if [ "$#" -ge 3 ] && [ "$1" = -C ]; then
+    case "$2:$3" in
+        web:check|admin-web:check|web:exec|admin-web:exec)
+            sha256sum --check --quiet /opt/web-deps/inputs.sha256 || {
+                echo 'Web dependency inputs changed. Rebuild the verifier image.' >&2
+                exit 1
+            }
+            if [ ! -d node_modules ]; then
+                tar --keep-old-files -xf /opt/web-deps/modules.tar
+            fi
+            ;;
+    esac
+fi
+exec /opt/pnpm/bin/pnpm "$@"

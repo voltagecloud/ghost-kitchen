@@ -1,0 +1,49 @@
+{
+  "_comment": "Display-name cleaning shared by speakers::name (crates/buzz-cli/src/commands/paseo/speakers.rs), the hosted daemon's workspace labels (voltage/images/paseo-daemon/workspaces.mjs) and Ghost Kitchen Setup (voltage/paseo-setup/shared/workspaces.ts): control and invisible format characters removed (ZWNJ and ZWJ kept), the first 64 characters, trimmed. An empty label means none. All three test suites read this file.",
+  "cases": [
+    {
+      "name": "  Payments Review  ",
+      "label": "Payments Review"
+    },
+    {
+      "name": "\u202eevil\u200b name\n",
+      "label": "evil name"
+    },
+    {
+      "name": "\tPay\u0000ments\u007f",
+      "label": "Payments"
+    },
+    {
+      "name": "\u202etnegA \u00b7 ikoL\u200b",
+      "label": "tnegA \u00b7 ikoL"
+    },
+    {
+      "name": "\u00ad\u061c\u180e\u2060\u2066\u206f\ufeff\ufff9Name\u200e\u200f",
+      "label": "Name"
+    },
+    {
+      "name": "\ud83d\udc69\u200d\ud83d\udcbb Dev",
+      "label": "\ud83d\udc69\u200d\ud83d\udcbb Dev"
+    },
+    {
+      "name": "Ana \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
+      "label": "Ana \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"
+    },
+    {
+      "name": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+      "label": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9"
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b",
+      "label": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "-rf Payments",
+      "label": "-rf Payments"
+    },
+    {
+      "name": "\u200b\u202e",
+      "label": ""
+    }
+  ]
+}

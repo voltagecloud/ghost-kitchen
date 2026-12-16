@@ -1,0 +1,17 @@
+**
+!scripts/with-sccache.sh
+!voltage/images/order-up-verifier/build.sh
+!voltage/images/order-up-verifier/install-tools.sh
+!voltage/images/order-up-verifier/pnpm
+!voltage/images/order-up-verifier/order-up-verifier
+!voltage/images/order-up-verifier/cargo-deny
+!voltage/images/order-up-verifier/seed.py
+!Cargo.toml
+!Cargo.lock
+!crates/*/Cargo.toml
+!package.json
+!web/package.json
+!admin-web/package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!patches/isomorphic-git.patch

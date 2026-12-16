@@ -1,0 +1,1896 @@
+//! The one work account resolution every launch path runs before dispatch
+//! (`docs/work-account-routing.md` §Thread pins and launches).
+//!
+//! A version 1 registration launches as before. A routed registration needs
+//! routing enabled, a thread, and an eligible account. The first launch of a
+//! thread pins an account with a create-only write; every later launch of
+//! that thread, recovery included, uses the pin. Only a usage-limit
+//! continuation may change a pin. Nothing here falls back to the developer's
+//! profile or API billing.
+//!
+//! A Claude subscription account serves only its subscriber's own requests
+//! (`docs/work-account-routing.md` §Claude Code subscription). Its
+//! credential never moves: a launch pinned to it runs as that account's
+//! runner, the one Pod that mounts the account's volume.
+use std::collections::BTreeMap;
+
+use buzz_backend_kubernetes::{lifecycle, provider::Target, wire};
+use buzz_session_control::work_accounts::{Entry, Route, Status};
+use k8s_openapi::api::core::v1::{Pod, Secret};
+use kube::{
+    api::{ListParams, PostParams},
+    Api,
+};
+use nostr::PublicKey;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::mobile_launch::Registration;
+use crate::work_accounts::{hex, AccountToken, Store};
+
+/// Label on every thread pin Secret.
+pub(crate) const PIN_LABEL: &str = "buzz.voltage.cloud/work-pin";
+/// Label naming the worker a pin belongs to, for the owner's editor.
+pub(crate) const PIN_WORKER_LABEL: &str = "buzz.voltage.cloud/work-pin-worker";
+const PIN_KEY: &str = "pin.json";
+/// Pins read by one editor listing.
+const MAX_PIN_LIST: u32 = 200;
+
+/// The provider name of a Claude subscription account.
+pub(crate) const CLAUDE: &str = "claude";
+pub(crate) const GEMINI: &str = "gemini";
+/// The provider name of a Codex account.
+pub(crate) const CODEX: &str = "codex";
+
+/// Providers whose login a tool run by the agent can read today (same UID,
+/// forwarded MCP environment, readable account volume). A non-owner turn on
+/// one of them needs a runner that proves credential isolation.
+fn tool_readable_provider(provider: &str) -> bool {
+    matches!(provider, CLAUDE | CODEX)
+}
+
+/// Providers whose accounts serve only the owner, whatever the runner.
+fn owner_only_provider(provider: &str) -> bool {
+    provider == GEMINI
+}
+
+/// Whether `requester` may run on an entry of `provider`. The owner always
+/// may. A shared requester never uses Gemini, and uses Claude and Codex
+/// only on a runner with `credential_isolation`. The requester never picks
+/// the account: this only filters the owner's own list.
+pub(crate) fn serves(requester: Requester, provider: &str, credential_isolation: bool) -> bool {
+    match requester {
+        Requester::Owner => true,
+        Requester::Shared => {
+            !owner_only_provider(provider)
+                && (credential_isolation || !tool_readable_provider(provider))
+        }
+    }
+}
+
+/// Providers a usage-limit continuation can move off.
+fn continues(provider: &str) -> bool {
+    matches!(provider, CLAUDE | CODEX | GEMINI)
+}
+
+/// The manager's routing switch, from its configuration. Routing is on
+/// unless the configuration sets `work_account_routing: false`. Any account
+/// the owner connects may route; a provider-reported org is display
+/// information only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Policy {
+    pub(crate) enabled: bool,
+    /// The hosted Claude subscription runner, behind its own switch
+    /// (`claude_subscription_routing`). `None` refuses every Claude route.
+    pub(crate) claude: Option<ClaudeRunner>,
+    /// The runner proves a credential isolation boundary: tools cannot read
+    /// the provider login (separate user and mount namespace, or a broker).
+    /// Reported by the harness and manager start profile. `false` everywhere
+    /// until a runner proves it; a shared turn then never reaches the
+    /// owner's Claude or Codex account.
+    pub(crate) credential_isolation: bool,
+    /// Operator-enrolled pilot workers. They never route automatically.
+    pub(crate) private: std::collections::BTreeSet<PublicKey>,
+}
+
+impl Policy {
+    /// Routing on, with no Claude runner.
+    #[cfg(test)]
+    pub(crate) fn on() -> Self {
+        Self {
+            enabled: true,
+            claude: None,
+            credential_isolation: false,
+            private: Default::default(),
+        }
+    }
+}
+
+/// The hosted Claude runner's settings, from the manager configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeRunner {
+    /// The ServiceAccount a work runner Pod runs as.
+    pub(crate) service_account: String,
+    /// The ServiceAccount a sign-in runner Pod runs as. It has no AWS role.
+    pub(crate) signin_service_account: String,
+    /// The StorageClass of account volumes.
+    pub(crate) storage_class: String,
+    /// The size of one account volume.
+    pub(crate) storage_size: String,
+    /// Each owner's routed profile: the developer profile without model
+    /// credentials. A Claude route of an owner without one is refused.
+    pub(crate) profiles: BTreeMap<PublicKey, RoutedProfile>,
+    /// Where the routed profiles are read and written. `None` only in
+    /// tests that never launch a runner.
+    pub(crate) store: ProfileStore,
+}
+
+/// One owner's developer profile and the routed copy a runner reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoutedProfile {
+    pub(crate) legacy: String,
+    pub(crate) routed: String,
+    pub(crate) region: String,
+}
+
+/// The manager's profile store, for writing routed profiles.
+#[derive(Clone, Default)]
+pub struct ProfileStore(pub(crate) Option<std::sync::Arc<dyn crate::enroll::ProfileStore>>);
+
+impl std::fmt::Debug for ProfileStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "ProfileStore(set)"
+        } else {
+            "ProfileStore(unset)"
+        })
+    }
+}
+
+impl PartialEq for ProfileStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_some() == other.0.is_some()
+    }
+}
+
+impl Eq for ProfileStore {}
+
+/// Write the owner's routed profile: the developer profile with no model
+/// credentials and no Codex login, so a runner can never bill anything but
+/// its account's own sign-in. Written only when it differs.
+pub(crate) async fn sync_routed_profile(
+    store: &ProfileStore,
+    profile: &RoutedProfile,
+) -> Result<(), Value> {
+    let failed = || Refusal::Store.reply(None);
+    let store = store.0.as_ref().ok_or_else(failed)?;
+    let legacy = store
+        .get(&profile.legacy, &profile.region)
+        .await
+        .map_err(|_| failed())?
+        .ok_or_else(|| Refusal::NotEnrolled.reply(None))?;
+    let mut value: Value = serde_json::from_str(&legacy.text).map_err(|_| failed())?;
+    let object = value.as_object_mut().ok_or_else(failed)?;
+    object.remove("codex_login");
+    object.insert("models".into(), json!({}));
+    let text = zeroize::Zeroizing::new(serde_json::to_string(&value).map_err(|_| failed())?);
+    let current = store
+        .get(&profile.routed, &profile.region)
+        .await
+        .map_err(|_| failed())?;
+    if current.is_none_or(|current| *current.text != *text) {
+        store
+            .put(&profile.routed, &profile.region, &text)
+            .await
+            .map_err(|_| failed())?;
+    }
+    Ok(())
+}
+
+/// Who asked for a launch, for the Claude owner-only rule. The owner, the
+/// owner's live delegated gateway, the owner's own scheduled workflow, and
+/// the owner's agents are `Owner`. A shared requester is `Shared`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Requester {
+    Owner,
+    Shared,
+}
+
+/// Why a routed launch cannot start. Each variant is a fixed, sanitized
+/// reason: no alias, org, or credential detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    Disabled,
+    NeedsThread,
+    Unknown,
+    ProviderMismatch,
+    Revoked,
+    OnHold,
+    NotEnrolled,
+    /// Every entry is exhausted. The earliest known reset, if any.
+    Exhausted(Option<u64>),
+    Undeliverable,
+    /// An agent-signed deploy names another relay spelling than the
+    /// worker's routed registration.
+    RelayMismatch,
+    /// The walk reached a pool selector, which phase 3 resolves.
+    SelectorPending,
+    /// A Claude subscription account serves only its owner's requests, and
+    /// no other entry could serve this one.
+    OwnerOnly,
+    /// The Claude route is not enabled on this manager.
+    ClaudeDisabled,
+    /// The account's runner is serving another thread.
+    Busy,
+    ContinuationChanged,
+    /// The worker routes automatically, and none of the owner's connected
+    /// accounts of its provider is ready.
+    AutoUnavailable,
+    Store,
+}
+
+impl Refusal {
+    /// Every refusal, for looking up a code's fixed text.
+    const ALL: [Self; 17] = [
+        Self::Disabled,
+        Self::NeedsThread,
+        Self::Unknown,
+        Self::ProviderMismatch,
+        Self::Revoked,
+        Self::OnHold,
+        Self::NotEnrolled,
+        Self::Exhausted(None),
+        Self::Undeliverable,
+        Self::RelayMismatch,
+        Self::SelectorPending,
+        Self::OwnerOnly,
+        Self::ClaudeDisabled,
+        Self::Busy,
+        Self::ContinuationChanged,
+        Self::AutoUnavailable,
+        Self::Store,
+    ];
+
+    /// The fixed, sanitized reason a final refusal `code` shows in a thread.
+    /// `None` for a code that is not a final routing refusal.
+    pub(crate) fn notice(code: &str) -> Option<&'static str> {
+        Self::ALL
+            .iter()
+            .filter(|refusal| !refusal.retryable())
+            .map(Self::parts)
+            .find(|(known, _)| *known == code)
+            .map(|(_, text)| text)
+    }
+
+    fn retryable(&self) -> bool {
+        matches!(self, Self::Store | Self::Busy)
+    }
+
+    /// The refusal reply. `entry` is the 1-based list position, when known.
+    pub(crate) fn reply(&self, entry: Option<usize>) -> Value {
+        let (code, error) = self.parts();
+        let mut reply = json!({"ok": false, "code": code, "error": error,
+            "retryable": self.retryable()});
+        if let Some(entry) = entry {
+            reply["entry"] = entry.into();
+        }
+        if let Self::Exhausted(Some(reset)) = self {
+            reply["resets_at"] = (*reset).into();
+        }
+        reply
+    }
+
+    fn parts(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Disabled => ("work_account_routing_disabled",
+                "This worker uses work accounts, and routing is not enabled on this Sandbox manager. Ask the operator to turn it on, or set this worker to its developer profile in Ghost Kitchen Setup."),
+            Self::NeedsThread => ("work_account_needs_thread",
+                "A worker that uses work accounts starts only in a Buzz thread."),
+            Self::Unknown => ("work_account_unavailable",
+                "A work account in this worker's list no longer exists. Update the list in Ghost Kitchen Setup."),
+            Self::ProviderMismatch => ("work_account_provider_mismatch",
+                "A work account in this worker's list belongs to another provider. Update the list in Ghost Kitchen Setup."),
+            Self::Revoked => ("work_account_revoked",
+                "A work account in this worker's list was revoked. Update the list in Ghost Kitchen Setup."),
+            Self::OnHold => ("work_account_on_hold",
+                "The provider put a work account in this worker's list on hold. Reconnect it in Ghost Kitchen Setup."),
+            Self::NotEnrolled => ("work_account_not_enrolled",
+                "A work account in this worker's list has no enrolled sign-in. Finish connecting it in Ghost Kitchen Setup."),
+            Self::Exhausted(_) => ("work_accounts_exhausted",
+                "Every work account in this worker's list is at its usage limit."),
+            Self::Undeliverable => ("work_account_unsupported",
+                "This Sandbox manager cannot start this provider's work account yet."),
+            Self::RelayMismatch => ("work_account_relay_mismatch",
+                "This worker uses work accounts on another relay address. Deploy it with its registered relay address."),
+            Self::SelectorPending => ("work_account_selector_unsupported",
+                "This worker's list selects from the work account pool, which this Sandbox manager cannot do yet. Name an account in Ghost Kitchen Setup."),
+            Self::OwnerOnly => ("work_account_owner_only",
+                "This worker's subscription serves only its owner's own requests, and no other work account in its list can take this one."),
+            Self::ClaudeDisabled => ("work_account_claude_disabled",
+                "This worker uses a Claude subscription, and Claude subscription routing is not enabled on this Sandbox manager."),
+            Self::Busy => ("work_account_busy",
+                "This worker's Claude subscription is running another thread. Retry when it finishes."),
+            Self::ContinuationChanged => ("work_account_continuation_changed",
+                "Work account routing changed while the thread was waiting. Mention the worker again to start it."),
+            Self::AutoUnavailable => ("work_accounts_auto_unavailable",
+                "This worker uses your work accounts automatically, and none of them is ready for its provider. Connect or reconnect an account in Ghost Kitchen Setup, or set this worker to its developer profile there."),
+            Self::Store => ("work_account_store_failed",
+                "Work account routing could not be read or updated; retry."),
+        }
+    }
+}
+
+/// Check one entry against the owner's store. The account's org never
+/// gates a launch.
+fn check(route: &Route, store: &Store) -> Result<(), Refusal> {
+    let account = store.get(&route.account).ok_or(Refusal::Unknown)?;
+    if account.provider != route.provider {
+        return Err(Refusal::ProviderMismatch);
+    }
+    match account.status {
+        Status::Revoked => Err(Refusal::Revoked),
+        Status::OnHold => Err(Refusal::OnHold),
+        Status::Pending => Err(Refusal::NotEnrolled),
+        Status::Ready => Ok(()),
+    }
+}
+
+/// Select the first entry with quota. `exhausted` returns `Some(reset)` for
+/// an account marked exhausted; `busy` is true for a Claude account whose
+/// runner serves another thread. Only quota and a busy runner move selection
+/// on: any other failing entry fails the launch, so a revoked first entry
+/// never falls through to the second. A pool selector, and the `pool`
+/// fallback after an exhausted list, are phase 3: a selector the walk
+/// reaches refuses the launch, and an exhausted list refuses whatever its
+/// fallback. When a busy entry was skipped and no other entry is left, the
+/// launch is the retryable `Busy`.
+///
+/// A shared requester skips every entry [`serves`] refuses: Gemini always,
+/// Claude and Codex unless `credential_isolation`. If no other entry is
+/// left, the launch is refused.
+pub(crate) fn select(
+    routes: &[Entry],
+    store: &Store,
+    requester: Requester,
+    credential_isolation: bool,
+    exhausted: impl Fn(&str) -> Option<Option<u64>>,
+    busy: impl Fn(&Route) -> bool,
+) -> Result<Route, (Refusal, Option<usize>)> {
+    let mut earliest: Option<u64> = None;
+    let mut skipped = false;
+    let mut considered = false;
+    let mut any_busy = false;
+    for (index, entry) in routes.iter().enumerate() {
+        let route = entry
+            .account()
+            .ok_or((Refusal::SelectorPending, Some(index + 1)))?;
+        if !serves(requester, &route.provider, credential_isolation) {
+            skipped = true;
+            continue;
+        }
+        considered = true;
+        check(route, store).map_err(|refusal| (refusal, Some(index + 1)))?;
+        match exhausted(&route.account) {
+            Some(reset) => {
+                earliest = match (earliest, reset) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            }
+            None if busy(route) => any_busy = true,
+            None => return Ok(route.clone()),
+        }
+    }
+    if skipped && !considered {
+        return Err((Refusal::OwnerOnly, None));
+    }
+    if any_busy {
+        return Err((Refusal::Busy, None));
+    }
+    Err((Refusal::Exhausted(earliest), None))
+}
+
+/// A thread's pinned account. Deliberately holds no credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Pin {
+    pub(crate) version: u32,
+    pub(crate) owner: PublicKey,
+    pub(crate) agent: PublicKey,
+    pub(crate) relay: String,
+    pub(crate) channel_id: String,
+    pub(crate) thread_root: String,
+    pub(crate) provider: String,
+    pub(crate) account: String,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    /// `first_launch` today; a usage-limit continuation adds its own reason.
+    pub(crate) reason: String,
+    pub(crate) pinned_at: u64,
+}
+
+impl Pin {
+    fn route(&self) -> Route {
+        Route {
+            provider: self.provider.clone(),
+            account: self.account.clone(),
+            model: self.model.clone(),
+        }
+    }
+}
+
+pub(crate) fn worker_key(owner: PublicKey, agent: PublicKey, relay: &str) -> String {
+    hex(&Sha256::digest(format!("work-pin\n{owner}\n{agent}\n{relay}").as_bytes())[..20])
+}
+
+/// The pin Secret's name for one thread of one worker.
+pub(crate) fn pin_name(
+    owner: PublicKey,
+    agent: PublicKey,
+    relay: &str,
+    channel: &str,
+    root: &str,
+) -> String {
+    let hash = Sha256::digest(format!(
+        "work-pin\n{owner}\n{agent}\n{relay}\n{channel}\n{root}"
+    ));
+    format!("buzz-work-pin-{}", hex(&hash[..20]))
+}
+
+/// The pin in `secret`, if it binds exactly this worker and thread.
+fn parse_pin(secret: &Secret, expected: &Pin, name: &str) -> Option<Pin> {
+    let labelled = secret
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(PIN_LABEL))
+        .map(String::as_str)
+        == Some("v1");
+    let pin: Pin = serde_json::from_slice(&secret.data.as_ref()?.get(PIN_KEY)?.0).ok()?;
+    let bound = labelled
+        && secret.metadata.name.as_deref() == Some(name)
+        && pin.version == 1
+        && pin.owner == expected.owner
+        && pin.agent == expected.agent
+        && pin.relay == expected.relay
+        && pin.channel_id == expected.channel_id
+        && pin.thread_root == expected.thread_root
+        && pin.route().valid();
+    bound.then_some(pin)
+}
+
+/// The account a routed launch uses, after its pin is durable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pinned {
+    pub(crate) route: Route,
+}
+
+/// Resolve the account of a launch of `saved` in thread `scope`. `None` is a
+/// launch that keeps the developer's profile: a worker without a custom list
+/// that does not route automatically (`crate::auto_routing`). A routed
+/// launch, custom or automatic, returns its pinned account or the refusal
+/// reply; it never returns `None`, except for a shared requester of an
+/// automatic worker in a thread without a pin, which launches as before.
+pub(crate) async fn resolve(
+    client: &kube::Client,
+    namespace: &str,
+    policy: &Policy,
+    saved: &Registration,
+    scope: &Value,
+    requester: Requester,
+    expected: Option<&Pinned>,
+) -> Result<Option<Pinned>, Value> {
+    let mut bound = None;
+    resolve_binding(
+        client, namespace, policy, saved, scope, requester, expected, &mut bound,
+    )
+    .await
+}
+
+/// [`resolve`], which also reports in `bound` the binding write it made
+/// ([`crate::auto_routing::fence`]), if any.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolve's inputs plus the binding it reports"
+)]
+pub(crate) async fn resolve_binding(
+    client: &kube::Client,
+    namespace: &str,
+    policy: &Policy,
+    saved: &Registration,
+    scope: &Value,
+    requester: Requester,
+    expected: Option<&Pinned>,
+    bound: &mut Option<crate::auto_routing::Binding>,
+) -> Result<Option<Pinned>, Value> {
+    use crate::auto_routing::{Effective, Setting};
+    let thread = scope["channel_id"]
+        .as_str()
+        .filter(|c| !c.is_empty())
+        .zip(scope["thread_root"].as_str().filter(|r| !r.is_empty()));
+    // Automatic routing covers channel threads. A direct-message session of
+    // a worker without a custom list keeps the developer profile, as before,
+    // without reading any routing state; an explicit `auto`, like a custom
+    // list, needs a thread.
+    if saved.routes.is_empty() && thread.is_none() && saved.mode != Some(Setting::Auto) {
+        return Ok(None);
+    }
+    let (routes, loaded) = if saved.routes.is_empty() {
+        let effective = crate::auto_routing::effective(client, namespace, policy, saved).await?;
+        let unrouted = |store, live_only| {
+            unrouted(
+                client, namespace, saved, thread, store, requester, live_only, policy,
+            )
+        };
+        match effective {
+            Effective::Auto { routes, store } => (routes, Some(store)),
+            _ if expected.is_some() => return Err(Refusal::ContinuationChanged.reply(None)),
+            Effective::Disconnected(store) => return unrouted(Some(store), false).await,
+            Effective::Off => return unrouted(None, true).await,
+            Effective::Developer => return Ok(None),
+        }
+    } else {
+        (saved.routes.clone(), None)
+    };
+    let auto = loaded.is_some();
+    if !policy.enabled {
+        return Err(Refusal::Disabled.reply(None));
+    }
+    let (Some(channel), Some(root)) = (
+        scope["channel_id"].as_str().filter(|c| !c.is_empty()),
+        scope["thread_root"].as_str().filter(|r| !r.is_empty()),
+    ) else {
+        return Err(Refusal::NeedsThread.reply(None));
+    };
+    let store = match loaded {
+        Some(store) => store,
+        None => Store::load(client.clone(), namespace, saved.owner)
+            .await
+            .map_err(|_| Refusal::Store.reply(None))?,
+    };
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let name = pin_name(saved.owner, saved.agent, &saved.relay, channel, root);
+    let template = Pin {
+        version: 1,
+        owner: saved.owner,
+        agent: saved.agent,
+        relay: saved.relay.clone(),
+        channel_id: channel.into(),
+        thread_root: root.into(),
+        provider: String::new(),
+        account: String::new(),
+        model: None,
+        reason: "first_launch".into(),
+        pinned_at: nostr::Timestamp::now().as_secs(),
+    };
+    let read = |secret: Option<Secret>| match secret {
+        None => Ok(None),
+        Some(secret) => parse_pin(&secret, &template, &name)
+            .map(Some)
+            .ok_or_else(|| Refusal::Store.reply(None)),
+    };
+    let now = template.pinned_at;
+    let marks = crate::marks::load(client, namespace, saved.owner)
+        .await
+        .map_err(|()| Refusal::Store.reply(None))?;
+    let exhausted = |account: &str| marks.exhausted(account, now);
+    let own = (saved.agent, channel, root);
+    let existing = api
+        .get_opt(&name)
+        .await
+        .map_err(|_| Refusal::Store.reply(None))?;
+    // An automatic list holds only owner-only subscriptions. A shared
+    // requester keeps the developer profile in a thread without a pin, as
+    // before; a pinned thread refuses it below.
+    if auto && requester == Requester::Shared && existing.is_none() {
+        return Ok(None);
+    }
+    if let Some(expected) = expected {
+        let pin = read(existing)?
+            .filter(|pin| pin.route() == expected.route && exhausted(&pin.account).is_none())
+            .ok_or_else(|| Refusal::ContinuationChanged.reply(None))?;
+        return pinned(pin, &store, requester, policy.credential_isolation);
+    }
+    // A live session of this thread on the developer profile keeps it until
+    // it ends: changing its route would refuse its redeploy. Its next
+    // session routes automatically.
+    if auto && live_route(client, namespace, own).await? == Some(None) {
+        return Ok(None);
+    }
+    if auto && existing.is_some() {
+        // A pinned thread is bound too: a retry after a failed binding,
+        // or a registration that a concurrent unrouted deploy saved since,
+        // never launches an unbound worker on the account.
+        *bound = crate::auto_routing::fence(client, namespace, saved).await?;
+    }
+    if let Some(secret) = existing {
+        let pin = parse_pin(&secret, &template, &name).ok_or_else(|| Refusal::Store.reply(None))?;
+        // Recovery and later starts keep the pin, even after a list change.
+        // Only a usage-limit mark on the pinned Claude account moves it: the
+        // thread continues on the next eligible account of the list.
+        // The move applies to every requester, within the owner's own list;
+        // a requester the pin's provider does not serve is refused first.
+        if !continues(&pin.provider)
+            || !serves(requester, &pin.provider, policy.credential_isolation)
+            || exhausted(&pin.account).is_none()
+        {
+            return pinned(pin, &store, requester, policy.credential_isolation);
+        }
+        check(&pin.route(), &store).map_err(|refusal| refusal.reply(None))?;
+        let busy = busy_accounts(client, namespace, policy, &routes, own).await?;
+        let route = select(
+            &routes,
+            &store,
+            requester,
+            policy.credential_isolation,
+            exhausted,
+            |route| busy.contains(&route.account),
+        )
+        .map_err(|(refusal, entry)| refusal.reply(entry))?;
+        // Validate the saved launch and the destination before moving the pin.
+        let next = Pinned { route };
+        deliver(client, namespace, policy, saved, scope, &next).await?;
+        return repin(
+            &api,
+            &name,
+            secret,
+            pin,
+            next.route,
+            now,
+            &store,
+            requester,
+            policy.credential_isolation,
+        )
+        .await;
+    }
+    if auto && routes.is_empty() {
+        return Err(Refusal::AutoUnavailable.reply(None));
+    }
+    if auto {
+        // Bind the worker before its first automatic pin
+        // (`auto_routing::fence`).
+        *bound = crate::auto_routing::fence(client, namespace, saved).await?;
+    }
+    let busy = busy_accounts(client, namespace, policy, &routes, own).await?;
+    let route = select(
+        &routes,
+        &store,
+        requester,
+        policy.credential_isolation,
+        exhausted,
+        |route| busy.contains(&route.account),
+    )
+    .map_err(|(refusal, entry)| refusal.reply(entry))?;
+    // Never strand a new thread on a provider this launch cannot run.
+    // Direct deploys can change the command after the owner saved a list.
+    if !compatible_providers(saved).contains(&route.provider.as_str()) {
+        return Err(Refusal::ProviderMismatch.reply(None));
+    }
+    let mut pin = template.clone();
+    pin.provider = route.provider;
+    pin.account = route.account;
+    pin.model = route.model;
+    let mut secret = Secret {
+        string_data: Some(BTreeMap::from([(
+            PIN_KEY.into(),
+            serde_json::to_string(&pin).map_err(|_| Refusal::Store.reply(None))?,
+        )])),
+        type_: Some("Opaque".into()),
+        ..Default::default()
+    };
+    secret.metadata.name = Some(name.clone());
+    secret.metadata.namespace = Some(namespace.into());
+    let mut labels = BTreeMap::from([
+        (PIN_LABEL.into(), "v1".into()),
+        (
+            PIN_WORKER_LABEL.into(),
+            worker_key(saved.owner, saved.agent, &saved.relay),
+        ),
+    ]);
+    if auto {
+        // Tells this pin from a custom list's (`auto_routing::cleared`).
+        labels.insert(
+            crate::auto_routing::PIN_SOURCE_LABEL.into(),
+            crate::auto_routing::PIN_SOURCE_AUTO.into(),
+        );
+    }
+    secret.metadata.labels = Some(labels);
+    match api.create(&PostParams::default(), &secret).await {
+        Ok(_) => pinned(pin, &store, requester, policy.credential_isolation),
+        // A concurrent launch of this thread pinned first. Use its pin.
+        Err(kube::Error::Api(error)) if error.code == 409 => {
+            match read(
+                api.get_opt(&name)
+                    .await
+                    .map_err(|_| Refusal::Store.reply(None))?,
+            )? {
+                Some(pin) => pinned(pin, &store, requester, policy.credential_isolation),
+                None => Err(Refusal::Store.reply(None)),
+            }
+        }
+        Err(_) => Err(Refusal::Store.reply(None)),
+    }
+}
+
+/// A thread launch of a worker that does not route automatically now. A
+/// thread its automatic list pinned keeps the pin, so its billing never
+/// switches inside a session: after the owner's last account is revoked
+/// always (the launch fails with the account's reason), and after the owner
+/// chose the developer profile (`live_only`) while the thread's session is
+/// live. Any other launch keeps the developer profile.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one caller; the values are the launch's own and its routing state"
+)]
+async fn unrouted(
+    client: &kube::Client,
+    namespace: &str,
+    saved: &Registration,
+    thread: Option<(&str, &str)>,
+    store: Option<Store>,
+    requester: Requester,
+    live_only: bool,
+    policy: &Policy,
+) -> Result<Option<Pinned>, Value> {
+    let Some((channel, root)) = thread else {
+        return Ok(None);
+    };
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let name = pin_name(saved.owner, saved.agent, &saved.relay, channel, root);
+    let Some(secret) = api
+        .get_opt(&name)
+        .await
+        .map_err(|_| Refusal::Store.reply(None))?
+    else {
+        return Ok(None);
+    };
+    let automatic = secret
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(crate::auto_routing::PIN_SOURCE_LABEL))
+        .map(String::as_str)
+        == Some(crate::auto_routing::PIN_SOURCE_AUTO);
+    // A disconnected owner's thread fails on its automatic pin. A live
+    // session keeps any pin it runs on, custom or automatic.
+    if !automatic && !live_only {
+        return Ok(None);
+    }
+    let template = Pin {
+        version: 1,
+        owner: saved.owner,
+        agent: saved.agent,
+        relay: saved.relay.clone(),
+        channel_id: channel.into(),
+        thread_root: root.into(),
+        provider: String::new(),
+        account: String::new(),
+        model: None,
+        reason: String::new(),
+        pinned_at: 0,
+    };
+    let pin = parse_pin(&secret, &template, &name).ok_or_else(|| Refusal::Store.reply(None))?;
+    if live_only {
+        // Only a session that runs on the pinned account keeps it. A later
+        // session on the developer profile, or none, uses the profile.
+        let live = live_route(client, namespace, (saved.agent, channel, root)).await?;
+        let key = claude_key(&pin.account);
+        if key.is_none() || live.flatten().as_deref() != key {
+            return Ok(None);
+        }
+        // The operator switch refuses it: its billing never changes
+        // silently, and the switch never delivers an account.
+        if !policy.enabled {
+            return Err(Refusal::Disabled.reply(None));
+        }
+    }
+    // Read after the live check: a thread whose session ended uses the
+    // developer profile even while the account store is unreadable.
+    let store = match store {
+        Some(store) => store,
+        None => Store::load(client.clone(), namespace, saved.owner)
+            .await
+            .map_err(|_| Refusal::Store.reply(None))?,
+    };
+    pinned(pin, &store, requester, policy.credential_isolation)
+}
+
+/// The route of this thread's live session: `None` without a Sandbox that
+/// has not ended, `Some(None)` for one on the developer profile, and
+/// `Some(Some(key))` for one on the account `key`. The Sandbox, not its
+/// Pod, is the session: it is live before its Pod exists, and its Pod
+/// template carries the account label that admission binds.
+async fn live_route(
+    client: &kube::Client,
+    namespace: &str,
+    own: (PublicKey, &str, &str),
+) -> Result<Option<Option<String>>, Value> {
+    let (agent, channel, root) = own;
+    let hex = agent.to_hex();
+    let api: Api<kube::core::DynamicObject> =
+        Api::namespaced_with(client.clone(), namespace, &lifecycle::sandbox_resource());
+    let sessions = api
+        .list(&ListParams::default().labels(&format!(
+            "sandbox.voltage.cloud/agent-pubkey={}",
+            &hex[..32]
+        )))
+        .await
+        .map_err(|_| Refusal::Store.reply(None))?;
+    Ok(sessions
+        .items
+        .iter()
+        .find(|sandbox| {
+            lifecycle::annotation(sandbox, lifecycle::ANNOTATION_PUBKEY_FULL) == Some(hex.as_str())
+                && lifecycle::Lifecycle::of(sandbox) != lifecycle::Lifecycle::Ended
+                && lifecycle::annotation(sandbox, lifecycle::CHANNEL) == Some(channel)
+                && lifecycle::annotation(sandbox, lifecycle::THREAD) == Some(root)
+        })
+        .map(|sandbox| {
+            let labels = &sandbox.data["spec"]["podTemplate"]["metadata"]["labels"];
+            [
+                buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL,
+                buzz_backend_kubernetes::GEMINI_ACCOUNT_LABEL,
+                buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL,
+            ]
+            .iter()
+            .find_map(|label| labels[*label].as_str().map(str::to_owned))
+        }))
+}
+
+/// Move a thread's pin off its exhausted account to `route`, replacing only
+/// the pin version read. Accept a concurrent move only to the validated route.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one caller; the values are the pin's read state and its checks"
+)]
+async fn repin(
+    api: &Api<Secret>,
+    name: &str,
+    secret: Secret,
+    current: Pin,
+    route: Route,
+    now: u64,
+    store: &Store,
+    requester: Requester,
+    isolation: bool,
+) -> Result<Option<Pinned>, Value> {
+    let mut pin = current.clone();
+    pin.provider = route.provider;
+    pin.account = route.account;
+    pin.model = route.model;
+    pin.reason = "usage_limit".into();
+    pin.pinned_at = now;
+    let mut next = Secret {
+        metadata: secret.metadata.clone(),
+        string_data: Some(BTreeMap::from([(
+            PIN_KEY.into(),
+            serde_json::to_string(&pin).map_err(|_| Refusal::Store.reply(None))?,
+        )])),
+        type_: secret.type_.clone(),
+        ..Default::default()
+    };
+    next.metadata.managed_fields = None;
+    match api.replace(name, &PostParams::default(), &next).await {
+        Ok(_) => pinned(pin, store, requester, isolation),
+        Err(kube::Error::Api(error)) if error.code == 409 => {
+            let moved = api
+                .get_opt(name)
+                .await
+                .map_err(|_| Refusal::Store.reply(None))?
+                .and_then(|secret| parse_pin(&secret, &current, name))
+                .filter(|moved| moved.route() == pin.route())
+                .ok_or_else(|| Refusal::ContinuationChanged.reply(None))?;
+            pinned(moved, store, requester, isolation)
+        }
+        Err(_) => Err(Refusal::Store.reply(None)),
+    }
+}
+
+/// Check a pinned account again. A pin never falls through to another
+/// entry, and a shared requester reaches a thread pinned to Claude or Codex
+/// only on a runner with `credential_isolation`, never one pinned to Gemini.
+fn pinned(
+    pin: Pin,
+    store: &Store,
+    requester: Requester,
+    credential_isolation: bool,
+) -> Result<Option<Pinned>, Value> {
+    let route = pin.route();
+    if !serves(requester, &route.provider, credential_isolation) {
+        return Err(Refusal::OwnerOnly.reply(None));
+    }
+    check(&route, store).map_err(|refusal| refusal.reply(None))?;
+    Ok(Some(Pinned { route }))
+}
+
+/// How a routed launch reaches its account. Login values redact Debug.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Codex {
+        key: String,
+        service_account: String,
+        profile: String,
+        token: AccountToken,
+        admission: Admission,
+    },
+    Gemini {
+        key: String,
+        login: crate::work_accounts::GeminiLogin,
+        model: Option<String>,
+        admission: Admission,
+    },
+    Claude {
+        key: String,
+        service_account: String,
+        profile: String,
+        /// The runner proves credential isolation, so it keeps the sharing
+        /// manager and admits shared turns. Never set today.
+        isolated: bool,
+        admission: Admission,
+    },
+}
+
+/// What a delivery re-checks at credential admission
+/// ([`buzz_backend_kubernetes::provider::CredentialGate`]): the pinned route
+/// of `owner`'s store, and the exact sign-in delivered for Gemini or Codex.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Admission {
+    owner: PublicKey,
+    route: Route,
+    login: Option<crate::work_accounts::GeminiLogin>,
+    codex: Option<AccountToken>,
+}
+
+impl Admission {
+    /// Refuse unless the route is still ready in the owner's current store
+    /// and still holds the delivered sign-in. Runs after the
+    /// launch's Sandbox exists; revocation lists Sandboxes after its store
+    /// write ([`revoked_sandboxes`]), so one of the two always sees the other.
+    pub(crate) async fn admit(
+        &self,
+        client: &kube::Client,
+        namespace: &str,
+    ) -> Result<(), wire::ProviderError> {
+        let refuse = |refusal: Refusal| {
+            let (code, error) = refusal.parts();
+            wire::ProviderError::from(format!("{code}: {error}"))
+        };
+        let store = Store::load(client.clone(), namespace, self.owner)
+            .await
+            .map_err(|_| refuse(Refusal::Store))?;
+        check(&self.route, &store).map_err(refuse)?;
+        if self.codex.is_some()
+            && store
+                .get(&self.route.account)
+                .and_then(|a| a.worker_token())
+                != self.codex.as_ref()
+        {
+            return Err(refuse(Refusal::NotEnrolled));
+        }
+        if self.login.is_some()
+            && store
+                .get(&self.route.account)
+                .and_then(|account| account.gemini_login.as_ref())
+                != self.login.as_ref()
+        {
+            return Err(refuse(Refusal::NotEnrolled));
+        }
+        Ok(())
+    }
+
+    fn gate(
+        &self,
+        client: &kube::Client,
+        namespace: &str,
+    ) -> buzz_backend_kubernetes::provider::CredentialGate {
+        let (admission, client, namespace) = (self.clone(), client.clone(), namespace.to_owned());
+        buzz_backend_kubernetes::provider::CredentialGate::new(move || {
+            let (admission, client, namespace) =
+                (admission.clone(), client.clone(), namespace.clone());
+            async move { admission.admit(&client, &namespace).await }
+        })
+    }
+}
+
+/// Variables a Claude runner must never inherit from the request: any of
+/// them would bill something other than the account's own sign-in, or admit
+/// turns that are not the owner's.
+const RUNNER_STRIPPED: &[&str] = &[
+    "BUZZ_ACP_SHARING_MANAGER",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CONFIG_DIR",
+    "BUZZ_DEVELOPER_PROFILE_ARN",
+];
+
+/// The saved command can run Claude directly or switch from Gemini.
+fn claude_command(command: Option<&str>) -> Result<bool, Value> {
+    match command.and_then(|cmd| cmd.rsplit('/').next()) {
+        Some("claude-agent-acp") => Ok(false),
+        Some("agy") => Ok(true),
+        _ => Err(Refusal::ProviderMismatch.reply(None)),
+    }
+}
+
+fn codex_command(command: Option<&str>) -> Result<(), Value> {
+    match command.and_then(|cmd| cmd.rsplit('/').next()) {
+        Some("codex-acp" | "codex") => Ok(()),
+        _ => Err(Refusal::ProviderMismatch.reply(None)),
+    }
+}
+
+/// Which account types this launch can use, independent of enrollment or quota.
+/// The order editor and first pin must agree with the checks in [`deliver`].
+pub(crate) fn compatible_providers(saved: &Registration) -> &'static [&'static str] {
+    let launch = &saved.payload["launch"];
+    let command = launch["command"].as_str();
+    if codex_command(command).is_ok() {
+        &[CODEX, GEMINI]
+    } else if claude_command(command).is_ok() {
+        &[CLAUDE, GEMINI]
+    } else if launch.is_object() {
+        &[GEMINI]
+    } else {
+        &[]
+    }
+}
+
+// Reconstruct the provider and its owner-only policy at the managed boundary.
+// Neither the live request nor the saved environment chooses a login.
+fn strip_codex_overrides(map: &mut BTreeMap<String, String>) {
+    map.retain(|name, _| {
+        let name = name.to_ascii_uppercase();
+        ![
+            "CODEX_",
+            "OPENAI_",
+            "BUZZ_WORKER_",
+            "BUZZ_ACP_RESPOND_TO",
+            "BUZZ_ROUTED_",
+            "LD_",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+            && !RUNNER_STRIPPED.contains(&name.as_str())
+            && !matches!(
+                name.as_str(),
+                "BUZZ_ACP_AGENT_ARGS"
+                    | "BUZZ_ACP_AGENT_COMMAND"
+                    | "BUZZ_ACP_LAUNCH_PREFIX"
+                    | "BUZZ_CLAUDE_SUBSCRIPTION_RUNNER"
+                    | "BUZZ_CODEX_SUBSCRIPTION_RUNNER"
+                    | "BUZZ_ACP_MCP_FORWARD_ENV"
+                    | "GEMINI_API_KEY"
+                    | "GOOGLE_API_KEY"
+                    | "OPENROUTER_API_KEY"
+                    | "AGY_ADC_AUTH"
+                    | "PATH"
+                    | "HOME"
+            )
+    });
+}
+
+impl Delivery {
+    /// Bind the launch to its runner. The manager's target decides the
+    /// ServiceAccount, volume, and profile; the request keeps none of the
+    /// variables in [`RUNNER_STRIPPED`]. A pilot private worker never runs
+    /// on a Claude subscription.
+    pub(crate) fn apply(
+        &self,
+        request: &mut wire::Request,
+        target: &mut Target,
+    ) -> Result<(), Value> {
+        let (
+            wire::Request::Deploy(deploy),
+            Target::Managed {
+                client,
+                namespace,
+                defaults,
+                env,
+                gate,
+                ..
+            },
+        ) = (request, target)
+        else {
+            return Err(Refusal::Undeliverable.reply(None));
+        };
+        let (Self::Gemini { admission, .. }
+        | Self::Claude { admission, .. }
+        | Self::Codex { admission, .. }) = self;
+        *gate = Some(admission.gate(client, namespace));
+        if defaults
+            .get("service_account")
+            .and_then(Value::as_str)
+            .is_some_and(|account| account.starts_with("silverbullet-"))
+        {
+            return Err(Refusal::Undeliverable.reply(None));
+        }
+        if let Self::Codex {
+            key,
+            service_account,
+            profile,
+            token,
+            admission,
+        } = self
+        {
+            let launch = deploy
+                .agent
+                .launch
+                .as_mut()
+                .ok_or_else(|| Refusal::ProviderMismatch.reply(None))?;
+            codex_command(launch.command.as_deref())?;
+            launch.command = Some("codex-acp".into());
+            launch.args.clear();
+            deploy.agent.respond_to = Some("owner-only".into());
+            deploy.agent.respond_to_allowlist = None;
+            for map in [
+                &mut launch.env,
+                &mut launch.policy_env,
+                &mut deploy.agent.env_vars,
+                &mut *env,
+            ] {
+                strip_codex_overrides(map);
+                if admission.route.model.is_some() {
+                    map.remove("BUZZ_ACP_MODEL");
+                }
+            }
+            if let Some(model) = &admission.route.model {
+                env.insert("BUZZ_ACP_MODEL".into(), model.clone());
+            }
+            defaults.insert("service_account".into(), service_account.clone().into());
+            defaults.insert("codex_account".into(), key.clone().into());
+            if let Some(options) = defaults
+                .get_mut("pod_options")
+                .and_then(Value::as_object_mut)
+            {
+                options.insert("enable_subagents".into(), false.into());
+            }
+            env.insert("BUZZ_DEVELOPER_PROFILE_ARN".into(), profile.clone());
+            env.insert(buzz_backend_kubernetes::CODEX_RUNNER.into(), "1".into());
+            env.insert(
+                buzz_backend_kubernetes::CODEX_LAUNCH_TOKEN.into(),
+                token.value().to_owned(),
+            );
+            env.insert("BUZZ_ACP_ACCOUNT_CONTINUATION".into(), "true".into());
+            return Ok(());
+        }
+        if let Self::Gemini {
+            key, login, model, ..
+        } = self
+        {
+            let launch = deploy
+                .agent
+                .launch
+                .as_mut()
+                .ok_or_else(|| Refusal::Undeliverable.reply(None))?;
+            launch.command = Some("/usr/local/bin/agy".into());
+            launch.args = vec!["acp".into(), "--disable-telemetry".into()];
+            deploy.agent.respond_to = Some("owner-only".into());
+            deploy.agent.respond_to_allowlist = None;
+            let strip = |map: &mut BTreeMap<String, String>| {
+                map.retain(|name, _| {
+                    !["AGY_", "GEMINI_", "GOOGLE_", "ANTIGRAVITY_", "BUZZ_WORKER_"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                        && !matches!(
+                            name.as_str(),
+                            "BUZZ_ACP_SHARING_MANAGER"
+                                | "BUZZ_ACP_MODEL"
+                                | "BUZZ_ACP_AGENT_ARGS"
+                                | "BUZZ_ACP_AGENT_COMMAND"
+                                | "DBUS_SESSION_BUS_ADDRESS"
+                        )
+                });
+            };
+            strip(&mut launch.env);
+            strip(&mut launch.policy_env);
+            strip(&mut deploy.agent.env_vars);
+            env.remove("BUZZ_ACP_SHARING_MANAGER");
+            if let Some(model) = model {
+                env.insert("BUZZ_ACP_MODEL".into(), model.clone());
+            }
+            env.insert(
+                buzz_backend_kubernetes::GEMINI_LAUNCH_LOGIN.into(),
+                login.value().to_owned(),
+            );
+            env.insert("BUZZ_ACP_ACCOUNT_CONTINUATION".into(), "true".into());
+            defaults.insert("gemini_account".into(), key.clone().into());
+            if let Some(options) = defaults
+                .get_mut("pod_options")
+                .and_then(Value::as_object_mut)
+            {
+                options.insert("enable_subagents".into(), false.into());
+            }
+            return Ok(());
+        }
+        let Self::Claude {
+            key,
+            service_account,
+            profile,
+            isolated,
+            ..
+        } = self
+        else {
+            unreachable!("Gemini delivery handled above");
+        };
+        let launch = deploy
+            .agent
+            .launch
+            .as_mut()
+            .ok_or_else(|| Refusal::ProviderMismatch.reply(None))?;
+        if claude_command(launch.command.as_deref())? {
+            launch.command = Some("claude-agent-acp".into());
+            launch.args.clear();
+            launch.env.remove("BUZZ_ACP_MODEL");
+            launch.policy_env.remove("BUZZ_ACP_MODEL");
+        }
+        let strip = |map: &mut BTreeMap<String, String>| {
+            map.retain(|name, _| {
+                !RUNNER_STRIPPED
+                    .iter()
+                    .any(|stripped| name.eq_ignore_ascii_case(stripped))
+            })
+        };
+        strip(&mut deploy.agent.env_vars);
+        if let Some(launch) = deploy.agent.launch.as_mut() {
+            strip(&mut launch.env);
+            strip(&mut launch.policy_env);
+        }
+        defaults.insert("service_account".into(), service_account.clone().into());
+        defaults.insert("claude_account".into(), key.clone().into());
+        if let Some(options) = defaults
+            .get_mut("pod_options")
+            .and_then(Value::as_object_mut)
+        {
+            options.insert("enable_subagents".into(), false.into());
+        }
+        // Without credential isolation the harness cannot admit a shared
+        // turn: tools could read the account login.
+        if !isolated {
+            env.remove("BUZZ_ACP_SHARING_MANAGER");
+        }
+        env.insert("BUZZ_DEVELOPER_PROFILE_ARN".into(), profile.clone());
+        env.insert("BUZZ_CLAUDE_SUBSCRIPTION_RUNNER".into(), "1".into());
+        // The manager continues a runner's thread after a usage limit
+        // (`crate::continuation`), so the harness leaves the notice to it.
+        env.insert("BUZZ_ACP_ACCOUNT_CONTINUATION".into(), "true".into());
+        Ok(())
+    }
+}
+
+/// How long a revoke waits for the unstarted generations it ended to be gone.
+const FENCE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+const FENCE_POLL: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(5)
+} else {
+    std::time::Duration::from_secs(1)
+};
+
+/// After an account's revocation is stored: end every session that carries
+/// the account `key` under `label`, and report success only once none is
+/// left (`docs/work-account-routing.md` §Revocation and new generations).
+///
+/// The work is rebuilt from the cluster on every call, so a retry, or a
+/// fresh manager after a restart, resumes it: a Sandbox and its Pods carry
+/// the account label from creation, so a Pod whose Sandbox is already gone,
+/// a Pod that started during an earlier cleanup, and a Sandbox whose Pod
+/// does not exist yet are all found. Nothing is exempt by launch phase.
+/// Each object is deleted with its own UID as a precondition, so a
+/// same-name replacement without the label is never touched; one with the
+/// label is a generation on the revoked account, which admission refuses,
+/// and is ended too.
+///
+/// A launch that creates its Sandbox after the last list reads the revoked
+/// store at credential admission ([`Admission`]) and is refused. A deletion
+/// only starts when DELETE returns, so success waits until the list is
+/// empty: the API server removes a gracefully deleted Pod only after the
+/// kubelet reports its containers stopped. This function never force
+/// deletes; a force deletion by someone else can remove a Pod object
+/// earlier. `Err` leaves the store revoked; a retried revoke repeats this.
+pub(crate) async fn revoked_sessions(
+    client: &kube::Client,
+    namespace: &str,
+    label: &str,
+    key: &str,
+) -> Result<(), ()> {
+    use kube::api::{DeleteParams, Preconditions, PropagationPolicy};
+    fn gone<T>(result: Result<T, kube::Error>) -> Result<(), ()> {
+        match result {
+            Ok(_) => Ok(()),
+            // Already gone, or another object now holds the name.
+            Err(kube::Error::Api(error)) if error.code == 404 || error.code == 409 => Ok(()),
+            Err(_) => Err(()),
+        }
+    }
+    fn bound(uid: &str) -> DeleteParams {
+        DeleteParams {
+            preconditions: Some(Preconditions {
+                uid: Some(uid.to_owned()),
+                resource_version: None,
+            }),
+            ..DeleteParams::default()
+        }
+    }
+    let sandboxes: Api<kube::core::DynamicObject> =
+        Api::namespaced_with(client.clone(), namespace, &lifecycle::sandbox_resource());
+    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let selector = ListParams::default().labels(&format!("{label}={key}"));
+    let labelled = |labels: Option<&BTreeMap<String, String>>| {
+        labels
+            .and_then(|labels| labels.get(label))
+            .is_some_and(|value| value == key)
+    };
+    let deadline = tokio::time::Instant::now() + FENCE_DEADLINE;
+    loop {
+        let mut pending = false;
+        for sandbox in sandboxes.list(&selector).await.map_err(|_| ())?.items {
+            let (Some(name), Some(uid), true) = (
+                sandbox.metadata.name.as_deref(),
+                sandbox.metadata.uid.as_deref(),
+                labelled(sandbox.metadata.labels.as_ref()),
+            ) else {
+                continue;
+            };
+            pending = true;
+            if sandbox.metadata.deletion_timestamp.is_none() {
+                let mut params = bound(uid);
+                params.propagation_policy = Some(PropagationPolicy::Foreground);
+                gone(sandboxes.delete(name, &params).await)?;
+            }
+        }
+        for pod in pods.list(&selector).await.map_err(|_| ())?.items {
+            let (Some(name), Some(uid), true) = (
+                pod.metadata.name.as_deref(),
+                pod.metadata.uid.as_deref(),
+                labelled(pod.metadata.labels.as_ref()),
+            ) else {
+                continue;
+            };
+            pending = true;
+            if pod.metadata.deletion_timestamp.is_none() {
+                let mut params = bound(uid);
+                params.grace_period_seconds = Some(1);
+                gone(pods.delete(name, &params).await)?;
+            }
+        }
+        if !pending {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(());
+        }
+        tokio::time::sleep(FENCE_POLL).await;
+    }
+}
+
+/// The volume key of a Claude account: its ID without the prefix.
+pub(crate) fn claude_key(account: &str) -> Option<&str> {
+    account
+        .strip_prefix(buzz_session_control::work_accounts::ACCOUNT_ID_PREFIX)
+        .filter(|key| buzz_backend_kubernetes::is_claude_account_key(key))
+}
+
+/// The account key a live Pod holds, unless the Pod is this thread's own
+/// session. A sign-in runner always counts.
+fn held_key(pod: &Pod, own: Option<(PublicKey, &str, &str)>) -> Option<String> {
+    let key = pod
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL))?;
+    let ended = pod
+        .status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref())
+        .is_some_and(|phase| matches!(phase, "Succeeded" | "Failed"));
+    let annotations = pod.metadata.annotations.clone().unwrap_or_default();
+    let mine = own.is_some_and(|(agent, channel, root)| {
+        annotations.get(lifecycle::ANNOTATION_PUBKEY_FULL) == Some(&agent.to_hex())
+            && annotations.get(lifecycle::CHANNEL).map(String::as_str) == Some(channel)
+            && annotations.get(lifecycle::THREAD).map(String::as_str) == Some(root)
+    });
+    (!ended && !mine).then(|| key.clone())
+}
+
+/// Whether a live Pod other than this thread's own session holds the
+/// account's volume. A sign-in runner always counts.
+pub(crate) async fn runner_busy(
+    client: &kube::Client,
+    namespace: &str,
+    key: &str,
+    own: Option<(PublicKey, &str, &str)>,
+) -> Result<bool, Value> {
+    let api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let pods = api
+        .list(&ListParams::default().labels(&format!(
+            "{}={key}",
+            buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL
+        )))
+        .await
+        .map_err(|_| Refusal::Store.reply(None))?;
+    Ok(pods
+        .items
+        .iter()
+        .any(|pod| held_key(pod, own).as_deref() == Some(key)))
+}
+
+/// The Claude accounts of `routes` whose runner serves another thread, by
+/// account ID. Lists Pods only when the list has a Claude entry and the
+/// Claude route is on.
+async fn busy_accounts(
+    client: &kube::Client,
+    namespace: &str,
+    policy: &Policy,
+    routes: &[Entry],
+    own: (PublicKey, &str, &str),
+) -> Result<std::collections::BTreeSet<String>, Value> {
+    let claude: Vec<(&str, &str)> = routes
+        .iter()
+        .filter_map(Entry::account)
+        .filter(|route| route.provider == CLAUDE)
+        .filter_map(|route| Some((route.account.as_str(), claude_key(&route.account)?)))
+        .collect();
+    if claude.is_empty() || policy.claude.is_none() {
+        return Ok(Default::default());
+    }
+    let api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let pods = api
+        .list(&ListParams::default().labels(buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL))
+        .await
+        .map_err(|_| Refusal::Store.reply(None))?;
+    let held: std::collections::BTreeSet<String> = pods
+        .items
+        .iter()
+        .filter_map(|pod| held_key(pod, Some(own)))
+        .collect();
+    Ok(claude
+        .into_iter()
+        .filter(|(_, key)| held.contains(*key))
+        .map(|(account, _)| account.to_owned())
+        .collect())
+}
+
+/// Deliver the pinned work account. Unsupported providers stop before launch.
+pub(crate) async fn deliver(
+    client: &kube::Client,
+    namespace: &str,
+    policy: &Policy,
+    saved: &Registration,
+    scope: &Value,
+    pinned: &Pinned,
+) -> Result<Delivery, Value> {
+    if pinned.route.provider == GEMINI {
+        if !saved.payload["launch"].is_object() {
+            return Err(Refusal::Undeliverable.reply(None));
+        }
+        let store = Store::load(client.clone(), namespace, saved.owner).await?;
+        check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
+        let login = store
+            .get(&pinned.route.account)
+            .and_then(|account| account.gemini_login.clone())
+            .ok_or_else(|| Refusal::NotEnrolled.reply(None))?;
+        let key = claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
+        return Ok(Delivery::Gemini {
+            key: key.to_owned(),
+            login: login.clone(),
+            model: pinned.route.model.clone(),
+            admission: Admission {
+                owner: saved.owner,
+                route: pinned.route.clone(),
+                login: Some(login),
+                codex: None,
+            },
+        });
+    }
+    if pinned.route.provider == CODEX {
+        codex_command(saved.payload["launch"]["command"].as_str())?;
+        let store = Store::load(client.clone(), namespace, saved.owner).await?;
+        check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
+        let token = store
+            .get(&pinned.route.account)
+            .and_then(|a| a.worker_token())
+            .ok_or_else(|| Refusal::NotEnrolled.reply(None))?;
+        // The existing runner IAM role can read only the model-free profile.
+        // A Codex runner mounts no account volume.
+        let runner = policy
+            .claude
+            .as_ref()
+            .ok_or_else(|| Refusal::Undeliverable.reply(None))?;
+        let profile = runner
+            .profiles
+            .get(&saved.owner)
+            .ok_or_else(|| Refusal::Undeliverable.reply(None))?;
+        let key = claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
+        sync_routed_profile(&runner.store, profile).await?;
+        return Ok(Delivery::Codex {
+            key: key.into(),
+            token: token.clone(),
+            service_account: runner.service_account.clone(),
+            profile: profile.routed.clone(),
+            admission: Admission {
+                owner: saved.owner,
+                route: pinned.route.clone(),
+                login: None,
+                codex: Some(token.clone()),
+            },
+        });
+    }
+    if pinned.route.provider != CLAUDE {
+        return Err(Refusal::Undeliverable.reply(None));
+    }
+    let runner = policy
+        .claude
+        .as_ref()
+        .ok_or_else(|| Refusal::ClaudeDisabled.reply(None))?;
+    let profile = runner
+        .profiles
+        .get(&saved.owner)
+        .ok_or_else(|| Refusal::ClaudeDisabled.reply(None))?;
+    claude_command(saved.payload["launch"]["command"].as_str())?;
+    let key = claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
+    let channel = scope["channel_id"].as_str().unwrap_or_default();
+    let root = scope["thread_root"].as_str().unwrap_or_default();
+    if runner_busy(client, namespace, key, Some((saved.agent, channel, root))).await? {
+        return Err(Refusal::Busy.reply(None));
+    }
+    sync_routed_profile(&runner.store, profile).await?;
+    Ok(Delivery::Claude {
+        key: key.to_owned(),
+        service_account: runner.service_account.clone(),
+        profile: profile.routed.clone(),
+        isolated: policy.credential_isolation,
+        admission: Admission {
+            owner: saved.owner,
+            route: pinned.route.clone(),
+            login: None,
+            codex: None,
+        },
+    })
+}
+
+/// Resolve and deliver in one step, as every launch path calls it. `None`
+/// is a version 1 launch.
+pub(crate) async fn route_launch(
+    client: &kube::Client,
+    namespace: &str,
+    policy: &Policy,
+    saved: &Registration,
+    scope: &Value,
+    requester: Requester,
+    expected: Option<&Pinned>,
+) -> Result<Option<Delivery>, Value> {
+    match resolve(client, namespace, policy, saved, scope, requester, expected).await? {
+        Some(pinned) => deliver(client, namespace, policy, saved, scope, &pinned)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The refusal for a shared turn pinned to an owner's subscription.
+pub(crate) fn owner_only() -> Value {
+    Refusal::OwnerOnly.reply(None)
+}
+
+/// Whether the thread's pin for this worker names an owner-only subscription.
+/// Shared turns in such a thread are refused. A pin that exists but cannot
+/// be parsed counts; a failed read is `Err`, which the caller retries.
+pub(crate) async fn thread_on_owner_subscription(
+    client: &kube::Client,
+    namespace: &str,
+    owner: PublicKey,
+    agent: PublicKey,
+    relay: &str,
+    thread: (&str, &str),
+    policy: &Policy,
+) -> Result<bool, ()> {
+    let (claude_enabled, credential_isolation) =
+        (policy.claude.is_some(), policy.credential_isolation);
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let name = pin_name(owner, agent, relay, thread.0, thread.1);
+    match api.get_opt(&name).await {
+        Ok(None) => Ok(false),
+        Ok(Some(secret)) => Ok(secret
+            .data
+            .as_ref()
+            .and_then(|data| data.get(PIN_KEY))
+            .and_then(|data| serde_json::from_slice::<Pin>(&data.0).ok())
+            .is_none_or(|pin| {
+                owner_only_provider(&pin.provider)
+                    || (!credential_isolation
+                        && ((claude_enabled && pin.provider == CLAUDE) || pin.provider == CODEX))
+            })),
+        Err(_) => Err(()),
+    }
+}
+
+/// The worker's thread pins, for the owner's editor.
+pub(crate) async fn list_pins(
+    client: &kube::Client,
+    namespace: &str,
+    owner: PublicKey,
+    agent: PublicKey,
+    relay: &str,
+) -> Result<Vec<Pin>, Value> {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let selector = format!(
+        "{PIN_LABEL}=v1,{PIN_WORKER_LABEL}={}",
+        worker_key(owner, agent, relay)
+    );
+    let page = api
+        .list(&ListParams::default().labels(&selector).limit(MAX_PIN_LIST))
+        .await
+        .map_err(|_| Refusal::Store.reply(None))?;
+    Ok(page
+        .items
+        .iter()
+        .filter_map(|secret| {
+            let pin: Pin = serde_json::from_slice(&secret.data.as_ref()?.get(PIN_KEY)?.0).ok()?;
+            let name = pin_name(owner, agent, relay, &pin.channel_id, &pin.thread_root);
+            parse_pin(secret, &pin, &name)
+                .filter(|pin| pin.owner == owner && pin.agent == agent && pin.relay == relay)
+        })
+        .collect())
+}
+
+/// Routed registrations read by one agent-signed deploy check.
+pub(crate) const MAX_ROUTED_LIST: u32 = 256;
+
+/// Pages of [`MAX_ROUTED_LIST`] read before a registration list fails.
+const MAX_ROUTED_PAGES: usize = 16;
+
+/// Every registration Secret of `version` in the namespace, read page by
+/// page. A failed read, or more than [`MAX_ROUTED_PAGES`] pages, fails
+/// closed with the retryable store refusal.
+pub(crate) async fn list_registrations(
+    api: &Api<Secret>,
+    version: u32,
+) -> Result<Vec<Secret>, Value> {
+    let selector = format!(
+        "{}={}",
+        crate::mobile_launch::LABEL,
+        crate::mobile_launch::label_value(version)
+    );
+    let mut items = Vec::new();
+    let mut token: Option<String> = None;
+    for _ in 0..MAX_ROUTED_PAGES {
+        let mut params = ListParams::default()
+            .labels(&selector)
+            .limit(MAX_ROUTED_LIST);
+        if let Some(token) = &token {
+            params = params.continue_token(token);
+        }
+        let page = api
+            .list(&params)
+            .await
+            .map_err(|_| Refusal::Store.reply(None))?;
+        items.extend(page.items);
+        token = page.metadata.continue_.filter(|token| !token.is_empty());
+        if token.is_none() {
+            return Ok(items);
+        }
+    }
+    Err(Refusal::Store.reply(None))
+}
+
+/// Route an agent-signed thread deploy with the stored registration's list.
+/// A new or unrouted agent launches as version 1.
+///
+/// The registration name binds the relay spelling, so the check lists every
+/// routed (`v2`) registration in the namespace instead of trusting the
+/// request's relay URL. A routed registration of this owner and agent on any
+/// other relay spelling refuses the deploy. Every unreadable input fails
+/// closed.
+#[cfg(test)]
+pub(crate) async fn route_provider_deploy(
+    client: &kube::Client,
+    namespace: &str,
+    policy: &Policy,
+    owner: PublicKey,
+    deploy: &buzz_backend_kubernetes::wire::DeployRequest,
+) -> Result<Option<Delivery>, Value> {
+    plan_provider_deploy(client, namespace, policy, owner, deploy)
+        .await
+        .map(|route| route.delivery)
+}
+
+/// How [`plan_provider_deploy`] routes an agent-signed deploy.
+pub(crate) struct DeployRoute {
+    /// The account the deploy launches on, if any.
+    pub(crate) delivery: Option<Delivery>,
+    /// The worker had no registration on the deploy's relay spelling when
+    /// the deploy was planned. A routed first deploy must bind one before
+    /// its Sandbox starts ([`crate::auto_routing::bind_new`]).
+    pub(crate) first: bool,
+}
+
+/// [`route_provider_deploy`], and whether the deploy is the worker's first.
+pub(crate) async fn plan_provider_deploy(
+    client: &kube::Client,
+    namespace: &str,
+    policy: &Policy,
+    owner: PublicKey,
+    deploy: &buzz_backend_kubernetes::wire::DeployRequest,
+) -> Result<DeployRoute, Value> {
+    let relay = crate::mobile_launch::relay_endpoint(&deploy.agent.relay_url)
+        .map_err(|_| Refusal::Store.reply(None))?;
+    let agent = nostr::Keys::parse(&deploy.agent.private_key_nsec)
+        .map_err(|_| Refusal::Store.reply(None))?
+        .public_key();
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let mut routed = None;
+    let mut bound = None;
+    for secret in &list_registrations(&api, 2).await? {
+        // A `v2` body that cannot be read might be this worker's.
+        let saved: Registration = secret
+            .data
+            .as_ref()
+            .and_then(|data| data.get(crate::mobile_launch::DATA_KEY))
+            .and_then(|data| serde_json::from_slice(&data.0).ok())
+            .ok_or_else(|| Refusal::Store.reply(None))?;
+        if saved.owner != owner || saved.agent != agent {
+            continue;
+        }
+        if !saved.supported()
+            || !crate::mobile_launch::labelled(secret, &saved)
+            || secret.metadata.name.as_deref()
+                != Some(&Registration::name(owner, agent, &saved.relay))
+        {
+            return Err(Refusal::Store.reply(None));
+        }
+        if saved.routes.is_empty() {
+            // A bound automatic setting applies on its own relay spelling.
+            if saved.relay == relay {
+                bound = saved.automatic;
+            }
+            continue;
+        }
+        if saved.relay != relay {
+            return Err(Refusal::RelayMismatch.reply(None));
+        }
+        routed = Some((saved, secret.metadata.resource_version.clone()));
+    }
+    match routed {
+        Some((mut saved, scanned)) => {
+            // The list routes only while it is current: a clear or change
+            // saved since the scan refuses the deploy as retryable.
+            let current = api
+                .get_opt(&Registration::name(owner, agent, &relay))
+                .await
+                .map_err(|_| Refusal::Store.reply(None))?
+                .and_then(|secret| secret.metadata.resource_version);
+            if scanned.is_none() || current != scanned {
+                return Err(Refusal::Store.reply(None));
+            }
+            // A direct deploy carries its own command, which can differ from the snapshot.
+            saved.payload["launch"] = deploy
+                .agent
+                .launch
+                .as_ref()
+                .map_or(Value::Null, |launch| json!({"command": launch.command}));
+            let delivery = route_launch(
+                client,
+                namespace,
+                policy,
+                &saved,
+                &deploy.provider_config["sandbox"],
+                // The owner's agents act for the owner.
+                Requester::Owner,
+                None,
+            )
+            .await?;
+            Ok(DeployRoute {
+                delivery,
+                first: false,
+            })
+        }
+        None => {
+            // A descriptor for another launch owner never routes
+            // automatically: its owner could neither start nor manage the
+            // worker, and no pin or binding is written for it.
+            if policy.enabled
+                && deploy
+                    .agent
+                    .launch
+                    .as_ref()
+                    .and_then(|launch| launch.owner_pubkey.as_deref())
+                    != Some(owner.to_hex().as_str())
+            {
+                return Err(crate::auto_routing::launch_owner_mismatch());
+            }
+            // An unrouted worker may route automatically. Its setting is the
+            // annotation of its registration on this relay spelling, which
+            // a first deploy has not written yet; `off` on any spelling of
+            // this worker wins. Eligibility reads what this deploy launches,
+            // not the snapshot.
+            // The exact registration decides: the scan above can be older,
+            // so a setting or list saved since then is never missed.
+            let (first, bound, mode) = match deploy_setting(&api, owner, agent, &relay).await? {
+                Some((automatic, mode)) => (false, automatic, mode),
+                None if bound.is_some() => return Err(Refusal::Store.reply(None)),
+                None => (true, None, None),
+            };
+            let launch = deploy.agent.launch.as_ref().map_or(Value::Null, |launch| {
+                json!({"command": launch.command, "env": launch.env,
+                    "policy_env": launch.policy_env})
+            });
+            let saved = Registration {
+                version: 1,
+                owner,
+                agent,
+                relay,
+                payload: json!({"respond_to": deploy.agent.respond_to,
+                    "respond_to_allowlist": deploy.agent.respond_to_allowlist,
+                    "launch": launch}),
+                routes: Vec::new(),
+                policy: Default::default(),
+                automatic: bound,
+                mode,
+            };
+            let delivery = route_launch(
+                client,
+                namespace,
+                policy,
+                &saved,
+                &deploy.provider_config["sandbox"],
+                Requester::Owner,
+                None,
+            )
+            .await?;
+            Ok(DeployRoute { delivery, first })
+        }
+    }
+}
+
+/// The automatic routing setting an agent-signed deploy follows: the
+/// registration's on the request's relay spelling, as its bound setting
+/// and its full setting, or `None` without a registration there. A
+/// registration that fails validation, or that has a list (saved since the
+/// deploy's scan), refuses the deploy as retryable. An `off` on another
+/// spelling of the worker wins in [`crate::auto_routing::plan`].
+async fn deploy_setting(
+    api: &Api<Secret>,
+    owner: PublicKey,
+    agent: PublicKey,
+    relay: &str,
+) -> Result<
+    Option<(
+        Option<crate::auto_routing::Setting>,
+        Option<crate::auto_routing::Setting>,
+    )>,
+    Value,
+> {
+    let Some(secret) = api
+        .get_opt(&Registration::name(owner, agent, relay))
+        .await
+        .map_err(|_| Refusal::Store.reply(None))?
+    else {
+        return Ok(None);
+    };
+    let saved: Registration = secret
+        .data
+        .as_ref()
+        .and_then(|data| data.get(crate::mobile_launch::DATA_KEY))
+        .and_then(|data| serde_json::from_slice(&data.0).ok())
+        .ok_or_else(|| Refusal::Store.reply(None))?;
+    if !saved.supported()
+        || !crate::mobile_launch::labelled(&secret, &saved)
+        || saved.owner != owner
+        || saved.agent != agent
+        || saved.relay != relay
+        || !saved.routes.is_empty()
+    {
+        return Err(Refusal::Store.reply(None));
+    }
+    let mode = crate::auto_routing::setting_of(&secret, &saved)
+        .map_err(|()| Refusal::Store.reply(None))?;
+    Ok(Some((saved.automatic, mode)))
+}
+
+#[cfg(test)]
+#[path = "routing_tests.rs"]
+mod tests;

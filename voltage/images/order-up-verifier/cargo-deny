@@ -1,0 +1,5 @@
+#!/bin/sh
+# cargo-deny fetches RustSec independently of Cargo's net.offline setting.
+set -eu
+if [ "${1:-}" = deny ]; then shift; fi
+exec /opt/cargo-deny --offline "$@"

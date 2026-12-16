@@ -1,0 +1,709 @@
+//! `buzz acp-bridge`: an ACP agent over stdio that drives one Buzz remote
+//! agent through the relay, or, with `--threads`, joins any thread of the
+//! owner's channels.
+//!
+//! An ACP client (for example Paseo) starts the bridge as an agent process.
+//! Each ACP session is one Buzz thread: the first prompt posts a kind 9
+//! thread root that mentions `--agent` (the mention starts the agent's
+//! sandbox), and later prompts post kind 9 replies in that thread. A session
+//! whose working directory lies in a Paseo workspace posts in the
+//! workspace's channel; other sessions post in the legacy `--channel`
+//! (see [`workspaces`]).
+//! The agent's encrypted observer telemetry (kind 24200) streams back as
+//! `session/update` notifications, and `turn_completed` ends the prompt. The
+//! Buzz thread stays the durable record.
+//!
+//! In thread mode (`--threads`, no `--agent`) a session is any thread of a
+//! channel the owner posts in. A prompt is an ordinary message: it mentions
+//! only the people and agents its text names, and the prompt stays open only
+//! while the agents it mentioned are answering. Everyone else's messages
+//! arrive labelled with their author. No telemetry is read, because other
+//! owners' agents encrypt theirs to their own owner.
+
+mod bridge;
+mod frames;
+mod names;
+mod projects;
+mod prompt;
+mod thread_items;
+mod views;
+mod wire;
+mod workspace_paths;
+mod workspaces;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+#[path = "relay_stream_tests.rs"]
+mod relay_stream_tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use buzz_ws_client::{NostrWsConnection, RelayMessage, WsClientError};
+use nostr::{Event, Keys, PublicKey, Tag};
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use crate::client::{normalize_write_response, to_ws_url, BuzzClient};
+use crate::commands::messages::{prepare_message, SendMessageParams};
+use crate::error::CliError;
+use crate::validate::parse_uuid;
+use bridge::{BridgeRelay, RelayInbound, Timing};
+use frames::Scope;
+
+/// Bound on relay events waiting for the bridge loop.
+const RELAY_QUEUE: usize = 1024;
+/// Consecutive failed connections after which the bridge reports the relay
+/// as unreachable to the ACP client. It keeps retrying at [`MAX_BACKOFF`].
+const SURFACE_AFTER_FAILURES: u32 = 5;
+/// Reconnect wait after the first failure; it doubles per failure.
+const BASE_BACKOFF: Duration = Duration::from_secs(1);
+/// Longest wait between reconnect attempts.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// A live connection resets the backoff only when it stays live this long or
+/// delivers a live event. A relay that accepts each connection and then
+/// drops it is backed off like one that refuses it.
+const HEALTHY_AFTER: Duration = Duration::from_secs(30);
+/// Replay window for channel messages before the moment a live connection
+/// dropped; duplicates are dropped by event id.
+pub(crate) const RECONNECT_OVERLAP_SECS: u64 = 120;
+/// The relay pings every 30 s. A connection silent for this long, pings
+/// included, is treated as dead and replaced.
+const IDLE_READ: Duration = Duration::from_secs(90);
+/// How long one connection may take to become usable.
+#[derive(Clone, Copy)]
+struct Deadlines {
+    /// TCP, TLS, the WebSocket upgrade, and NIP-42 authentication.
+    connect: Duration,
+    /// Both subscriptions catching up. Relay pings restart the idle read
+    /// timeout, so this deadline does not depend on relay traffic.
+    catch_up: Duration,
+}
+
+const DEADLINES: Deadlines = Deadlines {
+    connect: Duration::from_secs(30),
+    catch_up: Duration::from_secs(60),
+};
+const TELEMETRY_SUB: &str = "acp-bridge-telemetry";
+const THREAD_SUB: &str = "acp-bridge-thread";
+
+/// Refuse any relay URL that is not `wss://`. The bridge keeps one
+/// long-lived authenticated WebSocket, and plain `ws://` is never used.
+pub(crate) fn require_wss(raw: &str) -> Result<(), CliError> {
+    let url = url::Url::parse(raw.trim()).map_err(|e| {
+        CliError::Usage(format!(
+            "acp-bridge requires BUZZ_RELAY_URL to be a wss:// URL: {e}"
+        ))
+    })?;
+    if url.scheme() != "wss" || url.host_str().is_none_or(str::is_empty) {
+        return Err(CliError::Usage(format!(
+            "acp-bridge requires BUZZ_RELAY_URL to be a wss:// URL (got {}://); ws:// and http(s):// are refused",
+            url.scheme()
+        )));
+    }
+    Ok(())
+}
+
+/// Run `buzz acp-bridge`. `client` must point at a relay already checked by
+/// [`require_wss`].
+pub(crate) async fn run(
+    client: BuzzClient,
+    agent: Option<&str>,
+    channel: Option<&str>,
+    owner: Option<&str>,
+) -> Result<(), CliError> {
+    let agent = agent
+        .map(|agent| PublicKey::parse(agent.trim()))
+        .transpose()
+        .map_err(|e| CliError::Usage(format!("invalid --agent pubkey (hex or npub): {e}")))?;
+    let channel = channel.map(parse_uuid).transpose()?;
+    let scope = Scope {
+        signer: client.keys().clone(),
+        owner: owner
+            .map(PublicKey::parse)
+            .transpose()
+            .map_err(|e| CliError::Usage(format!("invalid --owner pubkey: {e}")))?
+            .unwrap_or_else(|| client.keys().public_key()),
+        agent,
+        channel,
+        home: dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/")),
+        paseo_code: std::path::PathBuf::from("paseo-code"),
+    };
+
+    let (relay_tx, relay_rx) = mpsc::channel(RELAY_QUEUE);
+    let (channels_tx, channels_rx) = tokio::sync::watch::channel(BTreeMap::new());
+    let subscription = tokio::spawn(run_subscription(
+        to_ws_url(client.relay_url()),
+        scope.clone(),
+        client.auth_tag().cloned(),
+        relay_tx,
+        channels_rx,
+    ));
+    let relay = Arc::new(ClientRelay {
+        client,
+        identity: tokio::sync::OnceCell::new(),
+        channels: channels_tx,
+        scope: scope.clone(),
+    });
+    let result = bridge::run_bridge(
+        scope,
+        relay,
+        relay_rx,
+        tokio::io::BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        Timing::default(),
+    )
+    .await;
+    subscription.abort();
+    result
+}
+
+/// Keep each channel's coverage boundary even if stdout blocks the consumer.
+fn update_channels(current: &mut BTreeMap<Uuid, u64>, channels: &[Uuid]) -> bool {
+    let prior = current.clone();
+    current.retain(|channel, _| channels.contains(channel));
+    for channel in channels {
+        current
+            .entry(*channel)
+            .or_insert_with(|| now_secs().saturating_sub(RECONNECT_OVERLAP_SECS));
+    }
+    *current != prior
+}
+
+/// [`BridgeRelay`] over the buzz-cli relay client.
+struct ClientRelay {
+    client: BuzzClient,
+    scope: Scope,
+    identity: tokio::sync::OnceCell<PublicKey>,
+    channels: tokio::sync::watch::Sender<BTreeMap<Uuid, u64>>,
+}
+
+impl BridgeRelay for ClientRelay {
+    fn set_channels(&self, channels: Vec<Uuid>) {
+        self.channels
+            .send_if_modified(|current| update_channels(current, &channels));
+    }
+
+    async fn relay_identity(&self) -> Result<PublicKey, CliError> {
+        self.identity
+            .get_or_try_init(|| async {
+                let info: serde_json::Value =
+                    serde_json::from_str(&self.client.get_public("/").await?)
+                        .map_err(|e| CliError::Other(format!("invalid relay info: {e}")))?;
+                PublicKey::from_hex(info["self"].as_str().unwrap_or_default())
+                    .map_err(|e| CliError::Other(format!("relay identity unavailable: {e}")))
+            })
+            .await
+            .copied()
+    }
+
+    async fn query(&self, filter: serde_json::Value) -> Result<Vec<Event>, CliError> {
+        let raw = match filter.as_array() {
+            Some(filters) => self.client.query_multi(filters).await?,
+            None => self.client.query(&filter).await?,
+        };
+        serde_json::from_str(&raw)
+            .map_err(|e| CliError::Other(format!("invalid relay history response: {e}")))
+    }
+
+    async fn prepare_prompt(
+        &self,
+        channel: uuid::Uuid,
+        content: String,
+        thread_root: Option<String>,
+    ) -> Result<Event, CliError> {
+        let params = SendMessageParams {
+            paseo_transcript: None,
+            channel_id: channel.to_string(),
+            content,
+            kind: Some(9),
+            reply_to: thread_root,
+            broadcast: false,
+            files: Vec::new(),
+            // Thread mode names no one explicitly, so every `@Name` in the
+            // text must resolve to exactly one channel member or the send
+            // fails visibly; it never fans out to everyone sharing a name.
+            mentions: self.scope.agent.iter().map(PublicKey::to_hex).collect(),
+        };
+        prepare_message(&self.client, &params).await
+    }
+
+    async fn prepare_content(
+        &self,
+        channel: uuid::Uuid,
+        mut prompt: prompt::Prompt,
+        thread_root: Option<String>,
+    ) -> Result<Event, CliError> {
+        if prompt.text.trim().is_empty() && !prompt.context.is_empty() {
+            prompt.text = "User attached files.".into();
+        }
+        // A resent prompt reuses earlier uploads; keep each one linked in
+        // the text, as on the first send.
+        for media in &prompt.media {
+            let url = media.iter().find_map(|field| field.strip_prefix("url "));
+            if let Some(url) = url.filter(|url| !prompt.text.contains(url)) {
+                prompt.text.push_str(&format!("\n![image]({url})"));
+            }
+        }
+        if !prompt.context.is_empty()
+            && prompt.text.len() + prompt.context.len() > crate::validate::MAX_CONTENT_BYTES
+        {
+            return Err(CliError::Usage(
+                "Buzz prompts and attachments must fit in 64 KiB".into(),
+            ));
+        }
+        // Prepare every image before uploading any of them. A malformed later
+        // attachment must not cause a partial upload or a text-only prompt.
+        for (index, image) in prompt.images.iter_mut().enumerate() {
+            if image.mime == "image/png" {
+                image.bytes = crate::png_upload::prepare_async(std::mem::take(&mut image.bytes))
+                    .await
+                    .map_err(|error| {
+                        CliError::Usage(format!("image {} preparation failed: {error}", index + 1))
+                    })?;
+            }
+        }
+        for image in prompt.images {
+            let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&image.bytes));
+            let size = image.bytes.len() as u64;
+            let descriptor = self
+                .client
+                .upload_bytes(image.bytes)
+                .await
+                .map_err(|error| {
+                    CliError::Other(format!("image upload failed; prompt was not sent: {error}"))
+                })?;
+            if descriptor.sha256 != hash
+                || descriptor.size != size
+                || descriptor.mime_type != image.mime
+            {
+                return Err(CliError::Other(
+                    "image upload returned inconsistent metadata; prompt was not sent".into(),
+                ));
+            }
+            let uploaded = url::Url::parse(&descriptor.url)
+                .map_err(|_| CliError::Other("image upload returned an invalid URL".into()))?;
+            let relay = url::Url::parse(self.client.relay_url())
+                .map_err(|_| CliError::Other("invalid relay URL".into()))?;
+            if uploaded.origin() != relay.origin()
+                || uploaded.fragment().is_some()
+                || !uploaded.username().is_empty()
+                || uploaded.password().is_some()
+            {
+                return Err(CliError::Other(
+                    "image upload returned a foreign URL; prompt was not sent".into(),
+                ));
+            }
+            prompt
+                .text
+                .push_str(&format!("\n![image]({})", descriptor.url));
+            prompt
+                .media
+                .push(crate::client::build_imeta_tag(&descriptor));
+        }
+        let event = self
+            .prepare_prompt(channel, prompt.text, thread_root)
+            .await?;
+        // Mentions are resolved from the typed prompt, never from file contents
+        // or names. Embedded resources carry bytes; their URIs are never read.
+        let mut content = event.content.clone();
+        content.push_str(&prompt.context);
+        crate::validate::validate_content_size(&content)?;
+        let mut tags = event.tags.to_vec();
+        for media in prompt.media {
+            tags.push(Tag::parse(media).map_err(|error| CliError::Other(error.to_string()))?);
+        }
+        nostr::EventBuilder::new(event.kind, content)
+            .tags(tags)
+            .custom_created_at(event.created_at)
+            .sign_with_keys(self.client.keys())
+            .map_err(|error| CliError::Other(error.to_string()))
+    }
+
+    async fn submit(&self, event: Event) -> Result<(), CliError> {
+        let raw = self.client.submit_event(event).await?;
+        let response: serde_json::Value =
+            serde_json::from_str(&normalize_write_response(&raw)).unwrap_or_default();
+        if response
+            .get("accepted")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            Ok(())
+        } else {
+            Err(CliError::Relay {
+                status: 400,
+                body: raw,
+            })
+        }
+    }
+
+    async fn publish_ephemeral(&self, event: Event) -> Result<(), CliError> {
+        self.client.publish_ephemeral_event(event).await.map(drop)
+    }
+}
+
+fn now_secs() -> u64 {
+    nostr::Timestamp::now().as_secs()
+}
+
+/// Keep the relay subscriptions alive, reconnecting with backoff.
+async fn run_subscription(
+    url: String,
+    scope: Scope,
+    auth_tag: Option<Tag>,
+    tx: mpsc::Sender<RelayInbound>,
+    channels: tokio::sync::watch::Receiver<BTreeMap<Uuid, u64>>,
+) {
+    supervise(tx, rand::random::<f64>, move |since, tx| {
+        let (url, scope, auth_tag) = (url.clone(), scope.clone(), auth_tag.clone());
+        let channels = channels.clone();
+        async move {
+            stream_channels(
+                &url,
+                &scope,
+                auth_tag.as_ref(),
+                since,
+                &tx,
+                DEADLINES,
+                channels,
+            )
+            .await
+        }
+    })
+    .await;
+}
+
+/// Wait before reconnect attempt `failures` (1-based): exponential from
+/// [`BASE_BACKOFF`], capped at [`MAX_BACKOFF`], scaled by `jitter` in
+/// `[0, 1)` to between half and all of that.
+pub(crate) fn backoff_delay(failures: u32, jitter: f64) -> Duration {
+    let exponent = failures.saturating_sub(1).min(16);
+    let full = BASE_BACKOFF.saturating_mul(1 << exponent).min(MAX_BACKOFF);
+    full.mul_f64(0.5 + 0.5 * jitter.clamp(0.0, 1.0))
+}
+
+/// Run `connect` until the bridge stops listening. Each failure sends
+/// [`RelayInbound::Down`]; from [`SURFACE_AFTER_FAILURES`] consecutive
+/// failures on, each also sends [`RelayInbound::Unreachable`]. Retries never
+/// stop. `jitter` returns values in `[0, 1)`.
+pub(crate) async fn supervise<C, F>(
+    tx: mpsc::Sender<RelayInbound>,
+    mut jitter: impl FnMut() -> f64,
+    mut connect: C,
+) where
+    C: FnMut(u64, mpsc::Sender<RelayInbound>) -> F,
+    F: Future<Output = Stream>,
+{
+    let start = now_secs().saturating_sub(5);
+    let mut live_until = start;
+    let mut failures = 0u32;
+    loop {
+        let since = live_until.saturating_sub(RECONNECT_OVERLAP_SECS).max(start);
+        let failed = match connect(since, tx.clone()).await {
+            Stream::ReceiverGone => return,
+            Stream::Failed(failed) => failed,
+        };
+        if let Some(live_at) = failed.live_at {
+            // Everything up to the drop was delivered; replay only the
+            // overlap before it.
+            live_until = now_secs();
+            if failed.live_event || live_at.elapsed() >= HEALTHY_AFTER {
+                failures = 0;
+            }
+        }
+        if tx.send(RelayInbound::Down).await.is_err() {
+            return;
+        }
+        failures = failures.saturating_add(1);
+        let delay = backoff_delay(failures, jitter());
+        if failures >= SURFACE_AFTER_FAILURES {
+            let message = format!(
+                "acp-bridge: cannot reach the Buzz relay ({failures} failed connections in a row: {}); still retrying",
+                failed.error
+            );
+            if tx.send(RelayInbound::Unreachable(message)).await.is_err() {
+                return;
+            }
+        }
+        eprintln!(
+            "acp-bridge: relay connection lost ({}); reconnecting in {}s",
+            failed.error,
+            delay.as_secs()
+        );
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// How one connection ended.
+pub(crate) enum Stream {
+    /// The bridge stopped listening.
+    ReceiverGone,
+    Failed(Failure),
+}
+
+pub(crate) struct Failure {
+    pub error: String,
+    /// When the subscriptions caught up, if they did.
+    pub live_at: Option<Instant>,
+    /// Whether a subscribed event arrived after the subscriptions caught up.
+    pub live_event: bool,
+}
+
+#[cfg(test)]
+async fn stream_once(
+    url: &str,
+    scope: &Scope,
+    auth_tag: Option<&Tag>,
+    since: u64,
+    tx: &mpsc::Sender<RelayInbound>,
+    deadlines: Deadlines,
+) -> Stream {
+    let (_hold, channels) = tokio::sync::watch::channel(
+        scope
+            .channel
+            .into_iter()
+            .map(|channel| (channel, since))
+            .collect(),
+    );
+    stream_channels(url, scope, auth_tag, since, tx, deadlines, channels).await
+}
+
+async fn stream_channels(
+    url: &str,
+    scope: &Scope,
+    auth_tag: Option<&Tag>,
+    since: u64,
+    tx: &mpsc::Sender<RelayInbound>,
+    deadlines: Deadlines,
+    mut channels: tokio::sync::watch::Receiver<BTreeMap<Uuid, u64>>,
+) -> Stream {
+    let mut live_at = None;
+    let mut live_event = false;
+    let failed = |error: String, live_at: Option<Instant>, live_event: bool| {
+        Stream::Failed(Failure {
+            error,
+            live_at,
+            live_event,
+        })
+    };
+    let connect = NostrWsConnection::connect_authenticated(url, &scope.signer, auth_tag);
+    let mut conn = match tokio::time::timeout(deadlines.connect, connect).await {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => return failed(e.to_string(), None, false),
+        Err(_) => {
+            return failed(
+                format!(
+                    "relay connection did not complete within {}s",
+                    deadlines.connect.as_secs()
+                ),
+                None,
+                false,
+            )
+        }
+    };
+    let current = channels.borrow_and_update().clone();
+    let mut subscriptions = BTreeMap::new();
+    let mut pending_eose = BTreeSet::new();
+    if let Some(agent) = &scope.agent {
+        let request = json!(["REQ", TELEMETRY_SUB, telemetry_filter(&scope.signer, agent)]);
+        if let Err(error) = conn.send_raw(&request).await {
+            return failed(error.to_string(), None, false);
+        }
+        pending_eose.insert(TELEMETRY_SUB.to_owned());
+    }
+    let typing = scope.agent.is_none();
+    // Thread mode reads the owner's agents' telemetry addressed to this
+    // signer once a session has a channel: the thread view shows their tool
+    // calls (`acp_bridge::thread_items`).
+    let mut own_telemetry = false;
+    if typing && !current.is_empty() {
+        let request = json!(["REQ", TELEMETRY_SUB, own_telemetry_filter(&scope.signer)]);
+        if let Err(error) = conn.send_raw(&request).await {
+            return failed(error.to_string(), None, false);
+        }
+        pending_eose.insert(TELEMETRY_SUB.to_owned());
+        own_telemetry = true;
+    }
+    for channel in current.keys() {
+        let id = format!("{THREAD_SUB}:{}", Uuid::new_v4());
+        let request = json!(["REQ", id, thread_filter(&[*channel], since, typing)]);
+        if let Err(error) = conn.send_raw(&request).await {
+            return failed(error.to_string(), None, false);
+        }
+        pending_eose.insert(id.clone());
+        subscriptions.insert(*channel, id);
+    }
+
+    if pending_eose.is_empty() {
+        // Thread mode with no open session subscribes to nothing, so there
+        // is nothing to catch up on.
+        live_at = Some(Instant::now());
+        if tx.send(RelayInbound::Live).await.is_err() {
+            return Stream::ReceiverGone;
+        }
+    }
+    let mut catch_up_by = Instant::now() + deadlines.catch_up;
+    loop {
+        let deadline = if pending_eose.is_empty() {
+            Instant::now() + IDLE_READ
+        } else {
+            catch_up_by
+        };
+        let next = tokio::select! {
+            changed = channels.changed() => {
+                if changed.is_err() { return Stream::ReceiverGone; }
+                let current = channels.borrow_and_update().clone();
+                // Keep retained channels subscribed without replaying their old
+                // replies. Only added channels need history/live overlap.
+                let removed: Vec<_> = subscriptions.keys().filter(|channel| !current.contains_key(channel)).copied().collect();
+                for channel in removed {
+                    if let Some(id) = subscriptions.remove(&channel) {
+                        pending_eose.remove(&id);
+                        if let Err(error) = conn.send_raw(&json!(["CLOSE", id])).await {
+                            return failed(error.to_string(), live_at, live_event);
+                        }
+                    }
+                }
+                let mut added = false;
+                if typing && !own_telemetry && !current.is_empty() {
+                    if let Err(error) = conn.send_raw(&json!(["REQ", TELEMETRY_SUB, own_telemetry_filter(&scope.signer)])).await {
+                        return failed(error.to_string(), live_at, live_event);
+                    }
+                    pending_eose.insert(TELEMETRY_SUB.to_owned());
+                    own_telemetry = true;
+                    added = true;
+                }
+                for (channel, boundary) in current {
+                    if subscriptions.contains_key(&channel) { continue; }
+                    // Fresh IDs fence EOSE and CLOSED from retired subscriptions.
+                    let id = format!("{THREAD_SUB}:{}", Uuid::new_v4());
+                    if let Err(error) = conn.send_raw(&json!(["REQ", id, thread_filter(&[channel], boundary, typing)])).await {
+                        return failed(error.to_string(), live_at, live_event);
+                    }
+                    pending_eose.insert(id.clone());
+                    subscriptions.insert(channel, id);
+                    added = true;
+                }
+                if added {
+                    live_at = None;
+                    live_event = false;
+                    catch_up_by = Instant::now() + deadlines.catch_up;
+                    if tx.send(RelayInbound::Down).await.is_err() { return Stream::ReceiverGone; }
+                } else if pending_eose.is_empty() {
+                    live_at = Some(Instant::now());
+                    if tx.send(RelayInbound::Live).await.is_err() { return Stream::ReceiverGone; }
+                }
+                continue;
+            }
+            result = tokio::time::timeout_at(deadline, conn.next_event(IDLE_READ)) => result,
+        };
+        let next = match next {
+            Ok(next) => next,
+            Err(_) => {
+                return failed(
+                    format!(
+                        "relay subscriptions did not catch up within {}s",
+                        deadlines.catch_up.as_secs()
+                    ),
+                    live_at,
+                    live_event,
+                )
+            }
+        };
+        let message = match next {
+            Ok(message) => message,
+            Err(WsClientError::Timeout) => {
+                return failed(
+                    format!("no relay traffic for {}s", IDLE_READ.as_secs()),
+                    live_at,
+                    live_event,
+                )
+            }
+            Err(e) => return failed(e.to_string(), live_at, live_event),
+        };
+        match message {
+            RelayMessage::Event { event, .. } => {
+                // Relay frames deserialize without a signature check, and the
+                // bridge attributes agent text and session-ended notices by
+                // signer, so an unverified event is dropped here.
+                if event.verify().is_err() {
+                    eprintln!("acp-bridge: dropped a relay event with an invalid signature");
+                    continue;
+                }
+                live_event |= live_at.is_some();
+                if tx.send(RelayInbound::Event(event)).await.is_err() {
+                    return Stream::ReceiverGone;
+                }
+            }
+            RelayMessage::Eose { subscription_id } => {
+                if pending_eose.remove(&subscription_id) && pending_eose.is_empty() {
+                    live_at = Some(Instant::now());
+                    if tx.send(RelayInbound::Live).await.is_err() {
+                        return Stream::ReceiverGone;
+                    }
+                }
+            }
+            RelayMessage::Closed {
+                subscription_id,
+                message,
+            } if subscription_id == TELEMETRY_SUB
+                || subscriptions.values().any(|id| *id == subscription_id) =>
+            {
+                return failed(
+                    format!("relay closed subscription {subscription_id}: {message}"),
+                    live_at,
+                    live_event,
+                );
+            }
+            RelayMessage::Notice { message } => eprintln!("acp-bridge: relay notice: {message}"),
+            _ => {}
+        }
+    }
+}
+
+/// The driven agent's telemetry frames addressed to the signer. Frames are
+/// ephemeral, so only live ones matter.
+fn telemetry_filter(signer: &Keys, agent: &PublicKey) -> serde_json::Value {
+    json!({
+        "kinds": [buzz_core::kind::KIND_AGENT_OBSERVER_FRAME],
+        "authors": [agent.to_hex()],
+        "#p": [signer.public_key().to_hex()],
+        "since": now_secs().saturating_sub(10),
+    })
+}
+
+/// Thread mode: telemetry frames addressed to the signer, from any author.
+/// The bridge keeps only frames of the owner's own agents
+/// (`thread_view::on_own_agent_frame`).
+fn own_telemetry_filter(signer: &Keys) -> serde_json::Value {
+    json!({
+        "kinds": [buzz_core::kind::KIND_AGENT_OBSERVER_FRAME],
+        "#p": [signer.public_key().to_hex()],
+        "since": now_secs().saturating_sub(10),
+    })
+}
+
+/// Channel messages; the bridge keeps the ones in its sessions' threads.
+/// With `typing`, also the channel's typing indicators, which thread mode
+/// reads as proof that a mentioned agent is still answering.
+fn thread_filter(channels: &[Uuid], since: u64, typing: bool) -> serde_json::Value {
+    let mut kinds = vec![
+        buzz_core::kind::KIND_STREAM_MESSAGE,
+        buzz_core::kind::KIND_STREAM_MESSAGE_V2,
+    ];
+    if typing {
+        kinds.push(buzz_core::kind::KIND_TYPING_INDICATOR);
+    }
+    json!({
+        "kinds": kinds,
+        "#h": channels.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+        "since": since,
+    })
+}

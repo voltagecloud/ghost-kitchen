@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "developer": "dev01",
+  "owner_pubkey": "REPLACE_WITH_VERIFIED_BUZZ_OWNER_HEX",
+  "git": {
+    "name": "Example Developer",
+    "email": "dev@example.org",
+    "ssh_signing_key": "REPLACE_WITH_AGENT_SSH_SIGNING_PRIVATE_KEY (ssh-keygen -t ed25519; register the .pub on GitHub as a signing key)"
+  },
+  "github": {
+    "login": "dev01",
+    "token": "REPLACE_WITH_SCOPED_GITHUB_TOKEN"
+  },
+  "via": {
+    "profile": "REPLACE_WITH_DEVELOPMENT_VIA_TOML",
+    "op_token": "REPLACE_WITH_DEVELOPMENT_VAULT_SERVICE_ACCOUNT_TOKEN"
+  },
+  "models": {}
+}

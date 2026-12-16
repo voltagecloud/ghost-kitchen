@@ -1,0 +1,16 @@
+# The personal daemon reviews and delegates; sandbox agents implement changes.
+# Keep these requirements in the read-only image, outside the assistant's home.
+allowed_approval_policies = [
+  { granular = { sandbox_approval = false, rules = false, mcp_elicitations = true, request_permissions = false, skill_approval = false } },
+]
+allowed_approvals_reviewers = ["user", "auto_review"]
+allowed_sandbox_modes = ["read-only"]
+
+[permissions.filesystem]
+deny_read = [
+  "/proc", "/sys", "/run", "/etc/paseo-buzz/credentials",
+  "~/.paseo", "~/.claude", "~/.config",
+  "~/.codex/auth.json", "~/.codex/config.toml",
+  "~/.codex/shell_snapshots", "~/.codex-logs",
+  "~/.git-credentials", "~/.ssh",
+]

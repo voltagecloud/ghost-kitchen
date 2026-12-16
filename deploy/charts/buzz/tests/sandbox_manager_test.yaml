@@ -1,0 +1,39 @@
+suite: optional sandbox manager public key
+templates:
+  - templates/deployment.yaml
+  - templates/secret-chart.yaml
+  - templates/serviceaccount.yaml
+tests:
+  - it: does not set the manager key by default
+    set:
+      relayUrl: wss://buzz.example.com
+      ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+      externalPostgresql.url: postgres://u:p@h:5432/d
+      externalRedis.url: redis://h:6379
+      s3.endpoint: http://minio:9000
+      s3.accessKey: a
+      s3.secretKey: s
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BUZZ_SANDBOX_MANAGER_PUBKEY
+        template: templates/deployment.yaml
+
+  - it: passes the configured manager key to the relay
+    set:
+      relayUrl: wss://buzz.example.com
+      ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+      externalPostgresql.url: postgres://u:p@h:5432/d
+      externalRedis.url: redis://h:6379
+      s3.endpoint: http://minio:9000
+      s3.accessKey: a
+      s3.secretKey: s
+      sandboxManagerPubkey: "abababababababababababababababababababababababababababababababab"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: BUZZ_SANDBOX_MANAGER_PUBKEY
+            value: "abababababababababababababababababababababababababababababababab"
+        template: templates/deployment.yaml

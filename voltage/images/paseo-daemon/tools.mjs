@@ -1,0 +1,367 @@
+#!/usr/bin/env node
+// The model gets structured Buzz operations, never the gateway or Git token.
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+
+const require = createRequire("/usr/local/lib/node_modules/@getpaseo/server/package.json");
+const { Server } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/server/index.js")));
+const { StdioServerTransport } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/server/stdio.js")));
+const { CallToolRequestSchema, ListToolsRequestSchema } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/types.js")));
+
+const reads = {
+  channels: [["channels", "list"], []],
+  messages: [["messages", "get"], ["--channel", "--limit"]],
+  thread: [["messages", "thread"], ["--channel", "--event"]],
+  search: [["messages", "search"], ["--query", "--channel", "--limit"]],
+  user: [["users", "get"], ["--name", "--pubkey"]],
+  workflows_list: [["workflows", "list"], ["--channel"]],
+  workflows_get: [["workflows", "get"], ["--workflow"]],
+  workflows_runs: [["workflows", "runs"], ["--workflow", "--limit"]],
+};
+const writes = {
+  message: [["messages", "send"], ["--channel", "--mention", "--reply-to"]],
+  workflow_create: [["workflows", "create"], ["--channel"]],
+  workflow_update: [["workflows", "update"], ["--channel", "--workflow"]],
+  workflow_delete: [["workflows", "delete"], ["--workflow"]],
+  workflow_trigger: [["workflows", "trigger"], ["--workflow", "--inputs"]],
+  workflow_decide: [["workflows", "approve"], ["--approval-ref", "--approved", "--note"]],
+};
+const readOperations = [...Object.keys(reads), "workspaces", "memory_list", "memory_get", "memory_hash", "code_clone", "code_fetch", "code_diff", "code_show"];
+const writeOperations = [...Object.keys(writes), "memory_set", "memory_patch", "memory_remove"];
+const environment = Object.fromEntries(["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "USER",
+  "BUZZ_RELAY_URL", "BUZZ_PRIVATE_KEY", "BUZZ_PASEO_OWNER", "BUZZ_AUTH_TAG",
+  "GITHUB_READ_TOKEN", "GITHUB_READ_TOKEN_REPOSITORIES"].filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]));
+const orderUpToken = (process.env.ORDER_UP_API_TOKEN ?? "").trim();
+const orderUpBaseUrl = (() => {
+  const raw = (process.env.ORDER_UP_SERVER_API ?? "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" || parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) return "";
+    if (!["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname)) return "";
+    return parsed.origin;
+  } catch {
+    return "";
+  }
+})();
+const secrets = [environment.BUZZ_PRIVATE_KEY, environment.GITHUB_READ_TOKEN, orderUpToken].filter(Boolean);
+const redact = (value) => secrets.reduce((text, secret) => text.split(secret).join("[redacted]"), value);
+const owner = environment.BUZZ_PASEO_OWNER;
+const slug = /^[a-zA-Z0-9][a-zA-Z0-9/_-]{0,127}$/;
+const repoSlug = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
+const devIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const k8sName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const fleetWindows = ["24h", "7d", "30d", "90d"];
+const testHealthStatuses = ["flaky", "broken", "healthy", "unknown"];
+const activeLandStates = new Set(["queued", "rebasing", "verifying", "waiting_checks", "merging"]);
+const orderUpReadOps = [
+  "summary",
+  "digest",
+  "cluster",
+  "board",
+  "orders",
+  "land_queue",
+  "test_health",
+  "fleet_digest",
+  "active_work",
+  "company_usage",
+  "fleet_test_health",
+  "fleet_land_queue",
+];
+const orderUpWriteOps = ["enqueue_run", "attach_session", "cancel_run", "retry_run", "stop_sandbox", "spawn_worker", "cancel_worker"];
+
+function flagArguments(args, allowed) {
+  for (let i = 0; i < args.length; i += 2) {
+    if (!allowed.includes(args[i]) || args[i + 1] === undefined || args[i + 1].startsWith("-")) throw new Error("unsupported operation arguments");
+  }
+  return args;
+}
+
+function invocation(name, input) {
+  if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some((key) => !["operation", "arguments", "text"].includes(key))) throw new Error("unsupported tool input");
+  const { operation, arguments: args = [], text } = input ?? {};
+  const options = name === "buzz_read" ? readOperations : name === "buzz_write" ? writeOperations : [];
+  if (!options.includes(operation) || !Array.isArray(args) || args.length > 24 || args.some((a) => typeof a !== "string" || a.length > 2048 || a.includes("\0"))) throw new Error("unsupported operation arguments");
+  if (text !== undefined && (typeof text !== "string" || Buffer.byteLength(text) > 65536)) throw new Error("text exceeds bound");
+  const needsText = ["message", "workflow_create", "workflow_update", "memory_set", "memory_patch"].includes(operation);
+  if (needsText !== (text !== undefined)) throw new Error("provide inline text only for message, workflow definition, or memory writes");
+  if (operation === "workspaces") {
+    if (args.length || !/^[0-9a-f]{64}$/.test(owner ?? "")) throw new Error("workspace lookup requires an enrolled owner and no arguments");
+    return ["/usr/local/bin/buzz", ["paseo", "workspace", "list", "--owner", owner]];
+  }
+  if (operation.startsWith("memory_")) {
+    if (!/^[0-9a-f]{64}$/.test(owner ?? "")) throw new Error("relay memory needs a configured owner");
+    const action = operation.slice(7);
+    const count = action === "list" ? 0 : action === "patch" ? 2 : 1;
+    if (args.length !== count || (count && !slug.test(args[0])) || (action === "patch" && !/^[0-9a-f]{64}$/.test(args[1]))) throw new Error("invalid memory slug or base hash");
+    const verb = { list: "ls", get: "get", hash: "hash", set: "set", patch: "patch", remove: "rm" }[action];
+    return ["/usr/local/bin/buzz", ["mem", verb, ...(count ? [args[0]] : []),
+      ...(action === "set" ? ["-"] : []), ...(action === "patch" ? ["--base-hash", args[1]] : []),
+      "--owner", owner, ...(action === "list" ? ["--json"] : [])], text];
+  }
+  if (operation.startsWith("code_")) {
+    if (args.length < 1 || args.length > 3 || args.some((arg) => arg.startsWith("-"))) throw new Error("provide repository and optional revisions");
+    return ["/usr/local/bin/paseo-code", [operation.slice(5), ...args, "--inherit-process-group"]];
+  }
+  if (operation === "workflow_decide") {
+    const choices = args.flatMap((arg, index) => arg === "--approved" ? [args[index + 1]] : []);
+    if (choices.length !== 1 || !["true", "false"].includes(choices[0])) throw new Error("workflow_decide requires one explicit --approved true or false");
+  }
+  const [command, flags] = (name === "buzz_read" ? reads : writes)[operation];
+  const extra = operation === "message" ? ["--content", "-"] : needsText ? [`--yaml=${text}`] : [];
+  return ["/usr/local/bin/buzz", [...command, ...flagArguments(args, flags), ...extra], operation === "message" ? text : undefined];
+}
+
+const children = new Set();
+const killGroup = (child) => {
+  if (!child.pid) return;
+  try { process.kill(-child.pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw new Error("could not contain tool process group"); }
+};
+for (const name of ["SIGTERM", "SIGINT"]) process.once(name, () => {
+  for (const child of children) killGroup(child);
+  process.exit(0);
+});
+process.stdin.once("end", () => { for (const child of children) killGroup(child); });
+
+function execute([command, args, input], signal) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { env: environment, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+    children.add(child);
+    let output = "", error = "", bytes = 0, failure;
+    const stop = (reason) => {
+      failure ??= reason;
+      try { killGroup(child); } catch (error) { failure = error; }
+    };
+    const abort = () => stop(new Error("tool operation cancelled"));
+    const timer = setTimeout(() => stop(new Error("tool operation timed out")), 180000);
+    signal?.addEventListener("abort", abort, { once: true });
+    for (const [stream, key] of [[child.stdout, "output"], [child.stderr, "error"]]) {
+      stream.setEncoding("utf8");
+      stream.on("data", (text) => {
+        bytes += Buffer.byteLength(text);
+        if (bytes > 512 * 1024) return stop(new Error("tool output exceeds bound; narrow the request"));
+        if (key === "output") output += text; else error += text;
+      });
+    }
+    const cleanup = () => { children.delete(child); clearTimeout(timer); signal?.removeEventListener("abort", abort); };
+    child.once("error", (error) => { cleanup(); reject(error); });
+    child.once("close", (code) => {
+      cleanup();
+      if (failure || code !== 0) reject(failure ?? new Error(`tool exited ${code}: ${redact(error).slice(0, 4096)}`));
+      else resolve(redact(output));
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(input ?? "");
+    if (signal?.aborted) abort();
+  });
+}
+
+async function executeOrderUp(name, input, signal) {
+  if (!orderUpBaseUrl) throw new Error("ORDER_UP_SERVER_API is not configured");
+  if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some((key) => !["operation", "arguments", "text"].includes(key))) {
+    throw new Error("unsupported tool input");
+  }
+  const { operation, arguments: args = [], text } = input;
+  const allowed = name === "order_up_read" ? orderUpReadOps : name === "order_up_write" ? orderUpWriteOps : [];
+  if (!allowed.includes(operation) || !Array.isArray(args) || args.length > 8 || args.some((a) => typeof a !== "string" || a.length > 2048 || a.includes("\0"))) {
+    throw new Error("unsupported order_up operation or arguments");
+  }
+  if (text !== undefined && (typeof text !== "string" || Buffer.byteLength(text) > 65536)) {
+    throw new Error("text exceeds bound");
+  }
+  const parseJsonText = () => {
+    if (text === undefined) throw new Error(`${operation} requires a JSON object in text`);
+    let parsed;
+    try { parsed = JSON.parse(text); } catch { throw new Error(`${operation} text must be valid JSON`); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${operation} text must be a JSON object`);
+    return parsed;
+  };
+  const parseFlagMap = (allowedFlags) => {
+    const flags = flagArguments(args, allowedFlags);
+    const out = {};
+    for (let i = 0; i < flags.length; i += 2) {
+      if (out[flags[i]] !== undefined) throw new Error(`duplicate flag ${flags[i]}`);
+      out[flags[i]] = flags[i + 1];
+    }
+    return out;
+  };
+  const validateRepo = (repo) => {
+    if (!repoSlug.test(repo) || repo.includes("..")) throw new Error("invalid owner/repo filter");
+    return repo;
+  };
+  let method = "GET";
+  let reqPath = "";
+  let body;
+  let postProcess = null;
+  if (name === "order_up_read") {
+    if (text !== undefined) throw new Error("order_up_read does not accept text");
+    if (operation === "digest" || operation === "fleet_digest") {
+      if (args.length > 1) throw new Error(`${operation} takes at most one [hours] argument`);
+      const hours = args[0] ? Number(args[0]) : 24;
+      if (!Number.isInteger(hours) || hours < 1 || hours > 168) throw new Error(`${operation} hours must be an integer 1..=168`);
+      reqPath = operation === "digest" ? `/api/v1/digest?hours=${hours}` : `/api/v1/fleet/digest?hours=${hours}`;
+    } else if (operation === "company_usage") {
+      const flags = parseFlagMap(["--window", "--repo", "--dev"]);
+      const win = flags["--window"] ?? "24h";
+      if (!fleetWindows.includes(win)) throw new Error("company_usage --window must be 24h, 7d, 30d, or 90d");
+      const params = new URLSearchParams({ window: win });
+      if (flags["--repo"] !== undefined) params.set("repo", validateRepo(flags["--repo"]));
+      if (flags["--dev"] !== undefined) {
+        if (!devIdPattern.test(flags["--dev"])) throw new Error("invalid --dev identifier");
+        params.set("dev", flags["--dev"]);
+      }
+      reqPath = `/api/v1/fleet/analytics?${params.toString()}`;
+    } else if (operation === "active_work") {
+      const flags = parseFlagMap(["--repo"]);
+      const repoFilter = flags["--repo"] !== undefined ? validateRepo(flags["--repo"]).toLowerCase() : null;
+      reqPath = "/api/v1/fleet/digest?hours=24";
+      postProcess = (raw) => {
+        const snap = JSON.parse(raw);
+        const items = (snap.digest?.items ?? []).filter((item) =>
+          (item.active || item.needs_you || item.stage === "pr_open") &&
+          (!repoFilter || String(item.repository ?? "").toLowerCase() === repoFilter),
+        );
+        return JSON.stringify({
+          observed_at: snap.observed_at ?? "",
+          active_count: items.length,
+          items,
+          replicas: snap.replicas ?? [],
+        });
+      };
+    } else if (operation === "fleet_test_health") {
+      const flags = parseFlagMap(["--repo", "--status"]);
+      const repoFilter = flags["--repo"] !== undefined ? validateRepo(flags["--repo"]).toLowerCase() : null;
+      const statusFilter = flags["--status"] ?? null;
+      if (statusFilter && !testHealthStatuses.includes(statusFilter)) {
+        throw new Error("fleet_test_health --status must be flaky, broken, healthy, or unknown");
+      }
+      reqPath = "/api/v1/fleet/digest?hours=24";
+      postProcess = (raw) => {
+        const snap = JSON.parse(raw);
+        const tests = (snap.test_health?.tests ?? []).filter((t) =>
+          (!repoFilter || String(t.repository ?? "").toLowerCase() === repoFilter) &&
+          (!statusFilter || t.health_status === statusFilter),
+        );
+        return JSON.stringify({
+          observed_at: snap.observed_at ?? "",
+          window_days: snap.test_health?.window_days ?? 14,
+          count: tests.length,
+          tests,
+        });
+      };
+    } else if (operation === "fleet_land_queue") {
+      const flags = parseFlagMap(["--repo", "--active-only"]);
+      const repoFilter = flags["--repo"] !== undefined ? validateRepo(flags["--repo"]).toLowerCase() : null;
+      const activeOnlyRaw = flags["--active-only"];
+      if (activeOnlyRaw !== undefined && !["true", "false"].includes(activeOnlyRaw)) {
+        throw new Error("fleet_land_queue --active-only must be true or false");
+      }
+      const activeOnly = activeOnlyRaw === "true";
+      reqPath = "/api/v1/fleet/digest?hours=24";
+      postProcess = (raw) => {
+        const snap = JSON.parse(raw);
+        const items = (snap.land_queue ?? []).filter((lq) =>
+          (!activeOnly || activeLandStates.has(lq.state)) &&
+          (!repoFilter || String(lq.repository ?? "").toLowerCase() === repoFilter),
+        );
+        return JSON.stringify({
+          observed_at: snap.observed_at ?? "",
+          count: items.length,
+          items,
+        });
+      };
+    } else if (args.length) {
+      throw new Error(`${operation} takes no arguments`);
+    } else {
+      const paths = {
+        summary: "/api/v1/summary",
+        cluster: "/api/v1/cluster",
+        board: "/api/v1/board",
+        orders: "/api/v1/orders",
+        land_queue: "/api/v1/land-queue",
+        test_health: "/api/v1/tests",
+      };
+      reqPath = paths[operation];
+    }
+  } else {
+    method = "POST";
+    if (operation === "enqueue_run") {
+      if (args.length) throw new Error("enqueue_run takes no arguments; pass JSON in text");
+      reqPath = "/api/v1/runs";
+      body = parseJsonText();
+    } else if (operation === "attach_session") {
+      if (args.length) throw new Error("attach_session takes no arguments; pass JSON in text");
+      reqPath = "/api/v1/runs/attach";
+      body = parseJsonText();
+    } else if (operation === "spawn_worker") {
+      if (args.length) throw new Error("spawn_worker takes no arguments; pass JSON in text");
+      reqPath = "/api/v1/cluster/workers/spawn";
+      body = parseJsonText();
+    } else if (operation === "cancel_run" || operation === "retry_run") {
+      if (args.length !== 1 || !uuidPattern.test(args[0]) || text !== undefined) {
+        throw new Error(`${operation} requires arguments: [<run-uuid>]`);
+      }
+      reqPath = "/api/v1/rpc";
+      body = { action: operation === "cancel_run" ? "cancel" : "retry", run_id: args[0] };
+    } else if (operation === "stop_sandbox" || operation === "cancel_worker") {
+      if (args.length !== 1 || !k8sName.test(args[0]) || text !== undefined) {
+        throw new Error(`${operation} requires arguments: [<k8s-name>]`);
+      }
+      reqPath = operation === "stop_sandbox"
+        ? `/api/v1/cluster/sandboxes/${encodeURIComponent(args[0])}/stop`
+        : `/api/v1/cluster/workers/${encodeURIComponent(args[0])}/cancel`;
+      body = {};
+    }
+  }
+  const headers = { Accept: "application/json", "X-Order-Up-Local": "1" };
+  if (orderUpToken) headers["X-Order-Up-Token"] = orderUpToken;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const timeoutSignal = AbortSignal.timeout(30000);
+  const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  const response = await fetch(`${orderUpBaseUrl}${reqPath}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    redirect: "error",
+    signal: combined,
+  });
+  const raw = await response.text();
+  if (Buffer.byteLength(raw) > 512 * 1024) throw new Error("order_up response exceeds bound");
+  if (!response.ok) throw new Error(`order_up HTTP ${response.status}: ${redact(raw).slice(0, 4096)}`);
+  const finalOut = postProcess ? postProcess(raw) : raw;
+  return redact(finalOut);
+}
+
+const toolDefs = [
+  { name: "buzz_read", description: "Read Buzz channels, threads, workspaces, workflows, owner-scoped memory, or code. Flags match the corresponding buzz command. Memory get/hash takes [slug]; code operations take [owner/repository, optional revisions].",
+    annotations: { readOnlyHint: true }, operations: readOperations },
+  { name: "buzz_write", description: "Send a message, modify a workflow, or write owner-scoped relay memory. Supply exact message/YAML/memory text inline. Memory patch arguments are [slug, base_hash]; other memory writes take [slug]. Text is literal; file input is unsupported.",
+    annotations: { readOnlyHint: false }, operations: writeOperations },
+  ...(orderUpBaseUrl ? [
+    { name: "order_up_read", description: "Read local OrderUp delivery status (summary, digest, cluster, board, orders, land_queue, test_health) and, when Fleet is enabled on the sibling order-up-server, company-wide authorized-repo rollups (fleet_digest [hours], active_work [--repo], company_usage [--window 24h|7d|30d|90d] [--repo] [--dev], fleet_test_health [--repo] [--status], fleet_land_queue [--repo] [--active-only true|false]).",
+      annotations: { readOnlyHint: true }, operations: orderUpReadOps },
+    { name: "order_up_write", description: "Hand off a scoped task to OrderUp (enqueue_run), adopt an already-started Buzz agent session (attach_session), cancel/retry a run, or manage Kubernetes Sandboxes/workers (stop_sandbox, spawn_worker, cancel_worker). Pass JSON payload in text for enqueue_run/attach_session/spawn_worker.",
+      annotations: { readOnlyHint: false }, operations: orderUpWriteOps },
+  ] : []),
+];
+const tools = toolDefs.map(({ operations, ...tool }) => ({ ...tool, inputSchema: { type: "object", additionalProperties: false, required: ["operation"], properties: {
+  operation: { type: "string", enum: operations }, arguments: { type: "array", maxItems: 24, items: { type: "string", maxLength: 2048 } }, text: { type: "string", maxLength: 65536 },
+} } }));
+const server = new Server({ name: "buzz-personal-assistant", version: "1.0.0" }, { capabilities: { tools: {} } });
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
+  try {
+    if (request.params.name === "order_up_read" || request.params.name === "order_up_write") {
+      const text = await executeOrderUp(request.params.name, request.params.arguments, signal);
+      return { content: [{ type: "text", text: text || "Operation completed." }] };
+    }
+    if (children.size >= 4) throw new Error("too many concurrent tool operations; retry after a current operation finishes");
+    const text = await execute(invocation(request.params.name, request.params.arguments), signal);
+    return { content: [{ type: "text", text: text || "Operation completed." }] };
+  } catch (error) {
+    return { isError: true, content: [{ type: "text", text: redact(String(error.message)).slice(0, 4096) }] };
+  }
+});
+await server.connect(new StdioServerTransport());

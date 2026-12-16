@@ -1,0 +1,189 @@
+{
+  "_comment": "Workspace naming and source rules shared by the buzz CLI (crates/buzz-cli/src/commands/paseo) and Ghost Kitchen Setup (voltage/paseo-setup/shared/workspaces.ts). Both test suites read this file.",
+  "names": [
+    {
+      "name": "Payments Review",
+      "slug": "payments-review"
+    },
+    {
+      "name": "  PAYMENTS...!!!review  ",
+      "slug": "payments-review"
+    },
+    {
+      "name": "__--.Payments_review._-",
+      "slug": "payments-review"
+    },
+    {
+      "name": "backend",
+      "slug": "backend"
+    },
+    {
+      "name": "Team 42 / Ops",
+      "slug": "team-42-ops"
+    },
+    {
+      "name": "café crème",
+      "slug": "caf-cr-me"
+    },
+    {
+      "name": "運用 Ops",
+      "slug": "ops"
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa review",
+      "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa review",
+      "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-r"
+    },
+    {
+      "name": "日本語",
+      "slug": null
+    },
+    {
+      "name": "K",
+      "slug": null
+    },
+    {
+      "name": "___...---",
+      "slug": null
+    },
+    {
+      "name": "",
+      "slug": null
+    }
+  ],
+  "slugs": [
+    {
+      "slug": "payments-review",
+      "literal": true
+    },
+    {
+      "slug": "a",
+      "literal": true
+    },
+    {
+      "slug": "0.x_y-z",
+      "literal": true
+    },
+    {
+      "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "literal": true
+    },
+    {
+      "slug": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "literal": false
+    },
+    {
+      "slug": "",
+      "literal": false
+    },
+    {
+      "slug": "_x",
+      "literal": false
+    },
+    {
+      "slug": "-x",
+      "literal": false
+    },
+    {
+      "slug": ".x",
+      "literal": false
+    },
+    {
+      "slug": "Upper",
+      "literal": false
+    },
+    {
+      "slug": "has space",
+      "literal": false
+    },
+    {
+      "slug": "../x",
+      "literal": false
+    },
+    {
+      "slug": "é",
+      "literal": false
+    },
+    {
+      "slug": "buzz-11111111-1111-4111-8111-111111111111",
+      "literal": true
+    }
+  ],
+  "sources": [
+    {
+      "source": "https://github.com/voltagecloud/ghost-kitchen",
+      "error": null
+    },
+    {
+      "source": "https://github.com/o/r.git",
+      "error": null
+    },
+    {
+      "source": "https://github.com/O-1/r_2.x",
+      "error": null
+    },
+    {
+      "source": "https://github.com/o/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "error": null
+    },
+    {
+      "source": "https://github.com/o/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "error": "source must be at most 256 bytes and name one GitHub repository"
+    },
+    {
+      "source": "http://github.com/o/r",
+      "error": "source must be https://github.com/<owner>/<repo>"
+    },
+    {
+      "source": "github.com/o/r",
+      "error": "source must be https://github.com/<owner>/<repo>"
+    },
+    {
+      "source": "https://user@github.com/o/r",
+      "error": "source must be https://github.com/<owner>/<repo>"
+    },
+    {
+      "source": "https://github.com/o/r/",
+      "error": "source must be at most 256 bytes and name one GitHub repository"
+    },
+    {
+      "source": "https://github.com/o/r?x",
+      "error": "source must be at most 256 bytes and name one GitHub repository"
+    },
+    {
+      "source": "https://github.com/o/r#x",
+      "error": "source must be at most 256 bytes and name one GitHub repository"
+    },
+    {
+      "source": "https://github.com/o/..",
+      "error": "source must be at most 256 bytes and name one GitHub repository"
+    },
+    {
+      "source": "https://github.com/o/%2e",
+      "error": "source must be at most 256 bytes and name one GitHub repository"
+    },
+    {
+      "source": "https://github.com/o/r/extra",
+      "error": "source must be at most 256 bytes and name one GitHub repository"
+    },
+    {
+      "source": "https://github.com/o",
+      "error": "source must be at most 256 bytes and name one GitHub repository"
+    },
+    {
+      "source": "https://github.com/o/rép",
+      "error": "source must be at most 256 bytes and name one GitHub repository"
+    }
+  ],
+  "capReasons": {
+    "workspaces": "32 workspace cap",
+    "sources": "64 distinct source cap"
+  }
+}

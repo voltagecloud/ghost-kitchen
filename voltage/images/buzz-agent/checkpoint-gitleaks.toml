@@ -1,0 +1,45 @@
+[extend]
+useDefault = true
+
+# Profiles may export CLAUDE_CODE_OAUTH_TOKEN; the default rules do not match it.
+[[rules]]
+id = "claude-oauth-token"
+description = "Claude subscription OAuth token"
+regex = '''sk-ant-oat01-[A-Za-z0-9_-]{80,}'''
+keywords = ["sk-ant-oat01-"]
+
+# The agent's Nostr signing key: Sandbox identity Secrets carry it as an nsec,
+# and BUZZ_PRIVATE_KEY, BUZZ_ACP_PRIVATE_KEY or NOSTR_PRIVATE_KEY may carry it
+# as hex. The default rules match neither. The nsec rule has no leading word
+# boundary, so a key after an escaped "\n" in JSON still matches. The hex rule
+# needs the variable name, because a bare 64-digit hex value is usually a hash.
+# Its window allows 32 non-space characters and any whitespace, so it spans the
+# lines and indentation of a Kubernetes env entry or `kubectl -o json` output.
+[[rules]]
+id = "nostr-private-key-nsec"
+description = "Nostr private key (NIP-19 nsec)"
+regex = '''(?i)nsec1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}\b'''
+keywords = ["nsec1"]
+
+# Exact public test keys only: the NIP-19 example key and one random fixture
+# key. Any other nsec is still refused, wherever it appears.
+[[rules.allowlists]]
+description = "Synthetic nsec test fixtures"
+regexTarget = "secret"
+regexes = [
+    '''^nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5$''',
+    '''^nsec1yg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3qxh9tww$''',
+]
+
+[[rules]]
+id = "nostr-private-key-hex"
+description = "Nostr private key (hex) in BUZZ_PRIVATE_KEY, BUZZ_ACP_PRIVATE_KEY or NOSTR_PRIVATE_KEY"
+regex = '''(?i)(?:buzz(?:_acp)?|nostr)_private_key\b(?:\s*\S){0,32}?\s*\b([0-9a-f]{64})\b'''
+secretGroup = 1
+keywords = ["buzz_private_key", "buzz_acp_private_key", "nostr_private_key"]
+
+# Exact public test key only: the scalar 1, which harness tests use.
+[[rules.allowlists]]
+description = "Synthetic hex test fixture"
+regexTarget = "secret"
+regexes = ['''^0{63}1$''']

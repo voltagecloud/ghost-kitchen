@@ -1,0 +1,171 @@
+import { useEffect, useRef, useState } from "react";
+import { View } from "react-native";
+import { useRpc } from "@getpaseo/plugin/client";
+import { SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSelect } from "@getpaseo/plugin/client/ui";
+import {
+  hostedList, hostedRouting, hostedSetDefault, hostedSetMode, providerLabel,
+  type HostedAccounts, type OwnerDefault, type RoutingPreview, type RoutingRow,
+} from "../shared/hosted-accounts";
+import { Announce, message, useOnce, type Notice } from "./hosted-accounts";
+
+/** Why an agent keeps its developer profile, by the manager's reason code. */
+const reasons: Record<string, string> = {
+  routing_off: "Work account routing is off on this Sandbox manager.",
+  routing_disabled: "Work account routing is off on this Sandbox manager, so this agent's launches stop. Choose Developer profile to run it on the Hosted daemon credential.",
+  worker_off: "You set this agent to its developer profile.",
+  owner_off: "Your default is the developer profile.",
+  cleared_list: "Review: an earlier Ghost Kitchen Setup cleared this agent's custom list. It keeps its developer profile until you choose.",
+  shared: "It answers people other than you, and a subscription serves only you.",
+  private_worker: "It is a pilot worker that the operator manages.",
+  no_subscription_harness: "Its harness uses no subscription that hosted agents can route.",
+  provider_unsupported: "Hosted agents cannot run on this provider's subscription yet.",
+  no_connected_account: "You have no connected account for its provider.",
+  no_ready_account: "None of your accounts for its provider is ready, so its launches stop until one is. Connect or reconnect an account, or choose the developer profile.",
+};
+const explain = (reason: string | undefined) => reason ? reasons[reason] ?? `Reason: ${reason}.` : undefined;
+
+type Choice = "default" | "auto" | "off";
+const choiceLabels: Record<Choice, string> = { default: "Follow my default", auto: "Use all ready accounts", off: "Developer profile" };
+const defaultLabels: Record<OwnerDefault, string> = { auto: "Use all ready accounts", off: "Developer profile" };
+
+/** What one agent's next launch uses, in words. */
+function summary(row: RoutingRow, accounts: HostedAccounts | null) {
+  const named = row.accounts.map(id => accounts?.accounts.find(a => a.id === id)?.alias ?? `account ${id.slice(3, 11)}`);
+  if (row.uses === "unknown") return "assignment unavailable · refresh routing";
+  if (row.uses === "custom") return `custom order: ${named.join(", ")}`;
+  if (row.uses === "developer") return "developer profile";
+  const provider = row.provider ? providerLabel(row.provider) : "its provider";
+  return named.length ? `all ready ${provider} accounts: ${named.join(", ")}` : `all ready ${provider} accounts (none ready)`;
+}
+
+/**
+ * Ghost Kitchen Setup → Automatic routing. Shows the owner's default and, for each
+ * agent, what its next launch uses and why, and lets the owner change the
+ * default or one agent's setting. A manager with routing disabled may still
+ * support moving stopped agents to their developer profile.
+ */
+export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, onModeChanged, refreshRevision = 0 }: {
+  refreshRevision?: number;
+  targetRevision: string; disabled: boolean; snapshot?: HostedAccounts;
+  onRead?: (store: HostedAccounts) => void; onModeChanged?: (agent: string) => void;
+}) {
+  const list = useRpc(hostedList), routing = useRpc(hostedRouting), setDefault = useRpc(hostedSetDefault), setMode = useRpc(hostedSetMode);
+  const [accounts, setAccounts] = useState<HostedAccounts | null>(null);
+  const [reviewed, setReviewed] = useState(snapshot);
+  const [lastPreview, setLastPreview] = useState<RoutingPreview | null>(null);
+  const [failed, setFailed] = useState(false);
+  const preview = failed ? null : lastPreview;
+  const [editing, setEditing] = useState(false);
+  const [defaultDraft, setDefaultDraft] = useState<OwnerDefault | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, Choice>>({});
+  const [notice, setNotice] = useState<Notice>(null);
+  const { busy, perform, active } = useOnce();
+  const read = async () => {
+    let store: HostedAccounts;
+    try {
+      store = !accounts && snapshot ? snapshot : await list({ targetRevision });
+    } catch {
+      if (active.current) {
+        setFailed(true);
+        setNotice({ message: "Could not read accounts. Refresh routing to retry.", error: true });
+      }
+      return false;
+    }
+    if (!active.current) return;
+    setAccounts(store);
+    if (store !== snapshot) onRead?.(store);
+    try {
+      // While routing is off, the manager still answers the preview, so an
+      // owner can choose the developer profile for a stopped agent.
+      const result = await routing({ targetRevision });
+      if (!active.current) return;
+      setReviewed(onRead ? store : snapshot);
+      // Keep unsaved choices only while the underlying settings are unchanged.
+      if (result.default_revision !== lastPreview?.default_revision) setDefaultDraft(null);
+      const revisions = new Map(lastPreview?.workers.map(row => [row.agent, row.revision]));
+      const retained: Record<string, Choice> = {};
+      for (const row of result.workers) {
+        const draft = drafts[row.agent];
+        if (draft && revisions.get(row.agent) === row.revision) retained[row.agent] = draft;
+      }
+      setDrafts(retained);
+      setLastPreview(result); setFailed(false); setNotice(null);
+      return true;
+    } catch (error) {
+      // Older managers and transient failures can give the same refusal.
+      if (!active.current) return;
+      setFailed(true);
+      setNotice({ message: message(error, "Could not read automatic routing."), error: true });
+    }
+  };
+  const load = () => perform(async () => { await read(); }, () => setNotice({ message: "Refresh routing to retry.", error: true }));
+  // Saving a custom order invalidates the preview, not other agents’ drafts.
+  const requested = useRef<number | null>(null);
+  useEffect(() => {
+    if (disabled || busy || requested.current === refreshRevision) return;
+    requested.current = refreshRevision;
+    void load();
+  }, [disabled, busy, refreshRevision]);
+  if (!accounts?.enabled && !preview && !notice) return null;
+  const routingOff = accounts?.enabled === false;
+  const locked = busy || disabled || !preview;
+  const ownerChoice = defaultDraft ?? preview?.default ?? "auto";
+  return <SettingsSection title="Automatic routing"><SettingsCard>
+    {routingOff && preview && <SettingsRow label="Work account routing is off on this Sandbox manager. Agents that used your accounts stop instead of switching billing. Choose Developer profile for an agent to keep it running." />}
+    {busy && !preview && <SettingsRow label="Checking agent assignments…" />}
+    {!busy && !preview && routingOff && <SettingsRow label="Routing is off. Refresh routing to check whether you can move stopped agents to Developer profile." />}
+    {!busy && !preview && !routingOff && <SettingsRow label="Agent assignments unavailable. Refresh routing to retry."
+      hint="An older manager cannot route agents automatically yet. Check the saved order in Agent accounts on the hosted daemon or registered agent settings on your personal host. A confirmed empty order uses the developer profile." />}
+    {preview && reviewed !== snapshot && <SettingsRow label="Accounts changed. Refresh routing to check assignments." />}
+    {preview && reviewed === snapshot && <View>
+      <SettingsAction label={routingOff ? "Change stopped agents to Developer profile" : `New threads · Default: ${defaultLabels[preview.default]}`}
+        actionLabel={editing ? "Hide routing settings" : "Edit routing"} disabled={locked} onPress={() => setEditing(value => !value)} />
+      {editing && <>
+      <SettingsSelect<OwnerDefault> label="Default for agents without their own setting" value={ownerChoice} disabled={locked || routingOff}
+        options={(["auto", "off"] as const).map(value => ({ value, label: `${defaultLabels[value]}${value === "auto" ? " (recommended)" : ""}` }))}
+        onValueChange={value => setDefaultDraft(value)} />
+      <SettingsAction label={`Save the default: ${defaultLabels[ownerChoice]}. New and existing agents that follow it change at their next thread.`}
+        actionLabel="Save default" disabled={locked || routingOff || ownerChoice === preview.default}
+        onPress={() => !locked && !routingOff && ownerChoice !== preview.default && void perform(async () => {
+          await setDefault({ targetRevision, revision: preview.default_revision, default: ownerChoice });
+          if (!active.current) return;
+          if (await read() && active.current) setNotice({ message: `Default saved: ${defaultLabels[ownerChoice]}.`, error: false });
+        }, error => setNotice({ message: message(error, "Could not save the default."), error: true }))} />
+      </>}
+      {preview.workers.length === 0 && <SettingsRow label="No agents are registered yet. New agents follow your default." />}
+      {preview.workers.map(row => {
+        const current: Choice | "custom" = row.setting;
+        const draft = drafts[row.agent] ?? (current === "custom" ? null : current);
+        const choice = routingOff && draft !== "off" ? null : draft;
+        return <View key={row.agent}>
+          <SettingsRow label={`${row.name}: ${summary(row, accounts)}${row.review ? " (review)" : ""}`}
+            hint={[current === "custom" ? "Custom order. Edit it in the agent's account list, or replace it below." : undefined,
+              explain(row.reason)].filter(Boolean).join(" ") || undefined} />
+          {editing && <>
+          <SettingsSelect<Choice | ""> label={`Routing for ${row.name}`} value={choice ?? ""} disabled={locked}
+            options={[...(current === "custom" ? [{ value: "" as const, label: "Custom order (current)" }] : []),
+              // While routing is off, the manager accepts only the developer profile.
+              ...(routingOff ? ["off"] as const : ["default", "auto", "off"] as const).map(value => ({ value, label: value === "default"
+                ? `${choiceLabels.default} (${defaultLabels[preview.default].toLowerCase()})` : choiceLabels[value] }))]}
+            onValueChange={value => value && setDrafts(all => ({ ...all, [row.agent]: value }))} />
+          <SettingsAction label={choice && choice !== current
+            ? `Apply ${choiceLabels[choice].toLowerCase()} to ${row.name}${current === "custom" ? ". This replaces its custom order" : ""}. Threads already pinned keep their account.`
+            : `Choose a routing setting for ${row.name} to apply it.`}
+            actionLabel={`Apply to ${row.name}`} disabled={locked || !choice || choice === current}
+            onPress={() => !locked && choice && choice !== current && void perform(async () => {
+              await setMode({ targetRevision, agent: row.agent, revision: row.revision, mode: choice });
+              // Re-read the preview before the editor starts its own
+              // account read. Personal hosts serialize these requests.
+              const refreshed = active.current && await read();
+              if (active.current) onModeChanged?.(row.agent);
+              if (refreshed && active.current) setNotice({ message: `${row.name}: ${choiceLabels[choice]} saved.`, error: false });
+            }, error => setNotice({ message: message(error, `Could not change ${row.name}.`), error: true }))} />
+          </>}
+        </View>;
+      })}
+      {preview.workers_truncated && <SettingsRow label="Only the first 64 agents are listed." />}
+    </View>}
+    <SettingsAction label="Read automatic routing again." actionLabel="Refresh routing" disabled={busy || disabled} onPress={() => void load()} />
+    <Announce notice={notice} label="Automatic routing" />
+  </SettingsCard></SettingsSection>;
+}
