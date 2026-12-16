@@ -19,7 +19,7 @@ const THREADS_LABELS = new Set([THREADS_LABEL, "Buzz channels"]);
  */
 export const BLANKED_ENV = Object.freeze([
   "PASEO_PASSWORD", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN", "GITHUB_READ_TOKEN", "GH_TOKEN", "github_read_token",
-  "ORDER_UP_API_TOKEN",
+  "ORDER_UP_API_TOKEN", "BUZZ_LIFIC_INTAKE", "BUZZ_LIFIC_KEY_FILE",
 ]);
 /** The one model every bridge entry preselects; the bridge offers no ACP model option. */
 export const BRIDGE_MODEL = "buzz";

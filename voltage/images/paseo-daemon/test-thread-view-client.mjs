@@ -23,7 +23,7 @@ const dir = await mkdtemp(join(tmpdir(), "buzz-thread-view-"));
 after(() => rm(dir, { recursive: true, force: true }));
 const output = join(dir, "thread-view.cjs");
 const host = {
-  "react-native": 'export const ScrollView = "ScrollView", Linking = {}, Platform = {select:()=>({})}, Pressable = "Pressable", Text = "Text", View = "View";'
+  "react-native": 'export const ScrollView = "ScrollView", Linking = {}, Platform = {select:()=>({})}, Pressable = "Pressable", Text = "Text", TextInput = "TextInput", View = "View";'
     + "export const StyleSheet = { create: (styles) => styles };",
   "@getpaseo/plugin/client": "export const useAgents = null, useWorkspace = null, useWorkspaces = null, useComposer = null, useRpc = null; export const usePaseo = () => globalThis.goalPaseo, openExternalUrl = async (url) => globalThis.openedRuns.push(url), useAgent = (agentId, select) => select(globalThis.threadViewAgents[agentId]);"
     + "export const useComposers = (selector) => globalThis.threadViewComposers?.[selector.agentId] ?? [];",

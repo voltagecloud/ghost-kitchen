@@ -8,7 +8,7 @@ use crate::{
 };
 use buzz_core::{
     channel::MemberRole,
-    dispatch::{DispatchAction::*, DispatchRequest},
+    dispatch::{lific_reference, DispatchAction::*, DispatchRequest, LIFIC_TASK},
     kind::KIND_DISPATCH_CONTROL,
     CommunityId,
 };
@@ -167,6 +167,26 @@ impl Db {
         event: &Event,
         req: &DispatchRequest,
     ) -> Result<Value> {
+        self.dispatch_scoped(community, event, req, false).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn fixture_dispatch(
+        &self,
+        community: CommunityId,
+        event: &Event,
+        req: &DispatchRequest,
+    ) -> Result<Value> {
+        self.dispatch_scoped(community, event, req, true).await
+    }
+
+    async fn dispatch_scoped(
+        &self,
+        community: CommunityId,
+        event: &Event,
+        req: &DispatchRequest,
+        fixture: bool,
+    ) -> Result<Value> {
         let s = &req.scope;
         event.verify().map_err(|_| unavailable())?;
         let owner_action = matches!(req.action, Reserve { .. } | RevokeDispatch | RevokeRead);
@@ -248,7 +268,6 @@ impl Db {
             || channels.next().is_some()
             || root != req.root.to_hex()
             || tags.any(|t| t[0] == "auth" || t[0] == "expiration")
-            || task.operation != "order-up.enqueue.v1"
             || task.channel != s.channel
             || task.root != req.root
             || task.owner != s.owner
@@ -259,6 +278,20 @@ impl Db {
         {
             return Err(unavailable());
         }
+
+        let issue = match task.operation.as_str() {
+            LIFIC_TASK if fixture => Some(
+                lific_reference(&task.instructions)
+                    .ok_or_else(unavailable)?
+                    .2,
+            ),
+            "order-up.enqueue.v1"
+                if !fixture || !task.instructions.trim_start().starts_with("Lific issue:") =>
+            {
+                None
+            }
+            _ => return Err(unavailable()),
+        };
 
         if matches!(req.action, Reserve { .. }) {
             mark(&mut tx, event, &approval).await?;
@@ -304,6 +337,42 @@ impl Db {
         let expiry = (at as u64 + TTL).min(grant.expires_at());
         if !allowed || now >= expiry {
             return Err(unavailable());
+        }
+        if let Some(issue) = issue {
+            // One shared instance per community. Deliberately collide aliases and
+            // project moves. The winner is the exact signed approval digest, which
+            // also commits to the instance, project, revision, work and controller.
+            // An empty signer namespace is disjoint from all 32-byte event keys.
+            // Insert and take commit together. Never recycle on lease expiry.
+            if !matches!(req.action, Reserve { .. }) {
+                let coordinate = format!("lific:v1:{issue}");
+                if matches!(req.action, Take) {
+                    sqlx::query(
+                        "INSERT INTO parameterized_event_watermarks
+                        (community_id,kind,pubkey,d_tag,created_at,event_id)
+                        VALUES ($1,$2,''::bytea,$3,to_timestamp($4),$5) ON CONFLICT DO NOTHING",
+                    )
+                    .bind(s.community)
+                    .bind(KIND)
+                    .bind(&coordinate)
+                    .bind(at as f64)
+                    .bind(&digest)
+                    .execute(tx.conn())
+                    .await?;
+                }
+                let winner: Option<Vec<u8>> = sqlx::query_scalar(
+                    "SELECT event_id FROM parameterized_event_watermarks
+                     WHERE community_id=$1 AND kind=$2 AND pubkey=''::bytea AND d_tag=$3",
+                )
+                .bind(s.community)
+                .bind(KIND)
+                .bind(&coordinate)
+                .fetch_optional(tx.conn())
+                .await?;
+                if winner.as_ref() != Some(&digest) || Timestamp::now().as_secs() >= expiry {
+                    return Err(unavailable());
+                }
+            }
         }
         tx.commit().await?;
         Ok(json!({"delivery_id":receipt,"expires":expiry.min(now+10)}))

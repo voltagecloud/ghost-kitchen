@@ -186,6 +186,8 @@ COPY voltage/images/paseo-daemon/usage /opt/paseo-buzz/usage
 COPY voltage/images/paseo-daemon/channels/server/record-source.mjs /usr/local/lib/paseo-buzz/channels/server/record-source.mjs
 COPY voltage/images/paseo-daemon/channels /opt/paseo-buzz/channels
 COPY voltage/images/paseo-daemon/channels/shared/threads.mjs /usr/local/lib/paseo-buzz/channels/shared/threads.mjs
+COPY voltage/images/paseo-daemon/channels/server/activity.mjs voltage/images/paseo-daemon/channels/server/lific-intake.mjs /usr/local/lib/paseo-buzz/channels/server/
+COPY voltage/images/paseo-daemon/channels/shared/progress.mjs /usr/local/lib/paseo-buzz/channels/shared/
 COPY voltage/images/paseo-daemon/channels/server/bridge-capacity.mjs voltage/images/paseo-daemon/channels/server/agent-records.mjs /usr/local/lib/paseo-buzz/channels/server/
 COPY voltage/paseo-setup /opt/paseo-buzz/setup
 COPY --chmod=0644 voltage/images/paseo-daemon/assistant.md /etc/paseo-buzz/assistant.md

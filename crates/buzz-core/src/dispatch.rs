@@ -106,6 +106,31 @@ impl DispatchRequest {
     }
 }
 
+/// Distinct operation so legacy controllers cannot enqueue a trackerless fallback.
+pub const LIFIC_TASK: &str = "order-up.enqueue.lific.v1";
+
+/// Canonical signed destination and snapshot. The relay never contacts this URL.
+pub fn lific_reference(instructions: &str) -> Option<(&str, i64, i64, i64)> {
+    let (header, work) = instructions.split_once('\n')?;
+    let mut fields = header.strip_prefix("Lific issue: ")?.split(' ');
+    let origin = fields.next()?;
+    let url = url::Url::parse(origin).ok()?;
+    if url.scheme() != "https"
+        || url.origin().ascii_serialization() != origin
+        || url.as_str() != format!("{origin}/")
+        || work.trim().is_empty()
+    {
+        return None;
+    }
+    let mut number = || {
+        let text = fields.next()?;
+        let value: i64 = text.parse().ok()?;
+        (value > 0 && value.to_string() == text).then_some(value)
+    };
+    let binding = (origin, number()?, number()?, number()?);
+    fields.next().is_none().then_some(binding)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

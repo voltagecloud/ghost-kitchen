@@ -15,6 +15,7 @@ import { contributeMentions } from "./client/mentions";
 import { activity, type ActivitySnapshot } from "./shared/contracts";
 import { contributeInbox, inboxEntries, needsYouThreads, useInbox, INBOX_SCREEN } from "./client/inbox";
 import { contributeRecentSidebar } from "./client/recent";
+import { contributeLificIntake } from "./client/lific-intake";
 import { contributePeople } from "./client/people";
 
 // One subscription per host feeds every surface of this plugin.
@@ -69,6 +70,7 @@ export function registerClient(client: PluginClientContext, useRead?: Parameters
     contributeSpeakers(client),
     contributeThreadView(client, useActivity, {}, useInbox, useGoals),
     contributePeople(client, useActivity, useInbox),
+    contributeLificIntake(client, useActivity),
   ];
   return () => {
     handle();

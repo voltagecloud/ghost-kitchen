@@ -859,7 +859,7 @@ async fn dispatch_take_survives_reply_loss_and_grant_turnover() {
             .unwrap();
     }
     let root = nostr::EventId::from_byte_array([1; 32]);
-    let task = json!({"operation":"order-up.enqueue.v1","channel":channel,"root":root,"owner":"operator","target":"demo","repository":"example/demo","title":"Task","instructions":"Fixture"});
+    let task = json!({"operation":"order-up.enqueue.v1","channel":channel,"root":root,"owner":"operator","target":"demo","repository":"example/demo","title":"Task","instructions":"Lific issue: legacy free text"});
     let intent = EventBuilder::new(Kind::Custom(9), task.to_string())
         .tags([
             Tag::parse(["h", &channel.to_string()]).unwrap(),
@@ -1045,4 +1045,107 @@ async fn dispatch_take_survives_reply_loss_and_grant_turnover() {
         .dispatch_control(f.community, &signed(&request, &f.gateway), &request)
         .await
         .is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn dispatch_lific_two_controller_destinations_one_take() {
+    use buzz_core::dispatch::{DispatchAction::*, DispatchRequest, DispatchScope, LIFIC_TASK};
+    let f = Fixture::new(all()).await;
+    let channel = f.workspace().await;
+    for signer in [&f.owner, &f.gateway] {
+        sqlx::query("INSERT INTO relay_members (community_id,pubkey,role) VALUES ($1,$2,'member')")
+            .bind(f.community.as_uuid())
+            .bind(signer.public_key().to_hex())
+            .execute(&f.db.pool)
+            .await
+            .unwrap();
+    }
+    let created = f.time - 30;
+    let grant = Delegation::grant_with(f.gateway.public_key(), created + 600, created, all())
+        .unwrap()
+        .sign_with_keys(&f.owner)
+        .unwrap();
+    let mut requests = vec![];
+    for index in [1, 2] {
+        let root = nostr::EventId::from_byte_array([index; 32]);
+        let task = serde_json::json!({"operation":LIFIC_TASK,"channel":channel,"root":root,
+            "owner":"operator","target":"demo","repository":"example/demo","title":"Task",
+            "instructions":format!("Lific issue: https://pilot.example.test 7 123 42\nWork {index}")});
+        let intent = EventBuilder::new(Kind::Custom(9), task.to_string())
+            .tags([
+                Tag::parse(["h", &channel.to_string()]).unwrap(),
+                Tag::parse(["e", &root.to_hex(), "", "reply"]).unwrap(),
+            ])
+            .sign_with_keys(&f.owner)
+            .unwrap();
+        f.db.insert_event(f.community, &intent, Some(channel))
+            .await
+            .unwrap();
+        let mut req = DispatchRequest {
+            scope: DispatchScope {
+                community: *f.community.as_uuid(),
+                destination: Uuid::new_v4(),
+                channel,
+                gateway: f.gateway.public_key(),
+                owner_key: f.owner.public_key(),
+                owner: "operator".into(),
+                target: "demo".into(),
+                repository: "example/demo".into(),
+            },
+            root,
+            handoff_id: intent.id,
+            nonce: Uuid::nil(),
+            delivery_id: None,
+            action: Reserve {
+                grant_created: created,
+                grant_id: grant.id,
+                result_read: false,
+            },
+        };
+        let approval = req.builder().unwrap().sign_with_keys(&f.owner).unwrap();
+        assert!(f
+            .db
+            .dispatch_control(f.community, &approval, &req)
+            .await
+            .is_err());
+        f.db.fixture_dispatch(f.community, &approval, &req)
+            .await
+            .unwrap();
+        req.action = Take;
+        req.nonce = Uuid::new_v4();
+        let take = req.builder().unwrap().sign_with_keys(&f.gateway).unwrap();
+        assert!(f
+            .db
+            .dispatch_control(f.community, &take, &req)
+            .await
+            .is_err());
+        requests.push(req);
+    }
+    let call = |req: DispatchRequest| {
+        let db = &f.db;
+        let signed = req.builder().unwrap().sign_with_keys(&f.gateway).unwrap();
+        async move { db.fixture_dispatch(f.community, &signed, &req).await }
+    };
+    let (left, right) = tokio::join!(call(requests[0].clone()), call(requests[1].clone()));
+    assert_ne!(left.is_ok(), right.is_ok());
+    let index = usize::from(right.is_ok());
+    let mut winner = requests[index].clone();
+    let mut loser = requests[1 - index].clone();
+    loser.action = Original;
+    assert!(call(loser).await.is_err());
+    // Simulate losing the take reply and recovering from the durable receipt.
+    for request in requests {
+        assert!(call(request).await.is_err());
+    }
+    winner.action = Original;
+    let receipt = call(winner.clone()).await.unwrap();
+    winner.action = Dispatch;
+    winner.delivery_id = Some(serde_json::from_value(receipt["delivery_id"].clone()).unwrap());
+    assert!(call(winner.clone()).await.is_ok());
+    let mut other = winner.clone();
+    other.scope.destination = Uuid::new_v4();
+    assert!(call(other).await.is_err());
+    f.grant(all()).await;
+    assert!(call(winner).await.is_err());
 }
