@@ -33,6 +33,7 @@ use zeroize::Zeroize;
 #[cfg(unix)]
 pub mod issuance;
 pub mod outbox;
+pub mod owner;
 
 /// The event kind, as the `u16` that `nostr` uses.
 pub const KIND: u16 = KIND_SCOPED_JOB_EVENT as u16;
@@ -116,7 +117,7 @@ fn valid_id(value: &str) -> bool {
 
 /// The scope identifiers a message is about. Identifiers are opaque,
 /// controller-minted strings of `[A-Za-z0-9_.-]`, at most [`MAX_ID_BYTES`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeIds {
     /// Controller-owned kitchen.
