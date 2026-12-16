@@ -45,7 +45,7 @@ repository = "https://github.com/voltagecloud/ghost-kitchen"
 
 [workspace.dependencies]
 # Runtime
-tokio       = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal", "process"] }
+tokio       = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal", "process"] }
 tokio-util  = { version = "0.7", features = ["rt", "codec"] }
 
 # HTTP + WebSocket
@@ -122,7 +122,7 @@ zeroize = "1.8"
 dashmap = "6"
 moka    = { version = "0.12", features = ["sync"] }
 arc-swap = "1"
-lru     = "0.16"
+lru     = "0.18.2"
 
 # Async stream utilities
 futures-util = "0.3"
