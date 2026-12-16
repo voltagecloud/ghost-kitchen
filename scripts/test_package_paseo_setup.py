@@ -29,6 +29,9 @@ class PackageTest(unittest.TestCase):
                 self.assertEqual(archive.getmember('buzz-setup/bin/buzz').mode & 0o777, 0o755)
                 self.assertEqual(archive.extractfile('buzz-setup/bin/buzz').read(), binary.read_bytes())
                 self.assertIn('buzz-setup/paseo-plugin.json', archive.getnames())
+                # Draft-only negative control. A renamed plugin ID must fail verification.
+                plugin = json.load(archive.extractfile('buzz-setup/paseo-plugin.json'))
+                self.assertEqual(plugin['id'], 'ghost-kitchen-setup', 'Order Up negative control')
                 self.assertIn('buzz-setup/index.server.ts', archive.getnames())
                 self.assertIn('buzz-setup/index.client.tsx', archive.getnames())
                 self.assertIn('buzz-setup/install.sh', archive.getnames())
