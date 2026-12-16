@@ -489,6 +489,7 @@ docker exec -i "$NAME" python3 - <"$(dirname "$0")/test-codex.py" || fail "nativ
 # The packaged Paseo provider lists the models the account's provider
 # advertises to the pinned Codex, with a synthetic account and catalog.
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -e SHARED_LAUNCHER=/usr/local/lib/paseo-buzz/shared-login.mjs \
   --tmpfs /tmp -v "$(cd "$(dirname "$0")" && pwd):/tmp/model-tests:ro" --entrypoint node "$IMAGE" \
   /tmp/model-tests/test-codex-models.mjs /usr/local/lib/node_modules/@getpaseo/server ||
   fail "native Codex model discovery"
@@ -1018,6 +1019,10 @@ docker run --rm --network none --tmpfs /tmp \
   /tmp/profile-tests/test-native-profile-store.mjs
 node "$(dirname "$0")/test-managed-config.mjs"
 node "$(dirname "$0")/test-work-accounts.mjs"
+docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+  -v "$(cd "$(dirname "$0")" && pwd):/tmp/shared-tests:ro" --entrypoint node "$IMAGE" /tmp/shared-tests/test-shared-login.mjs
+docker run --rm --network none --entrypoint node "$IMAGE" --input-type=module -e \
+  'await import("/usr/local/lib/paseo-buzz/shared-login.mjs")'
 node "$(dirname "$0")/test-restore.mjs"
 node "$(dirname "$0")/test-code-git.mjs"
 # The fake Git executable needs an owned executable bind: /tmp stays noexec.

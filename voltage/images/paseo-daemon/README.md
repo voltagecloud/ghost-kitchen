@@ -12,9 +12,23 @@ Each enrolled subscription enables its personal assistant independently. Both pr
 | Credential | Paseo provider |
 | --- | --- |
 | `CLAUDE_CODE_OAUTH_TOKEN` | Personal assistant (Claude) |
-| `CODEX_ACCESS_TOKEN` | Personal assistant (ChatGPT) |
+| `CODEX_ACCESS_TOKEN` or a shared ChatGPT login | Personal assistant (ChatGPT) |
 | Each Claude account in `work-accounts.json` | Personal assistant (Claude · *alias*), provider `wa-…` |
 | Each ChatGPT account in `work-accounts.json` | Personal assistant (ChatGPT · *alias*), provider `wa-…` |
+
+For [shared ChatGPT sign-in](../buzz-sandbox-reaper/codex-login.md), project the
+optional per-owner `codex_login` key as a read-only file at
+`/etc/paseo-buzz/credentials/codex-login.json`. This path is fixed even when
+`PASEO_CREDENTIALS_DIR` changes. Keep it out of environment variables. The launcher
+exchanges the grant with the manager before starting Codex. Each launch
+uses a private directory on the daemon’s temporary volume and links the
+conversation directories from the persistent home. Only the model and
+reasoning effort carry over from the owner’s Codex configuration. Changes
+to those settings on clean exit are saved separately in
+`~/.codex/shared-picker.toml`. Removing or replacing
+the grant stops the running client on the next poll. Start a new conversation
+after switching accounts. Restart the daemon when switching back to an
+environment-based workspace token.
 
 The owner adds work accounts once in Ghost Kitchen Setup → Accounts. The manager writes them to the daemon Secret key `BUZZ_PASEO_WORK_ACCOUNTS`, which is mounted as `work-accounts.json` in `PASEO_CREDENTIALS_DIR` (see [Daemon enrollment contract](#daemon-enrollment-contract)).
 Each account provider has the same tools, permissions, and environment restrictions as the personal assistant for its provider, and works without a profile token.
@@ -202,13 +216,14 @@ The infrastructure configuration change mounts these Secret keys as one optional
 | --- | --- |
 | `via_profile` | `via.toml` |
 | `op_token` | `op-token` |
+| `codex_login` | `codex-login.json` |
 | `BUZZ_PASEO_WORK_ACCOUNTS` | `work-accounts.json` |
 
 Do not mount the worker Secret or use `envFrom` for these credentials.
 Do not use `subPath` mounts into the home volume: for an absent optional key, kubelet creates a root-owned directory at the target path, which persists on the volume and blocks the later file mount.
 A directory mount shows absent keys as absent files and refreshes rotated or cleared values without a Pod restart.
 Without `PASEO_CREDENTIALS_DIR`, the wrapper reads the same file names from `$HOME/.config/paseo`.
-Work accounts are the exception: without `PASEO_CREDENTIALS_DIR`, the daemon reads `/etc/paseo-buzz/credentials/work-accounts.json`, never the home volume. The entrypoint unsets `BUZZ_PASEO_WORK_ACCOUNTS` if it arrives as an environment variable.
+Work accounts and shared ChatGPT sign-in default to files under `/etc/paseo-buzz/credentials`, never the home volume. The entrypoint unsets `BUZZ_PASEO_WORK_ACCOUNTS` if it arrives as an environment variable.
 After mounting the pair, exercise one read per service and verify provider-denied writes using isolated fixtures.
 
 Sample daemon profile (replace all three endpoint placeholders with approved reachable staging HTTPS endpoints):

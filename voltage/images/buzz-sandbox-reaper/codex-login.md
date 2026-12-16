@@ -1,12 +1,22 @@
 # Shared ChatGPT login for remote agents
 
-Status: the broker is enabled in staging (`codexLogin.enabled: true`). Only the
-Buzz desktop app could enroll a new shared login, and it has been removed;
-`buzz paseo setup` does not offer the device sign-in. Logins already enrolled
-keep working. New developers enroll a Codex access token or an OpenAI API key
-instead.
+The manager can share one owner’s ChatGPT subscription between their
+profile workers and the [hosted personal assistant](../paseo-daemon/README.md).
+Work accounts retain their own subscriptions.
 
-DEV-2948 adds a private refresh broker to the Sandbox manager. It prevents concurrent
+## Owner setup
+
+Use a trusted Ghost Kitchen Setup bundle with the pinned Codex helper on
+your personal host. Choose **Sign in with ChatGPT**, complete device sign-in
+privately, confirm the enrollment destination and choose **Run setup** within
+15 minutes. This replaces your profile’s OpenAI API key or workspace token.
+If workers already use the login, enable **Update stored credentials** and
+run setup with the credential fields blank to update the daemon projection.
+To revoke the login choose **Disconnect** and run setup again.
+
+## Broker
+
+The manager is the only refresh authority. It prevents concurrent
 Sandboxes and workers from rotating one shared OpenAI refresh token independently.
 Enrollment remains an owner-signed, NIP-44 encrypted `enroll` request over the relay.
 The HTTPS endpoint exists because the pinned native Codex refresh client requires it.
@@ -51,7 +61,7 @@ or a failed result write leaves the login interrupted. The next attempt requires
 This favors an explicit sign-in over risking reuse of a rotated token.
 
 Enrollment and refresh share a per-developer mutex. A failed profile write preserves the prior active
-login. Activation follows the profile write; if activation fails, enrollment reports failure and
+login. Activation follows the profile write; if activation fails, enrollment reports a saved profile with a pending login and
 new sessions refuse the staged credential until enrollment succeeds. Retrying enrollment can activate
 the persisted pending login. Disconnect revokes in the journal before changing the profile, so a stale
 profile cannot restore access. Already-issued access tokens remain valid until upstream expiry or revocation.
@@ -63,25 +73,39 @@ are private and excluded from checkpoints. Broker grants authorize one developer
 
 ## Rollout
 
-The chart defaults to `codexLogin.enabled: false`. This change alone enables no live broker.
+Configure the manager in your deployment repository. The Helm chart in
+this checkout installs the relay. The manager starts no broker unless
+`BUZZ_CODEX_REFRESH_URL` is set.
 
 1. Review and apply the corresponding infrastructure change: empty login secrets,
    manager IAM, metadata journal, and agent egress to the manager on TCP 8443. Review the entire plan;
    exclude unrelated existing staging-agent drift from this rollout.
-2. Merge the Buzz implementation and let the Voltage images workflow publish both manager and agent
-   images for that commit. Use immutable image digests.
+2. Verify the [compiled trust settings](../../remote-agents.md) and build the
+   [images](../README.md) from a reviewed revision. Record immutable digests.
+   Roll out the daemon before the manager. Project the optional daemon
+   Secret key `codex_login` as a read-only file at
+   `/etc/paseo-buzz/credentials/codex-login.json` using a directory volume
+   so updates propagate.
+   Allow the daemon to reach the broker and test with a new conversation
+   after enrollment. Remove the projection before rolling back to a manager
+   that rejects the additional key.
 3. Pin the agent digest in both the manager's interactive provider configuration (CD values) and the
    Terraform worker template. Apply/sync those changes before enrolling the new profile shape.
    An old bootstrap rejects profiles with `codex_login`.
-4. Pin the new manager digest, set `codexLogin.enabled: true`, and retain
-   `codexLogin.journalTable: example-login-journal` in staging CD values.
-   Review the render, then manually sync `buzz-sandbox-manager`.
-   cert-manager issues a private CA and a leaf certificate for
-   `codex-refresh.buzz-sandbox-manager.svc.cluster.local`.
-5. Check Certificate readiness, Deployment readiness, and the HTTPS health endpoint.
-   The manager mounts only the public CA and the leaf key, never the CA private key.
-   It reloads the leaf certificate every 60 seconds. CA replacement requires re-enrollment.
-6. Enroll a shared login (this step needed the removed desktop app's device sign-in) and test a
+4. Pin the manager digest. Set `BUZZ_CODEX_JOURNAL_TABLE` to the provisioned
+   DynamoDB table and set `BUZZ_CODEX_REFRESH_URL` to
+   `https://codex-refresh.buzz-sandbox-manager.svc.cluster.local:8443/oauth/token`.
+   In the `buzz-sandbox-manager` namespace, route the internal `codex-refresh`
+   Service on TCP 8443 to the manager listener on port 8443. Issue a leaf
+   certificate for the Service DNS name. Mount the public CA at
+   `/etc/buzz-codex-ca/ca.crt`, the certificate at `/etc/buzz-codex-tls/tls.crt`
+   and its key at `/etc/buzz-codex-tls/tls.key` as read-only files. Keep the CA
+   private key off the manager. Review the rendered deployment and obtain
+   operator clearance before manually syncing `buzz-sandbox-manager`.
+5. Confirm Certificate and Deployment readiness. Before enrollment verify
+   HTTPS `GET /healthz` returns 200 through that Service using the public CA.
+   The manager reloads the leaf certificate every 60 seconds. CA replacement requires re-enrollment.
+6. Enroll through Ghost Kitchen Setup and test a
    fresh interactive session and worker.
 
 Disabling the broker causes enrolled shared-login sessions to fail closed. Before rolling back to
@@ -97,7 +121,7 @@ and retain redacted evidence of successful refreshes without 401/re-login loops.
 re-enrollment, and disconnect. A fresh session using a revoked or stale profile must fail before its harness starts.
 The issue remains open until this live acceptance test and human app testing succeed.
 
-The native client contract is pinned to Codex 0.159.3: JSON refresh grant, the fixed public client ID,
+The hosted client contract is tested with Codex 0.177.4: JSON refresh grant, the fixed public client ID,
 `CODEX_REFRESH_TOKEN_URL_OVERRIDE`, and file-backed persistence of the returned refresh credential.
 OpenAI's [managed-auth guidance](https://developers.openai.com/codex/auth/ci-cd-auth) advises against
 sharing an ordinary `auth.json` across concurrent runners. This is a custom broker, not a supported
