@@ -44,7 +44,7 @@ impl DevMcp {
 
     #[tool(
         name = "shell",
-        description = "Run a shell command (bash by default; set `BUZZ_SHELL` to use cmd, PowerShell, or another shell). Ephemeral process per call. Output tail-truncated to ~8KB for the LLM; full output (first 10MB) saved to artifact file. timeout_ms defaults to 120000 (2 min) if omitted; capped at 1,200,000 (20 min). For long-running commands (git push with hooks, cargo build, test suites), use 300000+. On PATH: rg (prefer over grep; flags: -n -i -l -g <glob> -C <n> --files), tree (flags: -d <depth>; shows line counts), and buzz (Buzz relay CLI — run buzz --help for commands)."
+        description = "Run a shell command (bash by default; set `BUZZ_SHELL` to use cmd, PowerShell, or another shell). Ephemeral process per call. Output tail-truncated to ~8KB for the LLM; full output (first 10MB) saved to artifact file. timeout_ms defaults to 120000 (2 min) if omitted; capped at 1,200,000 (20 min). For long-running commands (git push with hooks, cargo build, test suites), use 300000+. On PATH: rg (prefer over grep; flags: -n -i -l -g <glob> -C <n> --files), tree (flags: -d <depth>; shows line counts), and ghost-kitchen (also available as buzz — run ghost-kitchen --help for commands)."
     )]
     async fn shell(
         &self,
@@ -165,7 +165,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // MCP server mode: load the harness's private environment while this
     // process is still single-threaded, before the runtime starts.
-    if cmd != "buzz" {
+    let is_cli = shim::CLI_NAMES.contains(&cmd.as_str());
+    if !is_cli {
         env_file::load()?;
     }
 
@@ -173,16 +174,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(async_main(cmd))
+        .block_on(async_main(is_cli))
 }
 
-async fn async_main(cmd: String) -> Result<(), Box<dyn std::error::Error>> {
+async fn async_main(is_cli: bool) -> Result<(), Box<dyn std::error::Error>> {
     // HTTPS clients invoked through this MCP process need a Rustls provider;
     // repeated installation is harmless.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    // buzz CLI needs tokio (async HTTP client).
-    if cmd == "buzz" {
+    if is_cli {
         std::process::exit(buzz_cli::run_from_args(std::env::args()).await);
     }
 

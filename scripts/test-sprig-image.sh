@@ -13,7 +13,7 @@ assert_run() {
 assert_run '
   command -v bash git update-ca-certificates >/dev/null
   test "$(readlink /usr/local/bin/buzz-acp)" = sprig
-  for name in buzz-agent buzz-dev-mcp rg tree buzz git-credential-nostr git-sign-nostr; do
+  for name in buzz-agent buzz-dev-mcp rg tree ghost-kitchen buzz git-credential-nostr git-sign-nostr; do
     test "$(readlink "/usr/local/bin/$name")" = sprig
   done
   ! git config --system --get gpg.x509.program

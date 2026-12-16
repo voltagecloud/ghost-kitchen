@@ -35,7 +35,24 @@ docker run --rm -v "$HERE/check-bwrap.sh:/tmp/check-bwrap.sh:ro" \
   test "$(wc -c < /etc/buzz-agent/remote-base.md)" -lt 4096
   test -x /usr/local/libexec/buzz-silverbullet
   /usr/local/libexec/buzz-silverbullet --help >/dev/null
-  buzz knowledge --help >/dev/null
+  (
+    # CLI invocations must ignore the invalid MCP environment and absent bridge.
+    export BUZZ_ACP_MCP_ENV_FILE=/dev/null BUZZ_TOOLS_SOCKET=/tmp/absent.sock
+    version=$(ghost-kitchen --version)
+    [[ $version == "ghost-kitchen "[0-9]* ]]
+    legacy=$(buzz --version)
+    test "$legacy" = "$version"
+    for name in ghost-kitchen buzz; do
+      test "$(readlink "$(command -v "$name")")" = sprig
+      help=$("$name" --help)
+      [[ $help == *"Usage: $name "* ]]
+      "$name" knowledge --help >/dev/null
+      status=0
+      error=$("$name" --invalid-option 2>&1) || status=$?
+      test "$status" = 1
+      [[ $error == *"user_error"* ]]
+    done
+  )
   buzz-subagent review --help >/dev/null
   buzz-subagent job status --help >/dev/null
   test "$(codex --version)" = "codex-cli 0.177.4"
