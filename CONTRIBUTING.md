@@ -69,8 +69,8 @@ just reset   # wipe local data and recreate it
    [AGENTS.md](AGENTS.md#before-merging-a-pr) hold for the head commit: tests,
    lint, and CI pass, and the independent review's blockers are resolved. No
    human approval is required. Squash-merge.
-8. **Ship it.** Merging publishes images but deploys nothing. Promote the new
-   digests as described in
+8. **Ship it.** Image builds and deployment are separate from merging.
+   Operators can build and promote pinned digests as described in
    [voltage/images/README.md](voltage/images/README.md#deploying-a-digest).
 
 Dependent PRs can form a GitHub stack. Merge a stack with
@@ -171,5 +171,11 @@ wire the REST or WebSocket call in `client.rs`. Follow the output contract in
 
 ## License
 
-Apache 2.0; see [LICENSE](LICENSE). By opening a PR you agree to license your
-contribution under it.
+By submitting a new contribution, you agree to offer your original work
+under both the [MIT License](LICENSE-MIT) and the [Apache License 2.0](LICENSE).
+Recipients may choose either license (`MIT OR Apache-2.0`).
+
+Keep existing copyright and license notices when editing or importing code.
+Identify third-party sources and their licenses in your PR. Apply the dual
+license only to material you have the right to offer under both terms.
+See [License](README.md#license) for how this applies to inherited code.
