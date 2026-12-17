@@ -26,6 +26,13 @@ const MAX_ACTIVE = 4;
 const MAX_WAITING = 16;
 
 const tagValue = (event, name) => event.tags?.find((tag) => Array.isArray(tag) && tag[0] === name)?.[1];
+const isOrderUpManagedAgent = (agent) =>
+  Boolean(agent?.background || agent?.labels?.["order-up.run"] || agent?.labels?.["kitchen.run"]);
+const isOrderUpWorkerText = (content) =>
+  typeof content === "string" &&
+  (content.startsWith("[order-up-worker ") ||
+    content.startsWith("order up task ") ||
+    content.startsWith("order up independent review "));
 
 /** The error a failed CLI run printed on stderr, as `what: detail`. */
 export function failure(what, result) {
@@ -223,7 +230,7 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
     let moved = false, unresolved = false;
     let cursor, archived = null;
     for (let page = 0; page < AGENT_PAGES; page++) {
-      const listed = await read(() => paseo.agents.list({ filter: { includeArchived: true }, page: { limit: AGENT_PAGE, ...(cursor ? { cursor } : {}) } }));
+      const listed = await read(() => paseo.agents.list({ filter: { includeArchived: true, includeBackground: true }, page: { limit: AGENT_PAGE, ...(cursor ? { cursor } : {}) } }));
       const entries = [...(listed?.entries ?? [])];
       // Reconcile the exact import before any timeline work. An unrelated
       // stalled alias must not hide a committed session on a later page.
@@ -238,6 +245,13 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
       for (const { agent } of entries) {
         check();
         const handle = agent?.persistence;
+        // Order Up managed workers live in background workspaces and must never
+        // be revived or duplicated into visible foreground sessions.
+        if (isOrderUpManagedAgent(agent)) {
+          const handles = [sessionIdOf(handle), handle?.nativeHandle];
+          if (handles.some((id) => sessions.includes(id)) || storedThread(agent) === thread) return agent;
+          continue;
+        }
         const dedicated = handle?.provider !== PROVIDER;
         if (dedicated) {
           if (!worker) continue;
@@ -389,6 +403,9 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
     const workspaces = (await listWorkspaces()).filter((ws) => ws.channel.toLowerCase() === channel);
     if (workspaces.length === 0) throw new Error(`no Paseo workspace is bound to channel ${channel}`);
     const event = await readRoot(channel, root);
+    if (!revive && isOrderUpWorkerText(event.content) && (event.pubkey === owner || event.pubkey === await gateway())) {
+      return { agentId: null, imported: false, background: true };
+    }
     // A root the owner or the gateway started in a workspace names it;
     // otherwise the workspace the request came from, when it is bound to
     // this channel; otherwise the newest workspace of the channel.
@@ -400,6 +417,10 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
     const sessions = await sessionsOf(event);
     let alias;
     const found = await findAgent(paseo, sessions, channel, worker, revive, { aliasFound: agent => { alias = agent; } });
+    if (found && isOrderUpManagedAgent(found)) {
+      if (!revive) return { agentId: found.id, imported: false, background: true };
+      throw new Error("This thread belongs to a background Order Up worker; follow its live card in the originating conversation.");
+    }
     if (found && found.persistence?.provider !== PROVIDER) return openDedicated(found, root);
     if (found && !found.archivedAt) return finish(paseo, found, channel, false, sessionIdOf(found.persistence), event, worker);
     // The owner archived this thread's session; only the owner revives it.
@@ -457,6 +478,9 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
   // Worker navigation may reuse an owned bridge. Ordinary workspace joins
   // and background imports must keep their thread-mode composer semantics.
   const openDedicated = async (found, root) => {
+    if (isOrderUpManagedAgent(found)) {
+      throw new Error("This thread belongs to a background Order Up worker; follow its live card in the originating conversation.");
+    }
     if (found.archivedAt) {
       const handle = found.persistence;
       if (handle?.provider !== found.provider || handle.sessionId !== root || !found.cwd) throw new Error("Worker unavailable");

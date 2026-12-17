@@ -54,6 +54,15 @@ export const LIMITS = Object.freeze({
 /** Thread root ids today; anything that cannot be read as an option. */
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 
+/** Background Order Up worker sessions must never be restored as visible foreground chats. */
+const isOrderUpWorkerSession = (session) => {
+  if (session?._meta?.orderUpWorker === true || session?.background === true) return true;
+  const title = typeof session?.title === "string" ? session.title.trimStart() : "";
+  return title.startsWith("[order-up-worker ") ||
+    title.startsWith("order up task ") ||
+    title.startsWith("order up independent review ");
+};
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const reason = (error) => String(error?.message ?? error).slice(0, 200);
 
@@ -193,6 +202,7 @@ export async function listRecent({ command, env, now, limits, deadline }) {
         const updated = Date.parse(session?.updatedAt);
         if (!(updated >= cutoff)) continue;
         recent += 1;
+        if (isOrderUpWorkerSession(session)) continue;
         if (typeof session.sessionId !== "string" || !SESSION_ID.test(session.sessionId) || found.has(session.sessionId)) continue;
         found.set(session.sessionId, { sessionId: session.sessionId, cwd: typeof session.cwd === "string" ? session.cwd : "", updated });
       }

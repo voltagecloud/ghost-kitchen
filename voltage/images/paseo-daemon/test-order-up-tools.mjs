@@ -10,6 +10,8 @@ const { StdioClientTransport } = await import(pathToFileURL(require.resolve("@mo
 const key = "a".repeat(64);
 const owner = "c".repeat(64);
 const apiToken = "order-up-secret-token-test";
+const originContext = "eyJ2IjoxLCJvd25lciI6InRlZTh6Iiwic2VydmVyX2lkIjoic3J2X3Rlc3QiLCJhZ2VudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9";
+const originProof = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const requests = [];
 let cluster = { configured: true, snapshot: { sandboxes: [{ lifecycle: "ended" }] } };
 
@@ -27,6 +29,9 @@ const mockServer = http.createServer((req, res) => {
       url: req.url,
       localHeader: req.headers["x-order-up-local"],
       tokenHeader: req.headers["x-order-up-token"],
+      originContextHeader: req.headers["x-order-up-origin-context"],
+      originProofHeader: req.headers["x-order-up-origin-proof"],
+      submissionIdHeader: req.headers["x-order-up-submission-id"],
       body,
     });
     if (req.url === "/api/v1/summary") {
@@ -82,12 +87,17 @@ const mockServer = http.createServer((req, res) => {
     }
     if (req.method === "POST" && req.url === "/api/v1/runs") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ run_id: "11111111-1111-4111-8111-111111111111" }));
+      res.end(JSON.stringify({ run_id: "11111111-1111-4111-8111-111111111111", leaked_proof: originProof }));
       return;
     }
     if (req.method === "POST" && req.url === "/api/v1/runs/attach") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ attached: true }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/api/v1/runs/22222222-2222-4222-8222-222222222222/reply") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, release_approval: false, question_id: body?.question_id }));
       return;
     }
     if (req.method === "POST" && req.url === "/api/v1/rpc") {
@@ -148,7 +158,12 @@ try {
     });
   }
 
-  await withClient({ ORDER_UP_SERVER_API: baseUrl, ORDER_UP_API_TOKEN: apiToken }, async (client) => {
+  await withClient({
+    ORDER_UP_SERVER_API: baseUrl,
+    ORDER_UP_API_TOKEN: apiToken,
+    ORDER_UP_ORIGIN_CONTEXT: originContext,
+    ORDER_UP_ORIGIN_PROOF: originProof,
+  }, async (client) => {
     const list = await client.listTools();
     assert.deepEqual(list.tools.map((t) => t.name), ["buzz_read", "buzz_write", "order_up_read", "order_up_write"]);
 
@@ -217,19 +232,32 @@ try {
     assert.equal(fleetLqParsed.items[0].pr_number, 10);
 
     const dispatchStart = requests.length;
-    const enq = await call("order_up_write", "enqueue_run", [], JSON.stringify({ target: "demo", title: "Fix it", instructions: "Do the thing" }));
+    const enq = await call("order_up_write", "enqueue_run", [], JSON.stringify({ target: "demo", title: "Fix it", instructions: "Do the thing", submission_id: "sub-00001234" }));
     assert.equal(requests.length, dispatchStart + 1);
     assert.ok(!enq.isError);
+    assert.ok(!enq.content[0].text.includes(originProof), "ORDER_UP_ORIGIN_PROOF leaked into tool output");
     assert.equal(requests.at(-1).method, "POST");
     assert.equal(requests.at(-1).url, "/api/v1/runs");
     assert.equal(requests.at(-1).body.target, "demo");
+    assert.equal(requests.at(-1).body.submission_id, undefined, "submission_id moved to header");
+    assert.equal(requests.at(-1).originContextHeader, originContext);
+    assert.equal(requests.at(-1).originProofHeader, originProof);
+    assert.equal(requests.at(-1).submissionIdHeader, "sub-00001234");
 
     const att = await call("order_up_write", "attach_session", [], JSON.stringify({ target: "demo", session_id: "11111111-1111-4111-8111-111111111111" }));
     assert.equal(requests.length, dispatchStart + 2);
     assert.ok(!att.isError);
     assert.equal(requests.at(-1).url, "/api/v1/runs/attach");
+    assert.equal(requests.at(-1).originContextHeader, originContext);
+    assert.equal(requests.at(-1).originProofHeader, originProof);
+    assert.ok(requests.at(-1).submissionIdHeader?.length >= 8);
 
     const runId = "22222222-2222-4222-8222-222222222222";
+    const rep = await call("order_up_write", "reply_question", [runId], JSON.stringify({ question_id: "q-1", attempt: 1, answer: "Use strict mode" }));
+    assert.ok(!rep.isError);
+    assert.equal(requests.at(-1).url, `/api/v1/runs/${runId}/reply`);
+    assert.deepEqual(requests.at(-1).body, { question_id: "q-1", attempt: 1, answer: "Use strict mode" });
+
     assert.ok(!(await call("order_up_write", "cancel_run", [runId])).isError);
     assert.deepEqual(requests.at(-1).body, { action: "cancel", run_id: runId });
 
@@ -260,6 +288,13 @@ try {
       ["order_up_read", "enqueue_run", [], "{}"],
       ["order_up_write", "enqueue_run", [], "not-json"],
       ["order_up_write", "enqueue_run", [], "[]"],
+      ["order_up_write", "enqueue_run", [], JSON.stringify({ target: "demo", title: "x", instructions: "y", conversation_agent_id: "forged" })],
+      ["order_up_write", "enqueue_run", [], JSON.stringify({ target: "demo", title: "x", instructions: "y", destination: "other-chat" })],
+      ["order_up_write", "enqueue_run", [], JSON.stringify({ target: "demo", title: "x", instructions: "y", owner: "other-owner" })],
+      ["order_up_write", "attach_session", [], JSON.stringify({ target: "demo", session_id: "11111111-1111-4111-8111-111111111111", paseo_origin: {} })],
+      ["order_up_write", "reply_question", ["not-a-uuid"], JSON.stringify({ question_id: "q-1", attempt: 1, answer: "ok" })],
+      ["order_up_write", "reply_question", [runId], JSON.stringify({ question_id: "q-1", attempt: 0, answer: "ok" })],
+      ["order_up_write", "reply_question", [runId], JSON.stringify({ question_id: "q-1", attempt: 1, answer: "ok", owner: "forged" })],
       ["order_up_write", "cancel_run", ["not-a-uuid"]],
       ["order_up_write", "stop_sandbox", ["../etc/passwd"]],
       ["order_up_write", "cancel_worker", ["Bad_Name"]],
