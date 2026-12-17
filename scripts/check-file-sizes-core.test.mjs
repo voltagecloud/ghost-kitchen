@@ -4,6 +4,7 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -23,15 +24,39 @@ import {
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 
-const fixtureRepos = [];
+const fixtureDirs = [];
 after(() => {
-  for (const repo of fixtureRepos)
-    rmSync(repo, { recursive: true, force: true });
+  for (const dir of fixtureDirs)
+    rmSync(dir, { recursive: true, force: true });
 });
 
+function fixtureDir(prefix) {
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
+  fixtureDirs.push(dir);
+  return dir;
+}
+
+// Isolated runners may inherit a signing policy without access to the
+// developer's key. Sign synthetic history with a disposable identity kept
+// outside the repositories, including their worktrees and file-size checks.
+const keyDir = fixtureDir("file-size-signing-");
+const key = path.join(keyDir, "key");
+const signers = path.join(keyDir, "allowed_signers");
+execFileSync("ssh-keygen", [
+  "-q", "-t", "ed25519", "-N", "", "-C", "test@example.com", "-f", key,
+]);
+writeFileSync(signers, `test@example.com ${readFileSync(`${key}.pub`, "utf8")}`);
+
 function createFixtureRepo(prefix) {
-  const repo = realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
-  fixtureRepos.push(repo);
+  const repo = fixtureDir(prefix);
+  git(repo, "init", "-b", "main");
+  git(repo, "config", "user.name", "Test");
+  git(repo, "config", "user.email", "test@example.com");
+  git(repo, "config", "gpg.format", "ssh");
+  git(repo, "config", "gpg.ssh.program", "ssh-keygen");
+  git(repo, "config", "user.signingkey", key);
+  git(repo, "config", "gpg.ssh.allowedSignersFile", signers);
+  git(repo, "config", "commit.gpgsign", "true");
   return repo;
 }
 
@@ -76,9 +101,6 @@ function createEntrypointFixture({
     );
   }
 
-  git(repo, "init", "-b", "main");
-  git(repo, "config", "user.name", "Test");
-  git(repo, "config", "user.email", "test@example.com");
   git(repo, "add", ".");
   git(repo, "commit", "-m", "base");
   const base = git(repo, "rev-parse", "HEAD");
@@ -110,10 +132,8 @@ function createEntrypointFixture({
 
 test("local base resolution uses the branch merge-base and fails without origin/main", () => {
   const repo = createFixtureRepo("file-size-base-");
-  git(repo, "init", "-b", "main");
-  git(repo, "config", "user.name", "Test");
-  git(repo, "config", "user.email", "test@example.com");
   git(repo, "commit", "--allow-empty", "-m", "base");
+  git(repo, "verify-commit", "HEAD");
   git(repo, "remote", "add", "origin", repo);
   git(repo, "fetch", "origin", "main:refs/remotes/origin/main");
   const base = git(repo, "rev-parse", "HEAD");

@@ -8,7 +8,7 @@ fi
 image=$1
 run=(docker run --rm --network none --read-only --cap-drop ALL
     --security-opt no-new-privileges --pids-limit 128 --cpus 1 --memory 4g
-    --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777,size=3g)
+    --tmpfs '/tmp:rw,exec,nosuid,nodev,mode=1777,size=3g')
 
 if output=$("${run[@]}" "$image" 2>&1) || [[ $output != *'missing ORDER_UP_VERIFY'* ]]; then
     echo "Expected the default entrypoint to reject a missing claim" >&2
@@ -47,6 +47,15 @@ git config --global url.file:///tmp/mirror.insteadOf https://github.com/example/
 cd /tmp/mirror
 git config user.name Fixture
 git config user.email fixture@example.invalid
+# Exercise the same offline Git signing path as the file-size fixtures.
+# The key lives outside the mirror, in this invocation's private tmpfs.
+signing=$(mktemp -d)
+ssh-keygen -q -t ed25519 -N '' -C fixture@example.invalid -f "$signing/key"
+printf 'fixture@example.invalid %s\n' "$(cat "$signing/key.pub")" > "$signing/signers"
+git config gpg.format ssh
+git config user.signingkey "$signing/key"
+git config gpg.ssh.allowedSignersFile "$signing/signers"
+git config commit.gpgsign true
 cat > .order-up.toml <<'TOML'
 version = 2
 [stages.unit]
@@ -76,6 +85,7 @@ grep -qx good candidate.txt
 STAGE
 git add .order-up.toml check.sh
 git commit -qm base
+git verify-commit HEAD
 base=$(git rev-parse HEAD)
 plan=$(order-up-verifier plan --repo /tmp/mirror --target demo --rev "$base" --json)
 for content in good bad; do

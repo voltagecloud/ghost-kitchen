@@ -27,7 +27,7 @@ RUN rustup component add rustfmt clippy && mv "$(rustc --print sysroot)" /opt/ru
 FROM node:22-trixie-slim@sha256:154ba2f4d6fec323d28e4f4bb86bba4677f1223391a1979cf521304e03a98dfa AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash build-essential ca-certificates clang cmake curl ffmpeg git jq just \
-        libssl-dev pkg-config procps protobuf-compiler python3 ruby sqlite3 unzip \
+        libssl-dev openssh-client pkg-config procps protobuf-compiler python3 ruby sqlite3 unzip \
     && rm -rf /var/lib/apt/lists/* \
     && npm install --global --prefix /opt/pnpm --ignore-scripts --no-audit --no-fund pnpm@11.4.0 \
     && groupadd --gid 10001 verifier \
