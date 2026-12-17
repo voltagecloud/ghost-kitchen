@@ -135,10 +135,20 @@ fn make_prompt_context(
             let base = base_prompt_content
                 .map(String::as_str)
                 .unwrap_or(include_str!("base_prompt.md"));
+            // Hosted workers use a shorter base file. Give both paths the key
+            // from this runtime, independent of display name and Git author.
+            let base = format!(
+                "{base}\n\n## Git commits\n\n\
+                 Keep the configured Git author and signing key. Follow the repository's sign-off rules. \
+                 For your own work, pass `--trailer 'Agent-Pubkey: {}'` to `git commit`. \
+                 Keep this trailer when squashing. Never add an agent as a co-author or invent an email address. \
+                 Preserve legitimate human co-authors.",
+                config.keys.public_key().to_hex()
+            );
             Some(if matches!(mode, SessionMode::Task) {
                 format!("{base}\n\n{}", include_str!("session_model_task.md"))
             } else {
-                config.session_policy.append_session_model(base)
+                config.session_policy.append_session_model(&base)
             })
         },
         heartbeat_prompt: config.heartbeat_prompt.clone(),

@@ -221,6 +221,8 @@ fn file_and_stdin_run_one_fresh_equipped_session_without_service() {
                     && standing.contains("## Task Session"),
                 "{standing}"
             );
+            assert!(standing.contains(&format!("--trailer 'Agent-Pubkey: {PUBKEY}'")));
+            assert!(!standing.to_ascii_lowercase().contains("co-authored-by"));
             assert!(prompt["params"].to_string().contains("prepared task"));
             assert!(!prompt["params"].to_string().contains("MUST_NOT_RUN"));
         }
@@ -235,6 +237,28 @@ fn file_and_stdin_run_one_fresh_equipped_session_without_service() {
             );
         }
     }
+}
+
+#[test]
+fn owner_signed_work_uses_the_agent_public_key_even_with_a_custom_base() {
+    let f = Fixture::new();
+    fs::write(f.dir.join("base.md"), "Hosted worker instructions").unwrap();
+    fs::write(f.dir.join("task.json"), f.task().to_string()).unwrap();
+    let mut command = f.command();
+    command
+        .env("BUZZ_GIT_IDENTITY", "user")
+        .env("BUZZ_ACP_DISPLAY_NAME", "Example Builder")
+        .env("BUZZ_ACP_BASE_PROMPT_FILE", f.dir.join("base.md"))
+        .args(["--no-memory", "--task", "task.json"]);
+    terminal(&wait(command.spawn().unwrap()), 0, "completed");
+
+    let wire = f.wire();
+    let session = wire.iter().find(|v| v["method"] == "session/new").unwrap();
+    let params = session["params"].to_string();
+    assert!(params.contains("Hosted worker instructions"));
+    assert!(params.contains(&format!("--trailer 'Agent-Pubkey: {PUBKEY}'")));
+    assert!(!params.contains("users.noreply.github.com"));
+    assert!(!params.contains(KEY));
 }
 
 #[test]
