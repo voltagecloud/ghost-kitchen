@@ -30,7 +30,15 @@ docker run --rm -v "$HERE/check-bwrap.sh:/tmp/check-bwrap.sh:ro" \
     command -v "$binary" >/dev/null
   done
   test -r /etc/buzz-agent/remote-base.md
-  python3 -c "import json; deny = json.load(open(\"/etc/claude-code/managed-settings.json\"))[\"permissions\"][\"deny\"]; assert \"Read(//var/lib/buzz/claude-account/.credentials.json)\" in deny"
+  python3 - <<"PY"
+import json
+from pathlib import Path
+
+settings = json.loads(Path("/etc/claude-code/managed-settings.json").read_text())
+assert "Read(//var/lib/buzz/claude-account/.credentials.json)" in settings["permissions"]["deny"]
+assert settings["attribution"]["commit"] == ""
+assert settings["attribution"]["pr"] == ""
+PY
   test -r /etc/buzz-agent/buzz-reference.md
   test "$(wc -c < /etc/buzz-agent/remote-base.md)" -lt 4096
   test -x /usr/local/libexec/buzz-silverbullet
