@@ -6,6 +6,11 @@ Claude Code's in-process tools run inside the provider process, where
 user-level deny rules that turn them off, so file and shell work goes through
 the MCP server (buzz-dev-mcp, a connector to the tools container). It never
 reads a credential and touches only the provider's private settings file.
+
+When CLAUDE_CONFIG_DIR is a persistent account volume shared across isolated
+and non-isolated sessions, a companion state file tracks the exact rules this
+script added or removed so a later non-isolated launch restores the user's
+original native-tool permissions cleanly.
 """
 import json
 import os
@@ -19,6 +24,7 @@ NATIVE_SHELL_TOOLS = ['Bash', 'BashOutput', 'KillShell']
 # These run git in the provider. Git executes hooks and settings such as
 # core.fsmonitor from the shared workspace, which a tool can write.
 NATIVE_GIT_TOOLS = ['EnterWorktree', 'ExitWorktree']
+STATE_FILENAME = '.buzz-tool-isolation-state.json'
 
 
 def deny_rules(env):
@@ -36,29 +42,89 @@ def settings_path(env):
     return Path(base) / 'settings.json'
 
 
-def apply(env):
-    if not env.get('BUZZ_TOOLS_SOCKET'):
-        return None
-    path = settings_path(env)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        current = json.loads(path.read_text())
-    except (OSError, ValueError):
-        current = {}
-    if not isinstance(current, dict):
-        current = {}
-    permissions = current.get('permissions')
-    permissions = permissions if isinstance(permissions, dict) else {}
-    deny = [r for r in permissions.get('deny', []) if isinstance(r, str)]
-    permissions['deny'] = deny + [r for r in deny_rules(env) if r not in deny]
-    # An explicit allow for a denied tool would be misleading; deny wins anyway.
-    permissions['allow'] = [a for a in permissions.get('allow', [])
-                            if isinstance(a, str) and a.split('(')[0] not in deny_rules(env)]
-    current['permissions'] = permissions
+def state_path(env):
+    return settings_path(env).parent / STATE_FILENAME
+
+
+def _write_private_json(path, payload):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IRUSR | stat.S_IWUSR)
     with os.fdopen(fd, 'w') as handle:
-        json.dump(current, handle, indent=2)
+        json.dump(payload, handle, indent=2)
         handle.write('\n')
+
+
+def _read_json_dict(path):
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def restore(env):
+    """Remove only the deny/allow edits previously injected by tool isolation."""
+    marker = state_path(env)
+    if not marker.exists():
+        return None
+    saved = _read_json_dict(marker)
+    added_deny = [r for r in saved.get('added_deny', []) if isinstance(r, str)]
+    removed_allow = [r for r in saved.get('removed_allow', []) if isinstance(r, str)]
+    path = settings_path(env)
+    if path.exists():
+        current = _read_json_dict(path)
+        permissions = current.get('permissions')
+        if isinstance(permissions, dict):
+            deny = [r for r in permissions.get('deny', []) if isinstance(r, str)]
+            allow = [a for a in permissions.get('allow', []) if isinstance(a, str)]
+            permissions['deny'] = [r for r in deny if r not in added_deny]
+            for entry in removed_allow:
+                if entry not in allow:
+                    allow.append(entry)
+            permissions['allow'] = allow
+            current['permissions'] = permissions
+            _write_private_json(path, current)
+    marker.unlink(missing_ok=True)
+    return path
+
+
+def apply(env):
+    if not env.get('BUZZ_TOOLS_SOCKET'):
+        return restore(env)
+    path = settings_path(env)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    current = _read_json_dict(path)
+    permissions = current.get('permissions')
+    permissions = permissions if isinstance(permissions, dict) else {}
+    rules = deny_rules(env)
+    deny = [r for r in permissions.get('deny', []) if isinstance(r, str)]
+    allow = [a for a in permissions.get('allow', []) if isinstance(a, str)]
+
+    prior = _read_json_dict(state_path(env))
+    added_deny = [r for r in prior.get('added_deny', []) if isinstance(r, str)]
+    removed_allow = [a for a in prior.get('removed_allow', []) if isinstance(a, str)]
+
+    for rule in rules:
+        if rule not in deny:
+            deny.append(rule)
+            if rule not in added_deny:
+                added_deny.append(rule)
+
+    kept_allow = []
+    for entry in allow:
+        if entry.split('(')[0] in rules:
+            if entry not in removed_allow:
+                removed_allow.append(entry)
+        else:
+            kept_allow.append(entry)
+
+    permissions['deny'] = deny
+    permissions['allow'] = kept_allow
+    current['permissions'] = permissions
+    _write_private_json(state_path(env), {
+        'added_deny': added_deny,
+        'removed_allow': removed_allow,
+    })
+    _write_private_json(path, current)
     return path
 
 

@@ -16,6 +16,7 @@ fn developer() -> Developer {
         namespace: "buzz-agent-staging-dev".into(),
         region: "us-west-2".into(),
         deny_only: None,
+        job_controller: None,
         profile_secret_arn: "profile-dev".into(),
     }
 }

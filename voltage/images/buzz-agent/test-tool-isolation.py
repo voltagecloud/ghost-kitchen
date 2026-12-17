@@ -92,6 +92,30 @@ class ToolIsolation(unittest.TestCase):
         self.mod.apply({**self.env, 'CLAUDE_CONFIG_DIR': str(account)})
         self.assertTrue((account / 'settings.json').exists())
 
+    def test_non_isolated_session_restores_persistent_claude_account_settings(self):
+        account = Path(self.dir.name) / 'claude-account'
+        account.mkdir(mode=0o700)
+        settings = account / 'settings.json'
+        settings.write_text(json.dumps({
+            'model': 'sonnet',
+            'permissions': {'deny': ['WebFetch'], 'allow': ['Read(*)', 'Bash(ls)']},
+        }))
+        isolated_env = {'CLAUDE_CONFIG_DIR': str(account), 'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}
+        # Isolated launch adds native tool deny rules and hides matching allow rules.
+        self.mod.apply(isolated_env)
+        self.mod.apply(isolated_env)
+        mid = json.loads(settings.read_text())
+        self.assertIn('Read', mid['permissions']['deny'])
+        self.assertIn('WebFetch', mid['permissions']['deny'])
+        self.assertEqual(mid['permissions']['allow'], [])
+        # Subsequent non-isolated interactive launch restores prior settings without dropping WebFetch.
+        self.mod.apply({'CLAUDE_CONFIG_DIR': str(account)})
+        restored = json.loads(settings.read_text())
+        self.assertEqual(restored['model'], 'sonnet')
+        self.assertEqual(restored['permissions']['deny'], ['WebFetch'])
+        self.assertEqual(restored['permissions']['allow'], ['Read(*)', 'Bash(ls)'])
+        self.assertFalse((account / self.mod.STATE_FILENAME).exists())
+
 
 class CodexSettings(unittest.TestCase):
     def test_codex_config_disables_builtin_tools_only_when_isolated(self):

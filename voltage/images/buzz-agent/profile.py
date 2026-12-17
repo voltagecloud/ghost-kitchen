@@ -219,10 +219,12 @@ def configure_codex_login(login, env):
         'last_refresh': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
     }))
     # Keep public roots as well as the private broker CA: Codex uses this
-    # bundle for its upstream HTTPS connections too.
+    # bundle for its upstream HTTPS connections too. Under tool isolation keep
+    # it inside the provider-private `.codex` mount so tools cannot alter it.
     system_ca = ssl.get_default_verify_paths().cafile
     roots = Path(system_ca).read_text() if system_ca else ''
-    certificate_file = DIRECTORY / 'codex-ca.pem'
+    ca_dir = directory if os.environ.get('BUZZ_TOOLS_SOCKET') else DIRECTORY
+    certificate_file = ca_dir / 'codex-ca.pem'
     write_file(certificate_file, roots + '\n' + login['ca_certificate'])
     env.update(CODEX_HOME=str(directory), CODEX_CONFIG='{"cli_auth_credentials_store":"file"}',
                CODEX_REFRESH_TOKEN_URL_OVERRIDE=login['url'], CODEX_CA_CERTIFICATE=str(certificate_file))

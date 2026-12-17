@@ -66,6 +66,9 @@ pub enum Op {
     AgentConfig,
     /// List, connect, revoke, or assign work accounts as the direct owner.
     WorkAccounts,
+    /// Bind a controller-signed scoped job grant and private journal PVC to one
+    /// bound thread launch. Signed by the developer's configured job controller key.
+    JobBind,
 }
 
 impl Op {
@@ -81,6 +84,7 @@ impl Op {
             Op::Admit => "admit",
             Op::AgentConfig => "agentconfig",
             Op::WorkAccounts => "workaccounts",
+            Op::JobBind => "jobbind",
         }
     }
 
@@ -95,6 +99,7 @@ impl Op {
             Op::Admit,
             Op::AgentConfig,
             Op::WorkAccounts,
+            Op::JobBind,
         ]
         .into_iter()
         .find(|op| op.as_str() == value)

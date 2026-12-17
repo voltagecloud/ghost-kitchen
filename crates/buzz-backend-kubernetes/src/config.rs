@@ -428,15 +428,9 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
             || claude_account.is_some()
             || gemini_account.is_some()
             || pod_options.enable_subagents
-            || pod_options.tool_isolation
         {
             return Err("invalid Codex account launch configuration".into());
         }
-    }
-    if pod_options.tool_isolation && gemini_account.is_some() {
-        return Err(
-            "provider_config.pod_options.tool_isolation does not cover Gemini routed logins".into(),
-        );
     }
 
     Ok(ProviderConfig {
