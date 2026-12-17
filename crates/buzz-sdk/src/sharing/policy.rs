@@ -146,7 +146,10 @@ where
     if profile_owner(&target, now).ok() != Some(owner) {
         return Err(Error::Denied("agent ownership changed"));
     }
-    let target_grant = if requester != owner {
+    let claimed = task::origin(event).map_err(|_| Error::Denied("invalid task ancestry"))?;
+    // Direct requests can be checked immediately. For handoffs we also need
+    // the verified sender's owner and the principal behind the signed root.
+    let direct_grant = if claimed.is_none() && requester != owner {
         Some(grant(&mut query, owner, agent, &scope, event, now).await?)
     } else {
         None
@@ -172,7 +175,6 @@ where
     let requester_owner = automated
         .then(|| profile_owner(&requester_profile, now).ok())
         .flatten();
-    let claimed = task::origin(event).map_err(|_| Error::Denied("invalid task ancestry"))?;
     let origin = if automated {
         claimed.ok_or(Error::Denied(
             "this agent used an ordinary @mention. To assign work, use \
@@ -225,6 +227,13 @@ where
     }
     require_posting_role(&roster, human_key)?;
     workspace_human(&humans, human_key)?;
+    // A sibling can carry its owner's request without sharing. Never promote
+    // the sender to owner or let a teammate inherit that exception.
+    let target_grant = if automated && (requester_owner != Some(owner) || human_key != owner) {
+        Some(grant(&mut query, owner, agent, &scope, event, now).await?)
+    } else {
+        direct_grant
+    };
     // The person behind the work must be on the target agent's allowlist, so a
     // listed agent cannot relay for someone the owner left out.
     if let Some(target_grant) = &target_grant {

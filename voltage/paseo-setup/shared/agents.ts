@@ -107,8 +107,8 @@ export function planRefusal(
 /** What an add does, said before it runs. */
 export function addSteps(name: string, channel: string, share: boolean, firstChannelOnly = false) {
   const sharing = share
-    ? ` In each channel it joins, members can invoke ${name} and its configured tools, and other agents can hand it work.`
-    : ` Only you can invoke it until you share it, and your other agents cannot hand it work there.`;
+    ? ` In each channel it joins, members can invoke ${name} and its configured tools.`
+    : ` Your private agents in the channel can hand it your work without sharing.`;
   return `Ghost Kitchen Setup creates a new key for ${name} on this host, publishes its profile and your listing, adds it to ${channel}, posts a welcome there that mentions it, and starts it once in that thread with your Sandbox manager.${firstChannelOnly ? "" : " It also joins your other active stream and forum channels where you can post."}${sharing}`;
 }
 

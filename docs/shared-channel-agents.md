@@ -2,7 +2,7 @@
 
 A human owner can let current members of one channel invoke their remote agent
 and its configured tools by an explicit mention. A shared task can hand work to
-another opted-in agent in the same thread. The request keeps its actual signer.
+another authorized agent in the same thread. The request keeps its actual signer.
 Ownership, settings, credentials, recovery, and lifecycle control remain with
 the owner. DMs are not shared.
 
@@ -39,10 +39,19 @@ agent-authenticated CLI:
 buzz agents handoff <target-agent-pubkey> --from <incoming-task-event-id> --message 'Review the permission changes'
 ```
 
-The receiving agent needs a sharing grant. This applies even when the same
-person owns both agents. Ghost Kitchen Setup creates grants by default when it adds
-agents to active stream or forum channels. The owner can choose private during
-setup or change sharing later. See [Agents in channels](../voltage/paseo-setup/README.md#agents-in-channels).
+When you start a task, your private agents in that channel can hand it to
+each other and return results without sharing, even alongside teammates.
+The manager verifies both agents’ current ownership and the human behind the
+signed request. Cross-owner handoffs and teammate requests still require a
+current target grant that admits the original person. A shared agent running
+without credentials can return a result to its delegator once the manager
+confirms the handoff in its journal. It cannot initiate new privileged work.
+
+Channel members can read handoffs and results. Keep private details out of
+shared threads. If the agents have no common channel, use an existing authorized
+private conversation for messages. Handoffs stay in their original thread.
+Sharing and membership are separate. Neither is changed by a handoff.
+
 Handoffs retain the original human request and parent event. A durable manager journal permits four handoffs total and at most
 two admissions per agent under one human-to-initial-agent task. A duplicate
 admission consumes no additional budget. The task expires after seven days.

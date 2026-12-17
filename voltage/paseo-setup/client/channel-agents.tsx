@@ -443,7 +443,7 @@ export function ChannelAgentsView({
           return (
             <SettingsAction
               key={`share-all-${channel_id}`}
-              label={`Private in ${name}: ${agents.map((agent) => agentLabel(data!, agent)).join(", ")}. Your other agents cannot hand ${agents.length === 1 ? "it" : "them"} work.`}
+              label={`Private in ${name}: ${agents.map((agent) => agentLabel(data!, agent)).join(", ")}. Your private agents here can hand off your work without sharing.`}
               hint={queued
                 ? "Sharing them is pending below. Apply changes to share them."
                 : `Review the pending changes and choose Apply changes to share these agents. ${sharedMeaning}`}

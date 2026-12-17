@@ -106,11 +106,11 @@ export function archivedAgents(snapshot: ChannelAgentsSnapshot) {
   return snapshot.excluded_agents.filter(({ reason }) => reason === "archived");
 }
 
-/** What private means, in full: the owner's other agents cannot hand it work either. */
-export const privateMeaning = "Private: only you can invoke it, and your other agents cannot hand it work there.";
+/** Sharing controls teammate access. */
+export const privateMeaning = "Private: only you can invoke it directly. Your private agents here can hand it your work.";
 
 /** What shared means where teammates are. */
-export const sharedMeaning = "Shared: the channel's members can invoke it and its configured tools, and your other agents can hand it work.";
+export const sharedMeaning = "Shared: the channel's members can invoke it and its configured tools.";
 
 /**
  * Private agents in the selected channel and in solo channels. Unknown

@@ -530,7 +530,7 @@ test("the add form reviews before applying, refuses duplicates, and a saved add 
   render(h).action("Review").props.onPress();
   ui = render(h);
   assert.match(ui.text, /Review: add dev-helper/);
-  assert.match(ui.text, /adds it to #team, posts a welcome there that mentions it, and starts it once in that thread with your Sandbox manager\. It also joins your other active stream and forum channels where you can post\. In each channel it joins, members can invoke dev-helper and its configured tools, and other agents can hand it work\./);
+  assert.match(ui.text, /adds it to #team, posts a welcome there that mentions it, and starts it once in that thread with your Sandbox manager\. It also joins your other active stream and forum channels where you can post\. In each channel it joins, members can invoke dev-helper and its configured tools\./);
   assert.match(ui.text, /Role: Blank role, with your own instructions\. Harness: Claude\. Instructions: Help with docs\./);
   assert.match(ui.text, /within about two minutes/);
   await ui.action("Add dev-helper").props.onPress();

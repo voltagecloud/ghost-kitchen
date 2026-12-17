@@ -637,7 +637,7 @@ test("a solo channel with private agents offers one action that queues sharing t
   assert.equal(h.state().channel, OPS, "the notice works from any selected channel");
   let shown = render(h);
   const notice = shown.action("Share all in #team");
-  assert.equal(notice.props.label, "Private in #team: Ada, Cy. Your other agents cannot hand them work.");
+  assert.equal(notice.props.label, "Private in #team: Ada, Cy. Your private agents here can hand off your work without sharing.");
   assert.match(notice.props.hint, /choose Apply changes/);
   notice.props.onPress();
   assert.equal(h.count("apply"), 0, "Share all only queues changes");

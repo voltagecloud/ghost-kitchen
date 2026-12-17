@@ -73,7 +73,7 @@ test("the step waits for your first workspace, then offers each channel you shar
   const shown = render({ channels, workspaces: [workspace(MINE)], disabled: false, onSetUp: (...args) => requests.push(args) });
   assert.match(shown.text, /^Set up your team channel/);
   assert.match(shown.text, /You have a workspace\. Next, add one for a channel you share with teammates/);
-  assert.match(shown.text, /Agents you add there start private: only you can invoke them, and your other agents cannot hand them work there\. Turn on Share the agents you add, or share one later in Agents in channels, and your teammates in that channel can invoke it and its configured tools\./);
+  assert.match(shown.text, /Agents you add there start private: your private agents here can hand off your work without sharing\. Turn on Share the agents you add, or share one later in Agents in channels, and your teammates in that channel can invoke it and its configured tools\./);
   assert.deepEqual(shown.actions.map(({ props }) => props.actionLabel), ["Set up #engineering", "Set up #ops"]);
   assert.equal(shown.actions[0].props.label, "#engineering: you and 3 other people, and no workspace of yours yet");
   assert.equal(shown.actions[1].props.label, "#ops: you and 1 other person, and no workspace of yours yet");
