@@ -20,9 +20,10 @@ const host = {
   "react-native": 'export const Pressable = "Pressable", Text = "Text", TextInput = "TextInput", View = "View", ScrollView = "ScrollView";'
     + 'export const StyleSheet = { create: (styles) => styles }, Linking = {};'
     + 'export const Platform = { OS: "web", select: (options) => options.web ?? options.default };',
-  "@getpaseo/plugin/client": `export const ${["openExternalUrl", "useComposer", "useComposers", "usePaseo"]
+  "@getpaseo/plugin/client": `export const ${["openExternalUrl", "useComposer", "useComposers"]
     .map((name) => `${name} = () => { throw new Error("Unexpected call to ${name}"); }`).join(", ")};
     export const useAgent = (id, select) => select(globalThis.taskAgent);
+    export const usePaseo = () => globalThis.paseoHost;
     // The host's live sessions and workspaces, as a test sets them in globalThis.paseoHost.
     export const useAgents = (query) => (globalThis.paseoHost?.agents ?? []).filter((agent) => !query.hosts || query.hosts.includes(agent.hostId ?? "host"))
       .filter((agent) => query.where(agent)).reduce((groups, agent) => {
@@ -70,12 +71,13 @@ const start = () => () => {};
  * RPCs (by default it rejects).
  */
 function fixture({ rpc = async (name) => { throw new Error(`Unexpected RPC ${name}`); } } = {}) {
-  const screens = new Map(), sidebar = new Map(), badges = new Map(), views = new Map(), subscriptions = new Map();
+  const renderers = new Map(), screens = new Map(), sidebar = new Map(), badges = new Map(), views = new Map(), subscriptions = new Map();
   const newWorkspaceItems = new Map(), panels = new Map();
   const opened = [];
   const register = (items) => (entry) => { items.set(entry.id, entry); return () => items.delete(entry.id); };
   const cleanup = contribute({
     addScreen: register(screens),
+    addTimelineRenderer(entry) { renderers.set(entry.kind, entry); return () => renderers.delete(entry.kind); },
     addSidebarHeaderItem: register(sidebar),
     addWorkspaceRowBadgeItem: register(badges),
     addSidebarView: register(views),
@@ -91,7 +93,7 @@ function fixture({ rpc = async (name) => { throw new Error(`Unexpected RPC ${nam
       return () => subscriptions.delete(contract.name);
     },
   });
-  return { screens, sidebar, badges, views, panels, newWorkspaceItems, opened, publish: (name, event) => act(() => subscriptions.get(name)(event)), cleanup };
+  return { renderers, screens, sidebar, badges, views, panels, newWorkspaceItems, opened, publish: (name, event) => act(() => subscriptions.get(name)(event)), cleanup };
 }
 
 const hex = (n) => n.toString(16).padStart(64, "0");
@@ -637,4 +639,259 @@ test("registered footer retains an uncertain save across activity loss only for 
     if (ui) await act(async () => ui.unmount());
     delete globalThis.taskAgent;
   }
+});
+
+test("an assistant action opens an existing relay thread only on demand, with private retry errors", async (t) => {
+  const entry = join(dir, "tool.cjs");
+  await build({ entryPoints: [join(import.meta.dirname, "channels/server/worker-chat.ts")],
+    outfile: entry, bundle: true, platform: "node", nodePaths: [join(prefix, "node_modules")] });
+  let hook;
+  load(entry).registerWorkerChat({ addHook(name, fn) { assert.equal(name, "agent.open.before"); hook = fn; } }, async (parent, launch) => parent === "parent" && launch === hex(7) ? route : null);
+  const request = { provider: "codex", purpose: "interactive", tools: [] };
+  assert.equal(await hook({ request: { ...request, purpose: "history" } }), undefined);
+  assert.equal(await hook({ request: { ...request, provider: "buzz-threads" } }), undefined);
+  const [tool] = (await hook({ request })).tools;
+  assert.equal(tool.name, "show_worker_chat");
+  const route = { channel: id(3), root: hex(42) };
+  const data = tool.input.parse({ ...route, title: "Download work" });
+  assert.throws(() => tool.input.parse({ ...data, title: route.root }));
+  assert.throws(() => tool.input.parse({ ...data, root: "bad" }));
+  let item;
+  const context = { agent: { id: "parent" }, paseo: { agents: { ref(parent) {
+    assert.equal(parent, "parent");
+    return { timeline: { append(row) { item = row; } } };
+  } } } };
+  await tool.execute(data, context);
+  assert.deepEqual(item.data, data);
+  assert.equal((await tool.execute({ launch: hex(7), title: data.title }, { ...context, agent: { id: "other" } })).isError, true);
+  item = null;
+  await tool.execute({ launch: hex(7), title: data.title }, context);
+  assert.deepEqual(item.data, data);
+  let denied = true;
+  const app = fixture({ rpc: async (name, input) => {
+    assert.equal(name, "thread.open");
+    assert.deepEqual(input, { ...route, worker: true });
+    if (denied) throw new Error("denied " + route.channel);
+    return { agentId: "thread-session", imported: false };
+  } });
+  const renderer = app.renderers.get(item.kind);
+  renderer.schema.parse(item.data);
+  let card, screen;
+  const opened = [];
+  const navigation = { openAgent: ({ agentId }) => opened.push(agentId) };
+  t.after(async () => { await act(() => { card?.unmount(); screen?.unmount(); }); app.cleanup(); });
+  await act(() => { card = create(React.createElement(renderer.Component, { item, theme })); });
+  assert.deepEqual(app.opened, []);
+  const button = card.root.findByType("Pressable");
+  assert.equal(button.props.href, undefined);
+  assert.equal(button.props.accessibilityLabel, "Open worker chat");
+  await act(() => button.props.onPress());
+  await act(() => { screen = create(inboxFor(app.screens.get("inbox").Component, { navigation })); });
+  assert.deepEqual(opened, []);
+  assert.match(alerts(screen)[0], /workspace access/);
+  assert.ok(!rendered(screen).includes(route.channel));
+  denied = false;
+  await act(() => screen.root.findByProps({ accessibilityLabel: "Try again to open Download work" }).props.onPress());
+  await act(() => button.props.onPress());
+  assert.deepEqual(opened, ["thread-session", "thread-session"]);
+});
+
+test("a verified child opens in Paseo even before the bridge records its thread", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const entry = join(dir, "navigation.cjs");
+  await build({ entryPoints: [join(import.meta.dirname, "channels/server/worker-chat.ts")],
+    outfile: entry, bundle: true, platform: "node", nodePaths: [join(prefix, "node_modules")] });
+  const handlers = new Map(), checked = [];
+  const owner = hex(1);
+  const command = ["buzz", "acp-bridge", "--agent", hex(2), "--owner", owner];
+  let role = null;
+  const lifetime = new AbortController();
+  let joins = 0, onLookup, confirmed = false;
+  load(entry).registerChatNavigation({
+    handle(contract, run) { handlers.set(contract.name, run); },
+  }, owner, async (channel) => {
+    checked.push(channel);
+    return channel === id(1) ? "member" : role;
+  }, async () => { joins++; return { agentId: "child", imported: false }; },
+  async () => { onLookup?.(); return { builder: { extends: "acp", command } }; }, lifetime.signal,
+  async () => (child, url, prompt) => confirmed && child === "child" && url === link(id(3), hex(42)) && prompt === hex(88));
+  const invoke = (name, input) => handlers.get(name)(input, { paseo: globalThis.paseoHost });
+  const app = fixture({ rpc: invoke });
+  const child = { id: "child", provider: "builder", labels: { "paseo.parent-agent-id": "parent" }, metadata: {} };
+  const worker = { childId: child.id, parentId: "parent" };
+  await assert.rejects(invoke("thread.open", { worker: true, channel: id(3), root: hex(42) }), /access/);
+  assert.equal(joins, 0, "owner absent stops the RPC before thread lookup or import");
+  const noop = () => () => {};
+  globalThis.paseoHost = { agents: { ref: () => ({ subscribe: noop, refresh: async () => ({ agent: child }), timeline: {
+    subscribe: noop, refetch: async () => ({ agent: child, entries: [] }),
+  } }) } };
+  const opened = [];
+  let card, screen;
+  t.after(async () => {
+    await act(() => { card?.unmount(); screen?.unmount(); });
+    app.cleanup();
+    delete globalThis.paseoHost;
+  });
+  const item = { data: { childId: "child", label: "Builder", title: "Downloads" } };
+  await act(() => { card = create(React.createElement(app.renderers.get("buzz-handoff").Component,
+    { agentId: "parent", theme, item })); });
+  await act(async () => { t.mock.timers.tick(1200); });
+  await act(() => card.root.findByProps({ accessibilityLabel: "Open worker chat" }).props.onPress());
+  const navigation = { openAgent: ({ agentId }) => opened.push(agentId) };
+  await act(() => { screen = create(inboxFor(app.screens.get("inbox").Component, { navigation })); });
+  assert.deepEqual(opened, ["child"]);
+  assert.deepEqual(app.opened, [{ screen: { screenId: "inbox" } }, { rpc: "worker.open", input: worker }]);
+  onLookup = () => { child.metadata["buzz-channels.thread"] = link(id(3), hex(42)); };
+  await assert.rejects(invoke("worker.open", worker), /access/);
+  assert.equal(checked.at(-1), id(3), "a first binding during provider lookup requires a new roster check");
+  onLookup = undefined;
+  delete child.metadata["buzz-channels.thread"];
+  command.push("--channel", id(3));
+  await assert.rejects(invoke("worker.open", worker), /access/);
+  assert.equal(checked.at(-1), id(3), "fixed provider channel checked even before a root");
+  command.splice(-2);
+  child.labels["paseo.parent-agent-id"] = "other";
+  await act(() => card.root.findByProps({ accessibilityLabel: "Open worker chat" }).props.onPress());
+  assert.deepEqual(opened, ["child"]);
+  assert.match(alerts(screen)[0], /try again/);
+  child.labels["paseo.parent-agent-id"] = "parent";
+  child.metadata["buzz-channels.channel"] = id(1);
+  child.metadata["buzz-channels.thread"] = link(id(3), hex(42));
+  const stale = { ...worker, expected: { channel: id(1), root: hex(10) } };
+  await assert.rejects(invoke("worker.open", stale), /access/);
+  assert.equal(checked.at(-1), id(3), "fresh record wins over stale hint and cached card");
+  const retry = () => act(() => screen.root.findByProps({ accessibilityLabel: "Try again to open Downloads" }).props.onPress());
+  await retry();
+  assert.deepEqual(opened, ["child"]);
+  assert.equal(checked.at(-1), id(3));
+  role = "guest";
+  await assert.rejects(invoke("worker.open", stale), /changed/);
+  await retry();
+  await assert.rejects(invoke("thread.open", { worker: true, channel: id(1), root: hex(10) }), /changed/);
+  assert.equal((await invoke("thread.open", { worker: true, channel: id(3), root: hex(42) })).agentId, "child");
+  // A confirmed startup failure can outlast the bridge's last link write.
+  const originalRef = globalThis.paseoHost.agents.ref;
+  delete child.metadata["buzz-channels.thread"];
+  globalThis.paseoHost.agents.ref = () => ({ timeline: { refetch: async () => ({ agent: child, entries: [{
+    turnId: "failed", item: { type: "tool_call", status: "completed", metadata: { title: "Buzz prompt signed" },
+      callId: `buzz-thread:signed:${id(3)}:${hex(42)}:${hex(88)}` },
+  }] }) } });
+  const original = { worker: true, channel: id(3), root: hex(42) };
+  await assert.rejects(invoke("thread.open", original), /unavailable/);
+  confirmed = true;
+  role = null;
+  await assert.rejects(invoke("thread.open", original), /access/);
+  role = "guest";
+  assert.equal((await invoke("thread.open", original)).agentId, "child");
+  assert.equal((await invoke("worker.open", worker)).agentId, "child");
+  confirmed = false;
+  globalThis.paseoHost.agents.ref = originalRef;
+  child.metadata["buzz-channels.thread"] = link(id(3), hex(42));
+  // /fresh has switched the live turn, but the recorder still points to A.
+  const next = { channel: id(1), root: hex(10) };
+  const old = { channel: id(3), root: hex(42) };
+  const row = { turnId: "fresh", item: { type: "tool_call", status: "completed",
+    metadata: { title: "Buzz thread" }, callId: `buzz-thread:${next.root}`,
+    detail: { type: "unknown", output: { url: link(next.channel, next.root) } } } };
+  child.activeTurn = { turnId: "fresh" };
+  let epoch = "one", reads = 0, endless = false;
+  const activity = Array.from({ length: 50 }, () => ({ turnId: "fresh", item: { type: "activity" } }));
+  globalThis.paseoHost.agents.ref = () => ({ timeline: { async refetch({ direction, cursor, limit }) {
+    reads++;
+    const end = direction === "tail" ? 51 : cursor.seq;
+    const start = end - limit;
+    return { agent: child, epoch: direction === "tail" ? "one" : epoch,
+      entries: endless ? activity : [row, ...activity].slice(Math.max(0, start), end),
+      startCursor: { seq: start }, hasOlder: endless || start > 0 };
+  } } });
+  const direct = (route) => invoke("thread.open", { worker: true, ...route });
+  const before = checked.length;
+  const batch = await Promise.all(Array.from({ length: 24 }, () => direct(next)));
+  assert.ok(batch.every((result) => result.agentId === "child"));
+  assert.equal(checked.length, before + 1, "concurrent opens share a roster read");
+  await Promise.all(Array.from({ length: 24 }, () => invoke("worker.open", { ...worker, expected: next })));
+  assert.equal(checked.length, before + 2, "concurrent child opens also share one roster read");
+  const burst = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => direct({ channel: id(1), root: hex(i + 100) })));
+  assert.equal(burst.filter((x) => x.status === "rejected" && /busy/.test(x.reason.message)).length, 8);
+  assert.equal(checked.length, before + 6, "overflow is rejected before starting any roster process");
+  await assert.rejects(direct(old), /changed/);
+  for (let n = 0; n < 2; n++) {
+    assert.equal((await invoke("worker.open", { ...worker, expected: next })).agentId, "child");
+    assert.equal((await direct(next)).agentId, "child");
+  }
+  epoch = "reset";
+  await assert.rejects(direct(old), /unavailable/);
+  epoch = "one";
+  endless = true;
+  reads = 0;
+  await assert.rejects(direct(old), /unavailable/);
+  assert.ok(reads <= 8);
+  endless = false;
+  child.activeTurn = { turnId: "follow" };
+  activity[0] = { turnId: "follow", item: { type: "user_message", text: "Any progress?" } };
+  // A plain retry after a failed /fresh cannot confirm the previous root.
+  await assert.rejects(direct(next), /unavailable/);
+  child.provider = "buzz-threads";
+  assert.equal((await direct(next)).agentId, "child", "thread-mode follow-up uses the confirmed link");
+  activity[0].item.text = "/fresh retry";
+  await assert.rejects(direct(next), /unavailable/);
+  activity[0].item.text = "Any progress?";
+  child.provider = "builder";
+  const signed = (route) => ({ turnId: "follow", item: { type: "tool_call", status: "completed",
+    metadata: { title: "Buzz prompt signed" }, callId: `buzz-thread:signed:${route.channel}:${route.root}:${hex(88)}` } });
+  activity[1] = signed(next);
+  assert.equal((await direct(next)).agentId, "child");
+  activity[0].item.text = "/fresh ordinary reply";
+  child.metadata["buzz-channels.thread"] = link(old.channel, old.root);
+  assert.equal((await direct(next)).agentId, "child");
+  activity[0].item.text = "Any progress?";
+  activity[1] = signed(old);
+  await assert.rejects(direct(next), /unavailable/);
+  child.activeTurn = null;
+  await assert.rejects(direct(next), /unavailable/);
+  activity[1] = { turnId: "failed", item: { type: "user_message", text: "/fresh restart" } };
+  await assert.rejects(direct(next), /unavailable/);
+  activity[1] = { turnId: "follow", item: { type: "activity" } };
+  child.metadata["buzz-channels.thread"] = link(next.channel, next.root);
+  await assert.rejects(direct(old), /changed/);
+  assert.equal((await direct(next)).agentId, "child");
+  globalThis.paseoHost.agents.ref = () => ({ timeline: { refetch: async () => ({ agent: child, entries: [] }) } });
+  delete child.metadata["buzz-channels.thread"];
+  child.persistence = { provider: "builder", sessionId: id(2) };
+  await assert.rejects(invoke("thread.open", { worker: true, channel: id(1), root: hex(10) }), /changed/);
+  child.activeTurn = { turnId: "follow" };
+  const refetch = async () => ({ agent: child, entries: [signed(next)] });
+  globalThis.paseoHost.agents.ref = () => ({ subscribe: noop, timeline: { subscribe: noop, refetch } });
+  assert.equal((await invoke("worker.open", worker)).agentId, "child");
+  assert.equal(checked.at(-1), next.channel);
+  await assert.rejects(direct(next), /changed/);
+  child.activeTurn = null;
+  child.metadata["buzz-channels.thread"] = link(old.channel, old.root);
+  globalThis.paseoHost.agents.ref = () => ({ subscribe: noop, timeline: { subscribe: noop, refetch: async () => ({ agent: child, entries: [] }) } });
+  await act(() => card.unmount());
+  await act(() => { card = create(React.createElement(app.renderers.get("buzz-handoff").Component,
+    { agentId: "parent", theme, item })); });
+  await act(async () => { t.mock.timers.tick(1200); });
+  child.metadata["buzz-channels.thread"] = link(next.channel, next.root);
+  await act(() => card.root.findByProps({ accessibilityLabel: "Open worker chat" }).props.onPress());
+  assert.deepEqual(opened, ["child", "child"]);
+  await act(() => screen.root.findByProps({ accessibilityLabel: "Open current worker chat for Downloads" }).props.onPress());
+  assert.deepEqual(opened, ["child", "child", "child"]);
+  assert.equal(checked.at(-1), next.channel);
+
+  // Both RPCs release slots even when the daemon never replies.
+  let started;
+  globalThis.paseoHost.agents.ref = () => ({ timeline: { refetch: () => new Promise(() => started()) } });
+  for (const open of [() => direct(next), () => invoke("worker.open", worker)]) {
+    const ready = new Promise((resolve) => { started = resolve; });
+    const stalled = open();
+    await ready;
+    t.mock.timers.tick(10_001);
+    await assert.rejects(stalled, /incomplete/);
+  }
+  const ready = new Promise((resolve) => { started = resolve; });
+  const stalled = invoke("worker.open", worker);
+  await ready;
+  lifetime.abort();
+  await assert.rejects(stalled, /plugin is stopping/);
 });

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { run, summarize } from "./channels/server/activity.mjs";
+import { enqueueBinding } from "./channels/server/handoffs.mjs";
 import { createThreads } from "./channels/server/threads.mjs";
-import { THREAD_KEY } from "./channels/shared/handoffs.mjs";
+import { THREAD_KEY, WAITING_KEY, summarizeHandoff } from "./channels/shared/handoffs.mjs";
 import {
   CHANNEL_KEY, PROVIDER, channelOf, completeMention, extractMentions, mentionOptions, mentionSuggestions, mentionText,
   insertableMembers, profileName, resolveMentions, stripCodeRegions, typedMention,
@@ -374,7 +375,7 @@ await test("registered composers complete mentions and read channel rosters only
 // --- thread.open with a fixture buzz CLI and a fake paseo.agents ---
 
 const home = "/home/paseo";
-function fixture() {
+function fixture(providers) {
   const state = {
     calls: [], imports: [], metadata: [], agents: [], nextId: 1,
     workspaces: [{ slug: "payments", directory: "payments", channel, name: "payments" }],
@@ -422,6 +423,7 @@ function fixture() {
       },
       ref(id) {
         return {
+          timeline: { refetch: async () => ({ agent: state.agents.find((a) => a.id === id), entries: [] }) },
           async setMetadata(patch) {
             if (state.metadataFails) throw new Error("metadata store unavailable");
             state.metadata.push({ id, patch });
@@ -431,7 +433,7 @@ function fixture() {
       },
     },
   };
-  state.threads = createThreads({ owner, exec: state.exec, home });
+  state.threads = createThreads({ owner, exec: state.exec, home, providers });
   return state;
 }
 
@@ -445,6 +447,208 @@ function fixture() {
   assert.deepEqual(await f.threads.open({ channel: channel.toUpperCase(), root }, f.paseo), { agentId: "agent-1", imported: false });
   assert.equal(f.imports.length, 1, "a thread with a session is not imported twice");
   assert.equal(f.metadata.length, 1, "a recorded channel is not written again");
+}
+
+{
+  const f = fixture();
+  const agent = { id: "switching", provider: PROVIDER, cwd: home, activeTurn: { turnId: "fresh" },
+    metadata: { [THREAD_KEY]: threadUrl }, persistence: { provider: PROVIDER, sessionId: hex(93) } };
+  f.agents.push(agent);
+  f.paseo.agents.ref = () => ({ timeline: { refetch: async () => ({ agent,
+    entries: [{ turnId: "fresh", item: { type: "user_message", text: "/fresh switch" } }] }) } });
+  await assert.rejects(f.threads.open({ channel, root }, f.paseo), /unavailable/);
+  assert.deepEqual(f.imports, []);
+}
+
+{
+  // The persisted handle still names A after /fresh moved to B.
+  for (const metadata of [{}, { [THREAD_KEY]: threadUrl }]) {
+    const f = fixture();
+    const agent = { id: "moved", provider: PROVIDER, activeTurn: { turnId: "switch" },
+      metadata, persistence: { provider: PROVIDER, sessionId: root } };
+    f.agents.push(agent);
+    const entries = [{ turnId: "switch", item: { type: "tool_call", status: "completed",
+      metadata: { title: "Buzz thread" }, callId: `buzz-thread:${hex(91)}`,
+      detail: { type: "unknown", output: { url: threadUrl.replace(root, hex(91)) } } } }];
+    f.paseo.agents.ref = () => ({ timeline: { refetch: async () => ({ agent, entries }) } });
+    await assert.rejects(f.threads.open({ channel, root }, f.paseo), /moved/);
+    assert.deepEqual(f.imports, []);
+  }
+}
+
+{
+  // The relay can expose the root before a dedicated bridge gets its
+  // acknowledgement. Wait for its link instead of importing a duplicate.
+  const provider = { extends: "acp", command: ["buzz", "acp-bridge", "--agent", alice, "--owner", owner] };
+  const f = fixture(async () => ({ builder: provider }));
+  const agent = { id: "pending", provider: "builder", activeTurn: { turnId: "first" },
+    metadata: {}, persistence: { provider: "builder", sessionId: alias } };
+  f.agents.push(agent);
+  const entries = [{ turnId: "first", item: { type: "tool_call", status: "completed",
+    metadata: { title: "Buzz prompt signed" }, callId: `buzz-thread:signed:${channel}:${root}:${hex(88)}` } }];
+  const ref = f.paseo.agents.ref;
+  f.paseo.agents.ref = (id) => id === agent.id ? { timeline: { refetch: async () => ({ agent, entries }) } } : ref(id);
+  const open = () => f.threads.open({ channel, root, worker: true }, f.paseo);
+  await assert.rejects(open(), /unavailable/);
+  entries.push({ turnId: "first", item: { type: "tool_call", status: "completed", metadata: { title: "Buzz thread" },
+    callId: `buzz-thread:${root}`, detail: { type: "unknown", output: { url: threadUrl } } } });
+  assert.equal((await open()).agentId, agent.id);
+  // The acknowledgement arrives during the final confirmation. The
+  // snapshot is stale but its pending root still prevents an import.
+  let reads = 0;
+  f.paseo.agents.ref = (id) => id === agent.id ? { timeline: { refetch: async () => {
+    reads++;
+    const rows = reads === 1 ? [{ item: { type: "activity" } }] : [entries[reads === 2 ? 0 : 1]];
+    return { agent, entries: rows, epoch: "one", hasOlder: reads === 1, startCursor: { seq: 1 }, endCursor: { seq: reads } };
+  } } } : ref(id);
+  await assert.rejects(open(), /unavailable/);
+  assert.equal(reads, 3);
+  reads = 0;
+  f.paseo.agents.ref = (id) => id === agent.id ? { timeline: { refetch: async () => {
+    reads++;
+    const rows = reads === 3 ? [{ ...entries[0], seqEnd: 3 }] : [{ item: { type: "activity" } }];
+    return { agent, entries: rows, epoch: "one", hasOlder: reads === 1, startCursor: { seq: 1 }, endCursor: { seq: reads } };
+  } } } : ref(id);
+  await assert.rejects(open(), /unavailable/, "the first signature can arrive in the confirmation read");
+  assert.equal(reads, 3);
+  assert.deepEqual(f.imports, []);
+}
+
+{
+  const f = fixture();
+  for (let i = 0; i < 140; i++) f.agents.push({ id: `busy-${i}`, provider: PROVIDER,
+    metadata: {}, persistence: { provider: PROVIDER, sessionId: hex(i + 100) } });
+  let reads = 0;
+  f.paseo.agents.ref = (id) => ({ timeline: { refetch: async () => {
+    reads++;
+    return { agent: f.agents.find((a) => a.id === id), entries: [] };
+  } } });
+  await assert.rejects(f.threads.open({ channel, root, worker: true }, f.paseo), /incomplete/);
+  assert.equal(reads, 128);
+  assert.deepEqual(f.imports, []);
+}
+
+{
+  // Owned bridges have their own provider and session id. Their exact
+  // recorded route is useful only to an explicit worker chat action.
+  const provider = { extends: "acp", command: ["buzz", "acp-bridge", "--agent", alice, "--owner", owner] };
+  const f = fixture(async () => ({ builder: provider }));
+  const agent = { id: "worker", provider: "builder", cwd: home, archivedAt: null,
+    metadata: { [THREAD_KEY]: threadUrl }, persistence: { provider: "builder", sessionId: alias } };
+  f.agents.push(agent);
+  const open = () => f.threads.open({ channel, root, worker: true }, f.paseo);
+  assert.deepEqual(await open(), { agentId: "worker", imported: false });
+  assert.deepEqual(f.imports, []);
+  f.threadFails = true;
+  await assert.rejects(open(), /thread read failed/);
+  f.threadFails = false;
+  agent.archivedAt = "2026-11-30T00:00:00Z";
+  // The worker's UUID may now load another root. Replay exactly this
+  // event on the thread provider without disturbing the archived worker.
+  const results = await Promise.all([open(), open()]);
+  assert.ok(results.every((r) => r.agentId === "agent-1"));
+  assert.equal((await open()).agentId, "agent-1");
+  assert.deepEqual(f.imports, [{ cwd: `${home}/workspaces/payments`, sessionId: root }]);
+  assert.ok(agent.archivedAt);
+  assert.equal(f.agents.length, 2);
+  assert.ok(!f.calls.some((call) => /prompt|send|run /.test(call)));
+}
+
+{
+  const f = fixture();
+  const agent = { id: "existing", provider: PROVIDER, cwd: home, activeTurn: { turnId: "reply" },
+    metadata: { [CHANNEL_KEY]: channel, [THREAD_KEY]: threadUrl }, persistence: { provider: PROVIDER, sessionId: root } };
+  f.agents.push(agent);
+  assert.equal((await f.threads.open({ channel, root }, f.paseo)).agentId, agent.id);
+  agent.metadata = {};
+  assert.equal((await f.threads.open({ channel, root }, f.paseo)).agentId, agent.id);
+  assert.deepEqual(f.metadata, []);
+  assert.equal(f.imports.length, 0);
+}
+
+{
+  // A direct action for B must not import a second session during /fresh.
+  const provider = { extends: "acp", command: ["buzz", "acp-bridge", "--agent", alice, "--owner", owner] };
+  for (const name of ["builder", PROVIDER]) {
+    const f = fixture(async () => ({ builder: provider }));
+    f.events[root] = { ...f.events[root], pubkey: gateway, tags: [["h", channel], ["d", `buzz-acp:${hex(77)}`]] };
+    f.events[hex(77)] = { ...f.events[root], id: hex(77), tags: [["h", channel]] };
+    const agent = { id: "busy", provider: name, activeTurn: { turnId: "fresh" },
+      persistence: { provider: name, sessionId: hex(77) },
+      metadata: { [CHANNEL_KEY]: channel, [THREAD_KEY]: threadUrl.replace(root, hex(77)) } };
+    f.agents.push(agent);
+    const unrelated = { ...agent, id: "other", metadata: { [THREAD_KEY]: threadUrl.replace(root, hex(88)) } };
+    f.paseo.agents.ref = (id) => ({ timeline: { refetch: async ({ direction }) => id === "other"
+      ? { agent: unrelated, entries: [] } : ({
+      agent, epoch: "one", hasOlder: direction === "tail", startCursor: { seq: 2 },
+      entries: direction === "tail" ? [{ item: { type: "assistant_message", text: "working" } }] : [{ turnId: "fresh", item: {
+        type: "tool_call", status: "completed", metadata: { title: "Buzz thread" },
+        callId: `buzz-thread:${root}`, detail: { type: "unknown", output: { url: threadUrl } },
+      } }],
+    }) } });
+    const open = () => f.threads.open({ channel, root, worker: true }, f.paseo);
+    if (name === PROVIDER) assert.equal((await f.threads.open({ channel, root }, f.paseo)).agentId, "busy",
+      "a trusted hex alias locates a moved thread even before metadata catches up");
+    for (const result of await Promise.all([open(), open()])) assert.equal(result.agentId, "busy");
+    await assert.rejects(f.threads.open({ channel, root: hex(77), worker: true }, f.paseo), /moved/);
+    f.agents.unshift(unrelated);
+    assert.equal((await open()).agentId, "busy");
+    agent.activeTurn = null;
+    assert.equal((await open()).agentId, "busy", "idle before the recorder catches up");
+    agent.metadata[THREAD_KEY] = threadUrl;
+    assert.equal((await open()).agentId, "busy");
+    f.agents.pop();
+    await assert.rejects(open(), /unavailable/);
+    assert.deepEqual(f.imports, []);
+    assert.ok(!f.calls.some((call) => /prompt|send|run /.test(call)));
+  }
+}
+
+{
+  // The original chat action after a confirmed startup failure is read-only.
+  const f = fixture(async () => ({ builder: { extends: "acp", command: ["buzz", "acp-bridge", "--agent", alice, "--owner", owner] } }));
+  const agent = { id: "original", provider: "builder", status: "idle", persistence: { provider: "builder", sessionId: alias },
+    metadata: { [THREAD_KEY]: threadUrl, [WAITING_KEY]: { kind: "ended", text: "Startup failed" } } };
+  const entries = [{ turnId: "failed", item: { type: "tool_call", status: "completed",
+    metadata: { title: "Buzz prompt signed" }, callId: `buzz-thread:signed:${channel}:${root}:${hex(88)}` } },
+    { turnId: "failed", item: { type: "tool_call", status: "completed", metadata: { title: "Buzz thread" },
+      callId: `buzz-thread:${root}:${hex(88)}`, detail: { type: "unknown", output: { url: threadUrl } } } }];
+  f.agents.push(agent);
+  f.paseo.agents.ref = () => ({ timeline: { refetch: async () => ({ agent, entries }) } });
+  assert.equal(summarizeHandoff(agent, entries).status, "Ended");
+  const open = () => f.threads.open({ channel, root, worker: true }, f.paseo);
+  for (const result of [...await Promise.all([open(), open()]), await open()]) {
+    assert.deepEqual(result, { agentId: agent.id, imported: false });
+  }
+  assert.deepEqual(f.imports, []);
+  assert.ok(!f.calls.some(call => /prompt|send|run /.test(call)));
+}
+
+{
+  // Failed switches block only the implicated root and its trusted aliases.
+  const f = fixture();
+  const otherRoot = hex(80);
+  f.events[otherRoot] = { ...f.events[root], id: otherRoot };
+  f.events[root] = { ...f.events[root], pubkey: gateway, tags: [["h", channel], ["d", `buzz-acp:${alias}`]] };
+  const agent = { id: "alias", provider: PROVIDER, metadata: { [THREAD_KEY]: threadUrl },
+    persistence: { provider: PROVIDER, sessionId: alias } };
+  f.agents.push(agent);
+  const entries = [{ turnId: "switch", item: { type: "user_message", text: "/fresh" } }];
+  const ref = f.paseo.agents.ref;
+  f.paseo.agents.ref = (id) => id === agent.id ? { timeline: { refetch: async () => ({ agent, entries }) } } : ref(id);
+  const open = (id) => f.threads.open({ channel, root: id, worker: true }, f.paseo);
+  await assert.rejects(open(root), /unavailable/);
+  assert.equal((await open(otherRoot)).agentId, "agent-1");
+  await assert.rejects(open(root), /unavailable/);
+  // The live alias now positively names B. Its stale list entry must not
+  // stop A opening in a separate exact-root session or select B for A.
+  entries.push({ turnId: "switch", item: { type: "tool_call", status: "completed",
+    metadata: { title: "Buzz thread" }, callId: `buzz-thread:${hex(91)}`,
+    detail: { type: "unknown", output: { url: threadUrl.replace(root, hex(91)) } } } });
+  for (const result of await Promise.all([open(root), open(root)])) assert.equal(result.agentId, "agent-2");
+  assert.equal((await open(root)).agentId, "agent-2");
+  assert.deepEqual(f.imports.map((entry) => entry.sessionId), [otherRoot, root]);
+  assert.ok(!f.calls.some((call) => /prompt|send|run /.test(call)));
 }
 
 {
@@ -523,8 +727,52 @@ function fixture() {
   const newer = `buzz://message?channel=${channel}&id=${hex(77)}`;
   g.agents.push({ id: "moved", provider: PROVIDER, cwd: `${home}/workspaces/payments`, archivedAt: null,
     metadata: { [CHANNEL_KEY]: channel, [THREAD_KEY]: newer }, persistence: { provider: PROVIDER, sessionId: root } });
-  assert.deepEqual(await g.threads.open({ channel, root }, g.paseo), { agentId: "moved", imported: false });
+  await assert.rejects(g.threads.open({ channel, root }, g.paseo), /moved/);
+  g.events[hex(77)] = { ...g.events[root], id: hex(77) };
+  assert.deepEqual(await g.threads.open({ channel, root: hex(77) }, g.paseo), { agentId: "moved", imported: false });
+  assert.deepEqual(g.imports, []);
   assert.deepEqual(g.metadata, []);
+  g.agents[0].metadata[CHANNEL_KEY] = other;
+  assert.equal((await g.threads.open({ channel, root: hex(77) }, g.paseo)).agentId, "moved");
+  assert.deepEqual(g.metadata, [{ id: "moved", patch: { [CHANNEL_KEY]: channel } }]);
+  g.agents[0].archivedAt = "2026-11-30T00:00:00Z";
+  const exact = await g.threads.open({ channel, root: hex(77) }, g.paseo);
+  assert.equal(exact.agentId, "agent-1");
+  assert.deepEqual(g.imports, [{ cwd: `${home}/workspaces/payments`, sessionId: hex(77) }]);
+  assert.equal((await g.threads.open({ channel, root: hex(77) }, g.paseo)).agentId, exact.agentId);
+}
+
+{
+  // A UUID can identify multiple roots after /fresh. An archived alias
+  // never proves which history the bridge would replay, even with metadata.
+  const f = fixture();
+  const next = hex(77);
+  for (const id of [root, next]) {
+    f.events[id] = { ...f.events[root], id, pubkey: gateway, tags: [["h", channel], ["d", `buzz-acp:${alias}`]] };
+  }
+  f.agents.push({ id: "stale", provider: PROVIDER, cwd: home, archivedAt: "2026-11-30T00:00:00Z",
+    metadata: { [THREAD_KEY]: threadUrl }, persistence: { provider: PROVIDER, sessionId: alias } });
+  for (const id of [root, next, root]) {
+    const opened = await f.threads.open({ channel, root: id, worker: true }, f.paseo);
+    assert.equal(f.agents.find((a) => a.id === opened.agentId).persistence.sessionId, id);
+  }
+  assert.deepEqual(f.imports.map((item) => item.sessionId), [root, next]);
+  assert.ok(f.agents[0].archivedAt);
+  assert.ok(!f.calls.some((call) => /prompt|send|run /.test(call)));
+}
+
+{
+  for (const archivedAt of [null, "2026-11-30T00:00:00Z"]) {
+    for (const handle of [{ sessionId: root }, { sessionId: alias, nativeHandle: root }]) {
+      const f = fixture();
+      f.agents.push({ id: "moved", provider: PROVIDER, cwd: home, archivedAt,
+        metadata: { [THREAD_KEY]: threadUrl.replace(root, hex(77)) }, persistence: { provider: PROVIDER, ...handle } });
+      await assert.rejects(f.threads.open({ channel, root, worker: true }, f.paseo), /moved/);
+      assert.deepEqual(f.imports, []);
+      assert.deepEqual(f.metadata, []);
+      assert.ok(!f.calls.some((call) => call.startsWith("paseo ") || /prompt|send|run /.test(call)));
+    }
+  }
 }
 
 {
@@ -612,6 +860,113 @@ function fixture() {
   f.metadataFails = false;
   assert.deepEqual(await f.threads.open({ channel, root }, f.paseo), { agentId: "agent-1", imported: false }, "a retry records the channel");
   assert.equal(f.metadata.length, 1);
+}
+
+{
+  const f = fixture();
+  const open = () => f.threads.open({ channel, root, worker: true }, f.paseo);
+  f.metadataFails = true;
+  await assert.rejects(open(), /metadata store unavailable/);
+  f.metadataFails = false;
+  assert.equal((await open()).agentId, "agent-1");
+  assert.equal(f.agents[0].metadata[THREAD_KEY], threadUrl);
+  assert.equal(f.imports.length, 1);
+}
+
+{
+  const f = fixture();
+  const ref = f.paseo.agents.ref;
+  let seq = 501, submitted = null;
+  f.paseo.agents.ref = (id) => ({ ...ref(id), timeline: { refetch: async ({ limit }) => ({
+    agent: { ...f.agents.find((a) => a.id === id), lastUserMessageAt: submitted }, epoch: "history", endCursor: { seq },
+    hasOlder: true, startCursor: { seq: seq - limit }, entries: Array.from({ length: limit }, () => ({ seqEnd: seq, item: {} })),
+  }) } });
+  const open = () => f.threads.open({ channel, root, worker: true }, f.paseo);
+  assert.equal((await open()).agentId, "agent-1");
+  assert.equal((await open()).agentId, "agent-1");
+  seq += 550;
+  assert.equal((await open()).agentId, "agent-1", "incoming history does not move an untouched session");
+  assert.equal(f.agents[0].metadata["buzz-channels.import-position"].seq, 501);
+  submitted = "now";
+  await assert.rejects(open(), /unavailable/);
+  assert.equal(f.imports.length, 1);
+}
+
+{
+  // A persisted exact handle survives both failures, even after plugin restart.
+  for (const failure of ["write", "read", "workspace", "none"]) {
+    const f = fixture();
+    const ref = f.paseo.agents.ref;
+    let failRead = failure === "read" || failure === "workspace";
+    let local = false, offline = false, reply = false;
+    f.paseo.agents.ref = (id) => ({ ...ref(id),
+      refresh: async () => ({ agent: { ...f.agents.find((a) => a.id === id), lastUserMessageAt: local ? "now" : null } }),
+      timeline: { refetch: async ({ limit, cursor }) => {
+        if (offline && id === "agent-1") throw new Error("timeline temporarily offline");
+        if (failRead) { failRead = false; throw new Error("tail unavailable"); }
+        const agent = f.agents.find((a) => a.id === id);
+        const switched = (local || reply) && id === "agent-1";
+        const end = cursor?.seq ?? (switched ? 502 : 501);
+        const entries = Array.from({ length: limit }, (_, index) => ({
+          seqStart: end - limit + index + 1, seqEnd: end - limit + index + 1, item: { type: "assistant_message" },
+        }));
+        entries.at(-1).item = { type: "user_message", text: "/fresh original post" };
+        if (switched) {
+          entries.at(-1).turnId = "live";
+          if (entries.length > 1) entries.at(-2).item = { type: "user_message", text: "/fresh historical" };
+          if (reply) entries.at(-1).item.text = "ordinary message";
+        }
+        return { agent: { ...agent, lastUserMessageAt: switched ? "now" : null }, epoch: id,
+          endCursor: { seq: end }, startCursor: { seq: end - limit + 1 }, hasOlder: true, entries };
+      } } });
+    const open = (id = root, worker = true) => f.threads.open({ channel, root: id, worker }, f.paseo);
+    f.metadataFails = failure === "write";
+    if (f.metadataFails) await assert.rejects(open(), /metadata store unavailable/);
+    else if (failRead) await assert.rejects(open(root, failure !== "workspace"), /confirm the imported history/);
+    else await open();
+    f.metadataFails = false;
+    f.threads = createThreads({ owner, exec: f.exec, home });
+    const otherRoot = hex(222);
+    f.events[otherRoot] = { ...f.events[root], id: otherRoot };
+    offline = true;
+    assert.equal((await open(otherRoot)).agentId, "agent-2", "unrelated import is independent");
+    offline = false;
+    if (failure === "workspace") {
+      assert.equal((await open(root, false)).agentId, "agent-1");
+      assert.equal(f.agents[0].metadata["buzz-channels.import-position"].seq, 501);
+    }
+    for (const result of await Promise.all([open(), open()])) assert.equal(result.agentId, "agent-1");
+    assert.equal(f.agents[0].metadata[THREAD_KEY], threadUrl);
+    assert.equal(f.agents[0].metadata["buzz-channels.import-position"]?.seq, 501);
+    assert.equal((await open()).agentId, "agent-1", "replayed command text stays history");
+    reply = true;
+    assert.equal((await open()).agentId, "agent-1", "ordinary local reply does not reclassify history");
+    reply = false;
+    local = true;
+    await assert.rejects(open(), /unavailable/, "an unconfirmed live command invalidates the replay");
+    assert.deepEqual(f.imports.map((entry) => entry.sessionId), [root, otherRoot]);
+    assert.ok(!f.calls.some((call) => /prompt|send|run /.test(call)));
+  }
+}
+
+{
+  // A retry cannot repair the old metadata over a new confirmed route.
+  const f = fixture();
+  const open = () => f.threads.open({ channel, root, worker: true }, f.paseo);
+  f.metadataFails = true;
+  await assert.rejects(open(), /metadata store unavailable/);
+  f.metadataFails = false;
+  const ref = f.paseo.agents.ref;
+  const newer = `buzz://message?channel=${other}&id=${hex(88)}`;
+  let reads = 0;
+  f.paseo.agents.ref = (id) => ({ ...ref(id), timeline: { refetch: async () => {
+    if (++reads === 2) f.agents[0].metadata = { [CHANNEL_KEY]: other, [THREAD_KEY]: newer };
+    return { agent: structuredClone(f.agents[0]), entries: [] };
+  } } });
+  await assert.rejects(open(), /changed/);
+  assert.deepEqual(f.agents[0].metadata, { [CHANNEL_KEY]: other, [THREAD_KEY]: newer });
+  assert.deepEqual(f.metadata, []);
+  assert.equal(f.imports.length, 1);
 }
 
 {
@@ -714,6 +1069,18 @@ function fixture() {
     "a reply that spells the root in uppercase joins the root's thread");
 }
 
+{
+  // Alternating modes must reserve queue slots before waiting on the same root.
+  const f = fixture();
+  const requests = Array.from({ length: 20 }, (_, n) =>
+    f.threads.open({ channel, root, worker: Boolean(n % 2) }, f.paseo));
+  for (let n = 0; n < 20; n++) requests.push(f.threads.open({ channel, root }, f.paseo));
+  const results = await Promise.allSettled(requests);
+  assert.equal(results.filter((r) => r.status === "rejected" && /too many/.test(r.reason.message)).length, 20);
+  assert.equal(results.filter((r) => r.status === "fulfilled" && r.value.agentId === "agent-1").length, 20);
+  assert.equal(f.imports.length, 1);
+}
+
 // --- Bounds: concurrent requests, coalesced roster reads, shutdown ---
 {
   const gates = [];
@@ -736,7 +1103,7 @@ function fixture() {
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(gates.length, 4, "four requests run helpers at once");
   assert.equal(rosterReads, 1, "concurrent roster reads of one channel share one read");
-  await assert.rejects(threads.open({ channel, root: hex(200) }, paseo), /too many Buzz channel requests are running; retry/);
+  await assert.rejects(threads.open({ channel, root: hex(200) }, paseo), /too many Ghost Kitchen channel requests are running; retry/);
   assert.ok(signals.every((signal) => signal instanceof AbortSignal && !signal.aborted));
   threads.close();
   assert.ok(signals.every((signal) => signal.aborted), "closing stops running helpers");
@@ -745,6 +1112,61 @@ function fixture() {
   const stopped = settled.filter((result) => /plugin is stopping/.test(result.reason.message));
   assert.equal(stopped.length, 16, "closing drops every waiting request");
   await assert.rejects(threads.members({ channel }), /plugin is stopping/);
+}
+
+{
+  const f = fixture();
+  let release;
+  const ref = f.paseo.agents.ref;
+  f.paseo.agents.ref = (id) => ({ ...ref(id), timeline: { refetch: () =>
+    new Promise((resolve) => { release = () => resolve({ agent: f.agents[0], entries: [] }); }),
+  } });
+  const pending = f.threads.open({ channel, root, worker: true }, f.paseo);
+  while (!release) await new Promise((resolve) => setImmediate(resolve));
+  f.threads.close();
+  await assert.rejects(pending, /plugin is stopping/);
+  release();
+  assert.equal(f.metadata.length, 0, "closing during replay verification prevents repair");
+}
+
+{
+  const f = fixture();
+  const now = Date.now;
+  f.paseo.agents.list = async () => {
+    Date.now = () => now() + 11_000;
+    return { entries: [], pageInfo: { hasMore: false } };
+  };
+  try {
+    await assert.rejects(f.threads.open({ channel, root, worker: true }, f.paseo), /incomplete/);
+    assert.deepEqual(f.imports, []);
+  } finally {
+    Date.now = now;
+  }
+}
+
+for (const shutdown of [true, false]) {
+  // Expired or cancelled joins must not write after the recorder resumes.
+  if (!shutdown) mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture();
+  const agent = { id: "queued", provider: PROVIDER, metadata: {}, persistence: { provider: PROVIDER, sessionId: root } };
+  f.agents.push(agent);
+  let release;
+  const recording = enqueueBinding(agent.id, () => new Promise((resolve) => { release = resolve; }));
+  const opened = new Promise((resolve) => {
+    const ref = f.paseo.agents.ref;
+    f.paseo.agents.ref = id => { resolve(); return ref(id); };
+  });
+  const pending = f.threads.open({ channel, root }, f.paseo);
+  await opened;
+  await new Promise((resolve) => setImmediate(resolve));
+  if (shutdown) f.threads.close();
+  else mock.timers.tick(10_001);
+  await assert.rejects(pending, shutdown ? /plugin is stopping/ : /incomplete/);
+  if (!shutdown) mock.timers.reset();
+  release();
+  await recording;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(f.metadata, []);
 }
 
 // --- An open that resumes after shutdown changes nothing ---
@@ -757,8 +1179,8 @@ for (const live of [true, false]) {
   const pending = f.threads.open({ channel, root }, f.paseo);
   while (!release) await new Promise((resolve) => setImmediate(resolve));
   f.threads.close();
-  release();
   await assert.rejects(pending, /plugin is stopping/);
+  release();
   assert.equal(f.metadata.length, 0, "no metadata write after close");
   assert.equal(f.imports.length, 0, "no import after close");
 }

@@ -9,7 +9,8 @@
 // watcher reads no channel that is not in that list.
 import { dirname } from "node:path";
 import { boundedRead, bridgeCapacity, managedAdmission, MAX_BRIDGES, withImportLock } from "./bridge-capacity.mjs";
-import { bridgeProvider, reusedProviders } from "./handoffs.mjs";
+import { bridgeProvider, liveBinding, readBudget, reusedProviders } from "./handoffs.mjs";
+import { storedThread } from "../shared/handoffs.mjs";
 import { PROVIDER, sessionIdOf } from "../shared/threads.mjs";
 import { open, readFile, rename } from "node:fs/promises";
 import { readChannel, run, summarize } from "./activity.mjs";
@@ -126,25 +127,33 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
   /** Saves run one at a time, each writing the state as it is then. */
   const save = () => (saving = saving.then(write, write));
 
-  // A session now exists for this thread, whoever opened it: it is handled.
-  const unlisten = threads.onOpen(async ({ channel, root, at, change }) => {
-    // Creation consumes capacity even if the subsequent metadata write fails.
-    if (budget && change !== "existing") {
-      budget.live++;
-      if (change === "created") budget.total++;
-    }
+  // Count a session immediately, but only retire work for a verified route.
+  const reserve = change => {
+    if (!budget) return;
+    budget.live++;
+    if (change === "created") budget.total++;
+  };
+  const unlisten = threads.onOpen(async ({ channel, root, at }) => {
     const entry = (await ensure()).channels[channel];
     if (!entry || (root in entry.handled && !(root in entry.work))) return;
     entry.handled[root] = at;
     delete entry.work[root];
     await save();
-  });
+  }, reserve);
 
   const listChannels = async () => [...new Set((await threads.bound()).map((ws) => ws.channel.toLowerCase()))];
 
   /** Share restore’s cap across thread and worker bridges. Native chats use neither. */
-  const countSessions = () => boundedRead(async signal => {
+  const countSessions = (alias, target, previous) => boundedRead(async signal => {
+    let candidate;
     const capacity = admission ? await bridgeCapacity(exec, signal) : null;
+    // Snapshot a moved alias before the final listing so any sessions
+    // created during a slow timeline read are included in the census.
+    let verified;
+    if (previous && !previous.archivedAt) {
+      const live = await liveBinding(paseo, previous.id, readBudget(signal));
+      if (live.current.provider === PROVIDER && live.recorded && live.recorded !== target) verified = live.current;
+    }
     const sessions = new Set();
     const cursors = new Set();
     let cursor, live = 0, total = 0;
@@ -163,6 +172,10 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
           if (typeof provider !== "string" || !provider) throw new Error("missing Paseo agent provider");
           for (const id of [sessionIdOf(agent.persistence), agent.persistence?.nativeHandle]) {
             if (id) sessions.add(`${provider}\0${id}`);
+            if (provider === PROVIDER && id === alias && HEX64.test(alias)) {
+              if (candidate && candidate !== agent) throw new Error("ambiguous thread alias");
+              candidate = agent;
+            }
           }
         }
         if (admission || agent.archivedAt) continue;
@@ -172,7 +185,16 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
       }
       if (listed.pageInfo.hasMore === false || total >= AGENT_PAGE * AGENT_PAGES) {
         if (!admission) return { live, total };
-        return { live: MAX_LIVE - capacity.free, total, contention: capacity.contention, sessions };
+        // Keep the original handle in the claim census. Only waive its
+        // collision when the verified session still owns the alias.
+        const archived = candidate?.archivedAt && storedThread(candidate);
+        const moved = archived ? previous?.archivedAt && candidate.id === previous.id && archived === storedThread(previous) && archived !== target :
+          !!verified && !!candidate && candidate.id === verified.id && !candidate.archivedAt &&
+          candidate.updatedAt === verified.updatedAt &&
+          candidate.lastUserMessageAt === verified.lastUserMessageAt &&
+          candidate.activeTurn?.turnId === verified.activeTurn?.turnId &&
+          storedThread(candidate) === storedThread(verified);
+        return { live: MAX_LIVE - capacity.free, total, contention: capacity.contention, sessions, moved };
       }
       cursor = listed.pageInfo.nextCursor;
       if (!cursor || cursors.has(cursor)) throw new Error("the Paseo agent list did not advance");
@@ -186,14 +208,15 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
     try {
       // Resolve workspaces, relay events and duplicate sessions before taking
       // the writer lock. Only the final recount and dispatch need exclusion.
-      const admit = (dispatch, sessions) => withImportLock(dirname(stateFile), async claims => {
-        const current = await countSessions().catch(error => {
+      const admit = (dispatch, sessions, alias) => withImportLock(dirname(stateFile), async claims => {
+        const current = await countSessions(sessions[1], `buzz://message?channel=${channel}&id=${root}`, alias).catch(error => {
           budget = null;
           log("thread watch paused: final agent recount failed; retrying next tick");
           throw error;
         });
         stop.signal.throwIfAborted();
-        if (entry.work[root] !== item || sessions.some(id => current.sessions.has(`${PROVIDER}\0${id}`))) {
+        const collisions = current.moved ? [root] : sessions;
+        if (entry.work[root] !== item || collisions.some(id => current.sessions.has(`${PROVIDER}\0${id}`))) {
           budget = null;
           throw new Error("thread changed during recount");
         }

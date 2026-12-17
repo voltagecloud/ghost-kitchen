@@ -12,7 +12,7 @@ import { useSyncExternalStore } from "react";
 /** The Buzz mentions screen: the inbox, and where a requested thread opens. */
 export const INBOX_SCREEN = "inbox";
 
-export type ThreadRequest = {
+export type ThreadTarget = {
   channel: string;
   root: string;
   /** The thread's title, plain text, for the screen's progress and error lines. */
@@ -21,8 +21,16 @@ export type ThreadRequest = {
   directory?: string;
   /** A live session bound to the thread: opened directly instead of `thread.open`. */
   agentId?: string | null;
-  at: number;
+  worker?: boolean;
+} | {
+  title: string;
+  worker: true;
+  /** Recheck a live delegation when opened, including on retry. */
+  child: (current: boolean) => Promise<string>;
+  hasRoute: boolean;
 };
+
+export type ThreadRequest = ThreadTarget & { at: number };
 
 const REQUEST_MS = 10_000;
 let pending: ThreadRequest | null = null;
@@ -32,10 +40,16 @@ const subscribe = (listener: () => void) => { listeners.add(listener); return ()
 const read = () => pending;
 
 /** Ask the Buzz mentions screen to open `request`'s thread, and open that screen. */
-export function requestThread(openScreen: (input: PluginOpenScreenInput) => void, request: Omit<ThreadRequest, "at">) {
+export function requestThread(openScreen: (input: PluginOpenScreenInput) => void, request: ThreadTarget) {
   pending = { ...request, at: Date.now() };
+  const queued = pending;
+  try {
+    openScreen({ screenId: INBOX_SCREEN });
+  } catch (error) {
+    takeThreadRequest(queued);
+    throw error;
+  }
   notify();
-  openScreen({ screenId: INBOX_SCREEN });
 }
 
 /** Take `request` once: true only for the pending request, which is then gone. */

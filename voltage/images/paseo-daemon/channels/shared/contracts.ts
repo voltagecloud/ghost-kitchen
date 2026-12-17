@@ -116,6 +116,7 @@ export const threadOpen = defineRpc({
   input: z.object({
     channel: uuid,
     root: z.string().regex(/^[0-9a-f]{64}$/),
+    worker: z.boolean().optional(),
     /** The directory of the workspace the request came from; used when the root names no workspace. */
     directory: z.string().max(128).optional(),
   }),
@@ -123,6 +124,17 @@ export const threadOpen = defineRpc({
     agentId: z.string(),
     imported: z.boolean(),
   }),
+});
+
+/** Revalidate a handoff against the daemon's current provider and parent. */
+export const workerOpen = defineRpc({
+  name: "worker.open",
+  input: z.object({
+    parentId: z.string().min(1).max(128),
+    childId: z.string().min(1).max(128),
+    expected: threadOpen.input.pick({ channel: true, root: true }).optional(),
+  }),
+  output: z.object({ agentId: z.string() }),
 });
 
 export const channelMember = z.object({
@@ -394,3 +406,11 @@ export const lificIntake = defineRpc({
   }),
   output: z.object({ id: z.number().int().positive(), project: z.string(), identifier: z.string(), url: z.string().url(), status: z.string().optional(), eventId: hexKey }).or(z.object({ invalidReference: z.literal(true) })),
 });
+
+/** A relay-only handoff has no child session until the developer opens it. */
+export const workerChat = z.object({
+  channel: uuid,
+  root: z.string().regex(/^[0-9a-f]{64}$/),
+  title: z.string().trim().min(1).max(120).regex(/^(?!.*(?:buzz:\/\/|[a-f0-9]{64}|[a-f0-9-]{36})).+$/i),
+});
+export const WORKER_CHAT = "buzz-worker-chat";
