@@ -275,6 +275,8 @@ jobs:
           context: .
           file: ${{ matrix.file }}
           platforms: ${{ env.PLATFORM }}
+          # Only PR validation consumes this cache. Releases always build from source.
+          cache-from: ${{ github.event_name == 'pull_request' && matrix.image == 'paseo-daemon-order-up' && 'type=gha,scope=order-up-dist-arm64-v1' || '' }}
           build-args: |
             ${{ env.IMAGE_BUILD_ARGS }}
             ${{ matrix.image == 'paseo-daemon-order-up' && steps.order_up.outputs.args || '' }}
@@ -305,6 +307,22 @@ jobs:
         env:
           EXPECT_ORDER_UP: ${{ matrix.image == 'paseo-daemon-order-up' && '1' || '0' }}
         run: bash voltage/images/paseo-daemon/test-image.sh "$IMAGE"
+      - &cache_order_up
+        name: Cache the tested Order Up binary and plugin for pull requests
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && matrix.image == 'paseo-daemon-order-up'
+        continue-on-error: true
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          platforms: ${{ env.PLATFORM }}
+          target: order-up-dist
+          build-args: |
+            ${{ env.IMAGE_BUILD_ARGS }}
+            ${{ steps.order_up.outputs.args }}
+          build-contexts: sccache=${{ runner.temp }}/sccache
+          cache-to: type=gha,scope=order-up-dist-arm64-v1,mode=min,ignore-error=true
+          outputs: type=cacheonly
       - &fleet_smoke
         name: Order Up Fleet contract test
         if: matrix.image == 'order-up-fleet'
@@ -507,6 +525,7 @@ jobs:
       - *verify_arch
       - *reaper_smoke
       - *daemon_smoke
+      - *cache_order_up
       - *fleet_smoke
       - *agent_contract_tests
       - *agent_tool_tests
