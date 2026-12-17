@@ -634,9 +634,7 @@ impl AcpClient {
             };
         cmd.envs(launch_env.iter().cloned());
         cmd.env_remove(launch::PREFIX_ENV);
-        // Tools submit observations through the local socket only.
-        cmd.env_remove("BUZZ_JOB_EVENT_GRANT");
-        cmd.env_remove("BUZZ_JOB_EVENT_SCOPE");
+        crate::job_env::remove_private_settings(&mut cmd);
         let claude_thinking_summaries = standard_adapter == Some(StandardAdapterKind::Claude)
             && !launch_prefixed
             && claude_cli_accepts_thinking_display(&cmd).await;
@@ -2594,7 +2592,7 @@ async fn claude_cli_accepts_thinking_display(cmd: &tokio::process::Command) -> b
         tracing::debug!(target: "acp::spawn", "{KEY} unset; not requesting thinking summaries");
         return false;
     };
-    let mut version_cmd = tokio::process::Command::new(&executable);
+    let mut version_cmd = crate::job_env::helper(&executable);
     version_cmd.arg("--version");
     configure_version_probe(&mut version_cmd);
     let version = match version_cmd.spawn() {

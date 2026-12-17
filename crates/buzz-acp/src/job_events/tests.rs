@@ -3,6 +3,7 @@ use buzz_sdk::job_events::{build_ack, build_message, open_message, RunnerOutcome
 use futures_util::{SinkExt, StreamExt};
 use nostr::Event;
 use serde_json::Value;
+use std::{collections::HashMap, os::unix::ffi::OsStringExt};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
@@ -41,6 +42,22 @@ impl Fixture {
             &signed.to_tag()?.to_vec(),
         )
     }
+
+    fn launch(&self) -> (Config, HashMap<&'static str, OsString>) {
+        let mut config = shell_config();
+        config.keys = self.keys.clone();
+        let scope = self.grant.ids_for("project").unwrap();
+        let tag = self.grant.to_tag().unwrap().to_vec();
+        let env = HashMap::from([
+            (
+                "BUZZ_JOB_EVENT_SOCKET",
+                self.socket.clone().into_os_string(),
+            ),
+            ("BUZZ_JOB_EVENT_SCOPE", json!(scope).to_string().into()),
+            ("BUZZ_JOB_EVENT_GRANT", json!(tag).to_string().into()),
+        ]);
+        (config, env)
+    }
 }
 
 fn grant(owner: &Keys, keys: &Keys, run: &str, expires: u64) -> ScopeGrant {
@@ -52,6 +69,53 @@ fn grant(owner: &Keys, keys: &Keys, run: &str, expires: u64) -> ScopeGrant {
         expires,
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn controller_pin_is_optional_but_never_inferred_or_ignored() {
+    let f = Fixture::new();
+    let (config, mut env) = f.launch();
+    let owner = f.owner.public_key().to_hex();
+    let stranger = Keys::generate().public_key().to_hex();
+    let open = |chat_owner: Option<&str>, env: &HashMap<&str, OsString>| {
+        Producer::from_launch(&config, chat_owner, |key| env.get(key).cloned())
+    };
+    // Without a pin the resolved chat owner must still have signed the grant.
+    assert!(open(Some(&stranger), &env).is_err());
+    assert!(open(Some(&owner), &env).unwrap().is_some());
+    // Even a valid chat-owner grant cannot override a configured pin.
+    for pin in [
+        OsString::from(&stranger),
+        OsString::new(),
+        "invalid".into(),
+        OsString::from_vec(vec![0xff]),
+    ] {
+        env.insert("BUZZ_JOB_EVENT_OWNER", pin);
+        assert!(open(Some(&owner), &env).is_err());
+        assert!(!f.socket.exists());
+    }
+    env.remove("BUZZ_JOB_EVENT_SOCKET");
+    env.insert("BUZZ_JOB_EVENT_OWNER", owner.into());
+    assert!(open(Some(&stranger), &env).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn controller_cannot_replace_a_bound_developer_and_chat_owner() {
+    let f = Fixture::new();
+    let (mut config, mut env) = f.launch();
+    env.insert("BUZZ_JOB_EVENT_OWNER", f.owner.public_key().to_hex().into());
+    let lookup = |key: &str| env.get(key).cloned();
+    let invalid_point = "ff".repeat(32);
+    for missing_or_invalid in [None, Some("bad"), Some(invalid_point.as_str())] {
+        assert!(Producer::from_launch(&config, missing_or_invalid, lookup).is_err());
+    }
+    let chat_owner = Keys::generate().public_key().to_hex();
+    config.deny_only = true;
+    assert!(Producer::from_launch(&config, Some(&chat_owner), lookup).is_err());
+    config.deny_only = false;
+    config.bound_session = None;
+    assert!(Producer::from_launch(&config, Some(&chat_owner), lookup).is_err());
+    assert!(!f.socket.exists());
 }
 
 #[tokio::test]
@@ -199,7 +263,15 @@ async fn disconnect_restart_and_renewal_replay_until_owner_ack() {
     let f = Fixture::new();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", server.local_addr().unwrap());
-    let (producer, listener) = f.open(&f.grant).unwrap();
+    let chat_owner = Keys::generate();
+    let (config, mut env) = f.launch();
+    env.insert("BUZZ_JOB_EVENT_OWNER", f.owner.public_key().to_hex().into());
+    let (producer, listener) =
+        Producer::from_launch(&config, Some(&chat_owner.public_key().to_hex()), |key| {
+            env.get(key).cloned()
+        })
+        .unwrap()
+        .unwrap();
     let mut tasks = JoinSet::new();
     tasks.spawn(producer.clone().listen(listener));
     assert_eq!(submit(&f.socket, RESULT.as_bytes()).await, b"OK\n");
@@ -213,6 +285,7 @@ async fn disconnect_restart_and_renewal_replay_until_owner_ack() {
         .unwrap();
     let first = async {
         let (mut peer, event) = receive(&server, f.keys.public_key()).await;
+        assert!(open_message(&chat_owner, &event, now).is_err());
         let (_, message) = open_message(&f.owner, &event, now).unwrap();
         assert!(
             matches!(&message.body, Body::RunnerResult(r) if r.runner == "worker" && r.outcome == RunnerOutcome::Passed)
@@ -287,10 +360,13 @@ fn shell_config() -> crate::config::Config {
 
 fn shell_env(config: &crate::config::Config, path: &Path) -> crate::mcp_env::McpEnvironment {
     let servers = crate::mcp_servers_with_env(config, |name| match name {
-        "BUZZ_ACP_MCP_FORWARD_ENV" => {
-            Some("BUZZ_JOB_EVENT_GRANT,BUZZ_JOB_EVENT_SCOPE,BUZZ_JOB_EVENT_SOCKET".into())
+        "BUZZ_ACP_MCP_FORWARD_ENV" => Some(
+            "BUZZ_JOB_EVENT_GRANT,BUZZ_JOB_EVENT_SCOPE,BUZZ_JOB_EVENT_OWNER,BUZZ_JOB_EVENT_SOCKET"
+                .into(),
+        ),
+        "BUZZ_JOB_EVENT_GRANT" | "BUZZ_JOB_EVENT_SCOPE" | "BUZZ_JOB_EVENT_OWNER" => {
+            Some("harness-only".into())
         }
-        "BUZZ_JOB_EVENT_GRANT" | "BUZZ_JOB_EVENT_SCOPE" => Some("harness-only".into()),
         "BUZZ_JOB_EVENT_SOCKET" => Some(path.to_str().unwrap().into()),
         _ => None,
     });

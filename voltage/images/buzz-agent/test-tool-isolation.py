@@ -2,9 +2,12 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).parent
 
@@ -84,6 +87,62 @@ class CodexSettings(unittest.TestCase):
         profile = load('agent_profile', 'profile.py')
         self.assertTrue(hasattr(profile, 'is_provider_private_mount'))
         self.assertFalse(profile.is_provider_private_mount(Path('/home/agent')))
+
+
+class JobEnvironment(unittest.TestCase):
+    socket = {'BUZZ_JOB_EVENT_SOCKET': '/fixture/events.sock'}
+    settings = dict(socket, BUZZ_JOB_EVENT_OWNER='', BUZZ_JOB_EVENT_GRANT='grant', BUZZ_JOB_EVENT_SCOPE='scope')
+
+    @staticmethod
+    def events(env):
+        return {key: value for key, value in env.items() if key.startswith('BUZZ_JOB_EVENT_')}
+
+    def test_entrypoint_keeps_job_settings_out_of_setup_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = (HERE / 'entrypoint.sh').read_text().replace('/usr/local/bin/', directory + '/')
+            for helper in ('tool-isolation', 'account', 'checkpoint', 'cache', 'profile'):
+                probe = Path(directory) / ('buzz-agent-' + helper)
+                probe.write_text(f'#!{sys.executable}\n' + """
+import json, os
+with open('calls', 'a') as log:
+    print(json.dumps([os.path.basename(__file__), {k: v for k, v in os.environ.items()
+                                                  if k.startswith('BUZZ_JOB_EVENT_')}]), file=log)
+""")
+                probe.chmod(0o700)
+            for extra, expected in [({}, ['tool-isolation', 'account', 'checkpoint', 'cache']),
+                                    ({'BUZZ_DEVELOPER_ID': 'test'}, ['tool-isolation', 'profile'])]:
+                env = dict(self.settings, PATH=os.environ['PATH'], BUZZ_TOOLS_SOCKET='tools',
+                           BUZZ_CHECKPOINT_RESTORE_KEY='fixture', **extra)
+                calls = Path(directory) / 'calls'
+                calls.write_text('')
+                subprocess.run(['bash', '-c', script], cwd=directory, env=env, check=True, timeout=10)
+                self.assertEqual([json.loads(line) for line in calls.read_text().splitlines()],
+                                 [['buzz-agent-' + name, self.settings if name == expected[-1] else {}]
+                                  for name in expected])
+
+    def test_profile_only_restores_authorization_for_the_harness(self):
+        profile = load('agent_profile', 'profile.py')
+        jobs = Mock()
+        jobs.record.return_value = None
+        jobs.Job.return_value.remaining.return_value = 60
+        denied = {'BUZZ_DENY_ONLY': '1'}
+        build = {'BUZZ_WORKER_JOB_REPO': 'fixture'}
+        for action, extra, expected in [('run', {}, self.settings), ('run', denied, self.settings),
+                                        ('work', {}, self.socket), ('work', build, self.socket),
+                                        ('work', denied, {}), ('work', build | denied, {})]:
+            with self.subTest(action=action, extra=extra), patch.dict(os.environ, self.settings | extra, clear=True), \
+                    patch('sys.argv', ['profile', action]), patch.dict(sys.modules, buzz_job=jobs), \
+                    patch.object(profile, 'bootstrap', side_effect=lambda **kw: os.environ.copy()), \
+                    patch.object(profile, 'verified_profile', return_value=({'github': {'token': 'test'}}, '1')), \
+                    patch.object(profile, 'restore_checkpoint'), patch.object(profile, 'install_cluster_access'), \
+                    patch.object(profile, 'install_skills'), patch.object(profile, 'install_sandbox_instructions'), \
+                    patch('os.execve') as direct, patch('os.execvpe') as cached:
+                profile.main()
+                self.assertEqual(self.events(os.environ), {})
+                launch = direct if 'BUZZ_WORKER_JOB_REPO' in extra else cached
+                self.assertEqual(self.events(launch.call_args.args[-1]), expected)
+                if action == 'run':
+                    self.assertEqual(self.events(profile.install_skills.call_args.args[0]), {})
 
 
 if __name__ == '__main__':
