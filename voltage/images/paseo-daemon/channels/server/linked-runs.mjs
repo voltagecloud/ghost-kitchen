@@ -39,13 +39,16 @@ export function createLinkedRuns({ owner, feed, speakers, cli, env = process.env
   const headers = { "X-Order-Up-Local": "1" };
   if (env.ORDER_UP_API_TOKEN) headers["X-Order-Up-Token"] = env.ORDER_UP_API_TOKEN;
 
+  // An expired or foreign grant names nothing, for reads and decision coverage alike.
+  const current = (grant) => grant?.version === 1 && grant.viewer === owner &&
+    Number.isSafeInteger(grant.expiresAt) && grant.expiresAt > Date.now();
+
   const readRuns = async ({ parentId, channel, root, generation }, paseo, signal) => {
     if (signal?.aborted || api !== "http://127.0.0.1:8741") return null;
     try {
       const source = await read();
       const grant = JSON.parse(source);
-      const valid = () => grant.version === 1 && grant.viewer === owner &&
-        Number.isSafeInteger(grant.expiresAt) && grant.expiresAt > Date.now();
+      const valid = () => current(grant);
       if (!valid() || !Array.isArray(grant.links) || grant.links.length > 64) return null;
       const links = grant.links.filter((l) => l.parentId === parentId && l.channel === channel && l.root === root);
       if (!links.length || links.length > 8) return null;
@@ -125,7 +128,7 @@ export function createLinkedRuns({ owner, feed, speakers, cli, env = process.env
   readRuns.grantedDecisions = async () => {
     if (api !== "http://127.0.0.1:8741") return [];
     const grant = JSON.parse(await read());
-    if (grant.version !== 1 || grant.viewer !== owner || !Array.isArray(grant.links)) return [];
+    if (!current(grant) || !Array.isArray(grant.links)) return [];
     return grant.links.slice(0, 64).filter((l) => l?.decision?.assignee === owner).map((l) => ({
       route: JSON.stringify([l.parentId, l.channel, l.root]), key: JSON.stringify([l.runId, l.decision.id, owner]),
     }));

@@ -13,7 +13,7 @@ import { contributeSpeakers } from "./client/speakers";
 import { contributeThreadView, goalHook } from "./client/thread-view";
 import { contributeMentions } from "./client/mentions";
 import { activity, type ActivitySnapshot } from "./shared/contracts";
-import { contributeInbox, inboxEntries, needsYouThreads, useInbox, INBOX_SCREEN } from "./client/inbox";
+import { contributeInbox, needsYouThreads, useInbox, INBOX_SCREEN } from "./client/inbox";
 import { focusDecision } from "./client/open-thread";
 import { contributeRecentSidebar } from "./client/recent";
 import { contributeLificIntake } from "./client/lific-intake";

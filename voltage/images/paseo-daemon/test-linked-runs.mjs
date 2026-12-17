@@ -246,6 +246,10 @@ test("granted decisions list only owner decisions and nothing when OrderUp is of
     key: JSON.stringify([f.link.runId, "d", owner]) }]);
   f.link.decision.assignee = root;
   assert.deepEqual(await f.read.grantedDecisions(), []);
+  // A publisher that stops leaves an expired file: it must not keep holding question pushes.
+  f.link.decision.assignee = owner;
+  f.grant.expiresAt = Date.now() - 1;
+  assert.deepEqual(await f.read.grantedDecisions(), []);
   const off = createLinkedRuns({ owner, env: {}, read: async () => { throw new Error("must not read"); } });
   assert.deepEqual(await off.grantedDecisions(), []);
 });

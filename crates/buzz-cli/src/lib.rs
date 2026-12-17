@@ -3043,7 +3043,7 @@ mod tests {
             ("media", 1),
             ("messages", 8),
             ("pack", 2),
-            ("paseo", 24),
+            ("paseo", 25),
             ("patches", 4),
             ("pr", 5),
             ("projects", 9),
