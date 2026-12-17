@@ -56,6 +56,16 @@ export async function sync({ repos, projects: directories = [], home, exec = run
   };
   const results = [];
   for (const project of directories) results.push({ project, state: await register(project) });
+  // These local projects sit beside channels and checkouts in the sidebar.
+  // Match only their default names and exact paths. Never move a session.
+  if (directories.includes(path.join(home, "buzz"))) {
+    for (const [folder, label] of [["buzz", "Restored threads"], ["assistant", "Assistant sessions"]]) {
+      const project = projects.find((p) => p.path === path.join(home, folder) && p.name === folder);
+      if (typeof project?.projectId !== "string") continue;
+      const result = await exec("paseo", ["project", "rename", "--json", "--", project.projectId, label], LABEL_TIMEOUT_MS);
+      if (result.code !== 0) log(`could not label the ${folder} project; retrying on the next sync`);
+    }
+  }
   for (const repo of repos) {
     const directory = path.join(home, "code", repo);
     if (!exists(directory)) {

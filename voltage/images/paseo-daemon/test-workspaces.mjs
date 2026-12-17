@@ -46,6 +46,29 @@ assert.ok(calls.findIndex((call) => call[2] === "create") < calls.findIndex((cal
 assert.ok(logs.some((line) => line.includes("could not clone voltagecloud/private")));
 assert.ok(!logs.join(" ").includes("github_pat"));
 
+// Built-in folders can have the same basename as a checkout or a channel.
+// Only the default project labels follow the daemon. Custom names stay put.
+{
+  const projects = [
+    { projectId: "fallback", path: `${home}/buzz`, name: "buzz" },
+    { projectId: "assistant", path: `${home}/assistant`, name: "assistant" },
+    { projectId: "repo", path: `${home}/code/voltagecloud/buzz`, name: "buzz" },
+    { projectId: "channel", path: `${home}/workspaces/assistant`, name: "assistant" },
+  ];
+  const renamed = [];
+  const run = () => sync({ home, repos: [], projects: [`${home}/buzz`], exec: async (_, args) => {
+    if (args[1] === "ls") return { code: 0, stdout: JSON.stringify(projects) };
+    assert.deepEqual(args.slice(0, 4), ["project", "rename", "--json", "--"]);
+    renamed.push(args.slice(4));
+    projects.find((p) => p.projectId === args[4]).name = args[5];
+    return { code: 0 };
+  } });
+  await run();
+  projects[1].name = "My work";
+  await run();
+  assert.deepEqual(renamed, [["fallback", "Restored threads"], ["assistant", "Assistant sessions"]]);
+}
+
 // No configured repositories: nothing runs.
 calls.length = 0;
 assert.deepEqual(await sync({ repos: [], home, exec }), []);
@@ -326,7 +349,7 @@ console.log("owner workspaces: ok");
     await tick();
     assert.equal(shown(legacy), "Payments");
     assert.equal(shown("ops"), "My ops");
-    assert.equal(renames.length, 1);
+    assert.deepEqual(renames, [["--", registry.get(path.join(home, "buzz")).projectId, "Restored threads"], ["--", registry.get(path.join(root, legacy)).projectId, "Payments"]]);
 
     // Restart: a new process with the same home changes nothing.
     renames.length = 0;
