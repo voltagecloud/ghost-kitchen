@@ -157,6 +157,8 @@ impl Target {
             &mut request.agent.env_vars
         };
         user_env.extend(env.clone());
+        // The claim pin is manager metadata. Never forward it to the process.
+        user_env.remove(crate::job_journal::PIN);
         let config = request
             .provider_config
             .as_object_mut()
@@ -350,6 +352,7 @@ async fn deploy_agent(
             Target::Managed { gate, .. } => gate.as_ref(),
             Target::Kubeconfig => None,
         };
+        let journal = crate::job_journal::Journal::resolve(target, &cfg, &scope, &env).await?;
         return sandbox::deploy_gated(
             client,
             &identity,
@@ -357,7 +360,11 @@ async fn deploy_agent(
             &scope,
             owner,
             env,
-            (gate, observer),
+            sandbox::Admission {
+                gate,
+                observer,
+                journal,
+            },
         )
         .await;
     }
@@ -604,6 +611,7 @@ mod tests {
         let (agent, owner) = (nostr::Keys::generate(), nostr::Keys::generate());
         let mut configured = managed(&agent, &owner);
         let keys = [
+            crate::job_journal::PIN,
             "BUZZ_JOB_EVENT_SOCKET",
             "BUZZ_JOB_EVENT_GRANT",
             "BUZZ_JOB_EVENT_SCOPE",
@@ -650,7 +658,14 @@ mod tests {
                 )
                 .unwrap();
                 for key in keys {
-                    assert_eq!(rendered.get(key).map(String::as_str), expected, "{key}");
+                    let forwarded = if key == crate::job_journal::PIN
+                        && matches!(target, Target::Managed { .. })
+                    {
+                        None
+                    } else {
+                        expected
+                    };
+                    assert_eq!(rendered.get(key).map(String::as_str), forwarded, "{key}");
                 }
                 if launch {
                     assert_eq!(rendered["BUZZ_JOB_WAKE_INBOX"], "user");
