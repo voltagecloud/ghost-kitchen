@@ -42,7 +42,7 @@ metrics-exporter-prometheus = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 aws-config = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
-aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-sdk-s3 = { version = "1.144.0", default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 # The enrollment GitHub login check (`enroll.rs`).
