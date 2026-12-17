@@ -156,7 +156,7 @@ function useRequestedThread(client: PluginClientContext, navigation: PluginScree
   return { state, action, retry: () => { if (state) void run(state.request, true); } };
 }
 
-/** One subscription feeds the inbox screen and mentions sidebar item. */
+/** Share mention data with the workspace and thread views. Decisions come from activity. */
 export function contributeInbox(client: PluginClientContext, useActivity: () => ActivitySnapshot | null) {
   const handle = client.subscribe(inboxItems, {}, (event) => {
     snapshot = event;
@@ -165,9 +165,12 @@ export function contributeInbox(client: PluginClientContext, useActivity: () => 
     snapshot = { status: "stale", supported: snapshot?.supported ?? null, error: error?.message ?? "Inbox connection closed", items: snapshot?.items ?? [] };
     for (const listener of listeners) listener();
   } });
-  function InboxScreen({ theme, navigation }: PluginScreenProps) {
+  const title = (params: PluginScreenProps["params"]) => params?.view === "decisions" ? "Decisions needed" : "Ghost Kitchen mentions";
+  function InboxScreen({ theme, navigation, params }: PluginScreenProps) {
+    const decisions = params?.view === "decisions";
     const current = useInbox();
     const activity = useActivity();
+    const feed = decisions ? activity : current;
     const channels = activity?.channels ?? [];
     const pending = useRef(new Set<string>());
     const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
@@ -179,9 +182,9 @@ export function contributeInbox(client: PluginClientContext, useActivity: () => 
     const { colors } = theme;
     const foreground = { color: colors.foreground };
     const muted = { color: colors.foregroundMuted };
-    const items = inboxEntries(current?.items ?? [], needsYouThreads(activity, nowSecs));
+    const items = inboxEntries(decisions ? [] : current?.items ?? [], needsYouThreads(activity, nowSecs));
     const unread = items.filter((entry) => entry.unread);
-    const visible = groupThreads(filter === "unread" ? unread : items);
+    const visible = groupThreads(!decisions && filter === "unread" ? unread : items);
     const act = async (entry: InboxEntry, action: InboxAction) => {
       const { key } = entry;
       if (pending.current.has(key)) return;
@@ -208,7 +211,7 @@ export function contributeInbox(client: PluginClientContext, useActivity: () => 
     };
     return (
       <View style={styles.screen}>
-        <Text accessibilityRole="header" style={[styles.title, foreground]}>Ghost Kitchen mentions</Text>
+        <Text accessibilityRole="header" style={[styles.title, foreground]}>{title(params)}</Text>
         {opening.state ? (
           opening.state.error === null ? (
             <Text accessibilityLiveRegion="polite" style={foreground}>Opening “{opening.state.request.title}”…</Text>
@@ -224,7 +227,7 @@ export function contributeInbox(client: PluginClientContext, useActivity: () => 
             </View>
           )
         ) : null}
-        {current || items.length ? (
+        {!decisions && (current || items.length) ? (
           <View style={styles.filters}>
             {([ ["all", "All", items.length], ["unread", "Unread", unread.length] ] as const).map(([id, label, count]) => (
               <Pressable key={id} accessibilityRole="button" accessibilityLabel={`${label}, ${count} ${count === 1 ? "thread" : "threads"}`}
@@ -237,16 +240,16 @@ export function contributeInbox(client: PluginClientContext, useActivity: () => 
             ))}
           </View>
         ) : null}
-        {error || current?.error ? <Text accessibilityRole="alert" style={{ color: colors.statusWarning }}>{error ?? current?.error}</Text> : null}
-        {!current ? <Text style={muted}>Connecting to Ghost Kitchen…</Text> : null}
-        {current?.status === "stale" ? <Text style={muted}>Showing the last inbox snapshot.</Text> : null}
+        {error || feed?.error ? <Text accessibilityRole="alert" style={{ color: colors.statusWarning }}>{error ?? feed?.error}</Text> : null}
+        {!feed ? <Text style={muted}>Connecting to Ghost Kitchen…</Text> : null}
+        {feed?.status === "stale" ? <Text style={muted}>Showing the last update.</Text> : null}
         <FlatList
           data={visible}
           keyExtractor={({ entry }) => entry.key}
           contentContainerStyle={styles.list}
-          ListEmptyComponent={current?.status === "live" ? (
+          ListEmptyComponent={feed?.status === "live" && !opening.state ? (
             <Text style={[styles.empty, muted]}>
-              {filter === "unread" ? "No unread threads." : "No channel mentions in the last 24 hours."}
+              {decisions ? "No decisions waiting." : filter === "unread" ? "No unread threads." : "No channel mentions in the last 24 hours."}
             </Text>
           ) : null}
           renderItem={({ item: { entry, startsChannel, section } }) => {
@@ -271,7 +274,7 @@ export function contributeInbox(client: PluginClientContext, useActivity: () => 
       </View>
     );
   }
-  const cleanup = client.addScreen({ id: INBOX_SCREEN, title: "Ghost Kitchen mentions", Component: InboxScreen });
+  const cleanup = client.addScreen({ id: INBOX_SCREEN, title, Component: InboxScreen });
   return () => { handle(); cleanup(); snapshot = null; for (const listener of listeners) listener(); };
 }
 

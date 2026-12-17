@@ -109,15 +109,8 @@ try {
       const [active, quiet] = state.sessions;
       for (const step of steps) {
         if (step === "mention") {
-          // Buzz mentions → Open thread: the inbox records the mention, then opens the session.
-          await page.goto(state.url);
-          await sleep(1500);
-          if (phone) {
-            const menu = page.getByRole("button", { name: /sidebar|menu/i });
-            if (await menu.count()) await press(menu);
-            await sleep(800);
-          }
-          await press(page.getByTestId("plugin-sidebar-buzz-channels-buzz-mentions"));
+          // The decision shortcut opens a lone thread directly. Exercise the full inbox here.
+          await page.goto(`${state.url}h/${encodeURIComponent(state.serverId)}/plugin/buzz-channels/surface/inbox`);
           await page.getByText("Open thread").first().waitFor({ timeout: 30_000 });
           await sleep(1500);
           await shot("mention-inbox");

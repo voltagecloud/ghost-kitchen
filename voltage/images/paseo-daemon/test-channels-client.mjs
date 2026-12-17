@@ -125,7 +125,7 @@ const rendered = (view) => JSON.stringify(view.toJSON());
 /** The text a rendered node shows, its nested texts joined. */
 const textOf = (node) => typeof node === "string" ? node : node.children.map(textOf).join("");
 
-test("the sidebar has Ghost Kitchen mentions and no Ghost Kitchen channels section; the plugin has no channels screen", async (t) => {
+test("the sidebar shows only decisions, never ordinary unread mentions", async (t) => {
   const app = fixture();
   const opened = [];
   const props = { theme, currentScreen: null, openScreen: (destination) => opened.push(destination) };
@@ -136,8 +136,9 @@ test("the sidebar has Ghost Kitchen mentions and no Ghost Kitchen channels secti
   assert.deepEqual([...app.views.keys()], ["recent-workspaces"]);
   // No work board panel: OrderUp owns it. The only panel is People.
   assert.deepEqual([...app.panels.keys()], ["buzz-people"]);
-  assert.equal(app.sidebar.get("buzz-mentions").title, "Ghost Kitchen mentions");
-  assert.equal(app.screens.get("inbox").title, "Ghost Kitchen mentions");
+  assert.equal(app.sidebar.get("buzz-mentions").title, "Decisions needed");
+  assert.equal(app.screens.get("inbox").title({}), "Ghost Kitchen mentions");
+  assert.equal(app.screens.get("inbox").title({ view: "decisions" }), "Decisions needed");
   let view;
   t.after(async () => {
     if (view) await act(() => view.unmount());
@@ -145,22 +146,16 @@ test("the sidebar has Ghost Kitchen mentions and no Ghost Kitchen channels secti
   });
   await act(() => { view = create(React.createElement(Mentions, props)); });
   const labels = () => sidebarRows(view).map(({ label }) => label);
-  assert.deepEqual(labels(), ["Ghost Kitchen mentions"]);
+  assert.deepEqual(labels(), []);
   await app.publish("channels.activity", activity);
-  assert.deepEqual(labels(), ["Ghost Kitchen mentions"]);
+  assert.deepEqual(labels(), []);
   assert.doesNotMatch(rendered(view), /Ghost Kitchen channels|All channels|\d+ active/);
-  await act(() => sidebarRows(view)[0].onPress());
-  assert.deepEqual(opened, [{ screenId: "inbox" }]);
-  await act(() => view.update(React.createElement(Mentions, { ...props, currentScreen: { screenId: "inbox", params: {} } })));
-  assert.equal(sidebarRows(view)[0].active, true);
-  await act(() => view.update(React.createElement(Mentions, props)));
-
   const item = { type: "thread", channel: payments.channel, root_id: hex(1), latest_event_id: hex(2),
     latest_event_time: 100, mentioning_author: hex(3), mentioned_key: hex(4), preview: "Please check this", unread: true };
-  for (const [supported, label] of [[null, "Ghost Kitchen mentions"], [false, "Ghost Kitchen mentions"], [true, "Ghost Kitchen mentions · 1 unread"]]) {
+  for (const supported of [null, false, true]) {
     await app.publish("inbox.items", { status: "live", error: null, supported,
-      items: [item, { ...item, root_id: hex(3), unread: false }] });
-    assert.deepEqual(labels(), [label]);
+      items: Array.from({ length: 100 }, (_, index) => ({ ...item, root_id: hex(index + 1) })) });
+    assert.deepEqual(labels(), []);
   }
   // First-time team setup stays in Paseo's New workspace menu.
   assert.ok(app.newWorkspaceItems.has("buzz-workspace-request"), "workspace creation stays in New workspace");
@@ -310,33 +305,70 @@ test("needs-you reaches only the owner whose agent asks: two people with their o
   await act(() => { view = create(React.createElement(React.Fragment, null,
     React.createElement(Mentions, { theme, currentScreen: null, openScreen: start }),
     inboxFor(Inbox, { navigation: { openAgent() {}, openWorkspace() {} } }))); });
-  const label = () => sidebarRows(view)[0].label;
+  const label = () => sidebarRows(view)[0]?.label;
   const needsCards = () => view.root.findAll((node) => node.props?.testID === "buzz-inbox-needs-you" && typeof node.type === "string");
-  assert.equal(label(), "Ghost Kitchen mentions");
+  assert.equal(label(), undefined);
 
   // Sam's agent waits on Sam, not on Avery: nothing reaches her inbox.
   const samAsks = { ...meeting, agents: [summaryAgent(1, "working", avery), summaryAgent(2, "needs-you", sam)] };
   await as(avery, [samAsks]);
-  assert.equal(label(), "Ghost Kitchen mentions");
+  assert.equal(label(), undefined);
   assert.equal(needsCards().length, 0);
   // On Sam's daemon the same thread needs him.
   await as(sam, [samAsks]);
-  assert.equal(label(), "Ghost Kitchen mentions · 1 unread");
+  assert.equal(label(), "1 decision needed");
   assert.equal(needsCards().length, 1);
 
   // Avery's own agent waits on her.
   const averyAsks = { ...meeting, agents: [summaryAgent(1, "needs-you", avery), summaryAgent(2, "stopped", sam)] };
   await as(avery, [averyAsks]);
-  assert.equal(label(), "Ghost Kitchen mentions · 1 unread");
+  assert.equal(label(), "1 decision needed");
   assert.match(textOf(needsCards()[0]), /Avery's agent Agent 1 is waiting on a decision/);
 
   // A snapshot without a viewer (an older daemon) routes nothing.
   await as(null, [averyAsks]);
-  assert.equal(label(), "Ghost Kitchen mentions");
+  assert.equal(label(), undefined);
   assert.equal(needsCards().length, 0);
 });
 
-test("the viewer's own needs-you threads go to Ghost Kitchen mentions and its unread count, merged with a mention of the same thread", async (t) => {
+test("one decision opens its thread once, multiple decisions list only the waiting threads", async (t) => {
+  const app = fixture({ rpc: async () => ({ agentId: "waiting", imported: true }) });
+  const opened = [], agents = [];
+  const props = { theme, currentScreen: null, openScreen: (input) => opened.push(input) };
+  const bar = app.sidebar.get("buzz-mentions").Component;
+  const screen = app.screens.get("inbox").Component;
+  const ask = { ...thread(31), rootPreview: "Choose the branch", agents: [summaryAgent(1, "needs-you", sam)] };
+  const second = { ...ask, root: hex(32), rootPreview: "Confirm the release" };
+  const update = (threads) => app.publish("channels.activity", { ...activity, viewer: sam.pubkey, channels: [{ ...payments, threads }] });
+  const navigation = { openAgent: ({ agentId }) => agents.push(agentId) };
+  let view, page;
+  t.after(async () => { await act(() => { view?.unmount(); page?.unmount(); }); app.cleanup(); });
+  await update([ask, second]);
+  await act(() => { view = create(React.createElement(bar, props)); });
+  await act(() => sidebarRows(view)[0].onPress());
+  assert.deepEqual(opened, [{ screenId: "inbox", params: { view: "decisions" } }]);
+  await app.publish("inbox.items", { status: "live", error: null, supported: true, items: [{
+    type: "thread", channel: payments.channel, root_id: hex(33), latest_event_id: hex(34),
+    latest_event_time: 100, mentioning_author: hex(3), mentioned_key: hex(4), preview: "Unrelated mention", unread: true,
+  }] });
+  await act(() => {
+    view.update(React.createElement(bar, { ...props, currentScreen: opened[0] }));
+    page = create(inboxFor(screen, { navigation, params: opened[0].params }));
+  });
+  assert.equal(sidebarRows(view)[0].active, true);
+  assert.match(rendered(page), /Choose the branch/);
+  assert.match(rendered(page), /Confirm the release/);
+  assert.doesNotMatch(rendered(page), /Unrelated mention|Unread,/);
+  await update([ask]);
+  assert.deepEqual(agents, []);
+  await act(async () => { sidebarRows(view)[0].onPress(); });
+  assert.deepEqual(app.opened, [{ rpc: "thread.open", input: { channel: payments.channel, root: ask.root } }]);
+  assert.deepEqual(agents, ["waiting"]);
+  await update([]);
+  assert.deepEqual(sidebarRows(view), []);
+});
+
+test("the sidebar counts only decisions while the inbox still merges mentions by thread", async (t) => {
   const { personColor } = await import("./channels/shared/colors.mjs");
   const app = fixture({ rpc: async () => ({ agentId: "imported-3", imported: true }) });
   const Mentions = app.sidebar.get("buzz-mentions").Component;
@@ -366,7 +398,7 @@ test("the viewer's own needs-you threads go to Ghost Kitchen mentions and its un
   await asSam([work, { ...work, directory: "other" }]);
   await act(() => { view = create(page()); });
   // Without inbox support, the needs-you threads still count.
-  assert.deepEqual(sidebarRows(view).map((row) => row.label), ["Ghost Kitchen mentions · 3 unread"]);
+  assert.deepEqual(sidebarRows(view).map((row) => row.label), ["3 decisions needed"]);
 
   const cards = () => view.root.findAll((node) => ["buzz-inbox-needs-you", "buzz-inbox-card"].includes(node.props?.testID) && typeof node.type === "string");
   assert.deepEqual(cards().map((node) => [node.props.testID, textOf(node.find((child) => child.props?.accessibilityRole === "header"))]), [
@@ -390,7 +422,7 @@ test("the viewer's own needs-you threads go to Ghost Kitchen mentions and its un
   const item = { type: "thread", channel: work.channel, root_id: both.root, latest_event_id: hex(95),
     latest_event_time: 100, mentioning_author: hex(3), mentioned_key: hex(4), preview: "Can you look?", unread: false };
   await app.publish("inbox.items", { status: "live", error: null, supported: true, items: [item, { ...item, root_id: hex(96), latest_event_id: hex(97), unread: true }] });
-  assert.equal(sidebarRows(view).at(-1).label, "Ghost Kitchen mentions · 4 unread");
+  assert.equal(sidebarRows(view).at(-1).label, "3 decisions needed");
   const merged = cards().find((node) => node.props.testID === "buzz-inbox-card" && /Rollback window/.test(textOf(node)));
   assert.equal(textOf(line(merged)), "Sam's agent Agent 5 is waiting on a decision");
   assert.equal(cards().filter((node) => /Rollback window/.test(textOf(node))).length, 1);
@@ -400,7 +432,7 @@ test("the viewer's own needs-you threads go to Ghost Kitchen mentions and its un
   // When the agents report another state, the threads leave the inbox.
   await asSam([{ ...work, threads: [plain, { ...decide, agents: [summaryAgent(3, "working", sam)] }] }]);
   assert.equal(view.root.findAll((node) => node.props?.testID === "buzz-inbox-needs-you" && typeof node.type === "string").length, 0);
-  assert.equal(sidebarRows(view).at(-1).label, "Ghost Kitchen mentions · 1 unread");
+  assert.deepEqual(sidebarRows(view), []);
 });
 
 test("Ghost Kitchen mentions renders again each minute: a decision that turns a day old leaves without a new snapshot", async (t) => {
@@ -416,10 +448,10 @@ test("Ghost Kitchen mentions renders again each minute: a decision that turns a 
   const asks = { ...thread(30), agents: [summaryAgent(1, "needs-you", sam, 86_370)] };
   await app.publish("channels.activity", { ...activity, viewer: sam.pubkey, channels: [{ ...payments, threads: [asks] }] });
   await act(() => { view = create(React.createElement(Mentions, { theme, currentScreen: null, openScreen: start })); });
-  assert.equal(sidebarRows(view)[0].label, "Ghost Kitchen mentions · 1 unread");
+  assert.equal(sidebarRows(view)[0].label, "1 decision needed");
   // A minute passes and the subscription stays quiet: no snapshot is published.
   await act(() => { t.mock.timers.tick(60_000); });
-  assert.equal(sidebarRows(view)[0].label, "Ghost Kitchen mentions");
+  assert.deepEqual(sidebarRows(view), []);
 });
 
 test("the inbox hides Reply and says Read-only in a channel where the viewer cannot post", async (t) => {

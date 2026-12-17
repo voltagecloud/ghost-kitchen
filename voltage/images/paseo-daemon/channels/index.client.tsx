@@ -13,9 +13,11 @@ import { contributeSpeakers } from "./client/speakers";
 import { contributeThreadView, goalHook } from "./client/thread-view";
 import { contributeMentions } from "./client/mentions";
 import { activity, type ActivitySnapshot } from "./shared/contracts";
-import { contributeInbox, inboxEntries, needsYouThreads, useInbox, INBOX_SCREEN } from "./client/inbox";
+import { contributeInbox, needsYouThreads, useInbox, INBOX_SCREEN } from "./client/inbox";
 import { contributeRecentSidebar } from "./client/recent";
 import { contributeLificIntake } from "./client/lific-intake";
+import { requestThread } from "./client/open-thread";
+import { plainText } from "./shared/status.mjs";
 import { contributePeople } from "./client/people";
 
 // One subscription per host feeds every surface of this plugin.
@@ -27,16 +29,21 @@ const store = {
 };
 const useActivity = () => useSyncExternalStore(store.subscribe, store.read, store.read);
 
-function MentionsSidebar({ openScreen, currentScreen }: PluginSidebarItemProps) {
-  const inbox = useInbox();
-  const current = useActivity();
-  const nowSecs = useNowSecs();
-  const needs = needsYouThreads(current, nowSecs);
-  // Unread mentions count only where the CLI supports the inbox; threads that need you come from activity.
-  const unread = inboxEntries(inbox?.supported === true ? inbox.items : [], needs).filter((entry) => entry.unread).length;
-  const label = inbox?.supported === true || needs.length > 0 ? `Ghost Kitchen mentions · ${unread} unread` : "Ghost Kitchen mentions";
-  return <SidebarRow icon="AtSign" label={label} active={currentScreen?.screenId === INBOX_SCREEN}
-    onPress={() => openScreen({ screenId: INBOX_SCREEN })} />;
+function DecisionSidebar({ openScreen, currentScreen }: PluginSidebarItemProps) {
+  const needs = needsYouThreads(useActivity(), useNowSecs());
+  if (!needs.length) return null;
+  const label = needs.length === 1 ? "1 decision needed" : `${needs.length} decisions needed`;
+  const open = () => openScreen({ screenId: INBOX_SCREEN, params: { view: "decisions" } });
+  const go = () => {
+    if (needs.length > 1) return open();
+    const { channel, thread } = needs[0];
+    requestThread(open, {
+      channel, root: thread.root,
+      title: plainText(thread.rootPreview || thread.lastPreview || "") || "Channel thread",
+    });
+  };
+  return <SidebarRow icon="AtSign" label={label} active={currentScreen?.screenId === INBOX_SCREEN && currentScreen.params?.view === "decisions"}
+    onPress={go} />;
 }
 
 // A hoisted declaration: the host copies CommonJS exports before later statements run.
@@ -59,7 +66,7 @@ export function registerClient(client: PluginClientContext, useRead?: Parameters
     ...(typeof client.addNewWorkspaceItem === "function"
       ? [client.addNewWorkspaceItem({ id: "buzz-workspace-request", Component: WorkspaceRequestForm })]
       : []),
-    client.addSidebarHeaderItem({ id: "buzz-mentions", title: "Ghost Kitchen mentions", Component: MentionsSidebar }),
+    client.addSidebarHeaderItem({ id: "buzz-mentions", title: "Decisions needed", Component: DecisionSidebar }),
     // The id stays, so a row item someone hid in the sidebar's Show menu stays hidden.
     client.addWorkspaceRowBadgeItem({
       id: "buzz-channel-activity", title: "Ghost Kitchen thread status", icon: "MessagesSquare",

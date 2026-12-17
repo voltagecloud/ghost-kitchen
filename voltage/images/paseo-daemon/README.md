@@ -324,6 +324,7 @@ Literal slug directories and hashed names come directly from the shared Rust imp
 Rootless workspaces need no repository.
 
 The daemon registers `~/buzz` and every workspace root before manifest cloning.
+Paseo labels the local fallback project **Restored threads** and the daemon working directory `~/assistant` **Assistant sessions**. The latter includes Order Up worker sessions. The daemon leaves custom project names, checkout labels, relay channels and session paths alone.
 Workspace directories stay empty; their `cwd` selects the session's posting channel.
 `buzz-source` entries are prompt context, not source views or prefetch requests.
 The assistant clones a needed repository with `paseo-code clone owner/repository` and reads under `~/code/<owner>/<repository>`.
@@ -680,10 +681,10 @@ It is phase 1 of [Ghost Kitchen shared channels in Paseo](../../paseo-shared-cha
 
 | Surface | Shows |
 | --- | --- |
-| Sidebar item **Ghost Kitchen mentions** | Opens the mentions inbox. It shows the unread count when the installed `buzz` CLI supports the inbox or when a thread needs you; threads that need you count as unread |
+| Sidebar item **Decisions needed** | Shows only while your agents are waiting for a decision. One waiting thread opens directly. Several open a list of waiting threads with **Open thread** on each card. Ordinary mentions do not count. |
 | **Recently active** sidebar view | Workspaces grouped by attention and activity. Select it under **Settings → Sidebar → Sidebar view**. Expand **Older** to find quiet workspaces after seven days of inactivity. |
 | Workspace row status | The workspace's most urgent thread: its state and title, and `+N` more threads that need someone or run. When none does, its newest recent quiet thread as **Quiet**. Pressing it opens that thread in the native thread view: the workspace's session bound to it, else the thread as a session (`thread.open`). A row item has no client navigation, so the thread opens through the **Ghost Kitchen mentions** screen, which shows **Opening “title”…**, then the session, or the error with **Try again**. The rest of the row still opens the workspace |
-| **Ghost Kitchen mentions** screen | The only "needs you" inbox. Mentions from the inbox CLI, and the threads where an agent of yours, the daemon owner, waits on a decision by a fresh progress summary (24 hours). Another owner's agent waits on that owner, not on you. Those threads show under **Needs your attention** as `Sam's agent Scout is waiting on a decision`, with **Needs you** and **Open thread**, which opens the thread in the native thread view. They leave once the agents report another state. A mention of such a thread is one card with both lines. Progress summaries come only from public owners, so a private workspace's agents add no card; Paseo's own session attention still shows them |
+| **Ghost Kitchen mentions** screen | The standard view combines mentions from the inbox CLI with threads where an agent of yours, the daemon owner, waits on a decision by a fresh progress summary (24 hours). Another owner's agent waits on that owner, not on you. Those threads show under **Needs your attention** as `Sam's agent Scout is waiting on a decision`, with **Needs you** and **Open thread**, which opens the thread in the native thread view. They leave once the agents report another state. A mention of such a thread is one card with both lines. Progress summaries come only from public owners, so a private workspace's agents add no card; Paseo's own session attention still shows them |
 | **Mention a channel member** composer item | In a `buzz-threads` session with a recorded channel: a searchable member list, and suggestions for a trailing `@` token inside Paseo's sheets. See [Mention suggestions](#mention-suggestions) |
 
 The plugin has no channel list screen or work board. A thread is a session in its workspace, opened from Ghost Kitchen mentions or the workspace row. OrderUp owns the work-status board.
