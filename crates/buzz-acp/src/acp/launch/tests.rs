@@ -47,6 +47,7 @@ for line in sys.stdin:
               'hermes': os.environ.get('HERMES_ACP_SKIP_CONFIGURED_MCP'),
               'codex': os.environ.get('CODEX_CONFIG'),
               'prefix': os.environ.get('BUZZ_ACP_LAUNCH_PREFIX'),
+              'job': {k: v for k, v in os.environ.items() if k.startswith('BUZZ_JOB_EVENT_')},
               'sessionId': 'ses_test', 'meta': request.get('params', {}).get('_meta')}
     print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
 "#,
@@ -57,7 +58,14 @@ for line in sys.stdin:
         // A CLI new enough for `--thinking-display`, so only the prefix can
         // keep summaries off.
         let claude = dir.join("claude");
-        fs::write(&claude, "#!/bin/sh\necho '2.1.284 (Claude Code)'\n").unwrap();
+        fs::write(
+            &claude,
+            r#"#!/bin/sh
+if [ -n "${BUZZ_JOB_EVENT_SOCKET+x}${BUZZ_JOB_EVENT_GRANT+x}${BUZZ_JOB_EVENT_SCOPE+x}${BUZZ_JOB_EVENT_OWNER+x}" ]; then exit 1; fi
+echo '2.1.284 (Claude Code)'
+"#,
+        )
+        .unwrap();
         fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
         Self(dir)
     }
@@ -79,6 +87,10 @@ for line in sys.stdin:
         }
         cmd.args(["--exact", "acp::launch::tests::spawn_child", "--nocapture"])
             .env(CHILD, mode)
+            .env("BUZZ_JOB_EVENT_SOCKET", "/private/events.sock")
+            .env("BUZZ_JOB_EVENT_GRANT", "harness-only")
+            .env("BUZZ_JOB_EVENT_SCOPE", "harness-only")
+            .env("BUZZ_JOB_EVENT_OWNER", "harness-only")
             .env_remove("CODEX_CONFIG")
             .env_remove("HERMES_ACP_SKIP_CONFIGURED_MCP")
             .env("CLAUDE_CODE_EXECUTABLE", self.0.join("claude"))
@@ -149,6 +161,16 @@ fn invalid_or_unavailable_wrapper_never_falls_back_to_worker() {
     }
 }
 
+#[test]
+fn ineligible_job_socket_never_starts_an_eager_adapter() {
+    for mode in ["unbound", "deny-only"] {
+        let f = Fixture::new();
+        f.run(mode, Some(&f.prefix()));
+        assert!(!f.0.join("wrapper.jsonl").exists());
+        assert!(!f.0.join("worker-started").exists());
+    }
+}
+
 #[tokio::test]
 async fn spawn_child() {
     let Ok(mode) = std::env::var(CHILD) else {
@@ -175,6 +197,27 @@ async fn spawn_child() {
             ])
             .unwrap();
             let config = Config::from_args(args).unwrap();
+            if matches!(mode.as_str(), "unbound" | "deny-only") {
+                let mut config = config;
+                config.lazy_pool = false;
+                if mode == "deny-only" {
+                    config.deny_only = true;
+                    config.bound_session = Some(crate::config::BoundSession::Thread {
+                        channel_id: uuid::Uuid::new_v4(),
+                        thread_root: "a".repeat(64),
+                    });
+                }
+                let (tx, rx) = tokio::sync::watch::channel(());
+                let (ready, _receiver) = tokio::sync::oneshot::channel();
+                let err = crate::run_harness(config, tx, rx, ready, None)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "job events require a bound developer session"
+                );
+                return;
+            }
             // A second spawn uses the same host configuration after shutdown,
             // just as a replacement worker does. No prefix is consumed once.
             for _ in 0..2 {
@@ -209,6 +252,10 @@ async fn spawn_child() {
                 };
                 assert_eq!(probe["argv"], expected, "{name}");
                 assert!(probe["prefix"].is_null());
+                assert_eq!(
+                    probe["job"],
+                    json!({"BUZZ_JOB_EVENT_SOCKET": "/private/events.sock"})
+                );
                 if name == "hermes-acp" {
                     assert_eq!(probe["hermes"], "1");
                 }

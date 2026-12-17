@@ -191,7 +191,7 @@ fn termination_record(
 }
 
 fn helper(action: &str) -> Command {
-    let mut command = Command::new("buzz-agent-checkpoint");
+    let mut command = crate::job_env::helper("buzz-agent-checkpoint");
     command.arg(action);
     command
 }

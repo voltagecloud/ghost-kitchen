@@ -975,7 +975,7 @@ async fn inspect_checkout(dir: &Path) -> Option<WorkspaceEntry> {
 }
 
 fn git_command(dir: &Path, args: &[&str]) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("git");
+    let mut command = crate::job_env::helper("git");
     command
         .arg("-C")
         .arg(dir)
