@@ -11,6 +11,7 @@ import { freshness } from "./shared/thread-status.mjs";
 import { goalHistory, goalReads, useLinkedGoals, type GoalRead } from "./client/linked-goals";
 import { contributeHandoffs } from "./client/handoffs";
 import { contributeSpeakers } from "./client/speakers";
+import { contributeDownloads } from "./client/downloads";
 import { contributeThreadView, goalHook } from "./client/thread-view";
 import { contributeMentions } from "./client/mentions";
 import { activity, type ActivitySnapshot } from "./shared/contracts";
@@ -79,6 +80,7 @@ export function registerClient(client: PluginClientContext, useRead?: Parameters
     contributeMentions(client),
     contributeHandoffs(client, useGoals),
     contributeSpeakers(client),
+    contributeDownloads(client),
     contributeThreadView(client, useActivity, {}, useInbox, useGoals),
     contributePeople(client, useActivity, useInbox),
     contributeLificIntake(client, useActivity),

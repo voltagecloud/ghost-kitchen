@@ -674,6 +674,44 @@ The assistant can read files only under `~/code`; reads of `/proc`, `/sys`, `/et
 These rules reduce what a prompt-injected assistant can leak; they are not a hard boundary, because the `buzz` CLI and the Git helper need the gateway key and the read token in the daemon's environment.
 The gateway key's limited, revocable delegation and the read-only token are the boundary.
 
+## Download files from a personal chat
+
+Ask the hosted personal assistant for a named file. In Paseo web or desktop,
+select **Download** next to its name. Reopening the conversation restores each
+attachment from the message. The browser or desktop client controls where it saves.
+
+The assistant follows the [file response contract](assistant.md#downloadable-files-in-this-chat).
+Only completed personal assistant replies can show download controls. It creates a local Blob on
+each click and revokes the temporary URL. The daemon never writes the file.
+An attachment stays in the conversation history with the same visibility as its
+message. Keep private data out of prompts and generated documents.
+
+| Extension | Contents |
+| --- | --- |
+| `.md`, `.txt`, `.csv`, `.json` | UTF-8 text, including its original line endings. JSON must parse. CSV rejects formula-like fields and separator directives. Use a workbook for those values. |
+| `.pdf` | Simple printable ASCII text, wrapped to 84 columns with 60 lines per page and at most 20 pages. |
+| `.xlsx` | A single unformatted worksheet with literal strings and numbers. No formulas, macros or external data. |
+
+Use a filename with a stem of up to 80 ASCII letters, numbers, spaces, hyphens and underscores.
+Start with a letter or digit and use one extension. Each message can contain up to
+four files, with 65,536 UTF-16 code units per JSON block and 131,072 per message.
+A workbook supports 256 rows, 32 columns, 2,048 cells and 4,096 characters per string.
+Invalid blocks show a warning. Excess file counts, oversized messages and unfinished
+fences stay as ordinary chat text. Messages with signed speaker markers keep the
+existing speaker renderer.
+
+The channels plugin requires a daemon from 0.16.2 through 0.19.x and an app
+from 0.16.2 through 0.21.x. Downloads require the timeline renderer and
+transformer APIs and a web or Electron client with Blob downloads. Older
+hosts display the original message. Native clients without downloads direct
+the reader to web or desktop. Deploy the daemon image and reload the client
+plugin. No extra storage or service is required.
+
+Run `node voltage/images/paseo-daemon/test-downloads.mjs` for the attachment
+contract. In a synthetic personal chat, verify that reload creates no files,
+save each format by pointer and keyboard, compare the text bytes and open
+the documents in independent PDF and spreadsheet readers.
+
 ## Channel activity plugin
 
 The `buzz-channels` plugin shows Ghost Kitchen channel activity in the Paseo apps.
