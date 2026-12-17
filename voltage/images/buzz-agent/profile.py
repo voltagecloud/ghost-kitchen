@@ -432,18 +432,16 @@ def configure_models(profile, env, gemini_login, sign=True):
         env['CLAUDE_CODE_OAUTH_TOKEN'] = profile['models']['claude_oauth_token']
     if gemini_login is not None:
         configure_gemini(gemini_login)
-    # The agent's tool shell can start from a cleared environment. Forward the
-    # model credentials so tools it runs, such as buzz-agent-review, reach the
-    # runtime. buzz-acp passes them through a private 0600 file, never a command
-    # line or a workspace file. The
-    # Kubernetes host is not secret; the environment guide tells agents to check it.
-    # Forward the pod's IRSA identity configuration too: role/region names and a
-    # token-file path, not the projected token value. The token stays pod-local.
-    # This is the same identity native harness shells already inherit; Pod Identity
-    # uses a credential endpoint and authorization-token file instead.
-    env['BUZZ_ACP_MCP_FORWARD_ENV'] = ','.join(
-        name for name in (*INHERITED_MODEL_VARIABLES, *AWS_CREDENTIAL_VARIABLES,
-                          'CODEX_HOME', 'KUBERNETES_SERVICE_HOST') if env.get(name))
+    if env.get('BUZZ_TOOLS_SOCKET') == '/run/buzz-tools/tools.sock':
+        # Keep the Pod's route through adapters that clear the environment.
+        # The tools container has its own identity.
+        env['BUZZ_ACP_MCP_FORWARD_ENV'] = 'BUZZ_TOOLS_SOCKET'
+    else:
+        # Local tools such as buzz-agent-review need the model credentials
+        # and Pod identity settings through buzz-acp's private 0600 file.
+        env['BUZZ_ACP_MCP_FORWARD_ENV'] = ','.join(
+            name for name in (*INHERITED_MODEL_VARIABLES, *AWS_CREDENTIAL_VARIABLES,
+                              'CODEX_HOME', 'KUBERNETES_SERVICE_HOST') if env.get(name))
     if sign:
         step('configuring Git commit signing')
         command('/usr/local/bin/buzz-agent-account', 'init', env=env)
