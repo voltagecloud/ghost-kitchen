@@ -59,7 +59,8 @@ assert.equal(fileParts(mixed + block(files[0]))[1].file.name, "Notes.md");
 assert.equal(fileParts("Intro\r<!--\n" + block(files[0]) + "\n-->"), null);
 const csv = text => parseFile(JSON.stringify({ name: "test.csv", text }));
 for (const text of ["x|=1", 'x|" \uFEFF+1"', "sep=|\na|=1", "a;\uFEFF@sum", "a\t\uFEFF+1", "\uFEFF=1+2,3\r\n", 'x,"  @sum"', 'a;"b""c";-1', "a\t+1",
-  '"unterminated', 'x, "=1"', 'x, "  =1";safe', 'x; "  +1",safe', 'x;"a,=2"', 'x,"a;=2"', " ".repeat(32000) + "=1"]) assert.equal(csv(text), null);
+  '"unterminated', 'x, "=1"', 'x, "  =1";safe', 'x; "  +1",safe', 'x;"a,=2"', 'x,"a;=2"', " ".repeat(32000) + "=1",
+  'a,"b\n=1+2\nc"', 'Alice,"see\r\n=HYPERLINK(1)\r\nend"', 'a\t"b\n=1\nc"']) assert.equal(csv(text), null);
 for (const text of ['Name,"Doe; ""Jane"""', 'Name;"Doe, ""Jane"""',
   '"Foo; Inc",12', '"Foo";12', 'Foo,"Bar, - Greater"', '\uFEFF"a""b, +c\r\nd",12\r\n', " ".repeat(32000)]) {
   assert.deepEqual(fileBytes(csv(text)), new TextEncoder().encode(text));

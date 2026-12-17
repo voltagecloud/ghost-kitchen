@@ -20,15 +20,16 @@ const validCell = v => (plain(v) && v.length <= 4096) ||
 // and skip embedded separators and escaped quotes inside quoted fields.
 function validCsv(text) {
   // Different spreadsheet locales use different separators. Quotes only
-  // start a field after the delimiter for the current interpretation.
-  // A separator directive can select a delimiter we did not inspect.
+  // start a field after the delimiter for the current interpretation, so
+  // check every interpretation for unsafe fields, even without its
+  // delimiter. A separator directive can select a delimiter we did not inspect.
   if (/^\s*"?sep=/i.test(text)) return false;
   let valid = false;
   for (const delimiter of [",", ";", "\t", "|"]) {
-    if (delimiter !== "," && !text.includes(delimiter)) continue;
     const result = scanFields(text, delimiter);
     if (result === "unsafe") return false;
-    if (delimiter !== "|" && result === "valid") valid = true;
+    const used = delimiter === "," || text.includes(delimiter);
+    if (used && delimiter !== "|" && result === "valid") valid = true;
   }
   return valid;
 }
