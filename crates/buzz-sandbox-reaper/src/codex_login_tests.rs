@@ -64,6 +64,8 @@ struct Store {
     puts: AtomicUsize,
     fail_at: AtomicUsize,
     advances: AtomicUsize,
+    stall_advance: AtomicUsize,
+    fail_projection: StdMutex<Option<buzz_backend_kubernetes::sandbox_fake::Shared>>,
     /// The numbered advance is applied, then its response is lost.
     lose_advance_at: AtomicUsize,
 }
@@ -136,11 +138,17 @@ impl Journal for Store {
     ) -> JournalResult<'a, ()> {
         Box::pin(async move {
             let number = self.advances.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.stall_advance.load(Ordering::SeqCst) == number {
+                return std::future::pending().await;
+            }
             let mut heads = self.heads.lock().unwrap();
             if heads.get(&developer.id).map(String::as_str) != expected {
                 return Err(Error::Storage);
             }
             heads.insert(developer.id.clone(), revision.to_owned());
+            if let Some(cluster) = self.fail_projection.lock().unwrap().take() {
+                cluster.lock().unwrap().fail_secret_updates = 1;
+            }
             if self.lose_advance_at.load(Ordering::SeqCst) == number {
                 return Err(Error::Storage);
             }
@@ -553,6 +561,18 @@ async fn enrollment_activates_only_after_profile_commit_and_revokes_stale_profil
     let github = fake_github(&[("ghp_fixtureGitHubTokenDoNotLeak", "ada-l")]).await;
     let enrollment =
         Enrollment::new(GitHub::new(&github).unwrap(), store.clone()).with_broker(broker.clone());
+    let cluster = buzz_backend_kubernetes::sandbox_fake::Shared::default();
+    let daemon = crate::enroll::tests::daemon_secrets(&cluster);
+    daemon.reserve_gateway(&developer, None).await.unwrap();
+    let enrollment = enrollment.with_paseo(daemon);
+    let projection = || {
+        use base64::engine::general_purpose::STANDARD;
+        let cluster = cluster.lock().unwrap();
+        let data = &cluster.secrets["paseo-daemon-alice"]["data"];
+        data["codex_login"]
+            .as_str()
+            .map(|text| serde_json::from_slice::<Value>(&STANDARD.decode(text).unwrap()).unwrap())
+    };
     let profile = valid("alice", &"a".repeat(64));
     let response = enrollment
         .run_with_login(
@@ -575,6 +595,8 @@ async fn enrollment_activates_only_after_profile_commit_and_revokes_stale_profil
         .unwrap();
     assert!(!stored.text.contains("upstream-secret"));
     let old: Value = from_str(&stored.text).unwrap();
+    assert_eq!(projection().as_ref(), old.get("codex_login"));
+    assert!(!response.to_string().contains(cookie(&old)));
     assert!(broker.refresh(cookie(&old), NOW).await.is_ok());
     store
         .fail_at
@@ -592,10 +614,84 @@ async fn enrollment_activates_only_after_profile_commit_and_revokes_stale_profil
         .await;
     assert_eq!(failed["ok"], false);
     assert!(broker.refresh(cookie(&old), NOW).await.is_ok());
+    assert_eq!(projection().as_ref(), old.get("codex_login"));
+    // Fail the activation write after the replacement profile was persisted.
+    // A retry without another device login must activate that pending profile.
+    store
+        .fail_at
+        .store(store.puts.load(Ordering::SeqCst) + 3, Ordering::SeqCst);
+    let pending = enrollment
+        .run_with_login(
+            &developer,
+            json!({}),
+            Some(Change::Connect(tokens(
+                "workspace",
+                NOW + 3600,
+                "retry-secret",
+            ))),
+        )
+        .await;
+    assert_eq!(pending["ok"], true);
+    assert_eq!(pending["codex_login_pending"], true);
+    let disabled = Enrollment::new(GitHub::new(&github).unwrap(), store.clone())
+        .with_paseo(crate::enroll::tests::daemon_secrets(&cluster));
+    let waiting = disabled.run_with_login(&developer, json!({}), None).await;
+    assert_eq!(waiting["ok"], true);
+    assert_eq!(waiting["codex_login_pending"], true);
+    assert_eq!(projection().as_ref(), old.get("codex_login"));
+    // A stalled post-commit activation must still return the saved profile.
+    store
+        .stall_advance
+        .store(store.advances.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
+    tokio::time::pause();
+    let stalled = tokio::time::timeout(
+        std::time::Duration::from_secs(85),
+        enrollment.run_with_login(&developer, json!({}), None),
+    )
+    .await
+    .unwrap();
+    tokio::time::resume();
+    assert_eq!(stalled["ok"], true);
+    assert_eq!(stalled["codex_login_pending"], true);
+    assert!(stalled["paseo"].is_object());
+    *store.fail_projection.lock().unwrap() = Some(cluster.clone());
+    let unpublished = enrollment.run_with_login(&developer, json!({}), None).await;
+    assert_eq!(unpublished["ok"], true);
+    assert_eq!(unpublished["codex_login_pending"], true);
+    assert!(unpublished["paseo"].is_object());
+    assert_eq!(
+        enrollment.describe(&developer).await["codex_login_pending"],
+        true
+    );
+    assert_eq!(projection().as_ref(), old.get("codex_login"));
+    let retry = enrollment.run_with_login(&developer, json!({}), None).await;
+    assert_eq!(retry["ok"], true);
+    assert!(retry.get("codex_login_pending").is_none());
+    let active = projection().unwrap();
+    assert_ne!(Some(&active), old.get("codex_login"));
+    assert!(broker
+        .refresh(active["refresh_token"].as_str().unwrap(), NOW)
+        .await
+        .is_ok());
+    assert_ne!(
+        enrollment.describe(&developer).await["codex_login_pending"],
+        true
+    );
+    let mut record = broker.read(&developer).await.unwrap();
+    record.active.as_mut().unwrap().state = State::Refreshing;
+    broker.write(&developer, &mut record).await.unwrap();
+    let interrupted = enrollment.run_with_login(&developer, json!({}), None).await;
+    assert_eq!(interrupted["codex_login_pending"], true);
+    assert_eq!(interrupted["codex_login_reauth"], true);
+    assert_eq!(
+        enrollment.describe(&developer).await["codex_login_pending"],
+        true
+    );
     let disconnected = enrollment
         .run_with_login(&developer, json!({}), Some(Change::Disconnect))
         .await;
     assert_eq!(disconnected["ok"], true);
+    assert!(projection().is_none());
     // A stale profile replica must not resurrect the disconnected grant.
     store
         .values
@@ -606,6 +702,30 @@ async fn enrollment_activates_only_after_profile_commit_and_revokes_stale_profil
         broker.refresh(cookie(&old), NOW).await.unwrap_err(),
         Error::Unauthorized
     );
+}
+
+#[async_test]
+async fn dropping_http_client_does_not_cancel_rotation() {
+    let upstream = upstream().await;
+    upstream.issuer.release.forget_permits(100);
+    let store = Arc::new(Store::default());
+    let broker = broker(Arc::clone(&store), &upstream);
+    let profile = enroll(&broker, &store, None).await;
+    let seeded = broker.refresh(cookie(&profile), NOW).await.unwrap();
+    let credential = seeded["refresh_token"].as_str().unwrap();
+    let payload =
+        json!({"client_id": CLIENT_ID, "grant_type":"refresh_token", "refresh_token":credential});
+    let request = Request::post("/oauth/token")
+        .header("content-type", "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    let client = spawn(server::router(broker.clone()).oneshot(request));
+    upstream.issuer.entered.notified().await;
+    client.abort();
+    assert!(client.await.unwrap_err().is_cancelled());
+    upstream.issuer.release.add_permits(1);
+    assert!(broker.refresh(credential, NOW).await.is_ok());
+    assert_eq!(upstream.issuer.calls.load(Ordering::SeqCst), 1);
 }
 
 #[async_test]

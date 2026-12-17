@@ -200,7 +200,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
   const [update, setUpdate] = useState(false);
   const [replaceSigningKey, setReplaceSigningKey] = useState(false);
   // Null until the owner changes a switch: Run setup then keeps the current grant's.
-  const [hostedPermissions, setHostedPermissions] = useState<GatewayPermission[] | null>(null);
+  const [hostedPermissions, setHostedPermissions] = useState<GatewayPermission[] | null>(current.pendingPermissions ?? null);
   const [submittedSetupId, setSubmittedSetupId] = useState<string>();
   const [namePrefix, setNamePrefix] = useState("");
   const [runtime, setRuntime] = useState<"codex" | "claude">("codex");
@@ -237,10 +237,15 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
   useEffect(() => {
     const result = current?.credentialSetup;
     if (submittedSetupId && result?.id === submittedSetupId) {
-      if (result.phase === "done") clearCredentialDraft();
+      if (result.phase === "done") {
+        const granted = current?.gateway?.permissions;
+        if (granted && hostedPermissions && granted.length === hostedPermissions.length &&
+            hostedPermissions.every(p => granted.includes(p))) setHostedPermissions(null);
+        clearCredentialDraft();
+      }
       else if (result.phase === "error") setSubmittedSetupId(undefined);
     }
-  }, [current?.credentialSetup, submittedSetupId]);
+  }, [current?.credentialSetup, submittedSetupId, current?.gateway?.permissions, hostedPermissions]);
   // A different or no longer admitted gateway takes its QR code with it.
   useEffect(() => { setPairingQr(null); }, [current?.gateway?.pubkey, current?.gateway?.admitted]);
   useEffect(() => { if (!current?.loginReady) setConfirmedLoginId(null); }, [current?.loginId]);
@@ -598,7 +603,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
               ["Create an OpenRouter API key", "https://openrouter.ai/keys"],
             ].map(([label, url]) => <SettingsAction key={label} label={label} actionLabel="Copy provider page link" disabled={disabled} onPress={() => copy(url, "Provider page link copied. Open it in your browser.")} />)}
             {profileFields.filter(([key]) => isModelField(key)).map(renderCredential)}
-            <SettingsAction label="ChatGPT device sign-in with a dedicated subscription for remote agents" actionLabel="Sign in with ChatGPT" disabled={disabled || !current.loginAvailable} onPress={() => perform(async () => { setConfirmedLoginId(null); await startJob({ targetRevision: current.targetRevision, operation: "login" }); }, "Cannot start dedicated ChatGPT sign-in. Check the approved staging connection and matching private bundle.")} />
+            <SettingsAction label="ChatGPT device sign-in for your remote agents and hosted personal assistant" actionLabel="Sign in with ChatGPT" disabled={disabled || !current.loginAvailable} onPress={() => perform(async () => { setConfirmedLoginId(null); await startJob({ targetRevision: current.targetRevision, operation: "login" }); }, "Cannot start dedicated ChatGPT sign-in. Check the approved staging connection and matching private bundle.")} />
             {!current.loginAvailable && <SettingsRow label="Device sign-in requires the matching private bundle with its pinned Codex helper and the approved Voltage staging connection. You can use an API key or subscription token instead." />}
             {current.loginRunning && <SettingsAction label="Cancel this dedicated sign-in without enrolling anything" actionLabel="Cancel sign-in" disabled={stale} onPress={() => perform(async () => { await cancelSignIn({ targetRevision: current.targetRevision, loginId: current.loginId ?? undefined }); }, "Cannot cancel sign-in.")} />}
             {current.loginReady && <>
@@ -644,7 +649,6 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
                     gatewayPermissions: hostedPermissions,
                   });
                   setSubmittedSetupId(result.setupId);
-                  setHostedPermissions(null);
                 }, "Cannot start setup. Check the entered fields and keep combined UTF-8 configuration and credentials under 32 KiB.");
               }}
             />

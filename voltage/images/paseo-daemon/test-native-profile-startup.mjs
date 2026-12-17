@@ -65,6 +65,7 @@ return {publicKey:createPublicKey(key).export({format:"der",type:"spki"}).subarr
     BUZZ_RELAY_URL: "wss://buzz.invalid",
     BUZZ_PRIVATE_KEY: "1".repeat(64), BUZZ_PASEO_OWNER: owner,
     GITHUB_READ_TOKEN_REPOSITORIES: "[]",
+    PASEO_CREDENTIALS_DIR: temporary,
     // Never the host's credentials directory.
     BUZZ_PASEO_WORK_ACCOUNTS_FILE: path.join(temporary, "absent-work-accounts.json"),
   };
@@ -185,6 +186,12 @@ return {publicKey:createPublicKey(key).export({format:"der",type:"spki"}).subarr
   // Always enabled: work accounts can be added after startup, and Paseo never
   // reloads plugin entries. With no token or account it reports nothing.
   assert.equal(fresh.plugins["buzz-hosted-usage"].enabled, true);
+  const grant = path.join(temporary, "codex-login.json");
+  await writeFile(grant, "malformed-optional-login");
+  // Alternate work-account directories do not redirect shared login discovery.
+  assert.equal(boot([], { CODEX_ACCESS_TOKEN: "at-synthetic" }).status, 0);
+  assert.doesNotMatch(JSON.stringify(await readConfig()), /shared-login.mjs/);
+  await rm(grant);
   const codexBoot = boot([], { CODEX_ACCESS_TOKEN: "at-synthetic-usage" });
   assert.equal(codexBoot.status, 0);
   const codexConfig = await readConfig();

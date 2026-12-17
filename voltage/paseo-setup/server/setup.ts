@@ -44,6 +44,10 @@ import { identityFailureCode, type IdentityFailure } from "../shared/identity";
 import { startRenewal } from "./renewal";
 
 const setupReport = z.object({
+  gateway_pending: z.boolean().optional(),
+  gateway_changed: z.boolean().optional(),
+  codex_login_reauth: z.boolean().optional(),
+  codex_login_pending: z.boolean().optional(),
   gateway_pubkey: publicKey,
   signing_key_to_add: z.string().max(1024).nullable().optional(),
   channels: z.object({ admitted: z.boolean() }),
@@ -83,6 +87,10 @@ export function gatewayPermissionArgs(permissions: readonly GatewayPermission[] 
 function safeFailure(stderr: string): string {
   if (stderr.includes("agent_channel_limit")) return "A worker can receive mentions in up to 64 channels. Turn off Add to all my channels and retry the import.";
   if (stderr.includes("ChatGPT login owner or approved staging destination changed")) return "ChatGPT login owner or staging destination changed. Sign in again.";
+  if (stderr.includes("Gateway changed. Review its permissions"))
+    return "Gateway changed. Refresh access and review its permissions before retrying setup.";
+  if (stderr.includes("profile write could not be confirmed"))
+    return "Check the stored profile before retrying. If you generated a signing key, replace it on retry and add the new public key to GitHub.";
   if (membershipRequired(stderr))
     return "Ask the Ghost Kitchen operator to admit your owner public key, then check access again.";
   if (
@@ -159,6 +167,7 @@ export default function contribute(server: PluginServerContext) {
   let workspaces: z.infer<typeof workspace>[] = [];
   let agents: z.infer<typeof agent>[] = [];
   let gateway: { pubkey: string; admitted: boolean; permissions: GatewayPermission[] | null } | null = null;
+  let pendingSetup: { pubkey: string; gateway: boolean; permissions: GatewayPermission[] | null } | null = null;
   let gatewayState: "unchecked" | "absent" | "pending" | "ready" | "unavailable" = "unchecked";
   let readyWorkspace:
     | (z.infer<typeof workspace> & {
@@ -177,13 +186,18 @@ export default function contribute(server: PluginServerContext) {
     clearLogin();
     targetRevision = randomUUID();
     admission = "unchecked";
+    pendingSetup = null;
     channels = []; workspaces = []; agents = []; gateway = null; gatewayState = "unchecked";
     readyWorkspace = null; signingKey = undefined; catalogError = undefined; profile = null; job = null;
     credentialSetup = null;
   };
 
   const changingGateway = (pubkey: string | null) => {
-    if (!gateway || gateway.pubkey === pubkey) return;
+    // A missing profile can be temporary. Only a confirmed replacement
+    // invalidates the pending grant and its requested permission reduction.
+    const replaced = !!(pubkey && pendingSetup && pendingSetup.pubkey !== pubkey);
+    if (replaced) pendingSetup = null;
+    if (!replaced && (!gateway || gateway.pubkey === pubkey)) return;
     // Reject queued requests carrying the previous gateway's revision.
     clearLogin();
     targetRevision = randomUUID();
@@ -293,6 +307,11 @@ export default function contribute(server: PluginServerContext) {
       gateway.admitted = next.gateway_admitted === true;
       gateway.permissions = next.gateway_permissions ?? null;
     }
+    if (enrolled && profile?.codex_login_pending === false && !pendingSetup?.gateway) pendingSetup = null;
+    if (gateway && (pendingSetup || profile?.codex_login_pending)) {
+      gateway.admitted = false;
+      gateway.permissions = null;
+    }
     gatewayState = checkFailed ? "unavailable"
       : gateway ? (gateway.admitted ? "ready" : "pending") : "absent";
     if (!gateway?.admitted) readyWorkspace = null;
@@ -397,6 +416,7 @@ export default function contribute(server: PluginServerContext) {
       agents,
       gateway,
       gatewayState,
+      pendingPermissions: pendingSetup?.permissions ?? null,
       readyWorkspace,
       signingKey,
       catalogError,
@@ -569,6 +589,7 @@ export default function contribute(server: PluginServerContext) {
           if (request.useChatgptLogin && (!pendingLogin || pendingLogin.id !== request.loginId || pendingLogin.expires <= Date.now())) throw new Error("The pending ChatGPT login changed. Review and confirm the current sign-in.");
 
           if (gateway) gateway = { ...gateway, admitted: false };
+          const permissions = request.gatewayPermissions ?? pendingSetup?.permissions ?? null;
           const { code, stdout, stderr } = await run(
             [
               "paseo",
@@ -579,18 +600,24 @@ export default function contribute(server: PluginServerContext) {
               "--retain-gateway-renewal",
               ...(request.update || request.removeModels.length > 0 || request.removeDaemonVia || request.removeDaemonGithub || request.disconnectChatgpt || request.useChatgptLogin || Object.values(credentials).some(value => !!value.trim()) ? ["--update"] : []),
               ...(request.replaceSigningKey ? ["--replace-signing-key"] : []),
-              ...gatewayPermissionArgs(request.gatewayPermissions),
+              ...(pendingSetup ? ["--expected-gateway=" + pendingSetup.pubkey] : []),
+              ...gatewayPermissionArgs(permissions),
             ],
             JSON.stringify(credentials),
             5 * 60_000,
           );
-          if (code !== 0) throw new Error(safeFailure(stderr));
-          const report = setupReport.parse(JSON.parse(stdout));
+          let report: z.infer<typeof setupReport>;
+          try { report = setupReport.parse(JSON.parse(stdout)); }
+          catch { throw new Error(safeFailure(stderr)); }
+          if (code !== 0 && !report.gateway_pending && !report.codex_login_pending) throw new Error(safeFailure(stderr));
           // The manager applied these credentials. Admission problems below
           // fail the job, but a retry must not apply the same edits again.
           credentialSetup = { id: setupId!, phase: "done" };
           if (request.useChatgptLogin || request.disconnectChatgpt) clearLogin();
           changingGateway(report.gateway_pubkey);
+          pendingSetup = report.gateway_pending || report.codex_login_pending
+            ? { pubkey: report.gateway_pubkey, gateway: !!report.gateway_pending, permissions: report.gateway_pending && !report.gateway_changed ? permissions : null }
+            : null;
           gateway = {
             pubkey: report.gateway_pubkey,
             admitted: report.channels.admitted,
@@ -613,6 +640,10 @@ export default function contribute(server: PluginServerContext) {
             catalogError = "Setup completed, but account status could not be refreshed. Refresh Ghost Kitchen access to retry.";
             completedJob = { phase: "error", message: catalogError };
           }
+          if (report.codex_login_reauth) completedJob = { phase: "error", message: "Profile saved. Sign in to ChatGPT again before retrying setup." };
+          else if (report.gateway_changed) completedJob = { phase: "error", message: "Profile saved. Gateway changed. Review its permissions before retrying setup." };
+          else if (report.gateway_pending) completedJob = { phase: "error", message: "Profile saved. Gateway setup failed. Enable Update stored credentials and run setup with blank fields. No new sign-in needed." };
+          else if (report.codex_login_pending) completedJob = { phase: "error", message: "Profile saved. To finish ChatGPT setup, enable Update stored credentials and run setup with blank fields. No new sign-in needed." };
           job = completedJob;
           return;
         }

@@ -220,6 +220,11 @@ setInterval(() => {}, 1000);
   // A CLI that ignores SIGTERM is killed after the grace period.
   await writeFile(accountsFile, file([claude]));
   await rm(report, { force: true });
+  const cancelled = run([claude.id, "claude", "stubborn"]);
+  await until(() => exists(report));
+  cancelled.signals.emit("SIGTERM");
+  assert.deepEqual(await cancelled.result, { signal: "SIGKILL" });
+  await rm(report, { force: true });
   const stubborn = run([claude.id, "claude", "stubborn"]);
   await until(() => exists(report));
   await writeFile(accountsFile, file([]));

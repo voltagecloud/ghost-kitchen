@@ -101,6 +101,7 @@ voltage/
 !voltage/images/paseo-daemon/agents-watch.mjs
 !voltage/images/paseo-daemon/assistant-providers.mjs
 !voltage/images/paseo-daemon/work-account-launch.mjs
+!voltage/images/paseo-daemon/shared-login.mjs
 !voltage/images/paseo-daemon/restore.mjs
 
 !voltage/images/paseo-daemon/recorder/**

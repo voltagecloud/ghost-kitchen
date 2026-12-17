@@ -4,8 +4,9 @@
 // same tool, permission and environment restrictions as its base assistant.
 // Shared by the entrypoint at startup, the reload hook (managed-config.mjs)
 // and paseo-agents-watch, so all three build identical entries.
+import { stat } from "node:fs/promises";
 import {
-  LAUNCHER, NODE, WORK_ACCOUNT_PROVIDER_ID, isWorkAccountProviderId, providerIdFor, readWorkAccounts,
+  DEFAULT_CREDENTIALS_DIR, LAUNCHER, NODE, WORK_ACCOUNT_PROVIDER_ID, isWorkAccountProviderId, providerIdFor, readWorkAccounts,
   workAccountLabel, workAccountsFile,
 } from "./usage/server/work-accounts.mjs";
 
@@ -70,11 +71,22 @@ function claudeAssistant({ claudeOrderUp }) {
   };
 }
 
-function codexAssistant({ orderUpEnabled }) {
+const SHARED_LAUNCHER = "/usr/local/lib/paseo-buzz/shared-login.mjs";
+export const SHARED_GRANT = `${DEFAULT_CREDENTIALS_DIR}/codex-login.json`;
+
+// Only presence reaches the provider config. An invalid mount must never
+// silently select a different account. The launcher validates it at use.
+async function sharedLogin(file = SHARED_GRANT) {
+  try { await stat(file); return true; }
+  catch (error) { return error.code !== "ENOENT"; }
+}
+
+function codexAssistant({ orderUpEnabled, shared }) {
   return {
     enabled: true,
     label: "Personal assistant (ChatGPT)",
-    env: { ...(orderUpEnabled ? { PASEO_PASSWORD: "" } : blankSecrets()), CLAUDE_CODE_OAUTH_TOKEN: "", OPENAI_API_KEY: "", CODEX_API_KEY: "" },
+    ...(shared ? { command: [NODE, SHARED_LAUNCHER] } : {}),
+    env: { ...(shared ? { CODEX_ACCESS_TOKEN: "" } : {}), ...(orderUpEnabled ? { PASEO_PASSWORD: "" } : blankSecrets()), CLAUDE_CODE_OAUTH_TOKEN: "", OPENAI_API_KEY: "", CODEX_API_KEY: "" },
     // Review tool prompts without granting a shell escape from the sandbox.
     options: {
       approval_policy: { granular: {
@@ -135,10 +147,11 @@ export function withWorkAccounts(config, accounts, policy) {
  * cannot be read or is invalid, `{error}` with a message free of secrets.
  */
 export async function loadWorkAccounts(env = process.env, options = {}) {
+  const shared = await sharedLogin(options.credentialsFile);
   try {
-    return { accounts: await readWorkAccounts(workAccountsFile(env), options) };
+    return { shared, accounts: await readWorkAccounts(workAccountsFile(env), options) };
   } catch (error) {
-    return { error: String(error?.message ?? error).slice(0, 200) };
+    return { shared, error: String(error?.message ?? error).slice(0, 200) };
   }
 }
 
@@ -148,5 +161,12 @@ export async function loadWorkAccounts(env = process.env, options = {}) {
  * it, and the next valid file replaces them.
  */
 export function applyWorkAccounts(config, loaded, policy) {
-  return loaded.error === undefined ? withWorkAccounts(config, loaded.accounts, policy) : config;
+  const next = loaded.error === undefined ? withWorkAccounts(config, loaded.accounts, policy) : config;
+  const providers = next?.agents?.providers;
+  const managed = providers?.codex?.command?.[1] === SHARED_LAUNCHER;
+  if (!loaded.shared && !managed) return next;
+  // An environment token can be stale after a switch. Only a new daemon
+  // process can pick up a replacement workspace token.
+  const codex = loaded.shared ? codexAssistant({ ...policy, shared: true }) : { enabled: false };
+  return { ...next, agents: { ...next.agents, providers: { ...providers, codex } } };
 }

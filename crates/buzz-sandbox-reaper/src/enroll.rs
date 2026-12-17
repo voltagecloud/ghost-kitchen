@@ -132,6 +132,17 @@ pub trait ProfileStore: Send + Sync {
         region: &'a str,
         profile: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<String, StoreFailed>> + Send + 'a>>;
+
+    /// Use a caller-supplied immutable version for enrollment recovery.
+    fn put_versioned<'a>(
+        &'a self,
+        arn: &'a str,
+        region: &'a str,
+        _version: &'a str,
+        profile: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, StoreFailed>> + Send + 'a>> {
+        self.put(arn, region, profile)
+    }
 }
 
 /// Secrets Manager `GetSecretValue` and `PutSecretValue` with the ambient
@@ -217,9 +228,23 @@ impl ProfileStore for SecretsManagerStore {
         profile: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<String, StoreFailed>> + Send + 'a>> {
         Box::pin(async move {
+            self.put_versioned(arn, region, &uuid::Uuid::new_v4().to_string(), profile)
+                .await
+        })
+    }
+
+    fn put_versioned<'a>(
+        &'a self,
+        arn: &'a str,
+        region: &'a str,
+        version: &'a str,
+        profile: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, StoreFailed>> + Send + 'a>> {
+        Box::pin(async move {
             let output = self
                 .client(region)
                 .put_secret_value()
+                .client_request_token(version)
                 .secret_id(arn)
                 .secret_string(profile)
                 .send()
@@ -544,164 +569,250 @@ impl Enrollment {
         login: Option<Change>,
         git: Option<paseo::DaemonCredentials>,
     ) -> Value {
-        let _serialized = self.lock.lock().await;
-        let daemon = self.daemon(developer);
-        if git.is_some() && daemon.is_none() {
-            return refusal(
-                ErrorCode::PaseoStoreFailed,
-                "Paseo daemons are not configured",
-            );
-        }
-        let daemon = match daemon {
-            Some(secrets) => match secrets.enrollment_gateway(developer).await {
-                Ok(Some(gateway)) => Some((secrets, gateway)),
-                Ok(None) if git.is_some() => {
-                    return paseo_write_refusal(paseo::Failed("gateway_not_reserved"));
+        // Leave time for the saved-profile reply within the CLI's 90s wait.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(75);
+        let prepare = async {
+            let _serialized = self.lock.lock().await;
+            let daemon = self.daemon(developer);
+            if git.is_some() && daemon.is_none() {
+                return Err(refusal(
+                    ErrorCode::PaseoStoreFailed,
+                    "Paseo daemons are not configured",
+                ));
+            }
+            let daemon = match daemon {
+                Some(secrets) => match secrets.enrollment_gateway(developer).await {
+                    Ok(Some(gateway)) => Some((secrets, gateway)),
+                    Ok(None) if git.is_some() => {
+                        return Err(paseo_write_refusal(paseo::Failed("gateway_not_reserved")));
+                    }
+                    Ok(None) => None,
+                    Err(failure) => return Err(paseo_write_refusal(failure)),
+                },
+                None => None,
+            };
+            let _guard = match &self.broker {
+                Some(broker) => match broker.lock(developer).await {
+                    Ok(guard) => Some(guard),
+                    Err(error) => {
+                        return Err(refusal(ErrorCode::ProfileStoreFailed, &error.to_string()))
+                    }
+                },
+                None if matches!(login, Some(Change::Connect(_))) => {
+                    return Err(refusal(
+                        ErrorCode::InvalidProfile,
+                        "ChatGPT login is not configured on this manager",
+                    ));
                 }
-                Ok(None) => None,
-                Err(failure) => return paseo_write_refusal(failure),
-            },
-            None => None,
-        };
-        let _guard = match &self.broker {
-            Some(broker) => match broker.lock(developer).await {
-                Ok(guard) => Some(guard),
-                Err(error) => return refusal(ErrorCode::ProfileStoreFailed, &error.to_string()),
-            },
-            None if matches!(login, Some(Change::Connect(_))) => {
-                return refusal(
+                None => None,
+            };
+            let stored = match self.stored(developer).await {
+                Ok(stored) => stored.map(|(profile, _)| profile),
+                Err(refused) => return Err(refused),
+            };
+            if stored.is_none()
+                && ["git", "github", "via"]
+                    .iter()
+                    .any(|f| partial.get(f).is_none())
+            {
+                return Err(refusal(
                     ErrorCode::InvalidProfile,
-                    "ChatGPT login is not configured on this manager",
-                );
+                    "no profile is on file yet; send the complete profile",
+                ));
             }
-            None => None,
-        };
-        let stored = match self.stored(developer).await {
-            Ok(stored) => stored.map(|(profile, _)| profile),
-            Err(refused) => return refused,
-        };
-        if stored.is_none()
-            && ["git", "github", "via"]
-                .iter()
-                .any(|f| partial.get(f).is_none())
-        {
-            return refusal(
-                ErrorCode::InvalidProfile,
-                "no profile is on file yet; send the complete profile",
-            );
-        }
-        let new_token = stored.is_none() || partial.get("github").is_some();
-        let connects_codex = matches!(login, Some(Change::Connect(_)));
-        let disconnects_codex = matches!(login, Some(Change::Disconnect));
-        let replaces_codex = partial
-            .pointer("/models/openai_api_key")
-            .is_some_and(Value::is_string)
-            || partial
-                .pointer("/models/codex_access_token")
+            let new_token = stored.is_none() || partial.get("github").is_some();
+            let connects_codex = matches!(login, Some(Change::Connect(_)));
+            let disconnects_codex = matches!(login, Some(Change::Disconnect));
+            let replaces_codex = partial
+                .pointer("/models/openai_api_key")
                 .is_some_and(Value::is_string)
-            || partial.get("codex_login").is_some_and(Value::is_null);
-        if self.broker.is_none()
-            && (replaces_codex || disconnects_codex)
-            && stored
-                .as_ref()
-                .is_some_and(|p| p.get("codex_login").is_some())
-        {
-            return refusal(
-                ErrorCode::ProfileStoreFailed,
-                "ChatGPT broker is unavailable; enable it before disconnecting this login",
-            );
-        }
-        let mut profile = profile::merge(stored, partial);
-        if replaces_codex || login.is_some() {
-            if let Some(profile) = profile.as_object_mut() {
-                profile.remove("codex_login");
+                || partial
+                    .pointer("/models/codex_access_token")
+                    .is_some_and(Value::is_string)
+                || partial.get("codex_login").is_some_and(Value::is_null);
+            if self.broker.is_none()
+                && (replaces_codex || disconnects_codex)
+                && stored
+                    .as_ref()
+                    .is_some_and(|p| p.get("codex_login").is_some())
+            {
+                return Err(refusal(
+                    ErrorCode::ProfileStoreFailed,
+                    "ChatGPT broker is unavailable; enable it before disconnecting this login",
+                ));
             }
-        }
-        if matches!(login, Some(Change::Connect(_))) {
-            if let Some(models) = profile["models"].as_object_mut() {
-                models.remove("openai_api_key");
-                models.remove("codex_access_token");
+            let mut profile = profile::merge(stored, partial);
+            if replaces_codex || login.is_some() {
+                if let Some(profile) = profile.as_object_mut() {
+                    profile.remove("codex_login");
+                }
             }
-        }
-        if let Err(profile::Invalid(message)) = profile::validate(&profile) {
-            return refusal(ErrorCode::InvalidProfile, message);
-        }
-        if new_token {
-            // Both are strings: the merged profile passed validation.
-            let github = &profile["github"];
-            let token = github["token"].as_str().unwrap_or_default();
-            let login = github["login"].as_str().unwrap_or_default();
-            match self.github.login(token).await {
-                Ok(actual) if actual.eq_ignore_ascii_case(login) => {}
-                Ok(_) => {
+            if matches!(login, Some(Change::Connect(_))) {
+                if let Some(models) = profile["models"].as_object_mut() {
+                    models.remove("openai_api_key");
+                    models.remove("codex_access_token");
+                }
+            }
+            if let Err(profile::Invalid(message)) = profile::validate(&profile) {
+                return Err(refusal(ErrorCode::InvalidProfile, message));
+            }
+            if new_token {
+                // Both are strings: the merged profile passed validation.
+                let github = &profile["github"];
+                let token = github["token"].as_str().unwrap_or_default();
+                let login = github["login"].as_str().unwrap_or_default();
+                match self.github.login(token).await {
+                    Ok(actual) if actual.eq_ignore_ascii_case(login) => {}
+                    Ok(_) => {
+                        return Err(refusal(
+                            ErrorCode::GithubLoginMismatch,
+                            "the profile's GitHub token belongs to a different login",
+                        ))
+                    }
+                    Err(message) => return Err(refusal(ErrorCode::GithubLoginMismatch, message)),
+                }
+            }
+            if let Some(Change::Connect(tokens)) = login {
+                let Some(broker) = &self.broker else {
+                    return Err(refusal(
+                        ErrorCode::InvalidProfile,
+                        "ChatGPT login is not configured on this manager",
+                    ));
+                };
+                match broker.stage(developer, tokens).await {
+                    Ok(metadata) => profile["codex_login"] = metadata,
+                    Err(error) => {
+                        return Err(refusal(ErrorCode::ProfileStoreFailed, &error.to_string()))
+                    }
+                }
+            }
+            if let Err(profile::Invalid(message)) = profile::validate(&profile) {
+                return Err(refusal(ErrorCode::InvalidProfile, message));
+            }
+            // Before the profile write, so a refusal always means the profile is
+            // unchanged: a client that sees one keeps what it sent (a new signing
+            // key) to send again. A Secret written for a profile that then fails
+            // to store holds only what this request carries, and its retry
+            // rewrites the Secret.
+            let pairing = if let Some((secrets, gateway)) = daemon {
+                match secrets
+                    .write_with_credentials(developer, &profile, git.as_ref(), gateway)
+                    .await
+                {
+                    Ok(pairing) => Some(pairing),
+                    Err(failure) => return Err(paseo_write_refusal(failure)),
+                }
+            } else {
+                None
+            };
+            // Revoke before changing the profile: stale Secrets Manager replicas
+            // may still serve its old broker credential, which must no longer work.
+            if !connects_codex && (disconnects_codex || replaces_codex) {
+                if let Some(broker) = &self.broker {
+                    if let Err(error) = broker.disconnect(developer).await {
+                        return Err(refusal(ErrorCode::ProfileStoreFailed, &error.to_string()));
+                    }
+                }
+            }
+
+            Ok((_serialized, _guard, daemon, profile, pairing))
+        };
+        // Reserve 25s for the store operation and 10s for a read-back
+        // if its response is lost. Keep both locks until publication ends.
+        let (_serialized, _guard, daemon, profile, pairing) =
+            match tokio::time::timeout_at(deadline - Duration::from_secs(35), prepare).await {
+                Ok(Ok(prepared)) => prepared,
+                Ok(Err(refused)) => return refused,
+                Err(_) => {
                     return refusal(
-                        ErrorCode::GithubLoginMismatch,
-                        "the profile's GitHub token belongs to a different login",
+                        ErrorCode::ProfileStoreFailed,
+                        "setup timed out before the profile write; retry",
                     )
                 }
-                Err(message) => return refusal(ErrorCode::GithubLoginMismatch, message),
-            }
-        }
-        if let Some(Change::Connect(tokens)) = login {
-            let Some(broker) = &self.broker else {
-                return refusal(
-                    ErrorCode::InvalidProfile,
-                    "ChatGPT login is not configured on this manager",
-                );
             };
-            match broker.stage(developer, tokens).await {
-                Ok(metadata) => profile["codex_login"] = metadata,
-                Err(error) => return refusal(ErrorCode::ProfileStoreFailed, &error.to_string()),
-            }
-        }
-        if let Err(profile::Invalid(message)) = profile::validate(&profile) {
-            return refusal(ErrorCode::InvalidProfile, message);
-        }
-        // Before the profile write, so a refusal always means the profile is
-        // unchanged: a client that sees one keeps what it sent (a new signing
-        // key) to send again. A Secret written for a profile that then fails
-        // to store holds only what this request carries, and its retry
-        // rewrites the Secret.
-        let pairing = if let Some((secrets, gateway)) = daemon {
-            match secrets
-                .write_with_credentials(developer, &profile, git.as_ref(), gateway)
-                .await
-            {
-                Ok(pairing) => Some(pairing),
-                Err(failure) => return paseo_write_refusal(failure),
-            }
-        } else {
-            None
-        };
-        // Revoke before changing the profile: stale Secrets Manager replicas
-        // may still serve its old broker credential, which must no longer work.
-        if !connects_codex && (disconnects_codex || replaces_codex) {
-            if let Some(broker) = &self.broker {
-                if let Err(error) = broker.disconnect(developer).await {
-                    return refusal(ErrorCode::ProfileStoreFailed, &error.to_string());
-                }
-            }
-        }
         let text = Zeroizing::new(profile.to_string());
-        match self
-            .store
-            .put(&developer.profile_secret_arn, &developer.region, &text)
+        let version = uuid::Uuid::new_v4().to_string();
+        let arn = &developer.profile_secret_arn;
+        let region = &developer.region;
+        let write = self.store.put_versioned(arn, region, &version, &text);
+        let committed = match tokio::time::timeout_at(deadline - Duration::from_secs(10), write)
             .await
         {
+            Ok(Ok(id)) => Ok(id),
+            Ok(Err(error @ StoreFailed("access_denied" | "not_found"))) => Err(error),
+            _ => {
+                // AWSCURRENT may still refer to the previous profile. Only the
+                // version assigned to this request can confirm a lost reply.
+                let reconcile = async {
+                    loop {
+                        if let Ok(Some(saved)) = self.store.get_version(arn, region, &version).await
+                        {
+                            if saved.version_id == version && *saved.text == *text {
+                                return Ok(version.clone());
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                };
+                let until = deadline.min(tokio::time::Instant::now() + Duration::from_secs(10));
+                match tokio::time::timeout_at(until, reconcile).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        let mut response = refusal(
+                            ErrorCode::ProfileStoreFailed,
+                            "profile write could not be confirmed",
+                        );
+                        response["write_indeterminate"] = Value::Bool(true);
+                        return response;
+                    }
+                }
+            }
+        };
+        match committed {
             Ok(version_id) => {
+                // A restarted manager may have no broker. A stored login alone
+                // cannot establish readiness until activation and publication succeed.
+                let mut reauthenticate = false;
+                let mut login_pending = profile.get("codex_login").is_some();
                 if let Some(broker) = &self.broker {
                     if let Some(credential) = profile
                         .pointer("/codex_login/refresh_token")
                         .and_then(Value::as_str)
                     {
-                        if let Err(error) = broker.activate(developer, credential).await {
-                            return refusal(ErrorCode::ProfileStoreFailed, &error.to_string());
-                        }
+                        // Setup must clear the submitted login and finish signing-key handoff
+                        // once stored. Retry from the saved profile, never the original tokens.
+                        login_pending = tokio::time::timeout_at(deadline, async {
+                            match broker.activate(developer, credential).await {
+                                Err(
+                                    crate::codex_login::Error::Unauthorized
+                                    | crate::codex_login::Error::Interrupted,
+                                ) => {
+                                    reauthenticate = true;
+                                    true
+                                }
+                                Err(_) => true,
+                                Ok(()) => match daemon {
+                                    Some((secrets, gateway)) => secrets
+                                        .publish_login(developer, &profile, gateway)
+                                        .await
+                                        .is_err(),
+                                    None => false,
+                                },
+                            }
+                        })
+                        .await
+                        .unwrap_or(true);
                     }
                 }
                 let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                 let summary = profile::summary(&profile, &version_id, Some(now));
                 let mut reply = serde_json::json!({"ok": true, "developer": developer.id, "version_id": version_id, "profile": summary});
+                if reauthenticate {
+                    reply["codex_login_reauth"] = Value::Bool(true);
+                }
+                if login_pending {
+                    reply["codex_login_pending"] = Value::Bool(true);
+                }
                 if let Some(pairing) = pairing {
                     reply["paseo"] = pairing;
                 }
@@ -709,7 +820,7 @@ impl Enrollment {
             }
             Err(StoreFailed(label)) => refusal(
                 ErrorCode::ProfileStoreFailed,
-                &format!("could not store the profile ({label}); retry"),
+                &format!("could not confirm profile storage ({label}); check profile status before retrying"),
             ),
         }
     }
@@ -734,6 +845,21 @@ impl Enrollment {
             },
             None => (false, false, None),
         };
+        let login_pending = match stored
+            .as_ref()
+            .and_then(|(profile, _)| profile.get("codex_login"))
+        {
+            None => false,
+            Some(login) => match (&self.broker, login["refresh_token"].as_str()) {
+                (Some(broker), Some(token)) if broker.ready(developer, token).await => {
+                    match self.daemon(developer) {
+                        Some(secrets) => !secrets.login_published(developer, login).await,
+                        None => false,
+                    }
+                }
+                _ => true,
+            },
+        };
         let summary = stored.map(|(profile, stored)| {
             profile::summary(&profile, &stored.version_id, stored.created)
         });
@@ -744,6 +870,9 @@ impl Enrollment {
             "profile": summary,
             "paseo_enabled": paseo_enabled,
         });
+        if login_pending {
+            reply["codex_login_pending"] = Value::Bool(true);
+        }
         if paseo_enabled {
             reply["paseo_gateway_reserved"] = Value::Bool(gateway_reserved);
         }

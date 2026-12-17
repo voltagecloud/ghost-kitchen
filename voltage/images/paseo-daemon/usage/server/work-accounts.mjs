@@ -97,7 +97,7 @@ export function parseWorkAccounts(text) {
 }
 
 /** Read at most `limit + 1` bytes of a regular file; null when it does not exist. */
-async function readBounded(file, limit) {
+export async function readBounded(file, limit) {
   let handle;
   try {
     // O_NONBLOCK: a FIFO in place of the file cannot block the reader.

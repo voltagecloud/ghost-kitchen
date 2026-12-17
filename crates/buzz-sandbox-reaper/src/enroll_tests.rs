@@ -242,6 +242,108 @@ async fn a_token_for_another_login_or_none_is_refused_before_the_write() {
         .contains("could not reach GitHub"));
 }
 
+// AWSCURRENT never advances during this test. Only the token supplied to
+// the write can recover its immutable version.
+struct LostReply {
+    versions: Mutex<BTreeMap<String, String>>,
+    readable: bool,
+}
+
+impl ProfileStore for LostReply {
+    fn get<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Stored>, StoreFailed>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn put<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, StoreFailed>> + Send + 'a>> {
+        panic!("enrollment must assign a version before writing")
+    }
+    fn put_versioned<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        version: &'a str,
+        text: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, StoreFailed>> + Send + 'a>> {
+        Box::pin(async move {
+            self.versions
+                .lock()
+                .unwrap()
+                .insert(version.into(), text.into());
+            Err(StoreFailed("timeout"))
+        })
+    }
+    fn get_version<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        version: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Stored>, StoreFailed>> + Send + 'a>> {
+        Box::pin(async move {
+            if !self.readable {
+                return Ok(None);
+            }
+            Ok(self
+                .versions
+                .lock()
+                .unwrap()
+                .get(version)
+                .map(|text| Stored {
+                    text: Zeroizing::new(text.clone()),
+                    version_id: version.to_owned(),
+                    created: None,
+                }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn lost_write_response_is_reconciled_without_a_second_write() {
+    for readable in [true, false] {
+        let github = fake_github(&[("ghp_fixtureGitHubTokenDoNotLeak", "ada-l")]).await;
+        let store = Arc::new(LostReply {
+            versions: Mutex::default(),
+            readable,
+        });
+        let enrollment = Enrollment::new(GitHub::new(&github).unwrap(), store.clone());
+        let response = tokio::time::timeout(
+            Duration::from_secs(15),
+            enrollment.run(&developer(), profile()),
+        )
+        .await
+        .unwrap();
+        let versions = store.versions.lock().unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(response["ok"], readable);
+        if readable {
+            assert!(versions.contains_key(response["version_id"].as_str().unwrap()));
+        } else {
+            assert_eq!(response["write_indeterminate"], true);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_another_enrollment_cannot_commit_after_client_timeout() {
+    let writes = Written::default();
+    let enrollment = offline(writes.clone());
+    let _held = enrollment.lock.lock().await;
+    let start = tokio::time::Instant::now();
+    let response = enrollment
+        .run_with_login(&developer(), json!({}), None)
+        .await;
+    assert_eq!(response["code"], "profile_store_failed");
+    assert!(start.elapsed() < Duration::from_secs(45));
+    assert!(writes.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_failed_write_is_profile_store_failed() {
     let (response, _) = enroll(

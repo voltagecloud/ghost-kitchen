@@ -8,7 +8,7 @@ allowed_sandbox_modes = ["read-only"]
 
 [permissions.filesystem]
 deny_read = [
-  "/proc", "/sys", "/run", "/etc/paseo-buzz/credentials",
+  "/tmp/paseo-codex", "/proc", "/sys", "/run", "/etc/paseo-buzz/credentials",
   "~/.paseo", "~/.claude", "~/.config",
   "~/.codex/auth.json", "~/.codex/config.toml",
   "~/.codex/shell_snapshots", "~/.codex-logs",

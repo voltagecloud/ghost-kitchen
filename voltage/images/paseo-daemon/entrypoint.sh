@@ -38,7 +38,7 @@ umask 077
 unset ANTIGRAVITY_OAUTH_TOKEN
 # Work account tokens are read only from the mounted file, by the account
 # launcher. Never pass the Secret key to a child as an environment variable.
-unset BUZZ_PASEO_WORK_ACCOUNTS
+unset BUZZ_PASEO_WORK_ACCOUNTS codex_login CODEX_REFRESH_TOKEN_URL_OVERRIDE CODEX_CA_CERTIFICATE
 mkdir -p "$PASEO_HOME" "$HOME/assistant" "$HOME/.claude" "$HOME/.codex" "$HOME/code" "$HOME/buzz"
 
 # Validate and normalize the startup prefetch manifest with the helper parser.
@@ -126,7 +126,6 @@ if (gitToken && !/^github_pat_[A-Za-z0-9_]+$/.test(gitToken)) fail("GITHUB_READ_
 if (!gitToken && parse("GITHUB_READ_TOKEN_REPOSITORIES").length > 0) {
   fail("GITHUB_READ_TOKEN_REPOSITORIES lists repositories but GITHUB_READ_TOKEN is absent; private reads would silently fall back to anonymous access");
 }
-const assistant = [claudeToken ? "claude" : "", codexToken ? "codex" : ""].filter(Boolean).join(",");
 
 // Built-in providers and the providers of bundled plugins start disabled.
 // Only the supported personal assistants and Buzz remote providers are enabled.
@@ -178,13 +177,16 @@ try { orderUpConfig = orderUpPlugins(orderUpEnabled); }
 catch { fail("OrderUp requires a packaged server and valid plugin"); }
 
 if (claudeToken) providers.claude = assistantProvider("claude", policy);
-if (codexToken) providers.codex = assistantProvider("codex", policy);
+
 // An invalid accounts file must not stop the daemon: start without account
 // providers and let paseo-agents-watch add them once the file is valid.
 const workAccounts = await loadWorkAccounts(env);
 if (workAccounts.error !== undefined) {
   console.error(`paseo-buzz-entrypoint: ignored the work accounts file: ${workAccounts.error}`);
 }
+const shared = workAccounts.shared;
+if (shared || codexToken) providers.codex = assistantProvider("codex", { ...policy, shared });
+const assistant = [claudeToken ? "claude" : "", providers.codex.enabled ? "codex" : ""].filter(Boolean).join(",");
 const accounts = workAccounts.accounts ?? [];
 Object.assign(providers, workAccountProviders(accounts, policy));
 
@@ -264,7 +266,7 @@ const write = (target, content) => {
   renameSync(temporary, target);
 };
 // Deny rules win over any allow rule and apply to Grep and Glob as well.
-const credentialPaths = ["//proc/**", "//sys/**", "//etc/**", "//run/**", "~/.paseo/**", "~/.claude/**", "~/.codex/**", "~/.codex-logs/**", "~/.config/**", "~/.git-credentials", "~/.ssh/**"];
+const credentialPaths = ["//tmp/paseo-codex/**", "//proc/**", "//sys/**", "//etc/**", "//run/**", "~/.paseo/**", "~/.claude/**", "~/.codex/**", "~/.codex-logs/**", "~/.config/**", "~/.git-credentials", "~/.ssh/**"];
 write(path.join(env.HOME, ".claude", "settings.json"), `${JSON.stringify({ permissions: {
   disableBypassPermissionsMode: "disable",
   deny: credentialPaths.map((pattern) => `Read(${pattern})`),
@@ -291,6 +293,7 @@ EOF
 # Each native assistant and ACP bridge gets only the model token it uses.
 case ",$assistant," in *,claude,*) ;; *) unset CLAUDE_CODE_OAUTH_TOKEN ;; esac
 case ",$assistant," in *,codex,*) ;; *) unset CODEX_ACCESS_TOKEN ;; esac
+[ ! -e "/etc/paseo-buzz/credentials/codex-login.json" ] || unset CODEX_ACCESS_TOKEN
 unset github_read_token
 # Paseo repository discovery uses the same read-only credential as Git.
 if [ -n "${GITHUB_READ_TOKEN:-}" ]; then
