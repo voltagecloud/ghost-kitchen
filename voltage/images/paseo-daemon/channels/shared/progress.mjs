@@ -65,7 +65,7 @@ const validWorkItem = (item) => Array.from(item).length <= MAX_WORK_ITEM_CHARS &
 
 /**
  * The thread root of a direct reply: the id of the event's only `e` tag when it is
- * marked `reply` (Buzz's direct reply) or `root` (NIP-10), lowercase; otherwise null.
+ * marked `reply` (Ghost Kitchen's direct reply) or `root` (NIP-10), lowercase; otherwise null.
  */
 export function markedRoot(event) {
   const roots = named(event, "e");
