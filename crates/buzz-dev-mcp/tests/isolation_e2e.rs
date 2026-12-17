@@ -258,6 +258,59 @@ impl Drop for Rig {
     }
 }
 
+#[tokio::test]
+async fn bridge_handles_sigterm_when_idle_and_during_a_command() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{sleep, timeout};
+
+    for busy in [false, true] {
+        let mut rig = Rig::new(Provider::Claude, false);
+        timeout(Duration::from_secs(5), async {
+            let client = if busy {
+                let mut command = Command::new(rig.bin.join("buzz-tools-shell"));
+                rig.provider_env(&mut command)
+                    .args(["-c", "printf x; exec sleep 30"])
+                    .stdout(Stdio::piped());
+                let mut child = tokio::process::Command::from(command)
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let mut ready = [0];
+                child
+                    .stdout
+                    .as_mut()
+                    .unwrap()
+                    .read_exact(&mut ready)
+                    .await
+                    .unwrap();
+                assert_eq!(ready, *b"x");
+                Some(child)
+            } else {
+                None
+            };
+
+            let bridge = rig.bridge.as_mut().unwrap();
+            kill(Pid::from_raw(bridge.id() as i32), Signal::SIGTERM).unwrap();
+            // A process outside a container can die by default on SIGTERM.
+            // Require a normal exit to prove the bridge handled the signal.
+            let status = loop {
+                if let Some(status) = bridge.try_wait().unwrap() {
+                    break status;
+                }
+                sleep(Duration::from_millis(10)).await;
+            };
+            assert!(status.success(), "bridge exited with {status}");
+            if let Some(mut client) = client {
+                assert!(!client.wait().await.unwrap().success());
+            }
+        })
+        .await
+        .expect("bridge or client hung on SIGTERM");
+    }
+}
+
 fn leaks(rig: &Rig, outputs: &[String]) -> Vec<String> {
     outputs
         .iter()

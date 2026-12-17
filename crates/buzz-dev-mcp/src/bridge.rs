@@ -30,6 +30,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Semaphore;
 
 /// Names the bridge socket. Set in the provider container to select connector
@@ -554,7 +555,15 @@ pub async fn run_server(arg: Option<String>) -> Result<(), Box<dyn std::error::E
         .or_else(socket_from_env)
         .ok_or("no socket path")?;
     let workspace = std::env::current_dir()?;
-    serve(&socket, &workspace).await?;
+    // The tools container starts this process as PID 1. Linux ignores the
+    // default action for SIGTERM there. Register before exposing the socket
+    // so shutdown never waits out the agent's checkpoint grace period.
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        biased;
+        _ = terminate.recv() => (),
+        result = serve(&socket, &workspace) => result?,
+    }
     Ok(())
 }
 
