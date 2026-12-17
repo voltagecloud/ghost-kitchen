@@ -2,6 +2,8 @@ use super::outbox::{Outbox, OutboxError};
 use super::*;
 use nostr::{EventBuilder, Kind, Tag};
 
+mod receipts;
+
 const NOW: u64 = 1_800_000_000;
 const EXP: u64 = NOW + 600;
 
