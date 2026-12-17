@@ -30,6 +30,8 @@ use nostr::{Event, EventBuilder, EventId, Keys, Kind, PublicKey, Tag, Timestamp,
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+#[cfg(unix)]
+pub mod issuance;
 pub mod outbox;
 
 /// The event kind, as the `u16` that `nostr` uses.
