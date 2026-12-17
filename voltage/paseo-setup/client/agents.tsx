@@ -510,7 +510,7 @@ export function AgentsView({
           <>
             <SettingsRow
               label={`Added ${keyedName(added)} with ${harnessLabel(added.harness)}.`}
-              hint={`Key ${added.pubkey}. It joined ${channelLabel(channels, added.channel_id)}${added.shared ? ", is shared there so your other agents can hand it work," : " as a private member"} and started there. ${pickupWait}`}
+              hint={`Key ${added.pubkey}. It joined ${channelLabel(channels, added.channel_id)}${added.shared ? ", is shared there for teammate access," : " as a private member"} and started there. ${pickupWait}`}
             />
             <SettingsRow label="To place it in more channels or share it with a channel, use Agents in channels below. To change its harness, model or instructions, use Agent settings." />
           </>

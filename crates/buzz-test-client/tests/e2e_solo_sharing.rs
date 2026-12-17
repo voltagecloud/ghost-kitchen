@@ -5,9 +5,8 @@
 //! only the owner's own agents and gateways. These tests check, with
 //! throwaway keys:
 //!
-//! - the sharing policy the Sandbox manager runs refuses a handoff from one
-//!   of the owner's agents to another while the target is private, and
-//!   admits it once the target is shared, reading every input from the relay;
+//! - owner-originated handoffs and returns work before sharing;
+//! - enabling sharing does not invalidate an owner handoff on retry;
 //! - `buzz paseo channel-agents share-solo`, the step the starter-team deploy
 //!   and one-agent add run after their joins, shares a team built the way
 //!   `buzz paseo import-team` builds it, and a retry writes nothing more;
@@ -403,12 +402,10 @@ async fn solo_team(owner: &Keys, count: usize) -> (String, Vec<Keys>) {
     (channel, agents)
 }
 
-/// The handoff check: in a channel whose only person is the owner, the
-/// owner's agent cannot hand work to another of the owner's agents while that
-/// agent is private, and can once the owner shares it there.
+/// Read signed roots and both private agent profiles through the relay.
 #[tokio::test]
 #[ignore]
-async fn a_private_agent_refuses_its_owners_other_agent_until_shared() {
+async fn private_siblings_can_delegate_and_return_before_sharing() {
     let inviter = relay_owner().await;
     let owner = person(&inviter, "Solo Owner").await;
     let (channel, agents) = solo_team(&owner, 2).await;
@@ -441,22 +438,35 @@ async fn a_private_agent_refuses_its_owners_other_agent_until_shared() {
     .sign_with_keys(planner)
     .unwrap();
     accepted(handoff.clone(), "agent handoff").await;
-    assert_eq!(
-        authorize(&owner, builder, &handoff).await.unwrap_err(),
-        policy::Error::Denied("agent is private in this channel"),
-        "the owner's other agent is not the owner"
-    );
+    let delegated = authorize(&owner, builder, &handoff).await.unwrap();
+    assert_eq!(delegated.human, owner.public_key());
+    let result = task::complete(
+        &handoff,
+        builder.public_key(),
+        "done",
+        task::Completion::Reported,
+        false,
+        now,
+    )
+    .unwrap()
+    .sign_with_keys(builder)
+    .unwrap();
+    accepted(result.clone(), "return").await;
+    let back = authorize(&owner, planner, &result).await.unwrap();
+    assert_eq!(back.origin.request, request.id);
+    assert_eq!(back.requester, builder.public_key());
+    for bot in [planner, builder] {
+        assert!(grant_head(&owner, &channel, &bot.public_key())
+            .await
+            .is_none());
+    }
 
     let report = share_solo(&owner, &channel, &[&builder.public_key()]).await;
     assert_eq!(report["solo"], true, "{report}");
     assert_eq!(report["results"][0]["confirmed"], "shared", "{report}");
 
-    // A grant covers tasks from its time on: the refused handoff stays
-    // refused, and the agent hands the work off again.
-    assert_eq!(
-        authorize(&owner, builder, &handoff).await.unwrap_err(),
-        policy::Error::Denied("sharing grant is revoked or does not cover this task"),
-    );
+    let retry = authorize(&owner, builder, &handoff).await.unwrap();
+    assert_eq!(retry.trigger, delegated.trigger);
     let again = task::handoff(
         &request,
         planner.public_key(),

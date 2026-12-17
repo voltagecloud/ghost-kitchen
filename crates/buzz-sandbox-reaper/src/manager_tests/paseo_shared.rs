@@ -549,6 +549,7 @@ async fn a_live_managed_gateway_acts_as_its_owner_for_shared_tasks() {
     for (state, handoff, refusal) in [
         ("live", false, None),
         ("live", true, None),
+        ("private_siblings", true, None),
         ("stranger_names_gateway", false, None),
         ("stranger_names_gateway", true, None),
         ("teammate_names_requester", false, None),
@@ -581,6 +582,10 @@ async fn a_live_managed_gateway_acts_as_its_owner_for_shared_tasks() {
         let mut events = initial.clone();
         let mut root_signer = gateway.clone();
         match state {
+            "private_siblings" => {
+                events.retain(|e| e.kind.as_u16() != 30180);
+                events.push(grant(now - 20, now + 3600));
+            }
             "revoked" => events.extend([grant(now - 20, now + 3600), revoke.clone()]),
             "expired" => events.push(grant(now - 50, now - 1)),
             "owner_without_profile" => {

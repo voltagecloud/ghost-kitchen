@@ -32,7 +32,7 @@ export function teamChannelStep(channels: readonly Channel[], workspaces: readon
 
 /** What sharing means in a channel with teammates, said before the owner picks agents. */
 export const teamSharing =
-  "New workspace opens with the channel chosen. Agents you add there start private: only you can invoke them, and your other agents cannot hand them work there. Turn on Share the agents you add, or share one later in Agents in channels, and your teammates in that channel can invoke it and its configured tools.";
+  "New workspace opens with the channel chosen. Agents you add there start private: your private agents here can hand off your work without sharing. Turn on Share the agents you add, or share one later in Agents in channels, and your teammates in that channel can invoke it and its configured tools.";
 
 const label = (channels: readonly Channel[], channel: Channel) => {
   const name = channel.name ? `#${channel.name}` : channel.channel_id;

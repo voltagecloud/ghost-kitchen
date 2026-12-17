@@ -289,7 +289,7 @@ export function registerAgents(server: PluginServerContext, host: AgentsHost, st
           : "";
         host.setJob({
           phase: "done",
-          message: `Added ${keyedName(agent)}. It joined ${channelName(report.channel_id)}${shared ? ", is shared there so other agents can hand it work," : " as a private member"} and started there. ${pickupWait}${sync}`,
+          message: `Added ${keyedName(agent)}. It joined ${channelName(report.channel_id)}${shared ? ", is shared there for teammate access," : " as a private member"} and started there. ${pickupWait}${sync}`,
         });
       } catch (error) {
         const message = error instanceof Error && !(error instanceof SyntaxError || error instanceof z.ZodError) ? error.message : unexpected;
