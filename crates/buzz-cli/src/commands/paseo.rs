@@ -195,6 +195,9 @@ pub(crate) enum PaseoCmd {
         /// Treat structured via fields as inline TOML rather than legacy file paths.
         #[arg(long, requires = "input_stdin")]
         inline_via: bool,
+        /// Apply a pending permission choice only to this gateway.
+        #[arg(long)]
+        expected_gateway: Option<PublicKey>,
         /// Owner action the daemon's grant delegates: channel-create,
         /// channel-members or channel-admins; repeatable. `none` delegates
         /// none. Without it the new grant keeps the current grant's.
@@ -412,7 +415,7 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
             }
             let manager = Manager::new(client, &manager)?;
             let (public, secret) =
-                pairing(&manager.call(Op::Profile, json!({}), PROFILE_BUDGET).await?)?;
+                profile_pairing(&manager.call(Op::Profile, json!({}), PROFILE_BUDGET).await?)?;
             if let Some(expected) = expected_gateway {
                 verify_pairing_gateway(&public, expected)?;
                 if !channels::admitted(client, &expected.to_hex()).await?
@@ -472,6 +475,7 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
             name_prefix,
             first_channel_only,
             keep_private,
+            expected_gateway,
             gateway_permissions,
         } => {
             let gateway_permissions =
@@ -518,46 +522,53 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
                     .then(renewal::Journal::open)
                     .transpose()?,
                 replace_signing_key,
+                expected_gateway,
                 gateway_permissions,
             };
-            let mut outcome =
+            let outcome =
                 setup::run_with_profile(client, &manager, prompt, options, described).await?;
-            // Pairing first: a failed agent start must not hide it.
-            if !input_stdin {
-                setup::show_pairing(&outcome);
-            }
-            let mut team_result = Ok(());
-            if let Some(team) = team {
-                eprintln!(
+            dispatch_setup(
+                outcome,
+                |report| println!("{report}"),
+                async |outcome| {
+                    // Pairing first: a failed agent start must not hide it.
+                    if !input_stdin {
+                        setup::show_pairing(outcome);
+                    }
+                    let mut team_result = Ok(());
+                    if let Some(team) = team {
+                        eprintln!(
                     "Creating the {} agents; each starts once, which can take a few minutes.",
                     team.name
                 );
-                match team::import(
-                    client,
-                    &manager,
-                    &team,
-                    team_options(None, None, first_channel_only, keep_private)?,
-                )
-                .await
-                {
-                    Ok(report) => {
-                        team_result = team::outcome(&report);
-                        outcome.report["team"] = report;
-                        // The team channel did not exist when setup shared
-                        // channels; refresh in case it now has a workspace.
-                        if let Some(gateway) = outcome.report["gateway_pubkey"]
-                            .as_str()
-                            .and_then(|key| PublicKey::from_hex(key).ok())
+                        match team::import(
+                            client,
+                            &manager,
+                            &team,
+                            team_options(None, None, first_channel_only, keep_private)?,
+                        )
+                        .await
                         {
-                            outcome.report["channels"] =
-                                channels::share(client, gateway, &exclude, None).await?;
+                            Ok(report) => {
+                                team_result = team::outcome(&report);
+                                outcome.report["team"] = report;
+                                // The team channel did not exist when setup shared
+                                // channels; refresh in case it now has a workspace.
+                                if let Some(gateway) = outcome.report["gateway_pubkey"]
+                                    .as_str()
+                                    .and_then(|key| PublicKey::from_hex(key).ok())
+                                {
+                                    outcome.report["channels"] =
+                                        channels::share(client, gateway, &exclude, None).await?;
+                                }
+                            }
+                            Err(error) => team_result = Err(error),
                         }
                     }
-                    Err(error) => team_result = Err(error),
-                }
-            }
-            println!("{}", outcome.report);
-            setup::outcome(&outcome.report).and(team_result)
+                    team_result
+                },
+            )
+            .await
         }
     }
 }
@@ -726,6 +737,11 @@ fn refusal(response: Value) -> Result<Value, CliError> {
     if response["ok"] == true {
         return Ok(response);
     }
+    if response["write_indeterminate"] == true {
+        return Err(CliError::Other(
+            "The profile write could not be confirmed. Check profile status before retrying".into(),
+        ));
+    }
     let text = |key: &str| response[key].as_str().unwrap_or("unknown").to_owned();
     Err(CliError::Other(format!(
         "{REFUSED} ({}): {}",
@@ -806,7 +822,16 @@ async fn exchange(
     budget: Duration,
 ) -> Result<(Value, Secret), CliError> {
     let request = Request::new(Op::Profile, uuid::Uuid::new_v4().to_string(), json!({}));
-    pairing(&call(relay, owner, None, manager, request, budget).await?)
+    profile_pairing(&call(relay, owner, None, manager, request, budget).await?)
+}
+
+fn profile_pairing(response: &Value) -> Result<(Value, Secret), CliError> {
+    if response["codex_login_pending"] == true {
+        return Err(CliError::Other(
+            "Finish ChatGPT setup before pairing.".into(),
+        ));
+    }
+    pairing(response)
 }
 
 fn verify_pairing_gateway(public: &Value, expected: PublicKey) -> Result<(), CliError> {
@@ -970,6 +995,24 @@ pub(crate) use workspace_membership::posting_member;
 pub(crate) mod shared_workspaces;
 mod workspace_requests;
 pub(crate) mod workspaces;
+
+/// A pending gateway or login still needs the public signing-key handoff on stdout.
+/// Never offer pairing or start agents before the gateway is ready.
+async fn dispatch_setup(
+    mut outcome: setup::Outcome,
+    emit: impl FnOnce(&Value),
+    pair_and_import: impl AsyncFnOnce(&mut setup::Outcome) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let result = if outcome.report["gateway_pending"] == true
+        || outcome.report["codex_login_pending"] == true
+    {
+        Ok(())
+    } else {
+        pair_and_import(&mut outcome).await
+    };
+    emit(&outcome.report);
+    setup::outcome(&outcome.report).and(result)
+}
 
 #[cfg(test)]
 mod tests;

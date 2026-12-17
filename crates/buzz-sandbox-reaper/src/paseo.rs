@@ -402,6 +402,21 @@ impl DaemonSecrets {
         &self.buzz_relay
     }
 
+    /// Compare the projected grant without exposing it in profile status.
+    pub async fn login_published(&self, developer: &Developer, expected: &Value) -> bool {
+        let api: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
+        let Ok(identity) = self.identity(&api, developer).await else {
+            return false;
+        };
+        identity
+            .active
+            .as_ref()
+            .and_then(|secret| read_env(secret).ok())
+            .and_then(|env| serde_json::from_str::<Value>(env.get("codex_login")?).ok())
+            .as_ref()
+            == Some(expected)
+    }
+
     /// Report whether a gateway exists and return pairing for an active daemon.
     pub async fn status(&self, developer: &Developer) -> Result<(bool, Option<Value>), Failed> {
         let api: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
@@ -570,6 +585,30 @@ impl DaemonSecrets {
         credentials: Option<&DaemonCredentials>,
         expected_gateway: nostr::PublicKey,
     ) -> Result<Value, Failed> {
+        self.write_profile(developer, profile, credentials, expected_gateway, false)
+            .await
+    }
+
+    /// Called only after broker activation, still under the enrollment lock.
+    pub async fn publish_login(
+        &self,
+        developer: &Developer,
+        profile: &Value,
+        gateway: nostr::PublicKey,
+    ) -> Result<(), Failed> {
+        self.write_profile(developer, profile, None, gateway, true)
+            .await
+            .map(|_| ())
+    }
+
+    async fn write_profile(
+        &self,
+        developer: &Developer,
+        profile: &Value,
+        credentials: Option<&DaemonCredentials>,
+        expected_gateway: nostr::PublicKey,
+        activated: bool,
+    ) -> Result<Value, Failed> {
         let _serialized = self.lock.lock().await;
         let api: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
         let name = Self::name(&developer.id);
@@ -592,6 +631,13 @@ impl DaemonSecrets {
                 existing,
                 &gateway,
             )?;
+            if activated {
+                // Only the validated, revocable broker metadata belongs in
+                // the file projection. Never serialize the enrollment input.
+                crate::profile::validate(profile).map_err(|_| Failed("invalid_profile"))?;
+                let grant = profile.get("codex_login").ok_or(Failed("missing_login"))?;
+                env.insert("codex_login".into(), grant.to_string());
+            }
             match credentials.and_then(|credentials| credentials.git.as_ref()) {
                 Some(GitReadToken::Set(token)) if valid_git_read_token(token) => {
                     env.insert(GIT_READ_TOKEN_KEY.to_owned(), token.to_string());

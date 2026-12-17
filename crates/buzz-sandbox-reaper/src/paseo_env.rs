@@ -39,6 +39,7 @@ pub(super) fn daemon_env(
     if env.keys().any(|key| {
         !PAIRING_FIELDS.iter().any(|(_, name)| name == key)
             && !MODEL_TOKENS.iter().any(|(_, name)| name == key)
+            && key != "codex_login"
             && key != AGENTS_KEY
             && key != WORK_ACCOUNTS_KEY
             && key != GATEWAY_KEY
@@ -88,6 +89,11 @@ pub(super) fn daemon_env(
         Some(accounts) => env.insert(WORK_ACCOUNTS_KEY.to_owned(), accounts.to_owned()),
         None => env.remove(WORK_ACCOUNTS_KEY),
     };
+    // Never publish a staged grant. Preserve the last activated grant across
+    // profile-write and activation retries, including ordinary profile edits.
+    if profile.get("codex_login").is_none() {
+        env.remove("codex_login");
+    }
     for (field, variable) in MODEL_TOKENS {
         env.remove(*variable);
         if let Some(token) = profile["models"][field].as_str() {

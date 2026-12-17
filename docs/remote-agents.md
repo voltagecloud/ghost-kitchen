@@ -2315,16 +2315,17 @@ new annotations. Current config alone cannot prove an old owner's binding.
    | `BUZZ_PASEO_AGENTS` | The developer's registered agents, below |
    | `CLAUDE_CODE_OAUTH_TOKEN` | `models.claude_oauth_token`, when set |
    | `github_read_token` | The optional daemon Git read token, below |
-
-   The daemon runs Claude only. A `CODEX_ACCESS_TOKEN` left by an earlier
-   manager is removed.
+   | `CODEX_ACCESS_TOKEN` | Optional workspace token for the profile assistant |
+   | `codex_login` | Activated broker grant, projected as a file only |
 
 3. Writes the Secret before the profile. A failure returns
    `paseo_store_failed` and leaves the profile unchanged. If the profile
    write fails, retrying enrollment preserves the same pairing and gateway
-   identity while rewriting the profile-derived fields.
+   identity while rewriting the profile-derived fields. A shared login keeps
+   the prior grant until the manager stores the profile and activates the
+   new login. If publishing that grant fails, run setup again to retry.
 
-The profile's GitHub token, 1Password, API keys, and the ChatGPT broker login
+The profile's GitHub token, 1Password, API keys, and upstream ChatGPT refresh token
 never reach the daemon. Its only Git credential is the optional
 `github_read_token`: a fine-grained token for selected repositories, which the
 developer sends in the enroll payload as `{"paseo": {"github_read_token":

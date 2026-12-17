@@ -208,14 +208,19 @@ async fn refresh(
     if request.client_id != CLIENT_ID || request.grant_type != "refresh_token" {
         return invalid_request(StatusCode::BAD_REQUEST);
     }
-    let Ok(Ok(_permit)) = timeout(PERMIT_WAIT, endpoint.permits.acquire()).await else {
+    let Ok(Ok(permit)) = timeout(PERMIT_WAIT, endpoint.permits.acquire_owned()).await else {
         return failure(Error::Busy);
     };
-    match endpoint
-        .broker
-        .refresh(&request.refresh_token, Utc::now().timestamp())
-        .await
-    {
+    // A dropped HTTP request must not abandon an in-flight rotation.
+    // Keep its concurrency permit until the bounded broker work finishes.
+    let rotation = tokio::spawn(async move {
+        let _guard = permit;
+        endpoint
+            .broker
+            .refresh(&request.refresh_token, Utc::now().timestamp())
+            .await
+    });
+    match rotation.await.unwrap_or(Err(Error::Storage)) {
         Ok(response) => (
             StatusCode::OK,
             [(CACHE_CONTROL, "no-store")],

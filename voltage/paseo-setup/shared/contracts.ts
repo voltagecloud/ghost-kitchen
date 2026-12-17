@@ -174,6 +174,7 @@ export const checkAccess = defineRpc({
 });
 
 export const accountProfile = z.object({
+  codex_login_pending: z.boolean().optional(),
   stored: z.boolean(),
   /** The gateway the manager enrolled for this owner; null when none or an older CLI. */
   gateway_pubkey: publicKey.nullable().default(null),
@@ -274,6 +275,7 @@ export const status = defineRpc({
      * reports none, "pending" when its gateway lacks relay admission or an
      * active delegation, "unavailable" when the manager read failed.
      */
+    pendingPermissions: z.array(gatewayPermission).nullable().optional(),
     gatewayState: z.enum(["unchecked", "absent", "pending", "ready", "unavailable"]),
     readyWorkspace: readyWorkspace.nullable(),
     signingKey: z.string().optional(),

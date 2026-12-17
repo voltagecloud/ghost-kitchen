@@ -312,6 +312,14 @@ impl Broker {
         }))
     }
 
+    /// Readiness requires an active grant, never a staged replacement.
+    pub async fn ready(&self, developer: &Developer, credential: &str) -> bool {
+        let Ok(mut record) = self.read(developer).await else {
+            return false;
+        };
+        matches!(select(&mut record, credential), Ok(false))
+    }
+
     /// Activate only after committing the profile. Caller holds the lock.
     pub async fn activate(&self, developer: &Developer, credential: &str) -> Result<(), Error> {
         let mut record = self.read(developer).await?;
@@ -402,6 +410,13 @@ fn select(record: &mut Record, credential: &str) -> Result<bool, Error> {
         .as_ref()
         .is_some_and(|login| same_credential(&format!("{}.seed", login.credential), credential))
     {
+        if record
+            .active
+            .as_ref()
+            .is_some_and(|login| login.state != State::Ready)
+        {
+            return Err(Error::Interrupted);
+        }
         return Ok(false);
     }
     Err(Error::Unauthorized)

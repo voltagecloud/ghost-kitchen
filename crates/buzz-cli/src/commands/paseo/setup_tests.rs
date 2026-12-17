@@ -20,6 +20,8 @@ struct Fake {
     enabled: bool,
     reserved: Option<bool>,
     refuse_enroll: bool,
+    indeterminate: bool,
+    login_pending: bool,
     enrolls: Vec<Value>,
     grants: Vec<Event>,
 }
@@ -50,6 +52,7 @@ fn answer(fake: &mut Fake, op: Op, payload: Value) -> Value {
             }
             reply
         }
+        Op::Enroll if fake.indeterminate => json!({"ok":false, "write_indeterminate":true}),
         Op::Enroll if fake.refuse_enroll => json!({
             "ok": false, "code": "github_login_mismatch",
             "error": "GitHub reports another login for the profile's token",
@@ -67,10 +70,11 @@ fn answer(fake: &mut Fake, op: Op, payload: Value) -> Value {
             if let Some(sent) = payload["profile"]["models"].as_object() {
                 models.extend(sent.keys().cloned());
             }
-            fake.profile = json!({"models": models});
+            let shared_login = fake.login_pending || fake.profile["codex_login"] == true;
+            fake.profile = json!({"models": models, "codex_login": shared_login});
             fake.daemon = true;
             fake.enrolls.push(payload);
-            json!({"ok": true, "developer": "ada", "version_id": "v", "profile": fake.profile, "paseo": pairing_json(&fake.gateway)})
+            json!({"ok": true, "developer": "ada", "version_id": "v", "codex_login_pending": fake.login_pending, "profile": fake.profile, "paseo": pairing_json(&fake.gateway)})
         }
         other => panic!("unexpected op {other:?}"),
     }
@@ -177,6 +181,7 @@ fn options(github_api: &str) -> Options {
         skip_channel_sharing: false,
         pending_channel: None,
         renewal_journal: None,
+        expected_gateway: None,
         gateway_permissions: None,
         replace_signing_key: false,
         add_key: |_, public| {
@@ -218,6 +223,8 @@ async fn setup_onboards_a_new_developer_then_renews_and_fills_gaps() {
         enabled: true,
         reserved: None,
         refuse_enroll: false,
+        indeterminate: false,
+        login_pending: false,
         enrolls: Vec::new(),
         grants: Vec::new(),
     }));
@@ -407,6 +414,105 @@ async fn setup_onboards_a_new_developer_then_renews_and_fills_gaps() {
         Value::Null
     );
 
+    // The manager replies on its own socket. Fail only the relay request after enrollment.
+    let offline = BuzzClient::new("http://127.0.0.1:1".into(), owner.clone(), None, None).unwrap();
+    for (skip_channel_sharing, login_pending) in [(false, false), (true, false), (false, true)] {
+        fake.lock().unwrap().login_pending = login_pending;
+        let relay = if login_pending { &client } else { &offline };
+        let mut update = options(&api);
+        update.update = true;
+        update.skip_channel_sharing = skip_channel_sharing;
+        update.replace_signing_key = true;
+        update.add_key = |_, _| false;
+        let mut blank = profile::Inputs::parse_inline("{}").unwrap();
+        let saved = run(relay, &manager, &mut blank, update).await.unwrap();
+        let mut stdout = String::new();
+        let result = super::super::dispatch_setup(
+            saved,
+            |report| stdout.push_str(&report.to_string()),
+            async |_| panic!("pending gateway must skip pairing and team import"),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "dispatch must return a failing exit status"
+        );
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(report["enrolled"], true);
+        assert_eq!(report["gateway_pending"], !login_pending);
+        assert_eq!(report["codex_login_pending"], login_pending);
+        if login_pending {
+            assert!(result.unwrap_err().to_string().contains("--update"));
+        }
+        assert_eq!(report["signing_key_to_add"], "ssh-ed25519 AAAA");
+    }
+
+    // The manager can discover a replacement after the plugin lost sight of the gateway.
+    let grants_before = fake.lock().unwrap().grants.len();
+    let mut guarded = options(&api);
+    guarded.expected_gateway = Some(owner.public_key());
+    guarded.update = true;
+    let changed = run(
+        &client,
+        &manager,
+        &mut profile::Inputs::parse_inline("{}").unwrap(),
+        guarded,
+    )
+    .await
+    .unwrap();
+    assert_eq!(changed.report["gateway_changed"], true);
+    assert_eq!(changed.report["gateway_pending"], true);
+    assert!(changed.report["grant"].is_null());
+    assert_eq!(fake.lock().unwrap().grants.len(), grants_before);
+    fake.lock().unwrap().indeterminate = true;
+    let mut uncertain = options(&api);
+    uncertain.update = true;
+    uncertain.replace_signing_key = true;
+    let error = run(
+        &client,
+        &manager,
+        &mut profile::Inputs::parse_inline("{}").unwrap(),
+        uncertain,
+    )
+    .await
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(error.contains("--replace-signing-key"));
+    assert!(error.contains("could not be confirmed"));
+    fake.lock().unwrap().indeterminate = false;
+
+    // A plain rerun must recheck the saved login even without --update.
+    // The manager eventually finishes publication and permits team startup.
+    for pending in [true, false] {
+        fake.lock().unwrap().login_pending = pending;
+        let saved = run(&client, &manager, &mut Script::default(), options(&api))
+            .await
+            .unwrap();
+        let mut called = false;
+        let mut emitted = false;
+        let result = super::super::dispatch_setup(
+            saved,
+            |report| {
+                emitted = true;
+                assert_eq!(report["enrolled"], true);
+                assert_eq!(report["codex_login_pending"], pending);
+            },
+            async |_| {
+                called = true;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(emitted);
+        assert_eq!(called, !pending);
+        assert_eq!(result.is_ok(), !pending);
+        let state = fake.lock().unwrap();
+        let submitted = state.enrolls.last().unwrap();
+        assert!(submitted.get("codex_login").is_none());
+        assert!(submitted["profile"].get("git").is_none());
+    }
+
     // 4. A refused enrollment reports the manager's code and grants nothing.
     {
         let mut fake = fake.lock().unwrap();
@@ -525,6 +631,8 @@ async fn setup_distinguishes_disabled_manager_from_unreserved_gateway_before_cre
             enabled,
             reserved,
             refuse_enroll: false,
+            indeterminate: false,
+            login_pending: false,
             enrolls: Vec::new(),
             grants: Vec::new(),
         }));
@@ -565,6 +673,8 @@ async fn consumed_preparation_preflights_valid_shape_before_credential_semantics
         enabled: true,
         reserved: Some(false),
         refuse_enroll: false,
+        indeterminate: false,
+        login_pending: false,
         enrolls: Vec::new(),
         grants: Vec::new(),
     }));

@@ -99,15 +99,15 @@ writeFileSync(join(codexHome, "auth.json"), JSON.stringify({
 }), { mode: 0o600 });
 // A saved selection, as Codex writes it when a developer picks a model.
 writeFileSync(join(codexHome, "config.toml"),
-  `model = "gpt-6.2-sol"\nmodel_reasoning_effort = "high"\nopenai_base_url = "http://127.0.0.1:${port}/backend-api/codex"\n`);
+  `# """\ndeveloper_instructions = """Fixture\nline two"""\nmodel = 'gpt-6.2-sol'\nmodel_reasoning_effort = 'high'\nopenai_base_url = "http://127.0.0.1:${port}/backend-api/codex"\n`);
 
 const logger = { child() { return logger; }, trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {} };
-async function catalog(binary) {
+async function catalog(binary, command) {
   const env = { HOME: home, CODEX_HOME: codexHome };
   const version = execFileSync(binary ?? "codex", ["--version"], { encoding: "utf8", env: { ...process.env, ...env } })
     .trim().replace(/^codex-cli /, "");
   const client = new CodexAppServerAgentClient(logger,
-    binary ? { env, command: { mode: "replace", argv: [binary] } } : { env });
+    command || binary ? { env, command: { mode: "replace", argv: command ?? [binary] } } : { env });
   const seen = requests.length;
   const { models } = await client.fetchCatalog({ cwd: home });
   const sent = requests.slice(seen);
@@ -127,6 +127,30 @@ try {
     assert.ok(!before.models.some(entry => entry.id === ASTRA), `Codex ${before.version} must not receive ${ASTRA}`);
   }
   const { version, models } = await catalog(codex);
+  if (process.env.SHARED_LAUNCHER) {
+    const grant = join(home, "grant.json");
+    const wrapper = join(home, "fixture.mjs");
+    const prefix = "fixture." + "a".repeat(32) + ".";
+    writeFileSync(grant, JSON.stringify({ url: "https://broker.invalid/oauth/token",
+      ca_certificate: "-----BEGIN CERTIFICATE-----\nfixture", refresh_token: prefix + "seed" }));
+    const reply = { id_token: idToken, account_id: "acct-fixture", access_token: accessToken,
+      refresh_token: prefix + "12345678-1234-4234-8234-123456789abc" };
+    const endpoint = 'openai_base_url="http://127.0.0.1:' + port + '/backend-api/codex"';
+    writeFileSync(wrapper, [
+      'import { launch } from ' + JSON.stringify(pathToFileURL(process.env.SHARED_LAUNCHER).href) + ';',
+      'const result = await launch(["-c", ' + JSON.stringify(endpoint) + ', ...process.argv.slice(2)], {',
+      '  binary: ' + JSON.stringify(codex ?? "/usr/local/bin/codex") + ',',
+      '  root: ' + JSON.stringify(join(home, "runtime")) + ', credentialsFile: ' + JSON.stringify(grant) + ',',
+      '  exchange: async () => (' + JSON.stringify(reply) + ') });',
+      'process.exitCode = result.code ?? 1;',
+    ].join("\n"));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const shared = await catalog(codex, [process.execPath, wrapper]);
+      const selected = shared.models.find(entry => entry.isDefault);
+      assert.equal(selected?.id, "gpt-6.2-sol");
+      assert.equal(selected.defaultThinkingOptionId, "high");
+    }
+  }
   const ids = models.map(entry => entry.id);
   assert.ok(!older(version, ASTRA_MIN_CODEX.join(".")),
     `Codex ${version} is older than ${ASTRA_MIN_CODEX.join(".")}, so the provider withholds ${ASTRA}`);

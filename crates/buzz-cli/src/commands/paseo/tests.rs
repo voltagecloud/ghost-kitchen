@@ -25,6 +25,7 @@ async fn pairing_uses_encrypted_owner_profile_and_only_valid_correlated_reply() 
         "expired",
         "missing",
         "bad-offer",
+        "pending",
         "timeout",
     ] {
         let owner = Keys::generate();
@@ -87,7 +88,7 @@ async fn pairing_uses_encrypted_owner_profile_and_only_valid_correlated_reply() 
                         let response = if row == "missing" {
                             json!({"ok":true})
                         } else {
-                            json!({"ok":true,"profile":{"private":"MUST_NOT_LEAK"},"paseo":{"password":URL_SAFE_NO_PAD.encode([7u8;32]),"server_id":"srv_fixture","offer_url":offer_url,"gateway_pubkey":expected}})
+                            json!({"ok":true,"codex_login_pending":row == "pending","profile":{"private":"MUST_NOT_LEAK"},"paseo":{"password":URL_SAFE_NO_PAD.encode([7u8;32]),"server_id":"srv_fixture","offer_url":offer_url,"gateway_pubkey":expected}})
                         };
                         let reply = buzz_session_control::build_reply(
                             &signer,

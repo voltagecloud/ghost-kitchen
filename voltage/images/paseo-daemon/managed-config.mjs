@@ -49,9 +49,9 @@ export async function readAbouts(env, read = readFile) {
  * missing file removes them; an unreadable or invalid one keeps the current
  * ones and is logged without its contents. Never throws.
  */
-export async function reconcileWorkAccounts(config, { env = process.env, read = readFile } = {}) {
+export async function reconcileWorkAccounts(config, { env = process.env, read = readFile, credentialsFile } = {}) {
   // Production reads the file with its own byte bound; tests inject `read`.
-  const loaded = await loadWorkAccounts(env, read === readFile ? {} : { read });
+  const loaded = await loadWorkAccounts(env, { credentialsFile, ...(read === readFile ? {} : { read }) });
   if (loaded.error !== undefined) {
     console.warn(`paseo-managed-config: kept the work account providers: ${loaded.error}`);
   }

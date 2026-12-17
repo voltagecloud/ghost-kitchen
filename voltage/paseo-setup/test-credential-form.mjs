@@ -167,7 +167,7 @@ const serverFixture = async (t, cli) => {
     }
     assert.fail("Setup job did not end");
   };
-  return { ...form, settle };
+  return { ...form, settle, handlers };
 };
 
 test("setup retains fields and removals through acceptance, pending admission and failure, then clears on its own success", async t => {
@@ -267,7 +267,8 @@ test("another setup's result never clears this client's draft", async t => {
   assert.equal(form.switchValue("Replace the agents’ GitHub signing key"), true);
 });
 
-test("a setup the manager saved clears the draft and the signing-key switch while the gateway awaits admission", async t => {
+for (const pending of ["admission", "codex_login_pending", "gateway_pending"])
+test(`saved setup clears the draft and keeps the signing key while waiting for ${pending}`, async t => {
   const profile = {
     stored: true, github_login: "ada-fixture", git_name: "Ada Fixture", git_email: "ada@example.test",
     github_token: true, git_signing_key: true, via_profile: true, op_token: true, codex_login: null, models: [],
@@ -275,7 +276,7 @@ test("a setup the manager saved clears the draft and the signing-key switch whil
   const reply = value => ({ code: 0, stdout: JSON.stringify(value), stderr: "" });
   const setups = [];
   const form = await serverFixture(t, (args, input) => {
-    if (args[1] === "onboarding") return reply({ channels: [], agents: [], gateway_admitted: false });
+    if (args[1] === "onboarding") return reply({ channels: [], agents: [], gateway_admitted: pending === "codex_login_pending" || profile.gateway_pubkey === "e".repeat(64) });
     if (args[1] === "profile") return reply(profile);
     if (args[1] === "workspace") return reply([]);
     if (args[1] !== "setup") return { code: 1, stdout: "", stderr: "" };
@@ -285,12 +286,16 @@ test("a setup the manager saved clears the draft and the signing-key switch whil
     if (credentials.codex_access_token && credentials.openai_api_key)
       return { code: 1, stdout: "", stderr: "Error: enter only one of codex_access_token and openai_api_key" };
     profile.gateway_pubkey = "d".repeat(64);
-    return reply({ gateway_pubkey: "d".repeat(64), signing_key_to_add: "ssh-ed25519 PUBLIC_FIXTURE", channels: { admitted: false } });
+    const result = reply({ gateway_pubkey: profile.gateway_pubkey, signing_key_to_add: "ssh-ed25519 PUBLIC_FIXTURE",
+      channels: { admitted: pending === "codex_login_pending" }, [pending]: true });
+    if (pending !== "admission") result.code = 1;
+    return result;
   });
   await form.press("Check Ghost Kitchen access");
   await form.type("Codex workspace access token", "codex_fixture");
   await form.type("OpenAI Platform API key", "sk_fixture");
   await form.toggle("Replace the agents’ GitHub signing key", true);
+  await form.toggle("Manage channel admins", false);
   await form.press("Run setup");
   await form.settle();
   // A refused CLI call applied nothing, so the draft stays for the retry.
@@ -300,9 +305,10 @@ test("a setup the manager saved clears the draft and the signing-key switch whil
   await form.type("OpenAI Platform API key", "");
   await form.press("Run setup");
   await form.settle();
-  // The manager saved the setup; only gateway admission is missing.
-  assert.match(form.text(), /Setup was saved, but gateway access is no longer confirmed/);
+  assert.match(form.text(), pending === "admission" ? /Setup was saved, but gateway access is no longer confirmed/
+    : pending === "codex_login_pending" ? /To finish ChatGPT setup/ : /Gateway setup failed/);
   assert.ok(form.action("Copy GitHub signing key"));
+  assert.equal(form.action("Show pairing QR code"), undefined);
   assert.equal(form.input("Codex workspace access token"), undefined);
   await form.press("Open maintenance");
   await form.press("Edit enrollment and credentials");
@@ -312,11 +318,36 @@ test("a setup the manager saved clears the draft and the signing-key switch whil
   assert.equal(form.input("Codex workspace access token").props.value, "");
   assert.equal(form.switchValue("Replace the agents’ GitHub signing key"), false);
   // The instructed retry keeps the signing key that was just shown for GitHub.
+  await form.toggle("Update stored credentials", true);
   await form.press("Run setup");
   await form.settle();
   assert.deepEqual(setups.map(({ args }) => args.includes("--replace-signing-key")), [true, true, false]);
   assert.equal(setups[1].credentials.codex_access_token, "codex_fixture");
   assert.deepEqual(setups[2].credentials, {});
+  if (pending === "gateway_pending") {
+    assert.ok(setups[2].args.includes("--gateway-permission=none"));
+    profile.gateway_pubkey = null;
+    await form.handlers["setup.access"]({});
+    assert.deepEqual((await form.handlers["setup.status"]({})).pendingPermissions, []);
+    // Another open client has no local edits. The server must retain the reduction.
+    const { targetRevision } = await form.handlers["setup.status"]({});
+    await form.handlers["setup.start"]({ operation: "setup", targetRevision, credentials: {},
+      gatewayPermissions: null, update: true, replaceSigningKey: false });
+    await form.settle();
+    assert.ok(setups[3].args.includes("--gateway-permission=none"));
+    assert.ok(setups[3].args.includes("--expected-gateway=" + "d".repeat(64)));
+    profile.gateway_pubkey = "e".repeat(64);
+    profile.codex_login_pending = false;
+    await form.handlers["setup.access"]({});
+    await form.settle();
+    assert.ok(form.action("Show pairing QR code"));
+  }
+  if (pending === "codex_login_pending") {
+    profile.codex_login_pending = false;
+    await form.handlers["setup.access"]({});
+    await form.settle();
+    assert.ok(form.action("Show pairing QR code"));
+  }
 });
 
 test("Sandbox vault references warn while allowing submission", async t => {

@@ -40,6 +40,7 @@ pub(super) struct Options {
     pub pending_channel: Option<String>,
     /// Hold the journal lock through enrollment and record the exact signed grant.
     pub renewal_journal: Option<super::renewal::Journal>,
+    pub expected_gateway: Option<PublicKey>,
     /// Owner actions the grant delegates; `None` keeps the current grant's.
     pub gateway_permissions: Option<buzz_sdk::gateway::Permissions>,
 }
@@ -173,6 +174,7 @@ pub(super) async fn run_with_profile(
     base.insert("developer".into(), json!(developer));
 
     let stored = &described["profile"];
+    let shared_login = stored["codex_login"] == true;
     let collected = if stored.is_null() {
         Some(
             profile::new_profile(
@@ -196,8 +198,11 @@ pub(super) async fn run_with_profile(
             )
             .await?,
         )
-    } else if !has_model(stored, "claude_oauth_token") && !has_model(stored, "codex_access_token") {
-        // Either enrolled subscription can power a native personal assistant.
+    } else if !shared_login
+        && !has_model(stored, "claude_oauth_token")
+        && !has_model(stored, "codex_access_token")
+    {
+        // A saved ChatGPT login needs no additional assistant token.
         profile::assistant_token(prompt, base.clone(), has_model(stored, "anthropic_api_key"))?
     } else {
         None
@@ -242,6 +247,9 @@ pub(super) async fn run_with_profile(
         || daemon_via.is_some()
         || disconnect_chatgpt
         || chatgpt_login.is_some()
+        // Profile presence alone cannot confirm activation or publication.
+        // Retry from the stored grant before pairing or starting a team.
+        || shared_login
         || !has_daemon
     {
         let Collected {
@@ -303,42 +311,68 @@ pub(super) async fn run_with_profile(
         .as_str()
         .and_then(|key| PublicKey::from_hex(key).ok())
         .ok_or_else(super::unavailable)?;
-    let event = super::super::gateway::prepare_grant(
-        client,
-        gateway,
-        buzz_sdk::gateway::MAX_DELEGATION_SECS,
-        options.gateway_permissions,
-    )
-    .await?;
-    // This explicit setup approves only this signed anchor. Record it before
-    // sending so a committed grant with a lost reply remains recoverable.
-    if let Some(journal) = &options.renewal_journal {
-        journal.enroll(client, manager, &event)?;
-    }
-    let grant = super::super::gateway::publish_signed(client, event).await?;
-    if let Some(journal) = &options.renewal_journal {
-        journal.confirm_enrollment()?;
-    }
-    let channels = if options.skip_channel_sharing {
-        super::channels::admission(client, gateway).await?
-    } else {
-        super::channels::share(
+    // Setup must retire submitted credentials even if the later relay step fails.
+    let gateway_changed = options
+        .expected_gateway
+        .is_some_and(|expected| expected != gateway);
+    let published = async {
+        if gateway_changed {
+            return Err(CliError::Other(
+                "Gateway changed. Review its permissions before retrying setup.".into(),
+            ));
+        }
+        let event = super::super::gateway::prepare_grant(
             client,
             gateway,
-            &options.exclude,
-            options.pending_channel.as_deref(),
+            buzz_sdk::gateway::MAX_DELEGATION_SECS,
+            options.gateway_permissions,
         )
-        .await?
+        .await?;
+        // This explicit setup approves only this signed anchor. Record it before
+        // sending so a committed grant with a lost reply remains recoverable.
+        if let Some(journal) = &options.renewal_journal {
+            journal.enroll(client, manager, &event)?;
+        }
+        let grant = super::super::gateway::publish_signed(client, event).await?;
+        if let Some(journal) = &options.renewal_journal {
+            journal.confirm_enrollment()?;
+        }
+        let channels = if options.skip_channel_sharing {
+            super::channels::admission(client, gateway).await?
+        } else {
+            super::channels::share(
+                client,
+                gateway,
+                &options.exclude,
+                options.pending_channel.as_deref(),
+            )
+            .await?
+        };
+        Ok::<_, CliError>((grant, channels))
+    }
+    .await;
+    let (grant, channels, gateway_pending) = match published {
+        Ok((grant, channels)) => (
+            serde_json::from_str::<Value>(&grant).unwrap_or(Value::String(grant)),
+            channels,
+            false,
+        ),
+        Err(_) if enrolled => (Value::Null, json!({"admitted": false}), true),
+        Err(error) => return Err(error),
     };
     let offer_url = public["offer_url"].as_str().unwrap_or_default().to_owned();
     Ok(Outcome {
         report: json!({
             "developer": developer,
             "enrolled": enrolled,
+            "codex_login_reauth": response["codex_login_reauth"] == true,
+            "codex_login_pending": response["codex_login_pending"] == true,
             "gateway_pubkey": public["gateway_pubkey"],
             "server_id": public["server_id"],
             "offer_url": offer_url,
-            "grant": serde_json::from_str::<Value>(&grant).unwrap_or(Value::String(grant)),
+            "grant": grant,
+            "gateway_pending": gateway_pending,
+            "gateway_changed": gateway_changed,
             "channels": channels,
             "signing_key_to_add": signing_key_to_add,
         }),
@@ -385,6 +419,22 @@ pub(super) fn show_pairing(outcome: &Outcome) {
 /// Fail after reporting when any channel refused the gateway, so a rerun is
 /// visibly needed.
 pub(super) fn outcome(report: &Value) -> Result<(), CliError> {
+    if report["codex_login_reauth"] == true {
+        return Err(CliError::Other(
+            "Profile saved. Sign in to ChatGPT again before retrying setup.".into(),
+        ));
+    }
+    if report["codex_login_pending"] == true {
+        return Err(CliError::Other("Profile saved. ChatGPT setup incomplete. Retry `buzz paseo setup --update` with blank fields. No new sign-in needed.".into()));
+    }
+    if report["gateway_changed"] == true {
+        return Err(CliError::Other(
+            "Profile saved. Gateway changed. Review its permissions before retrying setup.".into(),
+        ));
+    }
+    if report["gateway_pending"] == true {
+        return Err(CliError::Other("Profile saved. Gateway setup incomplete. Retry setup without resubmitting credentials.".into()));
+    }
     let failed = report["channels"]["failed"].as_array().map_or(0, Vec::len);
     if failed == 0 {
         return Ok(());

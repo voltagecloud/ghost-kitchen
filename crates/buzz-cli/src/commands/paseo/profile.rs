@@ -361,6 +361,7 @@ pub(super) fn presence(response: &Value) -> Result<Value, CliError> {
     let present = |section: &str, key: &str| stored[section][key].as_bool();
     Ok(json!({
         "stored": stored.is_object(),
+        "codex_login_pending": response["codex_login_pending"] == true,
         "paseo_github_read_token": response["paseo"]["credential_presence"]["github_read_token"].as_bool(),
         "paseo_via_profile": response["paseo"]["credential_presence"]["via_profile"].as_bool(),
         "paseo_op_token": response["paseo"]["credential_presence"]["op_token"].as_bool(),
