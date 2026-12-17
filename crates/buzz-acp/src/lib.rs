@@ -16,6 +16,7 @@ mod engram_fetch;
 mod filter;
 mod gateway;
 mod isolated_execution;
+mod job_env;
 #[cfg(unix)]
 mod job_events;
 mod job_notifications;
@@ -3456,6 +3457,10 @@ async fn run_harness(
     startup_ready: tokio::sync::oneshot::Sender<()>,
     observer: Option<observer::ObserverHandle>,
 ) -> Result<()> {
+    // Eager adapters inherit the socket before the relay resolves the chat owner.
+    // Reject ineligible sessions before preparing tools or spawning any adapter.
+    #[cfg(unix)]
+    job_events::launch_socket(&config, |key| std::env::var_os(key))?;
     let runtime = AgentRuntime::prepare(config)?;
     let config = runtime.config();
 
@@ -7669,10 +7674,7 @@ fn forwarded_mcp_env(
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
         if !valid
             || git::is_managed_env(name)
-            || matches!(
-                name,
-                "BUZZ_JOB_EVENT_SOCKET" | "BUZZ_JOB_EVENT_GRANT" | "BUZZ_JOB_EVENT_SCOPE"
-            )
+            || name.starts_with("BUZZ_JOB_EVENT_")
             || reserved
                 .iter()
                 .chain(&forwarded)
@@ -7776,9 +7778,9 @@ fn mcp_servers_with_env(
             // shell the socket through the sealed MCP file, never a grant.
             #[cfg(unix)]
             if buzz_server && config.bound_session.is_some() && !config.deny_only {
-                if let Some(path) = lookup("BUZZ_JOB_EVENT_SOCKET").filter(|p| !p.is_empty()) {
+                if let Some(path) = lookup(job_env::SOCKET).filter(|p| !p.is_empty()) {
                     env.push(EnvVar {
-                        name: "BUZZ_JOB_EVENT_SOCKET".into(),
+                        name: job_env::SOCKET.into(),
                         value: path,
                     });
                 }

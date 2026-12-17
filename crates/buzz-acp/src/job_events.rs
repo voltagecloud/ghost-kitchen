@@ -3,6 +3,7 @@
 //! This is agent-reported timing, never a trusted verification receipt.
 use std::{
     env,
+    ffi::OsString,
     fs::{self, File},
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -10,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use crate::{config::Config, job_env};
 use anyhow::{ensure, Context, Result};
 use buzz_sdk::job_events::{
     open_ack, outbox::Outbox, Body, ScopeGrant, ScopeIds, KIND, MAX_GRANT_LIFETIME_SECS,
@@ -29,24 +31,28 @@ use tokio::{
 const FRAME_LIMIT: u64 = 512;
 const ACK_WINDOW: Duration = Duration::from_secs(10);
 
-pub(super) fn start(
-    config: &crate::config::Config,
-    owner: Option<&str>,
-    auth: Option<Tag>,
-) -> Result<Option<JoinSet<()>>> {
-    let Some(path) = env::var_os("BUZZ_JOB_EVENT_SOCKET") else {
-        return Ok(None);
-    };
+pub(super) fn launch_socket(
+    config: &Config,
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<OsString>> {
+    let socket = lookup(job_env::SOCKET);
     ensure!(
-        config.bound_session.is_some() && !config.deny_only,
+        socket.is_none() || (config.bound_session.is_some() && !config.deny_only),
         "job events require a bound developer session"
     );
-    let owner = PublicKey::from_hex(owner.context("job events require a launch owner")?)?;
-    let scope = serde_json::from_str(&env::var("BUZZ_JOB_EVENT_SCOPE")?)
-        .map_err(|_| anyhow::anyhow!("invalid job event scope"))?;
-    let tag: Vec<String> = serde_json::from_str(&env::var("BUZZ_JOB_EVENT_GRANT")?)
-        .map_err(|_| anyhow::anyhow!("invalid job event grant"))?;
-    let (producer, listener) = Producer::open(Path::new(&path), &config.keys, owner, scope, &tag)?;
+    Ok(socket)
+}
+
+pub(super) fn start(
+    config: &Config,
+    chat_owner: Option<&str>,
+    auth: Option<Tag>,
+) -> Result<Option<JoinSet<()>>> {
+    let Some((producer, listener)) =
+        Producer::from_launch(config, chat_owner, |key| env::var_os(key))?
+    else {
+        return Ok(None);
+    };
     let mut tasks = JoinSet::new();
     tasks.spawn(producer.clone().listen(listener));
     tasks.spawn(producer.deliver(config.relay_url.clone(), auth));
@@ -71,6 +77,33 @@ impl Drop for Producer {
 }
 
 impl Producer {
+    fn from_launch(
+        config: &Config,
+        chat_owner: Option<&str>,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Option<(Arc<Self>, UnixListener)>> {
+        let Some(path) = launch_socket(config, &lookup)? else {
+            return Ok(None);
+        };
+        // A controller pin only changes the expected NIP-JE signer. The
+        // launch still needs its own valid chat identity, independent of the grant.
+        let chat_owner =
+            PublicKey::from_hex(chat_owner.context("job events require a launch owner")?)?;
+        chat_owner.xonly().context("invalid launch owner")?;
+        let controller = match lookup(job_env::OWNER) {
+            Some(value) => PublicKey::from_hex(value.to_str().context("invalid job event owner")?)
+                .context("invalid job event owner")?,
+            None => chat_owner,
+        };
+        let scope = lookup(job_env::SCOPE).context("missing job event scope")?;
+        let scope = serde_json::from_slice(scope.as_encoded_bytes())
+            .map_err(|_| anyhow::anyhow!("invalid job event scope"))?;
+        let grant = lookup(job_env::GRANT).context("missing job event grant")?;
+        let tag: Vec<String> = serde_json::from_slice(grant.as_encoded_bytes())
+            .map_err(|_| anyhow::anyhow!("invalid job event grant"))?;
+        Self::open(Path::new(&path), &config.keys, controller, scope, &tag).map(Some)
+    }
+
     fn open(
         socket: &Path,
         keys: &Keys,

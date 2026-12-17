@@ -576,7 +576,7 @@ def install_skills(env, source=SKILLS, targets=None):
                   +': '+type(error).__name__, file=sys.stderr)
 
 
-def start_build_job():
+def start_build_job(worker_events):
     import buzz_job
 
     job = buzz_job.Job(os.environ, Path('/home/agent/work'))
@@ -617,7 +617,7 @@ def start_build_job():
         print(json.dumps(job.outcome('unavailable', 'The worker could not check out the requested revision.')))
         return
     worker = '/usr/local/bin/buzz-agent-worker'
-    os.execv(worker, [worker])
+    os.execve(worker, [worker], os.environ | worker_events)
 
 
 # A Claude subscription runner's account directory, mounted from its volume.
@@ -663,11 +663,16 @@ def main():
     run_parser.add_argument('arguments', nargs=argparse.REMAINDER)
     actions.add_parser('work', help='Load the verified owner profile, then run one headless worker task')
     args = parser.parse_args()
+    # Neither inherited nor explicitly copied helper environments may carry a
+    # job grant. Restore the original settings only on the final harness exec.
+    job_events = {key: os.environ.pop(key) for key in list(os.environ) if key.startswith('BUZZ_JOB_EVENT_')}
     if args.action == 'work':
         require('BUZZ_CODEX_SUBSCRIPTION_RUNNER' not in os.environ and 'BUZZ_ROUTED_CODEX_TOKEN' not in os.environ,
                 'Codex account delivery requires a primary session')
+        worker_events = {key: value for key, value in job_events.items()
+                         if key == 'BUZZ_JOB_EVENT_SOCKET' and not deny_only()}
         if 'BUZZ_WORKER_JOB_REPO' in os.environ:
-            start_build_job()
+            start_build_job(worker_events)
             return
         env = bootstrap(gemini=False)
         step('configuring staging cluster diagnostics')
@@ -678,7 +683,7 @@ def main():
         install_sandbox_instructions(env, primary=False)
         step('starting the worker')
         worker = ['/usr/local/bin/buzz-agent-cache', '/usr/local/bin/buzz-agent-worker']
-        os.execvpe(worker[0], worker, env)
+        os.execvpe(worker[0], worker, env | worker_events)
     else:
         arguments = args.arguments[1:] if args.arguments[:1] == ['--'] else args.arguments
         selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
@@ -717,7 +722,7 @@ def main():
             # Only the harness receives this login. Keep it out of setup helpers,
             # saved profiles, checkpoints and the MCP forwarding list.
             env['CODEX_ACCESS_TOKEN'] = codex_token
-        os.execvpe(harness[0], harness, env)
+        os.execvpe(harness[0], harness, env | job_events)
 
 
 if __name__ == '__main__':

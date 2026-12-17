@@ -225,8 +225,14 @@ harness to one job attempt and supply three environment variables together.
 - `BUZZ_JOB_EVENT_SCOPE` is a JSON object with the expected opaque string IDs
   `kitchen`, `run`, `session`, `attempt` and `project`.
 - `BUZZ_JOB_EVENT_GRANT` is the JSON scope tag from
-  [NIP-JE](../../../docs/nips/NIP-JE.md). The resolved launch owner must sign
-  it for this harness key and scope. Never give the harness the owner key.
+  [NIP-JE](../../../docs/nips/NIP-JE.md), signed for this harness key and scope.
+
+By default, the chat owner signs the grant and receipts. A trusted launcher
+can set `BUZZ_JOB_EVENT_OWNER` to a separate controller's hex public key.
+The harness then sends observations to that controller and accepts only its
+grants and receipts. The session still requires a valid chat owner, who keeps
+the same chat permissions. Reserve all `BUZZ_JOB_EVENT_*` settings against
+caller overrides. Keep both private signing keys outside the harness.
 
 The harness rejects invalid grants at startup. It accepts one newline-terminated
 JSON body (up to 512 bytes) per Unix stream followed by write shutdown. Its
@@ -237,7 +243,7 @@ even after delivery so sequence numbers remain unique.
 
 The bound harness passes only the socket path through the Ghost Kitchen MCP server's
 private environment file so the shell can report even when the adapter clears
-its environment. Keep the scope and grant in the harness.
+its environment. Keep the scope, grant and controller public key in the harness.
 
 A separately provisioned worker needs
 a local producer sharing that socket with its supervisor. Keep the isolated

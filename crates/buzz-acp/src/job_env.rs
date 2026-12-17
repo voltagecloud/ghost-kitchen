@@ -1,0 +1,22 @@
+//! The harness owns job authorization. Only the observation socket is for tools.
+use std::ffi::OsStr;
+use tokio::process::Command;
+
+pub(super) const SOCKET: &str = "BUZZ_JOB_EVENT_SOCKET";
+pub(super) const OWNER: &str = "BUZZ_JOB_EVENT_OWNER";
+pub(super) const SCOPE: &str = "BUZZ_JOB_EVENT_SCOPE";
+pub(super) const GRANT: &str = "BUZZ_JOB_EVENT_GRANT";
+
+pub(super) fn remove_private_settings(command: &mut Command) {
+    command
+        .env_remove(OWNER)
+        .env_remove(SCOPE)
+        .env_remove(GRANT);
+}
+
+pub(super) fn helper(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    remove_private_settings(&mut command);
+    command.env_remove(SOCKET);
+    command
+}

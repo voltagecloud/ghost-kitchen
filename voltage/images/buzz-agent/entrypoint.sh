@@ -19,12 +19,19 @@ if [[ -n "${BUZZ_SANDBOX_POD_UID+x}" || -n "${BUZZ_SANDBOX_INITIAL_POD_UID+x}" ]
     fi
 fi
 
+# Keep the original job settings for the harness, including an empty pin
+# that it must reject. Setup commands run with the entire namespace removed.
+setup_helper() (
+    unset "${!BUZZ_JOB_EVENT_@}"
+    exec "$@"
+)
+
 # Tools run in a separate container (pod_options.tool_isolation). Files this
 # container writes stay group-writable for the tools UID, and Claude Code's
 # in-process tools, which would run beside the login, are denied.
 if [[ -n "${BUZZ_TOOLS_SOCKET:-}" ]]; then
     umask 002
-    python3 /usr/local/bin/buzz-agent-tool-isolation
+    setup_helper python3 /usr/local/bin/buzz-agent-tool-isolation
 fi
 
 # Select the hosted guide unless the launch supplied its own base prompt policy.
@@ -42,12 +49,12 @@ if [[ -n "${BUZZ_DEVELOPER_PROFILE_ARN+x}" || -n "${BUZZ_DEVELOPER_ID+x}" ]]; th
     exec /usr/local/bin/buzz-agent-profile run -- "$@"
 fi
 
-/usr/local/bin/buzz-agent-account init
+setup_helper /usr/local/bin/buzz-agent-account init
 
 # Restore an explicitly requested checkpoint once, before the harness starts.
 # The developer-profile path does the same after its bootstrap.
 if [[ -n "${BUZZ_CHECKPOINT_RESTORE_KEY:-}" ]]; then
-    if ! /usr/local/bin/buzz-agent-checkpoint restore-once --key "$BUZZ_CHECKPOINT_RESTORE_KEY" --workspace /home/agent >&2; then
+    if ! setup_helper /usr/local/bin/buzz-agent-checkpoint restore-once --key "$BUZZ_CHECKPOINT_RESTORE_KEY" --workspace /home/agent >&2; then
         echo 'Checkpoint restore failed; refusing to start with an empty workspace' >&2
         exit 1
     fi

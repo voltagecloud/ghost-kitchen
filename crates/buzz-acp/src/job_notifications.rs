@@ -40,7 +40,7 @@ use std::{
 use nostr::{Event, EventId, Timestamp};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::{io::AsyncReadExt, process::Command, sync::mpsc, task::JoinHandle};
+use tokio::{io::AsyncReadExt, sync::mpsc, task::JoinHandle};
 use uuid::Uuid;
 
 use crate::{config::BoundSession, queue::QueuedEvent, relay::RestClient, scope::SessionScope};
@@ -818,7 +818,7 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
 }
 
 async fn fetch_status(helper: &Path, id: &str) -> Option<Status> {
-    let mut command = Command::new(helper);
+    let mut command = crate::job_env::helper(helper);
     command
         .args(["job", "status", id, "--for-wake"])
         .env_remove("BUZZ_PRIVATE_KEY")
