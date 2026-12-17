@@ -493,3 +493,34 @@ async fn isolated_observations_need_a_manager_pin_and_read_only_tools_mount() {
     invalid.env().insert(ISOLATED.into(), "1".into());
     assert!(matches!(invalid.deploy().await, Response::Error(_)));
 }
+
+#[tokio::test]
+async fn all_routed_subscriptions_work_uniformly_with_job_journal_and_isolated_observations() {
+    for account_field in ["claude_account", "codex_account", "gemini_account"] {
+        let mut launch = Launch::new();
+        launch.env().insert(ISOLATED.into(), "1".into());
+        if let Target::Managed { defaults, .. } = &mut launch.target {
+            defaults.insert(account_field.into(), json!("a".repeat(26)));
+        }
+        let resp = launch.deploy().await;
+        assert!(
+            matches!(resp, Response::Deploy(_)),
+            "{account_field} must work uniformly with job_journal + isolated observations: {resp:?}"
+        );
+        let state = launch.state.lock().unwrap();
+        let sandbox = state.sandboxes.values().next().unwrap();
+        let spec = &sandbox["spec"]["podTemplate"]["spec"];
+        assert_eq!(
+            spec["securityContext"]["fsGroupChangePolicy"],
+            "OnRootMismatch"
+        );
+        // Tools container never sees the job journal, account PVC, or provider login dirs.
+        let tools_mounts = spec["containers"][1]["volumeMounts"].as_array().unwrap();
+        assert!(tools_mounts.iter().all(|m| m["name"] != VOLUME));
+        assert!(tools_mounts.iter().all(|m| m["name"] != "claude-account"));
+        assert!(tools_mounts.iter().all(|m| !m["name"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("provider-")));
+    }
+}

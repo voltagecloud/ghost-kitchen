@@ -43,9 +43,10 @@ const CLAUDE_ACCOUNT_VOLUME: &str = "claude-account";
 const TOOLS_CONTAINER_NAME: &str = "tools";
 const TOOLS_SOCKET_VOLUME: &str = "tools-socket";
 /// Provider-only mounts that shadow the shared workspace's login directories.
-const PROVIDER_PRIVATE_MOUNTS: [(&str, &str); 2] = [
+const PROVIDER_PRIVATE_MOUNTS: [(&str, &str); 3] = [
     ("provider-codex", "/home/agent/.codex"),
     ("provider-claude", "/home/agent/.claude"),
+    ("provider-gemini", "/home/agent/.gemini"),
 ];
 
 /// Provider-only HOME under tool isolation. It is a separate emptyDir the tools
@@ -1080,6 +1081,7 @@ mod tests {
                 "SECRET",
                 "CODEX",
                 "CLAUDE",
+                "GEMINI",
                 "OPENAI",
                 "ANTHROPIC",
             ] {
@@ -1300,7 +1302,7 @@ mod tests {
     }
 
     #[test]
-    fn isolation_is_part_of_create_intent_and_rejects_gemini() {
+    fn isolation_is_part_of_create_intent_and_supports_all_routed_subscriptions() {
         let base = provider_config();
         let mut on = provider_config();
         on.pod_options.tool_isolation = true;
@@ -1308,12 +1310,30 @@ mod tests {
             intent_template(&base, Vec::<String>::new()).fingerprint(),
             intent_template(&on, Vec::<String>::new()).fingerprint()
         );
-        let err = config::parse(&serde_json::json!({
-            "namespace": "buzz-agents-test",
-            "image": format!("ghcr.io/example/buzz-agent@sha256:{}", "a".repeat(64)),
-            "pod_options": {"tool_isolation": true},
-            "gemini_account": "a".repeat(26),
-        }));
-        assert!(err.is_err());
+        for account_field in ["claude_account", "codex_account", "gemini_account"] {
+            let parsed = config::parse(&serde_json::json!({
+                "namespace": "buzz-agents-test",
+                "image": format!("ghcr.io/example/buzz-agent@sha256:{}", "a".repeat(64)),
+                "pod_options": {"tool_isolation": true},
+                account_field: "a".repeat(26),
+            }))
+            .unwrap_or_else(|err| panic!("{account_field} should work with tool_isolation: {err}"));
+            let fp = intent_template(&parsed, Vec::<String>::new()).fingerprint();
+            let pod = build_pod(&identity(), &parsed, "g", &fp);
+            let tools_mounts: Vec<&str> = container(&pod, TOOLS_CONTAINER_NAME)
+                .volume_mounts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|m| m.mount_path.as_str())
+                .collect();
+            for (_, path) in PROVIDER_PRIVATE_MOUNTS {
+                assert!(
+                    !tools_mounts.contains(&path),
+                    "{account_field} leaked {path}"
+                );
+            }
+            assert!(!tools_mounts.contains(&CLAUDE_ACCOUNT_PATH));
+        }
     }
 }

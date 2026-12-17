@@ -83,7 +83,6 @@ impl Journal {
         };
         if !cfg.pod_options.tool_isolation
             || cfg.pod_options.enable_subagents
-            || cfg.claude_account.is_some()
             || defaults.get("image").and_then(|v| v.as_str()) != Some(cfg.image.as_str())
             || trusted
                 .get("BUZZ_DEVELOPER_ID")

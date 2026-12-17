@@ -27,6 +27,7 @@ mod enroll;
 mod evidence;
 mod gateway_delegation;
 mod gateway_index;
+mod job_binding;
 mod manager;
 mod marks;
 mod mentions;

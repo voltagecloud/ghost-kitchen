@@ -28,11 +28,12 @@ setup_helper() (
 
 # Tools run in a separate container (pod_options.tool_isolation). Files this
 # container writes stay group-writable for the tools UID, and Claude Code's
-# in-process tools, which would run beside the login, are denied.
+# in-process tools, which would run beside the login, are denied. When tool
+# isolation is off, restore any prior isolation edits on persistent account dirs.
 if [[ -n "${BUZZ_TOOLS_SOCKET:-}" ]]; then
     umask 002
-    setup_helper python3 /usr/local/bin/buzz-agent-tool-isolation
 fi
+setup_helper python3 /usr/local/bin/buzz-agent-tool-isolation
 
 # Select the hosted guide unless the launch supplied its own base prompt policy.
 if [[ -z "${BUZZ_ACP_BASE_PROMPT_FILE:-}" && -z "${BUZZ_ACP_NO_BASE_PROMPT:-}" ]]; then

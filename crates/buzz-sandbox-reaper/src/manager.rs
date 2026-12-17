@@ -46,6 +46,10 @@ const _: () = assert!(REPLAY_WINDOW_SECS > buzz_session_control::EXPIRATION_SECS
 pub struct ManagerConfig {
     /// Owner pubkey to its developer.
     developers: HashMap<PublicKey, Developer>,
+    /// Job controller pubkey to its developer's owner pubkey.
+    job_controllers: HashMap<PublicKey, PublicKey>,
+    /// Optional StorageClass name for managed per-attempt job journal PVCs.
+    job_journal_storage_class: Option<String>,
     private_workers: BTreeMap<String, crate::private_workers::PrivateWorker>,
     /// The bucket every developer's checkpoints go to, under `<id>/`.
     checkpoint_bucket: String,
@@ -78,6 +82,9 @@ pub struct Developer {
     /// Where a session that non-owners can wake runs. `None` refuses such a
     /// start (`voltage/paseo-public-workspaces.md`, Decision 4 step 1).
     pub deny_only: Option<crate::deny_only::Sandbox>,
+    /// Optional trusted job controller pubkey (distinct from `owner`) allowed
+    /// to bind scoped NIP-JE grants and private journal PVCs via `Op::JobBind`.
+    pub job_controller: Option<PublicKey>,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +116,8 @@ struct ConfigFile {
     claude_subscription_routing: Option<bool>,
     #[serde(default)]
     claude_runner: Option<ClaudeRunnerEntry>,
+    #[serde(default)]
+    job_journal_storage_class: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +145,9 @@ struct DeveloperEntry {
     /// write or data credentials, which the manager writes.
     #[serde(default)]
     deny_only: Option<crate::deny_only::Sandbox>,
+    /// Optional trusted job controller pubkey (64 lowercase hex, distinct from `owner_pubkey`).
+    #[serde(default)]
+    job_controller_pubkey: Option<String>,
 }
 
 /// Why the manager configuration was refused. Names fields, never values.
@@ -287,7 +299,15 @@ impl ManagerConfig {
         if !is_bucket_name(&file.checkpoint_bucket) {
             return Err(ManagerConfigError::InvalidCheckpointBucket);
         }
+        if let Some(sc) = &file.job_journal_storage_class {
+            if !is_dns_label(sc) {
+                return Err(ManagerConfigError::Malformed(
+                    "job_journal_storage_class is invalid".into(),
+                ));
+            }
+        }
         let mut developers = HashMap::new();
+        let mut job_controllers = HashMap::new();
         let mut routed_profiles = BTreeMap::new();
         for (id, developer) in file.developers {
             let invalid = |field| ManagerConfigError::InvalidField {
@@ -301,6 +321,20 @@ impl ManagerConfig {
                 .then(|| PublicKey::from_hex(&developer.owner_pubkey).ok())
                 .flatten()
                 .ok_or_else(|| invalid("owner_pubkey"))?;
+            let job_controller = match developer.job_controller_pubkey {
+                Some(raw) => {
+                    let key = is_owner(&raw)
+                        .then(|| PublicKey::from_hex(&raw).ok())
+                        .flatten()
+                        .filter(|k| *k != owner)
+                        .ok_or_else(|| invalid("job_controller_pubkey"))?;
+                    if job_controllers.insert(key, owner).is_some() {
+                        return Err(invalid("job_controller_pubkey"));
+                    }
+                    Some(key)
+                }
+                None => None,
+            };
             if !is_dns_label(&developer.namespace) {
                 return Err(invalid("namespace"));
             }
@@ -337,10 +371,17 @@ impl ManagerConfig {
                 profile_secret_arn: developer.profile_secret_arn,
                 region,
                 deny_only: developer.deny_only,
+                job_controller,
             };
             if developers.insert(owner, entry).is_some() {
                 return Err(ManagerConfigError::DuplicateOwner { developer: id });
             }
+        }
+        // A job controller key must never match any developer's chat owner key.
+        if job_controllers.keys().any(|k| developers.contains_key(k)) {
+            return Err(ManagerConfigError::Malformed(
+                "job_controller_pubkey collides with a developer owner_pubkey".into(),
+            ));
         }
         let paseo_relay_endpoint = file
             .paseo_relay_endpoint
@@ -355,6 +396,8 @@ impl ManagerConfig {
             .collect();
         Ok(Self {
             developers,
+            job_controllers,
+            job_journal_storage_class: file.job_journal_storage_class,
             private_workers: file.private_workers,
             checkpoint_bucket: file.checkpoint_bucket,
             shared_tasks: file.shared_tasks,
@@ -406,6 +449,12 @@ impl ManagerConfig {
 
     /// The developer whose owner key is `owner`.
     pub fn developer(&self, owner: &PublicKey) -> Option<&Developer> {
+        self.developers.get(owner)
+    }
+
+    /// The developer whose configured trusted job controller key is `controller`.
+    pub fn developer_by_job_controller(&self, controller: &PublicKey) -> Option<&Developer> {
+        let owner = self.job_controllers.get(controller)?;
         self.developers.get(owner)
     }
 
@@ -494,6 +543,12 @@ pub enum Work {
         agent: PublicKey,
         namespace: String,
         request: crate::shared_tasks::Request,
+    },
+    /// Bind a controller-signed NIP-JE grant and private journal PVC to one thread launch.
+    JobBind {
+        developer: Developer,
+        controller: PublicKey,
+        request: crate::job_binding::JobBindRequest,
     },
     /// A provider protocol request, against the owner's namespace.
     Provider {
@@ -594,6 +649,11 @@ impl Work {
                     .admit_shared(owner, agent, &namespace, &request)
                     .await
             }
+            Work::JobBind {
+                developer,
+                controller,
+                request,
+            } => crate::job_binding::bind(manager, &developer, controller, request).await,
             Work::Provider {
                 mut request,
                 mut target,
@@ -661,6 +721,12 @@ impl Work {
                         Ok(hold) => hold,
                         Err(error) => return error,
                     };
+                if let Err(error) =
+                    crate::job_binding::apply(&developer, &request, &mut target).await
+                {
+                    drop(list_hold);
+                    return error;
+                }
                 let mut response = response_value(&provider::run(request, &target).await);
                 drop(list_hold);
                 if response["ok"] == true {
@@ -724,6 +790,12 @@ impl Work {
                     Ok(hold) => hold,
                     Err(error) => return error,
                 };
+                if let Err(error) =
+                    crate::job_binding::apply(&developer, &launch.request, &mut target).await
+                {
+                    drop(list_hold);
+                    return error;
+                }
                 let response = response_value(&provider::run(launch.request, &target).await);
                 drop(list_hold);
                 manager.finish_start(&developer, response).await
@@ -1018,6 +1090,8 @@ pub struct Manager {
     gateways: crate::gateway_index::GatewayIndex,
     /// Reads an owner's live gateway delegations.
     delegations: Box<dyn crate::gateway_delegation::Delegations>,
+    /// Whether `Op::JobBind` runs the rootless seed Pod (disabled in fake-API tests).
+    seed_job_journal: bool,
 }
 
 #[derive(Default)]
@@ -1318,6 +1392,11 @@ impl Manager {
             Ok(hold) => hold,
             Err(error) => return error,
         };
+        if let Err(error) = crate::job_binding::apply(developer, &launch.request, &mut target).await
+        {
+            drop(list_hold);
+            return error;
+        }
         let response =
             response_value(&provider::run_observed(launch.request, &target, observer).await);
         drop(list_hold);
@@ -1366,7 +1445,30 @@ impl Manager {
             // Without hosted daemons there is no gateway to find.
             gateways: crate::gateway_index::GatewayIndex::new(!enrollment_hosts_daemons),
             delegations: Box::new(crate::gateway_delegation::RelayDelegations),
+            seed_job_journal: true,
         }
+    }
+
+    pub(crate) fn client(&self) -> &kube::Client {
+        &self.client
+    }
+
+    pub(crate) fn sandbox_defaults(&self) -> &serde_json::Map<String, serde_json::Value> {
+        &self.defaults
+    }
+
+    pub(crate) fn job_journal_storage_class(&self) -> Option<&str> {
+        self.config.job_journal_storage_class.as_deref()
+    }
+
+    pub(crate) fn should_seed_job_journal(&self) -> bool {
+        self.seed_job_journal
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_job_journal_seed(mut self) -> Self {
+        self.seed_job_journal = false;
+        self
     }
 
     /// Set the `provider_config` fields the manager decides for every
@@ -1419,134 +1521,159 @@ impl Manager {
             op,
             Op::Enroll | Op::Profile | Op::AgentConfig | Op::WorkAccounts
         );
-        let work = match self.config.developer(&owner) {
-            // Decided here, before freshness, replay and the request table
-            // are charged: a key that is no owner's gateway costs nothing.
-            None if owner_level => match self.gateways.lookup(&opened.signer) {
-                crate::gateway_index::Lookup::Owner(owner)
-                    if self.config.developer(&owner).is_some() =>
-                {
-                    if let Err(refusal) = gateway_may(op, &opened.request.payload) {
-                        return answer(refusal);
-                    }
-                    Work::Gateway {
-                        key: opened.signer,
-                        owner,
-                        op,
-                        payload: opened.request.payload.clone(),
-                    }
+        let work = if op == Op::JobBind {
+            let Some(developer) = self.config.developer_by_job_controller(&opened.signer) else {
+                return refused(
+                    ErrorCode::UnauthorizedOwner,
+                    "the signer is not a configured job controller",
+                );
+            };
+            let request = match serde_json::from_value(opened.request.payload.clone()) {
+                Ok(request) => request,
+                Err(_) => {
+                    return answer(serde_json::json!({
+                        "ok": false,
+                        "code": "job_bind_invalid",
+                        "error": "jobbind requires agent, channel_id, thread_root, relay_url, scope, and grant_tag"
+                    }))
                 }
-                crate::gateway_index::Lookup::Loading => {
-                    return answer(serde_json::json!({"ok": false,
+            };
+            Work::JobBind {
+                developer: developer.clone(),
+                controller: opened.signer,
+                request,
+            }
+        } else {
+            match self.config.developer(&owner) {
+                // Decided here, before freshness, replay and the request table
+                // are charged: a key that is no owner's gateway costs nothing.
+                None if owner_level => match self.gateways.lookup(&opened.signer) {
+                    crate::gateway_index::Lookup::Owner(owner)
+                        if self.config.developer(&owner).is_some() =>
+                    {
+                        if let Err(refusal) = gateway_may(op, &opened.request.payload) {
+                            return answer(refusal);
+                        }
+                        Work::Gateway {
+                            key: opened.signer,
+                            owner,
+                            op,
+                            payload: opened.request.payload.clone(),
+                        }
+                    }
+                    crate::gateway_index::Lookup::Loading => {
+                        return answer(serde_json::json!({"ok": false,
                             "code": "gateway_unavailable",
                             "error": "the hosted gateway's enrollment could not be read; retry"}))
-                }
-                _ => {
+                    }
+                    _ => {
+                        return refused(
+                            ErrorCode::UnauthorizedOwner,
+                            "the request's owner is not a developer this manager serves",
+                        )
+                    }
+                },
+                None => {
                     return refused(
                         ErrorCode::UnauthorizedOwner,
                         "the request's owner is not a developer this manager serves",
                     )
                 }
-            },
-            None => {
-                return refused(
-                    ErrorCode::UnauthorizedOwner,
-                    "the request's owner is not a developer this manager serves",
-                )
-            }
-            Some(developer) if owner_level => {
-                match self.owner_work(op, &opened.request.payload, owner, developer) {
-                    Ok(work) => work,
-                    Err(response) => return answer(response),
-                }
-            }
-            Some(developer) => {
-                if op == Op::Admit {
-                    if self.private_worker(opened.signer).is_some() || !self.config.shared_tasks {
-                        return answer(
-                            serde_json::json!({"ok":false,"code":"shared_task_denied","error":"shared tasks are not enabled on this manager"}),
-                        );
-                    }
-                    let request = match serde_json::from_value(opened.request.payload.clone()) {
-                        Ok(request) => request,
-                        Err(_) => {
-                            return answer(
-                                serde_json::json!({"ok":false,"code":"shared_task_denied","error":"admit requires relay_url and the original signed trigger"}),
-                            )
-                        }
-                    };
-                    Work::Admit {
-                        owner,
-                        agent: opened.signer,
-                        namespace: developer.namespace.clone(),
-                        request,
-                    }
-                } else if op == Op::Start {
-                    let start = match Start::admit(
-                        opened.request.payload.clone(),
-                        owner,
-                        opened.created_at.as_secs(),
-                    ) {
-                        Ok(start) => start,
+                Some(developer) if owner_level => {
+                    match self.owner_work(op, &opened.request.payload, owner, developer) {
+                        Ok(work) => work,
                         Err(response) => return answer(response),
-                    };
-                    let target = Target::Managed {
-                        client: self.client.clone(),
-                        namespace: developer.namespace.clone(),
-                        agent: start.agent(),
-                        owner,
-                        defaults: self.defaults.clone(),
-                        env: self.shared_env(developer),
-                        gate: None,
-                    };
-                    Work::Start {
-                        start,
-                        target,
-                        developer: developer.clone(),
                     }
-                } else {
-                    let registration = if op == Op::Deploy {
-                        match Registration::new(
+                }
+                Some(developer) => {
+                    if op == Op::Admit {
+                        if self.private_worker(opened.signer).is_some() || !self.config.shared_tasks
+                        {
+                            return answer(
+                                serde_json::json!({"ok":false,"code":"shared_task_denied","error":"shared tasks are not enabled on this manager"}),
+                            );
+                        }
+                        let request = match serde_json::from_value(opened.request.payload.clone()) {
+                            Ok(request) => request,
+                            Err(_) => {
+                                return answer(
+                                    serde_json::json!({"ok":false,"code":"shared_task_denied","error":"admit requires relay_url and the original signed trigger"}),
+                                )
+                            }
+                        };
+                        Work::Admit {
                             owner,
-                            opened.signer,
-                            opened.request.payload["agent"].clone(),
+                            agent: opened.signer,
+                            namespace: developer.namespace.clone(),
+                            request,
+                        }
+                    } else if op == Op::Start {
+                        let start = match Start::admit(
+                            opened.request.payload.clone(),
+                            owner,
+                            opened.created_at.as_secs(),
                         ) {
-                            Ok(registration) => Some(registration),
+                            Ok(start) => start,
                             Err(response) => return answer(response),
+                        };
+                        let target = Target::Managed {
+                            client: self.client.clone(),
+                            namespace: developer.namespace.clone(),
+                            agent: start.agent(),
+                            owner,
+                            defaults: self.defaults.clone(),
+                            env: self.shared_env(developer),
+                            gate: None,
+                        };
+                        Work::Start {
+                            start,
+                            target,
+                            developer: developer.clone(),
                         }
                     } else {
-                        None
-                    };
-                    match self.payload(&opened) {
-                        // 6. The namespace comes from the verified owner, never the request.
-                        Ok(request) => {
-                            let thread = match &request {
-                                Request::Deploy(d) | Request::Stop(d) => {
-                                    d.provider_config["sandbox"]["thread_root"].is_string()
-                                }
-                                Request::Info => false,
-                            };
-                            let env = if thread {
-                                self.shared_env(developer)
-                            } else {
-                                self.config.launch_env(developer)
-                            };
-                            Work::Provider {
-                                request,
-                                registration,
-                                developer: developer.clone(),
-                                target: Target::Managed {
-                                    client: self.client.clone(),
-                                    namespace: developer.namespace.clone(),
-                                    agent: opened.signer,
-                                    owner,
-                                    defaults: self.defaults.clone(),
-                                    env,
-                                    gate: None,
-                                },
+                        let registration = if op == Op::Deploy {
+                            match Registration::new(
+                                owner,
+                                opened.signer,
+                                opened.request.payload["agent"].clone(),
+                            ) {
+                                Ok(registration) => Some(registration),
+                                Err(response) => return answer(response),
                             }
+                        } else {
+                            None
+                        };
+                        match self.payload(&opened) {
+                            // 6. The namespace comes from the verified owner, never the request.
+                            Ok(request) => {
+                                let thread = match &request {
+                                    Request::Deploy(d) | Request::Stop(d) => {
+                                        d.provider_config["sandbox"]["thread_root"].is_string()
+                                    }
+                                    Request::Info => false,
+                                };
+                                let env = if thread {
+                                    self.shared_env(developer)
+                                } else {
+                                    self.config.launch_env(developer)
+                                };
+                                Work::Provider {
+                                    request,
+                                    registration,
+                                    developer: developer.clone(),
+                                    target: Target::Managed {
+                                        client: self.client.clone(),
+                                        namespace: developer.namespace.clone(),
+                                        agent: opened.signer,
+                                        owner,
+                                        defaults: self.defaults.clone(),
+                                        env,
+                                        gate: None,
+                                    },
+                                }
+                            }
+                            Err(response) => return answer(response),
                         }
-                        Err(response) => return answer(response),
                     }
                 }
             }
@@ -1760,13 +1887,13 @@ impl Manager {
     fn owner(&self, opened: &OpenedRequest) -> Result<PublicKey, (ErrorCode, &'static str)> {
         if matches!(
             opened.request.op,
-            Op::Enroll | Op::Profile | Op::Start | Op::AgentConfig | Op::WorkAccounts
+            Op::Enroll | Op::Profile | Op::Start | Op::AgentConfig | Op::WorkAccounts | Op::JobBind
         ) {
             // The profile is owner-level: an agent key's attestation is not enough.
             if opened.auth_tag.is_some() {
                 return Err((
                     ErrorCode::SignerMismatch,
-                    "enroll, profile, start, agentconfig and workaccounts must be signed by the owner key itself",
+                    "enroll, profile, start, agentconfig, workaccounts and jobbind must be signed directly",
                 ));
             }
             return Ok(opened.signer);

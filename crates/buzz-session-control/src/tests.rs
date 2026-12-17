@@ -178,9 +178,10 @@ fn envelopes_round_trip_for_every_op_and_status() {
         Op::Profile,
         Op::Start,
         Op::Admit,
+        Op::JobBind,
     ] {
         let request = Request::new(op, "r-1", json!({"op": op.as_str()}));
-        let owner_signed = matches!(op, Op::Enroll | Op::Profile | Op::Start);
+        let owner_signed = matches!(op, Op::Enroll | Op::Profile | Op::Start | Op::JobBind);
         let auth = (!owner_signed).then(auth_tag);
         let event = build_request(
             &agent(),

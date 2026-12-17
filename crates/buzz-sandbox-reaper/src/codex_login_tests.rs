@@ -53,6 +53,7 @@ fn developer() -> Developer {
         profile_secret_arn: "profile-alice".into(),
         region: "us-west-2".into(),
         deny_only: None,
+        job_controller: None,
     }
 }
 

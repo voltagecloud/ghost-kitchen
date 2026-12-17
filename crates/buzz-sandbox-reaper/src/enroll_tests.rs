@@ -110,6 +110,7 @@ fn developer() -> Developer {
                 .into(),
         region: "us-west-2".into(),
         deny_only: None,
+        job_controller: None,
     }
 }
 
