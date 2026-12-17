@@ -87,6 +87,12 @@ replacements cover the same cases. Queue only a reviewed, ready PR.
 | GitHub Actions | `ghost-kitchen CI` reports `CI Result`, including PostgreSQL and live relay integration when selected |
 | Other Actions workflows | `ghost-kitchen Helm chart` renders fixtures and runs chart tests. `ghost-kitchen Order Up verifier` builds and smoke-tests an offline verifier on ARM64. |
 
+The Helm packaging check compares the parent chart's image settings before
+and after packaging. In a clean Order Up checkout it creates temporary
+subcharts with only the names and versions from `Chart.lock`. GitHub Actions
+downloads the real dependencies, repeats the packaging check and renders
+the chart. Only the test helper uses temporary subcharts.
+
 The offline verifier has no Docker socket or live database. Keep the
 service-backed suites on GitHub Actions until equivalent capacity exists.
 The optional runner variables are `GHOST_KITCHEN_RUST_TEST_RUNNER` and
