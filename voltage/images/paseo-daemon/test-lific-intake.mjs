@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { after } from "node:test";
-import { approvedIntake, createLificIntake, intakeConfig, reserveWrite } from "./channels/server/lific-intake.mjs";
+import { approvedIntake, createLificIntake, intakeConfig, hostedConfig, hostedReader, reserveWrite } from "./channels/server/lific-intake.mjs";
 
 const tmp = mkdtempSync(tmpdir() + "/intake-");
 after(() => rmSync(tmp, { recursive: true, force: true }));
@@ -28,6 +28,7 @@ function fixtures(settings = {}) {
   const relay = [];
   const receipts = [];
   const intake = createLificIntake({
+    readRun: settings.readRun,
     journal: settings.journal ?? mkdtempSync(tmp + "/requests-"),
     config: settings.disabled ? null : settings.config ?? config,
     now: () => at,
@@ -36,6 +37,7 @@ function fixtures(settings = {}) {
       if (args.includes("messages")) return { code: 0, stdout: JSON.stringify(settings.messages) };
       relay.push(args);
       if (args.includes("--handoff")) {
+        await settings.beforeProof?.();
         return { code: 0, stdout: JSON.stringify({ reference: settings.handoffRef ?? "https://lific.example.test 7 24 15" }) };
       }
       if (args.includes("--receipt")) {
@@ -54,9 +56,10 @@ function fixtures(settings = {}) {
       let body;
       if (pathname === "/api/instance") body = { web_auto_login: false, capabilities: settings.old ? [] : ["idempotency-key"] };
       else if (pathname === "/api/auth/me") body = { id: settings.account ?? 3 };
-      else if (pathname === "/api/projects/7") body = { id: 7, is_public: settings.public ?? false, identifier: "DEMO" };
+      else if (pathname === "/api/projects/7") body = { id: 7, is_public: settings.public ?? false, identifier: settings.project ?? "DEMO" };
       else if (pathname === "/api/projects/7/my-role") body = { role: settings.role ?? "maintainer", is_admin: settings.admin ?? false };
-      else if (pathname === "/api/issues/resolve/DEMO-3" || pathname === "/api/issues/24" || pathname === "/api/issues/25") {
+      else if (pathname === "/api/issues/resolve/BUZZ-3" || pathname === "/api/issues/resolve/DEMO-3" || pathname === "/api/issues/24" || pathname === "/api/issues/25") {
+        if (settings.revokeOnResolve && pathname.includes("/resolve/")) settings.denied = true;
         body = { ...issue, ...settings.issue };
       } else if (pathname === "/api/plans/resolve/DEMO-PLAN-2" || pathname === "/api/plans/8") {
         body = { id: 8, project_id: 7, identifier: "DEMO-PLAN-2", issue_id: settings.unanchored ? null : (settings.anchor ?? 24) };
@@ -371,5 +374,164 @@ test("invalid update references cannot enter the write path", async () => {
   const input = newInput("sync", { category: "progress", text: "Checked", ref: "DEMO-3" });
   assert.deepEqual(await world.intake.submit(input), { invalidReference: true });
   await assert.rejects(world.intake.submit({ ...input, ref: "DEMO-PLAN-2" }), /issue ID/);
+  assert.equal(world.writes().length, 0);
+});
+
+test("backlog retry, owner preview and authenticated Order Up return share one thread", async () => {
+  const repository = "voltagecloud/ghost-kitchen";
+  const target = { ...config, repository, branch: "main", controllerOwner: "operator" };
+  const title = "Document backlog retries";
+  const text = "Explain why a lost receipt must reuse the same request.";
+  const description = `## Acceptance criteria\n\n${text}\n\n${backlink}`;
+  let reads = 0;
+  const row = { ...route, owner, target: "ghost-kitchen", branch: "main", repository, handoff,
+    origin: config.origin, project: 7, issue: 24, seq: 15, run: nonce, stage: "queued" };
+  const settings = { lostReceipt: true, config: target, issue: { title, description, status: "backlog" },
+    readRun: async () => { reads++; return row; } };
+  const world = fixtures(settings);
+  const save = newInput("create-issue", { title, text });
+  await assert.rejects(world.intake.submit(save), /did not confirm/);
+  await world.intake.submit(save);
+  assert.equal(world.committed.size, 1);
+  assert.equal(JSON.parse(world.writes()[0].body).description, description);
+  const ref = "DEMO-3";
+  const task = await world.intake.prepareQueue({ ...route, ref });
+  assert.equal(task.instructions, `Lific issue: https://lific.example.test 7 24 15\n${description}`);
+  assert.equal(task.operation, "order-up.enqueue.lific.v1");
+  assert.equal(reads, 0);
+  const request = { handoff, ref, at, nonce };
+  await world.intake.returnRun(request);
+  assert.equal(world.committed.size, 1);
+  Object.assign(row, { stage: "pr_open", head: "f".repeat(40), pr: `https://github.com/${repository}/pull/999999` });
+  await assert.rejects(world.intake.returnRun(request), /request changed/);
+  request.nonce = crypto.randomUUID();
+  row.head = null;
+  await assert.rejects(world.intake.returnRun(request), /Missing published/);
+  row.head = "f".repeat(40);
+  await world.intake.returnRun(request);
+  settings.issue.seq = 16;
+  await world.intake.returnRun(request);
+  assert.equal(world.committed.size, 2);
+  assert.deepEqual(world.receipts.at(-1), world.receipts.at(-2));
+  assert.ok(world.receipts.at(-1).input.includes(row.pr));
+  for (const { args } of world.receipts) {
+    assert.equal(args[args.indexOf("--root") + 1], root);
+    assert.equal(args[args.indexOf("--channel") + 1], channel);
+  }
+  for (const change of [{ owner: root }, { handoff: root }, { root: owner }, { issue: 25 }, { seq: 16 },
+    { pr: "https://github.com/example/demo/pull/1" }, { branch: "next" }, { head: null }]) {
+    const bad = fixtures({ ...settings, readRun: async () => ({ ...row, ...change }) });
+    await assert.rejects(bad.intake.returnRun(request));
+    assert.equal(bad.writes().length + bad.receipts.length, 0);
+  }
+  let allowed = true;
+  const revoked = fixtures({ ...settings, readRun: async () => {
+    if (!allowed) return null;
+    allowed = false;
+    return row;
+  } });
+  await assert.rejects(revoked.intake.returnRun(request));
+  assert.equal(revoked.writes().length + revoked.receipts.length, 0);
+});
+
+test("stalled controller reads leave linked backlog previews available", async () => {
+  const target = { ...config, repository: "voltagecloud/ghost-kitchen", branch: "main", controllerOwner: "operator" };
+  const world = fixtures({ config: target, readRun: () => new Promise(() => {}),
+    issue: { title: "Linked issue", status: "backlog", description: "Existing acceptance criteria" },
+    comments: [{ content: backlink }] });
+  const ref = "DEMO-3";
+  for (let i = 0; i < 2; i++) {
+    const controller = new AbortController();
+    const result = world.intake.returnRun({ handoff, ref, at, nonce }, controller.signal);
+    await Promise.resolve();
+    controller.abort();
+    await assert.rejects(result, { name: "AbortError" });
+  }
+  await assert.rejects(world.intake.returnRun({ handoff, ref, at, nonce }), /busy/);
+  const task = await world.intake.prepareQueue({ ...route, ref });
+  assert.match(task.instructions, /Existing acceptance criteria/);
+  assert.equal(world.writes().length, 0);
+});
+
+test("slow relay proofs cannot accumulate returns or block backlog access", async () => {
+  const target = { ...config, repository: "voltagecloud/ghost-kitchen", branch: "main", controllerOwner: "operator" };
+  const waiting = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let proofs = 0;
+  const world = fixtures({ config: target, issue: { status: "backlog", title: "Test" },
+    beforeProof: () => {
+      if (++proofs === 2) waiting.resolve();
+      return release.promise;
+    },
+    readRun: async () => ({ ...target, ...route, handoff, target: "ghost-kitchen",
+      run: nonce, issue: 24, seq: 15, stage: "queued" }) });
+  const ref = "DEMO-3";
+  const update = () => world.intake.returnRun({ handoff, ref, at, nonce: crypto.randomUUID() });
+  const pending = Promise.all([update(), update()]);
+  await waiting.promise;
+  await assert.rejects(update(), /busy/);
+  await world.intake.prepareQueue({ ...route, ref });
+  release.resolve();
+  await pending;
+  assert.equal(world.receipts.length, 2);
+  assert.equal(world.writes().length, 0);
+});
+
+test("hosted enrollment stays separate from the loopback fixture and pins the controller", async () => {
+  const env = { KUBERNETES_SERVICE_HOST: "cluster", BUZZ_LIFIC_HOSTED: "1", BUZZ_PASEO_OWNER: owner,
+    BUZZ_LIFIC_URL: "https://lific.buzz-lific.svc.cluster.local", BUZZ_LIFIC_PROJECT_ID: "7",
+    BUZZ_LIFIC_CHANNEL: channel, BUZZ_LIFIC_CONTROLLER_OWNER: "operator", BUZZ_LIFIC_KEY_FILE: "/var/run/ghost-kitchen-lific/key",
+    BUZZ_LIFIC_REPOSITORY: "voltagecloud/ghost-kitchen", BUZZ_LIFIC_BRANCH: "main" };
+  assert.equal(intakeConfig(env), null);
+  assert.equal(hostedConfig(env, 1000), null);
+  assert.equal(hostedConfig({ ...env, BUZZ_LIFIC_KEY_FILE: config.keyFile }, 65532), null);
+  assert.equal(hostedConfig(env, 65532).hosted, true);
+  for (const change of [{ BUZZ_LIFIC_HOSTED: "" }, { BUZZ_LIFIC_FIXTURE: "1" }, { BUZZ_LIFIC_INTAKE: "1" },
+    { BUZZ_LIFIC_URL: "http://localhost" }, { BUZZ_LIFIC_URL: "https://untrusted.test" },
+    { BUZZ_LIFIC_BRANCH: "other" }, { BUZZ_LIFIC_REPOSITORY: "example/demo" }, { BUZZ_LIFIC_CONTROLLER_OWNER: "" }]) {
+    assert.equal(hostedConfig({ ...env, ...change }, 65532), null);
+  }
+  assert.equal(hostedReader(env), null);
+  const enrolled = { ...env, ORDER_UP_SERVER_API: "http://127.0.0.1:8741", ORDER_UP_API_TOKEN: "z".repeat(32) };
+  assert.equal(hostedReader({ ...enrolled, ORDER_UP_SERVER_API: "https://other.test" }), null);
+  const read = hostedReader(enrolled, async (url, options) => {
+    assert.equal(url, "http://127.0.0.1:8741/api/v1/rpc");
+    assert.deepEqual(JSON.parse(options.body), { action: "lific_status", root, handoff });
+    assert.equal(options.headers["X-Order-Up-Token"], enrolled.ORDER_UP_API_TOKEN);
+    assert.equal(options.redirect, "error");
+    return Response.json({ stage: "queued" });
+  });
+  assert.deepEqual(await read(handoff, undefined, root), { stage: "queued" });
+  await assert.rejects(read(handoff, undefined, "bad"));
+  await assert.rejects(hostedReader(enrolled, async () => new Response(null, { status: 403 }))(handoff, undefined, root));
+});
+
+test("hosted return pins the original thread and revision without tracker writes", async () => {
+  const repository = "voltagecloud/ghost-kitchen";
+  const row = { ...route, owner, target: "ghost-kitchen", branch: "main", repository, handoff,
+    origin: config.origin, project: 7, issue: 24, seq: 15, run: nonce, stage: "pr_open",
+    head: "f".repeat(40), pr: `https://github.com/${repository}/pull/999999` };
+  const settings = { config: { ...config, hosted: true, repository, branch: "main", controllerOwner: "operator" },
+    project: "BUZZ", issue: { identifier: "BUZZ-3", title: "Task", status: "backlog" },
+    readRun: async () => row, lostReceipt: true };
+  const world = fixtures(settings);
+  const request = { root, handoff, ref: "BUZZ-3", at, nonce };
+  await assert.rejects(world.intake.apply(newInput("create-issue", { title: "Task", text: "Criteria" })), /unavailable/);
+  assert.equal((await world.intake.prepareQueue({ ...route, ref: request.ref })).operation, "order-up.enqueue.lific.v1");
+  const revoked = fixtures({ ...settings, revokeOnResolve: true });
+  await assert.rejects(revoked.intake.prepareQueue({ ...route, ref: request.ref }), /could not verify pilot thread access/);
+  assert.equal(revoked.writes().length, 0);
+  await assert.rejects(world.intake.returnRun({ ...request, root: eventId }), /binding/);
+  await assert.rejects(world.intake.returnRun({ ...request, at: at - 721 }), /Expired/);
+  settings.issue.seq = 16;
+  await assert.rejects(world.intake.returnRun(request), /Issue changed/);
+  settings.issue.seq = 15;
+  assert.equal(world.receipts.length, 0);
+  await assert.rejects(world.intake.returnRun(request), /Buzz/);
+  await world.intake.returnRun(request);
+  assert.equal(world.receipts.length, 2);
+  assert.deepEqual(world.receipts[0], world.receipts[1]);
+  assert.ok(world.receipts[0].args.includes(root));
+  assert.ok(world.receipts[0].input.includes(row.pr));
   assert.equal(world.writes().length, 0);
 });

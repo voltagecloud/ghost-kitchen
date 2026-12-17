@@ -963,7 +963,12 @@ async fn dispatch_take_survives_reply_loss_and_grant_turnover() {
     request.action = Take;
     request.nonce = Uuid::new_v4();
     let claim = signed(&request, &f.gateway);
-    f.db.dispatch_control(f.community, &claim, &request)
+    other.scope.destination = Uuid::new_v4();
+    let unrelated: super::super::dispatch::LificEnrollment = serde_json::from_value(json!({
+        "scope":other.scope,"origin":"https://pilot.example.test","project":7
+    }))
+    .unwrap();
+    f.db.dispatch_scoped(f.community, &claim, &request, false, Some(&unrelated))
         .await
         .unwrap();
     assert!(f
@@ -1050,6 +1055,15 @@ async fn dispatch_take_survives_reply_loss_and_grant_turnover() {
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn dispatch_lific_two_controller_destinations_one_take() {
+    lific_competition(false).await;
+    lific_competition(true).await;
+}
+
+async fn lific_competition(hosted: bool) {
+    use super::super::dispatch::LificEnrollment;
+    fn pin(req: &buzz_core::dispatch::DispatchRequest, project: i64) -> LificEnrollment {
+        serde_json::from_value(serde_json::json!({"scope":req.scope,"origin":"https://pilot.example.test","project":project})).unwrap()
+    }
     use buzz_core::dispatch::{DispatchAction::*, DispatchRequest, DispatchScope, LIFIC_TASK};
     let f = Fixture::new(all()).await;
     let channel = f.workspace().await;
@@ -1066,11 +1080,12 @@ async fn dispatch_lific_two_controller_destinations_one_take() {
         .unwrap()
         .sign_with_keys(&f.owner)
         .unwrap();
+    let destination = Uuid::new_v4();
     let mut requests = vec![];
     for index in [1, 2] {
         let root = nostr::EventId::from_byte_array([index; 32]);
         let task = serde_json::json!({"operation":LIFIC_TASK,"channel":channel,"root":root,
-            "owner":"operator","target":"demo","repository":"example/demo","title":"Task",
+            "owner":"operator","target":"ghost-kitchen","repository":"voltagecloud/ghost-kitchen","title":"Task",
             "instructions":format!("Lific issue: https://pilot.example.test 7 123 42\nWork {index}")});
         let intent = EventBuilder::new(Kind::Custom(9), task.to_string())
             .tags([
@@ -1085,13 +1100,13 @@ async fn dispatch_lific_two_controller_destinations_one_take() {
         let mut req = DispatchRequest {
             scope: DispatchScope {
                 community: *f.community.as_uuid(),
-                destination: Uuid::new_v4(),
+                destination: if hosted { destination } else { Uuid::new_v4() },
                 channel,
                 gateway: f.gateway.public_key(),
                 owner_key: f.owner.public_key(),
                 owner: "operator".into(),
-                target: "demo".into(),
-                repository: "example/demo".into(),
+                target: "ghost-kitchen".into(),
+                repository: "voltagecloud/ghost-kitchen".into(),
             },
             root,
             handoff_id: intent.id,
@@ -1109,9 +1124,22 @@ async fn dispatch_lific_two_controller_destinations_one_take() {
             .dispatch_control(f.community, &approval, &req)
             .await
             .is_err());
-        f.db.fixture_dispatch(f.community, &approval, &req)
-            .await
-            .unwrap();
+        if hosted {
+            assert!(f
+                .db
+                .dispatch_scoped(f.community, &approval, &req, false, Some(&pin(&req, 8)))
+                .await
+                .is_err());
+            for _ in 0..2 {
+                f.db.dispatch_scoped(f.community, &approval, &req, false, Some(&pin(&req, 7)))
+                    .await
+                    .unwrap();
+            }
+        } else {
+            f.db.fixture_dispatch(f.community, &approval, &req)
+                .await
+                .unwrap();
+        }
         req.action = Take;
         req.nonce = Uuid::new_v4();
         let take = req.builder().unwrap().sign_with_keys(&f.gateway).unwrap();
@@ -1122,13 +1150,74 @@ async fn dispatch_lific_two_controller_destinations_one_take() {
             .is_err());
         requests.push(req);
     }
+    let enrollment = &pin(&requests[0], 7);
     let call = |req: DispatchRequest| {
         let db = &f.db;
         let signed = req.builder().unwrap().sign_with_keys(&f.gateway).unwrap();
-        async move { db.fixture_dispatch(f.community, &signed, &req).await }
+        async move {
+            if hosted {
+                db.dispatch_scoped(f.community, &signed, &req, false, Some(enrollment))
+                    .await
+            } else {
+                db.fixture_dispatch(f.community, &signed, &req).await
+            }
+        }
     };
+    let mut waiting = requests[0].clone();
+    waiting.action = Pending;
+    waiting.root = nostr::EventId::from_byte_array([0; 32]);
+    waiting.handoff_id = waiting.root;
+    assert!(!call(waiting.clone()).await.unwrap().is_null());
+    let signed = waiting
+        .builder()
+        .unwrap()
+        .sign_with_keys(&f.gateway)
+        .unwrap();
+    assert!(f
+        .db
+        .dispatch_scoped(f.community, &signed, &waiting, false, None)
+        .await
+        .unwrap()
+        .is_null());
+    assert!(f
+        .db
+        .dispatch_scoped(
+            f.community,
+            &signed,
+            &waiting,
+            false,
+            Some(&pin(&waiting, 8))
+        )
+        .await
+        .unwrap()
+        .is_null());
+    if hosted {
+        use super::super::dispatch::pending_page;
+        let mut tx =
+            f.db.begin_event_write_transaction(f.community)
+                .await
+                .unwrap();
+        let page = pending_page(&mut tx, &waiting, (0, ""), 1).await.unwrap();
+        let (id, at, _, root, _) = &page[0];
+        let tag = format!("approve:{id}:{root}");
+        // Simulate disappearance between pages inside a rolled-back test transaction.
+        let removed = sqlx::query(
+            "DELETE FROM parameterized_event_watermarks WHERE community_id=$1 AND d_tag=$2",
+        )
+        .bind(f.community.as_uuid())
+        .bind(&tag)
+        .execute(tx.conn())
+        .await
+        .unwrap();
+        assert_eq!(removed.rows_affected(), 1);
+        let next = pending_page(&mut tx, &waiting, (*at, &tag), 1)
+            .await
+            .unwrap();
+        assert_ne!(next[0].0, *id);
+    }
     let (left, right) = tokio::join!(call(requests[0].clone()), call(requests[1].clone()));
     assert_ne!(left.is_ok(), right.is_ok());
+    assert!(call(waiting).await.unwrap().is_null());
     let index = usize::from(right.is_ok());
     let mut winner = requests[index].clone();
     let mut loser = requests[1 - index].clone();

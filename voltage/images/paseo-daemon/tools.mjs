@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
-import { approvedIntake, createLificIntake, intakeConfig } from "./channels/server/lific-intake.mjs";
+import { approvedIntake, createLificIntake, hostedConfig, hostedReader, intakeConfig } from "./channels/server/lific-intake.mjs";
 
 const require = createRequire("/usr/local/lib/node_modules/@getpaseo/server/package.json");
 const { Server } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/server/index.js")));
@@ -33,8 +33,9 @@ const writeOperations = [...Object.keys(writes), "memory_set", "memory_patch", "
 const environment = Object.fromEntries(["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "USER",
   "BUZZ_RELAY_URL", "BUZZ_PRIVATE_KEY", "BUZZ_PASEO_OWNER", "BUZZ_AUTH_TAG",
   "GITHUB_READ_TOKEN", "GITHUB_READ_TOKEN_REPOSITORIES"].filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]));
-const lificConfig = intakeConfig();
-const lific = lificConfig && createLificIntake({ config: lificConfig });
+const lificConfig = process.env.BUZZ_LIFIC_HOSTED ? hostedConfig() : intakeConfig();
+const readRun = lificConfig?.hosted && hostedReader();
+const lific = lificConfig && createLificIntake({ config: lificConfig, readRun });
 const orderUpToken = (process.env.ORDER_UP_API_TOKEN ?? "").trim();
 const orderUpBaseUrl = (() => {
   const raw = (process.env.ORDER_UP_SERVER_API ?? "").trim();
@@ -349,17 +350,17 @@ const toolDefs = [
       annotations: { readOnlyHint: false }, operations: orderUpWriteOps },
   ] : []),
 ];
-const tools = toolDefs.map(({ operations, ...tool }) => ({ ...tool, inputSchema: { type: "object", additionalProperties: false, required: ["operation"], properties: {
+const tools = (process.env.BUZZ_LIFIC_HOSTED ? [] : toolDefs).map(({ operations, ...tool }) => ({ ...tool, inputSchema: { type: "object", additionalProperties: false, required: ["operation"], properties: {
   operation: { type: "string", enum: operations }, arguments: { type: "array", maxItems: 24, items: { type: "string", maxLength: 2048 } }, text: { type: "string", maxLength: 65536 },
 } } }));
 if (lific) tools.push({
   name: "lific_intake",
-  description: "Draft on request from this shared conversation. Use its channel and root from context, never ask for protocol IDs. Review existing issue matches first. Show the project, repository and branch. Ask only for missing decisions. Confirm before saving or linking. Saving never queues a run. Queueing requires separate owner approval and is unavailable here. Reuse the complete request on retry.",
+  description: lificConfig.hosted ? "Draft from this shared thread. Hosted tracker writes are disabled." : "Draft on request from this shared conversation. Use its channel and root from context, never ask for protocol IDs. Review existing issue matches first. Show the project, repository and branch. Ask only for missing decisions. Confirm before saving or linking. Saving never queues a run. Queueing requires separate owner approval and is unavailable here. Reuse the complete request on retry.",
   annotations: { readOnlyHint: false },
   inputSchema: { type: "object", additionalProperties: false,
     required: ["channel", "root", "action"], properties: {
       channel: { type: "string", maxLength: 36 }, root: { type: "string", maxLength: 64 },
-      action: { type: "string", enum: ["draft", "create-issue", "create-plan", "link", "sync"] },
+      action: { type: "string", enum: lificConfig.hosted ? ["draft"] : ["draft", "create-issue", "create-plan", "link", "sync"] },
       request: { type: "string", maxLength: 80, description: "action/unix-seconds/uuid. Keep the complete value for retries." },
       title: { type: "string", maxLength: 240 }, ref: { type: "string", maxLength: 64 },
       text: { type: "string", maxLength: 4000 },
@@ -367,6 +368,19 @@ if (lific) tools.push({
     },
   },
 });
+if (lificConfig?.hosted) {
+  for (const name of ["lific_queue_preview", ...(readRun ? ["lific_return"] : [])]) {
+    const returning = name === "lific_return";
+    tools.push({ name, description: returning
+      ? "Return current authorized Order Up evidence to the original thread. Reuse the same request on retry. Never supply status or PR text."
+      : "Prepare an unsigned queue preview. The owner must separately sign the exact intent and reserve it. This cannot dispatch.",
+      annotations: { readOnlyHint: !returning },
+      inputSchema: { type: "object", additionalProperties: false,
+        required: ["channel","root","ref", ...(returning ? ["handoff","request"] : [])],
+        properties: Object.fromEntries(Object.entries({ channel: 36, root: 64, ref: 64,
+          ...(returning ? { handoff: 64, request: 80 } : {}) }).map(([key, maxLength]) => [key, { type: "string", maxLength }])) } });
+  }
+}
 const server = new Server({ name: "buzz-personal-assistant", version: "1.0.0" }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
 server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
@@ -374,9 +388,26 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
     if (request.params.name === "lific_intake" && lific) {
       const input = request.params.arguments;
       if (!input || typeof input !== "object") throw new Error("Provide a pilot intake request.");
+      if (lificConfig.hosted && !["draft"].includes(input.action)) throw new Error("Hosted action unavailable.");
       const result = await approvedIntake(server, lific, lificConfig, input, signal);
       return { content: [{ type: "text", text: JSON.stringify(result) }] };
     }
+    if (lificConfig?.hosted && ["lific_queue_preview", "lific_return"].includes(request.params.name)) {
+      const input = request.params.arguments;
+      if (input?.channel !== lificConfig.channel || typeof input.root !== "string" || typeof input.ref !== "string") {
+        throw new Error("Invalid thread.");
+      }
+      if (request.params.name === "lific_queue_preview") {
+        const task = await lific.prepareQueue(input, signal);
+        return { content: [{ type: "text", text: JSON.stringify(task) }] };
+      }
+      const parts = /^sync\/([0-9]{10})\/([0-9a-f-]{36})$/.exec(input.request ?? "");
+      if (!readRun || !parts || typeof input.handoff !== "string") throw new Error("Use sync/unix-seconds/uuid for this update.");
+      const result = await lific.returnRun({ root: input.root, ref: input.ref, handoff: input.handoff,
+        at: Number(parts[1]), nonce: parts[2] }, signal);
+      return { content: [{ type: "text", text: JSON.stringify({ eventId: result.eventId }) }] };
+    }
+    if (process.env.BUZZ_LIFIC_HOSTED) throw new Error("Hosted action unavailable.");
     if (request.params.name === "order_up_read" || request.params.name === "order_up_write") {
       const text = await executeOrderUp(request.params.name, request.params.arguments, signal);
       return { content: [{ type: "text", text: text || "Operation completed." }] };
