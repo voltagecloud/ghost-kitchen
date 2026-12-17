@@ -93,6 +93,25 @@ class Fixture:
             f'{hashlib.sha256(buffer.getvalue()).hexdigest()}  {self.output.name}\n')
 
 
+    def append(self, member, data=b''):
+        """Append a raw member and refresh the .sha256 file."""
+        with tarfile.open(self.output) as archive:
+            files = [(m, archive.extractfile(m).read() if m.isfile() else None) for m in archive.getmembers()]
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+            for existing, content in files:
+                archive.addfile(existing, io.BytesIO(content) if content is not None else None)
+            member.size = len(data) if member.isfile() else 0
+            archive.addfile(member, io.BytesIO(data) if member.isfile() else None)
+        self.output.write_bytes(buffer.getvalue())
+        self.output.with_name(self.output.name + '.sha256').write_text(
+            f'{hashlib.sha256(buffer.getvalue()).hexdigest()}  {self.output.name}\n')
+
+    def release(self):
+        with tarfile.open(self.output) as archive:
+            return json.loads(archive.extractfile('buzz-setup/shared/release.json').read())
+
+
 def run(argv):
     return subprocess.run([sys.executable, str(SCRIPT), *argv], capture_output=True, text=True)
 
@@ -163,6 +182,16 @@ class PackageTest(unittest.TestCase):
         self.assertRefused(sample.verify('--require-approved'), 'not approved')
         bad = sample.write_manifest('sample', TARGET, name='bad.json')
         self.assertRefused(run(['target', '--manifest', str(bad)]), 'only a sample manifest may use an .invalid relay')
+        plain = sample.write_manifest('approved', {**TARGET, 'relay': 'ws://relay.fixture.test'}, name='plain.json')
+        self.assertRefused(run(['target', '--manifest', str(plain)]), 'must use wss://')
+        # A helper slipped into a sample bundle, with a consistent digest, is still refused.
+        release = sample.release()
+        release['codexSha256'] = hashlib.sha256(sample.helper).hexdigest()
+        sample.rewrite('shared/release.json', json.dumps(release).encode())
+        info = tarfile.TarInfo('buzz-setup/bin/codex')
+        info.mode = 0o755
+        sample.append(info, sample.helper)
+        self.assertRefused(sample.verify(), 'sample manifest keeps ChatGPT sign-in disabled')
 
     def test_proposed_manifest_builds_only_for_review_and_never_publishes(self):
         proposed = self.fixture.write_manifest('proposed', TARGET, name='proposed.json')
@@ -190,6 +219,41 @@ class PackageTest(unittest.TestCase):
         self.assertRefused(self.fixture.package(binary=mac, platform='darwin'), 'approves no sign-in helper for darwin-arm64')
         self.assertEqual(self.fixture.package(binary=mac, platform='darwin', helper=False).returncode, 0)
         self.assertRefused(self.fixture.verify('--platform', 'linux', '--arch', 'arm64'), 'not linux-arm64')
+
+    def test_helper_for_another_platform_is_refused(self):
+        x64 = ELF_X64 + b'codex fixture'
+        self.fixture.archive.write_bytes(tar_bytes({'codex-aarch64-unknown-linux-musl': x64}))
+        approved = self.fixture.write_manifest('approved', TARGET, name='x64.json')
+        self.assertRefused(self.fixture.package(manifest=approved), 'sign-in helper is not a linux-arm64 executable')
+        # Same check after packaging, with release.json rewritten to match.
+        self.fixture.archive.write_bytes(tar_bytes({'codex-aarch64-unknown-linux-musl': self.fixture.helper}))
+        self.fixture.manifest = self.fixture.write_manifest('approved', TARGET)
+        self.assertEqual(self.fixture.package().returncode, 0)
+        release = self.fixture.release()
+        release['codexSha256'] = hashlib.sha256(x64).hexdigest()
+        self.fixture.rewrite('bin/codex', x64)
+        self.fixture.rewrite('shared/release.json', json.dumps(release).encode())
+        self.assertRefused(self.fixture.verify(), 'sign-in helper does not match the bundle platform')
+
+    def test_aliased_linked_or_extra_members_are_refused(self):
+        self.assertEqual(self.fixture.package().returncode, 0)
+        good = self.fixture.output.read_bytes()
+        link = tarfile.TarInfo('buzz-setup/bin/extra')
+        link.type, link.linkname = tarfile.SYMTYPE, '/etc/passwd'
+        cases = [
+            (tarfile.TarInfo('buzz-setup/./bin/codex'), 'unexpected path'),
+            (tarfile.TarInfo('buzz-setup//bin/buzz'), 'unexpected path'),
+            (tarfile.TarInfo('buzz-setup/../escape'), 'unexpected path'),
+            (tarfile.TarInfo('other/file'), 'unexpected path'),
+            (tarfile.TarInfo('buzz-setup/bin/codex'), 'duplicate path'),
+            (link, 'links are not allowed'),
+            (tarfile.TarInfo('buzz-setup/test-fixture.mjs'), 'bundle contains source tests'),
+        ]
+        for member, message in cases:
+            with self.subTest(name=member.name):
+                self.fixture.output.write_bytes(good)
+                self.fixture.append(member, ELF_ARM64 + b'shadow')
+                self.assertRefused(self.fixture.verify(), message)
 
     def test_helper_tampering_and_wrong_version_are_refused(self):
         original = self.fixture.archive.read_bytes()

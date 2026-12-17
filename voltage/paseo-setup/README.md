@@ -30,17 +30,28 @@ keep it out of this public repository. Start from
   `approved`.
 
 The [Setup release workflow](../../.github/workflows/setup-release.yml) is the
-supported build path. Pull requests build only the sample. To publish:
+supported build path. In this public repository it builds only the sample.
+Release from a private repository that calls it, so the manifest, run logs,
+artifacts, caches and releases stay private:
 
-1. Store the approved manifest as the `GHOST_KITCHEN_SETUP_MANIFEST`
-   repository variable, set `GHOST_KITCHEN_SETUP_RELEASE_REPO` to a private
-   repository, and give `GHOST_KITCHEN_SETUP_RELEASE_TOKEN` permission to
-   create releases there.
-2. Run the workflow on `main` with **publish**. Each platform job builds the
-   CLI with `GHOST_KITCHEN_CHATGPT_TARGET` from the manifest, fetches the
-   helper at its approved digest, then packages and verifies the bundle.
-   Publishing verifies every bundle again and creates the
-   `buzz-cli-<revision>` prerelease. It never overwrites an existing one.
+```yaml
+on: workflow_dispatch
+jobs:
+  setup:
+    uses: voltagecloud/ghost-kitchen/.github/workflows/setup-release.yml@<full-sha>
+    with: { revision: <full-sha>, publish: true }
+    secrets: { manifest: "${{ secrets.GHOST_KITCHEN_SETUP_MANIFEST }}" }
+    permissions: { contents: write }
+```
+
+Store the approved manifest as that repository's
+`GHOST_KITCHEN_SETUP_MANIFEST` secret; the repository needs at least one
+commit to hold the release tag. Each platform job builds the CLI with
+`GHOST_KITCHEN_CHATGPT_TARGET` from the manifest, fetches the helper at its
+approved digest, then packages and verifies the bundle. Publishing verifies
+every bundle again and creates the `buzz-cli-<revision>` prerelease. It never
+overwrites an existing one. A `proposed` manifest packages review bundles
+whose sign-in works once installed; never distribute them.
 
 Every check also runs offline on any host:
 

@@ -58,6 +58,8 @@ def load_manifest(path):
     # The sample is unreachable by design and must never become a login build.
     is_sample = relay_host(relay).endswith('.invalid')
     require(is_sample == (manifest['status'] == 'sample'), 'only a sample manifest may use an .invalid relay, and it must')
+    # Sign-in sends a ChatGPT credential to this relay; never over plain ws://.
+    require(is_sample or relay.startswith('wss://'), 'a release target relay must use wss://')
     codex = manifest.get('codex')
     require(isinstance(codex, dict) and isinstance(codex.get('version'), str) and codex['version'], 'manifest codex.version is required')
     archives = codex.get('archives')
@@ -189,9 +191,15 @@ def verify_bundle(path, manifest, revision=None, platform=None, arch=None, requi
         require(manifest['status'] == 'approved', f"manifest status is {manifest['status']}, not approved")
     files = {}
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        seen = set()
         for member in archive.getmembers():
-            require(member.name == 'buzz-setup' or member.name.startswith('buzz-setup/'), f'unexpected path {member.name}')
-            require('..' not in member.name.split('/'), f'unexpected path {member.name}')
+            # Exactly the names this packager writes: no aliases such as ./, //, .. or repeats,
+            # which extraction would resolve onto a file verified under another name.
+            parts = member.name.split('/')
+            require(parts[0] == 'buzz-setup' and all(part not in ('', '.', '..') for part in parts),
+                    f'unexpected path {member.name}')
+            require(member.name not in seen, f'duplicate path {member.name}')
+            seen.add(member.name)
             require(member.isdir() or member.isfile(), f'links are not allowed: {member.name}')
             if member.isfile():
                 files[member.name[len('buzz-setup/'):]] = (member, archive.extractfile(member).read())
