@@ -240,6 +240,8 @@ impl BridgeRelay for ClientRelay {
         mut prompt: prompt::Prompt,
         thread_root: Option<String>,
     ) -> Result<Event, CliError> {
+        let (_, clean_text) = strip_order_up_bind_marker(&prompt.text);
+        prompt.text = clean_text;
         if prompt.text.trim().is_empty() && !prompt.context.is_empty() {
             prompt.text = "User attached files.".into();
         }
@@ -324,6 +326,27 @@ impl BridgeRelay for ClientRelay {
             .custom_created_at(event.created_at)
             .sign_with_keys(self.client.keys())
             .map_err(|error| CliError::Other(error.to_string()))
+    }
+
+    async fn bind_job_thread(
+        &self,
+        channel: uuid::Uuid,
+        thread_root: &str,
+        nonce: &str,
+    ) -> Result<(), CliError> {
+        let bind_url = std::env::var(ORDER_UP_JOB_BIND_URL_ENV)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CliError::Other(format!(
+                    "Order Up job-bind marker present but {ORDER_UP_JOB_BIND_URL_ENV} is unset"
+                ))
+            })?;
+        let agent = self.scope.agent.ok_or_else(|| {
+            CliError::Other("Order Up job-bind marker requires single-agent acp-bridge".into())
+        })?;
+        notify_order_up_job_bind(&bind_url, nonce, agent, channel, thread_root).await
     }
 
     async fn submit(&self, event: Event) -> Result<(), CliError> {
@@ -706,4 +729,201 @@ fn thread_filter(channels: &[Uuid], since: u64, typing: bool) -> serde_json::Val
         "#h": channels.iter().map(Uuid::to_string).collect::<Vec<_>>(),
         "since": since,
     })
+}
+
+const ORDER_UP_JOB_BIND_URL_ENV: &str = "ORDER_UP_JOB_BIND_URL";
+const ORDER_UP_BIND_MARKER_PREFIX: &str = "<!-- order-up-bind:";
+const ORDER_UP_BIND_MARKER_SUFFIX: &str = " -->";
+const ORDER_UP_JOB_BIND_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// Strip a leading single-use Order Up bind marker line (`<!-- order-up-bind:<32-hex> -->`)
+/// so the opaque correlation token never enters the channel message or agent prompt.
+fn strip_order_up_bind_marker(text: &str) -> (Option<String>, String) {
+    let Some(rest) = text.strip_prefix(ORDER_UP_BIND_MARKER_PREFIX) else {
+        return (None, text.to_owned());
+    };
+    let (line, remainder) = match rest.split_once('\n') {
+        Some((l, rem)) => (l.strip_suffix('\r').unwrap_or(l), rem),
+        None => (rest, ""),
+    };
+    let Some(nonce) = line.strip_suffix(ORDER_UP_BIND_MARKER_SUFFIX) else {
+        return (None, text.to_owned());
+    };
+    if nonce.len() != 32
+        || !nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return (None, text.to_owned());
+    }
+    (Some(nonce.to_owned()), remainder.to_owned())
+}
+
+/// Notify the sibling Order Up controller over pod-local loopback before
+/// publishing a signed mention event so `Op::JobBind` completes first.
+async fn notify_order_up_job_bind(
+    raw_url: &str,
+    nonce: &str,
+    agent: PublicKey,
+    channel: Uuid,
+    thread_root: &str,
+) -> Result<(), CliError> {
+    let parsed = url::Url::parse(raw_url)
+        .map_err(|_| CliError::Other("invalid ORDER_UP_JOB_BIND_URL".into()))?;
+    let is_loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if parsed.scheme() != "http"
+        || !is_loopback
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(CliError::Other(
+            "ORDER_UP_JOB_BIND_URL must be a loopback http:// URL without credentials or query"
+                .into(),
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(ORDER_UP_JOB_BIND_TIMEOUT)
+        .build()
+        .map_err(|err| CliError::Other(format!("building job-bind HTTP client: {err}")))?;
+    let body = json!({
+        "nonce": nonce,
+        "agent": agent.to_hex(),
+        "channel_id": channel.to_string(),
+        "thread_root": thread_root,
+    });
+    let resp = client
+        .post(parsed)
+        .header("x-order-up-local", "1")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|err| CliError::Other(format!("calling Order Up job-bind callback: {err}")))?;
+    let status = resp.status();
+    let payload: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+    if status != reqwest::StatusCode::OK
+        || payload.get("ok").and_then(serde_json::Value::as_bool) != Some(true)
+    {
+        let reason = payload
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("job binding refused");
+        return Err(CliError::Other(format!(
+            "Order Up pre-launch job-bind failed (HTTP {}): {reason}",
+            status.as_u16()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod job_bind_tests {
+    use super::*;
+    use axum::{http::HeaderMap, routing::post, Json, Router};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn strip_order_up_bind_marker_accepts_only_exact_hex32_prefix() {
+        let nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let (found, rest) =
+            strip_order_up_bind_marker(&format!("<!-- order-up-bind:{nonce} -->\nHello task"));
+        assert_eq!(found.as_deref(), Some(nonce));
+        assert_eq!(rest, "Hello task");
+
+        // Non-hex or wrong length stays untouched.
+        let bad = "<!-- order-up-bind:not-hex -->\nHello";
+        assert_eq!(strip_order_up_bind_marker(bad), (None, bad.to_owned()));
+
+        // Ordinary human message stays untouched.
+        let plain = "Just a normal prompt";
+        assert_eq!(strip_order_up_bind_marker(plain), (None, plain.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn notify_order_up_job_bind_enforces_loopback_and_fails_closed() {
+        let agent = Keys::generate().public_key();
+        let channel = Uuid::new_v4();
+        let root = "e".repeat(64);
+        let nonce = "0".repeat(32);
+
+        // Rejects non-loopback and https URLs before making any request.
+        assert!(notify_order_up_job_bind(
+            "http://example.com:8741/api/v1/job-events/bind-thread",
+            &nonce,
+            agent,
+            channel,
+            &root,
+        )
+        .await
+        .is_err());
+
+        let seen = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let seen_ok = Arc::clone(&seen);
+        let app = Router::new()
+            .route(
+                "/ok",
+                post(
+                    move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                        let seen = Arc::clone(&seen_ok);
+                        async move {
+                            let hdr = headers
+                                .get("x-order-up-local")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            seen.lock().unwrap().push((hdr, body));
+                            Json(json!({"ok": true}))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/deny",
+                post(|| async {
+                    (
+                        axum::http::StatusCode::FORBIDDEN,
+                        Json(json!({"ok": false, "error": "invalid nonce"})),
+                    )
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        notify_order_up_job_bind(&format!("http://{addr}/ok"), &nonce, agent, channel, &root)
+            .await
+            .unwrap();
+        {
+            let recorded = seen.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, "1");
+            assert_eq!(recorded[0].1["nonce"], nonce);
+            assert_eq!(recorded[0].1["agent"], agent.to_hex());
+            assert_eq!(recorded[0].1["channel_id"], channel.to_string());
+            assert_eq!(recorded[0].1["thread_root"], root);
+        }
+
+        let err = notify_order_up_job_bind(
+            &format!("http://{addr}/deny"),
+            &nonce,
+            agent,
+            channel,
+            &root,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid nonce"));
+        server.abort();
+    }
 }
