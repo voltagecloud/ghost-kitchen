@@ -20,8 +20,24 @@ pub(super) const OVERLAP_SECONDS: u64 = 120;
 pub(super) struct Pending {
     pub event: Event,
     pub attempts: u8,
+    /// Only completed refusals count. A crash or an older journal leaves a gap.
+    #[serde(default)]
+    busy_attempts: u8,
     pub retry_at: u64,
     pub notice: Option<Event>,
+}
+
+impl Pending {
+    /// A busy retry cannot rule out a launch on an earlier attempt.
+    pub fn record_failure<'a>(&mut self, code: &'a str, has_receipt: bool) -> &'a str {
+        if code == crate::routing::Refusal::Busy.parts().0 {
+            self.busy_attempts += 1;
+            if has_receipt || self.busy_attempts != self.attempts {
+                return "delivery_unconfirmed";
+            }
+        }
+        code
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -175,6 +191,7 @@ impl Journal {
         self.state.pending = Some(Pending {
             event,
             attempts: 0,
+            busy_attempts: 0,
             retry_at: 0,
             notice: None,
         });

@@ -1011,6 +1011,22 @@ try {
     assert.equal(world.sends.length, 0);
     await watch.close();
   }
+  // Only a confirmed capacity refusal gives the parent a bounded reassignment.
+  for (const busy of [true, false]) {
+    const world = fakeWorld();
+    const { watch } = await start(world);
+    const prompt = post(GATEWAY, T0 + 1, "@Brokkr current task");
+    world.child.logs.push(inTurn(linkItem(prompt.id)));
+    const reason = busy ? "I did not start: Another thread has reserved this worker's Claude subscription. Wait for it to finish or choose another available worker."
+      : "I did not start: This work account was revoked.";
+    world.thread = [prompt, notice(T0 + 100, reason, prompt)];
+    await tickAt(watch, world, T0 + 200);
+    await tickAt(watch, world, T0 + 300);
+    assert.equal(world.sends.length, 1);
+    assert.ok(lastSend(world).includes(reason));
+    assert.equal(lastSend(world).includes("reassign once"), busy);
+    await watch.close();
+  }
   {
     // A launch the manager could not confirm is lost contact, not an end.
     const world = fakeWorld();
@@ -1022,6 +1038,7 @@ try {
     assert.equal(world.sends.length, 1);
     assert.match(lastSend(world), /: Lost contact \(unconfirmed\)$/m);
     assert.match(lastSend(world), /could not confirm the worker started/);
+    assert.doesNotMatch(lastSend(world), /reassign once/);
     await watch.close();
   }
 
@@ -1751,6 +1768,7 @@ try {
     for (const { parent, text } of world.sends) {
       assert.match(text, /Ended \(confirmed\)/);
       assert.match(text, /retry in a new thread/);
+      assert.match(text, /reassign once/);
       assert.ok(text.includes(prompts[parent === PARENT ? 0 : 2].id));
       assert.ok(!text.includes(prompts[parent === PARENT ? 2 : 0].id));
       assert.ok(!text.includes(second) && !text.includes(PARENT) && !text.includes("private task"));

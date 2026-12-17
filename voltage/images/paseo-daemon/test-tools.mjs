@@ -64,7 +64,8 @@ try {
   await running;
   const alive = async (pid) => {
     try { return !(await readFile(`/proc/${pid}/stat`, "utf8")).split(") ")[1].startsWith("Z"); }
-    catch (error) { if (error.code === "ENOENT") return false; throw error; }
+    // Linux reports ESRCH if the process exits between opening stat and reading it.
+    catch (error) { if (error.code === "ENOENT" || error.code === "ESRCH") return false; throw error; }
   };
   for (let attempt = 0; attempt < 50 && (await Promise.all(pids.map(alive))).some(Boolean); attempt++) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.deepEqual(await Promise.all(pids.map(alive)), [false, false], "cancelled Git descendants escaped containment");

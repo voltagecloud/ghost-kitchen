@@ -503,13 +503,20 @@ else {
   // Rows expire without another relay event, and expired replay never pushes.
   await writeFile(path.join(fixture, "lines"), "");
   let expirationPushes = 0;
-  const expiring = createInbox({ owner: hex(5), windowSecs: 0, notify: async () => { expirationPushes++; } }); feeds.push(expiring);
+  // Keep the second fixed while the watcher reads the row. A real clock can
+  // tick between writing it and receiving it, making the fresh event stale.
+  const expirySecond = Math.floor(Date.now() / 1000);
+  let expiryClock = (expirySecond + 1) * 1000 - 100;
+  const expiring = createInbox({ owner: hex(5), windowSecs: 0, now: () => expiryClock,
+    notify: async () => { expirationPushes++; } }); feeds.push(expiring);
   await line({ type: "status", status: "connected", message: "" });
-  await line({ ...item, latest_event_time: Math.floor(Date.now() / 1000) - 2 });
+  await line({ ...item, latest_event_time: expirySecond - 2 });
   await until(() => expiring.current().status === "live");
   assert.equal(expirationPushes, 0); assert.equal(expiring.current().items.length, 0);
-  await line({ ...item, latest_event_id: hex(9), latest_event_time: Math.floor(Date.now() / 1000) });
+  await line({ ...item, latest_event_id: hex(9), latest_event_time: expirySecond });
   await until(() => expirationPushes === 1);
+  assert.equal(expiring.current().items.length, 1);
+  expiryClock += 100;
   await until(() => expiring.current().items.length === 0);
   await expiring.close();
   // An older direct mention drops out on its own while the newer thread stays.

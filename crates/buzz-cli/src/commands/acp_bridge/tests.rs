@@ -487,9 +487,9 @@ fn thread_links(notes: &[Value]) -> Vec<(String, String)> {
         .iter()
         .map(|n| &n["params"]["update"])
         .filter(|u| {
-            u["toolCallId"].as_str().is_some_and(|id| {
-                id.starts_with("buzz-thread:") && !id.starts_with("buzz-thread:signed:")
-            })
+            u["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("buzz-thread:") && u["title"] == "Buzz thread")
         })
         .map(|u| {
             assert_eq!(u["sessionUpdate"], "tool_call", "{u}");
@@ -815,12 +815,23 @@ async fn acp_session_drives_a_remote_agent_through_the_relay() {
         vec![
             "tool_call", // signed prompt
             "tool_call", // confirmed root
+            "tool_call", // remote turn picked up this prompt
             "agent_message_chunk",
             "tool_call",
             "usage_update",
             "agent_message_chunk",
             "tool_call"
         ]
+    );
+    assert_eq!(
+        notes
+            .iter()
+            .filter_map(|n| n["params"]["update"]["toolCallId"].as_str())
+            .filter(|id| id.starts_with("buzz-thread:started:")
+                || id.starts_with("buzz-thread:completed:"))
+            .collect::<Vec<_>>(),
+        [format!("buzz-thread:started:{root_id}")],
+        "stale telemetry and a token limit cannot confirm success"
     );
     assert_eq!(
         notes.last().unwrap()["params"]["update"]["toolCallId"],
@@ -1112,6 +1123,13 @@ async fn acp_session_drives_a_remote_agent_through_the_relay() {
     )))
     .await;
     h.inject(ids.telemetry(&observer(
+        "acp_read",
+        Some(channel),
+        Some("t5"),
+        json!({"jsonrpc": "2.0", "id": 10, "result": {"stopReason": "end_turn"}}),
+    )))
+    .await;
+    h.inject(ids.telemetry(&observer(
         "turn_completed",
         Some(channel),
         Some("t5"),
@@ -1121,6 +1139,9 @@ async fn acp_session_drives_a_remote_agent_through_the_relay() {
     let (done, notes) = h.client.response(10).await;
     assert_eq!(done["result"]["stopReason"], "end_turn");
     assert_eq!(texts(&notes), vec!["fresh start"]);
+    assert!(notes.iter().any(
+        |n| n["params"]["update"]["toolCallId"] == format!("buzz-thread:completed:{fresh_id}")
+    ));
     assert_eq!(advertised(&notes), Some(Vec::new()), "commands withdrawn");
 
     // A kind 9 copy of the streamed text arriving after the turn ended is
@@ -1471,6 +1492,54 @@ async fn a_root_the_relay_holds_is_linked_after_its_prompt_ended() {
             vec![(format!("buzz-thread:{root_id}:{reply_id}"), link)],
             "{row}"
         );
+        h.bridge.abort();
+    }
+}
+
+#[tokio::test]
+async fn harness_ok_alone_does_not_prove_a_successful_worker_turn() {
+    for reason in [None, Some("max_tokens"), Some("refusal")] {
+        let ids = Ids::new();
+        let mut h = start(&ids, Timing::default());
+        h.relay_tx.send(RelayInbound::Live).await.unwrap();
+        let (new, _) = h
+            .client
+            .request(1, "session/new", json!({"cwd": "/", "mcpServers": []}))
+            .await;
+        let session = new["result"]["sessionId"].as_str().unwrap();
+        h.client.send(prompt(2, session, "task")).await;
+        let event = recv(&mut h.submitted).await.id.to_hex();
+        let frame = |kind, payload| {
+            ids.telemetry(&observer(kind, Some(ids.channel), Some("turn"), payload))
+        };
+        h.inject(frame(
+            "turn_started",
+            json!({"triggeringEventIds": [event]}),
+        ))
+        .await;
+        if let Some(reason) = reason {
+            h.inject(frame(
+                "acp_read",
+                json!({"jsonrpc":"2.0","id":2,"result":{"stopReason":reason}}),
+            ))
+            .await;
+        }
+        h.inject(frame("turn_completed", json!({"outcome":"ok"})))
+            .await;
+        let (response, notes) = h.client.response(2).await;
+        assert_eq!(
+            response["result"]["stopReason"],
+            reason.unwrap_or("end_turn")
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n["params"]["update"]["toolCallId"]
+                    == format!("buzz-thread:started:{event}"))
+        );
+        assert!(!notes.iter().any(
+            |n| n["params"]["update"]["toolCallId"] == format!("buzz-thread:completed:{event}")
+        ));
         h.bridge.abort();
     }
 }

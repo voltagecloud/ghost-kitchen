@@ -26,6 +26,42 @@ fn fixture() -> (Identity, Event) {
 }
 
 #[test]
+fn only_uninterrupted_busy_refusals_confirm_no_start() {
+    let (identity, event) = fixture();
+    let busy = crate::routing::Refusal::Busy.reply(None);
+    let code = busy["code"].as_str().unwrap();
+    for (prior, receipt) in [(0, false), (1, false), (0, true)] {
+        // Resume a journal that predates busy counts. Any existing attempt
+        // may have timed out or crashed after submitting the launch.
+        let mut pending: crate::mentions::journal::Pending = serde_json::from_value(json!({
+            "event": event, "attempts": prior, "retry_at": 0, "notice": null
+        }))
+        .unwrap();
+        loop {
+            pending.attempts += 1;
+            let outcome = pending.record_failure(code, receipt);
+            if gives_up(&busy, outcome, pending.attempts) {
+                assert_eq!(pending.attempts, MAX_ATTEMPTS);
+                let notice =
+                    failure_notice(&identity, &event, outcome, Some("private detail")).unwrap();
+                assert!(notice.verify().is_ok());
+                if prior == 0 && !receipt {
+                    assert_eq!(
+                        notice.content,
+                        format!("I did not start: {}", busy["error"].as_str().unwrap())
+                    );
+                    assert!(notice.content.contains("reserved"));
+                } else {
+                    assert_eq!(notice.content, UNCERTAIN);
+                }
+                break;
+            }
+            pending = serde_json::from_value(serde_json::to_value(pending).unwrap()).unwrap();
+        }
+    }
+}
+
+#[test]
 fn denial_reports_the_reason_in_the_signed_thread_reply() {
     let (identity, event) = fixture();
     for reason in [

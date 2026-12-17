@@ -281,7 +281,7 @@ impl Refusal {
         reply
     }
 
-    fn parts(&self) -> (&'static str, &'static str) {
+    pub(crate) fn parts(&self) -> (&'static str, &'static str) {
         match self {
             Self::Disabled => ("work_account_routing_disabled",
                 "This worker uses work accounts, and routing is not enabled on this Sandbox manager. Ask the operator to turn it on, or set this worker to its developer profile in Ghost Kitchen Setup."),
@@ -310,7 +310,7 @@ impl Refusal {
             Self::ClaudeDisabled => ("work_account_claude_disabled",
                 "This worker uses a Claude subscription, and Claude subscription routing is not enabled on this Sandbox manager."),
             Self::Busy => ("work_account_busy",
-                "This worker's Claude subscription is running another thread. Retry when it finishes."),
+                "Another thread has reserved this worker's Claude subscription. Wait for it to finish or choose another available worker."),
             Self::ContinuationChanged => ("work_account_continuation_changed",
                 "Work account routing changed while the thread was waiting. Mention the worker again to start it."),
             Self::AutoUnavailable => ("work_accounts_auto_unavailable",

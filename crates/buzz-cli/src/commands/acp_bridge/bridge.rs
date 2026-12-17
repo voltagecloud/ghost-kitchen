@@ -1615,21 +1615,30 @@ impl<R: BridgeRelay> Bridge<R> {
             } => {
                 // Bind the turn to the prompt it answers. Turns for other
                 // prompts or threads stay unbound and their frames are dropped.
+                let mut pickups = Vec::new();
                 for session in self
                     .sessions
                     .values_mut()
                     .filter(|s| s.channel == Some(channel))
                 {
                     if let Some(pending) = session.pending.as_mut() {
-                        let answers_prompt = pending
-                            .event_id
-                            .as_ref()
-                            .is_some_and(|id| triggering.contains(id));
-                        if answers_prompt && pending.turn_id.is_none() {
+                        let Some(prompt) = &pending.event_id else {
+                            continue;
+                        };
+                        if triggering.contains(prompt) && pending.turn_id.is_none() {
                             pending.turn_id = Some(turn_id.clone());
                             pending.fallback_deadline = None;
+                            pickups.push(worker_marker(
+                                &session.id,
+                                prompt,
+                                "started",
+                                "Worker picked up prompt",
+                            ));
                         }
                     }
+                }
+                for update in pickups {
+                    self.send(update).await?;
                 }
                 Ok(())
             }
@@ -1684,8 +1693,15 @@ impl<R: BridgeRelay> Bridge<R> {
                     p.silence_deadline = None;
                     return Ok(());
                 }
-                let reason = p.stop_reason.clone().unwrap_or_else(|| "end_turn".into());
-                self.finish(&id, &reason).await
+                // The harness also reports "ok" for a refusal or token limit.
+                // The response fallback cannot attest to successful completion.
+                let reason = p.stop_reason.clone();
+                if let (Some("end_turn"), Some(prompt)) = (reason.as_deref(), &p.event_id) {
+                    let update = worker_marker(&id, prompt, "completed", "Worker turn completed");
+                    self.send(update).await?;
+                }
+                self.finish(&id, reason.as_deref().unwrap_or("end_turn"))
+                    .await
             }
             Signal::Liveness { turn_id } => {
                 self.touch_turn(&turn_id, channel, true);
@@ -2289,6 +2305,19 @@ fn streamed_contains(streamed: &str, reply: &str) -> bool {
 /// A `buzz://` deep link to a message in `channel`.
 pub(crate) fn message_link(channel: uuid::Uuid, event_id: &str) -> String {
     format!("buzz://message?channel={channel}&id={event_id}")
+}
+
+/// Reserved like the thread link. Client activity and relay acknowledgements
+/// cannot create these markers for a worker turn.
+fn worker_marker(session: &str, prompt: &str, phase: &str, title: &str) -> Value {
+    wire::session_update(
+        session,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": format!("{}{phase}:{prompt}", frames::THREAD_CALL_PREFIX),
+            "title": title, "kind": "other", "status": "completed",
+        }),
+    )
 }
 
 /// The bridge's report of a confirmed thread: a completed tool call whose id

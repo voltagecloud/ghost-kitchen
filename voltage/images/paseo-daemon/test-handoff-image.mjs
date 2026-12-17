@@ -49,7 +49,7 @@ try {
   assert.equal(childPage.error, null);
   assert.equal(childPage.agent.labels["paseo.parent-agent-id"], parentId);
   const summary = summarizeHandoff(childPage.agent, childPage.entries);
-  assert.equal(summary.status, "Finished");
+  assert.equal(summary.status, "Turn completed");
   assert.equal(summary.thread, thread);
   assert.deepEqual(summary.pulls, [pull]);
   console.log("PASS: the parent has a handoff card with the finished child and its links");

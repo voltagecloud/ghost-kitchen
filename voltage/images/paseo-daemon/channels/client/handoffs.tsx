@@ -54,8 +54,8 @@ function HandoffCard({ item, agentId, theme, useGoals }: PluginTimelineItemProps
   const text = { color: colors.foreground };
   const date = progress?.updatedAt ? new Date(progress.updatedAt) : null;
   const status = progress?.status ?? "Delegated";
-  const active = status === "Running" || status === "Starting";
-  const needsAnswer = ["Blocked", "Waiting on an answer", "Lost contact", "Ended"].includes(status);
+  const active = ["Starting", "Awaiting pickup", "Picked up", "Running"].includes(status);
+  const needsAnswer = ["Blocked", "Waiting on an answer", "Lost contact", "Unconfirmed", "Ended"].includes(status);
   const statusColor = needsAnswer ? colors.statusWarning
     : status === "Finished" ? colors.statusSuccess : active ? colors.accent : colors.foregroundMuted;
   const taskTitle = progress?.title || title || label;
