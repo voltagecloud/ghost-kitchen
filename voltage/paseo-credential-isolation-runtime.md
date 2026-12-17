@@ -24,6 +24,13 @@ The two containers share only the `workspace` emptyDir and a 1 MiB in-memory
 access to the workspace; the bridge and the entrypoint set `umask 002` so files
 stay group-writable both ways.
 
+The tools container starts `buzz-tools-bridge` as PID 1. The bridge registers
+for SIGTERM before binding its socket. On Pod termination it stops serving
+and exits, and interrupted shell calls report failure. The tools container
+has its own PID namespace, so its remaining processes exit with PID 1.
+The agent retains its full checkpoint grace period. Existing Pods keep
+the bridge in their pinned image until replacement.
+
 ## Pieces
 
 | Piece | Where | Role |
