@@ -18,6 +18,8 @@ import { threadControl, workspacePeople, workspacePeopleSet } from "./shared/con
 import { createPeople } from "./server/people.mjs";
 import { registerThreadsProvider } from "./server/provider.mjs";
 import { createThreadControl } from "./server/thread-control.mjs";
+import { lificAccess, lificDraft, lificFixture, lificIntake } from "./shared/contracts";
+import { createLificIntake, intakeConfig } from "./server/lific-intake.mjs";
 import { createDelegatedWatch } from "./server/delegated-watch.mjs";
 
 const log = (message = "") => console.error(`buzz-channels: ${message}`);
@@ -31,6 +33,12 @@ export default function contribute(server: PluginServerContext) {
   }
   registerThreadsProvider(server, { runAcpProvider }, owner, log);
   const requests = new AbortController();
+  const config = intakeConfig();
+  const intake = createLificIntake({ config, signal: requests.signal });
+  server.handle(lificFixture, async ({ channel }) => ({ available: config?.channel === channel }));
+  server.handle(lificAccess, (input) => intake.access(input));
+  server.handle(lificDraft, (input) => intake.draft(input));
+  server.handle(lificIntake, (input) => intake.submit(input));
   let sending = false;
   let lastSent = 0;
   server.handle(requestWorkspace, async ({ name, agents }) => {

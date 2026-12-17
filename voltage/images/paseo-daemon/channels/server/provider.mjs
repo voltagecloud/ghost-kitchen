@@ -23,7 +23,7 @@ export const THREADS_LABEL = "Buzz threads";
 /** Daemon secrets the bridge never needs; providers.mjs blanks the same list. */
 export const BLANKED_ENV = Object.freeze([
   "PASEO_PASSWORD", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN", "GITHUB_READ_TOKEN", "GH_TOKEN", "github_read_token",
-  "ORDER_UP_API_TOKEN",
+  "ORDER_UP_API_TOKEN", "BUZZ_LIFIC_INTAKE", "BUZZ_LIFIC_KEY_FILE",
 ]);
 const HEX_PUBKEY = /^[0-9a-f]{64}$/;
 /**

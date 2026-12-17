@@ -472,7 +472,7 @@ docker exec "$NAME" codex --version | grep -qx 'codex-cli 0.177.4' || fail "Code
 docker exec "$NAME" stat -c %U:%a /usr/local/bin/agy | grep -qx root:755 || fail "agy is not root-owned"
 docker exec -i -w /home/paseo -e PATH=/usr/local/bin:/usr/bin:/bin "$NAME" python3 -B - 1.5.29 \
   <"$(dirname "$0")/../buzz-agent/test-agy-acp.py" || fail "agy ACP contract from /home/paseo"
-docker exec "$NAME" sh -c 'printf %s synthetic-mount-denied > /etc/paseo-buzz/credentials/op-token'
+docker exec "$NAME" sh -c 'mkdir -p /etc/paseo-buzz/credentials/lific && printf %s synthetic-mount-denied > /etc/paseo-buzz/credentials/op-token && cp /etc/paseo-buzz/credentials/op-token /etc/paseo-buzz/credentials/lific/key'
 docker exec -i "$NAME" python3 - <"$(dirname "$0")/test-codex.py" || fail "native Codex sandbox contract"
 # The packaged Paseo provider lists the models the account's provider
 # advertises to the pinned Codex, with a synthetic account and catalog.
@@ -996,6 +996,7 @@ if docker run --rm --entrypoint buzz "$IMAGE" paseo inbox --help > "$stubs/inbox
 fi
 node "$(dirname "$0")/test-inbox.mjs"
 node "$(dirname "$0")/test-handoffs.mjs"
+node --test "$(dirname "$0")/test-lific-intake.mjs"
 node "$(dirname "$0")/test-delegated-watch.mjs"
 node "$(dirname "$0")/test-agents-watch.mjs"
 node "$(dirname "$0")/test-native-profiles.mjs"

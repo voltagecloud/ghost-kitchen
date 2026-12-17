@@ -3,6 +3,7 @@
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import { approvedIntake, createLificIntake, intakeConfig } from "./channels/server/lific-intake.mjs";
 
 const require = createRequire("/usr/local/lib/node_modules/@getpaseo/server/package.json");
 const { Server } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/server/index.js")));
@@ -32,6 +33,8 @@ const writeOperations = [...Object.keys(writes), "memory_set", "memory_patch", "
 const environment = Object.fromEntries(["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "USER",
   "BUZZ_RELAY_URL", "BUZZ_PRIVATE_KEY", "BUZZ_PASEO_OWNER", "BUZZ_AUTH_TAG",
   "GITHUB_READ_TOKEN", "GITHUB_READ_TOKEN_REPOSITORIES"].filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]));
+const lificConfig = intakeConfig();
+const lific = lificConfig && createLificIntake({ config: lificConfig });
 const orderUpToken = (process.env.ORDER_UP_API_TOKEN ?? "").trim();
 const orderUpBaseUrl = (() => {
   const raw = (process.env.ORDER_UP_SERVER_API ?? "").trim();
@@ -349,10 +352,31 @@ const toolDefs = [
 const tools = toolDefs.map(({ operations, ...tool }) => ({ ...tool, inputSchema: { type: "object", additionalProperties: false, required: ["operation"], properties: {
   operation: { type: "string", enum: operations }, arguments: { type: "array", maxItems: 24, items: { type: "string", maxLength: 2048 } }, text: { type: "string", maxLength: 65536 },
 } } }));
+if (lific) tools.push({
+  name: "lific_intake",
+  description: "Draft on request from this shared conversation. Use its channel and root from context, never ask for protocol IDs. Review existing issue matches first. Show the project, repository and branch. Ask only for missing decisions. Confirm before saving or linking. Saving never queues a run. Queueing requires separate owner approval and is unavailable here. Reuse the complete request on retry.",
+  annotations: { readOnlyHint: false },
+  inputSchema: { type: "object", additionalProperties: false,
+    required: ["channel", "root", "action"], properties: {
+      channel: { type: "string", maxLength: 36 }, root: { type: "string", maxLength: 64 },
+      action: { type: "string", enum: ["draft", "create-issue", "create-plan", "link", "sync"] },
+      request: { type: "string", maxLength: 80, description: "action/unix-seconds/uuid. Keep the complete value for retries." },
+      title: { type: "string", maxLength: 240 }, ref: { type: "string", maxLength: 64 },
+      text: { type: "string", maxLength: 4000 },
+      category: { type: "string", enum: ["decision", "progress", "pr"] }, pr: { type: "string", maxLength: 512 },
+    },
+  },
+});
 const server = new Server({ name: "buzz-personal-assistant", version: "1.0.0" }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
 server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
   try {
+    if (request.params.name === "lific_intake" && lific) {
+      const input = request.params.arguments;
+      if (!input || typeof input !== "object") throw new Error("Provide a pilot intake request.");
+      const result = await approvedIntake(server, lific, lificConfig, input, signal);
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    }
     if (request.params.name === "order_up_read" || request.params.name === "order_up_write") {
       const text = await executeOrderUp(request.params.name, request.params.arguments, signal);
       return { content: [{ type: "text", text: text || "Operation completed." }] };

@@ -360,3 +360,37 @@ export const workspacePeopleSet = defineRpc({
     })),
   }),
 });
+
+const intakeRoute = z.object({ channel: uuid, root: hexKey });
+const destination = { repository: z.string().optional(), branch: z.string().optional() };
+export const lificDraft = defineRpc({
+  name: "lific.intake.draft",
+  input: intakeRoute,
+  output: z.object({ title: z.string(), text: z.string(), refs: z.array(z.string()), ...destination }),
+});
+
+export const lificFixture = defineRpc({
+  name: "lific.intake.fixture",
+  input: intakeRoute,
+  output: z.object({ available: z.boolean() }),
+});
+
+export const lificAccess = defineRpc({
+  name: "lific.intake.access",
+  input: intakeRoute,
+  output: z.object({ enabled: z.boolean(), project: z.string().nullable(), canCreate: z.boolean(), ...destination }),
+});
+
+export const lificIntake = defineRpc({
+  name: "lific.intake.apply",
+  input: intakeRoute.extend({
+    action: z.enum(["create-issue", "create-plan", "link", "sync"]),
+    request: z.string().max(80),
+    title: z.string().max(240).optional(),
+    ref: z.string().max(64).optional(),
+    text: z.string().max(4000).optional(),
+    category: z.enum(["decision", "progress", "pr"]).optional(),
+    pr: z.string().max(512).optional(),
+  }),
+  output: z.object({ id: z.number().int().positive(), project: z.string(), identifier: z.string(), url: z.string().url(), status: z.string().optional(), eventId: hexKey }).or(z.object({ invalidReference: z.literal(true) })),
+});

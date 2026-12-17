@@ -17,11 +17,12 @@ const dir = await mkdtemp(join(tmpdir(), "buzz-channels-client-"));
 after(() => rm(dir, { recursive: true, force: true }));
 const output = join(dir, "plugin.cjs");
 const host = {
-  "react-native": 'export const Pressable = "Pressable", Text = "Text", View = "View", ScrollView = "ScrollView";'
+  "react-native": 'export const Pressable = "Pressable", Text = "Text", TextInput = "TextInput", View = "View", ScrollView = "ScrollView";'
     + 'export const StyleSheet = { create: (styles) => styles }, Linking = {};'
     + 'export const Platform = { OS: "web", select: (options) => options.web ?? options.default };',
-  "@getpaseo/plugin/client": `export const ${["openExternalUrl", "useAgent", "useComposer", "useComposers", "usePaseo"]
+  "@getpaseo/plugin/client": `export const ${["openExternalUrl", "useComposer", "useComposers", "usePaseo"]
     .map((name) => `${name} = () => { throw new Error("Unexpected call to ${name}"); }`).join(", ")};
+    export const useAgent = (id, select) => select(globalThis.taskAgent);
     // The host's live sessions and workspaces, as a test sets them in globalThis.paseoHost.
     export const useAgents = (query) => (globalThis.paseoHost?.agents ?? []).filter((agent) => !query.hosts || query.hosts.includes(agent.hostId ?? "host"))
       .filter((agent) => query.where(agent)).reduce((groups, agent) => {
@@ -47,7 +48,8 @@ const host = {
     }`,
 };
 await build({
-  entryPoints: [fileURLToPath(new URL("./channels/index.client.tsx", import.meta.url))],
+  stdin: { contents: 'export {default} from "./channels/index.client.tsx"; export {IntakeForm, contributeLificIntake} from "./channels/client/lific-intake.tsx";',
+    resolveDir: fileURLToPath(new URL(".", import.meta.url)), loader: "tsx" },
   outfile: output, bundle: true, platform: "node", format: "cjs", jsx: "automatic",
   nodePaths: [join(prefix, "node_modules")],
   plugins: [{ name: "paseo-host", setup(builder) {
@@ -469,4 +471,170 @@ test("at phone width the inbox's buttons keep a 44-point target", async (t) => {
   assert.deepEqual(buttons.map((node) => node.props.accessibilityLabel),
     ["Try again to open Fix the payments retry", "All, 1 thread", "Unread, 1 thread", "Open thread: Fix the payments retry in #payments"]);
   assert.deepEqual(buttons.map(height), [44, 44, 44, 44]);
+});
+
+test("new task drafts, retries one save and keeps implementation disabled", async () => {
+  const requests = [];
+  const { IntakeForm } = load(output);
+  let ui;
+  await act(async () => {
+    ui = create(React.createElement(IntakeForm, {
+      theme, route: { channel: "pilot", root: "thread" },
+      access: { canCreate: true, project: "DEMO", repository: "example/demo", branch: "main" },
+      draft: async () => ({ title: "Recover", text: "Verify bytes", refs: [] }),
+      apply: async (input) => {
+        requests.push(input);
+        if (requests.length === 1) throw new Error("Try again");
+        return { identifier: "DEMO-1" };
+      },
+    }));
+  });
+  const button = (name) => ui.root.findByProps({ accessibilityLabel: name });
+  assert.ok(button("Save to backlog").props.disabled);
+  await act(async () => button("Draft from conversation").props.onPress());
+  assert.equal(button("Title").props.value, "Recover");
+  await act(async () => button("Title").props.onChangeText("界".repeat(100)));
+  assert.ok(button("Save to backlog").props.disabled);
+  await act(async () => button("Title").props.onChangeText("Recover"));
+  assert.equal(requests.length, 0);
+  await act(async () => button("Save to backlog").props.onPress());
+  await act(async () => button("Retry same request").props.onPress());
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0], requests[1]);
+  assert.equal(requests[0].action, "create-issue");
+  assert.ok(button("Queue for implementation").props.disabled);
+  assert.equal(ui.root.findAllByProps({ accessibilityLabel: "Signed handoff event ID" }).length, 0);
+  await act(async () => ui.unmount());
+});
+
+test("missing issue stays editable and a plan cannot be used for progress", async () => {
+  const { IntakeForm } = load(output);
+  let ui;
+  await act(async () => {
+    ui = create(React.createElement(IntakeForm, {
+      theme, route: { channel: "pilot", root: "thread" },
+      access: { canCreate: true, project: "DEMO" },
+      apply: async () => ({ invalidReference: true }),
+    }));
+  });
+  const button = (name) => ui.root.findByProps({ accessibilityLabel: name });
+  await act(async () => button("More options").props.onPress());
+  await act(async () => button("Post update").props.onPress());
+  await act(async () => button("Issue").props.onChangeText("DEMO-PLAN-2"));
+  await act(async () => button("Summary").props.onChangeText("Checked"));
+  assert.ok(button("Post update").props.disabled);
+  await act(async () => button("Issue").props.onChangeText("DEMO-3"));
+  await act(async () => button("Post update").props.onPress());
+  assert.equal(button("Issue").props.editable, true);
+  await act(async () => ui.unmount());
+});
+
+test("a fixture can retry access on the mounted thread while an opted-out host never probes", async () => {
+  const channel = "11111111-1111-4111-8111-111111111111";
+  globalThis.taskAgent = { provider: "buzz-threads", metadata: {
+    "buzz-channels.thread": "buzz://message?channel=" + channel + "&id=" + "b".repeat(64),
+  } };
+  try {
+    for (const available of [false, true]) {
+      let probes = 0, Pill, ui;
+      load(output).contributeLificIntake({
+        addComposerPillItem(item) { Pill = item.Component; },
+        async rpc(contract) {
+          if (contract.name === "lific.intake.fixture") return { available };
+          if (++probes === 1) throw new Error("Offline");
+          return { enabled: true, canCreate: true, project: "DEMO" };
+        },
+      }, () => ({ viewer: "a".repeat(64), status: "live", refreshedAt: Date.now(), channels: [{ channel, canPost: true }] }));
+      await act(async () => { ui = create(React.createElement(Pill, { agentId: "thread" })); });
+      if (available) {
+        await act(async () => ui.root.findByProps({ label: "Retry project access" }).props.onPress());
+        assert.ok(ui.root.findByProps({ label: "+ New task" }));
+        assert.equal(probes, 2);
+      } else {
+        assert.equal(probes, 0);
+        assert.equal(ui.toJSON(), null);
+      }
+      await act(async () => ui.unmount());
+    }
+  } finally { delete globalThis.taskAgent; }
+});
+
+test("registered footer retains an uncertain save across activity loss only for the original viewer", async () => {
+  const channel = "11111111-1111-4111-8111-111111111111";
+  globalThis.taskAgent = { provider: "buzz-threads", metadata: {
+    "buzz-channels.thread": "buzz://message?channel=" + channel + "&id=" + "b".repeat(64),
+  } };
+  let Footer, ui, probes = 0;
+  const requests = [];
+  const activity = { viewer: "a".repeat(64), status: "live", refreshedAt: Date.now(), channels: [{ channel, canPost: true }] };
+  try {
+    load(output).contributeLificIntake({
+      addChatFooterItem(item) { Footer = item.Component; },
+      async rpc(contract, input) {
+        if (contract.name === "lific.intake.fixture") return { available: true };
+        if (contract.name === "lific.intake.access") {
+          probes++;
+          return { enabled: true, canCreate: true, project: "DEMO" };
+        }
+        assert.equal(contract.name, "lific.intake.apply");
+        requests.push(input);
+        if (requests.length === 1 || requests.length === 3) throw new Error("Lost receipt");
+        if (Date.now() / 1000 - Number(input.request.split("/")[1]) > 43200) {
+          throw new Error("Invalid or expired intake request.");
+        }
+        return { identifier: "DEMO-1" };
+      },
+    }, () => activity);
+    const render = () => React.createElement(Footer, { agentId: "thread", theme });
+    const refresh = async (change) => {
+      Object.assign(activity, change);
+      await act(async () => ui.update(render()));
+    };
+    const field = (name) => ui.root.findByProps({ accessibilityLabel: name });
+    await act(async () => { ui = create(render()); });
+    await act(async () => field("+ New task").props.onPress());
+    await act(async () => field("Title").props.onChangeText("Recover"));
+    await act(async () => field("Scope and acceptance criteria").props.onChangeText("Verify bytes"));
+    await act(async () => field("Save to backlog").props.onPress());
+    await refresh({ status: "stale" });
+    assert.equal(ui.toJSON(), null);
+    await refresh({ status: "live" });
+    assert.equal(probes, 2);
+    await refresh({ viewer: "c".repeat(64) });
+    await act(async () => field("+ New task").props.onPress());
+    assert.equal(field("Title").props.value, "");
+    await refresh({ viewer: "a".repeat(64) });
+    await act(async () => field("+ New task").props.onPress());
+    assert.equal(field("Title").props.value, "Recover");
+    assert.equal(field("Title").props.editable, false);
+    assert.equal(requests.length, 1);
+    await act(async () => field("Retry same request").props.onPress());
+    assert.ok(requests[0].request);
+    assert.deepEqual(requests[1], requests[0]);
+    await refresh({ status: "stale" });
+    await refresh({ status: "live" });
+    assert.equal(field("Title").props.value, "");
+
+    await act(async () => field("Title").props.onChangeText("Overnight"));
+    await act(async () => field("Scope and acceptance criteria").props.onChangeText("Verify receipt"));
+    await act(async () => field("Save to backlog").props.onPress());
+    const now = Date.now;
+    try {
+      Date.now = () => now() + 13 * 3600_000;
+      await refresh({ status: "stale" });
+      await refresh({ status: "live", refreshedAt: Date.now() });
+      await act(async () => field("Retry same request").props.onPress());
+      assert.deepEqual(requests[3], requests[2]);
+      await act(async () => field("I checked Lific and the thread. Clear request").props.onPress());
+      assert.equal(field("Title").props.value, "");
+      await refresh({ status: "stale" });
+      await refresh({ status: "live" });
+      assert.equal(field("Title").props.editable, true);
+      assert.ok(field("Save to backlog").props.disabled);
+      assert.equal(requests.length, 4);
+    } finally { Date.now = now; }
+  } finally {
+    if (ui) await act(async () => ui.unmount());
+    delete globalThis.taskAgent;
+  }
 });

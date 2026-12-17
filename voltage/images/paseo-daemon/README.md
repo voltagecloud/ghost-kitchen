@@ -1067,3 +1067,90 @@ With OrderUp source supplied at build time, the image packages a statically link
 - **Opt-in only:** when `ORDER_UP_SERVER_API` is unset, neither the OrderUp Paseo plugin nor the `order_up_read` / `order_up_write` MCP tools are enabled, and `paseo-daemon` behaves identically to before.
 - **Security boundary:** `paseo-daemon` keeps `automountServiceAccountToken: false` and never receives a Kubernetes token. The sibling `order-up` container mounts a projected ServiceAccount token scoped solely to that developer's agent namespace (`sandboxes`, `sandboxclaims`, `pods`, `resourcequotas`). Its rotating GitHub App grant (`GITHUB_READ_TOKEN_FILE`) supplies read-only Git and API access to the commissioned repositories.
 - See [order-up.md](order-up.md) for the minimal namespace-scoped `Role`, sibling container spec, and configuration template.
+
+### Lific pilot intake
+
+Lific intake is off by default. Configuration rejects non-loopback origins.
+Keep hosted use disabled until every enabled
+assistant is isolated from the credential, the tracker enforces private project
+and anchor preconditions on writes, and signed issue coordinates identify
+the exact instance and project. Use only disposable fixtures for now.
+
+For a disposable personal Paseo test host, set
+`BUZZ_LIFIC_FIXTURE=1`, `BUZZ_LIFIC_INTAKE=1`, `BUZZ_LIFIC_URL` to the Lific origin, `BUZZ_LIFIC_CHANNEL`
+to the private Buzz stream UUID, and `BUZZ_LIFIC_PROJECT_ID` to the numeric
+private Lific project ID. Set `BUZZ_LIFIC_KEY_FILE` to `/etc/paseo-buzz/credentials/lific/key`. Mount a bearer key there for
+the enrolled user's non-admin Lific account. Give that account a role on the
+pilot project only. Both sides should have the same intended audience. Review
+what will be shared when linking or posting an update. Use HTTPS except for
+disposable loopback tests.
+
+Pin the repository and base branch on a single-target test host with
+`BUZZ_LIFIC_REPOSITORY` and `BUZZ_LIFIC_BRANCH`. Unknown targets stay
+unconfirmed. The thread cannot override these settings.
+
+Open **+ New task** or ask the assistant for a draft from this conversation.
+Review the title, scope and acceptance criteria. Existing issue references
+are suggestions until the server resolves them in the selected project.
+**Save to backlog** never starts work. **Queue for implementation** stays
+disabled. **More options** contains plans, linking and manual updates.
+Maintainers can create
+a backlog issue or a plan with acceptance criteria. Posting members with a
+Lific viewer role can link an existing issue, link a plan through its
+same-project anchor issue, or mirror a decision, progress note, or PR link
+onto a linked issue and the thread. The assistant can do these same intake and
+update operations through `lific_intake` after the developer confirms what
+to share. An update records the supplied evidence as a comment. Order Up
+owns issue claims and lifecycle changes. The internal delivery callback
+checks authorization before sharing a decision, progress update or PR.
+It is disconnected until the host provides verified per-run events.
+A chat tool cannot assert a delivery or request a signature.
+
+### Reservation and recovery
+
+The deployed relay rejects Lific reservations. Only the PostgreSQL test
+fixture enables the following protocol. A private reservation requires a signed `order-up.enqueue.lific.v1` task.
+The first line of its instructions is
+`Lific issue: https://tracker.example.test 7 123 42`. These fields are
+the canonical HTTPS origin, numeric project ID, immutable issue ID and
+exact issue revision. Put the complete approved work on the following
+lines. A link, a tracker comment or a successful intake action grants no
+execution authority. The owner still signs the dispatch reservation for
+the exact task and controller. Older clients must reject this operation.
+
+Use one shared instance in one Buzz community. At take, the relay stores
+the exact approval digest under the numeric issue ID in the same transaction
+as the handoff receipt. The digest commits to the signed event and enrolled
+scope. Different origins with the same numeric issue ID deliberately collide
+inside that community. No coordination exists between communities. Moving
+projects, renaming an issue or changing controllers never releases it.
+
+After a lost response use authorized original receipt lookup and compare
+the exact signed handoff and destination with Order Up's durable state.
+If any evidence is missing, stop. Never take again, clear a watermark or
+treat expiry as a release. A competing approval can remain pending and
+needs owner withdrawal. There is no automatic transfer or second run.
+This draft exercises reservations only. Hosted writes and issue dispatch
+remain disabled. A read-only snapshot can be reconciled manually without
+granting another approval or changing Lific.
+
+Lific 3.0.5 caches idempotent creation and comment results for at least
+24 hours. The daemon stores a digest of the resolved target and payload in the user's
+private persistent home under `.paseo/lific-receipts`. An anchor change
+requires manual reconciliation. Preserve this directory across restarts.
+For up to 12 hours, **Retry same request** reuses the request ID
+and creates the same signed Buzz receipt. After a timeout, the same client restores
+an uncertain request when access returns for the same viewer, thread and target.
+If the request expires or the client restarts, check Lific and the thread for
+the issue, plan, or comment first. Clearing an expired request after that check
+resets the form without sending anything.
+Rotate the credential for the same Lific account so its replay records
+continue to apply. Unset `BUZZ_LIFIC_INTAKE` on the host and restart it to opt
+out. Previously shared links and comments are retained by their systems.
+
+A verified handoff binding records a relay receipt only. Posting a tracker
+comment at binding time would change the signed revision. For controller
+updates, the daemon records a digest after Lific confirms the comment.
+A matching retry can then resend the receipt under fresh authorization
+without another comment. If the revision changed before the confirmation
+was recorded, stop and reconcile the original comment manually.
