@@ -241,7 +241,7 @@ receipt retires the encrypted relay message. To replay after expiry, restart
 with the same identities and directory and a renewed grant. Keep the journal
 even after delivery so sequence numbers remain unique.
 
-The bound harness passes only the socket path through the Ghost Kitchen MCP server's
+For local tools the bound harness passes only the socket path through the Ghost Kitchen MCP server's
 private environment file so the shell can report even when the adapter clears
 its environment. Keep the scope, grant and controller public key in the harness.
 
@@ -298,8 +298,17 @@ The `gemini` runtime runs the pinned Antigravity CLI (`agy acp`) under `buzz-acp
 - **Trust limit:** the cached email helps a trusted developer catch accidental account selection. It provides no independent identity verification. A token refresh does not re-derive it. The Sandbox and its tools run as the same user as agy, so they can replace the auth state after startup.
 - **Validation limits:** live Google sign-in, real quota exhaustion, and Gemini Team seat entitlement still need verification.
 - **Limits:** `buzz-acp` maps agy's "You've reached your … quota limit" and "N-hour usage limit reached" errors to the `account_limit` stop (`usage_limit`).
-Model credentials stay in process environments and are never written to workspace files or command lines. Tools that the agent runs inherit them: the agent's tool shell can start from a cleared environment, so the bootstrap lists them in `BUZZ_ACP_MCP_FORWARD_ENV`, which `buzz-acp` forwards into that shell through a 0600 file outside the workspace. `buzz-agent-review` uses them to run its reviewer.
-The profile bootstrap also forwards present pod identity settings: `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_REGION`, `AWS_DEFAULT_REGION`, and `AWS_STS_REGIONAL_ENDPOINTS`.
+
+With tool isolation enabled, the profile keeps only `BUZZ_TOOLS_SOCKET` in
+`BUZZ_ACP_MCP_FORWARD_ENV`. The fixed Pod route reaches the connector even
+when an adapter clears the child environment. The connector exits if the
+tools bridge is unavailable. Model credentials stay with the provider.
+
+For local tools, the bootstrap lists model credentials in `BUZZ_ACP_MCP_FORWARD_ENV`.
+`buzz-acp` forwards them into the tool shell through a 0600 file outside the
+workspace. `buzz-agent-review` uses them to run its reviewer.
+The profile bootstrap also forwards present Pod identity settings including
+`AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_REGION`, `AWS_DEFAULT_REGION`, and `AWS_STS_REGIONAL_ENDPOINTS`.
 For EKS Pod Identity, it forwards `AWS_CONTAINER_CREDENTIALS_FULL_URI` and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`.
 Unset or empty settings are skipped. The projected tokens stay in pod-local files; only their paths and identity configuration are forwarded.
 Tool shells use the same pod identity as native harness shells.

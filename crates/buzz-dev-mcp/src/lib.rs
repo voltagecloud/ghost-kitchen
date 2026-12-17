@@ -203,7 +203,7 @@ async fn async_main(is_cli: bool) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Dispatch the bridge personalities. `Some(exit_code)` when `cmd` was one.
 ///
-/// `buzz-dev-mcp` itself becomes a connector when `BUZZ_TOOLS_SOCKET` is set:
+/// `buzz-dev-mcp` and its `buzz-mcp` alias become connectors when `BUZZ_TOOLS_SOCKET` is set:
 /// the harness keeps starting the MCP command it always started, and its tools
 /// run in the tools container instead of beside the model login.
 #[cfg(unix)]
@@ -214,7 +214,7 @@ fn bridge_personality(cmd: &str) -> Result<Option<i32>, Box<dyn std::error::Erro
     // self-check, not this, is the gate.
     if matches!(
         cmd,
-        "buzz-tools-shell" | "buzz-tools-selfcheck" | "buzz-dev-mcp" | ""
+        "buzz-tools-shell" | "buzz-tools-selfcheck" | "buzz-dev-mcp" | "buzz-mcp" | ""
     ) && bridge::socket_from_env().is_some()
     {
         let _ = nix::sys::prctl::set_dumpable(false);
@@ -250,7 +250,7 @@ fn bridge_personality(cmd: &str) -> Result<Option<i32>, Box<dyn std::error::Erro
             println!("{}", serde_json::to_string(&verdict)?);
             i32::from(!verdict.credential_isolation)
         }
-        "buzz-dev-mcp" | "" => match bridge::socket_from_env() {
+        "buzz-dev-mcp" | "buzz-mcp" | "" => match bridge::socket_from_env() {
             Some(sock) => rt()?.block_on(bridge::run_connector(&sock)),
             None => return Ok(None),
         },

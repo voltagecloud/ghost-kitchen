@@ -7774,12 +7774,23 @@ fn mcp_servers_with_env(
                     });
                 }
             }
-            // A managed tools connector needs the public bridge route even
-            // when the profile overrides the operator's forward list.
+            // A cleared adapter must see the Pod's bridge before MCP opens
+            // the private file, even without a journal or with an old profile.
             #[cfg(unix)]
-            if buzz_server && config.bound_session.is_some() && !config.deny_only {
-                if let Some(path) = lookup(job_env::SOCKET).filter(|p| !p.is_empty()) {
-                    env.push(mcp_env::job_route(path, lookup("BUZZ_TOOLS_SOCKET")));
+            if buzz_server {
+                if lookup("BUZZ_TOOLS_SOCKET").as_deref() == Some(mcp_env::TOOLS_BRIDGE) {
+                    env.push(EnvVar {
+                        name: "BUZZ_TOOLS_SOCKET".into(),
+                        value: mcp_env::TOOLS_BRIDGE.into(),
+                    });
+                } else if config.bound_session.is_some() && !config.deny_only {
+                    // Only a local tool needs the private job socket.
+                    if let Some(path) = lookup(job_env::SOCKET).filter(|p| !p.is_empty()) {
+                        env.push(EnvVar {
+                            name: job_env::SOCKET.into(),
+                            value: path,
+                        });
+                    }
                 }
             }
             let forwarded =
