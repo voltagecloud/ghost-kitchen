@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use crate::job_journal::Journal;
 use crate::lifecycle::{
     annotation, is_checkpoint_key, owned_pod, sandbox_resource, EndedReason, Lifecycle,
     OperatingMode, BIND_TIMEOUT_SECS, CHANNEL, CHECKPOINT, CHECKPOINTING, CHECKPOINTING_DISABLED,
@@ -211,17 +212,51 @@ struct NewSession<'a> {
     recovered_from: Option<&'a str>,
 }
 
+fn session_pod(
+    identity: &naming::AgentIdentity,
+    cfg: &ProviderConfig,
+    generation: &str,
+    fingerprints: &Fingerprints,
+) -> Result<Pod, String> {
+    let mut child = pod::build_pod(identity, cfg, generation, &fingerprints.current);
+    // The bare-Pod grace (`TERMINATION_GRACE_SECONDS`) already covers the
+    // drain and the harness's 120s checkpoint; keep it so the template
+    // matches the fingerprinted intent.
+    let spec = child.spec.as_mut().ok_or("agent Pod has no spec")?;
+    if let Some(journal) = &fingerprints.journal {
+        journal.mount(spec)?;
+    }
+    spec.containers[0].termination_message_policy = Some("File".into());
+    spec.containers[0]
+        .env
+        .get_or_insert_with(Vec::new)
+        .push(EnvVar {
+            name: "BUZZ_SANDBOX_POD_UID".into(),
+            value_from: Some(EnvVarSource {
+                field_ref: Some(ObjectFieldSelector {
+                    api_version: Some("v1".into()),
+                    field_path: "metadata.uid".into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    Ok(child)
+}
+
+const JOURNAL_PIN: &str = "sandbox.voltage.cloud/job-journal";
+
 fn build(
     identity: &naming::AgentIdentity,
     cfg: &ProviderConfig,
     scope: &Options,
     owner: &str,
     session: &NewSession<'_>,
-    fingerprint: &Fingerprint,
+    fingerprints: &Fingerprints,
 ) -> Result<DynamicObject, String> {
     let generation = session.generation;
     let name = scope.name(identity);
-    let mut child = pod::build_pod(identity, cfg, generation, fingerprint);
+    let mut child = session_pod(identity, cfg, generation, fingerprints)?;
     child.metadata.name = Some(name.clone());
     // Older bare-Pod providers must refuse these controller-owned resources.
     child.labels_mut().insert(
@@ -245,6 +280,9 @@ fn build(
             .into(),
         ),
     ]);
+    if let Some(journal) = &fingerprints.journal {
+        annotations.insert(JOURNAL_PIN.into(), journal.intent());
+    }
     if let Some(key) = session.restore {
         annotations.insert(RESTORE_CHECKPOINT.into(), key.into());
         if let Some(source) = session.restore_source {
@@ -254,27 +292,6 @@ fn build(
     if let Some(previous) = session.recovered_from {
         annotations.insert(RECOVERED_FROM.into(), previous.into());
     }
-    // The bare-Pod grace (`TERMINATION_GRACE_SECONDS`) already covers the
-    // drain and the harness's 120s checkpoint; keep it so the template
-    // matches the fingerprinted intent.
-    let spec = child.spec.as_mut().ok_or("agent Pod has no spec")?;
-    // The harness writes its checkpoint receipt here; the reaper reads it
-    // back from the container status (and cross-checks it against S3).
-    spec.containers[0].termination_message_policy = Some("File".into());
-    spec.containers[0]
-        .env
-        .get_or_insert_with(Vec::new)
-        .push(EnvVar {
-            name: "BUZZ_SANDBOX_POD_UID".into(),
-            value_from: Some(EnvVarSource {
-                field_ref: Some(ObjectFieldSelector {
-                    api_version: Some("v1".into()),
-                    field_path: "metadata.uid".into(),
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
     let mut sandbox = DynamicObject::new(&name, &sandbox_resource());
     sandbox.metadata = child.metadata.clone();
     sandbox.data = json!({"spec": {
@@ -323,6 +340,7 @@ fn verify_identity(
 
 /// Launch fingerprints a live Sandbox may carry and still be reused.
 struct Fingerprints {
+    journal: Option<Journal>,
     /// Every key this version writes, including [`RESTORE_KEY_ENV`].
     current: Fingerprint,
     /// The same launch from a provider that predates [`RESTORE_KEY_ENV`].
@@ -332,12 +350,29 @@ struct Fingerprints {
 }
 
 impl Fingerprints {
+    #[cfg(test)]
     fn new(cfg: &ProviderConfig, env: &BTreeMap<String, String>) -> Self {
+        Self::for_launch(cfg, env, None)
+    }
+
+    fn for_launch(
+        cfg: &ProviderConfig,
+        env: &BTreeMap<String, String>,
+        journal: Option<Journal>,
+    ) -> Self {
         let keys = || env.keys().cloned();
+        let mut template = pod::intent_template(cfg, keys());
+        template.job_journal = journal.as_ref().map(Journal::intent);
+        let current = template.fingerprint();
+        let legacy = if journal.is_some() {
+            current.clone()
+        } else {
+            pod::intent_template(cfg, keys().filter(|key| key != RESTORE_KEY_ENV)).fingerprint()
+        };
         Self {
-            current: pod::intent_template(cfg, keys()).fingerprint(),
-            legacy: pod::intent_template(cfg, keys().filter(|key| key != RESTORE_KEY_ENV))
-                .fingerprint(),
+            journal,
+            current,
+            legacy,
         }
     }
 
@@ -449,7 +484,23 @@ pub async fn deploy(
     owner: &str,
     env: BTreeMap<String, String>,
 ) -> Result<String, ProviderError> {
-    deploy_gated(client, identity, cfg, scope, owner, env, (None, None)).await
+    deploy_gated(
+        client,
+        identity,
+        cfg,
+        scope,
+        owner,
+        env,
+        Admission::default(),
+    )
+    .await
+}
+
+#[derive(Default)]
+pub(crate) struct Admission<'a> {
+    pub gate: Option<&'a crate::provider::CredentialGate>,
+    pub observer: Option<&'a dyn crate::provider::BindObserver>,
+    pub journal: Option<Journal>,
 }
 
 /// [`deploy`], running `gate` at the credential admission of the generation
@@ -461,16 +512,17 @@ pub(crate) async fn deploy_gated(
     scope: &Options,
     owner: &str,
     mut env: BTreeMap<String, String>,
-    (gate, observer): (
-        Option<&crate::provider::CredentialGate>,
-        Option<&dyn crate::provider::BindObserver>,
-    ),
+    Admission {
+        gate,
+        observer,
+        journal,
+    }: Admission<'_>,
 ) -> Result<String, ProviderError> {
     if cfg.pod_options.active_deadline_seconds.is_none() {
         return Err("Sandbox requires pod_options.active_deadline_seconds".into());
     }
     let checkpointing = apply_session_env(scope, &mut env)?;
-    let fingerprints = Fingerprints::new(cfg, &env);
+    let fingerprints = Fingerprints::for_launch(cfg, &env, journal);
     let session = Session::new(client, &cfg.namespace, identity, scope, owner, fingerprints);
     let mut existing = session
         .sandboxes
@@ -640,7 +692,7 @@ async fn create_new(
         session.scope,
         session.owner,
         &new,
-        &session.fingerprints.current,
+        &session.fingerprints,
     )?;
     match session
         .sandboxes
@@ -725,6 +777,15 @@ async fn recover(
                 "this session ended after the mention that requested its recovery; send a new mention to recover it",
             );
         }
+    }
+    // A tombstone and its persisted recovery copy both pin the original
+    // volume. Never accept a new PVC UID for the same attempt, even if the
+    // manager has rediscovered the claim by name.
+    if let (Some(pin), Some(journal)) = (
+        annotation(&tombstone, JOURNAL_PIN),
+        &session.fingerprints.journal,
+    ) {
+        journal.check_previous(pin)?;
     }
     let previous = annotation(&tombstone, GENERATION)
         .ok_or("ended Sandbox has no generation")?
@@ -834,7 +895,7 @@ async fn recover(
         session.scope,
         session.owner,
         &new,
-        &session.fingerprints.current,
+        &session.fingerprints,
     )?;
     match session
         .sandboxes
@@ -982,6 +1043,10 @@ async fn bind(
                 ErrorCode::ForeignPod,
                 "Pod is not owned by this Sandbox",
             ));
+        }
+        if session.fingerprints.journal.is_some() {
+            let expected = session_pod(identity, cfg, &generation, &session.fingerprints)?;
+            crate::job_journal::verify(child.spec.as_ref(), expected.spec.as_ref())?;
         }
         let uid = child.metadata.uid.as_deref().ok_or("Pod UID is missing")?;
         if child.metadata.deletion_timestamp.is_some()

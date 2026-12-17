@@ -262,6 +262,7 @@ impl State {
                     "kind": "Sandbox", "name": name,
                     "uid": sandbox["metadata"]["uid"], "controller": true}],
             },
+            "spec": template["spec"],
             "status": {"phase": "Pending", "containerStatuses": [container]},
         }))
     }

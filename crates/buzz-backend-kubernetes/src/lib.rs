@@ -26,6 +26,7 @@ mod gc;
 mod identity;
 mod image;
 mod intent;
+mod job_journal;
 mod naming;
 mod observe;
 mod pod;
