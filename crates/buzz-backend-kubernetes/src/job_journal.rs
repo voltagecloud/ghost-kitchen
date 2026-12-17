@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 
 use buzz_sdk::job_events::{ScopeGrant, ScopeIds, MAX_GRANT_LIFETIME_SECS};
 use k8s_openapi::api::core::v1::{
-    Container, PersistentVolumeClaim, PersistentVolumeClaimVolumeSource, PodSpec, Volume,
-    VolumeMount,
+    Container, EmptyDirVolumeSource, PersistentVolumeClaim, PersistentVolumeClaimVolumeSource,
+    PodSpec, Volume, VolumeMount,
 };
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::Api;
 use nostr::Timestamp;
 use sha2::{Digest, Sha256};
@@ -15,6 +16,8 @@ use uuid::Uuid;
 use crate::{config::ProviderConfig, provider::Target, sandbox::Options};
 
 pub(crate) const PIN: &str = "BUZZ_JOB_EVENT_JOURNAL";
+pub(crate) const ISOLATED: &str = "BUZZ_JOB_EVENT_ISOLATED";
+const REPORTS: &str = "job-observations";
 const SOCKET: &str = "/run/buzz-job/private/events.sock";
 const VOLUME: &str = "job-journal";
 const REFUSED: &str = "managed job journal does not match this launch";
@@ -37,6 +40,7 @@ pub(crate) struct Journal {
     claim: String,
     uid: Uuid,
     file: String,
+    isolated: bool,
 }
 
 impl Journal {
@@ -56,6 +60,11 @@ impl Journal {
         } = target
         else {
             return Ok(None);
+        };
+        let isolated = match trusted.get(ISOLATED).map(String::as_str) {
+            None => false,
+            Some("1") if trusted.contains_key(PIN) => true,
+            _ => return Err(REFUSED),
         };
         let Some(pin) = trusted.get(PIN) else {
             if trusted.get("BUZZ_JOB_EVENT_SOCKET").map(String::as_str) == Some(SOCKET) {
@@ -131,10 +140,47 @@ impl Journal {
         {
             return Err(REFUSED);
         }
-        Ok(Some(Self { claim, uid, file }))
+        Ok(Some(Self {
+            claim,
+            uid,
+            file,
+            isolated,
+        }))
     }
 
     pub(crate) fn mount(&self, spec: &mut PodSpec) -> Result<(), String> {
+        if self.isolated {
+            // The tools bridge owns its socket directory. Use a separate per-Pod
+            // mount so tools cannot replace the server or forge confirmations.
+            let [agent, tools] = spec.containers.as_mut_slice() else {
+                return Err(REFUSED.into());
+            };
+            if agent.name != "agent" || tools.name != "tools" {
+                return Err(REFUSED.into());
+            }
+            spec.volumes.get_or_insert_default().push(Volume {
+                name: REPORTS.into(),
+                empty_dir: Some(EmptyDirVolumeSource {
+                    medium: Some("Memory".into()),
+                    size_limit: Some(Quantity("1Mi".into())),
+                }),
+                ..Default::default()
+            });
+            for (container, path, read_only) in [
+                (agent, "/run/buzz-observations", false),
+                (tools, "/run/buzz-tools-observations", true),
+            ] {
+                container
+                    .volume_mounts
+                    .get_or_insert_default()
+                    .push(VolumeMount {
+                        name: REPORTS.into(),
+                        mount_path: path.into(),
+                        read_only: read_only.then_some(true),
+                        ..Default::default()
+                    });
+            }
+        }
         let security = spec.security_context.as_mut().ok_or(REFUSED)?;
         security.fs_group_change_policy = Some("OnRootMismatch".into());
         spec.volumes.get_or_insert_default().push(Volume {
@@ -184,7 +230,8 @@ impl Journal {
     }
 
     pub(crate) fn intent(&self) -> String {
-        format!("job-journal-v1:{}@{}", self.claim, self.uid)
+        let mode = if self.isolated { ":isolated-v1" } else { "" };
+        format!("job-journal-v1:{}@{}{mode}", self.claim, self.uid)
     }
 }
 

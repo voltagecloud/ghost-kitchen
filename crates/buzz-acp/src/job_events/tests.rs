@@ -457,3 +457,166 @@ async fn real_heavy_wrapper_reports_only_outer_bypass_through_socket() {
         if r.runner == "heavy" && r.outcome == RunnerOutcome::Failed && s.observed_ms == r.duration_ms && s.managed_ms == 0 && s.idle_ms == 0)
     );
 }
+
+#[cfg(target_os = "linux")]
+mod isolated_reports {
+    use super::*;
+    use buzz_sdk::job_events::AdmissionOutcome;
+
+    const REPORT: &str = "{\"admission\":{\"wait_ms\":5,\"outcome\":\"admitted\"},\"runner\":\"go\",\"outcome\":\"failed\",\"duration_ms\":43}\n";
+
+    async fn request(
+        producer: &Arc<Producer>,
+        old: Option<&[u8]>,
+        body: &str,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let (mut peer, server) = UnixStream::pair().unwrap();
+        let sender = async {
+            let mut challenge = vec![0; 32];
+            peer.read_exact(&mut challenge).await.unwrap();
+            peer.write_all(old.unwrap_or(&challenge)).await.unwrap();
+            peer.write_all(body.as_bytes()).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut reply = Vec::new();
+            peer.read_to_end(&mut reply).await.unwrap();
+            (challenge, reply)
+        };
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let (result, response) = tokio::join!(producer.accept(server, Some(uid)), sender);
+        assert_eq!(result.is_ok(), response.1 == b"OK\n");
+        response
+    }
+
+    #[tokio::test]
+    async fn rejects_wrong_peer_stale_replayed_and_malformed_submissions() {
+        let fixture = Fixture::new();
+        let (producer, listener) = fixture.open(&fixture.grant).unwrap();
+        let (mut peer, server) = UnixStream::pair().unwrap();
+        let wrong_uid = nix::unistd::Uid::effective().as_raw() ^ 1;
+        assert!(producer.accept(server, Some(wrong_uid)).await.is_err());
+        assert_eq!(peer.read(&mut [0; 32]).await.unwrap(), 0);
+        for bad in [
+            REPORT.replace("go", "other"),
+            REPORT.replace("43", "43,\"scope\":{}"),
+            REPORT.replace("43", "43,\"argv\":[]"),
+            REPORT.replace("43", "43,\"duration_ms\":43"),
+            REPORT.replace("43", "999999999"),
+            REPORT.replace("admitted", "timed_out"),
+            REPORT.replace("43", "null"),
+            REPORT.repeat(2),
+            format!("{}{}", " ".repeat(481 - REPORT.len()), REPORT),
+            RESULT.to_string(),
+        ] {
+            assert!(request(&producer, None, &bad).await.1.is_empty());
+        }
+        assert_eq!(producer.outbox.lock().unwrap().pending(), 0);
+        let (old, reply) = request(&producer, None, REPORT).await;
+        assert_eq!(reply, b"OK\n");
+        assert!(request(&producer, Some(&old), REPORT).await.1.is_empty());
+        assert_eq!(producer.outbox.lock().unwrap().pending(), 3);
+        drop((producer, listener));
+        let (replacement, _listener) = fixture.open(&fixture.grant).unwrap();
+        assert!(request(&replacement, Some(&old), REPORT).await.1.is_empty());
+        assert_eq!(replacement.outbox.lock().unwrap().pending(), 3);
+        assert_eq!(request(&replacement, None, REPORT).await.1, b"OK\n");
+        assert_eq!(replacement.outbox.lock().unwrap().pending(), 6);
+    }
+
+    #[tokio::test]
+    async fn isolated_real_wrapper_reports_one_failed_nested_command_without_job_env() {
+        let f = Fixture::new();
+        let (producer, _private) = f.open(&f.grant).unwrap();
+        let mount = tempfile::tempdir().unwrap();
+        let socket = mount.path().join("submit.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(producer.clone().listen_from(listener, Some(uid)));
+        let gate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = gate.local_addr().unwrap();
+        tasks.spawn(async move {
+            let (mut stream, _) = gate.accept().await.unwrap();
+            let mut request = [0u8; 8];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"ACQUIRE\n");
+            stream.write_all(b"GRANTED\n").await.unwrap();
+            assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+        });
+        // Substitute only the fixture's mount and UID. The nested process
+        // runs the same wrapper source with the same substitutions.
+        let wrapper = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../voltage/images/buzz-agent"
+        );
+        let script = r#"
+import heavy, os, sys
+heavy.REPORT_DIRECTORY = sys.argv[1]
+heavy.AGENT_UID = os.getuid()
+assert not any(k.startswith("BUZZ_JOB_EVENT_") for k in os.environ)
+if len(sys.argv) == 2:
+    sys.exit(heavy.run(["sh", "-c", "sleep 0.02; exit 9"]))
+sys.exit(heavy.run([sys.executable, "-c", sys.argv[2], sys.argv[1]]))
+"#;
+        let mut command = tokio::process::Command::new("python3");
+        command
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap())
+            .env("BUZZ_HEAVY_GATE", address.to_string())
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .current_dir(wrapper)
+            .kill_on_drop(true)
+            .args(["-c", script])
+            .arg(mount.path())
+            .arg(script);
+        let output = timeout(Duration::from_secs(5), command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(9), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        tasks.shutdown().await;
+        let now = Timestamp::now().as_secs();
+        let due = producer
+            .outbox
+            .lock()
+            .unwrap()
+            .due_events(&f.keys, &f.grant, now)
+            .unwrap();
+        let bodies: Vec<_> = due
+            .events
+            .iter()
+            .map(|(seq, event)| {
+                let (_, message) = open_message(&f.owner, event, now).unwrap();
+                assert_eq!(message.scope, producer.scope);
+                assert_eq!(message.seq, *seq);
+                message.body
+            })
+            .collect();
+        assert!(matches!(&bodies[..],
+            [Body::HeavyGateAdmission(a), Body::RunnerResult(r), Body::WorkSplit(s)]
+                if a.outcome == AdmissionOutcome::Admitted && r.runner == "heavy"
+                && r.outcome == RunnerOutcome::Failed && r.duration_ms > 0
+                && s.managed_ms == r.duration_ms && s.observed_ms == 0 && s.idle_ms == 0));
+    }
+}
+
+#[test]
+fn managed_shell_receives_the_bridge_route_even_if_profile_replaced_the_forward_list() {
+    let servers = crate::mcp_servers_with_env(&shell_config(), |name| match name {
+        "BUZZ_ACP_MCP_FORWARD_ENV" => Some("KUBERNETES_SERVICE_HOST".into()),
+        "BUZZ_JOB_EVENT_SOCKET" => Some("/run/buzz-job/private/events.sock".into()),
+        "BUZZ_TOOLS_SOCKET" => Some("/run/buzz-tools/tools.sock".into()),
+        _ => None,
+    });
+    let sealed = crate::mcp_env::McpEnvironment::seal(servers).unwrap();
+    assert!(
+        sealed.servers[0]
+            .env
+            .iter()
+            .any(|item| item.name == "BUZZ_TOOLS_SOCKET"
+                && item.value == "/run/buzz-tools/tools.sock")
+    );
+    assert!(private_env(&sealed)
+        .iter()
+        .all(|item| item["name"] != "BUZZ_JOB_EVENT_SOCKET"));
+}

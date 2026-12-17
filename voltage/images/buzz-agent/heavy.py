@@ -19,6 +19,7 @@ import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -26,6 +27,8 @@ import time
 DEFAULT_GATE = 'agent-gate.buzz-agent-gate.svc.cluster.local:7070'
 HELD = 'BUZZ_HEAVY_HELD'
 EVENT_SOCKET = 'BUZZ_JOB_EVENT_SOCKET'
+REPORT_DIRECTORY = '/run/buzz-tools-observations'
+AGENT_UID = 10001
 RUNNERS = {'/usr/local/bin/cargo': 'cargo', '/usr/bin/go': 'go'}
 
 
@@ -164,30 +167,44 @@ def acquire(address, deadline=None):
         return None
 
 
-def enqueue(path, body):
+def receive(client, limit, timeout):
+    deadline = time.monotonic() + timeout
+    reply = b''
+    while len(reply) < limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('local enqueue unconfirmed')
+        client.settimeout(remaining)
+        chunk = client.recv(limit - len(reply))
+        if not chunk:
+            break
+        reply += chunk
+    return reply
+
+
+def enqueue(path, body, isolated=False):
     """Submit one scope-free body to the local producer. Never retry an ambiguous write."""
     frame = json.dumps(body, separators=(',', ':')).encode() + b'\n'
-    if not os.path.isabs(path) or len(frame) > 512:
+    if not os.path.isabs(path) or len(frame) + (32 if isolated else 0) > 512:
         raise ValueError('invalid local event request')
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(0.1)
         client.connect(path)
+        if isolated:
+            # The Pod mounts the submission directory read-only in tools.
+            # Confirm the peer before sending any observations.
+            credentials = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('iII'))
+            if struct.unpack('iII', credentials)[1] != AGENT_UID:
+                raise ConnectionError('wrong local producer')
+            challenge = receive(client, 32, 0.25)
+            if len(challenge) != 32:
+                raise ConnectionError('missing challenge')
+            frame = challenge + frame
         client.sendall(frame)
         client.shutdown(socket.SHUT_WR)
         # A confirmation includes file and directory fsync. Bound the whole
         # reply, including EOF, even when a peer trickles one byte at a time.
-        deadline = time.monotonic() + 0.5
-        reply = b''
-        while len(reply) < 4:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError('local enqueue unconfirmed')
-            client.settimeout(remaining)
-            chunk = client.recv(4 - len(reply))
-            if not chunk:
-                break
-            reply += chunk
-        if reply != b'OK\n':
+        if receive(client, 4, 0.5) != b'OK\n':
             raise ConnectionError('local enqueue unconfirmed')
 
 
@@ -200,7 +217,11 @@ class JobEvents:
     """Time one outer runner. Keep socket I/O outside the slot and the worker deadline."""
 
     def __init__(self, env):
-        self.path = env.get(EVENT_SOCKET)
+        # Detect the manager's mount, even if the listener has failed. No
+        # socket path or launch data is passed through the tools environment.
+        self.isolated = os.path.isdir(REPORT_DIRECTORY)
+        self.path = (os.path.join(REPORT_DIRECTORY, 'submit.sock') if self.isolated
+                     else env.get(EVENT_SOCKET))
         self.admission = None
         self.bypass = None
         self.duration_ms = None
@@ -239,6 +260,13 @@ class JobEvents:
         if self.bypass:
             event_warning(f'gate {self.bypass}')
         try:
+            if self.isolated:
+                admission = None
+                if self.admission:
+                    admission = dict(wait_ms=self.admission['wait_ms'], outcome=self.admission['outcome'])
+                enqueue(self.path, dict(admission=admission, runner=runner, outcome=outcome,
+                                        duration_ms=self.duration_ms), isolated=True)
+                return
             if self.admission:
                 enqueue(self.path, self.admission)
             enqueue(self.path, dict(kind='runner_result', runner=runner, outcome=outcome,
@@ -260,7 +288,7 @@ def run(command):
     slot = events.acquire(address)
     env = os.environ.copy()
     env.pop(EVENT_SOCKET, None)
-    if not off:
+    if not off or events.isolated:
         env[HELD] = '1'
     outcome = 'errored'
     try:

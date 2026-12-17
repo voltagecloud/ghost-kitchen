@@ -764,3 +764,34 @@ fn over_long_grants_are_refused_to_bound_compromise() {
         JobEventError::BadGrant
     );
 }
+
+#[test]
+fn invalid_batch_never_persists_a_partial_observation() {
+    let f = fixture();
+    let path = temp_journal();
+    let mut outbox = Outbox::open(&path).unwrap();
+    let bad = Body::RunnerResult(RunnerResult {
+        runner: "invalid runner".into(),
+        outcome: RunnerOutcome::Failed,
+        duration_ms: 2,
+    });
+    for batch in [
+        vec![],
+        vec![body(), bad],
+        vec![body(); outbox::MAX_PENDING + 1],
+    ] {
+        assert!(outbox.enqueue_batch(&f.grant, "proj-a", batch).is_err());
+        assert_eq!(outbox.pending(), 0);
+        assert!(!path.exists());
+    }
+    assert_eq!(
+        outbox
+            .enqueue_batch(&f.grant, "proj-a", vec![body(), body()])
+            .unwrap(),
+        0
+    );
+    let mut reopened = Outbox::open(&path).unwrap();
+    assert_eq!(reopened.pending(), 2);
+    assert_eq!(reopened.enqueue(&f.grant, "proj-a", body()).unwrap(), 2);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

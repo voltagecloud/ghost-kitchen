@@ -127,6 +127,11 @@ async fn only_the_bound_provider_and_read_only_guard_mount_the_claim() {
         assert!(spec["volumes"].as_array().unwrap().iter().any(
             |v| v["name"] == VOLUME && v["persistentVolumeClaim"]["claimName"] == launch.claim
         ));
+        assert!(spec["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["name"] != REPORTS));
         let tools = &mut spec["containers"][1]["volumeMounts"];
         assert!(tools
             .as_array()
@@ -368,4 +373,51 @@ async fn a_missing_or_unbound_claim_never_starts_a_sandbox() {
     launch.state.lock().unwrap().claims.clear();
     assert!(matches!(launch.deploy().await, Response::Error(_)));
     assert!(launch.state.lock().unwrap().sandboxes.is_empty());
+}
+
+#[tokio::test]
+async fn isolated_observations_need_a_manager_pin_and_read_only_tools_mount() {
+    let mut launch = Launch::new();
+    launch.env().insert(ISOLATED.into(), "1".into());
+    assert!(matches!(launch.deploy().await, Response::Deploy(_)));
+    {
+        let mut state = launch.state.lock().unwrap();
+        assert!(state.secrets.values().next().unwrap()["data"]
+            .get(ISOLATED)
+            .is_none());
+        let sandbox = state.sandboxes.values_mut().next().unwrap();
+        let spec = &mut sandbox["spec"]["podTemplate"]["spec"];
+        assert!(spec["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"] == REPORTS && v["emptyDir"]["sizeLimit"] == "1Mi"));
+        assert!(spec["containers"][1].get("envFrom").is_none());
+        for index in [0, 1] {
+            let mounts = spec["containers"][index]["volumeMounts"]
+                .as_array_mut()
+                .unwrap();
+            if index == 1 {
+                assert!(mounts.iter().all(|m| m["name"] != VOLUME));
+            }
+            let mount = mounts.iter_mut().find(|m| m["name"] == REPORTS).unwrap();
+            assert_eq!(
+                mount["mountPath"],
+                ["/run/buzz-observations", "/run/buzz-tools-observations"][index]
+            );
+            assert_eq!(mount["readOnly"].as_bool().unwrap_or_default(), index == 1);
+            if index == 1 {
+                mount["readOnly"] = json!(false);
+            }
+        }
+    }
+    assert!(matches!(launch.deploy().await, Response::Error(_)));
+
+    let mut invalid = Launch::new();
+    invalid.env().insert(ISOLATED.into(), "on".into());
+    assert!(matches!(invalid.deploy().await, Response::Error(_)));
+    invalid.env().remove(PIN);
+    invalid.env().remove("BUZZ_JOB_EVENT_SOCKET");
+    invalid.env().insert(ISOLATED.into(), "1".into());
+    assert!(matches!(invalid.deploy().await, Response::Error(_)));
 }
