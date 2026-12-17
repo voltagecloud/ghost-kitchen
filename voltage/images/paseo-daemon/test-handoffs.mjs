@@ -339,6 +339,24 @@ assert.equal(stopped, 3, "cleanup removes every hook");
 // --- The card summary ---------------------------------------------------------
 
 const active = { updatedAt: now, status: "running", activeTurn: { turnId: "live" }, lastUserMessageAt: now };
+{
+  const marker = (callId, title) => ({ ...tool(1), item: { ...tool(1).item, callId, metadata: { title } } });
+  const signed = marker(`buzz-thread:signed:${channel}:${root}:${prompt}`, "Buzz prompt signed");
+  const pickup = marker(`buzz-thread:started:${prompt}`, "Worker picked up prompt");
+  const completed = marker(`buzz-thread:completed:${prompt}`, "Worker turn completed");
+  const callback = { ...active, status: "idle", attentionReason: "finished" };
+  const sent = [tool(0, "old"), signed, link(`buzz-thread:${root}`, url, "live")];
+  assert.equal(summarizeHandoff(active, sent).status, "Awaiting pickup");
+  assert.equal(summarizeHandoff(active, [...sent, marker(`buzz-thread:started:${root}`, "Worker picked up prompt")]).status, "Awaiting pickup");
+  assert.equal(summarizeHandoff(active, [...sent, pickup]).status, "Picked up");
+  assert.equal(summarizeHandoff(active, [...sent, pickup, tool(2)]).status, "Running");
+  assert.equal(summarizeHandoff(callback, [...sent, note("I did not start: refused")]).status, "Unconfirmed");
+  assert.equal(summarizeHandoff(callback, [...sent, pickup, completed]).status, "Turn completed");
+  const end = link(`buzz-thread:${root}:${prompt}`, url, "live");
+  assert.equal(summarizeHandoff(callback, [tool(96), completed, end]).status, "Turn completed");
+  assert.equal(summarizeHandoff(callback, [tool(96), end]).status, "Unconfirmed");
+  assert.equal(summarizeHandoff(callback, [...sent, pickup, completed, note("Blocked: waiting for approval")]).status, "Blocked");
+}
 assert.equal(summarizeHandoff({ status: "idle", updatedAt: before }, []).status, "Starting");
 const running = summarizeHandoff(active, [thread, note("Blocked: old policy", "old"),
   note("Running tests. https://github.com/voltagecloud/ghost-kitchen/pull/260"), {

@@ -126,6 +126,30 @@ export function storedWaiting(agent) {
     : null;
 }
 
+// A signed prompt precedes submission. Only reserved markers emitted by the
+// bridge for that prompt establish pickup and a successful remote turn.
+function workerStatus(rows, latestTurn, running) {
+  if (!latestTurn) return null;
+  const current = rows.filter(({ turnId }) => turnId === latestTurn);
+  const signed = current.find(({ item }) => item.type === "tool_call" && item.status === "completed" &&
+    item.metadata?.title === "Buzz prompt signed" && /^buzz-thread:signed:[0-9a-f-]{36}:[0-9a-f]{64}:[0-9a-f]{64}$/.test(item.callId));
+  // The opening marker can leave the bounded timeline. The closing thread
+  // link also includes the prompt ID, even if the bridge ended in an error.
+  const closing = current.find(({ item }) => threadLink(item) && item.callId.split(":").length === 3);
+  const prompt = (signed ?? closing)?.item.callId.split(":").at(-1);
+  if (!prompt) return null;
+  const marker = (phase) => current.findIndex(({ item }) => item.type === "tool_call" &&
+    item.status === "completed" && item.callId === `buzz-thread:${phase}:${prompt}`);
+  if (marker("completed") >= 0) return "Turn completed";
+  if (!running) return "Unconfirmed";
+  const pickup = marker("started");
+  if (pickup < 0) return "Awaiting pickup";
+  // Newest first. A thread link or a transport envelope is not a work step.
+  const working = current.slice(0, pickup).some(({ item }) => item.type === "tool_call" &&
+    !String(item.callId).startsWith("buzz-thread:") && item.name !== "agent_message" && item.metadata?.title !== "agent_message");
+  return working ? "Running" : "Picked up";
+}
+
 /** Derive the visible card from authenticated Paseo state and the child's timeline. */
 export function summarizeHandoff(agent, entries, previous = null) {
   const activity = [];
@@ -136,6 +160,7 @@ export function summarizeHandoff(agent, entries, previous = null) {
   for (const { item, timestamp, turnId } of rows) {
     const current = !latestTurn || turnId === latestTurn;
     if (threadLink(item)) continue;
+    if (item.type === "tool_call" && String(item.callId).startsWith("buzz-thread:signed:")) continue;
     if (item.type === "assistant_message" && typeof item.text === "string") {
       const summary = singleLine(item.text.slice(0, MAX_TEXT));
       if (summary && activity.length < 6) activity.push({ text: summary, timestamp });
@@ -156,11 +181,13 @@ export function summarizeHandoff(agent, entries, previous = null) {
   const finished = agent.attentionReason === "finished" ||
     rows.some((entry) => entry.turnId === latestTurn && entry.turnMetrics?.length);
   const waiting = storedWaiting(agent);
+  const worker = workerStatus(rows, latestTurn, agent.status === "running");
   // The watch's evidence-based state names a failed or silent turn better than `error` or `running`.
   const status = agent.archivedAt || agent.status === "closed" ? "Closed"
     : pending ? "Blocked"
     : waiting ? waiting.status
     : agent.status === "error" || agent.attentionReason === "error" || blocker ? "Blocked"
+    : worker ? worker
     : agent.status === "running" ? "Running"
     : agent.status === "initializing" || !agent.lastUserMessageAt ? "Starting"
     : finished ? "Finished" : "Idle";

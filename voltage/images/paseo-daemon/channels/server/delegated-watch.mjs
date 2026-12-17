@@ -87,8 +87,10 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const LINK = /^buzz:\/\/message\?channel=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})&id=([0-9a-f]{64})$/;
 const BLOCKING_STATES = new Set(["waiting", "needs-you", "blocked"]);
 const ASKS = /^\W*(?:question|blocked|decision needed|needs? (?:your |an? )?(?:input|decision|approval|answer))\b/i;
-/** The manager's notice after launch attempts timed out: the worker may or may not have started. */
+/** The manager verified the launch ended before the worker started. */
 const ABANDONED = "Sandbox startup failed before the worker started. Check capacity and retry in a new thread.";
+const BUSY = "I did not start: Another thread has reserved this worker's Claude subscription. Wait for it to finish or choose another available worker.";
+const REASSIGN = "Check for later pickup or reassignment first. If still unclaimed, reassign once to an available worker with the same owner, relay and approved scope or report the blocker.";
 const UNCONFIRMED_START = "Agent startup could not be confirmed";
 /** Openings of the Sandbox manager's notices (`buzz-sandbox-reaper` `notice_text`). */
 const EXHAUSTED = "⚠️ I couldn't process the last request after multiple retries";
@@ -104,6 +106,7 @@ const NOTICES = [
 export const KINDS = Object.freeze({ question: "Waiting on an answer", lost: "Lost contact (unconfirmed)", ended: "Ended (confirmed)" });
 
 function endAction(text) {
+  if (text === BUSY) return REASSIGN;
   if (text.startsWith(EXHAUSTED)) return "Check the thread for partial work before resending.";
   if (!text.startsWith(SESSION_ENDED)) return "Follow the manager's notice before trying again.";
   if (text.startsWith(`${SESSION_ENDED} without a saved checkpoint`)) {
@@ -724,7 +727,7 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
       const text = notice({ label: "Sandbox" }, { key, state: KINDS.ended,
         link: origin.link.replace(/id=[a-f0-9]{64}$/, `id=${origin.prompt}`),
         evidence: "Startup failed. The manager abandoned this launch before the worker started.",
-        action: "Check available capacity and retry in a new thread." });
+        action: `Check available capacity before any retry in a new thread. ${REASSIGN}` });
       origin.outbox.push({ key, text, state: "pending", failures: 0 });
     }
   };

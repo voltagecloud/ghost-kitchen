@@ -419,13 +419,20 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       }
     };
     if (asked("Check the link contract")) {
+      const prompt = "b".repeat(64);
+      const marker = (phase, title) => update({
+        sessionUpdate: "tool_call", toolCallId: `buzz-thread:${phase}:${prompt}`, title, kind: "other", status: "completed",
+      });
+      marker(`signed:12345678-1234-1234-1234-123456789abc:${root}`, "Buzz prompt signed");
       link(`buzz-thread:${root}`);
+      marker("started", "Worker picked up prompt");
       // More rows than the daemon reads after a turn: only the link that
       // ends the turn can be recorded.
       steps(25);
       update({ sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "Complete. https://github.com/example/project/pull/12" } });
-      link(`buzz-thread:${root}:${"b".repeat(64)}`);
+      marker("completed", "Worker turn completed");
+      link(`buzz-thread:${root}:${prompt}`);
     } else if (asked("Run a long turn")) {
       // A turn whose rows push the earlier links out of the card's window,
       // as a turn still running when a card mounts would.

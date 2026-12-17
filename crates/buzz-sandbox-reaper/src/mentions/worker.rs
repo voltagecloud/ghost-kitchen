@@ -476,7 +476,10 @@ pub(super) async fn drain(
                 .map_err(|_| Error::Deadline)??;
         } else {
             let pending = journal.state.pending.as_mut().ok_or(Error::Storage)?;
-            let code = result["code"].as_str().unwrap_or("launch_failed");
+            let code = pending.record_failure(
+                result["code"].as_str().unwrap_or("launch_failed"),
+                journal.state.launches.contains_key(&event.id.to_hex()),
+            );
             // `recovery_mode_conflict` is retried like `session_active`: a
             // concurrent desktop recovery won, and the retry's ordinary
             // deploy reuses its replacement.
@@ -633,6 +636,10 @@ fn failure_notice_with_reset(
 /// The notice posted for a final launch failure. Work account refusals use
 /// the manager's own fixed text for the code, never the reply's `error`.
 fn notice_text(code: &str, reason: Option<&str>) -> String {
+    let (busy, message) = crate::routing::Refusal::Busy.parts();
+    if code == busy {
+        return format!("I did not start: {message}");
+    }
     let text = match code {
         // An owner or live-gateway mention gets `session_ended` only when the
         // session ended after it; any other mention never recovers. A newer

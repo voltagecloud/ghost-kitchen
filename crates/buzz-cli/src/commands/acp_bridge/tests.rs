@@ -487,9 +487,9 @@ fn thread_links(notes: &[Value]) -> Vec<(String, String)> {
         .iter()
         .map(|n| &n["params"]["update"])
         .filter(|u| {
-            u["toolCallId"].as_str().is_some_and(|id| {
-                id.starts_with("buzz-thread:") && !id.starts_with("buzz-thread:signed:")
-            })
+            u["toolCallId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("buzz-thread:") && u["title"] == "Buzz thread")
         })
         .map(|u| {
             assert_eq!(u["sessionUpdate"], "tool_call", "{u}");
@@ -815,12 +815,23 @@ async fn acp_session_drives_a_remote_agent_through_the_relay() {
         vec![
             "tool_call", // signed prompt
             "tool_call", // confirmed root
+            "tool_call", // remote turn picked up this prompt
             "agent_message_chunk",
             "tool_call",
             "usage_update",
             "agent_message_chunk",
             "tool_call"
         ]
+    );
+    assert_eq!(
+        notes
+            .iter()
+            .filter_map(|n| n["params"]["update"]["toolCallId"].as_str())
+            .filter(|id| id.starts_with("buzz-thread:started:")
+                || id.starts_with("buzz-thread:completed:"))
+            .collect::<Vec<_>>(),
+        [format!("buzz-thread:started:{root_id}")],
+        "stale telemetry and a token limit cannot confirm success"
     );
     assert_eq!(
         notes.last().unwrap()["params"]["update"]["toolCallId"],
@@ -1121,6 +1132,9 @@ async fn acp_session_drives_a_remote_agent_through_the_relay() {
     let (done, notes) = h.client.response(10).await;
     assert_eq!(done["result"]["stopReason"], "end_turn");
     assert_eq!(texts(&notes), vec!["fresh start"]);
+    assert!(notes.iter().any(
+        |n| n["params"]["update"]["toolCallId"] == format!("buzz-thread:completed:{fresh_id}")
+    ));
     assert_eq!(advertised(&notes), Some(Vec::new()), "commands withdrawn");
 
     // A kind 9 copy of the streamed text arriving after the turn ended is
