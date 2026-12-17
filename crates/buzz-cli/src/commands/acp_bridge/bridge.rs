@@ -120,6 +120,18 @@ pub(crate) trait BridgeRelay: Send + Sync + 'static {
     /// Store a signed event on the relay.
     fn submit(&self, event: Event) -> impl Future<Output = Result<(), CliError>> + Send;
 
+    /// Optional pre-submit Order Up job-event binding callback invoked strictly
+    /// after the event's final `event.id` (`thread_root`) is signed and before
+    /// [`Self::submit`] publishes the mention to the relay.
+    fn bind_job_thread(
+        &self,
+        _channel: uuid::Uuid,
+        _thread_root: &str,
+        _nonce: &str,
+    ) -> impl Future<Output = Result<(), CliError>> + Send {
+        async { Ok(()) }
+    }
+
     /// Publish a signed ephemeral event (an observer control frame).
     fn publish_ephemeral(&self, event: Event) -> impl Future<Output = Result<(), CliError>> + Send;
 }
@@ -257,6 +269,8 @@ struct PendingPrompt {
     wait_deadline: Option<Instant>,
     /// The background preparation, stopped when this prompt is dropped.
     prepare: Option<PrepareTask>,
+    /// Single-use Order Up bind nonce stripped from the incoming prompt text.
+    job_bind_nonce: Option<String>,
 }
 
 impl PendingPrompt {
@@ -280,6 +294,7 @@ impl PendingPrompt {
             awaiting: Vec::new(),
             wait_deadline: None,
             prepare: None,
+            job_bind_nonce: None,
         }
     }
 }
@@ -1020,16 +1035,29 @@ impl<R: BridgeRelay> Bridge<R> {
     }
     /// Start a prompt that posts `posted`; `user_text` is what a later
     /// `/recover` or `/fresh` resends.
-    fn begin_prompt(&mut self, id: Value, session_id: &str, posted: Prompt, user_text: Prompt) {
+    fn begin_prompt(
+        &mut self,
+        id: Value,
+        session_id: &str,
+        mut posted: Prompt,
+        mut user_text: Prompt,
+    ) {
         let tick = self.next_tick();
         let Some(session) = self.sessions.get_mut(session_id) else {
             return;
         };
+        let (bind_nonce, clean_posted) = super::strip_order_up_bind_marker(&posted.text);
+        if bind_nonce.is_some() {
+            posted.text = clean_posted;
+            let (_, clean_user) = super::strip_order_up_bind_marker(&user_text.text);
+            user_text.text = clean_user;
+        }
         session.last_used = tick;
         session.generation += 1;
         session.streamed.clear();
         session.deferred.clear();
         let mut pending = PendingPrompt::new(id, session.generation, posted, Phase::AwaitingRelay);
+        pending.job_bind_nonce = bind_nonce;
         pending.replay = Some(Prompt {
             images: Vec::new(),
             ..user_text
@@ -1385,6 +1413,7 @@ impl<R: BridgeRelay> Bridge<R> {
                     // without treating the signature itself as confirmation.
                     state.linked_root = None;
                 }
+                let mut job_bind_nonce = None;
                 if let Some(pending) = state.pending.as_mut() {
                     if let Some(mut replay) = pending.replay.take() {
                         replay.media = prepared.media;
@@ -1398,6 +1427,7 @@ impl<R: BridgeRelay> Bridge<R> {
                     pending.is_root = is_root;
                     pending.phase = Phase::Submitting;
                     pending.awaiting = awaiting.into_iter().map(|agent| (agent, false)).collect();
+                    job_bind_nonce = pending.job_bind_nonce.take();
                 }
                 // Record the signed identity before submission. A restart may lose both
                 // the acknowledgement and the final link. Signing proves no delivery,
@@ -1420,7 +1450,22 @@ impl<R: BridgeRelay> Bridge<R> {
                 let relay = Arc::clone(&self.relay);
                 let ops = self.ops.clone();
                 tokio::spawn(async move {
-                    let result = relay.submit(event).await;
+                    let result = if let Some(nonce) = job_bind_nonce {
+                        match (channel, thread.as_deref()) {
+                            (Some(ch), Some(root_hex)) => {
+                                match relay.bind_job_thread(ch, root_hex, &nonce).await {
+                                    Ok(()) => relay.submit(event).await,
+                                    Err(err) => Err(err),
+                                }
+                            }
+                            _ => Err(CliError::Other(
+                                "Order Up job-bind requires a resolved channel and thread root"
+                                    .into(),
+                            )),
+                        }
+                    } else {
+                        relay.submit(event).await
+                    };
                     let _ = ops
                         .send(Op::Submitted {
                             session,

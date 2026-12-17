@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 buzz-sdk = { workspace = true }
+buzz-session-control = { workspace = true }
 buzz-ws-client = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 hex = { workspace = true }

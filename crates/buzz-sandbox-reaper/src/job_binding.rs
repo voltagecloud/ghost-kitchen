@@ -446,6 +446,10 @@ async fn seed_journal_pvc(
     let tolerations: Option<Vec<Toleration>> = pod_opts
         .and_then(|o| o.get("tolerations"))
         .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let service_account_name = defaults
+        .get("service_account")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let priority_class_name = pod_opts
         .and_then(|o| o.get("priority_class_name"))
         .and_then(Value::as_str)
@@ -454,11 +458,18 @@ async fn seed_journal_pvc(
         metadata: kube::core::ObjectMeta {
             name: Some(pod_name.clone()),
             namespace: Some(namespace.to_owned()),
-            labels: Some(BTreeMap::from([(JOURNAL_LABEL.into(), "seed".into())])),
+            labels: Some(BTreeMap::from([
+                (JOURNAL_LABEL.into(), "seed".into()),
+                (
+                    "app.kubernetes.io/managed-by".into(),
+                    "buzz-backend-kubernetes".into(),
+                ),
+            ])),
             ..Default::default()
         },
         spec: Some(PodSpec {
             restart_policy: Some("Never".into()),
+            service_account_name,
             automount_service_account_token: Some(false),
             active_deadline_seconds: Some(60),
             node_selector,
@@ -490,10 +501,12 @@ async fn seed_journal_pvc(
                     requests: Some(BTreeMap::from([
                         ("cpu".into(), Quantity("50m".into())),
                         ("memory".into(), Quantity("64Mi".into())),
+                        ("ephemeral-storage".into(), Quantity("64Mi".into())),
                     ])),
                     limits: Some(BTreeMap::from([
                         ("cpu".into(), Quantity("200m".into())),
                         ("memory".into(), Quantity("128Mi".into())),
+                        ("ephemeral-storage".into(), Quantity("64Mi".into())),
                     ])),
                     ..Default::default()
                 }),
@@ -750,7 +763,6 @@ pub(crate) async fn apply(
 
 /// Best-effort cleanup of expired job-binding Secrets and unmounted expired
 /// `job-journal` PVCs in `namespace`. Never deletes a PVC referenced by any Pod.
-#[allow(dead_code)]
 pub(crate) async fn prune_expired(client: &Client, namespace: &str, now_unix: u64) {
     let secrets: Api<Secret> = Api::namespaced(client.clone(), namespace);
     if let Ok(list) = secrets

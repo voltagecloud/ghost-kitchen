@@ -2,16 +2,18 @@
 
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
+use buzz_job_receiver::bind::{bind_job, BindConfig};
 use buzz_job_receiver::load_controller_keys;
 use buzz_job_receiver::order_up::{OrderUpAuth, OrderUpClient};
 use buzz_job_receiver::relay::{serve, RelayConfig};
 use buzz_job_receiver::store::GrantStore;
 use buzz_sdk::job_events::{issuance, MAX_GRANT_LIFETIME_SECS};
 use clap::{Parser, Subcommand};
-use nostr::Timestamp;
+use nostr::{PublicKey, Timestamp};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -44,6 +46,32 @@ enum Command {
         /// Grant lifetime in seconds (must be 1..=MAX_GRANT_LIFETIME_SECS).
         #[arg(long, default_value_t = MAX_GRANT_LIFETIME_SECS)]
         lifetime_secs: u64,
+    },
+    /// Issue a durable grant and register it with buzz-sandbox-manager via Op::JobBind.
+    Bind {
+        #[arg(long, env = "BUZZ_JOB_ISSUANCE_DIR")]
+        state_dir: PathBuf,
+        #[arg(long, env = "BUZZ_JOB_CONTROLLER_KEY_FILE")]
+        key_file: PathBuf,
+        #[arg(long, env = "BUZZ_RELAY_URL")]
+        relay_url: String,
+        #[arg(long, env = "BUZZ_RELAY_ADDR")]
+        relay_addr: Option<String>,
+        /// 64-hex (or npub) public key of the sandbox manager.
+        #[arg(long, env = "BUZZ_SANDBOX_MANAGER_PUBKEY")]
+        manager_pubkey: String,
+        /// Path to a JSON file encoding `buzz_sdk::job_events::issuance::Binding`, or `-` for stdin.
+        #[arg(long)]
+        binding_file: PathBuf,
+        /// Grant lifetime in seconds (must be 1..=MAX_GRANT_LIFETIME_SECS).
+        #[arg(long, default_value_t = MAX_GRANT_LIFETIME_SECS)]
+        lifetime_secs: u64,
+        /// Seconds to wait for the sandbox manager's terminal Done reply.
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
+        /// Disable per-launch tool isolation on the bound sandbox (isolated by default).
+        #[arg(long, default_value_t = false)]
+        no_isolated: bool,
     },
     /// Subscribe to kind-24211 observations, commit durably to Order Up, and publish signed acks.
     Serve {
@@ -95,34 +123,7 @@ async fn main() -> Result<()> {
             lifetime_secs,
         } => {
             let keys = load_controller_keys(&key_file)?;
-            const MAX_BINDING_INPUT: u64 = 16 * 1024;
-            let raw = if binding_file.as_os_str() == "-" {
-                let mut buf = String::new();
-                std::io::stdin()
-                    .take(MAX_BINDING_INPUT + 1)
-                    .read_to_string(&mut buf)
-                    .context("reading binding from stdin")?;
-                ensure!(
-                    buf.len() as u64 <= MAX_BINDING_INPUT,
-                    "binding input exceeds maximum size"
-                );
-                buf
-            } else {
-                let mut buf = String::new();
-                fs::File::open(&binding_file)
-                    .with_context(|| format!("opening binding file {}", binding_file.display()))?
-                    .take(MAX_BINDING_INPUT + 1)
-                    .read_to_string(&mut buf)
-                    .with_context(|| format!("reading binding file {}", binding_file.display()))?;
-                ensure!(
-                    buf.len() as u64 <= MAX_BINDING_INPUT,
-                    "binding file {} exceeds maximum size",
-                    binding_file.display()
-                );
-                buf
-            };
-            let binding: issuance::Binding =
-                serde_json::from_str(&raw).context("parsing issuance::Binding JSON")?;
+            let binding = read_binding_json(&binding_file)?;
             let store = GrantStore::open_or_create(&state_dir)?;
             let now = Timestamp::now().as_secs();
             let (slot, issued) = store.issue(&keys, &binding, now, lifetime_secs)?;
@@ -139,6 +140,47 @@ async fn main() -> Result<()> {
                 "issued_at": issued.issued_at,
                 "expires_at": issued.grant.expires_at,
                 "slot": slot,
+            });
+            println!("{}", serde_json::to_string(&out)?);
+            Ok(())
+        }
+        Command::Bind {
+            state_dir,
+            key_file,
+            relay_url,
+            relay_addr,
+            manager_pubkey,
+            binding_file,
+            lifetime_secs,
+            timeout_secs,
+            no_isolated,
+        } => {
+            let keys = load_controller_keys(&key_file)?;
+            let manager =
+                PublicKey::parse(manager_pubkey.trim()).context("parsing --manager-pubkey")?;
+            let binding = read_binding_json(&binding_file)?;
+            let store = GrantStore::open_or_create(&state_dir)?;
+            let res = bind_job(
+                &keys,
+                &store,
+                &binding,
+                &BindConfig {
+                    relay: RelayConfig {
+                        relay_url,
+                        relay_addr,
+                    },
+                    manager,
+                    lifetime_secs,
+                    isolated: !no_isolated,
+                    timeout: Duration::from_secs(timeout_secs),
+                },
+            )
+            .await?;
+            let out = json!({
+                "ok": true,
+                "slot": res.slot,
+                "issued_at": res.issued_at,
+                "expires_at": res.expires_at,
             });
             println!("{}", serde_json::to_string(&out)?);
             Ok(())
@@ -196,4 +238,34 @@ async fn main() -> Result<()> {
             .await
         }
     }
+}
+
+fn read_binding_json(binding_file: &Path) -> Result<issuance::Binding> {
+    const MAX_BINDING_INPUT: u64 = 16 * 1024;
+    let raw = if binding_file.as_os_str() == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .take(MAX_BINDING_INPUT + 1)
+            .read_to_string(&mut buf)
+            .context("reading binding from stdin")?;
+        ensure!(
+            buf.len() as u64 <= MAX_BINDING_INPUT,
+            "binding input exceeds maximum size"
+        );
+        buf
+    } else {
+        let mut buf = String::new();
+        fs::File::open(binding_file)
+            .with_context(|| format!("opening binding file {}", binding_file.display()))?
+            .take(MAX_BINDING_INPUT + 1)
+            .read_to_string(&mut buf)
+            .with_context(|| format!("reading binding file {}", binding_file.display()))?;
+        ensure!(
+            buf.len() as u64 <= MAX_BINDING_INPUT,
+            "binding file {} exceeds maximum size",
+            binding_file.display()
+        );
+        buf
+    };
+    serde_json::from_str(&raw).context("parsing issuance::Binding JSON")
 }
