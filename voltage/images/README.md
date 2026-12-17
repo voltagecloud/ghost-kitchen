@@ -30,6 +30,14 @@ Keep old digests available for rollback and checkpoint recovery.
 and contract-tests changed images natively on `linux/arm64` on pull requests
 with read-only permissions, no cloud credentials, and an empty skills context.
 
+After the Order Up daemon passes its contract tests in a manual run on
+`main`, BuildKit exports the `order-up-dist` stage to the GitHub Actions cache.
+Only the public, pinned plugin and executable are in this stage. To populate
+the cache without publishing, select only the Order Up daemon and leave
+`publish` off. A pull request can reuse that stage while the source pin,
+toolchain and build inputs match. On a miss it compiles from source. Every
+build still tests the final image. Publication never imports this cache.
+
 Publishing requires a manual `workflow_dispatch` run on `main` with
 `publish=true` and the repository variable `GHOST_KITCHEN_STAGING_PUBLISH=true`.
 Operators supply cloud credentials and target repository names through

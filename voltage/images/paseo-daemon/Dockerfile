@@ -95,6 +95,11 @@ RUN --mount=type=bind,source=scripts/with-sccache.sh,target=/tmp/with-sccache.sh
     --mount=type=bind,source=voltage/images/paseo-daemon/build-order-up.sh,target=/tmp/build-order-up.sh \
     sh /tmp/build-order-up.sh /tmp/order-up-src /out /tmp/with-sccache.sh
 
+# Export only the pinned executable and plugin to the CI cache. Leave source,
+# Cargo build artifacts and the toolchain in the builder.
+FROM scratch AS order-up-dist
+COPY --from=order-up-builder /out/ /out/
+
 # Use the developer image's integrity-locked Claude Code and Codex releases.
 # Copy native executables and Codex resources, without package tools or adapters.
 FROM node:22-trixie-slim@sha256:154ba2f4d6fec323d28e4f4bb86bba4677f1223391a1979cf521304e03a98dfa AS assistant-runtimes
@@ -171,8 +176,8 @@ RUN apt-get update \
     && install -d -o root -g root -m 0555 /opt/paseo-buzz/no-terminal-worker /opt/paseo-buzz/no-hooks /etc/paseo-buzz /etc/paseo-buzz/agents /etc/paseo-buzz/credentials /usr/local/lib/paseo-buzz
 COPY --from=builder /out/ghost-kitchen /usr/local/bin/ghost-kitchen
 RUN ln -s ghost-kitchen /usr/local/bin/buzz
-COPY --from=order-up-builder /out/bin/ /usr/local/bin/
-COPY --from=order-up-builder /out/plugin/ /opt/paseo-buzz/order-up/
+COPY --from=order-up-dist /out/bin/ /usr/local/bin/
+COPY --from=order-up-dist /out/plugin/ /opt/paseo-buzz/order-up/
 COPY --chmod=0755 voltage/images/paseo-daemon/order-up-start.sh /usr/local/bin/order-up-start
 COPY --chmod=0644 voltage/images/paseo-daemon/check-order-up-agents.mjs /usr/local/lib/paseo-buzz/
 COPY --from=via-builder /out/via /opt/agent-tools/via
