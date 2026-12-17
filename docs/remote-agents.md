@@ -1896,6 +1896,37 @@ the attempt is terminal, all observations are acknowledged, every writer has
 stopped and retention has elapsed. Check the original claim UID at deletion.
 Quarantine missing, mismatched or corrupt state for operator recovery.
 
+#### Isolated build observations
+
+For a dedicated build thread, the manager may also set
+`BUZZ_JOB_EVENT_ISOLATED=1` alongside its journal pin. Both settings are
+consumed by the provider. The mode is part of the launch identity and must
+stay fixed on recovery. If the manager loses the original claim, UID or
+isolation setting, recovery refuses to replace the ended Sandbox. Restore
+the original settings before retrying, even after an interrupted recovery.
+This mode requires a matching image with the controller
+pin, bridge filtering and wrapper protocol. Leave it unset for ordinary
+tools that use the relay CLI. In this mode the bridge withholds the relay
+signing key, owner attestation and extra environment variables from tools.
+The harness still handles chat and owner receipts.
+
+The Pod adds a 1 MiB in-memory volume at `/run/buzz-observations` in the
+agent and `/run/buzz-tools-observations` in tools. Only the agent can
+write it. The tools wrapper connects to `submit.sock` after
+releasing the gate slot. Both sides check Unix peer credentials. Each
+connection has a fresh challenge and accepts one frame of at most 512 bytes
+within 250 ms. The wrapper reports a named runner, outcome, elapsed time
+and optional gate admission. The agent derives the split and persists all
+observations in one outbox update before replying. An unconfirmed submission
+warns without retrying or changing the build exit status. The owner still
+acknowledges each encrypted observation separately.
+
+A replacement Pod gets a fresh socket volume and replays only its private
+journal. Reusing a frame fails even on a new connection to the same Pod.
+Any process running as the tools user can invent a new observation. Treat
+these timings and results as untrusted reports. Never use them to authorize
+verification, landing or release.
+
 ### Sandbox error codes
 
 A Sandbox deploy refusal carries a stable `code` next to its `error` text.

@@ -28,6 +28,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+mod isolated;
+
 const FRAME_LIMIT: u64 = 512;
 const ACK_WINDOW: Duration = Duration::from_secs(10);
 
@@ -54,7 +56,17 @@ pub(super) fn start(
         return Ok(None);
     };
     let mut tasks = JoinSet::new();
-    tasks.spawn(producer.clone().listen(listener));
+    if let Some(reports) = isolated::bind(&producer)? {
+        // An isolated launch accepts only the restricted, tools-side protocol.
+        drop(listener);
+        tasks.spawn(
+            producer
+                .clone()
+                .listen_from(reports, Some(isolated::TOOLS_UID)),
+        );
+    } else {
+        tasks.spawn(producer.clone().listen(listener));
+    }
     tasks.spawn(producer.deliver(config.relay_url.clone(), auth));
     Ok(Some(tasks))
 }
@@ -190,29 +202,53 @@ impl Producer {
         .await?
     }
 
-    async fn accept(self: &Arc<Self>, mut stream: UnixStream) -> Result<()> {
-        let mut frame = Vec::new();
-        timeout(
-            Duration::from_millis(250),
-            (&mut stream).take(FRAME_LIMIT + 1).read_to_end(&mut frame),
-        )
-        .await??;
-        ensure!(
-            frame.len() <= FRAME_LIMIT as usize
-                && frame.pop() == Some(b'\n')
-                && !frame.contains(&b'\n'),
-            "invalid frame"
-        );
-        let body: Body = serde_json::from_slice(&frame)?;
-        if let Body::RunnerResult(result) = &body {
+    async fn accept(
+        self: &Arc<Self>,
+        mut stream: UnixStream,
+        tools_uid: Option<u32>,
+    ) -> Result<()> {
+        let bodies = timeout(Duration::from_millis(250), async {
+            let challenge = if let Some(uid) = tools_uid {
+                ensure!(stream.peer_cred()?.uid() == uid, "wrong sender");
+                self.grant.check_live(Timestamp::now().as_secs())?;
+                let nonce = uuid::Uuid::new_v4().simple().to_string();
+                stream.write_all(nonce.as_bytes()).await?;
+                Some(nonce)
+            } else {
+                None
+            };
+            let mut frame = Vec::new();
+            (&mut stream)
+                .take(FRAME_LIMIT + 1)
+                .read_to_end(&mut frame)
+                .await?;
             ensure!(
-                matches!(result.runner.as_str(), "cargo" | "go" | "heavy" | "worker"),
-                "unknown runner"
+                frame.len() <= FRAME_LIMIT as usize
+                    && frame.pop() == Some(b'\n')
+                    && !frame.contains(&b'\n'),
+                "invalid frame"
             );
+            if let Some(nonce) = challenge {
+                let report = frame
+                    .strip_prefix(nonce.as_bytes())
+                    .context("stale frame")?;
+                isolated::parse(report)
+            } else {
+                Ok(vec![serde_json::from_slice(&frame)?])
+            }
+        })
+        .await??;
+        for body in &bodies {
+            if let Body::RunnerResult(result) = body {
+                ensure!(
+                    matches!(result.runner.as_str(), "cargo" | "go" | "heavy" | "worker"),
+                    "unknown runner"
+                );
+            }
         }
         self.journal(move |p, outbox| {
             p.grant.check_live(Timestamp::now().as_secs())?;
-            outbox.enqueue(&p.grant, &p.scope.project, body)?;
+            outbox.enqueue_batch(&p.grant, &p.scope.project, bodies)?;
             Ok(())
         })
         .await?;
@@ -223,11 +259,15 @@ impl Producer {
     }
 
     async fn listen(self: Arc<Self>, listener: UnixListener) {
+        self.listen_from(listener, None).await;
+    }
+
+    async fn listen_from(self: Arc<Self>, listener: UnixListener, tools_uid: Option<u32>) {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
                     // One bounded frame per connection. Never log client bytes.
-                    if self.accept(stream).await.is_err() {
+                    if self.accept(stream, tools_uid).await.is_err() {
                         tracing::warn!("job observation not confirmed");
                     }
                 }

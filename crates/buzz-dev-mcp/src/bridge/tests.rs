@@ -221,3 +221,63 @@ async fn output_frames_are_bounded_per_frame() {
     .unwrap();
     assert_eq!(out.stdout.len(), 300_000);
 }
+
+#[test]
+fn managed_build_filters_even_late_credentials_and_extra_env_before_handoff() {
+    let mount = tempfile::tempdir().unwrap();
+    let original = map(&[
+        ("BUZZ_PRIVATE_KEY", MARKER),
+        ("BUZZ_AUTH_TAG", MARKER),
+        ("BUZZ_JOB_EVENT_GRANT", MARKER),
+        ("BUZZ_JOB_EVENT_SOCKET", MARKER),
+        ("BUZZ_JOB_EVENT_SCOPE", MARKER),
+        ("BUZZ_JOB_EVENT_OWNER", MARKER),
+        ("BUZZ_TOOLS_ENV_ALLOW", "BUZZ_PRIVATE_KEY,EXTRA"),
+        ("EXTRA", MARKER),
+        ("BUZZ_OUTPUT_FORMAT", "json"),
+        ("PATH", "/opt/buzz-heavy/bin:/bin"),
+        ("BUZZ_WORKSPACE", "/home/agent"),
+    ]);
+    let mut ordinary = original.clone();
+    restrict_job_env(&mut ordinary, &mount.path().join("missing"), false).unwrap();
+    assert_eq!(ordinary, original);
+    for child in [false, true] {
+        let mut env = original.clone();
+        restrict_job_env(&mut env, mount.path(), child).unwrap();
+        assert_eq!(env["BUZZ_OUTPUT_FORMAT"], "json");
+        assert_eq!(env.contains_key("PATH"), child);
+        assert_eq!(env.contains_key("BUZZ_WORKSPACE"), child);
+        assert!(env.values().all(|v| !v.contains(MARKER)));
+    }
+}
+
+#[tokio::test]
+async fn isolated_connector_and_shell_send_no_signing_key_to_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path();
+    let socket = mount.join("tools.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    for mode in [Mode::Mcp, Mode::Exec] {
+        let header = Header {
+            v: 1,
+            mode,
+            env: map(&[
+                ("BUZZ_PRIVATE_KEY", MARKER),
+                ("BUZZ_AUTH_TAG", MARKER),
+                ("BUZZ_JOB_EVENT_SOCKET", MARKER),
+                ("BUZZ_OUTPUT_FORMAT", "json"),
+            ]),
+            cwd: None,
+            argv: vec![],
+        };
+        let _stream = open(&socket, header, mount).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(peer).read_line(&mut line).await.unwrap();
+        assert!(!line.contains(MARKER));
+        assert_eq!(
+            serde_json::from_str::<Header>(&line).unwrap().env,
+            map(&[("BUZZ_OUTPUT_FORMAT", "json")])
+        );
+    }
+}

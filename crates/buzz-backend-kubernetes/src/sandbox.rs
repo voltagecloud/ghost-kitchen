@@ -722,6 +722,12 @@ async fn recover(
     checkpointing: bool,
 ) -> Result<DynamicObject, ProviderError> {
     verify_identity(&tombstone, session.identity, session.scope, session.owner)?;
+    let check_journal = |previous: &DynamicObject| {
+        if let Some(pin) = annotation(previous, JOURNAL_PIN) {
+            Journal::check_previous(pin, session.fingerprints.journal.as_ref())?;
+        }
+        Ok::<(), ProviderError>(())
+    };
     if Lifecycle::of(&tombstone) == Lifecycle::Live {
         if let Some(previous) = annotation(&tombstone, RECOVERED_FROM).map(str::to_string) {
             if let Some(recorded) = recovery_journal::load(session)
@@ -730,6 +736,7 @@ async fn recover(
             {
                 // Creation already succeeded. Deploy still validates the live
                 // session and binds its original Pod before clearing the journal.
+                check_journal(&recorded)?;
                 let restore = match recovery.mode {
                     RecoveryMode::Fresh => None,
                     RecoveryMode::Checkpoint => annotation(&recorded, CHECKPOINT),
@@ -781,12 +788,7 @@ async fn recover(
     // A tombstone and its persisted recovery copy both pin the original
     // volume. Never accept a new PVC UID for the same attempt, even if the
     // manager has rediscovered the claim by name.
-    if let (Some(pin), Some(journal)) = (
-        annotation(&tombstone, JOURNAL_PIN),
-        &session.fingerprints.journal,
-    ) {
-        journal.check_previous(pin)?;
-    }
+    check_journal(&tombstone)?;
     let previous = annotation(&tombstone, GENERATION)
         .ok_or("ended Sandbox has no generation")?
         .to_string();
