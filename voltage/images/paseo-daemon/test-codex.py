@@ -15,6 +15,7 @@ home = Path.home()
 with Path('/etc/codex/config.toml').open('rb') as config:
     image_config = tomllib.load(config)
 buzz = image_config['mcp_servers']['buzz']
+assert {'BUZZ_LIFIC_REPOSITORY', 'BUZZ_LIFIC_BRANCH'} <= set(buzz['env_vars'])
 assert 'ORDER_UP_API_TOKEN' in buzz['env_vars']
 assert 'ORDER_UP_API_TOKEN' not in image_config['shell_environment_policy']['include_only']
 assert 'ORDER_UP_SERVER_API' in buzz['env_vars']
@@ -43,6 +44,10 @@ assert denied.returncode != 0 and b'synthetic-secret-must-not-be-readable' not i
 mounted = Path('/etc/paseo-buzz/credentials/op-token')
 assert mounted.read_bytes() == b'synthetic-mount-denied'
 denied = sandbox(['cat', str(mounted)])
+assert denied.returncode != 0 and b'synthetic-mount-denied' not in denied.stdout
+lific = mounted.parent / 'lific/key'
+assert lific.read_bytes() == b'synthetic-mount-denied'
+denied = sandbox(['cat', str(lific)])
 assert denied.returncode != 0 and b'synthetic-mount-denied' not in denied.stdout
 blocked = home / 'code' / 'codex-smoke-write'
 assert sandbox(['sh', '-c', 'echo forbidden > "$1"', 'sh', str(blocked)]).returncode != 0

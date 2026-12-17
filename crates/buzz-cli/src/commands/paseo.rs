@@ -23,6 +23,8 @@ pub(crate) enum PaseoCmd {
     },
     /// Read mentions in the owner's workspace channels.
     Inbox(inbox::InboxArgs),
+    /// Verify pilot thread access or publish a replayable Lific receipt.
+    Intake(intake::IntakeArgs),
     /// Look up the verified authors of thread messages for speaker labels.
     Speakers(speakers::SpeakersArgs),
     /// Pause or resume every agent in a thread, as a person (no agent key).
@@ -382,6 +384,7 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
             channels::onboarding(client, gateway, manager).await
         }
         PaseoCmd::Inbox(args) => inbox::dispatch(args, client).await,
+        PaseoCmd::Intake(args) => intake::dispatch(args, client).await,
         PaseoCmd::Speakers(args) => speakers::dispatch(args, client).await,
         PaseoCmd::ThreadControl(args) => thread_control::dispatch(args, client).await,
         PaseoCmd::Workspace { command } => workspace_commands::dispatch(command, client).await,
@@ -949,6 +952,7 @@ mod delegated;
 mod device_login;
 mod gemini_login;
 mod inbox;
+mod intake;
 mod profile;
 mod registered_settings;
 mod renewal;

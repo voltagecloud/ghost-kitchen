@@ -19,7 +19,7 @@ shell_snapshot = false
 [mcp_servers.buzz]
 command = "/usr/local/bin/node"
 args = ["/usr/local/lib/paseo-buzz/tools.mjs"]
-env_vars = ["BUZZ_RELAY_URL", "BUZZ_PRIVATE_KEY", "BUZZ_PASEO_OWNER", "BUZZ_AUTH_TAG", "GITHUB_READ_TOKEN", "GITHUB_READ_TOKEN_REPOSITORIES", "ORDER_UP_SERVER_API", "ORDER_UP_API_TOKEN"]
+env_vars = ["BUZZ_RELAY_URL", "BUZZ_PRIVATE_KEY", "BUZZ_PASEO_OWNER", "BUZZ_AUTH_TAG", "GITHUB_READ_TOKEN", "GITHUB_READ_TOKEN_REPOSITORIES", "ORDER_UP_SERVER_API", "ORDER_UP_API_TOKEN", "BUZZ_LIFIC_INTAKE", "BUZZ_LIFIC_URL", "BUZZ_LIFIC_CHANNEL", "BUZZ_LIFIC_PROJECT_ID", "BUZZ_LIFIC_KEY_FILE", "BUZZ_LIFIC_REPOSITORY", "BUZZ_LIFIC_BRANCH", "BUZZ_LIFIC_FIXTURE", "KUBERNETES_SERVICE_HOST"]
 default_tools_approval_mode = "approve"
 
 # Keep the hosted engineering assistant's skill catalog focused.

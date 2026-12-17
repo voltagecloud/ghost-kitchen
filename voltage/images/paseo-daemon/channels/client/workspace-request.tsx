@@ -9,7 +9,7 @@ import { createSummary, reviewSummary, type Named } from "./workspace-team";
  * A request ID: random, not secret. It only makes retries of one create
  * idempotent; some clients have no `crypto.randomUUID`.
  */
-function requestId() {
+export function requestId() {
   return globalThis.crypto?.randomUUID?.() ??
     "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
       const r = Math.floor(Math.random() * 16);
