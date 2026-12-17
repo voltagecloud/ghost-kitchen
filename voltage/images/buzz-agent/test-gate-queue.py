@@ -1,6 +1,11 @@
 """Check the gate's live queue without starting any build jobs."""
 import asyncio
 import json
+import os
+import shutil
+import signal
+import sys
+import tempfile
 import unittest
 from unittest.mock import Mock
 
@@ -78,6 +83,160 @@ class GateQueue(unittest.IsolatedAsyncioTestCase):
         writer.drain = fail_write
         await self.gate.handle(reader, writer)
         await self.status(3, 0)
+
+    async def capture(self, reply=b'OK\n', delay=0):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = os.path.join(directory.name, 'events.sock')
+        self.frames = []
+        release = asyncio.Event()
+        self.addCleanup(release.set)
+
+        async def receive(reader, writer):
+            try:
+                frame = await asyncio.wait_for(reader.readexactly(513), 2)
+            except asyncio.IncompleteReadError as eof:
+                frame = eof.partial
+            self.frames.append(frame)
+            if reply is not None:
+                if delay:
+                    await asyncio.sleep(delay)
+                writer.write(reply)
+            else:
+                await release.wait()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_unix_server(receive, self.path)
+        self.addCleanup(server.close)
+        return release
+
+    async def run_heavy(self, *command, gate=None, wrapper=False):
+        env = {**os.environ, 'BUZZ_HEAVY_GATE': gate or f'127.0.0.1:{self.port}',
+               'BUZZ_JOB_EVENT_SOCKET': self.path}
+        env.pop('BUZZ_HEAVY_HELD', None)
+        prefix = [] if wrapper else [sys.executable, heavy.__file__, '--']
+        process = await asyncio.create_subprocess_exec(
+            *prefix, *command, env=env, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        try:
+            _, stderr = await asyncio.wait_for(process.communicate(), 5)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        for frame in self.frames:
+            self.assertLessEqual(len(frame), 512)
+            self.assertEqual(frame, json.dumps(json.loads(frame), separators=(',', ':')).encode() + b'\n')
+        return process.returncode, stderr, [json.loads(frame) for frame in self.frames]
+
+    async def test_only_outer_heavy_reports_real_grant_and_failed_command(self):
+        await self.capture()
+        code, warning, bodies = await self.run_heavy(
+            sys.executable, heavy.__file__, '--', 'sh', '-c', 'sleep 0.02; exit 9', 'private-token')
+        self.assertEqual((code, warning), (9, b''))
+        admission, result, split = bodies
+        self.assertEqual(admission, dict(kind='heavy_gate_admission', outcome='admitted',
+                                         wait_ms=admission['wait_ms']))
+        self.assertGreaterEqual(admission['wait_ms'], 0)
+        duration = result['duration_ms']
+        self.assertGreater(duration, 0)
+        self.assertEqual(result, dict(kind='runner_result', runner='heavy', outcome='failed',
+                                      duration_ms=duration))
+        self.assertEqual(split, dict(kind='work_split', observed_ms=0, managed_ms=duration, idle_ms=0))
+
+    async def test_gate_off_and_unavailable_only_observe_work(self):
+        await self.capture()
+        for address, warning in [('off', b'gate off'), ('invalid', b'gate unavailable')]:
+            self.frames.clear()
+            code, stderr, bodies = await self.run_heavy('sh', '-c', 'sleep 0.02', gate=address)
+            self.assertEqual(code, 0)
+            self.assertIn(warning, stderr)
+            result, split = bodies
+            duration = result['duration_ms']
+            self.assertGreater(duration, 0)
+            self.assertEqual(result, dict(kind='runner_result', runner='heavy', outcome='passed',
+                                          duration_ms=duration))
+            self.assertEqual(split, dict(kind='work_split', observed_ms=duration, managed_ms=0, idle_ms=0))
+
+    async def test_signal_status_matches_each_gate_mode(self):
+        await self.capture()
+        for address, expected in [(None, 128 + signal.SIGTERM), ('off', -signal.SIGTERM)]:
+            self.frames.clear()
+            code, _, bodies = await self.run_heavy('sh', '-c', 'kill -TERM $$', gate=address)
+            self.assertEqual(code, expected)
+            self.assertEqual(bodies[-2]['outcome'], 'failed')
+
+    async def test_durable_confirmation_can_arrive_after_connect_timeout(self):
+        await self.capture(delay=0.15)
+        code, stderr, bodies = await self.run_heavy('sh', '-c', 'exit 0')
+        self.assertEqual((code, stderr), (0, b''))
+        self.assertEqual([body['kind'] for body in bodies],
+                         ['heavy_gate_admission', 'runner_result', 'work_split'])
+
+    async def test_unconfirmed_submission_does_not_change_command_status(self):
+        for reply in (None, b'OK\nextra', b'OK', b'NO\n'):
+            release = await self.capture(reply)
+            code, stderr, bodies = await self.run_heavy('sh', '-c', 'exit 7')
+            release.set()
+            self.assertEqual(code, 7)
+            self.assertIn(b'enqueue unconfirmed', stderr)
+            self.assertEqual(len(bodies), 1)
+        for path in ('relative-private-path', '/missing/private-socket'):
+            self.path = path
+            code, stderr, _ = await self.run_heavy('sh', '-c', 'exit 7')
+            self.assertEqual((code, stderr), (7, b'buzz-heavy: local job event enqueue unconfirmed\n'))
+
+    @unittest.skipUnless(shutil.which('buzz-dev-mcp') and shutil.which('buzz-heavy'), 'agent image required')
+    async def test_installed_mcp_shell_loads_private_socket(self):
+        await self.capture()
+        home = os.path.dirname(self.path)
+        env_file = os.path.join(home, 'env.json')
+        with open(env_file, 'x') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump([dict(name='BUZZ_JOB_EVENT_SOCKET', value=self.path)], stream)
+        # Model a fresh adapter child. Only the sealed file names the socket.
+        mcp = await asyncio.create_subprocess_exec(
+            'buzz-dev-mcp', cwd=home, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            env={'HOME': home, 'PATH': os.environ['PATH'], 'BUZZ_ACP_MCP_ENV_FILE': env_file,
+                 'BUZZ_HEAVY_GATE': f'127.0.0.1:{self.port}'})
+
+        async def request(method, **fields):
+            frame = dict(jsonrpc='2.0', method=method, **fields)
+            mcp.stdin.write(json.dumps(frame).encode() + b'\n')
+            await mcp.stdin.drain()
+            if 'id' in fields:
+                while line := await mcp.stdout.readline():
+                    reply = json.loads(line)
+                    if reply.get('id') == fields['id']:
+                        self.assertIn('result', reply)
+                        return
+                self.fail(f'MCP exited before replying to {method}')
+
+        async def exercise():
+            await request('initialize', id=1, params=dict(protocolVersion='2025-06-18', capabilities={},
+                                                          clientInfo=dict(name='fixture', version='1')))
+            await request('notifications/initialized')
+            await request('tools/call', id=2, params=dict(name='shell', arguments=dict(
+                command="/usr/local/bin/buzz-heavy -- sh -c 'exit 7'", timeout_ms=5000)))
+
+        try:
+            await asyncio.wait_for(exercise(), 10)
+        finally:
+            if mcp.returncode is None:
+                mcp.kill()
+            await mcp.wait()
+        admission, result, split = map(json.loads, self.frames)
+        self.assertEqual((admission['kind'], admission['outcome']), ('heavy_gate_admission', 'admitted'))
+        self.assertEqual((result['kind'], result['runner'], result['outcome']), ('runner_result', 'heavy', 'failed'))
+        self.assertEqual(split, dict(kind='work_split', observed_ms=0, managed_ms=result['duration_ms'], idle_ms=0))
+
+    @unittest.skipUnless(shutil.which('cargo') == '/opt/buzz-heavy/bin/cargo', 'image wrappers required')
+    async def test_installed_wrappers_use_public_runner_names(self):
+        await self.capture()
+        for runner in ('cargo', 'go'):
+            self.frames.clear()
+            _, _, bodies = await self.run_heavy(runner, 'test', '--help', wrapper=True)
+            self.assertEqual(bodies[1]['runner'], runner)
 
 
 if __name__ == '__main__':

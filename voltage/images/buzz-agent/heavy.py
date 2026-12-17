@@ -14,6 +14,7 @@ gate outage never blocks development work.
 """
 import asyncio
 import collections
+import contextlib
 import json
 import os
 import signal
@@ -24,6 +25,8 @@ import time
 
 DEFAULT_GATE = 'agent-gate.buzz-agent-gate.svc.cluster.local:7070'
 HELD = 'BUZZ_HEAVY_HELD'
+EVENT_SOCKET = 'BUZZ_JOB_EVENT_SOCKET'
+RUNNERS = {'/usr/local/bin/cargo': 'cargo', '/usr/bin/go': 'go'}
 
 
 def log(message, **fields):
@@ -161,17 +164,122 @@ def acquire(address, deadline=None):
         return None
 
 
+def enqueue(path, body):
+    """Submit one scope-free body to the local producer. Never retry an ambiguous write."""
+    frame = json.dumps(body, separators=(',', ':')).encode() + b'\n'
+    if not os.path.isabs(path) or len(frame) > 512:
+        raise ValueError('invalid local event request')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(0.1)
+        client.connect(path)
+        client.sendall(frame)
+        client.shutdown(socket.SHUT_WR)
+        # A confirmation includes file and directory fsync. Bound the whole
+        # reply, including EOF, even when a peer trickles one byte at a time.
+        deadline = time.monotonic() + 0.5
+        reply = b''
+        while len(reply) < 4:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('local enqueue unconfirmed')
+            client.settimeout(remaining)
+            chunk = client.recv(4 - len(reply))
+            if not chunk:
+                break
+            reply += chunk
+        if reply != b'OK\n':
+            raise ConnectionError('local enqueue unconfirmed')
+
+
+def event_warning(message):
+    with contextlib.suppress(OSError, ValueError):
+        print(f'buzz-heavy: {message}', file=sys.stderr, flush=True)
+
+
+class JobEvents:
+    """Time one outer runner. Keep socket I/O outside the slot and the worker deadline."""
+
+    def __init__(self, env):
+        self.path = env.get(EVENT_SOCKET)
+        self.admission = None
+        self.bypass = None
+        self.duration_ms = None
+
+    def acquire(self, address, deadline=None):
+        if address in ('', 'off'):
+            self.bypass = 'off'
+            return None
+        started = time.monotonic()
+        try:
+            slot = acquire(address, deadline)
+        except TimeoutError:
+            self.record_admission(started, 'timed_out')
+            raise
+        if slot is None:
+            self.bypass = 'unavailable'
+        else:
+            self.record_admission(started, 'admitted')
+        return slot
+
+    def record_admission(self, started, outcome):
+        self.admission = dict(kind='heavy_gate_admission', outcome=outcome,
+                              wait_ms=round((time.monotonic() - started) * 1000))
+
+    @contextlib.contextmanager
+    def executing(self):
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self.duration_ms = round((time.monotonic() - started) * 1000)
+
+    def finish(self, runner, outcome):
+        if not self.path:
+            return
+        if self.bypass:
+            event_warning(f'gate {self.bypass}')
+        try:
+            if self.admission:
+                enqueue(self.path, self.admission)
+            enqueue(self.path, dict(kind='runner_result', runner=runner, outcome=outcome,
+                                    duration_ms=self.duration_ms or 0))
+            if self.duration_ms is not None:
+                enqueue(self.path, dict(kind='work_split', idle_ms=0,
+                                        observed_ms=self.duration_ms if self.bypass else 0,
+                                        managed_ms=0 if self.bypass else self.duration_ms))
+        except (OSError, ValueError):
+            event_warning('local job event enqueue unconfirmed')
+
+
 def run(command):
     address = os.environ.get('BUZZ_HEAVY_GATE', DEFAULT_GATE)
-    if os.environ.get(HELD) or address in ('', 'off'):
+    events = JobEvents(os.environ)
+    off = address in ('', 'off')
+    if os.environ.get(HELD) or (off and not events.path):
         os.execvp(command[0], command)
-    slot = acquire(address)
-    child = subprocess.Popen(command, env={**os.environ, HELD: '1'})
-    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(number, lambda received, _frame: child.send_signal(received))
-    code = child.wait()
-    if slot is not None:
-        slot.close()
+    slot = events.acquire(address)
+    env = os.environ.copy()
+    env.pop(EVENT_SOCKET, None)
+    if not off:
+        env[HELD] = '1'
+    outcome = 'errored'
+    try:
+        with events.executing():
+            child = subprocess.Popen(command, env=env)
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(number, lambda received, _frame: child.send_signal(received))
+            code = child.wait()
+        outcome = 'passed' if code == 0 else 'failed'
+    finally:
+        if slot is not None:
+            slot.close()
+        events.finish(RUNNERS.get(command[0], 'heavy'), outcome)
+    if off and code < 0:
+        # With no gate we normally exec directly. Preserve waitpid's signal
+        # status even though observation needed a parent to time the command.
+        if -code != signal.SIGKILL:
+            signal.signal(-code, signal.SIG_DFL)
+        signal.raise_signal(-code)
     return 128 - code if code < 0 else code
 
 

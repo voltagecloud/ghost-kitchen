@@ -1,0 +1,383 @@
+use super::*;
+use buzz_sdk::job_events::{build_ack, build_message, open_message, RunnerOutcome};
+use futures_util::{SinkExt, StreamExt};
+use nostr::Event;
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
+
+struct Fixture {
+    _dir: TempDir,
+    socket: PathBuf,
+    keys: Keys,
+    owner: Keys,
+    grant: ScopeGrant,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.path().canonicalize().unwrap().join("events.sock");
+        let keys = Keys::generate();
+        let owner = Keys::generate();
+        let grant = grant(&owner, &keys, "run", Timestamp::now().as_secs() + 600);
+        Self {
+            _dir: dir,
+            socket,
+            keys,
+            owner,
+            grant,
+        }
+    }
+
+    fn open(&self, signed: &ScopeGrant) -> Result<(Arc<Producer>, UnixListener)> {
+        Producer::open(
+            &self.socket,
+            &self.keys,
+            self.owner.public_key(),
+            self.grant.ids_for("project").unwrap(),
+            &signed.to_tag()?.to_vec(),
+        )
+    }
+}
+
+fn grant(owner: &Keys, keys: &Keys, run: &str, expires: u64) -> ScopeGrant {
+    ScopeGrant::sign(
+        owner,
+        &keys.public_key(),
+        ("kitchen", run, "session", "attempt"),
+        &["project"],
+        expires,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn only_the_launch_owner_and_scope_can_enable_one_writer() {
+    let f = Fixture::new();
+    let expires = f.grant.expires_at;
+    for bad in [
+        grant(&Keys::generate(), &f.keys, "run", expires),
+        grant(&f.owner, &Keys::generate(), "run", expires),
+        grant(&f.owner, &f.keys, "other", expires),
+        grant(&f.owner, &f.keys, "run", Timestamp::now().as_secs()),
+        grant(&f.owner, &f.keys, "run", expires + MAX_GRANT_LIFETIME_SECS),
+    ] {
+        assert!(f.open(&bad).is_err());
+        assert!(!f.socket.exists());
+    }
+    let (_producer, _listener) = f.open(&f.grant).unwrap();
+    assert!(f.open(&f.grant).is_err());
+    assert_eq!(f.socket.metadata().unwrap().mode() & 0o777, 0o600);
+}
+
+async fn submit(socket: &Path, bytes: &[u8]) -> Vec<u8> {
+    let mut stream = UnixStream::connect(socket).await.unwrap();
+    stream.write_all(bytes).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut reply = Vec::new();
+    let result = timeout(Duration::from_secs(3), stream.read_to_end(&mut reply))
+        .await
+        .unwrap();
+    // The receiver deliberately stops at byte 513. Closing with unread
+    // input can reset the stream on Linux. Never accept a partial reply.
+    if let Err(error) = result {
+        assert!(bytes.len() > FRAME_LIMIT as usize + 1 && reply.is_empty());
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+    reply
+}
+
+const RESULT: &str = "{\"kind\":\"runner_result\",\"runner\":\"worker\",\"outcome\":\"passed\",\"duration_ms\":43}\n";
+
+#[tokio::test]
+async fn socket_rejects_argv_scope_injection_and_extra_frames() {
+    let f = Fixture::new();
+    let (producer, listener) = f.open(&f.grant).unwrap();
+    let mut tasks = JoinSet::new();
+    tasks.spawn(producer.clone().listen(listener));
+    for bad in [
+        RESULT.replace("worker", "secret"),
+        RESULT.replace("43", "43,\"project\":\"other\""),
+        RESULT.repeat(2),
+        format!("{}{RESULT}", " ".repeat(513 - RESULT.len())),
+        format!("{}{RESULT}", " ".repeat(512)),
+        RESULT.trim_end().to_owned(),
+    ] {
+        assert!(submit(&f.socket, bad.as_bytes()).await.is_empty());
+    }
+    assert_eq!(producer.outbox.lock().unwrap().pending(), 0);
+    let at_limit = format!("{}{RESULT}", " ".repeat(512 - RESULT.len()));
+    assert_eq!(submit(&f.socket, at_limit.as_bytes()).await, b"OK\n");
+    assert_eq!(producer.outbox.lock().unwrap().pending(), 1);
+}
+
+type Peer = WebSocketStream<TcpStream>;
+
+async fn read(peer: &mut Peer) -> Value {
+    let msg = peer.next().await.unwrap().unwrap();
+    serde_json::from_slice(&msg.into_data()).unwrap()
+}
+
+async fn send(peer: &mut Peer, value: Value) {
+    peer.send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn receive(listener: &TcpListener, producer: PublicKey) -> (Peer, Event) {
+    let mut peer = accept_async(listener.accept().await.unwrap().0)
+        .await
+        .unwrap();
+    send(&mut peer, json!(["AUTH", "job-test"])).await;
+    let frame = read(&mut peer).await;
+    assert_eq!(frame[0], "AUTH");
+    let auth: Event = serde_json::from_value(frame[1].clone()).unwrap();
+    auth.verify().unwrap();
+    assert_eq!(auth.pubkey, producer);
+    send(&mut peer, json!(["OK", auth.id, true, ""])).await;
+    assert_eq!(
+        read(&mut peer).await,
+        json!(["REQ","jobs",{"kinds":[24211],"#p":[producer.to_hex()]}])
+    );
+    send(&mut peer, json!(["EOSE", "jobs"])).await;
+    let frame = read(&mut peer).await;
+    assert_eq!(frame[0], "EVENT");
+    let event: Event = serde_json::from_value(frame[1].clone()).unwrap();
+    send(&mut peer, json!(["OK", event.id, true, ""])).await;
+    (peer, event)
+}
+
+#[tokio::test]
+async fn publish_keeps_private_frame_contents_out_of_debug_logs() {
+    use tracing::instrument::WithSubscriber;
+
+    let mut f = Fixture::new();
+    f.grant = grant(&f.owner, &f.keys, "private-run-marker", f.grant.expires_at);
+    let (producer, _listener) = f.open(&f.grant).unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    let body = serde_json::from_str(RESULT).unwrap();
+    let event = build_message(&f.keys, &f.grant, "project", 1, body, Timestamp::now()).unwrap();
+    let expected = json!(["EVENT", event]);
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_env_filter("buzz_ws_client=debug")
+        .with_writer(Mutex::new(log.reopen().unwrap()))
+        .finish();
+    let publish = producer
+        .publish(&url, None, vec![(1, event)])
+        .with_subscriber(subscriber);
+    let peer = async {
+        let (mut peer, received) = receive(&server, f.keys.public_key()).await;
+        assert_eq!(json!(["EVENT", received]), expected);
+        let (_, message) = open_message(&f.owner, &received, Timestamp::now().as_secs()).unwrap();
+        let ack = build_ack(&f.owner, &f.grant, &received, &message, Timestamp::now()).unwrap();
+        send(&mut peer, json!(["EVENT", "jobs", ack])).await;
+    };
+    let (result, ()) = timeout(ACK_WINDOW, async { tokio::join!(publish, peer) })
+        .await
+        .unwrap();
+    result.unwrap();
+
+    let captured = fs::read_to_string(log.path()).unwrap();
+    let frame = expected.to_string();
+    assert!(captured.contains(&format!("\"frame_bytes\":{}", frame.len())));
+    let tag = f.grant.to_tag().unwrap().to_vec();
+    let ciphertext = expected[1]["content"].as_str().unwrap();
+    for marker in [f.grant.run.as_str(), tag[3].as_str(), ciphertext] {
+        assert!(frame.contains(marker));
+        assert!(!captured.contains(marker));
+    }
+}
+
+#[tokio::test]
+async fn disconnect_restart_and_renewal_replay_until_owner_ack() {
+    let f = Fixture::new();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    let (producer, listener) = f.open(&f.grant).unwrap();
+    let mut tasks = JoinSet::new();
+    tasks.spawn(producer.clone().listen(listener));
+    assert_eq!(submit(&f.socket, RESULT.as_bytes()).await, b"OK\n");
+    tasks.shutdown().await;
+    let now = Timestamp::now().as_secs();
+    let due = producer
+        .outbox
+        .lock()
+        .unwrap()
+        .due_events(&f.keys, &f.grant, now)
+        .unwrap();
+    let first = async {
+        let (mut peer, event) = receive(&server, f.keys.public_key()).await;
+        let (_, message) = open_message(&f.owner, &event, now).unwrap();
+        assert!(
+            matches!(&message.body, Body::RunnerResult(r) if r.runner == "worker" && r.outcome == RunnerOutcome::Passed)
+        );
+        // A perfectly valid receipt for the same sequence in another run.
+        let other = grant(&f.owner, &f.keys, "other", now + 600);
+        // Also reject a receipt with the correct scope and sequence but
+        // naming another encrypted transmission of the same observation.
+        for scope in [&other, &f.grant] {
+            let wrong = build_message(
+                &f.keys,
+                scope,
+                "project",
+                message.seq,
+                message.body.clone(),
+                Timestamp::now(),
+            )
+            .unwrap();
+            assert_ne!(wrong.id, event.id);
+            let (_, opened) = open_message(&f.owner, &wrong, now).unwrap();
+            let ack = build_ack(&f.owner, scope, &wrong, &opened, Timestamp::now()).unwrap();
+            send(&mut peer, json!(["EVENT", "jobs", ack])).await;
+        }
+        peer.close(None).await.unwrap();
+        (event.id, message)
+    };
+    let (result, (id, original)) = timeout(ACK_WINDOW, async {
+        tokio::join!(producer.publish(&url, None, due.events), first)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert_eq!(producer.outbox.lock().unwrap().pending(), 1);
+    drop(producer);
+
+    let renewed = grant(&f.owner, &f.keys, "run", now + 900);
+    let (producer, _listener) = f.open(&renewed).unwrap();
+    {
+        let mut journal = producer.outbox.lock().unwrap();
+        assert_eq!(journal.pending(), 1);
+        assert!(journal
+            .due_events(&f.keys, &renewed, now)
+            .unwrap()
+            .events
+            .is_empty());
+    }
+    tasks.spawn(producer.clone().deliver(url, None));
+    let second = async {
+        let (mut peer, event) = receive(&server, f.keys.public_key()).await;
+        let (_, opened) = open_message(&f.owner, &event, Timestamp::now().as_secs()).unwrap();
+        assert_ne!(id, event.id);
+        assert_eq!(original, opened);
+        let ack = build_ack(&f.owner, &renewed, &event, &opened, Timestamp::now()).unwrap();
+        send(&mut peer, json!(["EVENT", "jobs", ack])).await;
+        // The producer drops this connection only after committing the receipt.
+        let _ = peer.next().await;
+    };
+    timeout(ACK_WINDOW, second).await.unwrap();
+    tasks.shutdown().await;
+    assert_eq!(producer.outbox.lock().unwrap().pending(), 0);
+}
+
+fn shell_config() -> crate::config::Config {
+    let mut config = crate::build_mcp_servers_tests::test_config();
+    config.mcp_command = "/usr/local/bin/buzz-dev-mcp".into();
+    config.bound_session = Some(crate::config::BoundSession::Thread {
+        channel_id: uuid::Uuid::new_v4(),
+        thread_root: "a".repeat(64),
+    });
+    config
+}
+
+fn shell_env(config: &crate::config::Config, path: &Path) -> crate::mcp_env::McpEnvironment {
+    let servers = crate::mcp_servers_with_env(config, |name| match name {
+        "BUZZ_ACP_MCP_FORWARD_ENV" => {
+            Some("BUZZ_JOB_EVENT_GRANT,BUZZ_JOB_EVENT_SCOPE,BUZZ_JOB_EVENT_SOCKET".into())
+        }
+        "BUZZ_JOB_EVENT_GRANT" | "BUZZ_JOB_EVENT_SCOPE" => Some("harness-only".into()),
+        "BUZZ_JOB_EVENT_SOCKET" => Some(path.to_str().unwrap().into()),
+        _ => None,
+    });
+    crate::mcp_env::McpEnvironment::seal(servers).unwrap()
+}
+
+fn private_env(sealed: &crate::mcp_env::McpEnvironment) -> Vec<Value> {
+    let vars = &sealed.servers[0].env;
+    assert!(!vars.iter().any(|v| v.name.starts_with("BUZZ_JOB_EVENT_")));
+    let file = vars
+        .iter()
+        .find(|v| v.name == crate::mcp_env::ENV_FILE_VAR)
+        .unwrap();
+    serde_json::from_slice(&fs::read(&file.value).unwrap()).unwrap()
+}
+
+#[test]
+fn job_environment_is_reserved_even_when_operator_lists_it() {
+    let mut denied = shell_config();
+    denied.deny_only = true;
+    let mut unbound = shell_config();
+    unbound.bound_session = None;
+    let mut external = shell_config();
+    external.mcp_command = "another-server".into();
+    for config in [denied, unbound, external] {
+        let entries = private_env(&shell_env(&config, Path::new("/tmp/example.sock")));
+        assert!(!entries
+            .iter()
+            .any(|v| v["name"].as_str().unwrap().starts_with("BUZZ_JOB_EVENT_")));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn real_heavy_wrapper_reports_only_outer_bypass_through_socket() {
+    let f = Fixture::new();
+    let (producer, listener) = f.open(&f.grant).unwrap();
+    let mut tasks = JoinSet::new();
+    tasks.spawn(producer.clone().listen(listener));
+    let wrapper = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../voltage/images/buzz-agent/heavy.py"
+    );
+    // Model the MCP server loading only the sealed file after env_clear.
+    let sealed = shell_env(&shell_config(), &f.socket);
+    let vars = private_env(&sealed);
+    let job_vars: Vec<_> = vars
+        .iter()
+        .filter(|v| v["name"].as_str().unwrap().starts_with("BUZZ_JOB_EVENT_"))
+        .collect();
+    assert_eq!(job_vars.len(), 1);
+    assert_eq!(job_vars[0]["name"], "BUZZ_JOB_EVENT_SOCKET");
+    let output = tokio::process::Command::new("python3")
+        .args([
+            wrapper, "--", "python3", wrapper, "--", "sh", "-c", "exit 7",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .envs(
+            job_vars
+                .iter()
+                .map(|v| (v["name"].as_str().unwrap(), v["value"].as_str().unwrap())),
+        )
+        .env("BUZZ_HEAVY_GATE", "off")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "buzz-heavy: gate off\n"
+    );
+    tasks.shutdown().await;
+    let now = Timestamp::now().as_secs();
+    let due = producer
+        .outbox
+        .lock()
+        .unwrap()
+        .due_events(&f.keys, &f.grant, now)
+        .unwrap();
+    let bodies: Vec<_> = due
+        .events
+        .iter()
+        .map(|(_, event)| open_message(&f.owner, event, now).unwrap().1.body)
+        .collect();
+    assert!(
+        matches!(&bodies[..], [Body::RunnerResult(r), Body::WorkSplit(s)]
+        if r.runner == "heavy" && r.outcome == RunnerOutcome::Failed && s.observed_ms == r.duration_ms && s.managed_ms == 0 && s.idle_ms == 0)
+    );
+}

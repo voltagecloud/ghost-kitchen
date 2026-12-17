@@ -16,6 +16,8 @@ mod engram_fetch;
 mod filter;
 mod gateway;
 mod isolated_execution;
+#[cfg(unix)]
+mod job_events;
 mod job_notifications;
 mod observer;
 mod pool;
@@ -3518,10 +3520,14 @@ async fn run_harness(
         .filter(|s| !s.is_empty())
         .and_then(|s| buzz_sdk::nip_oa::parse_auth_tag(&s).ok());
 
-    let mut relay =
-        HarnessRelay::connect(&config.relay_url, &config.keys, &pubkey_hex, relay_auth_tag)
-            .await
-            .map_err(|e| anyhow::anyhow!("relay connect error: {e}"))?;
+    let mut relay = HarnessRelay::connect(
+        &config.relay_url,
+        &config.keys,
+        &pubkey_hex,
+        relay_auth_tag.clone(),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("relay connect error: {e}"))?;
 
     // Tell the relay background task the watermark so it can use
     // `since = watermark - 5s` on the first REQ instead of `since=now`.
@@ -3621,6 +3627,9 @@ async fn run_harness(
     if let Some(binding) = &config.bound_session {
         binding.validate_channel_metadata(channel_info_map.get(&binding.channel_id()))?;
     }
+
+    #[cfg(unix)]
+    let _job_events = job_events::start(config, startup_owner.as_deref(), relay_auth_tag)?;
 
     tracing::info!("discovered {} channel(s)", channel_info_map.len());
     let channel_ids: Vec<Uuid> = channel_info_map.keys().copied().collect();
@@ -7660,6 +7669,10 @@ fn forwarded_mcp_env(
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
         if !valid
             || git::is_managed_env(name)
+            || matches!(
+                name,
+                "BUZZ_JOB_EVENT_SOCKET" | "BUZZ_JOB_EVENT_GRANT" | "BUZZ_JOB_EVENT_SCOPE"
+            )
             || reserved
                 .iter()
                 .chain(&forwarded)
@@ -7682,15 +7695,21 @@ fn forwarded_mcp_env(
 const BUZZ_MCP_SERVERS: &[&str] = &["buzz-dev-mcp", "buzz-mcp"];
 
 fn build_mcp_servers(config: &Config) -> Vec<McpServer> {
+    mcp_servers_with_env(config, |name| std::env::var(name).ok())
+}
+
+fn mcp_servers_with_env(
+    config: &Config,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<McpServer> {
     if config.mcp_command.is_empty() {
         return vec![];
     }
-    if config.deny_only
-        && !std::path::Path::new(&config.mcp_command)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| BUZZ_MCP_SERVERS.contains(&name))
-    {
+    let buzz_server = std::path::Path::new(&config.mcp_command)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| BUZZ_MCP_SERVERS.contains(&name));
+    if config.deny_only && !buzz_server {
         tracing::warn!("deny-only session: dropping a non-buzz MCP server");
         return vec![];
     }
@@ -7726,7 +7745,7 @@ fn build_mcp_servers(config: &Config) -> Vec<McpServer> {
             ];
             // Forward BUZZ_AUTH_TAG (NIP-OA owner attestation credential)
             // so the MCP server can attach it to every signed event.
-            if let Ok(auth_tag) = std::env::var("BUZZ_AUTH_TAG") {
+            if let Some(auth_tag) = lookup("BUZZ_AUTH_TAG") {
                 if !auth_tag.is_empty() {
                     env.push(EnvVar {
                         name: "BUZZ_AUTH_TAG".into(),
@@ -7736,7 +7755,7 @@ fn build_mcp_servers(config: &Config) -> Vec<McpServer> {
             }
             // Preserve the display-name contract for tools. Git authorship is
             // already normalized by the harness bootstrap.
-            if let Ok(display_name) = std::env::var("BUZZ_ACP_DISPLAY_NAME") {
+            if let Some(display_name) = lookup("BUZZ_ACP_DISPLAY_NAME") {
                 if !display_name.is_empty() {
                     env.push(EnvVar {
                         name: "BUZZ_ACP_DISPLAY_NAME".into(),
@@ -7753,11 +7772,19 @@ fn build_mcp_servers(config: &Config) -> Vec<McpServer> {
                     });
                 }
             }
-            let forwarded = forwarded_mcp_env(
-                std::env::var("BUZZ_ACP_MCP_FORWARD_ENV").ok().as_deref(),
-                &env,
-                |name| std::env::var(name).ok(),
-            );
+            // Adapters can clear their child environment. Give the local MCP
+            // shell the socket through the sealed MCP file, never a grant.
+            #[cfg(unix)]
+            if buzz_server && config.bound_session.is_some() && !config.deny_only {
+                if let Some(path) = lookup("BUZZ_JOB_EVENT_SOCKET").filter(|p| !p.is_empty()) {
+                    env.push(EnvVar {
+                        name: "BUZZ_JOB_EVENT_SOCKET".into(),
+                        value: path,
+                    });
+                }
+            }
+            let forwarded =
+                forwarded_mcp_env(lookup("BUZZ_ACP_MCP_FORWARD_ENV").as_deref(), &env, lookup);
             env.extend(forwarded);
             env
         },

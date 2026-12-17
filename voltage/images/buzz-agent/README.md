@@ -214,6 +214,39 @@ creates a session. If the requested mode is `agent-full-access`, Codex must
 advertise and confirm it before the harness sends a prompt.
 Claude can still enforce managed permission settings and explicit tool rules.
 
+### Private job timing
+
+Job timing is off by default. A trusted launcher can dedicate a bound developer
+harness to one job attempt and supply three environment variables together.
+
+- `BUZZ_JOB_EVENT_SOCKET` is an absolute path ending in `.sock` in a dedicated,
+  persistent directory owned by the harness user with mode 0700. Keep it
+  outside checkouts and checkpoints. Use a distinct directory per attempt.
+- `BUZZ_JOB_EVENT_SCOPE` is a JSON object with the expected opaque string IDs
+  `kitchen`, `run`, `session`, `attempt` and `project`.
+- `BUZZ_JOB_EVENT_GRANT` is the JSON scope tag from
+  [NIP-JE](../../../docs/nips/NIP-JE.md). The resolved launch owner must sign
+  it for this harness key and scope. Never give the harness the owner key.
+
+The harness rejects invalid grants at startup. It accepts one newline-terminated
+JSON body (up to 512 bytes) per Unix stream followed by write shutdown. Its
+`OK` line confirms a durable local enqueue. Only a matching signed owner
+receipt retires the encrypted relay message. To replay after expiry, restart
+with the same identities and directory and a renewed grant. Keep the journal
+even after delivery so sequence numbers remain unique.
+
+The bound harness passes only the socket path through the Ghost Kitchen MCP server's
+private environment file so the shell can report even when the adapter clears
+its environment. Keep the scope and grant in the harness.
+
+A separately provisioned worker needs
+a local producer sharing that socket with its supervisor. Keep the isolated
+command offline and never mount the socket into its checkout. The wrappers
+report the outer invocation after releasing admission. A gate bypass counts
+as observed time, a granted slot as managed time. No idle time is inferred
+from wait time. Abrupt termination before enqueue or an unavailable socket
+can leave gaps. Treat these as agent observations, never verification evidence.
+
 ## Developer accounts
 
 Each developer enrolls one profile with `buzz paseo setup`, through the Sandbox manager over the relay. Every one of their Sandboxes and workers loads it.

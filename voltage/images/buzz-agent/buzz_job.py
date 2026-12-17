@@ -559,6 +559,16 @@ class Job:
             return self.outcome('canceled', 'The job was canceled before running.')
         if not reserve(self.id, 'started', emit(self.id, 'started')):
             return ambiguous(self.id, self.revision)
+        events = heavy.JobEvents(env)
+        result = self._execute(env, git, run_runtime, events)
+        state = result.get('state')
+        outcome = 'skipped' if state == 'canceled' else 'errored'
+        if state in ('passed', 'failed'):
+            outcome = state
+        events.finish('worker', outcome)
+        return result
+
+    def _execute(self, env, git, run_runtime, events):
         try:
             self.verify(git)
             dependencies, failed = self.prefetch(run_runtime)
@@ -567,8 +577,9 @@ class Job:
             process_env = {name: env[name] for name in COMMAND_ENV if name in env}
             address = env.get('BUZZ_HEAVY_GATE', heavy.DEFAULT_GATE)
             if address in ('', 'off'):
+                events.bypass = 'off'
                 raise JobError('build worker gate is unavailable')
-            slot = heavy.acquire(address, deadline=time.monotonic() + self.remaining())
+            slot = events.acquire(address, deadline=time.monotonic() + self.remaining())
             if slot is None:
                 raise JobError('build worker could not reserve a gate slot')
             with slot:
@@ -590,11 +601,12 @@ class Job:
                 status, writer = os.pipe()
                 try:
                     os.set_blocking(status, False)
-                    code, _, reason, log = run_runtime(
-                        isolated_command(self.path, self.command, writer, dependencies), self.path,
-                        self.remaining(), env=process_env,
-                        log_path=self.path.parent / 'job.log', pass_fds=(writer,),
-                    )
+                    with events.executing():
+                        code, _, reason, log = run_runtime(
+                            isolated_command(self.path, self.command, writer, dependencies), self.path,
+                            self.remaining(), env=process_env,
+                            log_path=self.path.parent / 'job.log', pass_fds=(writer,),
+                        )
                     os.close(writer)
                     writer = None
                     launch = launch_status(status)
