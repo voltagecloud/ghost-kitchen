@@ -1,0 +1,41 @@
+[package]
+name = "buzz-job-receiver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hosted NIP-JE kind-24211 job-event issuer and durable Order Up receiver"
+
+[lib]
+name = "buzz_job_receiver"
+path = "src/lib.rs"
+
+[[bin]]
+name = "buzz-job-receiver"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+buzz-sdk = { workspace = true }
+buzz-ws-client = { workspace = true }
+clap = { version = "4", features = ["derive", "env"] }
+hex = { workspace = true }
+nostr = { workspace = true }
+reqwest = { workspace = true, features = ["json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+futures-util = { workspace = true }
+tempfile = "3"
+tokio-tungstenite = { workspace = true }

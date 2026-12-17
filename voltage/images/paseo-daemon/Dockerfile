@@ -74,8 +74,9 @@ COPY test-fixtures test-fixtures
 RUN --mount=type=bind,source=scripts/with-sccache.sh,target=/tmp/with-sccache.sh \
     --mount=type=bind,from=sccache,target=/opt/sccache \
     --mount=type=secret,id=sccache_env \
-    sh /tmp/with-sccache.sh cargo build --locked --release -p buzz-cli --bin ghost-kitchen \
+    sh /tmp/with-sccache.sh cargo build --locked --release -p buzz-cli --bin ghost-kitchen -p buzz-job-receiver --bin buzz-job-receiver \
     && install -D -m 0755 -s target/release/ghost-kitchen /out/ghost-kitchen \
+    && install -D -m 0755 -s target/release/buzz-job-receiver /out/buzz-job-receiver \
     && rm -rf target
 
 # Optional static musl build of order-up-server and its Paseo plugin.
@@ -175,6 +176,7 @@ RUN apt-get update \
     && rm -f /usr/bin/apt* /usr/bin/dpkg* /usr/bin/cpan* \
     && install -d -o root -g root -m 0555 /opt/paseo-buzz/no-terminal-worker /opt/paseo-buzz/no-hooks /etc/paseo-buzz /etc/paseo-buzz/agents /etc/paseo-buzz/credentials /usr/local/lib/paseo-buzz
 COPY --from=builder /out/ghost-kitchen /usr/local/bin/ghost-kitchen
+COPY --from=builder /out/buzz-job-receiver /usr/local/bin/buzz-job-receiver
 RUN ln -s ghost-kitchen /usr/local/bin/buzz
 COPY --from=order-up-dist /out/bin/ /usr/local/bin/
 COPY --from=order-up-dist /out/plugin/ /opt/paseo-buzz/order-up/
