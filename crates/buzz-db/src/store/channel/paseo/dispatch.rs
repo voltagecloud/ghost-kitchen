@@ -34,6 +34,24 @@ struct Task {
     instructions: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LificEnrollment {
+    scope: buzz_core::dispatch::DispatchScope,
+    origin: String,
+    project: i64,
+}
+
+impl LificEnrollment {
+    fn allows(&self, req: &DispatchRequest, origin: &str, project: i64) -> bool {
+        self.scope == req.scope
+            && self.scope.target == "ghost-kitchen"
+            && self.scope.repository == "voltagecloud/ghost-kitchen"
+            && self.origin == origin
+            && self.project == project
+    }
+}
+
 fn unavailable() -> crate::DbError {
     denied("reservation unavailable")
 }
@@ -97,38 +115,76 @@ fn approved(
     })
 }
 
+// Keep a stable cutoff and seek beyond the last key even when earlier
+// approvals are withdrawn or taken between pages.
+pub(super) async fn pending_page(
+    tx: &mut AdmittedTx,
+    req: &DispatchRequest,
+    after: (i64, &str),
+    limit: i64,
+) -> Result<Vec<(String, i64, Vec<u8>, String, String)>> {
+    let s = &req.scope;
+    Ok(sqlx::query_as::<_,(String,i64,Vec<u8>,String,String)>(
+       "SELECT substr(a.d_tag,9,64),extract(epoch from a.created_at)::bigint,a.event_id,substr(a.d_tag,74),e.content
+        FROM parameterized_event_watermarks a
+        JOIN events e ON e.community_id=a.community_id AND e.pubkey=a.pubkey
+          AND e.id=decode(CASE WHEN a.kind=$2 AND a.d_tag LIKE 'approve:%' AND length(a.d_tag)=137 THEN substr(a.d_tag,9,64) END,'hex') AND e.kind=9 AND e.channel_id=$4 AND e.deleted_at IS NULL
+        WHERE a.community_id=$1 AND a.kind=$2 AND a.pubkey=$3 AND a.d_tag LIKE 'approve:%' AND length(a.d_tag)=137
+          AND a.created_at > transaction_timestamp()-interval '1 hour'
+          AND (a.created_at,a.d_tag) > (to_timestamp($7),$8)
+          AND NOT EXISTS (SELECT 1 FROM parameterized_event_watermarks m
+            WHERE m.community_id=a.community_id AND m.kind=a.kind
+            AND ((m.pubkey=$5 AND m.d_tag='take:'||substr(a.d_tag,9,64))
+              OR (m.pubkey=$3 AND m.d_tag=$6||':stop:'||substr(a.d_tag,9))))
+        ORDER BY a.created_at,a.d_tag LIMIT $9")
+        .bind(s.community).bind(KIND).bind(s.owner_key.to_bytes().to_vec()).bind(s.channel)
+        .bind(s.gateway.to_bytes().to_vec()).bind(withdrawal_scope(req)?).bind(after.0 as f64).bind(after.1).bind(limit).fetch_all(tx.conn()).await?)
+}
+
 // Return a pointer only. No history scan may claim or create work.
 // The take transaction below rechecks the pointer under its approval lock.
 async fn pending(
     tx: &mut AdmittedTx,
     req: &DispatchRequest,
     grant: buzz_sdk::gateway::Live,
+    fixture: bool,
+    pin: Option<&LificEnrollment>,
 ) -> Result<Value> {
     let s = &req.scope;
-    use futures_util::TryStreamExt;
-    let mut rows=sqlx::query_as::<_,(String,i64,Vec<u8>,String)>(
-       "SELECT substr(a.d_tag,9,64),extract(epoch from a.created_at)::bigint,a.event_id,substr(a.d_tag,74)
-        FROM parameterized_event_watermarks a
-        JOIN events e ON e.community_id=a.community_id AND e.pubkey=a.pubkey
-          AND e.id=decode(CASE WHEN a.kind=$2 AND a.d_tag LIKE 'approve:%' AND length(a.d_tag)=137 THEN substr(a.d_tag,9,64) END,'hex') AND e.kind=9 AND e.channel_id=$4 AND e.deleted_at IS NULL
-        WHERE a.community_id=$1 AND a.kind=$2 AND a.pubkey=$3 AND a.d_tag LIKE 'approve:%' AND length(a.d_tag)=137
-          AND a.created_at > clock_timestamp()-interval '1 hour'
-          AND NOT EXISTS (SELECT 1 FROM parameterized_event_watermarks m
-            WHERE m.community_id=a.community_id AND m.kind=a.kind
-            AND ((m.pubkey=$5 AND m.d_tag='take:'||substr(a.d_tag,9,64))
-              OR (m.pubkey=$3 AND m.d_tag=$6||':stop:'||substr(a.d_tag,9))))
-        ORDER BY a.created_at,a.d_tag")
-        .bind(s.community).bind(KIND).bind(s.owner_key.to_bytes().to_vec()).bind(s.channel)
-        .bind(s.gateway.to_bytes().to_vec()).bind(withdrawal_scope(req)?).fetch(tx.conn());
-    while let Some((id, at, digest, root)) = rows.try_next().await? {
-        let mut candidate = req.clone();
-        candidate.handoff_id = EventId::from_hex(&id).map_err(|_| unavailable())?;
-        candidate.root = EventId::from_hex(&root).map_err(|_| unavailable())?;
-        if approved(&candidate, grant, at, &digest).is_some() {
-            return Ok(json!({"handoff_id":id,"root":candidate.root}));
+    let mut cursor = (0, String::new());
+    loop {
+        let rows = pending_page(tx, req, (cursor.0, &cursor.1), 32).await?;
+        if rows.is_empty() {
+            return Ok(Value::Null);
+        }
+
+        for (id, at, digest, root, content) in rows {
+            cursor = (at, format!("approve:{id}:{root}"));
+            let mut candidate = req.clone();
+            candidate.handoff_id = EventId::from_hex(&id).map_err(|_| unavailable())?;
+            candidate.root = EventId::from_hex(&root).map_err(|_| unavailable())?;
+            if approved(&candidate, grant, at, &digest).is_some() {
+                let Ok(task) = serde_json::from_str::<Task>(&content) else {
+                    continue;
+                };
+                if task.operation == LIFIC_TASK {
+                    let Some((origin, project, issue, _)) = lific_reference(&task.instructions)
+                    else {
+                        continue;
+                    };
+                    if !fixture && !pin.is_some_and(|p| p.allows(req, origin, project)) {
+                        continue;
+                    }
+                    let claimed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM parameterized_event_watermarks WHERE community_id=$1 AND kind=$2 AND pubkey=''::bytea AND d_tag=$3)")
+                    .bind(s.community).bind(KIND).bind(format!("lific:v1:{issue}")).fetch_one(tx.conn()).await?;
+                    if claimed {
+                        continue;
+                    }
+                }
+                return Ok(json!({"handoff_id":id,"root":candidate.root}));
+            }
         }
     }
-    Ok(Value::Null)
 }
 impl Db {
     async fn dispatch_access(
@@ -167,7 +223,11 @@ impl Db {
         event: &Event,
         req: &DispatchRequest,
     ) -> Result<Value> {
-        self.dispatch_scoped(community, event, req, false).await
+        let pin = std::env::var("BUZZ_LIFIC_RESERVATION")
+            .ok()
+            .and_then(|v| serde_json::from_str::<LificEnrollment>(&v).ok());
+        self.dispatch_scoped(community, event, req, false, pin.as_ref())
+            .await
     }
 
     #[cfg(test)]
@@ -177,17 +237,20 @@ impl Db {
         event: &Event,
         req: &DispatchRequest,
     ) -> Result<Value> {
-        self.dispatch_scoped(community, event, req, true).await
+        self.dispatch_scoped(community, event, req, true, None)
+            .await
     }
 
-    async fn dispatch_scoped(
+    pub(super) async fn dispatch_scoped(
         &self,
         community: CommunityId,
         event: &Event,
         req: &DispatchRequest,
         fixture: bool,
+        pin: Option<&LificEnrollment>,
     ) -> Result<Value> {
         let s = &req.scope;
+        let fixture = cfg!(test) && fixture;
         event.verify().map_err(|_| unavailable())?;
         let owner_action = matches!(req.action, Reserve { .. } | RevokeDispatch | RevokeRead);
         if community.as_uuid() != &s.community
@@ -231,7 +294,7 @@ impl Db {
             return Ok(json!({"allowed":true}));
         }
         if matches!(req.action, Pending) {
-            return pending(&mut tx, req, grant).await;
+            return pending(&mut tx, req, grant, fixture, pin).await;
         }
         let row = sqlx::query(
             "SELECT id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id FROM events WHERE community_id=$1 AND id=$2 AND kind=9
@@ -280,11 +343,14 @@ impl Db {
         }
 
         let issue = match task.operation.as_str() {
-            LIFIC_TASK if fixture => Some(
-                lific_reference(&task.instructions)
-                    .ok_or_else(unavailable)?
-                    .2,
-            ),
+            LIFIC_TASK => {
+                let (origin, project, id, _) =
+                    lific_reference(&task.instructions).ok_or_else(unavailable)?;
+                if !fixture && !pin.is_some_and(|p| p.allows(req, origin, project)) {
+                    return Err(unavailable());
+                }
+                Some(id)
+            }
             "order-up.enqueue.v1"
                 if !fixture || !task.instructions.trim_start().starts_with("Lific issue:") =>
             {
