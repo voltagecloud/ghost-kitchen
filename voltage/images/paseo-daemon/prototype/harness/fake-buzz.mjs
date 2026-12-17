@@ -316,6 +316,17 @@ function reads() {
     setInterval(() => {}, 1 << 30);
     return;
   }
+  // `buzz --format json paseo linked-read --owner=O --channel=C --request=R`: the relay's joint
+  // posting decision. A `linked-revoked` file in HARNESS_STATE stands in for a withdrawn grant.
+  if (has("paseo", "linked-read")) {
+    const value = (name) => args.find((arg) => arg.startsWith(name + "="))?.slice(name.length + 1);
+    if (process.env.HARNESS_STATE && existsSync(path.join(process.env.HARNESS_STATE, "linked-revoked"))) {
+      log("ok", "(linked-read denied)");
+      return fail("linked read unavailable", 3);
+    }
+    log("ok", "(linked-read)");
+    return out({ owner: value("--owner"), channel: value("--channel"), request: value("--request"), gateway, allowed: true });
+  }
   if (has("paseo", "thread-control")) {
     const root = flag("--root"), action = flag("--action");
     let controls = [];

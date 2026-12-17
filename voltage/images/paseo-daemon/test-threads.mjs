@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { mock, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { run, summarize } from "./channels/server/activity.mjs";
 import { enqueueBinding } from "./channels/server/handoffs.mjs";
 import { createThreads } from "./channels/server/threads.mjs";
@@ -196,6 +198,34 @@ test("every member whose @Name is not insertable is offered by reference, except
 });
 
 const paseoPrefix = process.env.PASEO_TEST_PREFIX;
+await test("stock Paseo registers the linkedRuns contract", { skip: !paseoPrefix }, async (t) => {
+  const require = createRequire(resolve(paseoPrefix, "package.json"));
+  // Import the entire module so the installed SDK validates every wire name.
+  // In particular, thread.linkedRuns used to prevent all handlers from loading.
+  const dir = await mkdtemp(resolve(tmpdir(), "buzz-contracts-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const outfile = resolve(dir, "contracts.mjs");
+  await require("esbuild").build({
+    entryPoints: [fileURLToPath(new URL("./channels/shared/contracts.ts", import.meta.url))],
+    nodePaths: [resolve(paseoPrefix, "node_modules")],
+    bundle: true, outfile, format: "esm", platform: "node",
+  });
+  const { linkedRuns } = await import(pathToFileURL(outfile));
+  assert.equal(linkedRuns.name, "thread.linked-runs");
+  const input = { parentId: "parent", channel, root, generation: 0 };
+  assert.deepEqual(linkedRuns.input.parse(input), input);
+  assert.equal(linkedRuns.output.parse(null), null);
+  const run = { handoffId: root, runId: "22222222-2222-4222-8222-222222222222", revision: 2 };
+  const full = { ...input, viewer: root, epoch: "e",
+    bindings: [{ ...run, childId: "child", attempt: 2, openOrigin: "https://logbook.example.org", decisionId: "d1" }],
+    snapshots: [{ ...run, version: 1, channel, root, state: "waiting", goal: "Goal", step: "needs you", updatedAt: "2026-01-01T00:00:00.000Z",
+      blocker: "Schedule pending", outcome: null, decision: { id: "d1", assignee: root, question: "Ship?" },
+      allowedActions: ["status", "open"], runLink: "https://logbook.example.org/runs/" + run.runId }] };
+  // Decision, blocker and outcome survive the wire schema instead of being stripped.
+  assert.deepEqual(linkedRuns.output.parse(full), full);
+  assert.throws(() => linkedRuns.output.parse({ ...full, snapshots: [{ ...full.snapshots[0], decision: { id: "d1", assignee: "x" } }] }));
+});
+
 await test("registered composers complete mentions and read channel rosters only on demand", { skip: !paseoPrefix }, async (t) => {
   const require = createRequire(resolve(paseoPrefix, "package.json"));
   const React = require("react");

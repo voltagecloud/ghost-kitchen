@@ -82,6 +82,26 @@ export function focusQuestion(focus: QuestionFocus | null) {
   notify();
 }
 
+/**
+ * The linked decision a notification opened. It highlights only while that
+ * exact decision is still current and the viewer's own; a resolved, retired
+ * or revoked decision matches nothing, so the highlight clears with it.
+ */
+export type DecisionFocus = { parentId: string; runId: string; decisionId: string };
+let decisionFocus: DecisionFocus | null = null;
+const readDecision = () => decisionFocus;
+
+/** Record the decision a notification is opening, before its session opens. */
+export function focusDecision(focus: DecisionFocus | null) {
+  decisionFocus = focus;
+  notify();
+}
+
+/** The notification-opened decision, or null. */
+export function useDecisionFocus() {
+  return useSyncExternalStore(subscribe, readDecision, readDecision);
+}
+
 /** The tapped mention's event id when it is in `route`'s thread, else null. */
 export function useQuestionFocus(route: { channel: string; root: string } | null) {
   const current = useSyncExternalStore(subscribe, readFocus, readFocus);

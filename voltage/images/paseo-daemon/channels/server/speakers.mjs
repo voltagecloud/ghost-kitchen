@@ -193,6 +193,7 @@ export function createSpeakers({ owner, exec = run, delayMs = BATCH_DELAY_MS, re
   });
 
   return {
+    freshScope: (id, paseo) => scope(id, paseo, sequence),
     /**
      * @param {{ agentId: string, event: string }} input
      * @returns {Promise<{ author: string, name: string | null, role: "person" | "agent" | "you", content: string }>}

@@ -32,7 +32,7 @@ const host = {
 await build({
   // The thread view, and the mention focus the inbox records before it opens a thread.
   stdin: {
-    contents: 'export * as contracts from "../shared/contracts"; export { default as contribute, registerClient, sharedReads } from "../index.client.tsx"; export * from "./thread-view.tsx"; export * from "./linked-goals.tsx"; export * from "./handoffs.tsx"; export { focusQuestion } from "./open-thread.ts";',
+    contents: 'export * as contracts from "../shared/contracts"; export { default as contribute, registerClient, sharedReads, openNotification } from "../index.client.tsx"; export * from "./thread-view.tsx"; export * from "./linked-goals.tsx"; export * from "./handoffs.tsx"; export { focusQuestion, focusDecision } from "./open-thread.ts";',
     resolveDir: fileURLToPath(new URL("./channels/client/", import.meta.url)), loader: "ts",
   },
   outfile: output, bundle: true, platform: "node", format: "cjs", jsx: "automatic",
@@ -545,7 +545,7 @@ async function pillOf(t, { useRead, registered = false, rpc = async () => ({ acc
   const inPopover = () => texts(popover);
   const button = (name) => popover.root.findAll((node) => node.props.accessibilityRole === "button" && node.props.accessibilityLabel === name)[0] ?? null;
   const dismiss = () => act(async () => { popover.unmount(); popover = null; });
-  return { cleanup, renderers, subscriptions, set, open, dismiss, label, pill: () => pill, inPopover, button, calls, closed: () => closed, rerender };
+  return { cleanup, renderers, subscriptions, set, open, dismiss, label, pill: () => pill, popover: () => popover, inPopover, button, calls, closed: () => closed, rerender };
 }
 
 test("pill: shows only on a Ghost Kitchen thread tab, says the thread's state at a glance, and its roster opens as a popover", async (t) => {
@@ -1020,6 +1020,73 @@ test("open roster replaces grants at equal revision, drops old epoch and priorit
   assert.ok(!calls.some(([name]) => name === "thread.control"));
 });
 
+test("a decision notification opens its session and highlights only that current decision until it resolves", async (t) => {
+  const now = clock(t);
+  const { openNotification, focusDecision } = load(output);
+  t.after(() => focusDecision(null));
+  const read = projection();
+  read.parentId = "session";
+  read.root = root;
+  read.snapshots = read.snapshots.map((s) => ({ ...s, root }));
+  const { set, open, label, inPopover } = await pillOf(t, { viewer: read.viewer, useRead: () => read });
+  const refresh = () => set(meetingThread(now), now * 1000, { marker: { epoch: "a", sequence: 1 } });
+  await refresh();
+  await open();
+  assert.doesNotMatch(inPopover().join(" "), /from your notification/);
+  // A notice for an older decision of the same run highlights nothing.
+  const opened = [], screens = [];
+  const tap = (data) => openNotification({ event: { type: "opened", notificationId: "n", data },
+    navigation: { openAgent: (input) => opened.push(input.agentId) }, openScreen: (input) => screens.push(input.screenId) });
+  await act(async () => tap({ kind: "buzz-decision", parentId: "session", runId: decision.runId, decisionId: "window-0" }));
+  assert.doesNotMatch(inPopover().join(" "), /from your notification/);
+  await act(async () => tap({ kind: "buzz-decision", parentId: "session", runId: decision.runId, decisionId: decision.decision.id }));
+  assert.deepEqual(opened, ["session", "session"]);
+  const text = () => inPopover().join(" ");
+  assert.match(text(), /Your decision · Waiting.*from your notification.*Should the sample/);
+  assert.match(label(), /^Your decision/);
+  // Resolution at a newer revision clears the decision and its highlight.
+  read.snapshots[0] = { ...decision, root, revision: 5, state: "running", decision: null, blocker: null };
+  read.bindings = read.bindings.map((b) => b.handoffId === decision.handoffId ? { ...b, revision: 5, decisionId: undefined } : b);
+  await refresh();
+  assert.doesNotMatch(text(), /from your notification|Your decision|Should the sample/);
+  assert.match(text(), /Linked run · Running/);
+  // Other Buzz notices keep their own targets; a notice without one falls back to Paseo's.
+  tap({ kind: "buzz-screen", screenId: "inbox" });
+  tap({ kind: "buzz-agent", agentId: "parent" });
+  assert.deepEqual(screens, ["inbox"]);
+  assert.deepEqual(opened.slice(2), ["parent"]);
+  assert.throws(() => tap(undefined), /No Buzz notification target/);
+  assert.throws(() => tap({ kind: "buzz-screen", screenId: "elsewhere" }), /No Buzz notification target/);
+});
+
+test("the goal card is legible to screen readers with one stop for its summary and one for Open run", async (t) => {
+  const now = clock(t);
+  const read = projection();
+  read.parentId = "session";
+  read.root = root;
+  read.snapshots = read.snapshots.map((s) => ({ ...s, root }));
+  const { set, open, popover } = await pillOf(t, { viewer: read.viewer, useRead: () => read });
+  await set(meetingThread(now), now * 1000, { marker: { epoch: "a", sequence: 1 } });
+  await open();
+  const { goalSummary } = load(output);
+  const [mine, other] = popover().root.findAll((n) => typeof n.type === "string" && n.props.accessible === true &&
+    /^(Your decision|Linked run)\./.test(n.props.accessibilityLabel ?? ""));
+  assert.match(mine.props.accessibilityLabel, /^Your decision\. Prepare a sample release\. Question: .*Status: Waiting/);
+  assert.match(other.props.accessibilityLabel, /^Linked run\./);
+  // The link is its own stop, named for its run, and its visible text is not read twice.
+  const links = popover().root.findAll((n) => typeof n.type === "string" && n.props.testID === "buzz-linked-goal-open");
+  assert.equal(links.length, 1);
+  assert.equal(links[0].props.accessibilityRole, "link");
+  assert.equal(links[0].props.accessibilityLabel, "Open run: " + decision.goal);
+  assert.equal(links[0].findByType("Text").props.accessible, false);
+  assert.ok(!mine.findAll((n) => n.props.testID === "buzz-linked-goal-open").length);
+  const summary = goalSummary({ mine: true, focused: false, state: "waiting", goal: decision.goal, question: decision.decision.question,
+    step: decision.step, blocker: decision.blocker, outcome: null, updatedAt: decision.updatedAt });
+  assert.match(summary, /^Your decision\. Prepare a sample release\. Question: Should the sample.*Status: Waiting\. Step: Choose a release window\. Blocked: Schedule pending\. Updated /);
+  assert.match(goalSummary({ mine: false, state: "succeeded", goal: "g", question: null, step: "merged", blocker: null, outcome: "Released", updatedAt: "bad" }),
+    /^Linked run\. g\. Status: Done\. Step: merged\. Outcome: Released$/);
+});
+
 test("registered handoff cards and pill share retry, revocation and late-read handling across tab changes", async (t) => {
   const now = clock(t, ["setTimeout"]);
   const read = projection();
@@ -1058,12 +1125,12 @@ test("registered handoff cards and pill share retry, revocation and late-read ha
   assert.doesNotMatch(texts(b).join(" "), /Open run|Should the sample/);
   assert.ok(texts(a).includes(decision.decision.question));
   assert.doesNotMatch(texts(a).join(" "), /Notes ready/);
-  const press = a.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress;
+  const press = a.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress;
   await act(press);
   assert.deepEqual(opened, [decision.runLink]);
   assert.deepEqual(requests, [{ parentId: read.parentId, channel, root: read.root, generation: 0 }]);
   answer = { ...read, bindings: [{ ...read.bindings[0], openOrigin: undefined, decisionId: undefined }, read.bindings[1]] };
-  await act(a.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress);
+  await act(a.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress);
   assert.deepEqual(opened, [decision.runLink]);
   assert.doesNotMatch(texts(a).join(" "), /Should the sample|Open run/);
   assert.doesNotMatch(pill.label(), /Your decision/);
@@ -1072,7 +1139,7 @@ test("registered handoff cards and pill share retry, revocation and late-read ha
   const oldEpoch = Promise.withResolvers();
   answer = oldEpoch.promise;
   let oldOpen;
-  await act(async () => { oldOpen = a.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress(); });
+  await act(async () => { oldOpen = a.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress(); });
   await act(async () => {
     pill.subscriptions.get("channels.activity")({ status: "live", viewer: read.viewer, refreshedAt: now * 1000,
       marker: { epoch: "b", sequence: 2 }, channels: [{ channel, canPost: true, threads: [] }] });
@@ -1084,7 +1151,7 @@ test("registered handoff cards and pill share retry, revocation and late-read ha
   await pill.set({ ...meetingThread(now), root: read.root }, now * 1000);
   await act(async () => begin()(read));
   answer = new Error("read failed");
-  await act(a.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress);
+  await act(a.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress);
   assert.doesNotMatch(texts(a).join(" "), /Should the sample|Open run|Schedule pending/);
   assert.doesNotMatch(pill.label(), /Your decision/);
   await act(async () => begin()(read));
@@ -1146,7 +1213,7 @@ test("registered handoff cards and pill share retry, revocation and late-read ha
   const recheck = Promise.withResolvers();
   answer = recheck.promise;
   let opening;
-  await act(async () => { opening = a.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress(); });
+  await act(async () => { opening = a.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress(); });
   await pill.open();
   assert.doesNotMatch(pill.inPopover().join(" "), /Your decision|Should the sample|Open run/);
   await pill.dismiss();
@@ -1243,11 +1310,11 @@ for (const synthetic of [false, true]) test(synthetic ? "shared activity refresh
   assert.deepEqual(requests, [input]);
   const original = view.root.findByProps({ testID: "buzz-handoff-card" });
   for (const text of [card, roster]) assert.match(text(), /Choose a release window/);
-  const press = () => view.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress();
+  const press = () => view.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress();
   const delayed = Promise.withResolvers();
   answer = delayed.promise;
   await refresh();
-  const tap = view.root.findByProps({ accessibilityLabel: "Open run" }).props.onPress;
+  const tap = view.root.findByProps({ testID: "buzz-linked-goal-open" }).props.onPress;
   let pending;
   await act(async () => { pending = tap(); tap(); });
   assert.equal(requests.length, 2);

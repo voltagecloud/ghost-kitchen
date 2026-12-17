@@ -815,16 +815,22 @@ async fn revocation_racing_a_change_is_decided_at_commit() {
     .await
     .unwrap();
     let change = f.change(channel, person, DelegatedMemberChange::Add, "race");
+    let linked = f.db.authorize_linked_read(
+        f.community,
+        f.owner.public_key(),
+        f.gateway.public_key(),
+        channel,
+    );
     let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(revoke.conn())
         .await
         .unwrap();
     let commit = async {
-        // Commit only once the change waits on the revocation's grant lock.
+        // Both the write and linked read must wait for this grant lock.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                   WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                "SELECT count(*) >= 2 FROM pg_stat_activity
+                   WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))",
             )
             .bind(holder)
             .fetch_one(&f.db.pool)
@@ -835,10 +841,11 @@ async fn revocation_racing_a_change_is_decided_at_commit() {
             }
         })
         .await
-        .expect("the change waits for the revocation");
+        .expect("both decisions wait for the revocation");
         revoke.commit().await.unwrap();
     };
-    let (result, ()) = tokio::join!(change, commit);
+    let (result, decision, ()) = tokio::join!(change, linked, commit);
+    refused(decision, "no active delegation");
     refused(result, "no active delegation");
     assert_eq!(f.role(channel, person).await, None);
 }
@@ -1237,4 +1244,29 @@ async fn lific_competition(hosted: bool) {
     assert!(call(other).await.is_err());
     f.grant(all()).await;
     assert!(call(winner).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn linked_read_requires_both_posting_roles_and_a_live_grant_on_this_channel() {
+    let f = Fixture::new(all()).await;
+    let channel = f.workspace().await;
+    let other = Uuid::new_v4();
+    f.create("other", other).await.unwrap();
+    let owner = f.owner.public_key();
+    let gateway = f.gateway.public_key();
+    let check = |id| f.db.authorize_linked_read(f.community, owner, gateway, id);
+    check(channel).await.unwrap();
+    for (key, role) in [(owner, "owner"), (gateway, "member")] {
+        f.set_role(channel, key, "guest").await;
+        refused(check(channel).await, "unavailable");
+        check(other).await.unwrap();
+        f.set_role(channel, key, role).await;
+    }
+    f.db.archive_channel(f.community, channel).await.unwrap();
+    refused(check(channel).await, "unavailable");
+    check(other).await.unwrap();
+    f.grant(Permissions::NONE.with(Permission::ChannelCreate))
+        .await;
+    refused(check(other).await, "unavailable");
 }

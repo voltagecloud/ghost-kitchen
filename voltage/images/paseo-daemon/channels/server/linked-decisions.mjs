@@ -1,0 +1,140 @@
+// One push per (run, decision, recipient) for linked OrderUp decisions.
+//
+// The daemon owner is the only recipient: the linked read returns a decision
+// only when its assignee is the owner. Each pass re-reads every route the
+// grant names through the same authorized read the cards use, so a revoked
+// grant, a lost posting role or a stale activity feed sends nothing. A key is
+// remembered once Paseo accepts it and is never sent again, through
+// reconnects, restarts and transient read failures. Paseo cannot withdraw a
+// sent notification; resolution clears the open entry, which ends the card
+// highlight and lets the #443 watcher push its own alerts again.
+import { createHash } from "node:crypto";
+import { readFile, rename, writeFile } from "node:fs/promises";
+
+export const INTERVAL_MS = 60_000;
+const MAX_SENT = 512;
+const MAX_ROUTES = 64;
+
+const parse = (source) => {
+  try {
+    const state = JSON.parse(source);
+    const sent = Array.isArray(state?.sent) ? state.sent.filter((k) => typeof k === "string").slice(-MAX_SENT) : [];
+    const open = Array.isArray(state?.open) ? state.open.filter((e) => typeof e?.key === "string" &&
+      typeof e.childId === "string" && typeof e.route === "string" && sent.includes(e.key)) : [];
+    return { sent, open };
+  } catch { return { sent: [], open: [] }; }
+};
+
+/**
+ * `read(route, paseo, signal)` is createLinkedRuns' handler. `granted()` is
+ * its grantedDecisions: the owner's decisions the grant names, by route and key. `prepare()` refreshes the activity feed the read
+ * requires when no app keeps it live.
+ */
+export function createLinkedDecisions({ owner, read, granted, notifications, stateFile, prepare = async () => {},
+  log = () => {}, intervalMs = INTERVAL_MS }) {
+  let state = null, paseo = null, timer = null, running = null, closed = false, unsaved = false;
+  const abort = new AbortController();
+  const load = async () => state ??= parse(await readFile(stateFile, "utf8").catch(() => "{}"));
+  // Saved open entries suppress #443 pushes from startup, before the first pass.
+  void load();
+  const save = async () => {
+    const tmp = stateFile + ".tmp";
+    await writeFile(tmp, JSON.stringify(state), { mode: 0o600 });
+    await rename(tmp, stateFile);
+  };
+
+  const send = async ({ key, parentId, channel, root, runId, decisionId, goal }) => {
+    if (typeof notifications?.send !== "function") return false;
+    try {
+      // No question text: it is private and the push can show on a lock screen.
+      const result = await notifications.send({
+        // Paseo keys are at most 128 characters; the hash names the same (run, decision, recipient).
+        title: "Your decision", body: goal, key: "buzz-decision:" + createHash("sha256").update(key).digest("hex"),
+        open: { type: "agent", agentId: parentId },
+        data: { kind: "buzz-decision", parentId, channel, root, runId, decisionId },
+      });
+      // "suppressed" means the viewer is already looking at the thread.
+      return ["sent", "deduplicated", "suppressed"].includes(result?.status);
+    } catch (error) {
+      log(`linked decisions: notification failed: ${error?.message ?? error}`);
+      return false;
+    }
+  };
+
+  const pass = async () => {
+    if (!paseo || closed) return;
+    await load();
+    const named = await granted().catch(() => []);
+    const stillNamed = new Set(named.map((d) => d.key));
+    const listed = [...new Set([...named.map((d) => d.route), ...state.open.map((e) => e.route)])].slice(0, MAX_ROUTES);
+    let changed = unsaved;
+    if (listed.length) await prepare();
+    for (const route of listed) {
+      // Stop early but still save what this pass already sent.
+      if (closed) break;
+      let parentId, channel, root;
+      try { [parentId, channel, root] = JSON.parse(route); } catch { continue; }
+      const result = await read({ parentId, channel, root, generation: 0 }, paseo, abort.signal).catch(() => null);
+      const current = new Map();
+      for (const b of result?.bindings ?? []) {
+        const s = result.snapshots.find((x) => x.handoffId === b.handoffId);
+        if (!b.decisionId || s?.decision?.id !== b.decisionId || s.decision.assignee !== owner) continue;
+        const key = JSON.stringify([b.runId, b.decisionId, owner]);
+        current.set(key, { key, route, childId: b.childId, parentId, channel, root, runId: b.runId,
+          decisionId: b.decisionId, goal: s.goal });
+      }
+      // A confirmed row for the run without this decision (resolution, a newer attempt)
+      // ends the open entry. A failed read or a dropped row keeps it while the grant still
+      // names the decision, so a timeout cannot release a held #443 push; revocation, which
+      // removes the grant, ends it.
+      const confirmed = new Set((result?.bindings ?? []).map((b) => b.runId));
+      const kept = state.open.filter((e) => e.route !== route ||
+        (confirmed.has(JSON.parse(e.key)[0]) ? current.has(e.key) : stillNamed.has(e.key)));
+      if (kept.length !== state.open.length) { state.open = kept; changed = true; }
+      for (const entry of current.values()) {
+        if (state.sent.includes(entry.key)) {
+          // Still current after a failed or denied read: suppress #443 again, never resend.
+          if (!state.open.some((e) => e.key === entry.key)) {
+            state.open.push({ key: entry.key, route, childId: entry.childId });
+            changed = true;
+          }
+          continue;
+        }
+        if (!await send(entry)) continue;
+        state.sent = [...state.sent, entry.key].slice(-MAX_SENT);
+        state.open.push({ key: entry.key, route, childId: entry.childId });
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    // A failed save keeps the sent keys in memory and retries on the next pass.
+    unsaved = true;
+    await save();
+    unsaved = false;
+  };
+
+  const tick = () => {
+    running ??= pass().catch((error) => log(`linked decisions: ${error?.message ?? error}`)).finally(() => { running = null; });
+    return running;
+  };
+
+  return {
+    /** The first handler context starts the passes; later attaches only refresh the API. */
+    attach(api) {
+      paseo = api;
+      if (timer || closed) return;
+      timer = setInterval(tick, intervalMs);
+      timer.unref?.();
+      void tick();
+    },
+    tick,
+    /** An open, already pushed decision for this child: #443 skips its own question push. */
+    covers: (childId) => !!state?.open.some((e) => e.childId === childId),
+    async close() {
+      closed = true;
+      clearInterval(timer);
+      abort.abort();
+      await running;
+    },
+  };
+}

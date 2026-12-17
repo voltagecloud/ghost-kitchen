@@ -140,7 +140,7 @@ else {
     title: "Buzz mention",
     body: item.preview,
     key: item.latest_event_id,
-    open: { type: "screen", screenId: "inbox" },
+    open: { type: "screen", screenId: "inbox" }, data: { kind: "buzz-screen", screenId: "inbox" },
   };
   assert.deepEqual(nativeAttempts, [notification, notification]);
   await line(item);

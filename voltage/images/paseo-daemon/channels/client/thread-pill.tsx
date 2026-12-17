@@ -222,7 +222,7 @@ export function contributeThreadPill(client: PluginClientContext, useActivity: (
     const reason = read?.reason ?? "";
     // A fresh role read can revoke access before activity catches up.
     const visibleGoals = open && !canPost
-      ? goals.map((goal) => ({ ...goal, mine: false, question: null, open: null }))
+      ? goals.map((goal) => ({ ...goal, mine: false, focused: false, decisionId: null, question: null, blocker: null, outcome: null, open: null }))
       : goals;
     return { goals: visibleGoals, route, key, roster, role, model, control, phase, reason, lastResumeAt: lastResume.get(key) ?? null, nowSecs };
   }

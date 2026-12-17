@@ -39,6 +39,15 @@ and Priya is a guest.
 | `crowded` | Taylor | 7 people and 7 agents: blocked, idle, stale, private and working states |
 | `paused` | Taylor | A thread that Graham paused |
 
+## Linked OrderUp runs
+
+`start.mjs --linked [decision|resolved|retry|revoked|none]` adds two synthetic
+linked runs on the opened thread: a temp grant file (`ORDER_UP_LINKED_RUNS_FILE`),
+a local stand-in for the OrderUp run API on `127.0.0.1:8741` and a fake
+`buzz paseo linked-read`. `node harness/linked.mjs <work dir> <phase>` switches
+the phase while the daemon runs. The read, pill, popover, sheet and decision
+notices are real plugin code. `test-linked-daemon.mjs` uses this mode.
+
 ## Compare sharing copy
 
 Use `--scenario morgan` or `--scenario taylor` with `start.mjs`, then run

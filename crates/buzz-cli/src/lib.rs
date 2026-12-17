@@ -2935,6 +2935,7 @@ mod tests {
                 "import-team",
                 "inbox",
                 "intake",
+                "linked-read",
                 "login",
                 "onboarding",
                 "order-up",
