@@ -30,6 +30,11 @@ scripts for test selection. The runner supplies tools, caches and services.
 | `bash scripts/ci/postgres.sh buzz-db` and `bash scripts/ci/postgres.sh other` | Run both lanes, each with its own disposable PostgreSQL service and schema tooling. |
 | `bash scripts/ci/integration.sh build` | Compile once. Keep the checkout, tools and binary metadata in the same job for the following steps. |
 
+Order Up supplies the base commit in `KITCHEN_BASE` because its checkout
+has no `origin/main` reference. To reproduce the web file-size check in a
+detached checkout, run `KITCHEN_BASE="$base" node web/scripts/check-file-sizes.mjs`
+after setting `base` to its full SHA. An explicit `CHECK_FILE_SIZES_BASE` takes precedence.
+
 For Clippy and unit tests, Order Up passes `order-up` instead of `full`.
 Only `quick`, `pr` and `scoped` tiers use a space-separated
 `ORDER_UP_PACKAGES` list. Missing scope runs the full suite. A package
