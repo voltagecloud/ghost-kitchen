@@ -44,5 +44,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 test-utils = ["dep:tower"]
 
 [dev-dependencies]
+tempfile = "3"
 tower = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

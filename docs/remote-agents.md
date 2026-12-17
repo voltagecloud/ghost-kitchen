@@ -1845,6 +1845,57 @@ versions, update every provider that deploys to the same threads. The legacy
 fingerprint will be removed once Sandboxes created before the restore key
 have ended (30-day tombstone retention).
 
+#### Managed job journal
+
+Job reporting is opt-in. A trusted manager can attach one already provisioned
+claim to an isolated developer thread. It must verify the full launch against
+the controller's issuance record, including the repository and attempt, before
+setting any job fields. The request cannot supply the pin. Ordinary launches,
+direct kubeconfig launches and deny-only sessions get no new storage.
+
+The manager sets `BUZZ_JOB_EVENT_JOURNAL` in its own target environment to
+`<derived name>@<PVC UID>`. The provider consumes the pin and checks the live
+bound claim in the developer namespace. It needs permission to get that PVC.
+It also requires a pinned agent image, tool isolation, the matching single-project
+grant, scope and controller key, and the socket
+`/run/buzz-job/private/events.sock`. Sub-agents and account PVCs are excluded.
+The manager must retain the original pin across retries and explicit recovery.
+
+Use a worker image that supports a separate job controller key
+(`BUZZ_JOB_EVENT_OWNER`, added in [#26](https://github.com/voltagecloud/ghost-kitchen/pull/26)).
+The controller signs the grant. The chat owner remains the agent's conversation
+identity. Older workers expect the chat owner to sign the grant and refuse
+this launch. Verify the pinned worker can open and replay the journal with
+distinct keys before enabling reporting.
+
+Provision one dedicated filesystem per attempt. Use compact JSON arrays and
+lowercase SHA-256 hex for these derivations.
+
+1. Hash `[controller, producer, scope]` using the SDK public key and `ScopeIds`
+   serialization. This is the journal file stem.
+2. Hash `[namespace, chat_owner, relay_url, channel_id, thread_root, stem]`.
+   Prefix the first 48 hex digits with `job-` to get the claim name.
+3. At initial provisioning only, create a regular `.claim-<PVC UID>` marker
+   at the root, a `private` directory owned by 10001:10001 with mode 0700,
+   and a regular `private/<stem>.json` owned by the same user and group
+   containing `{"next_seq":0,"pending":[]}`. Never reinitialize an existing
+   attempt. A missing file requires recovery from trusted storage.
+
+Qualify the storage driver before enablement. The volume root must already
+satisfy group 10001 and the kubelet's setgid and group access requirements.
+The pod uses `OnRootMismatch`. Verify that remounts preserve the private
+directory and that advisory locks, atomic rename and directory sync work.
+Enforce exclusive attachment and restrict claim creation, replacement and pod
+mounts through cluster policy. A read-only init container checks storage before
+the agent starts. Only the agent gets a writable mount, outside the workspace
+and checkpoint. Tools have no journal or direct job socket access.
+
+Retain the volume through explicit session recovery and receipt replay. The
+original pod UID rule still applies. Delete only after the controller confirms
+the attempt is terminal, all observations are acknowledged, every writer has
+stopped and retention has elapsed. Check the original claim UID at deletion.
+Quarantine missing, mismatched or corrupt state for operator recovery.
+
 ### Sandbox error codes
 
 A Sandbox deploy refusal carries a stable `code` next to its `error` text.

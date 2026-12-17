@@ -84,6 +84,8 @@ pub(super) async fn preserve(
             if recorded.metadata.uid == tombstone.metadata.uid {
                 if annotation(&recorded, GENERATION) != annotation(tombstone, GENERATION)
                     || annotation(&recorded, CHECKPOINT) != annotation(tombstone, CHECKPOINT)
+                    || annotation(&recorded, super::JOURNAL_PIN)
+                        != annotation(tombstone, super::JOURNAL_PIN)
                 {
                     return Err("Sandbox recovery journal disagrees with the tombstone".into());
                 }

@@ -29,7 +29,7 @@ fn custom_image_is_inside_a_real_sandbox_with_a_downward_uid() {
         restore_source: None,
         recovered_from: None,
     };
-    let mut sandbox = build(&identity, &cfg, &scope, "owner", &new, &fps.current).unwrap();
+    let mut sandbox = build(&identity, &cfg, &scope, "owner", &new, &fps).unwrap();
     assert_eq!(
         sandbox.types.as_ref().unwrap().api_version,
         "agents.x-k8s.io/v1beta1"
@@ -1625,7 +1625,7 @@ fn direct_messages_have_one_isolated_workspace_and_owner_gated_conversation_env(
         restore_source: None,
         recovered_from: None,
     };
-    let sandbox = build(&identity, &cfg, &dm, "owner", &new, &fps.current).unwrap();
+    let sandbox = build(&identity, &cfg, &dm, "owner", &new, &fps).unwrap();
     verify_identity(&sandbox, &identity, &dm, "owner").unwrap();
     assert!(verify_identity(&sandbox, &identity, &other, "owner").is_err());
     assert_eq!(annotation(&sandbox, CHANNEL), Some(channel.as_str()));
