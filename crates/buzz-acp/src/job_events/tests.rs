@@ -601,6 +601,67 @@ sys.exit(heavy.run([sys.executable, "-c", sys.argv[2], sys.argv[1]]))
 }
 
 #[test]
+fn isolated_shell_keeps_the_public_route_without_a_job_journal() {
+    const BRIDGE: &str = "/run/buzz-tools/tools.sock";
+    for command in ["buzz-dev-mcp", "/usr/local/bin/buzz-mcp"] {
+        for (bound, denied) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut config = shell_config();
+            if !bound {
+                config.bound_session = None;
+            }
+            config.mcp_command = command.into();
+            config.deny_only = denied;
+            // Include the old profile output and the original Pod list.
+            for list in ["ANTHROPIC_API_KEY", "BUZZ_TOOLS_SOCKET"] {
+                let servers = crate::mcp_servers_with_env(&config, |name| match name {
+                    "BUZZ_ACP_MCP_FORWARD_ENV" => Some(list.into()),
+                    "BUZZ_TOOLS_SOCKET" => Some(BRIDGE.into()),
+                    "ANTHROPIC_API_KEY" => Some("synthetic-provider-value".into()),
+                    _ => None,
+                });
+                let sealed = crate::mcp_env::McpEnvironment::seal(servers).unwrap();
+                let wire = serde_json::to_string(&sealed.servers).unwrap();
+                assert!(!wire.contains("synthetic-provider-value"));
+                let routes: Vec<_> = sealed.servers[0]
+                    .env
+                    .iter()
+                    .filter(|item| item.name == "BUZZ_TOOLS_SOCKET")
+                    .map(|item| item.value.as_str())
+                    .collect();
+                assert_eq!(
+                    routes,
+                    [BRIDGE],
+                    "{command}, bound={bound}, denied={denied}, list={list}"
+                );
+                assert!(private_env(&sealed).iter().all(|item| {
+                    let name = item["name"].as_str().unwrap();
+                    name != "BUZZ_TOOLS_SOCKET" && !name.starts_with("BUZZ_JOB_EVENT_")
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn only_the_builtin_server_gets_the_fixed_bridge_automatically() {
+    for (command, socket) in [
+        ("another-server", "/run/buzz-tools/tools.sock"),
+        ("buzz-dev-mcp", "/private/custom.sock"),
+        ("buzz-dev-mcp", ""),
+    ] {
+        let mut config = shell_config();
+        config.mcp_command = command.into();
+        let servers = crate::mcp_servers_with_env(&config, |name| {
+            (name == "BUZZ_TOOLS_SOCKET").then(|| socket.into())
+        });
+        assert!(servers[0]
+            .env
+            .iter()
+            .all(|item| item.name != "BUZZ_TOOLS_SOCKET"));
+    }
+}
+
+#[test]
 fn managed_shell_receives_the_bridge_route_even_if_profile_replaced_the_forward_list() {
     let servers = crate::mcp_servers_with_env(&shell_config(), |name| match name {
         "BUZZ_ACP_MCP_FORWARD_ENV" => Some("KUBERNETES_SERVICE_HOST".into()),

@@ -32,22 +32,7 @@ const INLINE_ENV: [&str; 6] = [
     "PATH",
 ];
 
-const TOOLS_BRIDGE: &str = "/run/buzz-tools/tools.sock";
-
-#[cfg(unix)]
-pub(crate) fn job_route(socket: String, bridge: Option<String>) -> EnvVar {
-    if socket == "/run/buzz-job/private/events.sock" && bridge.as_deref() == Some(TOOLS_BRIDGE) {
-        EnvVar {
-            name: "BUZZ_TOOLS_SOCKET".into(),
-            value: TOOLS_BRIDGE.into(),
-        }
-    } else {
-        EnvVar {
-            name: "BUZZ_JOB_EVENT_SOCKET".into(),
-            value: socket,
-        }
-    }
-}
+pub(crate) const TOOLS_BRIDGE: &str = "/run/buzz-tools/tools.sock";
 
 /// MCP servers ready for `session/new`. Keep this alive until the adapter
 /// pool has shut down: adapters respawn MCP servers, which read the files

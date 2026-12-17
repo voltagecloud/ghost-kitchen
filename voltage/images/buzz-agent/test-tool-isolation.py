@@ -29,6 +29,26 @@ class ToolIsolation(unittest.TestCase):
     def settings(self):
         return json.loads((Path(self.dir.name) / '.claude/settings.json').read_text())
 
+    def test_isolated_profile_keeps_only_the_pod_bridge_forward(self):
+        profile = load('agent_profile', 'profile.py')
+        models = {'models': {'anthropic_api_key': 'synthetic-provider-value'}}
+        for sign in (True, False):
+            with self.subTest(sign=sign), patch.object(profile, 'command'):
+                env = dict(self.env, BUZZ_ACP_MCP_FORWARD_ENV='BUZZ_TOOLS_SOCKET',
+                           AWS_REGION='synthetic-region', KUBERNETES_SERVICE_HOST='example.invalid')
+                configured = profile.configure_models(models, env, None, sign=sign)
+                self.assertEqual(configured['BUZZ_TOOLS_SOCKET'], self.env['BUZZ_TOOLS_SOCKET'])
+                self.assertEqual(configured['BUZZ_ACP_MCP_FORWARD_ENV'], 'BUZZ_TOOLS_SOCKET')
+                self.assertEqual(configured['ANTHROPIC_API_KEY'], 'synthetic-provider-value')
+
+    def test_local_profile_keeps_model_and_pod_identity_forwarding(self):
+        profile = load('agent_profile', 'profile.py')
+        models = {'models': {'anthropic_api_key': 'synthetic-provider-value'}}
+        env = {'AWS_REGION': 'synthetic-region', 'KUBERNETES_SERVICE_HOST': 'example.invalid'}
+        configured = profile.configure_models(models, env, None, sign=False)
+        self.assertEqual(set(configured['BUZZ_ACP_MCP_FORWARD_ENV'].split(',')),
+                         {'ANTHROPIC_API_KEY', 'AWS_REGION', 'KUBERNETES_SERVICE_HOST'})
+
     def test_not_isolated_changes_nothing(self):
         self.assertIsNone(self.mod.apply({'HOME': self.dir.name}))
         self.assertFalse((Path(self.dir.name) / '.claude').exists())

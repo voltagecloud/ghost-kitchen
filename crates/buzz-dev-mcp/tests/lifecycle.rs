@@ -184,6 +184,46 @@ async fn cleared_server(env_json: &str) -> Server {
     server
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn isolated_mcp_names_refuse_local_startup_when_the_bridge_is_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("env.json");
+    std::fs::write(
+        &env_file,
+        r#"[{"name":"ANTHROPIC_API_KEY","value":"synthetic-provider-value"}]"#,
+    )
+    .unwrap();
+    let request = dir.path().join("initialize.jsonl");
+    let initialize = json!({
+        "jsonrpc":"2.0", "id":1, "method":"initialize",
+        "params":{"protocolVersion":"2025-11-25", "capabilities":{},
+                  "clientInfo":{"name":"synthetic", "version":"1"}}
+    });
+    std::fs::write(&request, format!("{initialize}\n")).unwrap();
+    for name in ["buzz-dev-mcp", "buzz-mcp"] {
+        let link = dir.path().join(name);
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_buzz-dev-mcp"), &link).unwrap();
+        let mut command = Command::new(link);
+        command
+            .current_dir(dir.path())
+            .env_clear()
+            .env("BUZZ_TOOLS_SOCKET", "absent.sock")
+            .env("BUZZ_ACP_MCP_ENV_FILE", &env_file)
+            .stdin(std::fs::File::open(&request).unwrap())
+            .kill_on_drop(true);
+        let output = timeout(Duration::from_secs(5), command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert!(output.stdout.is_empty(), "{name} answered MCP locally");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("tools bridge unavailable"), "{name}");
+        assert!(!error.contains("synthetic-provider-value"));
+    }
+}
+
 /// Adapters such as Codex and buzz-agent start the server from a cleared
 /// environment. buzz-acp's credentials then reach the shell only through the
 /// file named by `BUZZ_ACP_MCP_ENV_FILE`.

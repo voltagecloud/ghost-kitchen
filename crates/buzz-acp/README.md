@@ -121,7 +121,7 @@ All configuration is via environment variables (or CLI flags — every env var h
 | `BUZZ_ACP_AGENT_COMMAND` | no | `goose` | Agent binary to spawn. |
 | `BUZZ_ACP_AGENT_ARGS` | no | `acp` | Agent arguments (comma-separated). |
 | `BUZZ_ACP_MCP_COMMAND` | no | `""` (empty) | Path to an optional MCP server binary to provide to the agent subprocess. |
-| `BUZZ_ACP_MCP_FORWARD_ENV` | no | unset | Comma-separated harness variables to forward into the MCP server, which otherwise starts from a cleared environment under some adapters. Invalid names and the harness's own variables are ignored. Forwarded values reach the server through its private env file, never `session/new` (see [MCP credentials](#mcp-credentials)). |
+| `BUZZ_ACP_MCP_FORWARD_ENV` | no | unset | Comma-separated harness variables to forward into the MCP server, which otherwise starts from a cleared environment under some adapters. Invalid names and the harness's own variables are ignored. Private values reach the server through its private env file (see [MCP credentials](#mcp-credentials)). |
 | `BUZZ_ACP_IDLE_TIMEOUT` | no | `1500` | Idle timeout: max seconds of silence before cancelling a turn. Resets on any agent stdout activity. |
 | `BUZZ_ACP_MAX_TURN_DURATION` | no | `7200` | Absolute wall-clock cap per turn (safety valve). |
 
@@ -465,8 +465,13 @@ So `mcpServers[].env` carries only public values: `BUZZ_OUTPUT_FORMAT`,
 `BUZZ_RELAY_URL`, `BUZZ_ACP_DISPLAY_NAME`, `BUZZ_GIT_IDENTITY`,
 `GIT_TERMINAL_PROMPT`, `PATH`, and the per-session `BUZZ_GIT_ORIGIN_*` values.
 A relay URL must therefore not carry credentials.
+In an isolated Pod, the harness also sends the public route
+`BUZZ_TOOLS_SOCKET=/run/buzz-tools/tools.sock` inline to `buzz-dev-mcp` or
+its `buzz-mcp` alias, even without a job journal. The connector selects the
+tools bridge before reading the private file and exits if it cannot connect.
+Other socket paths remain private.
 The harness writes every other value, including `BUZZ_PRIVATE_KEY`,
-`BUZZ_AUTH_TAG`, Git config, and `BUZZ_ACP_MCP_FORWARD_ENV` variables, to a
+`BUZZ_AUTH_TAG`, Git config, and private forwarded variables, to a
 0600 JSON file in a private 0700 directory, and passes its path in
 `BUZZ_ACP_MCP_ENV_FILE`. `buzz-dev-mcp` loads the file at startup, so its
 shell, `buzz`, and Git receive the values, and then removes the variable, so a
