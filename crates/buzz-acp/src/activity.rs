@@ -5,12 +5,13 @@
 //! and arbitrary adapter-provided titles never enter this stream.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::observer::ObserverEvent;
+use crate::observer::{pod_event_counters, ObserverEvent, PodEventCounters};
 
 const MAX_ACTIVE_TOOLS: usize = 256;
 
@@ -18,14 +19,37 @@ pub(crate) struct ActivityRecorder {
     source_id: String,
     sequence: u64,
     tools: HashMap<(String, String), (Instant, Option<String>)>,
+    counters: Option<Arc<PodEventCounters>>,
 }
 
 impl ActivityRecorder {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_counters(Arc::new(PodEventCounters::new()))
+    }
+
+    pub(crate) fn with_process_counters() -> Self {
         Self {
             source_id: uuid::Uuid::new_v4().to_string(),
             sequence: 0,
             tools: HashMap::new(),
+            counters: None,
+        }
+    }
+
+    pub(crate) fn with_counters(counters: Arc<PodEventCounters>) -> Self {
+        Self {
+            source_id: uuid::Uuid::new_v4().to_string(),
+            sequence: 0,
+            tools: HashMap::new(),
+            counters: Some(counters),
+        }
+    }
+
+    fn pod_counters(&self) -> &PodEventCounters {
+        match self.counters.as_deref() {
+            Some(c) => c,
+            None => pod_event_counters(),
         }
     }
 
@@ -51,12 +75,18 @@ impl ActivityRecorder {
                     }
                     details["unfinished_tools"] = self.tools.len().into();
                     self.tools.clear();
+                    if let Ok(telemetry) = serde_json::to_value(self.pod_counters().snapshot()) {
+                        details["pod_telemetry"] = telemetry;
+                    }
                 } else if event.kind == "turn_completed" {
                     let before = self.tools.len();
                     self.tools.retain(|_, (_, turn)| turn != &event.turn_id);
                     details["unfinished_tools"] = (before - self.tools.len()).into();
                     if let Some(duration_ms) = event.payload["duration_ms"].as_u64() {
                         details["duration_ms"] = duration_ms.into();
+                    }
+                    if let Ok(telemetry) = serde_json::to_value(self.pod_counters().snapshot()) {
+                        details["pod_telemetry"] = telemetry;
                     }
                 }
                 event.kind.as_str()
@@ -343,6 +373,38 @@ mod tests {
         assert!(recorder.record(&legacy).unwrap()["details"]
             .get("duration_ms")
             .is_none());
+    }
+
+    #[test]
+    fn turn_completion_and_shutdown_emit_pod_telemetry_snapshot() {
+        let counters = Arc::new(PodEventCounters::new());
+        counters.record_observer_frame_sent();
+        counters.record_observer_frame_dropped();
+        counters.record_relay_event();
+        counters.record_turn_metric_published();
+        counters.record_job_event_published();
+        counters.record_checkpoint_bytes(65_536);
+
+        let mut recorder = ActivityRecorder::with_counters(counters);
+        let mut completed = event(json!({"duration_ms": 1500}));
+        completed.kind = "turn_completed".into();
+        let record = recorder.record(&completed).unwrap();
+        let telemetry = &record["details"]["pod_telemetry"];
+        assert_eq!(telemetry["eventsEmitted"], 3);
+        assert_eq!(telemetry["observerFramesSent"], 1);
+        assert_eq!(telemetry["observerFramesDropped"], 1);
+        assert_eq!(telemetry["turnMetricsPublished"], 1);
+        assert_eq!(telemetry["jobEventsPublished"], 1);
+        assert_eq!(telemetry["checkpointBytes"], 65_536);
+        assert!(telemetry["uptimeSecs"].is_number());
+
+        let mut stopped = event(json!({}));
+        stopped.kind = "harness_stopped".into();
+        let stop_record = recorder.record(&stopped).unwrap();
+        assert_eq!(
+            stop_record["details"]["pod_telemetry"]["checkpointBytes"],
+            65_536
+        );
     }
 
     #[test]

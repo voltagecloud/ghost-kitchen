@@ -2909,7 +2909,8 @@ async fn ingest_event_operation(
     // Captured before `event` moves into the inner fn: the stored-events
     // counter below is emitted at this shared seam so WebSocket and HTTP
     // transports are counted identically.
-    let kind_label = super::event::bounded_kind_label(event_kind_u32(&event));
+    let kind_u32 = event_kind_u32(&event);
+    let kind_label = super::event::bounded_kind_label(kind_u32);
     // Classify the authenticated principal, not the event envelope signer:
     // NIP-59 gift wraps deliberately use an unrelated ephemeral pubkey.
     let author_pubkey_bytes = auth.principal_pubkey_bytes();
@@ -2944,6 +2945,9 @@ async fn ingest_event_operation(
                 "author_type" => author_type
             )
             .increment(1);
+            if kind_u32 == KIND_AGENT_TURN_METRIC {
+                crate::metrics::record_agent_turn_metric();
+            }
         }
     }
 

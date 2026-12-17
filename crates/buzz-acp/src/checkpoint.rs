@@ -9,7 +9,7 @@ use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::observer::{ObserverContext, ObserverHandle};
+use crate::observer::{pod_event_counters, ObserverContext, ObserverHandle};
 
 const RECEIPT_BUDGET: usize = 2048;
 
@@ -145,7 +145,8 @@ fn receipt(bytes: &[u8]) -> Result<serde_json::Value, CheckpointError> {
 /// `buzz-backend-kubernetes`).
 const TERMINATION_LOG: &str = "/dev/termination-log";
 
-/// Termination-message wire format: `{"version":1,"checkpoint":"<key>"}`.
+/// Termination-message wire format:
+/// `{"version":1,"checkpoint":"<key>","checkpoint_bytes":<n>}`.
 /// A hosted Claude subscription runner that stopped on a usage limit adds
 /// `account_limit` (see [`record_account_limit`]), with or without a
 /// checkpoint. Field order is the declaration order, so the bytes are stable.
@@ -154,6 +155,8 @@ struct TerminationReceipt<'a> {
     version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     checkpoint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     account_limit: Option<&'a serde_json::Value>,
 }
@@ -168,7 +171,7 @@ static ACCOUNT_LIMIT: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLo
 /// once, then kept in the final save's receipt.
 pub(crate) fn record_account_limit(record: serde_json::Value) {
     let _ = ACCOUNT_LIMIT.set(record);
-    if let Err(error) = write_termination(Path::new(TERMINATION_LOG), None) {
+    if let Err(error) = write_termination(Path::new(TERMINATION_LOG), None, None) {
         tracing::warn!(%error, "could not write the account-limit termination record");
     }
 }
@@ -177,6 +180,7 @@ pub(crate) fn record_account_limit(record: serde_json::Value) {
 /// `None` when there is nothing to report: the message is left empty.
 fn termination_record(
     checkpoint: Option<&str>,
+    checkpoint_bytes: Option<u64>,
     account_limit: Option<&serde_json::Value>,
 ) -> serde_json::Result<Option<String>> {
     if checkpoint.is_none() && account_limit.is_none() {
@@ -185,6 +189,7 @@ fn termination_record(
     serde_json::to_string(&TerminationReceipt {
         version: 1,
         checkpoint,
+        checkpoint_bytes: checkpoint.and(checkpoint_bytes),
         account_limit,
     })
     .map(Some)
@@ -277,6 +282,11 @@ async fn quarantine_with_command(
     command.process_group(0);
     match run_checkpoint(command, timeout).await {
         Ok(details) => {
+            if let Some(bytes) = details["bytes"].as_u64() {
+                observer
+                    .map_or_else(|| pod_event_counters(), ObserverHandle::pod_counters)
+                    .record_checkpoint_bytes(bytes);
+            }
             tracing::warn!(
                 "final checkpoint failed; quarantined the workspace without the secret scan"
             );
@@ -426,14 +436,23 @@ impl Drop for CancelledOnDrop<'_> {
 /// The file is never created: it exists only where the kubelet mounted it, so
 /// `NotFound` is a local run and succeeds without writing. Any other open or
 /// write failure is returned.
-fn write_termination_receipt(path: &Path, key: &str) -> std::io::Result<()> {
-    write_termination(path, Some(key))
+fn write_termination_receipt(
+    path: &Path,
+    key: &str,
+    checkpoint_bytes: Option<u64>,
+) -> std::io::Result<()> {
+    write_termination(path, Some(key), checkpoint_bytes)
 }
 
 /// Replace the termination message with the receipt for `key` (when set) and
 /// this process's account-limit record. With neither, the message is emptied.
-fn write_termination(path: &Path, key: Option<&str>) -> std::io::Result<()> {
-    let receipt = termination_record(key, ACCOUNT_LIMIT.get())?.unwrap_or_default();
+fn write_termination(
+    path: &Path,
+    key: Option<&str>,
+    checkpoint_bytes: Option<u64>,
+) -> std::io::Result<()> {
+    let receipt =
+        termination_record(key, checkpoint_bytes, ACCOUNT_LIMIT.get())?.unwrap_or_default();
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .truncate(true)
@@ -455,7 +474,7 @@ async fn save_with_command(
     // Only the final save may attest that all workspace writes have stopped.
     // An account-limit record survives the reset.
     if let Some(path) = termination_log {
-        let _ = write_termination(path, None);
+        let _ = write_termination(path, None, None);
     }
     let emit = |kind, details| {
         if let Some(observer) = observer {
@@ -474,10 +493,16 @@ async fn save_with_command(
     cancelled.0 = None;
     match saved {
         Ok(details) => {
+            let bytes = details["bytes"].as_u64();
+            if let Some(bytes) = bytes {
+                observer
+                    .map_or_else(|| pod_event_counters(), ObserverHandle::pod_counters)
+                    .record_checkpoint_bytes(bytes);
+            }
             if let (Some(path), Some(key)) = (termination_log, details["key"].as_str()) {
                 // The checkpoint itself is saved and the stop proceeds; the
                 // reaper can still discover the saved object in the session prefix.
-                if let Err(error) = write_termination_receipt(path, key) {
+                if let Err(error) = write_termination_receipt(path, key, bytes) {
                     tracing::warn!(%error, "could not write the checkpoint termination receipt");
                     emit(
                         "checkpoint_receipt_failed",
@@ -568,23 +593,31 @@ mod tests {
     /// the record is kept with or without a checkpoint.
     #[test]
     fn termination_record_keeps_the_receipt_and_adds_the_account_limit() {
-        assert_eq!(termination_record(None, None).unwrap(), None);
+        assert_eq!(termination_record(None, None, None).unwrap(), None);
         assert_eq!(
-            termination_record(Some("p/1/k.tar.gz"), None)
+            termination_record(Some("p/1/k.tar.gz"), None, None)
                 .unwrap()
                 .unwrap(),
             r#"{"version":1,"checkpoint":"p/1/k.tar.gz"}"#
         );
+        assert_eq!(
+            termination_record(Some("p/1/k.tar.gz"), Some(1024), None)
+                .unwrap()
+                .unwrap(),
+            r#"{"version":1,"checkpoint":"p/1/k.tar.gz","checkpoint_bytes":1024}"#
+        );
         let limit = serde_json::json!({"limit": "usage_limit", "floor": 5});
         assert_eq!(
-            termination_record(None, Some(&limit)).unwrap().unwrap(),
+            termination_record(None, Some(1024), Some(&limit))
+                .unwrap()
+                .unwrap(),
             r#"{"version":1,"account_limit":{"floor":5,"limit":"usage_limit"}}"#
         );
         assert_eq!(
-            termination_record(Some("p/1/k.tar.gz"), Some(&limit))
+            termination_record(Some("p/1/k.tar.gz"), Some(1024), Some(&limit))
                 .unwrap()
                 .unwrap(),
-            r#"{"version":1,"checkpoint":"p/1/k.tar.gz","account_limit":{"floor":5,"limit":"usage_limit"}}"#
+            r#"{"version":1,"checkpoint":"p/1/k.tar.gz","checkpoint_bytes":1024,"account_limit":{"floor":5,"limit":"usage_limit"}}"#
         );
     }
 
@@ -738,7 +771,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn helper_success_emits_verified_receipt_after_exit() {
-        let observer = ObserverHandle::in_process();
+        let counters = std::sync::Arc::new(crate::observer::PodEventCounters::new());
+        let observer = ObserverHandle::with_counters(std::sync::Arc::clone(&counters), false);
         let valid = serde_json::json!({"version":1,"key":"developer/session/id.tar.gz",
             "sha256":"a".repeat(64),"repositories":2,"bytes":100})
         .to_string();
@@ -755,10 +789,11 @@ mod tests {
         assert_eq!(events[0].kind, "checkpoint_started");
         assert_eq!(events[1].kind, "checkpoint_saved");
         assert_eq!(events[1].payload["key"], "developer/session/id.tar.gz");
+        assert_eq!(counters.last_checkpoint_bytes(), Some(100));
         // Exact bytes: the reaper's `CheckpointReceipt` tests parse this literal.
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
-            r#"{"version":1,"checkpoint":"developer/session/id.tar.gz"}"#
+            r#"{"version":1,"checkpoint":"developer/session/id.tar.gz","checkpoint_bytes":100}"#
         );
     }
 

@@ -315,10 +315,12 @@ pub fn try_install(port: u16, gauge_idle_timeout_secs: u64) -> Result<(), Metric
     describe_db_pool_metrics();
     describe_auth_metrics();
     describe_ws_read_metrics();
+    describe_agent_telemetry_metrics();
     crate::startup_steps::describe_metrics();
     buzz_relay_mesh::telemetry::describe_metrics();
     initialize_auth_metric_series();
     initialize_ws_read_metric_series();
+    initialize_agent_telemetry_metric_series();
     initialize_partition_audit_metric_series();
     tokio::spawn(exporter);
     Ok(())
@@ -564,6 +566,74 @@ fn initialize_ws_read_metric_series() {
     for kind in WS_READ_TYPES {
         metrics::counter!("buzz_ws_reads_total", "type" => kind).increment(0);
     }
+}
+
+/// Bounded outcome label for `buzz_agent_observer_frames_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AgentObserverOutcome {
+    Accepted,
+    RateLimited,
+    Rejected,
+}
+
+impl AgentObserverOutcome {
+    pub(crate) const ALL: [Self; 3] = [Self::Accepted, Self::RateLimited, Self::Rejected];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::RateLimited => "rate_limited",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// Register bounded-cardinality agent telemetry counter descriptions.
+pub(crate) fn describe_agent_telemetry_metrics() {
+    metrics::describe_counter!(
+        "buzz_agent_observer_frames_total",
+        "Encrypted agent observer frames (kind:24200) handled by the relay, by outcome"
+    );
+    metrics::describe_counter!(
+        "buzz_agent_turn_metrics_total",
+        "Durable agent turn metric events (kind:44200) ingested by the relay"
+    );
+    metrics::describe_counter!(
+        "buzz_agent_scoped_job_events_total",
+        "Validated scoped job events (kind:24211) fanned out by the relay"
+    );
+}
+
+/// Export every bounded agent telemetry series at zero.
+fn initialize_agent_telemetry_metric_series() {
+    for outcome in AgentObserverOutcome::ALL {
+        metrics::counter!(
+            "buzz_agent_observer_frames_total",
+            "outcome" => outcome.as_str()
+        )
+        .increment(0);
+    }
+    metrics::counter!("buzz_agent_turn_metrics_total").increment(0);
+    metrics::counter!("buzz_agent_scoped_job_events_total").increment(0);
+}
+
+/// Count one encrypted agent observer frame (`kind:24200`) by bounded outcome.
+pub(crate) fn record_agent_observer_frame(outcome: AgentObserverOutcome) {
+    metrics::counter!(
+        "buzz_agent_observer_frames_total",
+        "outcome" => outcome.as_str()
+    )
+    .increment(1);
+}
+
+/// Count one durable agent turn metric event (`kind:44200`) stored by the relay.
+pub(crate) fn record_agent_turn_metric() {
+    metrics::counter!("buzz_agent_turn_metrics_total").increment(1);
+}
+
+/// Count one validated scoped job event (`kind:24211`) fanned out by the relay.
+pub(crate) fn record_agent_scoped_job_event() {
+    metrics::counter!("buzz_agent_scoped_job_events_total").increment(1);
 }
 
 /// Count one parsed WebSocket REQ, sync or COUNT frame, before admission.
@@ -1369,6 +1439,62 @@ mod partition_alert_tests {
                 assert!(line.ends_with(&format!(" {value}")), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn agent_telemetry_counters_render_with_bounded_labels_and_descriptions() {
+        let recorder = super::configured_prometheus_builder(60).build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            super::describe_agent_telemetry_metrics();
+            super::initialize_agent_telemetry_metric_series();
+            super::record_agent_observer_frame(super::AgentObserverOutcome::Accepted);
+            super::record_agent_observer_frame(super::AgentObserverOutcome::Accepted);
+            super::record_agent_observer_frame(super::AgentObserverOutcome::RateLimited);
+            super::record_agent_observer_frame(super::AgentObserverOutcome::Rejected);
+            super::record_agent_turn_metric();
+            super::record_agent_scoped_job_event();
+            super::record_agent_scoped_job_event();
+        });
+        let scrape = handle.render();
+        assert!(
+            scrape.contains("# HELP buzz_agent_observer_frames_total "),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("# TYPE buzz_agent_observer_frames_total counter"),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_agent_observer_frames_total{outcome=\"accepted\"} 2"),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_agent_observer_frames_total{outcome=\"rate_limited\"} 1"),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_agent_observer_frames_total{outcome=\"rejected\"} 1"),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("# HELP buzz_agent_turn_metrics_total "),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_agent_turn_metrics_total 1"),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("# HELP buzz_agent_scoped_job_events_total "),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_agent_scoped_job_events_total 2"),
+            "{scrape}"
+        );
+        assert!(!scrape.contains("pod_name="), "{scrape}");
+        assert!(!scrape.contains("agent_pubkey="), "{scrape}");
     }
 
     mod postgres_tests {

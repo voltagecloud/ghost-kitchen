@@ -595,9 +595,12 @@ impl RestClient {
             .await
             .map_err(|e| RelayError::Http(e.to_string()))?;
         if text.is_empty() {
+            crate::observer::pod_event_counters().record_relay_event();
             return Ok(Value::Null);
         }
-        serde_json::from_str(&text).map_err(|e| RelayError::Http(e.to_string()))
+        let parsed = serde_json::from_str(&text).map_err(|e| RelayError::Http(e.to_string()))?;
+        crate::observer::pod_event_counters().record_relay_event();
+        Ok(parsed)
     }
 }
 
@@ -1293,6 +1296,9 @@ struct BgState {
     /// connection. Like `req_sent_this_conn`, kept across unsubscribe and
     /// cleared only on connection close.
     superseded_this_conn: HashSet<String>,
+    /// Optional per-instance counter override for isolated unit tests; defaults
+    /// to the process-wide `pod_event_counters()`.
+    pod_counters: Option<std::sync::Arc<crate::observer::PodEventCounters>>,
 }
 
 impl BgState {
@@ -1325,6 +1331,14 @@ impl BgState {
             last_close_code: None,
             req_sent_this_conn: HashSet::new(),
             superseded_this_conn: HashSet::new(),
+            pod_counters: None,
+        }
+    }
+
+    fn pod_counters(&self) -> &crate::observer::PodEventCounters {
+        match self.pod_counters.as_deref() {
+            Some(c) => c,
+            None => crate::observer::pod_event_counters(),
         }
     }
 
@@ -1495,6 +1509,7 @@ impl BgState {
         if self.gated_observer_pending.len() >= GATED_OBSERVER_QUEUE_CAP {
             self.gated_observer_pending.pop_front();
             self.gated_observer_dropped += 1;
+            self.pod_counters().record_observer_frame_dropped();
             warn!(
                 dropped_total = self.gated_observer_dropped,
                 "gated observer queue full — dropped oldest frame"
@@ -1533,6 +1548,7 @@ impl BgState {
             if self.gated_observer_pending.len() >= GATED_OBSERVER_QUEUE_CAP {
                 self.gated_observer_pending.pop_front();
                 self.gated_observer_dropped += 1;
+                self.pod_counters().record_observer_frame_dropped();
                 warn!(
                     dropped_total = self.gated_observer_dropped,
                     "gated observer queue full — dropped oldest parked frame for refused retry"
@@ -1547,6 +1563,7 @@ impl BgState {
         while self.gated_observer_pending.len() > GATED_OBSERVER_QUEUE_CAP {
             self.gated_observer_pending.pop_front();
             self.gated_observer_dropped += 1;
+            self.pod_counters().record_observer_frame_dropped();
         }
     }
 
@@ -1554,6 +1571,7 @@ impl BgState {
         if self.observer_in_flight.len() >= GATED_OBSERVER_QUEUE_CAP {
             self.observer_in_flight.pop_front();
             self.gated_observer_dropped += 1;
+            self.pod_counters().record_observer_frame_dropped();
             warn!(
                 dropped_total = self.gated_observer_dropped,
                 "observer acknowledgment window full — dropped oldest frame"
@@ -1811,7 +1829,7 @@ async fn execute_connected_command(
         RelayCommand::PublishOffline { event, ack } => {
             if !ack.is_closed()
                 && state.check_rate_gate().is_none()
-                && send_publish_event_frame(ws, &event).await
+                && send_publish_event_frame(ws, &event, state.pod_counters()).await
             {
                 state.offline_ack = Some((event.id.to_hex(), ack));
             }
@@ -1850,7 +1868,7 @@ async fn execute_connected_command(
             // next ping or read will detect the dead socket. A failed observer
             // frame is parked so the post-reconnect drain redelivers it.
             let is_observer = event.kind.as_u16() as u32 == KIND_AGENT_OBSERVER_FRAME;
-            if send_publish_event_frame(ws, &event).await {
+            if send_publish_event_frame(ws, &event, state.pod_counters()).await {
                 if is_observer {
                     state.track_observer_in_flight(event);
                 }
@@ -2947,7 +2965,11 @@ async fn resubscribe_after_reconnect(
 ///
 /// Best-effort at the socket level: a failure is logged but does not trigger
 /// reconnect — the next ping or read will detect the dead socket.
-async fn send_publish_event_frame(ws: &mut WsStream, event: &Event) -> bool {
+async fn send_publish_event_frame(
+    ws: &mut WsStream,
+    event: &Event,
+    counters: &crate::observer::PodEventCounters,
+) -> bool {
     let msg = json!(["EVENT", event]);
     if let Ok(text) = serde_json::to_string(&msg) {
         if let Err(e) = ws_send_timeout(ws, Message::Text(text.into()), WS_SEND_TIMEOUT_SECS).await
@@ -2955,6 +2977,11 @@ async fn send_publish_event_frame(ws: &mut WsStream, event: &Event) -> bool {
             warn!("failed to publish event: {e}");
             return false;
         }
+    }
+    if event.kind.as_u16() as u32 == KIND_AGENT_OBSERVER_FRAME {
+        counters.record_observer_frame_sent();
+    } else {
+        counters.record_relay_event();
     }
     true
 }
@@ -2978,7 +3005,7 @@ async fn drain_gated_observer_pending(
         let Some(event) = state.gated_observer_pending.pop_front() else {
             break;
         };
-        if !send_publish_event_frame(ws, &event).await {
+        if !send_publish_event_frame(ws, &event, state.pod_counters()).await {
             // Socket may be dead — re-park at the front so the frame survives
             // reconnect (the post-reconnect drain will retry it in order).
             state.gated_observer_pending.push_front(event);
@@ -7496,5 +7523,24 @@ mod tests {
             !state.channel_dropped_since.contains_key(&channel_id),
             "channel_dropped_since must be cleared on successful drain"
         );
+    }
+
+    #[test]
+    fn gated_observer_overflow_increments_pod_counters_dropped() {
+        let counters = std::sync::Arc::new(crate::observer::PodEventCounters::new());
+        let mut state = BgState::new();
+        state.pod_counters = Some(std::sync::Arc::clone(&counters));
+        let keys = Keys::generate();
+        for i in 0..(GATED_OBSERVER_QUEUE_CAP + 3) {
+            let ev = nostr::EventBuilder::new(
+                Kind::Custom(KIND_AGENT_OBSERVER_FRAME as u16),
+                format!("frame-{i}"),
+            )
+            .sign_with_keys(&keys)
+            .unwrap();
+            state.park_gated_observer_frame(Box::new(ev));
+        }
+        assert_eq!(state.gated_observer_dropped, 3);
+        assert_eq!(counters.observer_frames_dropped(), 3);
     }
 }

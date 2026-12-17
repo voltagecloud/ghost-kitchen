@@ -810,6 +810,11 @@ async fn handle_event_operation(
                 | IngestError::CanvasConflict(m) => (m, "auth"),
             };
             reject(reason);
+            if kind_u32 == KIND_AGENT_OBSERVER_FRAME {
+                crate::metrics::record_agent_observer_frame(
+                    crate::metrics::AgentObserverOutcome::Rejected,
+                );
+            }
             conn.send(RelayMessage::ok(&event_id_hex, false, &message));
             return;
         }
@@ -818,6 +823,9 @@ async fn handle_event_operation(
     if kind_u32 == KIND_AGENT_OBSERVER_FRAME {
         if !scopes.is_empty() && !scopes.contains(&buzz_auth::Scope::MessagesWrite) {
             reject("scope");
+            crate::metrics::record_agent_observer_frame(
+                crate::metrics::AgentObserverOutcome::Rejected,
+            );
             conn.send(RelayMessage::ok(
                 &event_id_hex,
                 false,
@@ -842,6 +850,9 @@ async fn handle_event_operation(
                 // an FI assertion is present. Gate is off_mode when no assertion
                 // exists, so SessionExpired here always implies an active FI session.
                 // [FI-TRACE-DENIAL-ORACLE, NIP-FI §authorization_denied]
+                crate::metrics::record_agent_observer_frame(
+                    crate::metrics::AgentObserverOutcome::Rejected,
+                );
                 conn.send(RelayMessage::ok(
                     &event_id_hex,
                     false,
@@ -1058,6 +1069,7 @@ async fn handle_ephemeral_event(
     conn: Arc<ConnectionState>,
     state: Arc<AppState>,
 ) -> Result<(), IngestError> {
+    let kind_u32 = event_kind_u32(&event);
     let event_clone = event.clone();
     let event_id = event.id.to_hex();
     let verify_result = tokio::task::spawn_blocking(move || verify_event(&event_clone)).await;
@@ -1071,7 +1083,7 @@ async fn handle_ephemeral_event(
     // Scoped job events (kind 24211) publish only under an owner-signed scope
     // grant: signer, recipient, claim tags and wall-clock expiry are checked
     // here, before any fan-out, and no tag may route the event into a channel.
-    if event_kind_u32(&event) == buzz_core::kind::KIND_SCOPED_JOB_EVENT {
+    if kind_u32 == buzz_core::kind::KIND_SCOPED_JOB_EVENT {
         let now = nostr::Timestamp::now().as_secs();
         buzz_sdk::job_events::validate_event(&event, now)
             .map_err(|e| IngestError::Rejected(e.to_string()))?;
@@ -1176,6 +1188,10 @@ async fn handle_ephemeral_event(
         // author-only-kind gate.
         let stored_event = StoredEvent::new(event.clone(), None);
         fan_out_event_to_local_subscribers(&state, conn.tenant.community(), &stored_event).await;
+    }
+
+    if kind_u32 == buzz_core::kind::KIND_SCOPED_JOB_EVENT {
+        crate::metrics::record_agent_scoped_job_event();
     }
 
     Ok(())
@@ -1415,6 +1431,9 @@ async fn handle_agent_observer_event(
     match verify_result {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
+            crate::metrics::record_agent_observer_frame(
+                crate::metrics::AgentObserverOutcome::Rejected,
+            );
             conn.send(RelayMessage::ok(
                 event_id_hex,
                 false,
@@ -1423,6 +1442,9 @@ async fn handle_agent_observer_event(
             return;
         }
         Err(_) => {
+            crate::metrics::record_agent_observer_frame(
+                crate::metrics::AgentObserverOutcome::Rejected,
+            );
             conn.send(RelayMessage::ok(
                 event_id_hex,
                 false,
@@ -1436,6 +1458,7 @@ async fn handle_agent_observer_event(
     let now = chrono::Utc::now().timestamp();
     let event_ts = event.created_at.as_secs() as i64;
     if (event_ts - now).unsigned_abs() > 300 {
+        crate::metrics::record_agent_observer_frame(crate::metrics::AgentObserverOutcome::Rejected);
         conn.send(RelayMessage::ok(
             event_id_hex,
             false,
@@ -1453,6 +1476,9 @@ async fn handle_agent_observer_event(
         }
         Err(message) => {
             reject("invalid");
+            crate::metrics::record_agent_observer_frame(
+                crate::metrics::AgentObserverOutcome::Rejected,
+            );
             conn.send(RelayMessage::ok(event_id_hex, false, &message));
             return;
         }
@@ -1492,6 +1518,9 @@ async fn handle_agent_observer_event(
                     }
                     Err(e) => {
                         warn!(conn_id = %conn_id, event_id = %event_id_hex, "agent observer owner check failed: {e}");
+                        crate::metrics::record_agent_observer_frame(
+                            crate::metrics::AgentObserverOutcome::Rejected,
+                        );
                         conn.send(RelayMessage::ok(
                             event_id_hex,
                             false,
@@ -1518,6 +1547,9 @@ async fn handle_agent_observer_event(
             Ok(authorized) => authorized,
             Err(e) => {
                 warn!(conn_id = %conn_id, event_id = %event_id_hex, "agent observer gateway check failed: {e}");
+                crate::metrics::record_agent_observer_frame(
+                    crate::metrics::AgentObserverOutcome::Rejected,
+                );
                 conn.send(RelayMessage::ok(
                     event_id_hex,
                     false,
@@ -1528,6 +1560,7 @@ async fn handle_agent_observer_event(
         };
     if !is_authorized {
         reject("auth");
+        crate::metrics::record_agent_observer_frame(crate::metrics::AgentObserverOutcome::Rejected);
         conn.send(RelayMessage::ok(
             event_id_hex,
             false,
@@ -1542,6 +1575,9 @@ async fn handle_agent_observer_event(
     if matches!(route.direction, AgentObserverDirection::Telemetry) {
         let agent_key: [u8; 32] = agent_bytes.as_slice().try_into().unwrap_or([0u8; 32]);
         if observer_frame_rate_limited(&state, conn.tenant.community(), agent_key) {
+            crate::metrics::record_agent_observer_frame(
+                crate::metrics::AgentObserverOutcome::RateLimited,
+            );
             conn.send(RelayMessage::ok(
                 event_id_hex,
                 false,
@@ -1573,6 +1609,7 @@ async fn handle_agent_observer_event(
     );
     fan_out_event_to_local_subscribers(&state, conn.tenant.community(), &stored_event).await;
 
+    crate::metrics::record_agent_observer_frame(crate::metrics::AgentObserverOutcome::Accepted);
     conn.send(RelayMessage::ok(event_id_hex, true, ""));
 }
 
@@ -2054,6 +2091,203 @@ mod tests {
             frame[3],
             "restricted: observer frame is not authorized for this agent owner"
         );
+    }
+
+    #[test]
+    fn agent_observer_and_scoped_job_handlers_increment_bounded_metrics() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        metrics::with_local_recorder(&recorder, || {
+            crate::metrics::describe_agent_telemetry_metrics();
+            rt.block_on(async {
+                let state = fanout_access::test_state().await;
+                let agent = Keys::generate();
+                let owner = Keys::generate();
+                let community = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
+
+                let (send_tx, mut send_rx) = mpsc::channel(16);
+                let (ctrl_tx, _ctrl_rx) = mpsc::channel(1);
+                let (terminal_ctrl_tx, _terminal_ctrl_rx) = mpsc::channel(1);
+                let conn = Arc::new(crate::connection::ConnectionState {
+                    refusal_budget: Default::default(),
+                    conn_id: Uuid::new_v4(),
+                    tenant: buzz_core::TenantContext::resolved(community, "metrics.example"),
+                    remote_addr: "127.0.0.1:1234".parse().expect("socket addr"),
+                    auth_state: std::sync::Mutex::new(crate::connection::AuthState::Authenticated(
+                        buzz_auth::AuthContext {
+                            pubkey: agent.public_key(),
+                            scopes: vec![],
+                            channel_ids: None,
+                            auth_method: buzz_auth::AuthMethod::Nip42,
+                            agent_owner_pubkey: Some(owner.public_key()),
+                        },
+                    )),
+                    subscriptions: Arc::new(Mutex::new(HashMap::new())),
+                    send_tx,
+                    ctrl_tx,
+                    terminal_ctrl_tx,
+                    cancel: CancellationToken::new(),
+                    backpressure_count: Arc::new(AtomicU8::new(0)),
+                    grace_limit: 3,
+                    nip_fi_assertion: None,
+                    session_deadline: None,
+                    nip_fi_gate: crate::nip_fi_gate::SessionAdmissionGate::off_mode(
+                        CancellationToken::new(),
+                    ),
+                    community_control: crate::state::CommunityConnectionControl::new(
+                        CancellationToken::new(),
+                    ),
+                });
+
+                let make_observer_event = |content: String| {
+                    EventBuilder::new(Kind::Custom(KIND_AGENT_OBSERVER_FRAME as u16), content)
+                        .tags([
+                            Tag::parse(["p", &owner.public_key().to_hex()]).expect("p tag"),
+                            Tag::parse([OBSERVER_AGENT_TAG, &agent.public_key().to_hex()])
+                                .expect("agent tag"),
+                            Tag::parse([OBSERVER_FRAME_TAG, OBSERVER_FRAME_TELEMETRY])
+                                .expect("frame tag"),
+                        ])
+                        .sign_with_keys(&agent)
+                        .expect("sign observer event")
+                };
+
+                // 1. Accepted telemetry frame.
+                let encrypted = encrypt_observer_payload(
+                    &agent,
+                    &owner.public_key(),
+                    &serde_json::json!({"type": "acp_read"}),
+                )
+                .expect("encrypt observer payload");
+                let ok_event = make_observer_event(encrypted.clone());
+                super::handle_agent_observer_event(
+                    ok_event.clone(),
+                    conn.conn_id,
+                    &ok_event.id.to_hex(),
+                    Arc::clone(&conn),
+                    Arc::clone(&state),
+                )
+                .await;
+                let _ = send_rx.try_recv().expect("accepted OK");
+
+                // 2. Rejected telemetry frame (plaintext).
+                let bad_event = make_observer_event("plaintext-not-nip44".into());
+                super::handle_agent_observer_event(
+                    bad_event.clone(),
+                    conn.conn_id,
+                    &bad_event.id.to_hex(),
+                    Arc::clone(&conn),
+                    Arc::clone(&state),
+                )
+                .await;
+                let _ = send_rx.try_recv().expect("rejected OK");
+
+                // 3. Rate-limited telemetry frame (exhaust remaining 99 of 100/sec budget).
+                let agent_key = agent.public_key().to_bytes();
+                for _ in 0..99 {
+                    assert!(!super::observer_frame_rate_limited(
+                        &state, community, agent_key
+                    ));
+                }
+                let rl_event = make_observer_event(encrypted);
+                super::handle_agent_observer_event(
+                    rl_event.clone(),
+                    conn.conn_id,
+                    &rl_event.id.to_hex(),
+                    Arc::clone(&conn),
+                    Arc::clone(&state),
+                )
+                .await;
+                let _ = send_rx.try_recv().expect("rate_limited OK");
+
+                // 4. Scoped job event (kind:24211): valid increments, expired does not.
+                use buzz_sdk::job_events::{
+                    build_message, Body, RunnerOutcome, RunnerResult, ScopeGrant,
+                };
+                let now = nostr::Timestamp::now().as_secs();
+                let ids = ("kitchen-1", "run-1", "sess-1", "attempt-1");
+                let valid_grant =
+                    ScopeGrant::sign(&owner, &agent.public_key(), ids, &["proj-a"], now + 600)
+                        .expect("issue grant");
+                let body = Body::RunnerResult(RunnerResult {
+                    runner: "cargo".into(),
+                    outcome: RunnerOutcome::Passed,
+                    duration_ms: 12,
+                });
+                let job_event = build_message(
+                    &agent,
+                    &valid_grant,
+                    "proj-a",
+                    0,
+                    body.clone(),
+                    nostr::Timestamp::from(now),
+                )
+                .expect("build job event");
+                super::handle_ephemeral_event(
+                    job_event,
+                    conn.conn_id,
+                    agent.public_key().to_bytes().to_vec(),
+                    agent.public_key(),
+                    Arc::clone(&conn),
+                    Arc::clone(&state),
+                )
+                .await
+                .expect("valid job event accepted");
+
+                let expired_grant = ScopeGrant::sign(
+                    &owner,
+                    &agent.public_key(),
+                    ids,
+                    &["proj-a"],
+                    now.saturating_sub(2),
+                )
+                .expect("issue expired grant");
+                let expired_job = build_message(
+                    &agent,
+                    &expired_grant,
+                    "proj-a",
+                    1,
+                    body,
+                    nostr::Timestamp::from(now.saturating_sub(10)),
+                )
+                .expect("build expired job event");
+                assert!(super::handle_ephemeral_event(
+                    expired_job,
+                    conn.conn_id,
+                    agent.public_key().to_bytes().to_vec(),
+                    agent.public_key(),
+                    Arc::clone(&conn),
+                    Arc::clone(&state),
+                )
+                .await
+                .is_err());
+            });
+        });
+
+        let scrape = handle.render();
+        assert!(
+            scrape.contains("buzz_agent_observer_frames_total{outcome=\"accepted\"} 1"),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_agent_observer_frames_total{outcome=\"rejected\"} 1"),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_agent_observer_frames_total{outcome=\"rate_limited\"} 1"),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_agent_scoped_job_events_total 1"),
+            "{scrape}"
+        );
+        assert!(!scrape.contains("pod_name="), "{scrape}");
+        assert!(!scrape.contains("agent_pubkey="), "{scrape}");
     }
 
     // PostgreSQL/Redis tests are discovered by the isolated postgres-ci lane.

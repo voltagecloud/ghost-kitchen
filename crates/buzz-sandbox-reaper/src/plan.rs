@@ -13,11 +13,13 @@ use buzz_backend_kubernetes::lifecycle::{
 };
 use chrono::{DateTime, Duration, Utc};
 
+use crate::evidence::CheckpointObject;
+
 /// What is known about a session's checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Evidence {
-    /// Receipt and S3 listing agree on this key.
-    Verified(String),
+    /// Receipt and S3 listing agree on this object.
+    Verified(CheckpointObject),
     /// The session was launched without checkpoint-on-stop.
     Unconfigured,
     /// No receipt, or the receipt and S3 disagree.
@@ -27,32 +29,50 @@ pub enum Evidence {
     /// prefix. S3 lists this newest archive there. It is durable, so a
     /// Completed session records it at once instead of holding a workspace
     /// that only lives on the Pod's node.
-    Quarantined(String),
+    Quarantined(CheckpointObject),
     /// No verified receipt (none observed, or a failed final save), but S3
     /// lists this newest object in the session's own prefix. Not attested
     /// by the harness and possibly an older turn checkpoint, so a Completed
     /// session still holds before recording it.
-    Listed(String),
-    /// Missing, but the session was recovered from this (still present) key,
+    Listed(CheckpointObject),
+    /// Missing, but the session was recovered from this (still present) object,
     /// which the tombstone carries forward.
-    Inherited(String),
+    Inherited(CheckpointObject),
     /// S3 could not be asked; decide on a later pass.
     Unavailable,
 }
 
 impl Evidence {
-    /// Tombstone `checkpoint` and `checkpoint-source` annotation values;
-    /// `None` while undecidable. Only a key has a source.
-    fn annotation(&self) -> Option<(String, Option<&'static str>)> {
+    /// Tombstone `checkpoint`, `checkpoint-source`, and `checkpoint-bytes`
+    /// values; `None` while undecidable. Only a key has a source and size.
+    fn annotation(&self) -> Option<(String, Option<&'static str>, Option<u64>)> {
         match self {
-            Self::Verified(key) => Some((key.clone(), Some(CHECKPOINT_SOURCE_RECEIPT))),
-            Self::Quarantined(key) => Some((key.clone(), Some(CHECKPOINT_SOURCE_QUARANTINE))),
-            Self::Listed(key) => Some((key.clone(), Some(CHECKPOINT_SOURCE_LISTED))),
-            Self::Inherited(key) => Some((key.clone(), Some(CHECKPOINT_SOURCE_INHERITED))),
-            Self::Unconfigured => Some((CHECKPOINT_UNCONFIGURED.into(), None)),
-            Self::Missing => Some((CHECKPOINT_MISSING.into(), None)),
+            Self::Verified(obj) => {
+                Some((obj.key.clone(), Some(CHECKPOINT_SOURCE_RECEIPT), obj.bytes))
+            }
+            Self::Quarantined(obj) => Some((
+                obj.key.clone(),
+                Some(CHECKPOINT_SOURCE_QUARANTINE),
+                obj.bytes,
+            )),
+            Self::Listed(obj) => Some((obj.key.clone(), Some(CHECKPOINT_SOURCE_LISTED), obj.bytes)),
+            Self::Inherited(obj) => Some((
+                obj.key.clone(),
+                Some(CHECKPOINT_SOURCE_INHERITED),
+                obj.bytes,
+            )),
+            Self::Unconfigured => Some((CHECKPOINT_UNCONFIGURED.into(), None, None)),
+            Self::Missing => Some((CHECKPOINT_MISSING.into(), None, None)),
             Self::Unavailable => None,
         }
+    }
+
+    /// Whether this evidence confirms a durable checkpoint object in S3.
+    pub fn has_confirmed_checkpoint(&self) -> bool {
+        matches!(
+            self,
+            Self::Verified(_) | Self::Quarantined(_) | Self::Listed(_) | Self::Inherited(_)
+        )
     }
 }
 
@@ -72,6 +92,8 @@ pub enum Action {
         checkpoint: String,
         /// `checkpoint-source`, set only when `checkpoint` is a key.
         source: Option<&'static str>,
+        /// Confirmed archive size in bytes from S3 `ListObjectsV2`, when known.
+        checkpoint_bytes: Option<u64>,
     },
     /// Delete an Ended tombstone past retention (uid + resourceVersion
     /// preconditions).
@@ -80,10 +102,11 @@ pub enum Action {
 
 fn tombstone(reason: EndedReason, evidence: &Evidence) -> Action {
     match evidence.annotation() {
-        Some((checkpoint, source)) => Action::Tombstone {
+        Some((checkpoint, source, checkpoint_bytes)) => Action::Tombstone {
             reason,
             checkpoint,
             source,
+            checkpoint_bytes,
         },
         None => Action::None,
     }
@@ -160,7 +183,7 @@ mod tests {
     }
 
     fn key() -> Evidence {
-        Evidence::Verified("dev/g/x.tar.gz".into())
+        Evidence::Verified(CheckpointObject::new("dev/g/x.tar.gz", Some(2048)))
     }
 
     #[test]
@@ -190,6 +213,7 @@ mod tests {
                     reason,
                     checkpoint: CHECKPOINT_MISSING.into(),
                     source: None,
+                    checkpoint_bytes: None,
                 },
                 "{state:?}"
             );
@@ -199,6 +223,7 @@ mod tests {
                     reason,
                     checkpoint: "dev/g/x.tar.gz".into(),
                     source: Some(CHECKPOINT_SOURCE_RECEIPT),
+                    checkpoint_bytes: Some(2048),
                 }
             );
             assert_eq!(
@@ -220,6 +245,7 @@ mod tests {
                 reason: EndedReason::Completed,
                 checkpoint: "dev/g/x.tar.gz".into(),
                 source: Some(CHECKPOINT_SOURCE_RECEIPT),
+                checkpoint_bytes: Some(2048),
             }
         );
         // A failed final save that left a quarantine archive does not hold:
@@ -228,7 +254,10 @@ mod tests {
         assert_eq!(
             plan(
                 &completed,
-                &Evidence::Quarantined("dev/g/quarantine/x.tar.gz".into()),
+                &Evidence::Quarantined(CheckpointObject::new(
+                    "dev/g/quarantine/x.tar.gz",
+                    Some(8192)
+                )),
                 t(1),
                 t(1)
             ),
@@ -236,6 +265,7 @@ mod tests {
                 reason: EndedReason::Completed,
                 checkpoint: "dev/g/quarantine/x.tar.gz".into(),
                 source: Some(CHECKPOINT_SOURCE_QUARANTINE),
+                checkpoint_bytes: Some(8192),
             }
         );
         assert_eq!(
@@ -244,6 +274,7 @@ mod tests {
                 reason: EndedReason::Completed,
                 checkpoint: CHECKPOINT_UNCONFIGURED.into(),
                 source: None,
+                checkpoint_bytes: None,
             }
         );
         assert_eq!(
@@ -278,6 +309,7 @@ mod tests {
                     reason: EndedReason::Completed,
                     checkpoint: CHECKPOINT_MISSING.into(),
                     source: None,
+                    checkpoint_bytes: None,
                 }
             );
         }
@@ -295,11 +327,11 @@ mod tests {
         let until = t(MISSING_CHECKPOINT_HOLD_SECS);
         for (evidence, source) in [
             (
-                Evidence::Inherited("dev/g/x.tar.gz".into()),
+                Evidence::Inherited(CheckpointObject::new("dev/g/x.tar.gz", Some(4096))),
                 CHECKPOINT_SOURCE_INHERITED,
             ),
             (
-                Evidence::Listed("dev/g/x.tar.gz".into()),
+                Evidence::Listed(CheckpointObject::new("dev/g/x.tar.gz", Some(4096))),
                 CHECKPOINT_SOURCE_LISTED,
             ),
         ] {
@@ -313,6 +345,7 @@ mod tests {
                     reason: EndedReason::Completed,
                     checkpoint: "dev/g/x.tar.gz".into(),
                     source: Some(source),
+                    checkpoint_bytes: Some(4096),
                 }
             );
             assert_eq!(
@@ -321,6 +354,7 @@ mod tests {
                     reason: EndedReason::Lost,
                     checkpoint: "dev/g/x.tar.gz".into(),
                     source: Some(source),
+                    checkpoint_bytes: Some(4096),
                 }
             );
         }
@@ -377,11 +411,15 @@ mod tests {
     }
 
     fn any_evidence() -> impl Strategy<Value = Evidence> {
+        let obj = || {
+            ("[a-z]{1,8}", proptest::option::of(0u64..1_000_000))
+                .prop_map(|(key, bytes)| CheckpointObject { key, bytes })
+        };
         prop_oneof![
-            "[a-z]{1,8}".prop_map(Evidence::Verified),
-            "[a-z]{1,8}".prop_map(Evidence::Quarantined),
-            "[a-z]{1,8}".prop_map(Evidence::Inherited),
-            "[a-z]{1,8}".prop_map(Evidence::Listed),
+            obj().prop_map(Evidence::Verified),
+            obj().prop_map(Evidence::Quarantined),
+            obj().prop_map(Evidence::Inherited),
+            obj().prop_map(Evidence::Listed),
             Just(Evidence::Unconfigured),
             Just(Evidence::Missing),
             Just(Evidence::Unavailable),
