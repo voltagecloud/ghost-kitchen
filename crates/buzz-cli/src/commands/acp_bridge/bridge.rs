@@ -1177,7 +1177,7 @@ impl<R: BridgeRelay> Bridge<R> {
     // ---- background results --------------------------------------------
 
     /// Record that the relay holds `thread`, the session's root, and report
-    /// its link to the client once: during the running turn, or on its own
+    /// its link once per root or literal /fresh reply, during the turn or
     /// when the confirmation arrives after the prompt ended. Evidence is the
     /// relay accepting the root or a reply in its thread (it refuses a reply
     /// whose thread does not exist), or echoing one of them back. A root
@@ -1370,6 +1370,21 @@ impl<R: BridgeRelay> Bridge<R> {
                         .resolve()
                         .map(|(thread, _)| thread)
                 };
+                // In a healthy thread, /fresh is literal reply text. Give
+                // Paseo the signed route while that reply is still running.
+                // A recovery that creates a root still needs confirmation.
+                let literal_fresh = !is_root
+                    && state.pending.as_ref().is_some_and(|pending| {
+                        pending.replay.as_ref().is_some_and(|input| {
+                            matches!(parse_recovery(&input.text), Some((Recovery::NewThread, _)))
+                        })
+                    });
+                if literal_fresh {
+                    // The previous link can be outside Paseo's history window.
+                    // Re-emit it once on relay confirmation during this turn,
+                    // without treating the signature itself as confirmation.
+                    state.linked_root = None;
+                }
                 if let Some(pending) = state.pending.as_mut() {
                     if let Some(mut replay) = pending.replay.take() {
                         replay.media = prepared.media;
@@ -1388,9 +1403,11 @@ impl<R: BridgeRelay> Bridge<R> {
                 // the acknowledgement and the final link. Signing proves no delivery,
                 // so this reserved marker must not look like a confirmed thread link.
                 let channel = state.channel;
-                if let (Some(_), Some(channel), Some(root)) =
-                    (self.scope.agent, channel, thread.as_deref())
-                {
+                if let (true, Some(channel), Some(root)) = (
+                    self.scope.agent.is_some() || literal_fresh,
+                    channel,
+                    thread.as_deref(),
+                ) {
                     let marker = json!({
                         "sessionUpdate": "tool_call",
                         "toolCallId": format!("{}signed:{channel}:{root}:{event_id}", frames::THREAD_CALL_PREFIX),

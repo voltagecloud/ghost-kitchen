@@ -294,7 +294,20 @@ try {
     assert.equal(state.agentId, id);
     assert.deepEqual(await timeline(), history);
     await inbox(state, client);
+    const navigate = () => client.invokePluginRpc("buzz-channels", "thread.open",
+      { channel: state.channel, root: state.root, worker: true });
+    for (const result of await Promise.all([navigate(), navigate()])) {
+      assert.deepEqual(result, { agentId: id, imported: false });
+    }
+    assert.doesNotMatch(await readFile(path.join(work, "buzz-calls.log"), "utf8"), /acp-prompt|root-prompt/);
+    assert.deepEqual(await timeline(), history);
+    const replay = await client.fetchAgentTimeline(state.agentId);
+    assert.equal(replay.agent.lastUserMessageAt, null, "replay has no local prompt");
+    assert.ok(replay.entries.every((entry) => !entry.turnId), "imported history has no local turn");
     const rows = await prompt(state, client, timeline);
+    const live = await client.fetchAgentTimeline(state.agentId);
+    assert.ok(live.agent.lastUserMessageAt, "a submitted prompt marks the session");
+    assert.ok(live.entries.find((entry) => entry.item.text === "Synthetic question")?.turnId);
     assert.deepEqual(rows.slice(0, history.length), history);
     assert.deepEqual(rows.slice(history.length).map((row) => row.type), ["user_message", "plugin"]);
   });

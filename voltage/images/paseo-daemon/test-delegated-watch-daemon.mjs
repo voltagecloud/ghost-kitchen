@@ -167,7 +167,8 @@ try {
   await until("the question notice in the parent", async () => (await notices(parent, child)).length === 1, 120_000);
   let seen = await notices(parent, child);
   assert.match(seen[0], /: Waiting on an answer\nTask: Fix the flaky test\n/);
-  assert.ok(seen[0].includes(`Thread: buzz://message?channel=${CHANNEL}&id=${question.id}`));
+  assert.match(seen[0], /Open worker chat/);
+  assert.doesNotMatch(seen[0], /buzz:\/\//);
   await until("the idle parent to wake on it", async () => (await parentPrompts()).some((line) => line.includes("Which base branch")));
   console.log("ok: question delivered to the parent's timeline and woke it");
 
@@ -277,11 +278,14 @@ try {
   await setThread();
   await until("confirmed abandoned startup", async () => (await notices(parent, child)).length === 6);
   const failure = (await notices(parent, child))[5];
-  assert.ok(failure.includes(BLOCKED_ID) && failure.includes("Ended (confirmed)") && failure.includes("retry in a new thread"));
+  assert.ok(failure.includes("show_worker_chat") && failure.includes("Ended (confirmed)") && failure.includes("retry in a new thread"));
   await stopDaemon();
   await startDaemon();
   await sleep(6000);
   assert.equal((await notices(parent, child)).length, 6);
+  assert.match(failure, /Check for later pickup or reassignment first/);
+  const prompts = await readFile(path.join(fixtures, "worker-prompts.jsonl"), "utf8");
+  assert.equal(prompts.split("\n").filter(line => line.includes("NOSLOT")).length, 1, "the failed prompt is never resent");
   console.log("ok: confirmed startup failure reaches its parent once across restart");
 } finally {
   if (daemon) await stopDaemon().catch(() => {});

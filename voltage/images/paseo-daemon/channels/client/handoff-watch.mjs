@@ -1,9 +1,9 @@
-import { summarizeHandoff } from "../shared/handoffs.mjs";
+import { latestThread, summarizeHandoff } from "../shared/handoffs.mjs";
 
 export const MAX_LIVE_CARDS = 16;
 export const REFRESH_DELAY_MS = 1200;
 const PAGE = 40;
-const OLDER_PAGES = 2;
+const OLDER_PAGES = 9; // 400 rows including the tail, matching liveBinding.
 
 export const UNAVAILABLE = "This delegated session is unavailable.";
 export const REFRESH_FAILED = "Could not refresh the delegated session.";
@@ -14,7 +14,7 @@ const liveSlots = { used: 0, max: MAX_LIVE_CARDS };
 
 /**
  * Keep one handoff card current: read the child's latest timeline rows after
- * each change, once per epoch also the older rows a long turn pushed out, and
+ * each change, once per turn also the older rows a long turn pushed out, and
  * report `{ progress, epoch, error }` through `onState`. A failed read keeps
  * what was verified for the current epoch and is retried by the next change.
  * `options.seed`, a state this watch reported for the same child and parent,
@@ -31,7 +31,7 @@ export function watchHandoff(paseo, childId, parentId, onState, options = {}) {
   let timer;
   let progress = options.seed?.progress ?? null;
   let epoch = progress ? options.seed.epoch : undefined;
-  let backfilled;
+  let backfilled, backfilledTurn, through;
   let connected = false;
 
   const publish = (error) => {
@@ -56,22 +56,26 @@ export function watchHandoff(paseo, childId, parentId, onState, options = {}) {
         publish(REFRESH_FAILED);
         return;
       }
-      if (!page.agent || page.agent.labels?.["paseo.parent-agent-id"] !== parentId) {
+      if (page.agent?.id !== childId || page.agent.labels?.["paseo.parent-agent-id"] !== parentId) {
         progress = null;
         publish(UNAVAILABLE);
         return;
       }
       if (epoch !== page.epoch) {
         progress = null;
-        backfilled = undefined;
+        backfilled = through = undefined;
       }
       epoch = page.epoch;
       progress = summarizeHandoff(page.agent, page.entries, progress);
       publish(live());
-      // Read a bounded window of older rows once per epoch, and again while
+      // Read a bounded window of older rows once per turn, and again while
       // no thread link is known: a long turn or a burst of rows can push the
       // link or an earlier pull request out of the tail.
-      if (page.hasOlder && (backfilled !== epoch || !progress.thread)) {
+      const turn = page.agent.activeTurn?.turnId;
+      // An idle session can receive a delayed link between two snapshots.
+      // Backfill again when a burst pushed unseen rows out of the tail.
+      const gap = through === undefined || (page.entries[0]?.seqStart ?? Infinity) > through + 1;
+      if (page.hasOlder && (gap || backfilled !== epoch || backfilledTurn !== turn || !progress.thread)) {
         let cursor = page.startCursor;
         const olderRows = [];
         for (let n = 0; n < OLDER_PAGES && cursor; n++) {
@@ -84,9 +88,14 @@ export function watchHandoff(paseo, childId, parentId, onState, options = {}) {
           cursor = older.hasOlder ? older.startCursor : null;
         }
         backfilled = epoch;
-        progress = summarizeHandoff(page.agent, [...olderRows, ...page.entries], progress);
+        const rows = [...olderRows, ...page.entries];
+        // The first refresh can precede the new bridge link. If it then
+        // arrives in a burst, the next tail alone can miss it.
+        backfilledTurn = turn && latestThread(rows.filter((row) => row.turnId === turn)) ? turn : turn ? null : undefined;
+        progress = summarizeHandoff(page.agent, rows, progress);
         publish(live());
       }
+      through = page.endCursor?.seq;
     } catch {
       publish(REFRESH_FAILED);
     } finally {

@@ -3,9 +3,12 @@ import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plu
 import { openExternalUrl, usePaseo } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
-import { Linking, Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { z } from "zod";
-import { HANDOFF_KIND, HANDOFF_VERSION, summarizeHandoff } from "../shared/handoffs.mjs";
+import { HANDOFF_KIND, HANDOFF_VERSION, THREAD_KEY, summarizeHandoff } from "../shared/handoffs.mjs";
+import { requestThread, type ThreadTarget } from "./open-thread";
+import { workerOpen, workerChat, WORKER_CHAT } from "../shared/contracts";
+import { routeOf } from "../shared/thread-view.mjs";
 import { watchHandoff } from "./handoff-watch.mjs";
 
 const handoff = z.object({
@@ -41,7 +44,36 @@ const fullTimestamp = new Intl.DateTimeFormat(undefined, { dateStyle: "long", ti
 const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const day = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
 
-function HandoffCard({ item, agentId, theme, useGoals }: PluginTimelineItemProps<Handoff> & { useGoals: UseGoals }) {
+function WorkerButton({ client, target, theme }: {
+  client: PluginClientContext; target: ThreadTarget; theme: PluginTimelineItemProps<Handoff>["theme"];
+}) {
+  const [failed, setFailed] = useState(false);
+  const { colors } = theme;
+  return (
+    <View>
+      <Pressable accessibilityRole="button" accessibilityLabel="Open worker chat"
+        onPress={() => {
+          setFailed(false);
+          try {
+            requestThread((input) => client.openScreen(input), target);
+          } catch {
+            setFailed(true);
+          }
+        }}
+        style={({ pressed }) => [styles.action, styles.primary, {
+          backgroundColor: colors.surface2, borderColor: colors.border, opacity: pressed ? 0.65 : 1,
+        }]}>
+        <Icon name="MessageSquare" size={15} color={colors.foreground} />
+        <Text style={[styles.actionText, { color: colors.foreground }]}>Open worker chat</Text>
+      </Pressable>
+      {failed ? <Text accessibilityRole="alert" style={{ color: colors.foregroundMuted }}>
+        Could not open this chat. Reconnect or update Paseo and try again.
+      </Text> : null}
+    </View>
+  );
+}
+
+function HandoffCard({ client, item, agentId, theme, useGoals }: PluginTimelineItemProps<Handoff> & { client: PluginClientContext; useGoals: UseGoals }) {
   const { childId, label, title } = item.data;
   const [expanded, setExpanded] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -59,13 +91,19 @@ function HandoffCard({ item, agentId, theme, useGoals }: PluginTimelineItemProps
   const statusColor = needsAnswer ? colors.statusWarning
     : status === "Finished" ? colors.statusSuccess : active ? colors.accent : colors.foregroundMuted;
   const taskTitle = progress?.title || title || label;
-  const thread = progress?.thread;
+  const route = routeOf({ [THREAD_KEY]: progress?.thread });
+  const child = async (current: boolean) => (await client.rpc(workerOpen, {
+    parentId: agentId, childId, ...(!current && route && { expected: route }),
+  })).agentId;
+  const target: ThreadTarget | null = progress && !progress.archived
+    ? { child, hasRoute: !!route, title: taskTitle, worker: true }
+    : route && { ...route, title: taskTitle, worker: true };
   const pulls = progress?.pulls ?? [];
   const detail = progress?.detail;
   const recent = progress?.activity ?? [];
   const activity = recent[0]?.text === detail ? recent.slice(1) : recent;
   const hasActivity = Boolean(detail) || activity.length > 0;
-  const showLinkError = failedLink && (failedLink === thread || pulls.includes(failedLink));
+  const showLinkError = failedLink && pulls.includes(failedLink);
   return (
     <View
       testID="buzz-handoff-card"
@@ -103,22 +141,9 @@ function HandoffCard({ item, agentId, theme, useGoals }: PluginTimelineItemProps
           </Pressable>
         </View>
       ) : null}
-      {thread || pulls.length > 0 || hasActivity ? (
+      {target || pulls.length > 0 || hasActivity ? (
         <View style={[styles.footer, { borderTopColor: colors.border }]}>
-          {thread ? (
-            <Pressable accessibilityRole="link" accessibilityLabel="Open Ghost Kitchen thread"
-              {...Platform.select({ web: { href: thread } })}
-              onPress={(event) => {
-                event.preventDefault();
-                void Linking.openURL(thread).catch(() => setFailedLink(thread));
-              }}
-              style={({ pressed }) => [styles.action, styles.primary, {
-                backgroundColor: colors.surface2, borderColor: colors.border, opacity: pressed ? 0.65 : 1,
-              }]}>
-              <View accessible={false}><Icon name="MessageSquare" size={15} color={colors.foreground} /></View>
-              <Text accessible={false} style={[styles.actionText, text]}>Open Ghost Kitchen thread</Text>
-            </Pressable>
-          ) : null}
+          {target ? <WorkerButton client={client} target={target} theme={theme} /> : null}
           {pulls.map((url: string) => {
             const [repository, number] = url.slice("https://github.com/".length).split("/pull/");
             const prLabel = `PR #${number} · ${repository}`;
@@ -152,7 +177,7 @@ function HandoffCard({ item, agentId, theme, useGoals }: PluginTimelineItemProps
       ) : null}
       {showLinkError ? (
         <Text style={[styles.secondary, muted]} selectable accessibilityLiveRegion="polite">
-          Could not open the {failedLink === thread ? "Ghost Kitchen thread" : "pull request"}. Copy its link: {failedLink}
+          Could not open the pull request. Copy its link: {failedLink}
         </Text>
       ) : null}
       {expanded && activity.length > 0 ? (
@@ -191,9 +216,19 @@ const styles = StyleSheet.create({
 
 export function contributeHandoffs(client: PluginClientContext, useGoals = useLinkedGoals) {
   if (typeof client.addTimelineRenderer !== "function") return () => {};
-  return client.addTimelineRenderer({
-    kind: HANDOFF_KIND, version: HANDOFF_VERSION, schema: handoff, Component: (props: PluginTimelineItemProps<Handoff>) => (
-      <HandoffCard key={JSON.stringify([props.agentId, props.item.data.childId])} {...props} useGoals={useGoals} />
+  const stopChat = client.addTimelineRenderer({
+    kind: WORKER_CHAT, version: 1, schema: workerChat,
+    Component: ({ item, theme }: PluginTimelineItemProps<z.infer<typeof workerChat>>) => (
+      <View style={[styles.card, { borderColor: theme.colors.border }]}>
+        <Text style={[styles.title, { color: theme.colors.foreground }]}>{item.data.title}</Text>
+        <WorkerButton client={client} theme={theme} target={{ ...item.data, worker: true }} />
+      </View>
     ),
   });
+  const stopCard = client.addTimelineRenderer({
+    kind: HANDOFF_KIND, version: HANDOFF_VERSION, schema: handoff, Component: (props: PluginTimelineItemProps<Handoff>) => (
+      <HandoffCard key={JSON.stringify([props.agentId, props.item.data.childId])} {...props} client={client} useGoals={useGoals} />
+    ),
+  });
+  return () => { stopCard(); stopChat(); };
 }
