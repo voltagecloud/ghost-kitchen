@@ -35,6 +35,45 @@ export function intakeConfig(env = process.env) {
   }
 }
 
+// Separate enrollment for the trusted personal host. Never fall back to a
+// fixture when a hosted configuration is malformed.
+export function hostedConfig(env = process.env, uid = process.geteuid?.()) {
+  if (uid !== 65532) return null;
+  if (env.BUZZ_LIFIC_HOSTED !== "1" || env.BUZZ_LIFIC_FIXTURE || env.BUZZ_LIFIC_INTAKE ||
+      env.BUZZ_LIFIC_REPOSITORY !== "voltagecloud/ghost-kitchen" || env.BUZZ_LIFIC_BRANCH !== "main" ||
+      !uuid.test(env.BUZZ_LIFIC_CHANNEL ?? "") || !hex.test(env.BUZZ_PASEO_OWNER ?? "") ||
+      !/^[A-Za-z0-9_-]{1,64}$/.test(env.BUZZ_LIFIC_CONTROLLER_OWNER ?? "") ||
+      env.BUZZ_LIFIC_KEY_FILE !== "/var/run/ghost-kitchen-lific/key") return null;
+  try {
+    const url = new URL(env.BUZZ_LIFIC_URL);
+    const project = Number(env.BUZZ_LIFIC_PROJECT_ID);
+    if (!positive(project) || String(project) !== env.BUZZ_LIFIC_PROJECT_ID ||
+        url.protocol !== "https:" || env.BUZZ_LIFIC_URL !== url.origin ||
+        !url.hostname.endsWith(".svc.cluster.local")) return null;
+    return { hosted: true, origin: url.origin, project, keyFile: env.BUZZ_LIFIC_KEY_FILE,
+      owner: env.BUZZ_PASEO_OWNER, channel: env.BUZZ_LIFIC_CHANNEL,
+      controllerOwner: env.BUZZ_LIFIC_CONTROLLER_OWNER, repository: env.BUZZ_LIFIC_REPOSITORY, branch: "main" };
+  } catch { return null; }
+}
+
+export function hostedReader(env = process.env, fetcher = fetch) {
+  const token = env.ORDER_UP_API_TOKEN?.trim();
+  if (env.ORDER_UP_SERVER_API !== "http://127.0.0.1:8741" || !token || !/^[!-~]{32,4096}$/.test(token)) return null;
+  return async (handoff, signal, root) => {
+    if (!hex.test(root ?? "") || !hex.test(handoff ?? "")) throw new Error("Invalid status request.");
+    const response = await fetcher("http://127.0.0.1:8741/api/v1/rpc", {
+      method: "POST", redirect: "error", signal,
+      headers: { "Content-Type": "application/json", "X-Order-Up-Local": "1", "X-Order-Up-Token": token },
+      body: JSON.stringify({ action: "lific_status", handoff, root }),
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error("Order Up status unavailable.");
+    }
+    return responseJson(response);
+  };
+}
+
 async function readKey(file) {
   let handle;
   try {
@@ -182,7 +221,7 @@ async function confirmTask(server, intake, config, input, signal) {
   }
 }
 
-export function createLificIntake({ config, signal, fetcher = fetch, key = readKey,
+export function createLificIntake({ config, signal, readRun, fetcher = fetch, key = readKey,
   journal = path.join(homedir(), ".paseo", "lific-receipts"),
   cli = (args, input, stop) => run("buzz", args, 30_000, stop, input),
   now = () => Math.floor(Date.now() / 1000) }) {
@@ -242,7 +281,7 @@ export function createLificIntake({ config, signal, fetcher = fetch, key = readK
       if (result.status === "rejected") throw result.reason;
       return result.value;
     });
-    if (!Array.isArray(info?.capabilities) || !info.capabilities.includes("idempotency-key") ||
+    if ((config.hosted && project?.identifier !== "BUZZ") || !Array.isArray(info?.capabilities) || !info.capabilities.includes("idempotency-key") ||
         info.web_auto_login !== false || project?.id !== config.project || project.is_public !== false ||
         !projectCode.test(project.identifier ?? "") || role?.is_admin !== false ||
         !["viewer", "maintainer", "lead"].includes(role.role)) {
@@ -310,8 +349,25 @@ export function createLificIntake({ config, signal, fetcher = fetch, key = readK
       url: `${config.origin}/#/${permission.project}/${collection}/${plan ? item.id : item.identifier}` };
   }
 
+  async function requireLink(issue, linkLine, stop) {
+    const linked = (value) => typeof value === "string" && value.split(/\r?\n/).includes(linkLine);
+    if (!linked(issue.description)) {
+      let found = false;
+      for (let offset = 0; offset < 2000;) {
+        const comments = await lific(`/api/issues/${issue.id}/comments?limit=100&order=desc&offset=${offset}`, stop);
+        if (!Array.isArray(comments) || !comments.length) break;
+        if (comments.some((comment) => linked(comment?.content))) { found = true; break; }
+        offset += comments.length;
+      }
+      if (!found) {
+        throw new Error("Link this issue to the thread before adding evidence.");
+      }
+    }
+  }
+
   async function apply(input, allowHandoff, stop, delivery, confirmed) {
     const { action, root } = input;
+    if (config?.hosted) throw new Error("Hosted tracker writes unavailable.");
     if (!allowHandoff && action === "bind-handoff") throw new Error("Binding needs verified Order Up delivery.");
     const { at, nonce } = validate(input, now());
     const permission = await access(input, stop);
@@ -328,6 +384,7 @@ export function createLificIntake({ config, signal, fetcher = fetch, key = readK
     const idempotency = createHash("sha256").update(JSON.stringify(input.request)).digest("hex");
     const post = async (endpoint, body) => {
       if (delivery && !await delivery.current(stop)) throw new Error("Order Up authorization expired.");
+      await delivery?.reserveUpdate?.();
       await reserveWrite(journal, idempotency, [
         config.owner, config.channel, root, config.origin, config.project, account.id, endpoint, body,
       ]);
@@ -363,19 +420,7 @@ export function createLificIntake({ config, signal, fetcher = fetch, key = readK
         throw new Error("Linked issue changed.");
       }
       if (action !== "link") {
-        const linked = (value) => typeof value === "string" && value.split(/\r?\n/).includes(linkLine);
-        if (!linked(issue.description)) {
-          let found = false;
-          for (let offset = 0; offset < 2000;) {
-            const comments = await lific(`/api/issues/${issue.id}/comments?limit=100&order=desc&offset=${offset}`, stop);
-            if (!Array.isArray(comments) || !comments.length) break;
-            if (comments.some((comment) => linked(comment?.content))) { found = true; break; }
-            offset += comments.length;
-          }
-          if (!found) {
-            throw new Error("Link this issue to the thread before adding evidence.");
-          }
-        }
+        await requireLink(issue, linkLine, stop);
       }
       if (action === "bind-handoff") {
         const proof = await relay(root, stop, ["--handoff", input.handoff]);
@@ -455,6 +500,105 @@ export function createLificIntake({ config, signal, fetcher = fetch, key = readK
       request: `${action}/${at}/${nonce}` }, true, stop, delivery);
   }
 
+  // Host only. Return an unsigned preview for the existing owner signing
+  // flow. Neither saving nor preparing a task reserves or queues a run.
+  async function prepareQueue({ channel, root, ref }, stop) {
+    const permission = await access({ channel, root }, stop);
+    if (!permission.canCreate || config.repository !== "voltagecloud/ghost-kitchen" ||
+        config.branch !== "main" || !clean(config.controllerOwner, 128) ||
+        !workId.test(ref) || ref.includes("-PLAN-") || !config.origin.startsWith("https://")) {
+      throw new Error("Queue preview unavailable.");
+    }
+    const item = checked(await lific(`/api/issues/resolve/${ref}`, stop), permission.project, false);
+    const link = `Buzz thread: buzz://message?channel=${channel}&id=${root}`;
+    if (item.identifier !== ref || item.status !== "backlog" || !positive(item.seq) ||
+        !clean(item.title, 240) || !clean(item.description, 64000)) throw new Error("Check the backlog issue.");
+    await requireLink(item, link, stop);
+    if ((await relay(root, stop))?.allowed !== true) throw new Error("Thread unavailable.");
+    return { operation: "order-up.enqueue.lific.v1", channel, root, owner: config.controllerOwner,
+      target: "ghost-kitchen", repository: config.repository, title: item.title,
+      instructions: `Lific issue: ${config.origin} ${config.project} ${item.id} ${item.seq}\n${item.description}` };
+  }
+
+  // Keep hung readers isolated from backlog requests. Count underlying
+  // operations until they settle, even when the caller has already left.
+  let returning = 0;
+  let outstanding = 0;
+  async function controllerRead(handoff, stop, root) {
+    stop.throwIfAborted();
+    if (outstanding >= 2) throw new Error("Controller busy.");
+    outstanding++;
+    const pending = Promise.resolve().then(() => readRun(handoff, stop, root)).finally(() => { outstanding--; });
+    let abort;
+    const cancelled = new Promise((_, reject) => {
+      abort = () => reject(stop.reason);
+      stop.addEventListener("abort", abort, { once: true });
+    });
+    try {
+      return await Promise.race([pending, cancelled]);
+    } finally {
+      stop.removeEventListener("abort", abort);
+    }
+  }
+
+  // The host provides a fresh authenticated Order Up read, never a payload
+  // from a tool. Progress stays in the thread so it cannot advance issue.seq.
+  async function returnRun({ handoff, ref, at, nonce, root: requestedRoot }, stop) {
+    if (typeof readRun !== "function" || typeof handoff !== "string" || !hex.test(handoff) ||
+        config?.repository !== "voltagecloud/ghost-kitchen" || config.branch !== "main") {
+      throw new Error("Controller unavailable.");
+    }
+    const read = async () => {
+      const value = await controllerRead(handoff, stop, requestedRoot);
+      if (!value || (config.hosted && value.root !== requestedRoot) || value.handoff !== handoff || typeof value.run !== "string" || !uuid.test(value.run) ||
+          value.owner !== config.owner || value.channel !== config.channel || typeof value.root !== "string" || !hex.test(value.root) ||
+          value.target !== "ghost-kitchen" || value.repository !== config.repository || value.branch !== config.branch ||
+          value.origin !== config.origin || value.project !== config.project || !positive(value.issue) || !positive(value.seq)) {
+        throw new Error("Invalid controller binding.");
+      }
+      const { run, owner, channel, root, target, repository, branch, origin, project, issue, seq, stage, head, pr } = value;
+      return { handoff, run, owner, channel, root, target, repository, branch, origin, project, issue, seq, stage, head, pr };
+    };
+    const row = await read();
+    const { channel, root, run, stage, head, pr } = row;
+    const request = `sync/${at}/${nonce}`;
+    validate({ action: "sync", root, request, ref, text: "Order Up", category: "progress" }, now());
+    if (now() - at > 720) throw new Error("Expired return request. Check the thread before retrying.");
+    const proof = await relay(root, stop, ["--handoff", handoff]);
+    if (proof?.reference !== `${config.origin} ${config.project} ${row.issue} ${row.seq}`) {
+      throw new Error("Signed issue mismatch.");
+    }
+    const current = async () => JSON.stringify(await read()) === JSON.stringify(row);
+    const digest = createHash("sha256").update(request).digest("hex");
+    const reserveUpdate = () => reserveWrite(journal, digest + ".controller", [row, ref]);
+    let text;
+    if (stage === "pr_open") {
+      if (typeof head !== "string" || !/^[a-f0-9]{40}$/.test(head ?? "")) throw new Error("Missing published revision.");
+      if (!config.hosted) return onDelivery({ ...row, at, nonce, ref, current, reserveUpdate, category: "pr",
+        text: `Order Up run ${run} published ${head}.` }, stop);
+      if (!validPr(pr) || !pr.startsWith("https://github.com/" + config.repository + "/pull/")) {
+        throw new Error("Pull request does not match this repository.");
+      }
+      text = `Order Up run ${run} published ${head} · ${pr}`;
+    } else if (!["queued", "coding", "reviewing", "verifying", "interrupted"].includes(stage) || pr || head) {
+      throw new Error("Unknown controller state.");
+    }
+    text ??= `Order Up run ${run} · ${stage}`;
+    const input = { channel, root, ref, text, action: "sync", category: "progress", request: `sync/${at}/${nonce}` };
+    validate(input, now());
+    const destination = await preview(input, stop);
+    if (config.hosted) {
+      const item = checked(await lific(`/api/issues/${row.issue}`, stop), destination.project, false);
+      if (item.id !== row.issue || item.identifier !== ref || item.seq !== row.seq) throw new Error("Issue changed.");
+      await requireLink(item, `Buzz thread: buzz://message?channel=${channel}&id=${root}`, stop);
+    }
+    if (destination.id !== row.issue || !await current()) throw new Error("Controller binding changed.");
+    await reserveUpdate();
+    const receipt = await relay(root, stop, ["--receipt", String(at), "--nonce", nonce], `[${ref}](${destination.url}) · ${text}`);
+    if (!hex.test(receipt?.event_id ?? "")) throw new Error("Unconfirmed controller receipt.");
+    return { eventId: receipt.event_id };
+  }
+
   function bounded(work, cancel) {
     if (active >= 4) throw new Error("Too many Lific requests. Retry shortly.");
     const stop = AbortSignal.any([AbortSignal.timeout(120_000), ...[signal, cancel].filter(Boolean)]);
@@ -473,6 +617,17 @@ export function createLificIntake({ config, signal, fetcher = fetch, key = readK
     },
     preview: (input, cancel) => bounded((stop) => preview(input, stop), cancel),
     confirmed: (input, destination, cancel) => bounded((stop) => apply(input, false, stop, null, destination), cancel),
+    prepareQueue: (input, cancel) => bounded((stop) => prepareQueue(input, stop), cancel),
+    async returnRun(input, cancel) {
+      if (returning >= 2) throw new Error("Controller busy.");
+      returning++;
+      try {
+        const stop = AbortSignal.any([AbortSignal.timeout(30_000), ...[signal, cancel].filter(Boolean)]);
+        return await returnRun(input, stop);
+      } finally {
+        returning--;
+      }
+    },
     onDelivery: (delivery, cancel) => bounded((stop) => onDelivery(delivery, stop), cancel),
     validate: (input) => validate(input, now()),
     draft: (input, cancel) => bounded((stop) => draft(input, stop), cancel),

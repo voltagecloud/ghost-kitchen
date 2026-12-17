@@ -1073,7 +1073,7 @@ With OrderUp source supplied at build time, the image packages a statically link
 
 ### Lific pilot intake
 
-Lific intake is off by default. Configuration rejects non-loopback origins.
+Lific intake is off by default. The fixture rejects Kubernetes and non-loopback origins.
 Keep hosted use disabled until every enabled
 assistant is isolated from the credential, the tracker enforces private project
 and anchor preconditions on writes, and signed issue coordinates identify
@@ -1111,8 +1111,8 @@ A chat tool cannot assert a delivery or request a signature.
 
 ### Reservation and recovery
 
-The deployed relay rejects Lific reservations. Only the PostgreSQL test
-fixture enables the following protocol. A private reservation requires a signed `order-up.enqueue.lific.v1` task.
+Reservations require a relay upgrade. The default relay rejects them.
+A daemon image pin alone cannot enable the following protocol. A private reservation requires a signed `order-up.enqueue.lific.v1` task.
 The first line of its instructions is
 `Lific issue: https://tracker.example.test 7 123 42`. These fields are
 the canonical HTTPS origin, numeric project ID, immutable issue ID and
@@ -1131,25 +1131,23 @@ projects, renaming an issue or changing controllers never releases it.
 After a lost response use authorized original receipt lookup and compare
 the exact signed handoff and destination with Order Up's durable state.
 If any evidence is missing, stop. Never take again, clear a watermark or
-treat expiry as a release. A competing approval can remain pending and
-needs owner withdrawal. There is no automatic transfer or second run.
-This draft exercises reservations only. Hosted writes and issue dispatch
-remain disabled. A read-only snapshot can be reconciled manually without
+treat expiry as a release. Polling skips competing approvals after a successful take.
+Owners can withdraw unused approvals. There is no automatic transfer or second run.
+Hosted writes and issue dispatch remain disabled by default. A read-only snapshot can be reconciled manually without
 granting another approval or changing Lific.
 
 Lific 3.0.5 caches idempotent creation and comment results for at least
 24 hours. The daemon stores a digest of the resolved target and payload in the user's
 private persistent home under `.paseo/lific-receipts`. An anchor change
 requires manual reconciliation. Preserve this directory across restarts.
-For up to 12 hours, **Retry same request** reuses the request ID
-and creates the same signed Buzz receipt. After a timeout, the same client restores
+For up to 12 hours the local fixture can reuse the request ID. The relay
+accepts new receipts for only 15 minutes from their original timestamp. After a timeout, the same client restores
 an uncertain request when access returns for the same viewer, thread and target.
 If the request expires or the client restarts, check Lific and the thread for
 the issue, plan, or comment first. Clearing an expired request after that check
 resets the form without sending anything.
 Rotate the credential for the same Lific account so its replay records
-continue to apply. Unset `BUZZ_LIFIC_INTAKE` on the host and restart it to opt
-out. Previously shared links and comments are retained by their systems.
+continue to apply. Unset `BUZZ_LIFIC_INTAKE` and restart to disable the local fixture. Previously shared links and comments are retained by their systems.
 
 A verified handoff binding records a relay receipt only. Posting a tracker
 comment at binding time would change the signed revision. For controller
@@ -1157,3 +1155,61 @@ updates, the daemon records a digest after Lific confirms the comment.
 A matching retry can then resend the receipt under fresh authorization
 without another comment. If the revision changed before the confirmation
 was recorded, stop and reconcile the original comment manually.
+
+#### Rehearse a lost backlog receipt
+
+Run `node --test test-lific-intake.mjs` here. The fixture uses synthetic
+tracker, relay and controller responses. Save “Document backlog retries”
+with the criterion “Explain how to recover a lost save receipt without
+starting work.” Retry the unchanged request. Check for one backlog issue
+and zero controller reads. If the original request is unavailable, look
+up the issue and thread receipt before attempting another save.
+
+The host-only `prepareQueue` preview requires a linked backlog issue and
+a pinned controller owner. Compare its exact title, work, revision and
+thread before signing through the existing owner reservation flow.
+Only Order Up can admit, execute, review and verify the work.
+For `returnRun`, inject an authenticated Order Up lookup by signed handoff.
+Keep the original receipt time and nonce per update across retries.
+Progress goes to the original thread without changing the tracker revision.
+Only the local fixture also records the URL and published head on the issue.
+The fixture has no controller lookup or signing path.
+
+#### Hosted prerequisites
+
+Keep all switches absent during commissioning. Terraform owns the service
+connections. This is an operator contract for a dedicated controller.
+No developer setup form or background forwarding job is required.
+
+* Deploy a compatible relay before enrolling any host. Its optional
+  `BUZZ_LIFIC_RESERVATION` JSON contains `scope` (the exact controller
+  DispatchScope), `origin` (canonical HTTPS origin) and `project` (numeric
+  private BUZZ project ID). Reserve, take and readback require the matching
+  scope. Keep the relay enrollment stable across replicas.
+* Retarget the controller, GitHub reader installation and verifier together.
+  Use `ghost-kitchen`, `voltagecloud/ghost-kitchen`, `main` and `BUZZ`.
+  Match `ORDER_UP_DISPATCH_SCOPE`, `ORDER_UP_LIFIC_PROJECT_ID`, tracker
+  origin and scoped key. Require strict isolation, separate limited identities,
+  trusted TLS, signed owner approval and controller result-read permission.
+* Hosted MCP intake requires `BUZZ_LIFIC_HOSTED=1`, a private HTTPS
+  `.svc.cluster.local` origin, the channel, project, repository, branch and
+  `BUZZ_LIFIC_CONTROLLER_OWNER`. Use a dedicated MCP container running
+  tools.mjs as UID 65532 with a private persistent home and read-only
+  `/var/run/ghost-kitchen-lific/key`. Keep the key, status token, process
+  namespace and home isolated from assistant containers. Connect only
+  through trusted stdio. Leave both fixture switches unset. Unset
+  `BUZZ_LIFIC_HOSTED` and stop this container to disable hosted access.
+  Hosted intake supports drafts only. Tracker writes remain blocked until
+  project privacy and destination can be enforced at write time.
+  The separate
+  `lific_queue_preview` produces only the exact unsigned task. The owner
+  signs that event and the private Reserve command using the current grant.
+  The gateway cannot sign for the owner. Order Up alone polls for a take.
+* For explicit `lific_return` readback, require the sibling API at
+  `http://127.0.0.1:8741` and a matching protected API token of at least
+  32 characters. Supply the original channel, root, issue reference, handoff
+  ID and a stable `sync/unix-seconds/uuid` per update. The controller checks
+  the original receipt and current grants. Only its verified stage, run ID
+  and published PR evidence can be returned to the original thread. No
+  tracker comments, automatic import or dispatch. Retry within 12 minutes.
+  After expiry, check the original thread before requesting a fresh update.
