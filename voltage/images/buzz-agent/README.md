@@ -323,6 +323,9 @@ The manager preserves existing credentials on enrollment and returns only the pa
 
 ### Commit signing
 
+The worker image [disables Claude Code’s default commit and PR attribution](claude-managed-settings.json).
+The harness still asks agents to include their public key in an `Agent-Pubkey` trailer and preserve human co-authors.
+
 Every commit and tag is signed with an agent-only SSH key, `git.ssh_signing_key` in the profile: one OpenSSH Ed25519 private key.
 The GPUI enroll form generates it with `ssh-keygen`. Once the manager stores the profile, the developer's local GitHub CLI (`gh`) adds the public half to their GitHub account as a signing key; otherwise the form shows the key and the steps to add it. Commits then show as Verified with the developer's verified Git email. The agents' GitHub token needs no account permission.
 The bootstrap writes it to `.config/buzz-agent/ssh-signing-key` (mode `0600`, excluded from checkpoints), and `buzz-agent-account init` configures `gpg.format ssh` with `commit.gpgsign` and `tag.gpgsign`. Without the key, Git refuses to commit.
