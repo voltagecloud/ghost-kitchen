@@ -1085,8 +1085,8 @@ run — it MUST NOT fall back to `default`.
 The reference image, built from the root `Dockerfile.sprig`: Alpine base +
 `bash` (required by the dev-MCP shell tool) + `git` + CA certificates + the
 static musl `sprig` multicall binary with its personality links (`buzz-acp`,
-`buzz-agent`, `buzz-dev-mcp`, `rg`, `tree`, `buzz`, `git-credential-nostr`,
-`git-sign-nostr`). The harness provides ephemeral Git identity, signing and
+`buzz-agent`, `buzz-dev-mcp`, `rg`, `tree`, `ghost-kitchen`, `buzz`,
+`git-credential-nostr`, `git-sign-nostr`). The harness provides ephemeral Git identity, signing and
 URL-scoped credentials to every adapter and its MCP servers, exactly as for
 a local agent. No global or system Git configuration is written. Credentials are restricted to the relay's `/git`
 namespace; unrelated remotes retain their own helpers. ~15–25MB;

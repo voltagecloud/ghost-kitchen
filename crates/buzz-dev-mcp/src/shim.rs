@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+pub(crate) const CLI_NAMES: [&str; 2] = ["ghost-kitchen", "buzz"];
+
 /// Session-scoped utility aliases. Git is configured by the ACP harness.
 pub struct Shim {
     _dir: TempDir,
@@ -12,7 +14,7 @@ impl Shim {
         let dir = tempfile::Builder::new().prefix("buzz-dev-mcp-").tempdir()?;
         set_owner_only(dir.path())?;
         let self_exe = std::env::current_exe()?;
-        for name in ["rg", "tree", "buzz"] {
+        for name in ["rg", "tree"].into_iter().chain(CLI_NAMES) {
             symlink(&self_exe, &dir.path().join(name))?;
         }
         let original = std::env::var_os("PATH").unwrap_or_default();

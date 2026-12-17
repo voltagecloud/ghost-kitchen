@@ -155,18 +155,10 @@ async fn discover_preserves_tools() {
     server.check_tools_and_shutdown().await;
 }
 
-/// Adapters such as Codex and buzz-agent start the server from a cleared
-/// environment. buzz-acp's credentials then reach the shell only through the
-/// file named by `BUZZ_ACP_MCP_ENV_FILE`.
-#[tokio::test]
-async fn env_file_reaches_the_shell_of_a_cleared_server() {
+async fn cleared_server(env_json: &str) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let env_file = dir.path().join("env.json");
-    std::fs::write(
-        &env_file,
-        r#"[{"name":"BUZZ_TEST_SEALED","value":"synthetic-sealed-value"}]"#,
-    )
-    .unwrap();
+    std::fs::write(&env_file, env_json).unwrap();
     let path = std::env::var_os("PATH").unwrap();
     let mut server = Server::start_with(None, |command| {
         command
@@ -189,6 +181,16 @@ async fn env_file_reaches_the_shell_of_a_cleared_server() {
         .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
         .await
         .unwrap();
+    server
+}
+
+/// Adapters such as Codex and buzz-agent start the server from a cleared
+/// environment. buzz-acp's credentials then reach the shell only through the
+/// file named by `BUZZ_ACP_MCP_ENV_FILE`.
+#[tokio::test]
+async fn env_file_reaches_the_shell_of_a_cleared_server() {
+    let mut server =
+        cleared_server(r#"[{"name":"BUZZ_TEST_SEALED","value":"synthetic-sealed-value"}]"#).await;
     let shell = server
         .request(
             2,
@@ -203,6 +205,49 @@ async fn env_file_reaches_the_shell_of_a_cleared_server() {
         shell.to_string().contains("synthetic-sealed-value|unset"),
         "{shell}"
     );
+    server.check_tools_and_shutdown().await;
+}
+
+#[tokio::test]
+async fn both_cli_shims_skip_the_private_env_and_mcp_startup() {
+    let mut server = cleared_server("[]").await;
+
+    for name in ["ghost-kitchen", "buzz"] {
+        let usage = format!("Usage: {name} messages send");
+        for (args, code, expected) in [
+            ("messages send --help", 0, usage.as_str()),
+            (
+                "--version",
+                0,
+                concat!("ghost-kitchen ", env!("CARGO_PKG_VERSION")),
+            ),
+            ("--invalid-option", 1, "user_error"),
+        ] {
+            // Restrict PATH to the session's shim directory. The fixture is
+            // invalid as a harness env file and the bridge socket is absent.
+            let command = format!(
+                "PATH=${{PATH%%:*}} BUZZ_ACP_MCP_ENV_FILE=fixture.txt BUZZ_TOOLS_SOCKET=missing.sock {name} {args}"
+            );
+            let reply = server
+                .request(
+                    2,
+                    "tools/call",
+                    json!({
+                        "name":"shell", "arguments":{"command":command, "timeout_ms":5000}
+                    }),
+                )
+                .await;
+            let result: Value =
+                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(result["exit_code"], code, "{command}: {result}");
+            let stream = if code == 0 { "stdout" } else { "stderr" };
+            assert!(
+                result[stream].as_str().unwrap().contains(expected),
+                "{command}: {result}"
+            );
+        }
+    }
     server.check_tools_and_shutdown().await;
 }
 

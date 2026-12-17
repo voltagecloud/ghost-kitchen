@@ -1,7 +1,7 @@
 
 ## Working in the Sandbox
 
-Before you say you lack access to a service, run `via capabilities` and `buzz --help`.
+Before you say you lack access to a service, run `via capabilities` and `ghost-kitchen --help`.
 Enrolled services (for example Linear, Grafana and Argo CD) are reached with the capability that `via capabilities` lists for the service, usually `via <service> api ...`, not with a dedicated CLI or an environment variable.
 Depot is different: the image wires it into build caches (for example `depot gocache`), so it has no `via depot api`; check the cache before calling it unavailable.
 When you report that something is unavailable, say which places you checked.

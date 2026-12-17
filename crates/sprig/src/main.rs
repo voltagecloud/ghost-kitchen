@@ -38,7 +38,7 @@ fn dispatch() -> Result<(), String> {
                 ))
             }
         },
-        // buzz-dev-mcp handles its utility multicall names: rg, tree, buzz.
+        // buzz-dev-mcp handles the relay CLI and other utility names.
         _ => buzz_dev_mcp::run().map_err(|e| e.to_string()),
     }
 }
@@ -48,7 +48,7 @@ fn print_usage() {
         "Sprig — all-in-one Buzz ACP harness, agent, and developer MCP\n\n\
 Sprig is a multicall binary. Invoke it through one of the personality names:\n\n\
   buzz-acp       ACP harness\n  buzz-agent     ACP-compliant agent\n  buzz-dev-mcp   Developer MCP server\n\n\
-Helper names are also supported: rg, tree, buzz, git-credential-nostr, git-sign-nostr.\n\n\
-Installers can create links with:\n  ln -s sprig buzz-acp\n  ln -s sprig buzz-agent\n  ln -s sprig buzz-dev-mcp"
+Helper names are also supported: rg, tree, ghost-kitchen, buzz, git-credential-nostr, git-sign-nostr.\n\n\
+Installers can create links with:\n  ln -s sprig buzz-acp\n  ln -s sprig buzz-agent\n  ln -s sprig buzz-dev-mcp\n  ln -s sprig ghost-kitchen\n  ln -s sprig buzz"
     );
 }

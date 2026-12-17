@@ -191,7 +191,7 @@ COPY --chmod=0755 voltage/images/buzz-agent/op.sh /usr/local/bin/op
 COPY --chmod=0755 voltage/images/buzz-agent/entrypoint.sh /usr/local/bin/sprig-entrypoint
 RUN ln -s /usr/local/bin/buzz-heavy /usr/local/bin/heavy.py \
  && ln -s /usr/local/bin/buzz-heavy /usr/local/bin/buzz-agent-gate \
-    && for name in buzz-acp buzz-agent buzz-dev-mcp buzz-tools-bridge buzz-tools-shell buzz-tools-probe buzz-tools-selfcheck rg tree buzz git-credential-nostr git-sign-nostr; do \
+    && for name in buzz-acp buzz-agent buzz-dev-mcp buzz-tools-bridge buzz-tools-shell buzz-tools-probe buzz-tools-selfcheck rg tree ghost-kitchen buzz git-credential-nostr git-sign-nostr; do \
         ln -s sprig "/usr/local/bin/$name"; \
     done
 # /opt/buzz-heavy/bin gates compiling cargo and go commands through buzz-heavy.
