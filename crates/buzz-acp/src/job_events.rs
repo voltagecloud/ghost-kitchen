@@ -329,6 +329,7 @@ impl Producer {
             self.grant.check_live(Timestamp::now().as_secs())?;
             pending.insert(seq, event.id);
             relay.send_raw(&json!(["EVENT", event])).await?;
+            crate::observer::pod_event_counters().record_job_event_published();
         }
         while !pending.is_empty() {
             match relay.next_event(ACK_WINDOW).await? {

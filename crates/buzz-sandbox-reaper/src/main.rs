@@ -161,9 +161,10 @@ async fn reconcile(args: ReconcileArgs) -> Result<()> {
         return once(&reconciler, &config).await;
     }
 
-    let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
+    let metrics = reconcile::prometheus_builder()
         .install_recorder()
         .context("install metrics recorder")?;
+    reconcile::describe_telemetry_metrics();
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind {}", args.listen))?;

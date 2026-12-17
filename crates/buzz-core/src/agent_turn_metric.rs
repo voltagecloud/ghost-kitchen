@@ -103,6 +103,28 @@ pub struct PricingIdentity {
     pub cache_class: Option<String>,
 }
 
+/// Lightweight per-pod event throughput, uptime, and checkpoint-size snapshot
+/// attached to `kind:44200` agent turn metrics.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodTelemetrySnapshot {
+    /// Total relay events emitted by the pod since process start.
+    pub events_emitted: u64,
+    /// Observer telemetry frames (`kind:24200`) sent by the pod.
+    pub observer_frames_sent: u64,
+    /// Observer telemetry frames dropped due to rate-limit queue overflow.
+    pub observer_frames_dropped: u64,
+    /// Durable turn metric events (`kind:44200`) published by the pod.
+    pub turn_metrics_published: u64,
+    /// Scoped job events (`kind:24211`) published by the pod.
+    pub job_events_published: u64,
+    /// Elapsed whole seconds since the `buzz-acp` pod process started.
+    pub uptime_secs: u64,
+    /// Size in bytes of the most recent workspace checkpoint saved by the pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_bytes: Option<u64>,
+}
+
 /// Decrypted payload of a `kind:44200` Agent Turn Metric event.
 /// nullable unless constrained by the NIP (e.g. `session_id` + `turn_seq`
 /// are required whenever `cumulative` is present).
@@ -157,6 +179,11 @@ pub struct AgentTurnMetricPayload {
     /// treat omission as "price unknown".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pricing_identity: Option<PricingIdentity>,
+
+    /// Optional per-pod event throughput, uptime, and checkpoint-size snapshot.
+    /// Omitted by older publishers; consumers MUST treat absence as unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_telemetry: Option<PodTelemetrySnapshot>,
 }
 
 fn default_delta_reliable() -> bool {
@@ -256,6 +283,7 @@ mod tests {
             delta_reliable: true,
             stop_reason: Some(StopReason::EndTurn),
             pricing_identity: None,
+            pod_telemetry: None,
         }
     }
 
@@ -402,6 +430,7 @@ mod tests {
             delta_reliable: true,
             stop_reason: None,
             pricing_identity: None,
+            pod_telemetry: None,
         }
     }
 
@@ -426,6 +455,7 @@ mod tests {
             delta_reliable: true,
             stop_reason: None,
             pricing_identity: None,
+            pod_telemetry: None,
         }
     }
 
@@ -539,5 +569,54 @@ mod tests {
             "decrypt must reject a payload with negative costUsd even when \
              encrypted via the lower-level path"
         );
+    }
+
+    #[test]
+    fn pod_telemetry_is_backward_compatible_and_round_trips() {
+        // Legacy payload omitting podTelemetry still parses cleanly.
+        let legacy_json = r#"{"harness":"goose","timestamp":"2026-07-01T20:11:03Z"}"#;
+        let legacy: AgentTurnMetricPayload = serde_json::from_str(legacy_json).expect("parse");
+        assert_eq!(legacy.pod_telemetry, None);
+        let re_encoded = serde_json::to_string(&legacy).expect("serialize");
+        assert!(!re_encoded.contains("podTelemetry"));
+
+        // Payload with podTelemetry round-trips through JSON and NIP-44 encryption.
+        let agent_keys = Keys::generate();
+        let owner_keys = Keys::generate();
+        let mut payload = sample_payload();
+        payload.pod_telemetry = Some(PodTelemetrySnapshot {
+            events_emitted: 42,
+            observer_frames_sent: 30,
+            observer_frames_dropped: 2,
+            turn_metrics_published: 5,
+            job_events_published: 7,
+            uptime_secs: 3600,
+            checkpoint_bytes: Some(1_048_576),
+        });
+
+        let json = serde_json::to_string(&payload).expect("serialize");
+        assert!(json.contains("\"podTelemetry\""));
+        assert!(json.contains("\"checkpointBytes\":1048576"));
+
+        let ciphertext = encrypt_agent_turn_metric(&agent_keys, &owner_keys.public_key(), &payload)
+            .expect("encrypt");
+        let event = EventBuilder::new(Kind::Custom(44200), ciphertext)
+            .tags([
+                Tag::parse(["p", &owner_keys.public_key().to_hex()]).unwrap(),
+                Tag::parse(["agent", &agent_keys.public_key().to_hex()]).unwrap(),
+            ])
+            .sign_with_keys(&agent_keys)
+            .expect("sign");
+
+        let decoded = decrypt_agent_turn_metric(&owner_keys, &event).expect("decrypt");
+        assert_eq!(decoded, payload);
+
+        // When checkpoint_bytes is None, checkpointBytes is omitted from JSON.
+        payload.pod_telemetry.as_mut().unwrap().checkpoint_bytes = None;
+        let without_ckpt = serde_json::to_string(&payload).expect("serialize");
+        assert!(!without_ckpt.contains("checkpointBytes"));
+        let decoded_without: AgentTurnMetricPayload =
+            serde_json::from_str(&without_ckpt).expect("parse");
+        assert_eq!(decoded_without, payload);
     }
 }

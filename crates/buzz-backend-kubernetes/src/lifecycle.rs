@@ -63,6 +63,10 @@ pub const CHECKPOINT: &str = "sandbox.voltage.cloud/checkpoint";
 pub const CHECKPOINT_SOURCE: &str = "sandbox.voltage.cloud/checkpoint-source";
 /// Generation of the tombstone a recovered session replaced.
 pub const RECOVERED_FROM: &str = "sandbox.voltage.cloud/recovered-from";
+/// Session uptime in whole seconds, computed from the apiserver clock.
+pub const ANNOTATION_UPTIME_SECONDS: &str = "sandbox.voltage.cloud/uptime-seconds";
+/// Confirmed checkpoint archive size in bytes (decimal string).
+pub const ANNOTATION_CHECKPOINT_BYTES: &str = "sandbox.voltage.cloud/checkpoint-bytes";
 
 /// [`LIFECYCLE`] value while a stop is draining.
 pub const LIFECYCLE_ENDING: &str = "ending";
@@ -494,11 +498,14 @@ pub fn classify(observation: &Observation, expected_owner: &str) -> State {
 }
 
 /// The checkpoint receipt the harness writes to its termination message.
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckpointReceipt {
     pub version: u32,
     pub checkpoint: String,
+    /// Size of the saved checkpoint archive in bytes, when reported by the harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_bytes: Option<u64>,
     /// A hosted Claude subscription runner's usage-limit stop record, read by
     /// the Sandbox manager ([`account_limit_record`]). It never affects the
     /// checkpoint.

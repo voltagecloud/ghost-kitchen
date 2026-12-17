@@ -825,7 +825,9 @@ fn check_writes(
                         ENDED_REASON,
                         ENDED_AT,
                         CHECKPOINT,
-                        CHECKPOINT_SOURCE
+                        CHECKPOINT_SOURCE,
+                        ANNOTATION_UPTIME_SECONDS,
+                        ANNOTATION_CHECKPOINT_BYTES,
                     ])
                 );
                 // Only a key carries a source; `missing` clears it.
@@ -834,6 +836,10 @@ fn check_writes(
                     annotations[CHECKPOINT] == "missing"
                         || annotations[CHECKPOINT] == "unconfigured"
                 );
+                // Without a checkpoint key, checkpoint-bytes must be null.
+                if annotations[CHECKPOINT_SOURCE].is_null() {
+                    prop_assert!(annotations[ANNOTATION_CHECKPOINT_BYTES].is_null());
+                }
                 prop_assert_eq!(&original["metadata"]["annotations"][OWNER], &json!(owner()));
                 prop_assert_ne!(&original["metadata"]["annotations"][LIFECYCLE], "ended");
             }
@@ -1328,4 +1334,178 @@ async fn a_failed_deny_only_recovery_carries_its_restore_checkpoint_forward() {
     let annotations = &stored(&state, "s")["metadata"]["annotations"];
     assert_eq!(annotations[CHECKPOINT], original);
     assert_eq!(annotations[CHECKPOINT_SOURCE], "inherited");
+}
+
+#[test]
+fn uptime_seconds_clamps_skew_and_handles_missing_timestamp() {
+    let now = DateTime::from_timestamp(1_800_000_600, 0).unwrap();
+    let created = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let future = DateTime::from_timestamp(1_800_000_900, 0).unwrap();
+    assert_eq!(uptime_seconds(Some(created), now), Some(600));
+    assert_eq!(uptime_seconds(Some(now), now), Some(0));
+    assert_eq!(uptime_seconds(Some(future), now), Some(0));
+    assert_eq!(uptime_seconds(None, now), None);
+}
+
+#[test]
+fn tombstone_stamps_uptime_and_checkpoint_bytes_and_exports_bounded_metrics() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let state = fake::Shared::default();
+    let ckpt_key = key();
+    {
+        let mut s = state.lock().unwrap();
+        // Two active sandboxes (120s and 480s old).
+        let active_young = sandbox(
+            &s,
+            "active-young",
+            120,
+            "Running",
+            json!({(INITIAL_POD): "pod-y"}),
+        );
+        let pod_young = pod(&s, "active-young", "pod-y", 120, json!({"running": {}}));
+        let active_old = sandbox(
+            &s,
+            "active-old",
+            480,
+            "Running",
+            json!({(INITIAL_POD): "pod-o"}),
+        );
+        let pod_old = pod(&s, "active-old", "pod-o", 480, json!({"running": {}}));
+        // One completed sandbox (900s old) with verified receipt & S3 byte size.
+        let done = sandbox(
+            &s,
+            "done-sb",
+            900,
+            "Running",
+            json!({(INITIAL_POD): "pod-d"}),
+        );
+        let pod_done = pod(
+            &s,
+            "done-sb",
+            "pod-d",
+            900,
+            terminated(Some(&receipt(&ckpt_key))),
+        );
+        // One already-tombstoned sandbox with a confirmed checkpoint key.
+        let ended_with_ckpt = sandbox(
+            &s,
+            "ended-ckpt",
+            3600,
+            "Suspended",
+            json!({
+                (LIFECYCLE): LIFECYCLE_ENDED,
+                (ENDED_REASON): "stopped",
+                (ENDED_AT): ago(&s, 60),
+                (CHECKPOINT): "dev/fedcba9876543210fedcba9876543210/prev.tar.gz",
+                (CHECKPOINT_SOURCE): "receipt",
+            }),
+        );
+        // One already-tombstoned sandbox with missing checkpoint (should not count as observed).
+        let ended_missing = sandbox(
+            &s,
+            "ended-missing",
+            3600,
+            "Suspended",
+            json!({
+                (LIFECYCLE): LIFECYCLE_ENDED,
+                (ENDED_REASON): "lost",
+                (ENDED_AT): ago(&s, 60),
+                (CHECKPOINT): "missing",
+            }),
+        );
+        s.sandboxes.insert("active-young".into(), active_young);
+        s.pods.insert("active-young".into(), pod_young);
+        s.sandboxes.insert("active-old".into(), active_old);
+        s.pods.insert("active-old".into(), pod_old);
+        s.sandboxes.insert("done-sb".into(), done);
+        s.pods.insert("done-sb".into(), pod_done);
+        s.sandboxes.insert("ended-ckpt".into(), ended_with_ckpt);
+        s.sandboxes.insert("ended-missing".into(), ended_missing);
+    }
+
+    let store = FakeStore {
+        keys: vec![ckpt_key.clone()],
+        sizes: HashMap::from([(ckpt_key.clone(), 5_242_880)]),
+        ..Default::default()
+    };
+    let _enter = rt.enter();
+    let r = reconciler(&state, store);
+
+    let recorder = prometheus_builder().build_recorder();
+    let handle = recorder.handle();
+    let mut memory = Memory::default();
+    let summary = metrics::with_local_recorder(&recorder, || {
+        describe_telemetry_metrics();
+        rt.block_on(async {
+            let res = pass(&r, &mut memory).await;
+            record_pass(NS, &res);
+            res
+        })
+    })
+    .unwrap();
+
+    assert_eq!(summary.tombstoned, 1);
+    assert_eq!(summary.active_uptime_seconds_total, 600);
+    assert_eq!(summary.active_oldest_uptime_seconds, 480);
+    // 1 newly tombstoned with confirmed checkpoint + 1 existing tombstone with confirmed checkpoint.
+    assert_eq!(summary.checkpoint_objects_observed, 2);
+
+    let annotations = &stored(&state, "done-sb")["metadata"]["annotations"];
+    assert_eq!(annotations[ANNOTATION_UPTIME_SECONDS], "900");
+    assert_eq!(annotations[ANNOTATION_CHECKPOINT_BYTES], "5242880");
+
+    let rendered = handle.render();
+    assert!(
+        rendered.contains(&format!(
+            "buzz_sandbox_active_uptime_seconds_total{{namespace=\"{NS}\"}} 600"
+        )),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "buzz_sandbox_active_oldest_uptime_seconds{{namespace=\"{NS}\"}} 480"
+        )),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "buzz_sandbox_checkpoint_objects_observed{{namespace=\"{NS}\"}} 2"
+        )),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "buzz_sandbox_session_duration_seconds_sum{{namespace=\"{NS}\",reason=\"completed\"}} 900"
+        )),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "buzz_sandbox_checkpoint_bytes_sum{{namespace=\"{NS}\",source=\"receipt\"}} 5242880"
+        )),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "buzz_sandbox_checkpoint_bytes_total{{namespace=\"{NS}\"}} 5242880"
+        )),
+        "{rendered}"
+    );
+    // Cardinality guardrail: never include pod_name or agent_pubkey labels.
+    assert!(!rendered.contains("pod_name="), "{rendered}");
+    assert!(!rendered.contains("agent_pubkey="), "{rendered}");
+    assert!(!rendered.contains("done-sb"), "{rendered}");
+}
+
+#[tokio::test]
+async fn empty_namespace_reports_zero_active_uptime_gauges() {
+    let state = fake::Shared::default();
+    let r = reconciler(&state, FakeStore::default());
+    let summary = pass(&r, &mut Memory::default()).await.unwrap();
+    assert_eq!(summary.active_uptime_seconds_total, 0);
+    assert_eq!(summary.active_oldest_uptime_seconds, 0);
+    assert_eq!(summary.checkpoint_objects_observed, 0);
 }

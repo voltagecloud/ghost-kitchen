@@ -309,7 +309,7 @@ fn receipts_bind_to_the_session_prefix() {
     }
     assert_eq!(receipt_key("not json", prefix), None);
     assert_eq!(receipt_key(&receipt, ""), None);
-    // The exact bytes buzz-acp's checkpoint tests assert it writes.
+    // The exact bytes buzz-acp's checkpoint tests assert it writes (legacy & with checkpoint_bytes).
     assert_eq!(
         receipt_key(
             r#"{"version":1,"checkpoint":"developer/session/id.tar.gz"}"#,
@@ -318,6 +318,43 @@ fn receipts_bind_to_the_session_prefix() {
         .as_deref(),
         Some("developer/session/id.tar.gz")
     );
+    assert_eq!(
+        receipt_key(
+            r#"{"version":1,"checkpoint":"developer/session/id.tar.gz","checkpoint_bytes":100}"#,
+            "developer/session/"
+        )
+        .as_deref(),
+        Some("developer/session/id.tar.gz")
+    );
+}
+
+#[test]
+fn checkpoint_receipt_round_trips_with_and_without_checkpoint_bytes() {
+    assert_eq!(
+        ANNOTATION_UPTIME_SECONDS,
+        "sandbox.voltage.cloud/uptime-seconds"
+    );
+    assert_eq!(
+        ANNOTATION_CHECKPOINT_BYTES,
+        "sandbox.voltage.cloud/checkpoint-bytes"
+    );
+
+    let legacy_json = r#"{"version":1,"checkpoint":"developer/session/id.tar.gz"}"#;
+    let legacy: CheckpointReceipt = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.checkpoint_bytes, None);
+    let legacy_re = serde_json::to_string(&legacy).unwrap();
+    assert!(!legacy_re.contains("checkpoint_bytes"));
+
+    let with_bytes = CheckpointReceipt {
+        version: 1,
+        checkpoint: "developer/session/id.tar.gz".into(),
+        checkpoint_bytes: Some(42_949_672_960),
+        account_limit: None,
+    };
+    let encoded = serde_json::to_string(&with_bytes).unwrap();
+    assert!(encoded.len() < 4096, "must fit inside kubelet 4 KiB budget");
+    let decoded: CheckpointReceipt = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, with_bytes);
 }
 
 /// A runner's usage-limit record rides with the receipt without changing

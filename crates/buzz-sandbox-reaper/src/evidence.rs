@@ -80,18 +80,39 @@ impl fmt::Display for StoreError {
     }
 }
 
+/// One confirmed checkpoint object returned by S3 `ListObjectsV2`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointObject {
+    pub key: String,
+    pub bytes: Option<u64>,
+}
+
+#[cfg(test)]
+impl CheckpointObject {
+    pub fn new(key: impl Into<String>, bytes: Option<u64>) -> Self {
+        Self {
+            key: key.into(),
+            bytes,
+        }
+    }
+}
+
 /// Read-only view of the checkpoint bucket. A trait because S3 is a real
 /// external boundary: production uses [`S3Store`], tests an in-memory bucket.
 pub trait CheckpointStore: Send + Sync {
-    /// Does exactly `key` exist?
-    fn contains(&self, key: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// Does exactly `key` exist? Returns the object (including its S3 byte
+    /// size when reported by `ListObjectsV2`) if present.
+    fn contains(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<Option<CheckpointObject>, StoreError>> + Send;
 
     /// The most recently written checkpoint object directly under `prefix`
     /// (one session's `<developer prefix><generation>/`).
     fn newest(
         &self,
         prefix: &str,
-    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send;
+    ) -> impl Future<Output = Result<Option<CheckpointObject>, StoreError>> + Send;
 }
 
 /// S3 store using `ListObjectsV2` only (IAM: `s3:ListBucket`).
@@ -151,7 +172,7 @@ where
 }
 
 impl CheckpointStore for S3Store {
-    async fn contains(&self, key: &str) -> Result<bool, StoreError> {
+    async fn contains(&self, key: &str) -> Result<Option<CheckpointObject>, StoreError> {
         // S3 lists keys in UTF-8 binary order, and a key sorts before every
         // longer key it prefixes. So the first object listed under `key` is
         // `key` itself when it exists: one request, no pagination.
@@ -164,11 +185,18 @@ impl CheckpointStore for S3Store {
             .send()
             .await
             .map_err(store_error)?;
-        Ok(page.contents().first().and_then(|object| object.key()) == Some(key))
+        Ok(page
+            .contents()
+            .first()
+            .filter(|object| object.key() == Some(key))
+            .map(|object| CheckpointObject {
+                key: key.to_string(),
+                bytes: object.size().and_then(|size| u64::try_from(size).ok()),
+            }))
     }
 
-    async fn newest(&self, prefix: &str) -> Result<Option<String>, StoreError> {
-        let mut newest: Option<((i64, u32), String)> = None;
+    async fn newest(&self, prefix: &str) -> Result<Option<CheckpointObject>, StoreError> {
+        let mut newest: Option<((i64, u32), CheckpointObject)> = None;
         let mut token: Option<String> = None;
         let deadline = tokio::time::Instant::now() + LISTING_TIMEOUT;
         let mut seen_tokens = HashSet::new();
@@ -195,13 +223,19 @@ impl CheckpointStore for S3Store {
                 if is_session_key(key, prefix)
                     && newest
                         .as_ref()
-                        .is_none_or(|(best, best_key)| (at, key) > (*best, best_key.as_str()))
+                        .is_none_or(|(best, best_obj)| (at, key) > (*best, best_obj.key.as_str()))
                 {
-                    newest = Some((at, key.to_string()));
+                    newest = Some((
+                        at,
+                        CheckpointObject {
+                            key: key.to_string(),
+                            bytes: object.size().and_then(|size| u64::try_from(size).ok()),
+                        },
+                    ));
                 }
             }
             if page.is_truncated() != Some(true) {
-                return Ok(newest.map(|(_, key)| key));
+                return Ok(newest.map(|(_, obj)| obj));
             }
             // A truncated page without a way to continue is not an answer.
             let Some(next) = page.next_continuation_token() else {
@@ -259,7 +293,7 @@ pub async fn from_receipt<S: CheckpointStore>(
 /// [`Evidence::Unavailable`], never `Missing`.
 pub async fn latest<S: CheckpointStore>(store: &S, session_prefix: &str) -> Evidence {
     match store.newest(session_prefix).await {
-        Ok(Some(key)) if is_session_key(&key, session_prefix) => Evidence::Listed(key),
+        Ok(Some(obj)) if is_session_key(&obj.key, session_prefix) => Evidence::Listed(obj),
         Ok(_) => Evidence::Missing,
         Err(error) => unavailable(&error),
     }
@@ -272,7 +306,7 @@ pub async fn latest<S: CheckpointStore>(store: &S, session_prefix: &str) -> Evid
 pub async fn quarantined<S: CheckpointStore>(store: &S, session_prefix: &str) -> Evidence {
     let prefix = format!("{session_prefix}{QUARANTINE_DIR}");
     match store.newest(&prefix).await {
-        Ok(Some(key)) if is_session_key(&key, &prefix) => Evidence::Quarantined(key),
+        Ok(Some(obj)) if is_session_key(&obj.key, &prefix) => Evidence::Quarantined(obj),
         Ok(_) => Evidence::Missing,
         Err(error) => unavailable(&error),
     }
@@ -306,11 +340,11 @@ pub async fn inherited<S: CheckpointStore>(
 async fn probe<S: CheckpointStore>(
     store: &S,
     key: String,
-    found: fn(String) -> Evidence,
+    found: fn(CheckpointObject) -> Evidence,
 ) -> Evidence {
     match store.contains(&key).await {
-        Ok(true) => found(key),
-        Ok(false) => Evidence::Missing,
+        Ok(Some(obj)) => found(obj),
+        Ok(None) => Evidence::Missing,
         Err(error) => unavailable(&error),
     }
 }
@@ -325,6 +359,7 @@ fn unavailable(error: &StoreError) -> Evidence {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     /// In-memory bucket recording every probed key or listed prefix.
@@ -332,6 +367,7 @@ pub mod tests {
     #[derive(Default)]
     pub struct FakeStore {
         pub keys: Vec<String>,
+        pub sizes: HashMap<String, u64>,
         pub fail: bool,
         pub probes: Mutex<Vec<String>>,
     }
@@ -346,13 +382,17 @@ pub mod tests {
     }
 
     impl CheckpointStore for FakeStore {
-        async fn contains(&self, key: &str) -> Result<bool, StoreError> {
+        async fn contains(&self, key: &str) -> Result<Option<CheckpointObject>, StoreError> {
             self.probes.lock().unwrap().push(key.to_string());
             self.outage()?;
-            Ok(self.keys.iter().any(|k| k == key))
+            Ok(self
+                .keys
+                .iter()
+                .any(|k| k == key)
+                .then(|| CheckpointObject::new(key, self.sizes.get(key).copied())))
         }
 
-        async fn newest(&self, prefix: &str) -> Result<Option<String>, StoreError> {
+        async fn newest(&self, prefix: &str) -> Result<Option<CheckpointObject>, StoreError> {
             self.probes.lock().unwrap().push(prefix.to_string());
             self.outage()?;
             Ok(self
@@ -360,7 +400,7 @@ pub mod tests {
                 .iter()
                 .rev()
                 .find(|k| is_session_key(k, prefix))
-                .cloned())
+                .map(|k| CheckpointObject::new(k.clone(), self.sizes.get(k).copied())))
         }
     }
 
@@ -375,11 +415,12 @@ pub mod tests {
         let key = format!("{PREFIX}6f9619ff-8b86-d011-b42d-00cf4fc964ff.tar.gz");
         let store = FakeStore {
             keys: vec![key.clone()],
+            sizes: HashMap::from([(key.clone(), 4096)]),
             ..Default::default()
         };
         assert_eq!(
             from_receipt(&store, Some(&receipt(&key)), PREFIX).await,
-            Evidence::Verified(key.clone())
+            Evidence::Verified(CheckpointObject::new(key.clone(), Some(4096)))
         );
         // Receipt names an object S3 does not have.
         let other = format!("{PREFIX}00000000-0000-0000-0000-000000000000.tar.gz");
@@ -443,7 +484,10 @@ pub mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(latest(&store, PREFIX).await, Evidence::Listed(newer));
+        assert_eq!(
+            latest(&store, PREFIX).await,
+            Evidence::Listed(CheckpointObject::new(newer, None))
+        );
         assert_eq!(
             latest(&FakeStore::default(), PREFIX).await,
             Evidence::Missing
@@ -468,10 +512,13 @@ pub mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(latest(&store, PREFIX).await, Evidence::Listed(turn.clone()));
+        assert_eq!(
+            latest(&store, PREFIX).await,
+            Evidence::Listed(CheckpointObject::new(turn.clone(), None))
+        );
         assert_eq!(
             quarantined(&store, PREFIX).await,
-            Evidence::Quarantined(newer)
+            Evidence::Quarantined(CheckpointObject::new(newer, None))
         );
         let none = FakeStore {
             keys: vec![turn],
@@ -511,7 +558,7 @@ pub mod tests {
         };
         assert_eq!(
             inherited(&store, &key, "dev/").await,
-            Evidence::Inherited(key.clone())
+            Evidence::Inherited(CheckpointObject::new(key.clone(), None))
         );
         // A recovery from a quarantine archive carries that archive forward.
         let quarantine = format!("{PREFIX}quarantine/6f9619ff-8b86-d011-b42d-00cf4fc964ff.tar.gz");
@@ -521,7 +568,7 @@ pub mod tests {
         };
         assert_eq!(
             inherited(&quarantined_store, &quarantine, "dev/").await,
-            Evidence::Inherited(quarantine)
+            Evidence::Inherited(CheckpointObject::new(quarantine, None))
         );
         // Expired or deleted since the recovery.
         let gone = format!("{PREFIX}00000000-0000-0000-0000-000000000000.tar.gz");
@@ -618,11 +665,11 @@ pub mod tests {
         String::from_utf8(out).unwrap()
     }
 
-    fn page(keys: &[(&str, &str)], next: Option<&str>, truncated: bool) -> Reply {
+    fn page_with_sizes(keys: &[(&str, &str, u64)], next: Option<&str>, truncated: bool) -> Reply {
         let contents: String = keys
             .iter()
-            .map(|(key, at)| {
-                format!("<Contents><Key>{key}</Key><LastModified>{at}</LastModified><Size>1</Size></Contents>")
+            .map(|(key, at, size)| {
+                format!("<Contents><Key>{key}</Key><LastModified>{at}</LastModified><Size>{size}</Size></Contents>")
             })
             .collect();
         let next = next
@@ -638,6 +685,11 @@ pub mod tests {
                 keys.len()
             ),
         ))
+    }
+
+    fn page(keys: &[(&str, &str)], next: Option<&str>, truncated: bool) -> Reply {
+        let sized: Vec<(&str, &str, u64)> = keys.iter().map(|(k, at)| (*k, *at, 1)).collect();
+        page_with_sizes(&sized, next, truncated)
     }
 
     fn s3_error(status: u16, code: &str) -> Reply {
@@ -685,10 +737,40 @@ pub mod tests {
         })
         .await;
         let store = s3(&url, Duration::from_secs(5));
-        assert!(store.contains(&key).await.unwrap());
-        assert!(!store.contains(&partial).await.unwrap());
+        assert_eq!(
+            store.contains(&key).await.unwrap(),
+            Some(CheckpointObject::new(key.clone(), Some(1)))
+        );
+        assert_eq!(store.contains(&partial).await.unwrap(), None);
         let seen = seen.lock().unwrap();
         assert!(seen.iter().all(|q| q.contains("max-keys=1")), "{seen:?}");
+    }
+
+    /// S3 `ListObjectsV2` already returns `<Size>` on each object; both
+    /// `contains` and `newest` preserve it without issuing extra requests.
+    #[tokio::test]
+    async fn s3_preserves_object_size_from_list_objects_v2() {
+        let older = format!("{PREFIX}older.tar.gz");
+        let newer = format!("{PREFIX}newer.tar.gz");
+        let (a, b) = (older.clone(), newer.clone());
+        let (url, seen) = s3_endpoint(move |query| {
+            if query.contains(&format!("prefix={b}")) {
+                page_with_sizes(&[(&b, LATER, 9_876_543)], None, false)
+            } else {
+                page_with_sizes(&[(&a, AT, 123_456), (&b, LATER, 9_876_543)], None, false)
+            }
+        })
+        .await;
+        let store = s3(&url, Duration::from_secs(5));
+        assert_eq!(
+            store.contains(&newer).await.unwrap(),
+            Some(CheckpointObject::new(newer.clone(), Some(9_876_543)))
+        );
+        assert_eq!(
+            store.newest(PREFIX).await.unwrap(),
+            Some(CheckpointObject::new(newer, Some(9_876_543)))
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -710,7 +792,10 @@ pub mod tests {
         })
         .await;
         let store = s3(&url, Duration::from_secs(5));
-        assert_eq!(store.newest(PREFIX).await.unwrap(), Some(second));
+        assert_eq!(
+            store.newest(PREFIX).await.unwrap(),
+            Some(CheckpointObject::new(second, Some(1)))
+        );
         assert_eq!(seen.lock().unwrap().len(), 2);
         let (url, _) = s3_endpoint(|_| page(&[], None, false)).await;
         assert_eq!(
@@ -745,7 +830,10 @@ pub mod tests {
             })
             .await;
             let store = s3(&url, Duration::from_secs(5));
-            assert_eq!(store.newest(PREFIX).await.unwrap(), Some(expected));
+            assert_eq!(
+                store.newest(PREFIX).await.unwrap(),
+                Some(CheckpointObject::new(expected, Some(1)))
+            );
         }
     }
 
@@ -770,7 +858,7 @@ pub mod tests {
                 .newest(PREFIX)
                 .await
                 .unwrap(),
-            Some(expected)
+            Some(CheckpointObject::new(expected, Some(1)))
         );
         assert_eq!(seen.lock().unwrap().len(), 12);
     }

@@ -5885,6 +5885,34 @@ pub(crate) fn build_turn_metric_counts(
     (turn_counts, cumulative_counts)
 }
 
+/// Build an `AgentTurnMetricPayload` with token counts and per-pod telemetry.
+fn build_agent_turn_metric_payload(
+    ctx: &PromptContext,
+    usage: &crate::usage::TurnUsage,
+    channel_id: Option<uuid::Uuid>,
+    turn_id: &str,
+    stop_reason: Option<buzz_core::agent_turn_metric::StopReason>,
+    pod_telemetry: Option<buzz_core::agent_turn_metric::PodTelemetrySnapshot>,
+) -> buzz_core::agent_turn_metric::AgentTurnMetricPayload {
+    let (turn_counts, cumulative_counts) = build_turn_metric_counts(usage);
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    buzz_core::agent_turn_metric::AgentTurnMetricPayload {
+        harness: ctx.harness_name.clone(),
+        model: usage.model.clone(),
+        channel_id: channel_id.map(|id| id.to_string()),
+        session_id: Some(usage.session_id.clone()),
+        turn_id: Some(turn_id.to_string()),
+        turn_seq: Some(usage.turn_seq),
+        timestamp,
+        turn: turn_counts,
+        cumulative: cumulative_counts,
+        delta_reliable: usage.delta_reliable,
+        stop_reason,
+        pricing_identity: usage.pricing_identity.clone(),
+        pod_telemetry,
+    }
+}
+
 /// Best-effort: build and publish a `kind:44200` NIP-AM agent turn metric event.
 ///
 /// Does nothing when `usage` is `None` (goose emitted no usage notification
@@ -5899,7 +5927,6 @@ async fn publish_agent_turn_metric(
     turn_id: &str,
     stop_reason: Option<buzz_core::agent_turn_metric::StopReason>,
 ) {
-    use buzz_core::agent_turn_metric::AgentTurnMetricPayload;
     use nostr::{EventBuilder, Kind, Tag};
 
     let (usage, owner_pk) = match (usage, ctx.agent_owner_pubkey.as_ref()) {
@@ -5907,22 +5934,14 @@ async fn publish_agent_turn_metric(
         _ => return,
     };
 
-    let (turn_counts, cumulative_counts) = build_turn_metric_counts(&usage);
-    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let payload = AgentTurnMetricPayload {
-        harness: ctx.harness_name.clone(),
-        model: usage.model.clone(),
-        channel_id: channel_id.map(|id| id.to_string()),
-        session_id: Some(usage.session_id.clone()),
-        turn_id: Some(turn_id.to_string()),
-        turn_seq: Some(usage.turn_seq),
-        timestamp,
-        turn: turn_counts,
-        cumulative: cumulative_counts,
-        delta_reliable: usage.delta_reliable,
+    let payload = build_agent_turn_metric_payload(
+        ctx,
+        &usage,
+        channel_id,
+        turn_id,
         stop_reason,
-        pricing_identity: usage.pricing_identity.clone(),
-    };
+        Some(crate::observer::pod_event_counters().snapshot()),
+    );
     let ciphertext = match buzz_core::agent_turn_metric::encrypt_agent_turn_metric(
         &ctx.agent_keys,
         owner_pk,
@@ -5964,7 +5983,9 @@ async fn publish_agent_turn_metric(
     };
     const METRIC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
     match tokio::time::timeout(METRIC_TIMEOUT, ctx.rest_client.submit_event(&event)).await {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => {
+            crate::observer::pod_event_counters().record_turn_metric_published();
+        }
         Ok(Err(e)) => tracing::warn!(
             target: "pool::metrics",
             session_id,
@@ -10820,6 +10841,70 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             Some(buzz_core::agent_turn_metric::StopReason::EndTurn),
         )
         .await;
+    }
+
+    #[test]
+    fn test_build_agent_turn_metric_payload_includes_pod_telemetry() {
+        let agent_keys = nostr::Keys::generate();
+        let owner_keys = nostr::Keys::generate();
+        let ctx = make_prompt_context_with_owner(&agent_keys, owner_keys.public_key());
+        let counters = crate::observer::PodEventCounters::new();
+        counters.record_observer_frame_sent();
+        counters.record_observer_frame_dropped();
+        counters.record_job_event_published();
+        counters.record_turn_metric_published();
+        counters.record_checkpoint_bytes(4096);
+
+        let usage = crate::usage::TurnUsage {
+            session_id: "sess-telemetry".to_string(),
+            turn_seq: 1,
+            delta_reliable: true,
+            turn_input_tokens: Some(120),
+            turn_output_tokens: Some(30),
+            turn_total_tokens: Some(150),
+            turn_cost_usd: Some(0.002),
+            turn_cache_read_tokens: None,
+            turn_cache_write_tokens: None,
+            cumulative_input_tokens: Some(120),
+            cumulative_output_tokens: Some(30),
+            cumulative_total_tokens: Some(150),
+            cumulative_cost_usd: Some(0.002),
+            cumulative_cache_read_tokens: None,
+            cumulative_cache_write_tokens: None,
+            model: Some("claude-sonnet-4-5".into()),
+            pricing_identity: None,
+        };
+        let payload = build_agent_turn_metric_payload(
+            &ctx,
+            &usage,
+            None,
+            "turn-1",
+            Some(buzz_core::agent_turn_metric::StopReason::EndTurn),
+            Some(counters.snapshot()),
+        );
+        let snap = payload.pod_telemetry.as_ref().expect("pod_telemetry");
+        assert_eq!(snap.observer_frames_sent, 1);
+        assert_eq!(snap.observer_frames_dropped, 1);
+        assert_eq!(snap.job_events_published, 1);
+        assert_eq!(snap.turn_metrics_published, 1);
+        assert_eq!(snap.events_emitted, 2);
+        assert_eq!(snap.checkpoint_bytes, Some(4096));
+
+        let ct = buzz_core::agent_turn_metric::encrypt_agent_turn_metric(
+            &agent_keys,
+            &owner_keys.public_key(),
+            &payload,
+        )
+        .expect("encrypt");
+        let ev = nostr::EventBuilder::new(
+            nostr::Kind::Custom(buzz_core::kind::KIND_AGENT_TURN_METRIC as u16),
+            ct,
+        )
+        .sign_with_keys(&agent_keys)
+        .expect("sign");
+        let decoded = buzz_core::agent_turn_metric::decrypt_agent_turn_metric(&owner_keys, &ev)
+            .expect("decrypt");
+        assert_eq!(decoded.pod_telemetry, payload.pod_telemetry);
     }
 
     /// `build_turn_metric_counts` maps exact turn and cumulative totals from

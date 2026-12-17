@@ -18,11 +18,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_backend_kubernetes::lifecycle::{
-    annotation, classify, sandbox_resource, Container, Observation, PodObservation, State,
-    AGENT_CONTAINER, CHECKPOINT, CHECKPOINTING, CHECKPOINTING_DISABLED, CHECKPOINT_SOURCE,
-    ENDED_AT, ENDED_REASON, GENERATION, INITIAL_POD, LABEL_BINDING_VERSION, LABEL_MANAGED_BY,
-    LIFECYCLE, LIFECYCLE_ENDED, MANAGED_BY, RECOVERED_FROM, RESTORE_CHECKPOINT,
-    SANDBOX_BINDING_VERSION,
+    annotation, classify, is_checkpoint_key, sandbox_resource, Container, Observation,
+    PodObservation, State, AGENT_CONTAINER, ANNOTATION_CHECKPOINT_BYTES, ANNOTATION_UPTIME_SECONDS,
+    CHECKPOINT, CHECKPOINTING, CHECKPOINTING_DISABLED, CHECKPOINT_SOURCE, ENDED_AT, ENDED_REASON,
+    GENERATION, INITIAL_POD, LABEL_BINDING_VERSION, LABEL_MANAGED_BY, LIFECYCLE, LIFECYCLE_ENDED,
+    MANAGED_BY, RECOVERED_FROM, RESTORE_CHECKPOINT, SANDBOX_BINDING_VERSION,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::StreamExt;
@@ -148,6 +148,83 @@ pub struct Summary {
     pub held: u64,
     pub ignored: u64,
     pub conflicts: u64,
+    /// Sum of active sandbox uptime seconds observed in this pass.
+    pub active_uptime_seconds_total: u64,
+    /// Oldest active sandbox age in seconds observed in this pass (0 when none).
+    pub active_oldest_uptime_seconds: u64,
+    /// Sessions/tombstones with a confirmed checkpoint observed in this pass.
+    pub checkpoint_objects_observed: u64,
+}
+
+/// Non-negative whole seconds elapsed between `created` and `end`, computed
+/// from the apiserver clock (`now - creation_timestamp` or
+/// `ended_at - creation_timestamp`).
+pub fn uptime_seconds(created: Option<DateTime<Utc>>, end: DateTime<Utc>) -> Option<u64> {
+    created.map(|c| (end - c).num_seconds().max(0) as u64)
+}
+
+const SESSION_DURATION_BUCKETS_S: [f64; 9] = [
+    60.0, 300.0, 900.0, 1_800.0, 3_600.0, 7_200.0, 14_400.0, 28_800.0, 86_400.0,
+];
+
+const CHECKPOINT_BYTES_BUCKETS: [f64; 8] = [
+    1_024.0,
+    65_536.0,
+    1_048_576.0,
+    10_485_760.0,
+    52_428_800.0,
+    104_857_600.0,
+    524_288_000.0,
+    1_073_741_824.0,
+];
+
+/// Prometheus builder with explicit histogram buckets for capacity telemetry.
+pub fn prometheus_builder() -> metrics_exporter_prometheus::PrometheusBuilder {
+    use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+    PrometheusBuilder::new()
+        .set_buckets_for_metric(
+            Matcher::Full("buzz_sandbox_session_duration_seconds".into()),
+            &SESSION_DURATION_BUCKETS_S,
+        )
+        .expect("valid session duration buckets")
+        .set_buckets_for_metric(
+            Matcher::Full("buzz_sandbox_checkpoint_bytes".into()),
+            &CHECKPOINT_BYTES_BUCKETS,
+        )
+        .expect("valid checkpoint byte buckets")
+}
+
+/// Register Prometheus descriptions for sandbox capacity & checkpoint telemetry.
+pub fn describe_telemetry_metrics() {
+    metrics::describe_gauge!(
+        "buzz_sandbox_active_uptime_seconds_total",
+        metrics::Unit::Seconds,
+        "Sum of active sandbox uptime seconds in the namespace"
+    );
+    metrics::describe_gauge!(
+        "buzz_sandbox_active_oldest_uptime_seconds",
+        metrics::Unit::Seconds,
+        "Oldest active sandbox age in seconds in the namespace (0 when none)"
+    );
+    metrics::describe_histogram!(
+        "buzz_sandbox_session_duration_seconds",
+        metrics::Unit::Seconds,
+        "Sandbox session duration in seconds recorded on session termination"
+    );
+    metrics::describe_histogram!(
+        "buzz_sandbox_checkpoint_bytes",
+        metrics::Unit::Bytes,
+        "Confirmed checkpoint archive size in bytes recorded on session tombstone"
+    );
+    metrics::describe_counter!(
+        "buzz_sandbox_checkpoint_bytes_total",
+        metrics::Unit::Bytes,
+        "Cumulative confirmed checkpoint archive bytes recorded on session tombstones"
+    );
+    metrics::describe_gauge!(
+        "buzz_sandbox_checkpoint_objects_observed",
+        "Observed sessions and tombstones with a confirmed checkpoint in the latest pass"
+    );
 }
 
 fn state_label(state: &State) -> &'static str {
@@ -192,6 +269,15 @@ pub fn record_pass(namespace: &str, result: &Result<Summary, String>) {
             metrics::gauge!("buzz_sandbox_reaper_checkpoint_holds",
                 "namespace" => namespace.to_string())
             .set(summary.held as f64);
+            metrics::gauge!("buzz_sandbox_active_uptime_seconds_total",
+                "namespace" => namespace.to_string())
+            .set(summary.active_uptime_seconds_total as f64);
+            metrics::gauge!("buzz_sandbox_active_oldest_uptime_seconds",
+                "namespace" => namespace.to_string())
+            .set(summary.active_oldest_uptime_seconds as f64);
+            metrics::gauge!("buzz_sandbox_checkpoint_objects_observed",
+                "namespace" => namespace.to_string())
+            .set(summary.checkpoint_objects_observed as f64);
             metrics::gauge!("buzz_sandbox_reaper_last_success_timestamp_seconds",
                 "namespace" => namespace.to_string())
             .set(chrono::Utc::now().timestamp() as f64);
@@ -427,6 +513,29 @@ impl<S: CheckpointStore> Reconciler<S> {
             {
                 Ok(()) => {
                     *summary.states.entry(state_label(&state)).or_default() += 1;
+                    if matches!(state, State::Active) {
+                        let secs = uptime_seconds(observation.created, now).unwrap_or(0);
+                        summary.active_uptime_seconds_total =
+                            summary.active_uptime_seconds_total.saturating_add(secs);
+                        summary.active_oldest_uptime_seconds =
+                            summary.active_oldest_uptime_seconds.max(secs);
+                    }
+                    let has_confirmed_checkpoint = match (&state, &action) {
+                        (State::Ended { expired: false }, _) => {
+                            annotation(&sandbox, CHECKPOINT).is_some_and(is_checkpoint_key)
+                        }
+                        (
+                            _,
+                            Action::Tombstone {
+                                source: Some(_), ..
+                            },
+                        ) => true,
+                        (_, Action::Hold { .. }) => evidence.has_confirmed_checkpoint(),
+                        _ => false,
+                    };
+                    if has_confirmed_checkpoint {
+                        summary.checkpoint_objects_observed += 1;
+                    }
                     return Ok(());
                 }
                 Err(ApplyError::Other(error)) => return Err(error),
@@ -615,7 +724,12 @@ impl<S: CheckpointStore> Reconciler<S> {
                 reason,
                 checkpoint,
                 source,
+                checkpoint_bytes,
             } => {
+                let uptime_secs = uptime_seconds(
+                    sandbox.metadata.creation_timestamp.as_ref().map(|t| t.0),
+                    now,
+                );
                 tracing::info!(
                     namespace,
                     sandbox = name,
@@ -623,13 +737,23 @@ impl<S: CheckpointStore> Reconciler<S> {
                     reason = reason.as_str(),
                     checkpoint,
                     source,
+                    uptime_secs,
+                    checkpoint_bytes,
                     dry_run = self.dry_run,
                     "tombstoning session"
                 );
                 if self.dry_run {
                     return Ok(());
                 }
-                let patch = tombstone_patch(sandbox, reason.as_str(), checkpoint, *source, now);
+                let patch = tombstone_patch(
+                    sandbox,
+                    reason.as_str(),
+                    checkpoint,
+                    *source,
+                    uptime_secs,
+                    *checkpoint_bytes,
+                    now,
+                );
                 match self
                     .sandboxes(namespace)
                     .patch(name, &PatchParams::default(), &Patch::Merge(&patch))
@@ -644,6 +768,27 @@ impl<S: CheckpointStore> Reconciler<S> {
                 metrics::counter!("buzz_sandbox_reaper_tombstones_total",
                     "namespace" => namespace.to_string(), "reason" => reason.as_str())
                 .increment(1);
+                if let Some(secs) = uptime_secs {
+                    metrics::histogram!(
+                        "buzz_sandbox_session_duration_seconds",
+                        "namespace" => namespace.to_string(),
+                        "reason" => reason.as_str()
+                    )
+                    .record(secs as f64);
+                }
+                if let (Some(src), Some(bytes)) = (*source, *checkpoint_bytes) {
+                    metrics::histogram!(
+                        "buzz_sandbox_checkpoint_bytes",
+                        "namespace" => namespace.to_string(),
+                        "source" => src
+                    )
+                    .record(bytes as f64);
+                    metrics::counter!(
+                        "buzz_sandbox_checkpoint_bytes_total",
+                        "namespace" => namespace.to_string()
+                    )
+                    .increment(bytes);
+                }
                 self.report(
                     namespace,
                     sandbox,
@@ -755,15 +900,19 @@ impl<S: CheckpointStore> Reconciler<S> {
 }
 
 /// The one write that ends a session: a JSON merge patch guarded by the
-/// observed resourceVersion. It only ever sets `Suspended`. A `None` source
-/// removes any `checkpoint-source` (merge patch `null`).
+/// observed resourceVersion. It only ever sets `Suspended`. A `None` source,
+/// uptime, or checkpoint byte size removes any stale value (merge patch `null`).
 pub fn tombstone_patch(
     sandbox: &DynamicObject,
     reason: &str,
     checkpoint: &str,
     source: Option<&str>,
+    uptime_secs: Option<u64>,
+    checkpoint_bytes: Option<u64>,
     now: DateTime<Utc>,
 ) -> serde_json::Value {
+    let uptime = uptime_secs.map(|secs| secs.to_string());
+    let bytes = checkpoint_bytes.map(|b| b.to_string());
     json!({
         "metadata": {
             "resourceVersion": sandbox.metadata.resource_version,
@@ -773,6 +922,8 @@ pub fn tombstone_patch(
                 (ENDED_AT): now.to_rfc3339_opts(SecondsFormat::Secs, true),
                 (CHECKPOINT): checkpoint,
                 (CHECKPOINT_SOURCE): source,
+                (ANNOTATION_UPTIME_SECONDS): uptime,
+                (ANNOTATION_CHECKPOINT_BYTES): bytes,
             },
         },
         "spec": {"operatingMode": "Suspended"},
