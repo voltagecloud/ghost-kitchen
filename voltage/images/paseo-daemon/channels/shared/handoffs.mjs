@@ -181,7 +181,9 @@ export function summarizeHandoff(agent, entries, previous = null) {
   const finished = agent.attentionReason === "finished" ||
     rows.some((entry) => entry.turnId === latestTurn && entry.turnMetrics?.length);
   const waiting = storedWaiting(agent);
-  const worker = workerStatus(rows, latestTurn, agent.status === "running");
+  // A shared-channel post can end with a link without asking a worker to run.
+  const threads = agent.provider === "buzz-threads" || agent.provider?.startsWith("buzz-threads/");
+  const worker = threads ? null : workerStatus(rows, latestTurn, agent.status === "running");
   // The watch's evidence-based state names a failed or silent turn better than `error` or `running`.
   const status = agent.archivedAt || agent.status === "closed" ? "Closed"
     : pending ? "Blocked"

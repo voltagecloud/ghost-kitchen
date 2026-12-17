@@ -355,6 +355,9 @@ const active = { updatedAt: now, status: "running", activeTurn: { turnId: "live"
   const end = link(`buzz-thread:${root}:${prompt}`, url, "live");
   assert.equal(summarizeHandoff(callback, [tool(96), completed, end]).status, "Turn completed");
   assert.equal(summarizeHandoff(callback, [tool(96), end]).status, "Unconfirmed");
+  for (const provider of ["buzz-threads", "buzz-threads/buzz"]) {
+    assert.equal(summarizeHandoff({ ...callback, provider }, [end]).status, "Finished");
+  }
   assert.equal(summarizeHandoff(callback, [...sent, pickup, completed, note("Blocked: waiting for approval")]).status, "Blocked");
 }
 assert.equal(summarizeHandoff({ status: "idle", updatedAt: before }, []).status, "Starting");

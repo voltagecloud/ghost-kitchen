@@ -1693,17 +1693,15 @@ impl<R: BridgeRelay> Bridge<R> {
                     p.silence_deadline = None;
                     return Ok(());
                 }
-                let reason = p.stop_reason.clone().unwrap_or_else(|| "end_turn".into());
-                // An ACP reply can also end on a manager refusal. Only a
-                // successful remote turn can attest to completion here.
-                if reason == "end_turn" {
-                    if let Some(prompt) = &p.event_id {
-                        let update =
-                            worker_marker(&id, prompt, "completed", "Worker turn completed");
-                        self.send(update).await?;
-                    }
+                // The harness also reports "ok" for a refusal or token limit.
+                // The response fallback cannot attest to successful completion.
+                let reason = p.stop_reason.clone();
+                if let (Some("end_turn"), Some(prompt)) = (reason.as_deref(), &p.event_id) {
+                    let update = worker_marker(&id, prompt, "completed", "Worker turn completed");
+                    self.send(update).await?;
                 }
-                self.finish(&id, &reason).await
+                self.finish(&id, reason.as_deref().unwrap_or("end_turn"))
+                    .await
             }
             Signal::Liveness { turn_id } => {
                 self.touch_turn(&turn_id, channel, true);
