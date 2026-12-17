@@ -445,6 +445,7 @@ run_unit_tests() {
     handlers::auth::tests::handle_auth_pairing_mismatch_runs_full_root_denial_path
     handlers::auth::tests::shadow_root_auth_records_pairing_denial
     handlers::auth::tests::shadow_root_auth_records_unavailable_owner_read
+    handlers::ingest::postgres_tests::check_channel_write_denies_when_channel_lookup_fails
     handlers::ingest::postgres_tests::relay_admin_ban_maps_to_blocked_auth_failure
     handlers::ingest::postgres_tests::relay_admin_internal_maps_to_error_not_client_fault
     handlers::ingest::postgres_tests::dispatch_distinguishes_denial_from_uncertain_commit
