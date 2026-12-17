@@ -21,6 +21,13 @@ cargo test -p buzz-test-client -- --ignored
 Run these from the repository root. GitHub Actions and Order Up use the same
 scripts for test selection. The runner supplies tools, caches and services.
 
+For pull requests under 100 files, GitHub Actions can skip both PostgreSQL
+jobs when the only Rust inputs are agent or CLI source files.
+`scripts/ci/database_scope.py` checks Cargo dependencies and PostgreSQL test
+discovery first. Agent-only changes can also skip relay integration. CLI
+changes still run integration because the tests invoke the CLI. Shared Rust
+inputs, uncertain scope, and Rust pushes to main keep all database jobs.
+
 The file-size tests in `scripts/ci/repo.sh` need Git with SSH signing support
 and `ssh-keygen` from OpenSSH. They generate a temporary identity outside the
 fixture repositories and verify a signed commit locally. They need no personal

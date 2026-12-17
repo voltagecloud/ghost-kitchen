@@ -9,6 +9,42 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
+
+import database_scope
+
+
+class DatabaseScope(unittest.TestCase):
+    agent = "crates/buzz-sandbox-reaper/src/routing.rs"
+    cli = "crates/buzz-cli/src/main.rs"
+
+    def setUp(self):
+        self.packages = [{"name": p, "dependencies": []} for p in database_scope.AGENTS]
+
+    def test_shared_inputs_require_both_jobs(self):
+        for path in ["Cargo.lock", "crates/buzz-core/src/lib.rs", ".config/nextest.toml",
+                     "migrations/001.sql", "crates/buzz-cli/Cargo.toml", "crates/new/src/lib.rs"]:
+            self.assertEqual(database_scope.scope([self.agent, path]), {})
+        self.assertEqual(database_scope.scope([]), {})
+
+    def test_dependency_or_new_database_test_keeps_coverage(self):
+        for consumer in ["buzz-relay", "buzz-cli"]:
+            packages = self.packages + [{"name": consumer, "dependencies": [{"name": "buzz-agent"}]}]
+            self.assertFalse(database_scope.isolated(packages))
+        self.assertFalse(database_scope.isolated(self.packages[1:]))
+        with patch("subprocess.check_output", side_effect=[
+            json.dumps({"packages": self.packages}), b"buzz-agent\n",
+        ]):
+            self.assertEqual(database_scope.scope([self.agent]), {})
+
+    def test_worker_only_and_cli_changes(self):
+        for paths, skip_integration in [([self.agent], True), ([self.cli, self.agent], False)]:
+            with patch("subprocess.check_output", side_effect=[
+                json.dumps({"packages": self.packages}), b"",
+            ]):
+                self.assertEqual(database_scope.scope(paths), {
+                    "skip_postgres": True, "skip_integration": skip_integration,
+                })
 
 
 class Enrollment(unittest.TestCase):
