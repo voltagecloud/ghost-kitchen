@@ -436,7 +436,7 @@ Apache-2.0
 
 ## Git in coding runtimes
 
-The harness configures agent authorship, Nostr commit/tag signing, and Git
+By default, the harness configures agent authorship, Nostr commit/tag signing, and Git
 credentials for native runtime shells and declared MCP servers. Author names
 use `BUZZ_ACP_DISPLAY_NAME` (sanitized, with an npub fallback); email retains
 the public key and relay host. Inherited author/committer name and email
@@ -445,6 +445,14 @@ Credential helpers are scoped to the selected
 relay's `/git` URLs. Existing `GIT_CONFIG_*` entries are preserved before the
 harness's overrides, and the complete block is forwarded to the MCP server
 through its private env file for agents that clear their MCP child environment.
+
+With `BUZZ_GIT_IDENTITY=user`, Git uses the operator's configured author and
+signing key. Hosted workers use the dedicated SSH signing key registered with
+the owner's GitHub account. The base prompt supplies a `git commit --trailer`
+argument with `Agent-Pubkey: <64 hex digits>` from the running agent's Nostr
+public key. This records attribution without assigning a GitHub co-author.
+The Git signature covers the trailer. It does not prove possession of the
+agent's Nostr key. Preserve the trailer in the squash message.
 
 `buzz-acp` includes both Git helpers as multicall personalities, so standalone
 and remote launches need no separate signer installation. The harness creates
