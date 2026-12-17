@@ -39,6 +39,11 @@ pub const SOCKET_ENV: &str = "BUZZ_TOOLS_SOCKET";
 /// environment. Credential-looking names are still refused.
 pub const ENV_ALLOW_VAR: &str = "BUZZ_TOOLS_ENV_ALLOW";
 
+// Only the managed, isolated reporting profile has this mount. It exists
+// before either container starts and is independent of socket readiness.
+const OBSERVATIONS: &str = "/run/buzz-observations";
+const TOOLS_OBSERVATIONS: &str = "/run/buzz-tools-observations";
+
 const MAX_HEADER_BYTES: u64 = 256 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 32;
@@ -257,7 +262,8 @@ async fn handle(
     let Some(header) = header.filter(|h| h.v == 1) else {
         return reject(&mut w, "bad request").await;
     };
-    let env = build_child_env(snapshot, &header.env, workspace);
+    let mut env = build_child_env(snapshot, &header.env, workspace);
+    restrict_job_env(&mut env, Path::new(TOOLS_OBSERVATIONS), true)?;
     let cwd = resolve_cwd(workspace, header.cwd.as_deref());
     match header.mode {
         Mode::Mcp => run_mcp(r, w, env, cwd).await,
@@ -361,17 +367,37 @@ async fn run_exec(
     write_frame(&mut w, TAG_EXIT, &(code as i32).to_be_bytes()).await
 }
 
+// Both exec and MCP carry the provider's environment, including values
+// merged from the sealed MCP file or extra_env. Filter the complete header
+// before it reaches a tools-owned socket. Repeat in the child environment.
+fn restrict_job_env(
+    env: &mut BTreeMap<String, String>,
+    mount: &Path,
+    child: bool,
+) -> io::Result<()> {
+    if mount.try_exists()? {
+        env.retain(|name, _| {
+            (child && (base_allowed(name) || name == "BUZZ_WORKSPACE"))
+                || (CLIENT_ENV.contains(&name.as_str())
+                    && !matches!(name.as_str(), "BUZZ_PRIVATE_KEY" | "BUZZ_AUTH_TAG"))
+        });
+    }
+    Ok(())
+}
+
 /// Connect, send `header`, and return the stream.
 async fn open(
     socket: &Path,
-    header: &Header,
+    mut header: Header,
+    mount: &Path,
 ) -> io::Result<(
     BufReader<tokio::net::unix::OwnedReadHalf>,
     tokio::net::unix::OwnedWriteHalf,
 )> {
+    restrict_job_env(&mut header.env, mount, false)?;
     let stream = UnixStream::connect(socket).await?;
     let (r, mut w) = stream.into_split();
-    let mut line = serde_json::to_vec(header).map_err(io::Error::other)?;
+    let mut line = serde_json::to_vec(&header).map_err(io::Error::other)?;
     line.push(b'\n');
     w.write_all(&line).await?;
     Ok((BufReader::new(r), w))
@@ -402,7 +428,7 @@ pub async fn run_connector(socket: &Path) -> i32 {
             .map(|p| p.to_string_lossy().into_owned()),
         argv: vec![],
     };
-    let (mut r, mut w) = match open(socket, &header).await {
+    let (mut r, mut w) = match open(socket, header, Path::new(OBSERVATIONS)).await {
         Ok(x) => x,
         Err(e) => {
             eprintln!("buzz-dev-mcp: tools bridge unavailable: {e}");
@@ -449,7 +475,7 @@ pub async fn exec(
             .map(|p| p.to_string_lossy().into_owned()),
         argv,
     };
-    let (mut r, _w) = open(socket, &header).await?;
+    let (mut r, _w) = open(socket, header, Path::new(OBSERVATIONS)).await?;
     let mut out = ExecOutput {
         stdout: vec![],
         stderr: vec![],

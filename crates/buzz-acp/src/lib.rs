@@ -7774,15 +7774,12 @@ fn mcp_servers_with_env(
                     });
                 }
             }
-            // Adapters can clear their child environment. Give the local MCP
-            // shell the socket through the sealed MCP file, never a grant.
+            // A managed tools connector needs the public bridge route even
+            // when the profile overrides the operator's forward list.
             #[cfg(unix)]
             if buzz_server && config.bound_session.is_some() && !config.deny_only {
                 if let Some(path) = lookup(job_env::SOCKET).filter(|p| !p.is_empty()) {
-                    env.push(EnvVar {
-                        name: job_env::SOCKET.into(),
-                        value: path,
-                    });
+                    env.push(mcp_env::job_route(path, lookup("BUZZ_TOOLS_SOCKET")));
                 }
             }
             let forwarded =

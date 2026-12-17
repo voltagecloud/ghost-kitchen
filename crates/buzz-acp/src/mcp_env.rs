@@ -32,6 +32,23 @@ const INLINE_ENV: [&str; 6] = [
     "PATH",
 ];
 
+const TOOLS_BRIDGE: &str = "/run/buzz-tools/tools.sock";
+
+#[cfg(unix)]
+pub(crate) fn job_route(socket: String, bridge: Option<String>) -> EnvVar {
+    if socket == "/run/buzz-job/private/events.sock" && bridge.as_deref() == Some(TOOLS_BRIDGE) {
+        EnvVar {
+            name: "BUZZ_TOOLS_SOCKET".into(),
+            value: TOOLS_BRIDGE.into(),
+        }
+    } else {
+        EnvVar {
+            name: "BUZZ_JOB_EVENT_SOCKET".into(),
+            value: socket,
+        }
+    }
+}
+
 /// MCP servers ready for `session/new`. Keep this alive until the adapter
 /// pool has shut down: adapters respawn MCP servers, which read the files
 /// again, and dropping it removes them.
@@ -48,7 +65,13 @@ impl McpEnvironment {
         for (index, server) in servers.iter_mut().enumerate() {
             let (inline, private): (Vec<_>, Vec<_>) = std::mem::take(&mut server.env)
                 .into_iter()
-                .partition(|var| INLINE_ENV.contains(&var.name.as_str()));
+                .partition(|var| {
+                    // The connector selects its role before reading this file.
+                    // The Pod's fixed bridge path is public. Keep any other
+                    // operator value sealed, including the private job socket.
+                    INLINE_ENV.contains(&var.name.as_str())
+                        || (var.name == "BUZZ_TOOLS_SOCKET" && var.value == TOOLS_BRIDGE)
+                });
             server.env = inline;
             if !private.is_empty() {
                 let path = dir.path().join(format!("env-{index}.json"));
@@ -145,6 +168,30 @@ mod tests {
         }
         drop(sealed);
         assert!(!Path::new(&path).exists(), "dropping removes the file");
+    }
+
+    #[test]
+    fn only_the_fixed_bridge_route_survives_an_adapter_clearing_its_environment() {
+        let sealed = McpEnvironment::seal(vec![
+            server(vec![
+                var("BUZZ_TOOLS_SOCKET", "/run/buzz-tools/tools.sock"),
+                var("BUZZ_JOB_EVENT_SOCKET", "/run/buzz-job/private/events.sock"),
+                var("BUZZ_PRIVATE_KEY", "synthetic-private-key"),
+            ]),
+            server(vec![var("BUZZ_TOOLS_SOCKET", "/private/other.sock")]),
+        ])
+        .unwrap();
+        assert_eq!(sealed.servers[0].env[0].name, "BUZZ_TOOLS_SOCKET");
+        assert_eq!(sealed.servers[0].env[0].value, "/run/buzz-tools/tools.sock");
+        assert_eq!(sealed.servers[1].env[0].name, ENV_FILE_VAR);
+        let wire = serde_json::to_string(&sealed.servers).unwrap();
+        for secret in [
+            "/private/other.sock",
+            "BUZZ_JOB_EVENT_SOCKET",
+            "synthetic-private-key",
+        ] {
+            assert!(!wire.contains(secret));
+        }
     }
 
     #[test]

@@ -111,28 +111,46 @@ impl Outbox {
         project: &str,
         body: Body,
     ) -> Result<u64, OutboxError> {
-        if self.journal.pending.len() >= MAX_PENDING {
+        self.enqueue_batch(grant, project, vec![body])
+    }
+
+    /// Persist one nonempty observation batch in a single journal snapshot.
+    /// Returns the first sequence. Every body still has its own sequence and
+    /// requires its own owner acknowledgement.
+    pub fn enqueue_batch(
+        &mut self,
+        grant: &ScopeGrant,
+        project: &str,
+        bodies: Vec<Body>,
+    ) -> Result<u64, OutboxError> {
+        if bodies.is_empty() {
+            return Err(JobEventError::MalformedPayload.into());
+        }
+        if bodies.len() > MAX_PENDING.saturating_sub(self.journal.pending.len()) {
             return Err(OutboxError::Full);
         }
         if grant.ids_for(project).is_none() {
             return Err(JobEventError::Misplaced.into());
         }
-        body.validate()?;
+        let first = self.journal.next_seq;
         let mut next = Journal {
-            next_seq: self.journal.next_seq,
+            next_seq: first,
             pending: self.journal.pending.clone(),
         };
-        let seq = next.next_seq;
-        next.next_seq = next.next_seq.saturating_add(1);
-        next.pending.push(Entry {
-            seq,
-            project: project.to_owned(),
-            body,
-            attempts: 0,
-            next_attempt_at: 0,
-        });
+        for body in bodies {
+            body.validate()?;
+            let seq = next.next_seq;
+            next.next_seq = seq.checked_add(1).ok_or(OutboxError::Full)?;
+            next.pending.push(Entry {
+                seq,
+                project: project.to_owned(),
+                body,
+                attempts: 0,
+                next_attempt_at: 0,
+            });
+        }
         self.commit(next)?;
-        Ok(seq)
+        Ok(first)
     }
 
     /// Rebuild every message due at `now` as a fresh signed event and record

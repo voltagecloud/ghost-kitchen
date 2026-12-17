@@ -159,6 +159,7 @@ impl Target {
         user_env.extend(env.clone());
         // The claim pin is manager metadata. Never forward it to the process.
         user_env.remove(crate::job_journal::PIN);
+        user_env.remove(crate::job_journal::ISOLATED);
         let config = request
             .provider_config
             .as_object_mut()
@@ -612,6 +613,7 @@ mod tests {
         let mut configured = managed(&agent, &owner);
         let keys = [
             crate::job_journal::PIN,
+            crate::job_journal::ISOLATED,
             "BUZZ_JOB_EVENT_SOCKET",
             "BUZZ_JOB_EVENT_GRANT",
             "BUZZ_JOB_EVENT_SCOPE",
@@ -658,13 +660,14 @@ mod tests {
                 )
                 .unwrap();
                 for key in keys {
-                    let forwarded = if key == crate::job_journal::PIN
-                        && matches!(target, Target::Managed { .. })
-                    {
-                        None
-                    } else {
-                        expected
-                    };
+                    let forwarded =
+                        if matches!(key, crate::job_journal::PIN | crate::job_journal::ISOLATED)
+                            && matches!(target, Target::Managed { .. })
+                        {
+                            None
+                        } else {
+                            expected
+                        };
                     assert_eq!(rendered.get(key).map(String::as_str), forwarded, "{key}");
                 }
                 if launch {

@@ -173,6 +173,49 @@ class GateQueue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([body['kind'] for body in bodies],
                          ['heavy_gate_admission', 'runner_result', 'work_split'])
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux peer credentials required')
+    async def test_isolated_wrapper_rejects_wrong_server_and_lost_confirmation(self):
+        with tempfile.TemporaryDirectory() as mount:
+            path = os.path.join(mount, 'submit.sock')
+            frames = []
+
+            async def lose_reply(reader, writer):
+                try:
+                    writer.write(b'a' * 32)
+                    await writer.drain()
+                    frames.append(await reader.read())
+                except ConnectionError:
+                    pass
+                finally:
+                    writer.close()
+
+            script = """
+import heavy, os, sys
+heavy.REPORT_DIRECTORY = sys.argv[1]
+heavy.AGENT_UID = int(sys.argv[2])
+sys.exit(heavy.run(['sh', '-c', 'exit 7']))
+"""
+            server = await asyncio.start_unix_server(lose_reply, path)
+            async with server:
+                for uid in (os.getuid() ^ 1, os.getuid()):
+                    proc = await asyncio.create_subprocess_exec(
+                        sys.executable, '-c', script, mount, str(uid),
+                        env={'PATH': os.environ['PATH'], 'BUZZ_HEAVY_GATE': f'127.0.0.1:{self.port}',
+                             'BUZZ_JOB_EVENT_SOCKET': '/ignored.sock'},
+                        cwd=os.path.dirname(heavy.__file__), stderr=asyncio.subprocess.PIPE)
+                    try:
+                        _, stderr = await asyncio.wait_for(proc.communicate(), 5)
+                    finally:
+                        if proc.returncode is None:
+                            proc.kill()
+                            await proc.wait()
+                    self.assertEqual(proc.returncode, 7)
+                    self.assertEqual(stderr, b'buzz-heavy: local job event enqueue unconfirmed\n')
+            sent = [f for f in frames if f]
+            self.assertEqual(len(sent), 1)
+            self.assertTrue(sent[0].startswith(b'a' * 32))
+            self.assertEqual(json.loads(sent[0][32:])['outcome'], 'failed')
+
     async def test_unconfirmed_submission_does_not_change_command_status(self):
         for reply in (None, b'OK\nextra', b'OK', b'NO\n'):
             release = await self.capture(reply)
