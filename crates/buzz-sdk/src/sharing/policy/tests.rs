@@ -247,6 +247,15 @@ fn teammate_tasks_and_cross_owner_handoffs_preserve_actual_requester() {
             source = link;
         }
     }
+    // Even when the target belongs to the original human, a different
+    // owner's agent still needs the target grant on retry.
+    f.events
+        .retain(|e| !(e.kind.as_u16() == 30180 && e.pubkey == f.other.public_key()));
+    assert_eq!(
+        f.check(&handoff, f.other.public_key(), f.peer.public_key())
+            .unwrap_err(),
+        Error::Denied("agent is private in this channel")
+    );
 }
 
 #[test]
@@ -501,7 +510,51 @@ fn malformed_scope_dm_and_different_threads_are_denied() {
 }
 
 #[test]
-fn same_owner_handoff_in_a_solo_channel_needs_a_grant() {
+fn sibling_exemption_follows_the_human_in_a_team_channel() {
+    let mut f = Fixture::new();
+    let owner = f.owner.public_key();
+    let target = f.peer.public_key();
+    f.events
+        .retain(|e| e.pubkey != target && !(e.kind.as_u16() == 30180 && e.pubkey != owner));
+    let auth = crate::nip_oa::compute_auth_tag(&f.owner, &target, "").unwrap();
+    f.events.push(
+        EventBuilder::new(Kind::Metadata, "{}")
+            .tag(crate::nip_oa::parse_auth_tag(&auth).unwrap())
+            .custom_created_at(Timestamp::from(100))
+            .sign_with_keys(&f.peer)
+            .unwrap(),
+    );
+    let own = signed(
+        &f.owner,
+        9,
+        vec![
+            vec!["h".into(), f.channel.to_string()],
+            vec!["p".into(), f.agent.public_key().to_hex()],
+        ],
+        "plan",
+        101,
+    );
+    f.events.push(own.clone());
+    for root in [own, f.request.clone()] {
+        let link = task::handoff(&root, f.agent.public_key(), target, "review", 103)
+            .unwrap()
+            .custom_created_at(Timestamp::from(102))
+            .sign_with_keys(&f.agent)
+            .unwrap();
+        f.events.push(link.clone());
+        if root.pubkey == owner {
+            assert_eq!(f.check(&link, owner, target).unwrap().human, owner);
+        } else {
+            assert_eq!(
+                f.check(&link, owner, target).unwrap_err(),
+                Error::Denied("agent is private in this channel")
+            );
+        }
+    }
+}
+
+#[test]
+fn private_siblings_round_trip_without_grants() {
     // A channel whose only person is the owner, with two of the owner's agents.
     let relay = Keys::generate();
     let owner = Keys::generate();
@@ -576,12 +629,33 @@ fn same_owner_handoff_in_a_solo_channel_needs_a_grant() {
     .sign_with_keys(&first)
     .unwrap();
     f.events.push(handoff.clone());
-    // The owner's other agent is not the owner: without a grant, it is refused.
-    assert_eq!(
-        f.check(&handoff, owner.public_key(), second.public_key())
-            .unwrap_err(),
-        Error::Denied("agent is private in this channel")
-    );
+    let delegated = f
+        .check(&handoff, owner.public_key(), second.public_key())
+        .unwrap();
+    let mut budget = crate::sharing::budget::Budget::new(&delegated, 103).unwrap();
+    assert!(budget.admit(&delegated, 103).unwrap());
+    assert!(!budget.admit(&delegated, 103).unwrap());
+    let result = task::complete(
+        &handoff,
+        second.public_key(),
+        "done",
+        task::Completion::Reported,
+        false,
+        103,
+    )
+    .unwrap()
+    .custom_created_at(Timestamp::from(103))
+    .sign_with_keys(&second)
+    .unwrap();
+    f.events.push(result.clone());
+    let back = f
+        .check(&result, owner.public_key(), first.public_key())
+        .unwrap();
+    assert_eq!(back.human, owner.public_key());
+    assert_eq!(back.origin.request, request.id);
+    assert!(budget.admit(&back, 103).unwrap());
+    assert!(budget.is_return(&back));
+    assert!(!budget.admit(&back, 103).unwrap());
     f.events.push(
         Grant::builder(second.public_key(), channel, true)
             .unwrap()

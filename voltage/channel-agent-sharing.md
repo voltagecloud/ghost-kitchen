@@ -5,7 +5,7 @@ shared turns in the running harness (#113), wakeup from channel mentions (#114),
 Owners manage sharing with the [owner CLI](#owner-cli).
 
 An owner can share an agent with selected channels. Channel members can mention that agent and work together in its thread.
-Agents can make explicit handoffs to other shared agents. The owner's laptop does not need to remain open.
+Private agents with the same verified owner can hand off that owner's work in a common channel without sharing. The owner's laptop does not need to remain open.
 
 This follows principle 9 of [VISION.md](../VISION.md): teams work in shared channels.
 Brokkr remains the default builder and coordinator. Other specialists participate when a task needs them.
@@ -51,7 +51,7 @@ Launch credentials stay in the manager's namespaced storage.
 Before starting a Sandbox or admitting a new shared turn, verify:
 
 1. The original event signature, explicit agent mention, channel tag, and canonical thread binding.
-2. The current owner-authorized grant for that agent and channel.
+2. The current owner-authorized grant for that agent and channel for teammate work or cross-owner handoffs.
 3. Current membership for the requester and the addressed agent in the same community and channel.
 4. Handoff provenance and remaining work budget when the requester is an agent.
 5. The agent owner's configured namespace, launch registration, quota, and image policy.
