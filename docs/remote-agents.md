@@ -1901,7 +1901,10 @@ Quarantine missing, mismatched or corrupt state for operator recovery.
 For a dedicated build thread, the manager may also set
 `BUZZ_JOB_EVENT_ISOLATED=1` alongside its journal pin. Both settings are
 consumed by the provider. The mode is part of the launch identity and must
-stay fixed on recovery. It requires a matching image with the controller
+stay fixed on recovery. If the manager loses the original claim, UID or
+isolation setting, recovery refuses to replace the ended Sandbox. Restore
+the original settings before retrying, even after an interrupted recovery.
+This mode requires a matching image with the controller
 pin, bridge filtering and wrapper protocol. Leave it unset for ordinary
 tools that use the relay CLI. In this mode the bridge withholds the relay
 signing key, owner attestation and extra environment variables from tools.

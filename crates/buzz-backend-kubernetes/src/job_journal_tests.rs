@@ -15,19 +15,35 @@ struct Launch {
 
 impl Launch {
     fn new() -> Self {
-        let (producer, chat, controller) = (Keys::generate(), Keys::generate(), Keys::generate());
+        Self::attempt(
+            sandbox_fake::Shared::default(),
+            &Keys::generate(),
+            &Keys::generate(),
+            &Keys::generate(),
+            &Uuid::new_v4().to_string(),
+            "attempt",
+        )
+    }
+
+    fn attempt(
+        state: sandbox_fake::Shared,
+        producer: &Keys,
+        chat: &Keys,
+        controller: &Keys,
+        channel: &str,
+        attempt: &str,
+    ) -> Self {
         let agent = producer.public_key();
         let owner = chat.public_key();
         let grant = ScopeGrant::sign(
-            &controller,
+            controller,
             &agent,
-            ("k", "run", "session", "attempt"),
+            ("k", "run", "session", attempt),
             &["project"],
             Timestamp::now().as_secs() + 3600,
         )
         .unwrap();
         let ids = grant.ids_for("project").unwrap();
-        let channel = Uuid::new_v4().to_string();
         let root = "c".repeat(64);
         let namespace = "agents";
         let relay = "wss://example.invalid";
@@ -39,7 +55,6 @@ impl Launch {
             &hex::encode(Sha256::digest(binding.to_string()))[..48]
         );
         let uid = Uuid::new_v4();
-        let state = sandbox_fake::Shared::default();
         state.lock().unwrap().claims.insert(claim.clone(), json!({
             "apiVersion":"v1", "kind":"PersistentVolumeClaim",
             "metadata":{"name":claim,"namespace":namespace,"uid":uid}, "status":{"phase":"Bound"}
@@ -47,7 +62,7 @@ impl Launch {
         let request = json!({
             "op":"deploy", "agent": {
                 "relay_url":relay, "private_key_nsec":producer.secret_key().to_bech32().unwrap(),
-                "auth_tag":buzz_sdk::nip_oa::compute_auth_tag(&chat, &agent, "").unwrap(),
+                "auth_tag":buzz_sdk::nip_oa::compute_auth_tag(chat, &agent, "").unwrap(),
                 "launch":{"owner_pubkey":owner.to_hex(),"env":{
                     "BUZZ_JOB_EVENT_JOURNAL":"attacker", "BUZZ_JOB_EVENT_SOCKET":"/home/agent/bad.sock"}}
             },
@@ -99,6 +114,19 @@ impl Launch {
             unreachable!()
         };
         env
+    }
+
+    fn end(&self, checkpoint: &str) {
+        use crate::lifecycle::{CHECKPOINT, ENDED_REASON, LIFECYCLE, LIFECYCLE_ENDED};
+        let mut state = self.state.lock().unwrap();
+        let sandbox = state.sandboxes.values_mut().next().unwrap();
+        sandbox["spec"]["operatingMode"] = json!("Suspended");
+        let annotations = &mut sandbox["metadata"]["annotations"];
+        annotations[LIFECYCLE] = json!(LIFECYCLE_ENDED);
+        annotations[ENDED_REASON] = json!("completed");
+        annotations[CHECKPOINT] = json!(checkpoint);
+        state.pods.clear();
+        state.secrets.clear();
     }
 }
 
@@ -163,25 +191,69 @@ async fn a_recreated_claim_cannot_resume_an_existing_launch_even_with_a_new_pin(
     launch.env().insert(PIN.into(), pin);
     assert!(matches!(launch.deploy().await, Response::Error(_)));
 
-    use crate::lifecycle::{
-        CHECKPOINT, CHECKPOINT_UNCONFIGURED, ENDED_REASON, LIFECYCLE, LIFECYCLE_ENDED,
-    };
-    {
-        let mut state = launch.state.lock().unwrap();
-        let sandbox = state.sandboxes.values_mut().next().unwrap();
-        sandbox["spec"]["operatingMode"] = json!("Suspended");
-        let annotations = &mut sandbox["metadata"]["annotations"];
-        annotations[LIFECYCLE] = json!(LIFECYCLE_ENDED);
-        annotations[ENDED_REASON] = json!("completed");
-        annotations[CHECKPOINT] = json!(CHECKPOINT_UNCONFIGURED);
-        state.pods.clear();
-    }
+    launch.end(crate::lifecycle::CHECKPOINT_UNCONFIGURED);
     launch.request["provider_config"]["sandbox"]["recovery"] = json!({"mode":"fresh"});
     let Response::Error(error) = launch.deploy().await else {
         panic!("recreated claim accepted")
     };
     assert_eq!(error.error, REFUSED);
     assert_eq!(launch.state.lock().unwrap().sandboxes.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn isolated_recovery_requires_the_original_journal_even_after_interruption() {
+    let state = sandbox_fake::Shared::default();
+    let (producer, chat, controller) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let channel = Uuid::new_v4().to_string();
+    let attempt = |name| {
+        let mut launch =
+            Launch::attempt(state.clone(), &producer, &chat, &controller, &channel, name);
+        launch.env().insert(ISOLATED.into(), "1".into());
+        launch
+    };
+    let mut launch = attempt("first");
+    let mut other = attempt("second");
+    assert_ne!(launch.claim, other.claim);
+    assert!(matches!(launch.deploy().await, Response::Deploy(_)));
+    launch.end("dev/original/checkpoint.tar.gz");
+    launch.request["provider_config"]["sandbox"]["recovery"] = json!({"mode":"checkpoint"});
+    let original = launch.env().clone();
+    let mut missing = original.clone();
+    missing.retain(|key, _| !key.starts_with(crate::sandbox::JOB_EVENT_PREFIX));
+    let changed_claim = other.env().clone();
+    let mut ordinary = original.clone();
+    ordinary.remove(ISOLATED);
+
+    // Refusals must leave the sole recovery record intact, whether it is
+    // still the ended Sandbox or the saved copy after a failed replacement.
+    for interrupted in [false, true] {
+        if interrupted {
+            state.lock().unwrap().fail_sandbox_creates = 1;
+            assert!(matches!(launch.deploy().await, Response::Error(_)));
+        }
+        let (sandboxes, secrets) = {
+            let current = state.lock().unwrap();
+            assert_eq!(current.sandboxes.is_empty(), interrupted);
+            assert_eq!(current.secrets.is_empty(), !interrupted);
+            (current.sandboxes.clone(), current.secrets.clone())
+        };
+        for settings in [&missing, &ordinary, &changed_claim] {
+            launch.env().clone_from(settings);
+            let Response::Error(error) = launch.deploy().await else {
+                panic!("recovered an isolated workspace with changed job settings")
+            };
+            assert_eq!(error.error, REFUSED);
+            let current = state.lock().unwrap();
+            assert_eq!(current.sandboxes, sandboxes);
+            assert_eq!(current.secrets, secrets);
+            assert!(current.pods.is_empty());
+        }
+        launch.env().clone_from(&original);
+    }
+    assert!(matches!(launch.deploy().await, Response::Deploy(_)));
+    let current = state.lock().unwrap();
+    assert_eq!(current.pods.len(), 1);
+    assert!(!current.secrets.keys().any(|key| key.ends_with("-recovery")));
 }
 
 #[tokio::test]

@@ -18,6 +18,7 @@ use crate::{config::ProviderConfig, provider::Target, sandbox::Options};
 pub(crate) const PIN: &str = "BUZZ_JOB_EVENT_JOURNAL";
 pub(crate) const ISOLATED: &str = "BUZZ_JOB_EVENT_ISOLATED";
 const REPORTS: &str = "job-observations";
+const ISOLATED_SUFFIX: &str = ":isolated-v1";
 const SOCKET: &str = "/run/buzz-job/private/events.sock";
 const VOLUME: &str = "job-journal";
 const REFUSED: &str = "managed job journal does not match this launch";
@@ -221,16 +222,22 @@ impl Journal {
         Ok(())
     }
 
-    pub(crate) fn check_previous(&self, pin: &str) -> Result<(), &'static str> {
+    pub(crate) fn check_previous(pin: &str, next: Option<&Self>) -> Result<(), &'static str> {
+        // The previous launch owns the isolation requirement. A manager that
+        // lost its settings must not restore this workspace with relay keys.
         let (claim, _) = pin.split_once('@').ok_or(REFUSED)?;
-        if claim == format!("job-journal-v1:{}", self.claim) && pin != self.intent() {
+        let same_claim =
+            next.is_some_and(|journal| claim == format!("job-journal-v1:{}", journal.claim));
+        if (pin.ends_with(ISOLATED_SUFFIX) || same_claim)
+            && next.is_none_or(|journal| pin != journal.intent())
+        {
             return Err(REFUSED);
         }
         Ok(())
     }
 
     pub(crate) fn intent(&self) -> String {
-        let mode = if self.isolated { ":isolated-v1" } else { "" };
+        let mode = if self.isolated { ISOLATED_SUFFIX } else { "" };
         format!("job-journal-v1:{}@{}{mode}", self.claim, self.uid)
     }
 }
