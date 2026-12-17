@@ -47,6 +47,9 @@ pub const RESTORE_KEY_ENV: &str = "BUZZ_CHECKPOINT_RESTORE_KEY";
 /// `quarantine`).
 pub const RESTORE_SOURCE_ENV: &str = "BUZZ_CHECKPOINT_RESTORE_SOURCE";
 
+/// Job reporting settings bound to one launch attempt.
+pub(crate) const JOB_EVENT_PREFIX: &str = "BUZZ_JOB_EVENT_";
+
 /// How long one deploy waits for its binding, and then for startup.
 const DEPLOY_DEADLINE_SECS: u64 = 120;
 /// Allowance for skew between this host's clock and the apiserver's.
@@ -388,12 +391,16 @@ fn verify_live(sandbox: &DynamicObject, fingerprints: &Fingerprints) -> Result<(
         );
     }
     if !fingerprints.accepts(sandbox) {
-        return refused(
-            ErrorCode::ConfigDiffers,
-            "Sandbox launch configuration differs; end the session, then explicit recovery is required",
-        );
+        return Err(config_differs());
     }
     Ok(())
+}
+
+fn config_differs() -> ProviderError {
+    ProviderError::refused(
+        ErrorCode::ConfigDiffers,
+        "Sandbox launch configuration differs; end the session, then explicit recovery is required",
+    )
 }
 
 /// Per-deploy handles and invariants.
@@ -1168,6 +1175,21 @@ fn check_secret(
             ErrorCode::RelayDiffers,
             "Sandbox belongs to a different relay; use a new thread or explicit recovery",
         ));
+    }
+    // The launch fingerprint covers names only. Compare both ordered maps
+    // here so a retry cannot attach to a different job attempt's reporter.
+    let saved = secret
+        .data
+        .iter()
+        .flatten()
+        .filter(|(key, _)| key.starts_with(JOB_EVENT_PREFIX))
+        .map(|(key, value)| (key, value.0.as_slice()));
+    let requested = env
+        .iter()
+        .filter(|(key, _)| key.starts_with(JOB_EVENT_PREFIX))
+        .map(|(key, value)| (key, value.as_bytes()));
+    if !saved.eq(requested) {
+        return Err(config_differs());
     }
     Ok(())
 }

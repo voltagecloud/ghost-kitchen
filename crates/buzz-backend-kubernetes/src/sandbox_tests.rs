@@ -212,6 +212,11 @@ async fn live_controller_reuses_scopes_and_refuses_lost_workspaces() {
         thread_root: "a".repeat(64),
         recovery: None,
     };
+    let launch_env = || {
+        let mut env = fixture_env();
+        env.insert("BUZZ_JOB_EVENT_GRANT".into(), "first-grant".into());
+        env
+    };
     let (first, concurrent) = tokio::join!(
         deploy(
             client.clone(),
@@ -219,7 +224,7 @@ async fn live_controller_reuses_scopes_and_refuses_lost_workspaces() {
             &cfg,
             &scope,
             "owner",
-            fixture_env()
+            launch_env()
         ),
         deploy(
             client.clone(),
@@ -227,7 +232,7 @@ async fn live_controller_reuses_scopes_and_refuses_lost_workspaces() {
             &cfg,
             &scope,
             "owner",
-            fixture_env()
+            launch_env()
         ),
     );
     let first = first.unwrap();
@@ -248,12 +253,18 @@ async fn live_controller_reuses_scopes_and_refuses_lost_workspaces() {
             &cfg,
             &scope,
             "owner",
-            fixture_env()
+            launch_env()
         )
         .await
         .unwrap(),
         first
     );
+    let mut changed = launch_env();
+    changed.insert("BUZZ_JOB_EVENT_GRANT".into(), "next-grant".into());
+    let refused = deploy(client.clone(), &identity, &cfg, &scope, "owner", changed)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, Some(ErrorCode::ConfigDiffers));
     let after = secrets.list(&ListParams::default()).await.unwrap();
     assert_eq!(after.items.len(), 1);
     assert_eq!(
@@ -266,11 +277,11 @@ async fn live_controller_reuses_scopes_and_refuses_lost_workspaces() {
         &cfg,
         &scope,
         "other-owner",
-        fixture_env()
+        launch_env()
     )
     .await
     .is_err());
-    let mut other_relay = fixture_env();
+    let mut other_relay = launch_env();
     other_relay.insert("BUZZ_RELAY_URL".into(), "wss://other.invalid".into());
     assert_eq!(
         deploy(
@@ -334,7 +345,7 @@ async fn live_controller_reuses_scopes_and_refuses_lost_workspaces() {
         &cfg,
         &scope,
         "owner",
-        fixture_env(),
+        launch_env(),
     )
     .await
     .unwrap_err();
@@ -378,6 +389,16 @@ async fn live_controller_reuses_scopes_and_refuses_lost_workspaces() {
     .unwrap();
     assert_eq!(state, StopState::Ending);
     let sandboxes = api(client.clone(), &namespace);
+    // Suspension is asynchronous. Let the controller drain the Pod before
+    // simulating the reaper so its status update cannot race recovery's
+    // resourceVersion precondition.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while pods.get_opt(&second).await.unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("suspending the second Sandbox should remove its Pod");
     let old = sandboxes.get(&second).await.unwrap();
     assert_eq!(old.data["spec"]["operatingMode"], "Suspended");
     let tombstone = json!({"metadata": {"annotations": {
@@ -571,6 +592,58 @@ async fn fresh_deploy_binds_and_always_carries_an_empty_restore_key() {
         name
     );
     assert_eq!(state.lock().unwrap().secrets.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sandbox_reuse_requires_the_same_job_event_settings() {
+    let state = fake::Shared::default();
+    let (identity, cfg, scope) = (fake_identity(), fake_cfg(), fake_scope());
+    let launch = |env| deploy(fake::client(&state), &identity, &cfg, &scope, "owner", env);
+    let mut env = plain_env();
+    let settings = [
+        ("BUZZ_JOB_EVENT_SOCKET", "/run/first.sock"),
+        ("BUZZ_JOB_EVENT_GRANT", "first-grant"),
+        ("BUZZ_JOB_EVENT_SCOPE", "first-scope"),
+        ("BUZZ_JOB_EVENT_OWNER", "first-owner"),
+    ];
+    for (key, value) in settings {
+        env.insert(key.into(), value.into());
+    }
+    env.insert("BUZZ_JOB_WAKE_INBOX".into(), "first-inbox".into());
+    let name = launch(env.clone()).await.unwrap();
+    let original = state.lock().unwrap().secrets.clone();
+    assert_eq!(original.len(), 1);
+    assert_eq!(launch(env.clone()).await.unwrap(), name);
+
+    for (key, value) in settings {
+        assert_eq!(secret_env(&state, key), [value]);
+        let mut changed = env.clone();
+        changed.insert(key.into(), "other-attempt".into());
+        let error = launch(changed).await.unwrap_err();
+        assert_eq!(error.code, Some(ErrorCode::ConfigDiffers), "{key}");
+        assert!(!error.message.contains(value));
+        assert!(!error.message.contains("other-attempt"));
+        assert!(!error.message.contains(key));
+    }
+    env.insert("BUZZ_JOB_WAKE_INBOX".into(), "other-inbox".into());
+    assert_eq!(launch(env.clone()).await.unwrap(), name);
+    assert_eq!(state.lock().unwrap().secrets, original);
+
+    // A stored Secret can disagree with its Sandbox's fingerprint. Check
+    // missing and extra settings independently of the name-only preflight.
+    let secret: Secret = serde_json::from_value(original.into_values().next().unwrap()).unwrap();
+    let sandbox = sandbox_json(&state, &name);
+    let uid = sandbox["metadata"]["annotations"][INITIAL_POD]
+        .as_str()
+        .unwrap();
+    let mut missing = env.clone();
+    missing.remove("BUZZ_JOB_EVENT_GRANT");
+    let mut extra = env;
+    extra.insert("BUZZ_JOB_EVENT_EXTRA".into(), "extra".into());
+    for changed in [missing, extra] {
+        let error = check_secret(&secret, &identity, uid, &changed).unwrap_err();
+        assert_eq!(error.code, Some(ErrorCode::ConfigDiffers));
+    }
 }
 
 /// Every identity and liveness refusal for an existing Sandbox, through the

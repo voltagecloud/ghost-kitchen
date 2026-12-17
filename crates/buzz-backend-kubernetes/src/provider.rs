@@ -120,7 +120,7 @@ pub fn check_sandbox_scope(config: &serde_json::Value) -> Result<(), String> {
 }
 
 impl Target {
-    /// Overwrite what the managed target decides. A no-op for kubeconfig.
+    /// Strip enrolled logins and apply the managed target's launch policy.
     fn confine(&self, request: &mut wire::DeployRequest) -> Result<(), wire::ProviderError> {
         // Only a managed target can supply an enrolled login.
         for name in [
@@ -145,12 +145,18 @@ impl Target {
         else {
             return Ok(());
         };
-        // The user tier (`launch.env`, or `env_vars` without a launch block),
-        // so the manager's values replace the request's own.
-        match request.agent.launch.as_mut() {
-            Some(launch) => launch.env.extend(env.clone()),
-            None => request.agent.env_vars.extend(env.clone()),
-        }
+        // The harness starts job reporting when it sees a socket setting.
+        // Clear every request tier so reporting stays off unless the manager opts in.
+        let keep = |key: &String, _: &mut String| !key.starts_with(sandbox::JOB_EVENT_PREFIX);
+        request.agent.env_vars.retain(keep);
+        let user_env = if let Some(launch) = &mut request.agent.launch {
+            launch.env.retain(keep);
+            launch.policy_env.retain(keep);
+            &mut launch.env
+        } else {
+            &mut request.agent.env_vars
+        };
+        user_env.extend(env.clone());
         let config = request
             .provider_config
             .as_object_mut()
@@ -591,6 +597,69 @@ mod tests {
         .unwrap();
         target.confine(&mut plain).unwrap();
         assert_eq!(plain.agent.env_vars["BUZZ_DEVELOPER_ID"], "dev");
+    }
+
+    #[tokio::test]
+    async fn only_the_manager_can_set_job_event_env_on_managed_launches() {
+        let (agent, owner) = (nostr::Keys::generate(), nostr::Keys::generate());
+        let mut configured = managed(&agent, &owner);
+        let keys = [
+            "BUZZ_JOB_EVENT_SOCKET",
+            "BUZZ_JOB_EVENT_GRANT",
+            "BUZZ_JOB_EVENT_SCOPE",
+            "BUZZ_JOB_EVENT_OWNER",
+        ];
+        if let Target::Managed { env, .. } = &mut configured {
+            for key in keys {
+                env.insert(key.into(), "manager".into());
+            }
+        }
+
+        for (target, expected) in [
+            (managed(&agent, &owner), None),
+            (configured, Some("manager")),
+            (Target::Kubeconfig, Some("caller")),
+        ] {
+            for launch in [true, false] {
+                let mut request: wire::DeployRequest = serde_json::from_value(serde_json::json!({
+                    "agent": {"relay_url": "wss://r", "private_key_nsec": "nsec1x",
+                        "auth_tag": "tag", "env_vars": {"BUZZ_JOB_WAKE_INBOX": "legacy"},
+                        "launch": {"env": {"BUZZ_JOB_WAKE_INBOX": "user"},
+                            "policy_env": {"MODEL": "default"}}},
+                    "provider_config": {"sandbox": {"channel_id": uuid::Uuid::new_v4().to_string(),
+                        "thread_root": "a".repeat(64)}}
+                }))
+                .unwrap();
+                if !launch {
+                    request.agent.launch = None;
+                }
+                for key in keys {
+                    request.agent.env_vars.insert(key.into(), "caller".into());
+                    if let Some(block) = &mut request.agent.launch {
+                        block.env.insert(key.into(), "caller".into());
+                        block.policy_env.insert(key.into(), "policy".into());
+                    }
+                }
+                target.confine(&mut request).unwrap();
+                let rendered = env::build_env(
+                    &request.agent,
+                    env::AuthoritativeInputs {
+                        generation: "gen0001",
+                        inactivity_seconds: Some(7200),
+                    },
+                )
+                .unwrap();
+                for key in keys {
+                    assert_eq!(rendered.get(key).map(String::as_str), expected, "{key}");
+                }
+                if launch {
+                    assert_eq!(rendered["BUZZ_JOB_WAKE_INBOX"], "user");
+                    assert_eq!(rendered["MODEL"], "default");
+                } else {
+                    assert_eq!(rendered["BUZZ_JOB_WAKE_INBOX"], "legacy");
+                }
+            }
+        }
     }
 
     /// The manager's defaults replace the request's fields and may not set a
