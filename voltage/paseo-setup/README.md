@@ -11,3 +11,50 @@ bundle. A checkout alone does not provide one.
 
 See [developer onboarding](../onboarding.md) and the
 [operator checklist](../remote-agents.md).
+
+## Release a bundle
+
+A release manifest binds a bundle to one enrollment destination and one
+approved sign-in helper. It is nonsecret, but it names your deployment, so
+keep it out of this public repository. Start from
+[the sample](../../scripts/paseo-setup-manifest.sample.json):
+
+- `target`: the relay URL and manager public key, copied from the deployment's
+  reviewed configuration (for example its Terraform and manager values). Never
+  copy them from what a live relay reports.
+- `codex`: the official Codex release version, the SHA-256 of each platform's
+  release archive, and the SHA-256 of its `LICENSE` and `NOTICE`. Take them
+  from the upstream release and review them like code.
+- `status`: `sample` (sign-in stays disabled), `proposed` (review builds
+  only), or `approved`. Only the operator who owns the deployment sets
+  `approved`.
+
+The [Setup release workflow](../../.github/workflows/setup-release.yml) is the
+supported build path. Pull requests build only the sample. To publish:
+
+1. Store the approved manifest as the `GHOST_KITCHEN_SETUP_MANIFEST`
+   repository variable, set `GHOST_KITCHEN_SETUP_RELEASE_REPO` to a private
+   repository, and give `GHOST_KITCHEN_SETUP_RELEASE_TOKEN` permission to
+   create releases there.
+2. Run the workflow on `main` with **publish**. Each platform job builds the
+   CLI with `GHOST_KITCHEN_CHATGPT_TARGET` from the manifest, fetches the
+   helper at its approved digest, then packages and verifies the bundle.
+   Publishing verifies every bundle again and creates the
+   `buzz-cli-<revision>` prerelease. It never overwrites an existing one.
+
+Every check also runs offline on any host:
+
+```bash
+python3 -I scripts/package-paseo-setup.py target --manifest manifest.json
+python3 -I scripts/package-paseo-setup.py verify --require-approved \
+  --manifest manifest.json --archive buzz-setup-macos-arm64.tar.gz \
+  --revision <full-sha> --platform darwin --arch arm64
+python3 -I scripts/test_package_paseo_setup.py
+```
+
+`verify` checks the archive against its `.sha256` file, the CLI and helper
+against `release.json`, and the plugin target against the manifest. It also
+checks that the CLI was compiled for that target, that both executables match
+the platform, and that the helper version and notices are the approved ones.
+Developers install with
+`BUZZ_SETUP_REPO=<private-repo> install.sh --tag buzz-cli-<revision> --revision <full-sha>`.

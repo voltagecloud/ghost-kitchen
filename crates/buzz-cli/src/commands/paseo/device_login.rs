@@ -7,12 +7,44 @@ use zeroize::Zeroizing;
 
 const LIMIT: usize = 16_384;
 
-/// The only enrollment destination authorized for dedicated ChatGPT logins.
+/// The only enrollment destination authorized for dedicated ChatGPT logins, as
+/// compact JSON. A release build sets `GHOST_KITCHEN_CHATGPT_TARGET` from its
+/// reviewed release manifest (`scripts/package-paseo-setup.py target`), and the
+/// packager refuses a CLI that does not carry the manifest's target. Other builds
+/// (including Docker) get the unreachable sample in
+/// `voltage/paseo-setup/shared/chatgpt-target.json`.
+const TARGET: &str = match option_env!("GHOST_KITCHEN_CHATGPT_TARGET") {
+    Some(target) => target,
+    None => {
+        r#"{"relay":"wss://relay.example.invalid","manager":"5555555555555555555555555555555555555555555555555555555555555555"}"#
+    }
+};
+
+/// Parse a compiled target. Anything but a relay URL and a lowercase hex key fails closed.
+fn parse_target(text: &str) -> Option<(String, String)> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let object = value.as_object()?;
+    let relay = object.get("relay")?.as_str()?;
+    let manager = object.get("manager")?.as_str()?;
+    let relay_ok = (relay.starts_with("wss://") || relay.starts_with("ws://"))
+        && !relay.chars().any(char::is_whitespace);
+    let manager_ok = manager.len() == 64
+        && manager
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (object.len() == 2 && relay_ok && manager_ok).then(|| {
+        (
+            crate::client::normalize_relay_url(relay),
+            manager.to_owned(),
+        )
+    })
+}
+
+/// Whether a relay and manager are this build's authorized enrollment destination.
 pub(super) fn allowed_target(relay: &str, manager: &str) -> bool {
-    // Keep the native plugin's release source in sync in the fixture below.
-    // Production builds (including Docker) need only the CLI crate inputs.
-    crate::client::normalize_relay_url(relay) == "https://relay.example.invalid"
-        && manager == "5555555555555555555555555555555555555555555555555555555555555555"
+    parse_target(TARGET).is_some_and(|(allowed_relay, allowed_manager)| {
+        crate::client::normalize_relay_url(relay) == allowed_relay && manager == allowed_manager
+    })
 }
 
 /// Parse the dedicated cache without accepting API-key authentication or unbounded tokens.
@@ -155,14 +187,17 @@ mod tests {
 
     #[test]
     fn device_prompt_and_destination_are_narrow() {
-        let target: Value = serde_json::from_str(include_str!(
-            "../../../../../voltage/paseo-setup/shared/chatgpt-target.json"
-        ))
-        .unwrap();
-        assert!(allowed_target(
-            target["relay"].as_str().unwrap(),
-            target["manager"].as_str().unwrap()
-        ));
+        if option_env!("GHOST_KITCHEN_CHATGPT_TARGET").is_none() {
+            // Without a release target, the CLI and the checkout's plugin share the sample.
+            let target: Value = serde_json::from_str(include_str!(
+                "../../../../../voltage/paseo-setup/shared/chatgpt-target.json"
+            ))
+            .unwrap();
+            assert!(allowed_target(
+                target["relay"].as_str().unwrap(),
+                target["manager"].as_str().unwrap()
+            ));
+        }
 
         assert_eq!(
             device_code(b"Open page and enter \x1b[1mABCD-EFGH\x1b[0m"),
@@ -172,18 +207,40 @@ mod tests {
             device_code(b"access_token=at-fixture-not-a-device-code"),
             None
         );
-        assert!(allowed_target(
-            "wss://relay.example.invalid",
-            "5555555555555555555555555555555555555555555555555555555555555555"
-        ));
-        assert!(!allowed_target(
-            "wss://other.invalid",
-            "5555555555555555555555555555555555555555555555555555555555555555"
-        ));
-        assert!(!allowed_target(
-            "wss://relay.example.invalid",
-            &"a".repeat(64)
-        ));
+        let (relay, manager) = parse_target(TARGET).unwrap();
+        let relay = relay.replace("https://", "wss://");
+        assert!(allowed_target(&relay, &manager));
+        assert!(allowed_target(&format!("{relay}/"), &manager));
+        assert!(!allowed_target("wss://other.invalid", &manager));
+        assert!(!allowed_target(&relay, &"a".repeat(64)));
+    }
+
+    #[test]
+    fn compiled_target_fails_closed_unless_exact() {
+        let key = "1".repeat(64);
+        assert_eq!(
+            parse_target(&format!(
+                r#"{{"relay":"wss://relay.test/","manager":"{key}"}}"#
+            )),
+            Some(("https://relay.test".into(), key.clone()))
+        );
+        for text in [
+            String::new(),
+            "not json".into(),
+            format!(r#"{{"relay":"https://relay.test","manager":"{key}"}}"#),
+            format!(r#"{{"relay":"wss://relay .test","manager":"{key}"}}"#),
+            format!(
+                r#"{{"relay":"wss://relay.test","manager":"{}"}}"#,
+                "A".repeat(64)
+            ),
+            format!(
+                r#"{{"relay":"wss://relay.test","manager":"{}"}}"#,
+                "1".repeat(63)
+            ),
+            format!(r#"{{"relay":"wss://relay.test","manager":"{key}","extra":1}}"#),
+        ] {
+            assert_eq!(parse_target(&text), None, "{text}");
+        }
     }
 
     #[cfg(unix)]
