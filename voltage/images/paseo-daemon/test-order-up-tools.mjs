@@ -11,6 +11,7 @@ const key = "a".repeat(64);
 const owner = "c".repeat(64);
 const apiToken = "order-up-secret-token-test";
 const requests = [];
+let cluster = { configured: true, snapshot: { sandboxes: [{ lifecycle: "ended" }] } };
 
 const mockServer = http.createServer((req, res) => {
   const chunks = [];
@@ -31,6 +32,11 @@ const mockServer = http.createServer((req, res) => {
     if (req.url === "/api/v1/summary") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, leaked_token_must_be_redacted: apiToken }));
+      return;
+    }
+    if (req.url === "/api/v1/cluster") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(cluster));
       return;
     }
     if (req.url === "/api/v1/tests") {
@@ -155,6 +161,23 @@ try {
     assert.ok(summary.content[0].text.includes("[redacted]"));
     assert.equal(requests.at(-1).localHeader, "1");
     assert.equal(requests.at(-1).tokenHeader, apiToken);
+
+    const readCluster = () => call("order_up_read", "cluster");
+    assert.deepEqual(JSON.parse((await readCluster()).content[0].text), cluster);
+    const history = Array(2300).fill({ lifecycle: "ended", name: "a".repeat(250) });
+    const live = [{ name: "running" }, { name: "pending", lifecycle: null }];
+    const capacity = { quotas: { pods_used: 2 }, worker_claims: [{ name: "worker" }] };
+    cluster.snapshot = { ...capacity, warnings: [apiToken], sandboxes: [...history, ...live] };
+    const compact = await readCluster();
+    assert.ok(!compact.isError);
+    assert.deepEqual(JSON.parse(compact.content[0].text), {
+      configured: true,
+      snapshot: { ...capacity, warnings: ["[redacted]"], sandboxes: live, omitted_ended_sandboxes: history.length },
+    });
+    cluster.snapshot.sandboxes = Array(2300).fill({ name: "x".repeat(250) });
+    assert.ok((await readCluster()).isError, "never silently omit live sandboxes");
+    cluster.snapshot.sandboxes = Array(20000).fill(history[0]);
+    assert.ok((await readCluster()).isError, "bound the incoming snapshot too");
 
     const tests = await call("order_up_read", "test_health");
     assert.ok(!tests.isError);

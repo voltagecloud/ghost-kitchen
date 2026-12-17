@@ -331,11 +331,33 @@ async function executeOrderUp(name, input, signal) {
     redirect: "error",
     signal: combined,
   });
-  const raw = await response.text();
-  if (Buffer.byteLength(raw) > 512 * 1024) throw new Error("order_up response exceeds bound");
+  const outputLimit = 512 * 1024;
+  const cluster = response.ok && reqPath === "/api/v1/cluster";
+  const raw = await boundedText(response, cluster ? 4 * 1024 * 1024 : outputLimit);
   if (!response.ok) throw new Error(`order_up HTTP ${response.status}: ${redact(raw).slice(0, 4096)}`);
-  const finalOut = postProcess ? postProcess(raw) : raw;
-  return redact(finalOut);
+  let output = postProcess ? postProcess(raw) : raw;
+  if (cluster && Buffer.byteLength(raw) > outputLimit) {
+    // A namespace retains ended Sandboxes for recovery. Never hide live or unknown states.
+    const status = JSON.parse(raw);
+    const { sandboxes } = status.snapshot;
+    status.snapshot.sandboxes = sandboxes.filter((row) => row.lifecycle !== "ended");
+    status.snapshot.omitted_ended_sandboxes = sandboxes.length - status.snapshot.sandboxes.length;
+    output = JSON.stringify(status);
+  }
+  const result = redact(output);
+  if (Buffer.byteLength(result) > outputLimit) throw new Error("order_up response exceeds bound");
+  return result;
+}
+
+async function boundedText(response, limit) {
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of response.body ?? []) {
+    bytes += chunk.byteLength;
+    if (bytes > limit) throw new Error("order_up response exceeds bound");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 const toolDefs = [
