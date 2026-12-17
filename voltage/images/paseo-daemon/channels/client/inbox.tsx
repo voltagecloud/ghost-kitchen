@@ -165,6 +165,7 @@ export function contributeInbox(client: PluginClientContext, useActivity: () => 
     snapshot = { status: "stale", supported: snapshot?.supported ?? null, error: error?.message ?? "Inbox connection closed", items: snapshot?.items ?? [] };
     for (const listener of listeners) listener();
   } });
+  const title = (params: PluginScreenProps["params"]) => params?.view === "decisions" ? "Decisions needed" : "Ghost Kitchen mentions";
   function InboxScreen({ theme, navigation, params }: PluginScreenProps) {
     const decisions = params?.view === "decisions";
     const current = useInbox();
@@ -210,7 +211,7 @@ export function contributeInbox(client: PluginClientContext, useActivity: () => 
     };
     return (
       <View style={styles.screen}>
-        <Text accessibilityRole="header" style={[styles.title, foreground]}>{decisions ? "Decisions needed" : "Ghost Kitchen mentions"}</Text>
+        <Text accessibilityRole="header" style={[styles.title, foreground]}>{title(params)}</Text>
         {opening.state ? (
           opening.state.error === null ? (
             <Text accessibilityLiveRegion="polite" style={foreground}>Opening “{opening.state.request.title}”…</Text>
@@ -273,7 +274,7 @@ export function contributeInbox(client: PluginClientContext, useActivity: () => 
       </View>
     );
   }
-  const cleanup = client.addScreen({ id: INBOX_SCREEN, title: "Ghost Kitchen mentions", Component: InboxScreen });
+  const cleanup = client.addScreen({ id: INBOX_SCREEN, title, Component: InboxScreen });
   return () => { handle(); cleanup(); snapshot = null; for (const listener of listeners) listener(); };
 }
 

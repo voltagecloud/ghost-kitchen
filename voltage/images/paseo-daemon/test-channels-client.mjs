@@ -137,7 +137,8 @@ test("the sidebar shows only decisions, never ordinary unread mentions", async (
   // No work board panel: OrderUp owns it. The only panel is People.
   assert.deepEqual([...app.panels.keys()], ["buzz-people"]);
   assert.equal(app.sidebar.get("buzz-mentions").title, "Decisions needed");
-  assert.equal(app.screens.get("inbox").title, "Ghost Kitchen mentions");
+  assert.equal(app.screens.get("inbox").title({}), "Ghost Kitchen mentions");
+  assert.equal(app.screens.get("inbox").title({ view: "decisions" }), "Decisions needed");
   let view;
   t.after(async () => {
     if (view) await act(() => view.unmount());
