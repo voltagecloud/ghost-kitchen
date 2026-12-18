@@ -424,3 +424,18 @@ test("cleanup warning leaves successful enrollment applied and clears its creden
   assert.match(form.text(), /do not repeat a successful setup/);
   assert.match(form.text(), /code: cli_cleanup/);
 });
+
+test("Day-2 ready daemon uses Save credential changes and flags daemon-restart edits", async t => {
+  const form = await setupFixture(t);
+  form.current.gatewayState = "ready";
+  form.current.gateway = { pubkey: "d".repeat(64), admitted: true, permissions: ["channel-create"] };
+  await form.refresh();
+  await form.press("Edit enrollment and credentials");
+  assert.ok(form.action("Save credential changes"));
+  assert.equal(form.action("Run setup"), undefined);
+  await form.press("Show read-only credentials");
+  await form.type("Paseo GitHub read token", "github_pat_daemon_fixture");
+  assert.match(form.text(), /Daemon restart required after saving/);
+  await form.press("Save credential changes");
+  assert.deepEqual(form.requests[0].credentials, { paseo_github_read_token: "github_pat_daemon_fixture" });
+});

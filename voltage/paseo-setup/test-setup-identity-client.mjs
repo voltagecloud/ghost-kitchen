@@ -217,9 +217,17 @@ test("each identity failure shows its own coded message, apart from a failed req
 });
 
 test("an unreadable saved identity and unreadable host settings each say why", async () => {
-  let view = await mount(async () => status({ identity: { source: "unavailable", failure: { code: "unsafe_directory" } } }));
+  let statusReads = 0;
+  let view = await mount(async () => {
+    statusReads++;
+    return status({ identity: { source: "unavailable", failure: { code: "unsafe_directory" } } });
+  });
   try {
     assert.match(view.alerts()[0], /^Cannot read your Ghost Kitchen identity\. .*~\/\.config\/buzz-paseo-setup .*folder check.*\(code: unsafe_directory\)$/);
+    const beforeRetry = statusReads;
+    await act(() => view.action("Try again").props.onPress());
+    await flush();
+    assert.ok(statusReads > beforeRetry, "Try again reloads status");
     // The bundle folder stays editable, so a wrong folder behind a CLI failure can be fixed here,
     // and a failed save says so on this screen.
     globalThis.__hostSettings.save = async () => false;
@@ -726,5 +734,68 @@ test("unconfirmed invitations stay visible while Retry sends only the refused me
     assert.ok(view.nodes().some(n => n.props.hint === unknown));
     await act(() => view.action("Retry").props.onPress());
     assert.deepEqual(writes, [[safe.pubkey]]);
+  } finally { await view.unmount(); }
+});
+
+test("Day-1 enrollment hides premature Day-2 tools; enrolled personal host promotes Credentials & API keys and auto-refreshes routing on account changes", async () => {
+  const id = "wa_" + "a".repeat(26);
+  const agent = "d1".repeat(32);
+  let revoked = false;
+  let routingReads = 0;
+  // Before enrollment completes, Day-2 sections stay hidden so Step 4 stays focused.
+  const pre = await mount(name => name === "setup.status"
+    ? status({ identity: { source: "saved", pubkey: OWNER }, admission: "admitted", gatewayState: "absent", gateway: null })
+    : {});
+  try {
+    assert.equal(pre.action("Manage workspaces"), undefined);
+    assert.equal(pre.action("Manage channels and agents"), undefined);
+    assert.ok(pre.action("Run setup"));
+  } finally { await pre.unmount(); }
+
+  // After enrollment is ready, Credentials & API keys sits at top level (outside Maintenance)
+  // and revoking an account refreshes Automatic routing automatically.
+  const view = await mount(name => {
+    if (name === "setup.status") return status({
+      identity: { source: "saved", pubkey: OWNER }, admission: "admitted",
+      gatewayState: "ready", gateway: { pubkey: "d".repeat(64), admitted: true, permissions: ["channel-create"] },
+      profile: { stored: true, github_login: "ada", git_name: "Ada", git_email: "ada@example.test",
+        github_token: true, git_signing_key: true, via_profile: true, op_token: true, codex_login: null, models: [] },
+    });
+    if (name === "setup.work-accounts.list") return {
+      enabled: true, revision: revoked ? "5" : "4",
+      accounts: [{ id, provider: "claude", alias: "Studio", org: null, status: revoked ? "revoked" : "ready" }],
+    };
+    if (name === "setup.work-accounts.revoke") {
+      revoked = true;
+      return { enabled: true, revision: "5", accounts: [{ id, provider: "claude", alias: "Studio", org: null, status: "revoked" }] };
+    }
+    if (name === "setup.work-accounts.routing") {
+      routingReads++;
+      return {
+        default: "auto", default_revision: "", workers_truncated: false,
+        workers: [{ agent, name: "Scout", revision: "1", setting: "default",
+          uses: revoked ? "developer" : "auto", provider: "claude", accounts: revoked ? [] : [id], review: false }],
+      };
+    }
+    return {};
+  });
+  try {
+    // Top-level Credentials & API keys works without opening Maintenance.
+    assert.ok(view.action("Edit enrollment and credentials"));
+    await act(() => view.action("Edit enrollment and credentials").props.onPress());
+    assert.ok(view.action("Save credential changes"));
+    assert.equal(view.action("Run setup"), undefined);
+    assert.ok(view.action("Edit API keys & model credentials"));
+    await act(() => view.action("Edit API keys & model credentials").props.onPress());
+    assert.ok(view.nodes().some(n => /Developer profile fallback.*Automatic routing.*Accounts above/.test(n.props.label ?? "")));
+    assert.ok(view.action("Review permissions"));
+    // Revoking an account automatically refreshes Automatic routing.
+    const readsBeforeRevoke = routingReads;
+    await act(() => view.action("Manage Studio").props.onPress());
+    await act(() => view.action("Revoke Studio").props.onPress());
+    await act(() => view.action("Confirm revoke Studio").props.onPress());
+    await flush();
+    assert.ok(routingReads > readsBeforeRevoke, "Automatic routing refreshed after account revoke");
+    assert.ok(view.nodes().some(n => /Scout: developer profile/.test(n.props.label ?? "")));
   } finally { await view.unmount(); }
 });

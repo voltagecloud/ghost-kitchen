@@ -291,13 +291,16 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
         <SettingsCard>
           <SettingsRow label="Choose Workspaces → Open, then pick an agent to start a chat."
             hint={visibility} />
-          <SettingsRow label="For another account, choose Add account under Accounts. Keep sign-in codes and links out of chat. Use your personal host for enrollment, pairing and starter teams." />
+          <SettingsRow label="Manage on this hosted daemon: add and sign in AI accounts, set Paseo assistant tokens, edit automatic or per-agent routing, and manage channel members."
+            hint="For another account, choose Add account under Accounts. Keep sign-in codes and links out of chat." />
+          <SettingsRow label="Manage on your personal host: enable Codex worker access, revoke accounts, rotate GitHub/1Password/API credentials, pair devices, and deploy starter teams."
+            hint="Your owner signing key stays on your personal host." />
         </SettingsCard>
       </SettingsSection>
       {/* Acts for the owner with this daemon's gateway key, as its grant allows. */}
       {current.job && <Text accessibilityRole={current.job.phase === "error" ? "alert" : undefined}
         accessibilityLiveRegion="polite" style={textStyle}>{current.job.message}</Text>}
-      <HostedWorkAccounts theme={theme} hosted key={`accounts-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={working}>
+      <HostedWorkAccounts theme={theme} hosted onAccountsChanged={refreshAssignments} key={`accounts-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={working}>
         {(store, update) => <>
           <AutomaticRouting refreshRevision={routingRevision} snapshot={store} onRead={update} onModeChanged={refreshOrder} targetRevision={current.targetRevision} disabled={working} />
           <HostedAgentAccounts snapshot={store} orderVersions={orderVersions} onAssigned={refreshAssignments} targetRevision={current.targetRevision} disabled={working} />
@@ -363,6 +366,17 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
             ? `Cannot read your Ghost Kitchen identity. ${identityFailureMessage(current.identity.failure)}`
             : "Cannot read your Ghost Kitchen identity. Check the key on this personal Paseo host."}
         </Text>
+        <SettingsSection title="Recover Ghost Kitchen identity">
+          <SettingsCard>
+            <SettingsRow label="Check the identity key file permissions on this personal host, or repair the Setup bundle folder below." />
+            <SettingsAction
+              label="Check again after fixing permissions or the bundle folder"
+              actionLabel="Try again"
+              disabled={disabled}
+              onPress={() => perform(() => refreshStatus(), "Cannot read Ghost Kitchen status.")}
+            />
+          </SettingsCard>
+        </SettingsSection>
         {bundleSection}
         {announce}
       {current.cleanupWarning && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={textStyle}>{cliCleanupWarning}</Text>}
@@ -423,6 +437,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
     current.workspaces.some(item => item.channel === prepared.channel && item.slug === prepared.slug)
     ? prepared : null;
   const enrolled = !!gateway || current.gatewayState === "ready";
+  const day2Ready = enrolled && current.gatewayState === "ready";
   const enrollmentUnknown = current.gatewayState === "unavailable";
   const showCredentials = (!enrolled && !enrollmentUnknown) || credentialsOpen || current.loginRunning || current.loginReady || (current.job?.phase === "running" && !!submittedSetupId);
   const signingKey = current.signingKey;
@@ -430,13 +445,19 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
   const missing = newProfile ? profileFields.filter(([key]) =>
     ["github_token", "git_name", "git_email", "op_token"].includes(key) && !credentials[key]?.trim()
   ).map(([, label]) => label) : [];
-  const showModels = !newProfile || modelOptions || current.loginReady || current.loginRunning ||
+  const hasModelDraft = removeModels.length > 0 || disconnectChatgpt ||
     profileFields.some(([key]) => isModelField(key) && !!credentials[key]?.trim());
+  const showModels = day2Ready
+    ? modelOptions || current.loginReady || current.loginRunning || hasModelDraft
+    : !newProfile || modelOptions || current.loginReady || current.loginRunning || hasModelDraft;
   const pairError = credentialPairError(credentials, current.profile?.stored === true);
   const useChatgptLogin = current.loginReady && confirmLoginDestination && !disconnectChatgpt;
   const preview = current.profile?.stored ? previewCredentials(current.profile, credentials, {
     removeModels, removeDaemonVia, removeDaemonGithub, disconnectChatgpt, useChatgptLogin, replaceSigningKey,
   }) : [];
+  const daemonRestartNeeded = preview.some(([label, change]) =>
+    change !== "keep" && ["Paseo GitHub read token", "Claude subscription token", "Codex workspace access token"].includes(label)
+  );
   const renderCredential = ([key, label, secret]: typeof profileFields[number]) => {
     const config = key === "via_profile" || key === "paseo_via_profile";
     const removed = isModelField(key) && removeModels.includes(key);
@@ -490,8 +511,8 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       : current.admission === "unavailable" ? "Check your connection and try Ghost Kitchen access again."
       : "Send your public key and handle to your operator. Already approved? Check Ghost Kitchen access."
     : needsRefresh ? "Refresh Ghost Kitchen access and channels before changing setup."
-    : current.gatewayState === "pending" ? "Open maintenance to check gateway admission or renew enrollment."
-    : current.gatewayState !== "ready" && enrolled ? "Open maintenance to review your hosted daemon enrollment."
+    : current.gatewayState === "pending" ? "Edit enrollment and credentials below to check gateway admission or renew enrollment."
+    : current.gatewayState !== "ready" && enrolled ? "Review your hosted daemon enrollment and credentials below."
     : current.gatewayState !== "ready" ? "Enter your agent credentials and choose Run setup."
     : ready ? "Open your workspace on the hosted daemon. Resume a chat or start a new session with an agent."
     : current.workspaces.some(item => current.channels.some(channel => channel.channel_id === item.channel)) ? "Choose Manage workspaces, then Prepare workspace to check access for this hosted daemon."
@@ -543,9 +564,11 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       </SettingsSection>
   );
   const hostedSetup = (
-        <SettingsSection title="Hosted daemon">
+        <SettingsSection title={day2Ready ? "Credentials & API keys" : "Hosted daemon"}>
           {(enrolled || enrollmentUnknown) && <SettingsCard>
-            <SettingsAction label="Enrollment, renewal, and write-only credentials"
+            <SettingsAction
+              label={day2Ready ? "Rotate GitHub, 1Password, daemon read-only, or Developer profile API keys" : "Enrollment, renewal, and write-only credentials"}
+              hint={day2Ready ? "Multi-account Claude, Codex, and Gemini subscriptions live in Accounts above." : undefined}
               actionLabel={credentialsOpen ? "Hide enrollment and credentials" : "Edit enrollment and credentials"}
               disabled={disabled || current.loginRunning || current.loginReady}
               onPress={() => setCredentialsOpen(value => !value)} />
@@ -592,9 +615,14 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
             <SettingsAction label={removeDaemonVia ? "Clear both stored Paseo via credentials" : "Keep both stored Paseo via credentials unless you enter a replacement pair"} actionLabel={removeDaemonVia ? "Keep" : "Clear"} disabled={disabled} onPress={() => { setRemoveDaemonVia(previous => !previous); setCredentials(previous => ({ ...previous, paseo_via_profile: "", paseo_op_token: "" })); }} />
             </>}
             {usesSandboxVault(credentials) && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={textStyle}>The Paseo via TOML references a Sandbox vault. Ask the operator for the daemon’s dedicated read-only vault and configuration.</Text>}
-            {!showModels ? <SettingsAction label="Optional model credentials" hint="Connect a subscription or API key now or add one later."
-              actionLabel="Add model credentials" disabled={disabled} onPress={() => setModelOptions(true)} /> : <>
+            {!showModels ? <SettingsAction
+              label={day2Ready ? "Developer profile API keys & fallback models" : "Optional model credentials"}
+              hint={day2Ready
+                ? "Fallback keys for Developer profile routing (OpenRouter, Anthropic, OpenAI). Multi-account subscriptions live in Accounts above."
+                : "Connect a subscription or API key now or add one later."}
+              actionLabel={day2Ready ? "Edit API keys & model credentials" : "Add model credentials"} disabled={disabled} onPress={() => setModelOptions(true)} /> : <>
             <Text accessibilityRole="header" style={textStyle}>Optional model credentials</Text>
+            {enrolled && <SettingsRow label="Developer profile fallback: agents only use these API keys or tokens when Automatic routing is set to Developer profile. Use Accounts above for multi-account Claude, Codex, or Gemini subscriptions." />}
             <SettingsRow label="You can finish setup without model credentials and add them later. Choose a Claude subscription token or an Anthropic API key. For OpenAI, choose a Codex workspace access token, an OpenAI Platform API key, or ChatGPT device sign-in. Switching replaces the previous credential for that provider." />
             <SettingsRow label="Get a Claude subscription token through Claude Code’s setup-token action on a trusted host. For browser-only setup, use an Anthropic API key." />
             {[
@@ -618,16 +646,20 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
               {preview.map(([label, change]) => <SettingsRow key={label} label={`${label} · ${change}`} />)}
               <SettingsRow label="Owner identity, gateway pairing, and channel state are kept." />
               <SettingsRow label="Agent credential changes take effect in new Sandbox sessions. Ask the operator to restart the daemon after changes to its GitHub read token, Claude subscription token, or Codex workspace access token. Mounted daemon via credentials refresh automatically." />
+              {daemonRestartNeeded && <Text accessibilityRole="alert" style={textStyle}>Daemon restart required after saving: ask the operator to restart your hosted daemon for these changes to take effect.</Text>}
             </SettingsCard>}
-            {newProfile && !gateway && !permissionOptions && hostedPermissions === null ?
-              <SettingsAction label="Hosted channel permissions" hint="Optional. Keep the current grant or choose what your hosted daemon can do while you’re offline."
+            {((newProfile && !gateway) || day2Ready) && !permissionOptions && hostedPermissions === null ?
+              <SettingsAction label="Hosted channel permissions"
+                hint={day2Ready
+                  ? `Current grant: ${gateway?.permissions ? (gateway.permissions.map(gatewayPermissionLabel).join(", ") || "none") : "unknown"}. Optional: change what your hosted daemon can do while you’re offline.`
+                  : "Optional. Keep the current grant or choose what your hosted daemon can do while you’re offline."}
                 actionLabel="Review permissions" disabled={disabled} onPress={() => setPermissionOptions(true)} /> :
               <HostedPermissions current={gateway?.permissions ?? null} chosen={hostedPermissions} onChange={setHostedPermissions} disabled={!!disabled} textStyle={textStyle} />}
             {!pairError && missing.length > 0 && <SettingsRow label="Still needed" hint={missing.join(", ")} />}
             {pairError && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={textStyle}>{pairError}</Text>}
             <SettingsAction
-              label="Enroll the daemon or renew its Ghost Kitchen access"
-              actionLabel="Run setup"
+              label={day2Ready ? "Save credential changes to your stored profile" : "Enroll the daemon or renew its Ghost Kitchen access"}
+              actionLabel={day2Ready ? "Save credential changes" : "Run setup"}
               disabled={disabled || !!pairError || missing.length > 0}
               onPress={() => {
                 if (disabled || pairError || missing.length > 0) return;
@@ -734,9 +766,11 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
           />
         </SettingsCard>
       </SettingsSection>}
-      {approved && <SettingsSection title="Workspace tools">
+      {approved && enrolled && <SettingsSection title="Workspace tools">
         <SettingsCard>
-          <SettingsAction label="Create, prepare, or edit workspaces" actionLabel={workspaceTools ? "Hide workspace tools" : "Manage workspaces"}
+          <SettingsAction label="Create, prepare, or edit workspaces"
+            hint={day2Ready && current.channels.length === 0 ? "Deploy a starter team under Channels and agents first, or ask to join a channel." : undefined}
+            actionLabel={workspaceTools ? "Hide workspace tools" : "Manage workspaces"}
             onPress={() => setWorkspaceTools(value => !value)} />
         </SettingsCard>
       </SettingsSection>}
@@ -917,7 +951,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       )}
       {approved && <Workspaces targetRevision={current.targetRevision} disabled={!!disabled} job={current.job} channels={current.channels} textStyle={textStyle} />}
       </>}
-      {approved && <SettingsSection title="Channels and agents">
+      {approved && enrolled && <SettingsSection title="Channels and agents">
         <SettingsCard>
           <SettingsAction label="Manage channel members, agent access, and starter teams"
             actionLabel={peopleTools ? "Hide channel and agent tools" : "Manage channels and agents"}
@@ -1034,12 +1068,13 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
         </>
       )}
       </>}
-      {approved && <HostedWorkAccounts theme={theme} onSnapshot={setAccountSnapshot} key={`accounts-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={!!disabled}>
+      {approved && enrolled && <HostedWorkAccounts theme={theme} onSnapshot={setAccountSnapshot} onAccountsChanged={refreshAssignments} key={`accounts-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={!!disabled}>
         {(store, update) => <AutomaticRouting refreshRevision={routingRevision} snapshot={store} onRead={update} onModeChanged={refreshOrder} targetRevision={current.targetRevision} disabled={!!disabled} />}
       </HostedWorkAccounts>}
+      {approved && enrolled && hostedSetup}
       <SettingsSection title="Maintenance">
         <SettingsCard>
-          <SettingsAction label="Bundle updates, connection details, and credentials"
+          <SettingsAction label="Bundle updates, connection details, and access refresh"
             actionLabel={maintenance ? "Hide maintenance" : "Open maintenance"}
             disabled={maintenance && (disabled || current.loginRunning || current.loginReady)}
             onPress={() => setMaintenance(value => !value)} />
@@ -1057,7 +1092,6 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
         </SettingsSection>
         {bundleSection}
         {approved && !needsRefresh && accessControls}
-        {approved && enrolled && hostedSetup}
       </>}
     </>
   );
