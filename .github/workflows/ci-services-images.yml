@@ -10,6 +10,7 @@ on:
     paths:
       - .github/workflows/ci-services-images.yml
       - voltage/images/ci-services/**
+      - voltage/images/ci-base/builder/**
       - voltage/images/paseo-daemon/order-up-source.env
       - scripts/with-sccache.sh
   workflow_dispatch:
@@ -46,6 +47,10 @@ on:
         description: "Build ci-kubectl-scaler (active-hours placeholder scaler)"
         type: boolean
         default: true
+      ci_builder:
+        description: "Build ci-builder (Phase 2 rootless buildctl + hadolint image)"
+        type: boolean
+        default: false
 
 concurrency:
   group: ghost-kitchen-ci-services-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
@@ -102,6 +107,11 @@ jobs:
               - 'voltage/images/ci-services/seed-sync/**'
             ci_kubectl_scaler:
               - 'voltage/images/ci-services/kubectl-scaler/**'
+            ci_builder:
+              - 'voltage/images/ci-base/builder/**'
+              - 'voltage/images/ci-base/build-order-up-verifier.sh'
+              - 'voltage/images/paseo-daemon/order-up-source.env'
+              - 'scripts/with-sccache.sh'
       - name: Build image matrix
         id: select
         env:
@@ -114,6 +124,7 @@ jobs:
           DEP_CHANGED: ${{ steps.filter.outputs.ci_dep_proxy }}
           SEED_CHANGED: ${{ steps.filter.outputs.ci_seed_sync }}
           SCALER_CHANGED: ${{ steps.filter.outputs.ci_kubectl_scaler }}
+          BUILDER_CHANGED: ${{ steps.filter.outputs.ci_builder }}
           IN_CTRL: ${{ inputs.ci_controller }}
           IN_MIRROR: ${{ inputs.ci_git_mirror }}
           IN_SCCACHE: ${{ inputs.ci_sccache_proxy }}
@@ -121,12 +132,13 @@ jobs:
           IN_DEP: ${{ inputs.ci_dep_proxy }}
           IN_SEED: ${{ inputs.ci_seed_sync }}
           IN_SCALER: ${{ inputs.ci_kubectl_scaler }}
+          IN_BUILDER: ${{ inputs.ci_builder }}
         run: |
           set -euo pipefail
           selected=()
           if [ "$IS_PR" = true ]; then
             if [ "$WORKFLOW_CHANGED" = true ]; then
-              selected=(ci-controller ci-git-mirror ci-sccache-proxy ci-artifact-proxy ci-dep-proxy ci-seed-sync ci-kubectl-scaler)
+              selected=(ci-controller ci-git-mirror ci-sccache-proxy ci-artifact-proxy ci-dep-proxy ci-seed-sync ci-kubectl-scaler ci-builder)
             else
               if [ "$CTRL_CHANGED" = true ]; then selected+=(ci-controller); fi
               if [ "$MIRROR_CHANGED" = true ]; then selected+=(ci-git-mirror); fi
@@ -135,6 +147,7 @@ jobs:
               if [ "$DEP_CHANGED" = true ]; then selected+=(ci-dep-proxy); fi
               if [ "$SEED_CHANGED" = true ]; then selected+=(ci-seed-sync); fi
               if [ "$SCALER_CHANGED" = true ]; then selected+=(ci-kubectl-scaler); fi
+              if [ "$BUILDER_CHANGED" = true ]; then selected+=(ci-builder); fi
             fi
           else
             if [ "$IN_CTRL" = true ]; then selected+=(ci-controller); fi
@@ -144,6 +157,7 @@ jobs:
             if [ "$IN_DEP" = true ]; then selected+=(ci-dep-proxy); fi
             if [ "$IN_SEED" = true ]; then selected+=(ci-seed-sync); fi
             if [ "$IN_SCALER" = true ]; then selected+=(ci-kubectl-scaler); fi
+            if [ "$IN_BUILDER" = true ]; then selected+=(ci-builder); fi
             if [ "${#selected[@]}" -eq 0 ]; then
               echo "::error::Select at least one image"
               exit 1
@@ -156,7 +170,8 @@ jobs:
             "ci-artifact-proxy": {"dir": "voltage/images/ci-services/artifact-proxy"},
             "ci-dep-proxy":      {"dir": "voltage/images/ci-services/dep-proxy"},
             "ci-seed-sync":      {"dir": "voltage/images/ci-services/seed-sync"},
-            "ci-kubectl-scaler": {"dir": "voltage/images/ci-services/kubectl-scaler"}
+            "ci-kubectl-scaler": {"dir": "voltage/images/ci-services/kubectl-scaler"},
+            "ci-builder":        {"dir": "voltage/images/ci-base/builder"}
           }')
           build=$(jq -cn --argjson images "$images" \
             '{include: [$ARGS.positional[] as $image | {image: $image} + $images[$image]]}' \
@@ -212,11 +227,15 @@ jobs:
         with:
           dockerfile: voltage/images/ci-services/kubectl-scaler/Dockerfile
           failure-threshold: error
+      - name: Hadolint ci-builder
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/ci-base/builder/Dockerfile
+          failure-threshold: error
       - name: BuildKit checks
         run: |
           set -euo pipefail
-          for dir in controller git-mirror sccache-proxy artifact-proxy dep-proxy seed-sync kubectl-scaler; do
-            file="voltage/images/ci-services/$dir/Dockerfile"
+          for file in voltage/images/ci-services/*/Dockerfile voltage/images/ci-base/builder/Dockerfile; do
             echo "==> $file"
             docker buildx build --check -f "$file" .
           done
@@ -252,7 +271,7 @@ jobs:
       - &install_sccache
         name: Install sccache
         id: install_sccache
-        if: matrix.image == 'ci-controller'
+        if: matrix.image == 'ci-controller' || matrix.image == 'ci-builder'
         continue-on-error: true
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -260,7 +279,7 @@ jobs:
           disable_annotations: 'true'
       - &compiler_cache
         name: Compiler cache for image builds
-        if: matrix.image == 'ci-controller'
+        if: matrix.image == 'ci-controller' || matrix.image == 'ci-builder'
         env:
           INSTALLED: ${{ steps.install_sccache.outcome == 'success' }}
         run: |
@@ -278,8 +297,8 @@ jobs:
           file: ${{ matrix.dir }}/Dockerfile
           platforms: ${{ env.PLATFORM }}
           build-args: ${{ env.IMAGE_BUILD_ARGS }}
-          build-contexts: ${{ matrix.image == 'ci-controller' && format('sccache={0}/sccache', runner.temp) || '' }}
-          secret-files: ${{ matrix.image == 'ci-controller' && format('sccache_env={0}/sccache.env', runner.temp) || '' }}
+          build-contexts: ${{ (matrix.image == 'ci-controller' || matrix.image == 'ci-builder') && format('sccache={0}/sccache', runner.temp) || '' }}
+          secret-files: ${{ (matrix.image == 'ci-controller' || matrix.image == 'ci-builder') && format('sccache_env={0}/sccache.env', runner.temp) || '' }}
           load: true
           push: false
           tags: ${{ env.IMAGE }}
@@ -330,6 +349,7 @@ jobs:
           REPO_DEP_PROXY: ${{ secrets.GHOST_KITCHEN_CI_DEP_PROXY_REPO }}
           REPO_SEED_SYNC: ${{ secrets.GHOST_KITCHEN_CI_SEED_SYNC_REPO }}
           REPO_KUBECTL_SCALER: ${{ secrets.GHOST_KITCHEN_CI_KUBECTL_SCALER_REPO }}
+          REPO_BUILDER: ${{ secrets.GHOST_KITCHEN_CI_BUILDER_REPO }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = "aarch64"
@@ -341,6 +361,7 @@ jobs:
             ci-dep-proxy) test -n "$REPO_DEP_PROXY" ;;
             ci-seed-sync) test -n "$REPO_SEED_SYNC" ;;
             ci-kubectl-scaler) test -n "$REPO_KUBECTL_SCALER" ;;
+            ci-builder) test -n "$REPO_BUILDER" ;;
             *) echo "::error::Unknown image $MATRIX_IMAGE"; exit 1 ;;
           esac
       - *install_sccache
@@ -352,8 +373,8 @@ jobs:
           file: ${{ matrix.dir }}/Dockerfile
           platforms: ${{ env.PLATFORM }}
           build-args: ${{ env.IMAGE_BUILD_ARGS }}
-          build-contexts: ${{ matrix.image == 'ci-controller' && format('sccache={0}/sccache', runner.temp) || '' }}
-          secret-files: ${{ matrix.image == 'ci-controller' && format('sccache_env={0}/sccache.env', runner.temp) || '' }}
+          build-contexts: ${{ (matrix.image == 'ci-controller' || matrix.image == 'ci-builder') && format('sccache={0}/sccache', runner.temp) || '' }}
+          secret-files: ${{ (matrix.image == 'ci-controller' || matrix.image == 'ci-builder') && format('sccache_env={0}/sccache.env', runner.temp) || '' }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -381,6 +402,7 @@ jobs:
           REPO_DEP_PROXY: ${{ secrets.GHOST_KITCHEN_CI_DEP_PROXY_REPO }}
           REPO_SEED_SYNC: ${{ secrets.GHOST_KITCHEN_CI_SEED_SYNC_REPO }}
           REPO_KUBECTL_SCALER: ${{ secrets.GHOST_KITCHEN_CI_KUBECTL_SCALER_REPO }}
+          REPO_BUILDER: ${{ secrets.GHOST_KITCHEN_CI_BUILDER_REPO }}
         run: |
           set -euo pipefail
           case "$MATRIX_IMAGE" in
@@ -391,6 +413,7 @@ jobs:
             ci-dep-proxy) REPO="$REPO_DEP_PROXY" ;;
             ci-seed-sync) REPO="$REPO_SEED_SYNC" ;;
             ci-kubectl-scaler) REPO="$REPO_KUBECTL_SCALER" ;;
+            ci-builder) REPO="$REPO_BUILDER" ;;
             *) echo "::error::Unknown image $MATRIX_IMAGE"; exit 1 ;;
           esac
           test -n "$REPO"
