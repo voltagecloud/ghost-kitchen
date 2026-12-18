@@ -59,8 +59,24 @@ install_tar_bin cargo-nextest "$nextest_sha" \
 install_tar_bin sccache "$sccache_sha" \
   "https://github.com/mozilla/sccache/releases/download/v0.18.0/sccache-v0.18.0-${cpu}-unknown-linux-musl.tar.gz"
 
-install_tar_bin helm "$helm_sha" \
-  "https://get.helm.sh/helm-v3.16.4-linux-${arch}.tar.gz"
+# Install helm under /opt/helm/bin and wrap /usr/local/bin/helm so HELM_PLUGINS
+# survives order-up-verifier's sanitized stage environment (env_clear + ephemeral HOME).
+(
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' EXIT
+  fetch_verified "$helm_sha" \
+    "https://get.helm.sh/helm-v3.16.4-linux-${arch}.tar.gz" \
+    "$dir/helm.tgz"
+  tar -xzf "$dir/helm.tgz" -C "$dir"
+  install -d -m 0755 /opt/helm/bin
+  install -m 0755 "$(find "$dir" -type f -name helm | head -n 1)" /opt/helm/bin/helm
+  cat <<'EOF' > /usr/local/bin/helm
+#!/bin/sh
+export HELM_PLUGINS="${HELM_PLUGINS:-/opt/helm/plugins}"
+exec /opt/helm/bin/helm "$@"
+EOF
+  chmod 0755 /usr/local/bin/helm
+)
 
 # helm-unittest plugin installed under /opt/helm/plugins so ephemeral HOME=/tmp never hides it.
 (
