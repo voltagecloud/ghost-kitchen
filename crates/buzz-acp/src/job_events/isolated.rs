@@ -12,29 +12,33 @@ use tokio::net::UnixListener;
 
 use super::Producer;
 
-pub(super) const TOOLS_UID: u32 = 10002;
-const DIRECTORY: &str = "/run/buzz-observations";
+pub(super) const TOOLS_UID: u32 = buzz_sdk::isolation::TOOLS_UID;
+const DIRECTORY: &str = buzz_sdk::isolation::OBSERVATIONS_DIR;
 
-pub(super) fn bind(producer: &Producer) -> Result<Option<UnixListener>> {
+pub(super) fn bind(producer: &Producer) -> Result<Option<(UnixListener, std::path::PathBuf)>> {
     let dir = Path::new(DIRECTORY);
     if !dir.try_exists()? {
         return Ok(None);
     }
     ensure!(
         dir.canonicalize()? == dir
-            && nix::unistd::Uid::effective().as_raw() == 10001
-            && producer.socket == Path::new("/run/buzz-job/private/events.sock")
+            && nix::unistd::Uid::effective().as_raw() == buzz_sdk::isolation::PROVIDER_UID
+            && producer.socket == Path::new(buzz_sdk::isolation::JOB_JOURNAL_SOCKET)
             && producer.grant.projects.len() == 1
-            && env::var("BUZZ_TOOLS_SOCKET")? == "/run/buzz-tools/tools.sock"
+            && env::var("BUZZ_TOOLS_SOCKET")? == buzz_sdk::isolation::TOOLS_SOCKET_PATH
             && env::var("BUZZ_JOB_EVENT_OWNER")? == producer.grant.owner.to_hex(),
         "isolated observations require a managed journal"
     );
     // Pod replacement must always provide a fresh volume. Never unlink or
-    // take over an existing endpoint.
-    let socket = dir.join("submit.sock");
-    let listener = UnixListener::bind(&socket)?;
+    // take over an existing endpoint. Bind under umask 0o007 so the socket
+    // inode is born without world permissions (no pre-chmod race window).
+    let socket = dir.join(buzz_sdk::isolation::OBSERVATIONS_SOCKET_NAME);
+    let previous = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o007));
+    let bind_res = UnixListener::bind(&socket);
+    nix::sys::stat::umask(previous);
+    let listener = bind_res?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o660))?;
-    Ok(Some(listener))
+    Ok(Some((listener, socket)))
 }
 
 #[derive(Deserialize, Serialize)]

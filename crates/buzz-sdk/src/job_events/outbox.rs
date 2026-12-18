@@ -242,7 +242,26 @@ impl Outbox {
     fn commit(&mut self, next: Journal) -> Result<(), OutboxError> {
         let bytes = serde_json::to_vec(&next).map_err(|e| OutboxError::Corrupt(e.to_string()))?;
         let tmp = self.path.with_extension("tmp");
-        let mut file = File::create(&tmp)?;
+        let mut file = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                let f = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                // Explicitly tighten permissions even if process umask is 0o002
+                // (tool-isolation mode) or an existing tmp file had broader bits.
+                f.set_permissions(fs::Permissions::from_mode(0o600))?;
+                f
+            }
+            #[cfg(not(unix))]
+            {
+                File::create(&tmp)?
+            }
+        };
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(&tmp, &self.path)?;
