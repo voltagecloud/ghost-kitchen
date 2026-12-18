@@ -14,16 +14,23 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import pathlib
 import re
 import shutil
 import sys
 import tarfile
 import tempfile
+from urllib.parse import urlsplit
 
 SOURCE = pathlib.Path(__file__).resolve().parents[1] / 'voltage/paseo-setup'
 STATUSES = ('sample', 'proposed', 'approved')
-PLATFORMS = {('darwin', 'arm64'), ('linux', 'arm64'), ('linux', 'x64')}
+PLATFORMS = {
+    ('darwin', 'arm64'): 'aarch64-apple-darwin',
+    ('linux', 'arm64'): 'aarch64-unknown-linux-musl',
+    ('linux', 'x64'): 'x86_64-unknown-linux-musl',
+}
+IGNORE = shutil.ignore_patterns('node_modules', '.git', '__pycache__', 'test-*.mjs', 'test-install.sh')
 HELPER_LIMIT = 512 * 1024 * 1024
 ARCHIVE_LIMIT = 150 * 1024 * 1024
 NOTICE_LIMIT = 1024 * 1024
@@ -56,24 +63,31 @@ def load_manifest(path):
     require(isinstance(relay, str) and re.fullmatch(r'wss?://[^\s/]+(/[^\s]*)?', relay), 'manifest relay must be a ws:// or wss:// URL')
     require(isinstance(manager, str) and HEX64.fullmatch(manager), 'manifest manager must be 64 lowercase hex characters')
     # The sample is unreachable by design and must never become a login build.
-    is_sample = relay_host(relay).endswith('.invalid')
+    try:
+        parsed = urlsplit(relay)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ReleaseError('invalid relay URL') from None
+    require(host and port != 0 and parsed.username is None and not any(c in relay for c in '?#\\%'),
+            'relay must have a host and no credentials, escapes, query or fragment')
+    is_sample = host.rstrip('.').endswith('.invalid')
     require(is_sample == (manifest['status'] == 'sample'), 'only a sample manifest may use an .invalid relay, and it must')
     # Sign-in sends a ChatGPT credential to this relay; never over plain ws://.
     require(is_sample or relay.startswith('wss://'), 'a release target relay must use wss://')
     codex = manifest.get('codex')
     require(isinstance(codex, dict) and isinstance(codex.get('version'), str) and codex['version'], 'manifest codex.version is required')
+    require(re.fullmatch(r'rust-v[0-9]+[.][0-9]+[.][0-9]+(?:-[a-zA-Z0-9.-]+)?', codex['version']),
+            'expected a Codex release tag')
     archives = codex.get('archives')
     require(isinstance(archives, dict) and archives, 'manifest codex.archives is required')
     for key, entry in archives.items():
         require(tuple(key.split('-', 1)) in PLATFORMS, f'unknown helper platform {key}')
         require(isinstance(entry, dict) and isinstance(entry.get('target'), str) and HEX64.fullmatch(str(entry.get('sha256'))), f'helper archive {key} needs target and sha256')
+        require(entry['target'] == PLATFORMS[tuple(key.split('-', 1))], 'unexpected helper target')
     notices = codex.get('notices')
     require(isinstance(notices, dict) and set(notices) == {'LICENSE', 'NOTICE'} and all(HEX64.fullmatch(str(d)) for d in notices.values()), 'manifest codex.notices needs LICENSE and NOTICE digests')
     return manifest
-
-
-def relay_host(relay):
-    return relay.split('://', 1)[1].split('/', 1)[0].split(':', 1)[0]
 
 
 def compiled_target(manifest):
@@ -147,9 +161,7 @@ def package(args):
     with tempfile.TemporaryDirectory() as temporary:
         root = pathlib.Path(temporary) / 'buzz-setup'
         # Source tests include synthetic credentials and belong only in the checkout.
-        shutil.copytree(SOURCE, root, ignore=shutil.ignore_patterns(
-            'node_modules', '.git', '__pycache__', 'test-*.mjs', 'test-install.sh',
-        ))
+        shutil.copytree(SOURCE, root, ignore=IGNORE)
         (root / 'bin').mkdir()
         (root / 'bin/buzz').write_bytes(binary)
         (root / 'bin/buzz').chmod(0o755)
@@ -243,6 +255,21 @@ def verify_bundle(path, manifest, revision=None, platform=None, arch=None, requi
     else:
         require(not require_approved and codex_archive is None, 'expected a bundled sign-in helper')
         require(release.get('codexVersion') is None, 'release.json names a helper the bundle does not carry')
+    # The plugin runs alongside the helper. Verify its code against the pinned checkout.
+    generated = {'shared/release.json', 'shared/chatgpt-target.json', 'SOURCE_REVISION', 'bin/buzz'}
+    if 'bin/codex' in files:
+        generated.update({'bin/codex', 'CODEX_LICENSE', 'CODEX_NOTICE'})
+    expected = set()
+    for directory, dirs, names in os.walk(SOURCE):
+        ignored = IGNORE(directory, dirs + names)
+        dirs[:] = [name for name in dirs if name not in ignored]
+        for name in set(names) - ignored:
+            source = pathlib.Path(directory) / name
+            relative = source.relative_to(SOURCE).as_posix()
+            if relative not in generated:
+                expected.add(relative)
+                require(content(relative) == source.read_bytes(), 'plugin file differs from source checkout')
+    require(set(files) == expected | generated, 'unexpected bundle file')
     return release
 
 

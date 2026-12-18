@@ -161,6 +161,14 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(verified.returncode, 0, verified.stderr)
         self.assertIn('helper=rust-v0.174.0 manifest=approved', verified.stdout)
 
+    def test_helper_inputs_are_pinned_to_release_paths(self):
+        bad = self.fixture.write_manifest('approved', TARGET, version='../other', name='bad.json')
+        self.assertRefused(run(['target', '--manifest', str(bad)]), 'expected a Codex release tag')
+        manifest = json.loads(self.fixture.manifest.read_text())
+        manifest['codex']['archives']['linux-arm64']['target'] = 'aarch64-apple-darwin'
+        bad.write_text(json.dumps(manifest))
+        self.assertRefused(run(['target', '--manifest', str(bad)]), 'unexpected helper target')
+
     def test_target_prints_the_exact_cli_build_value(self):
         result = run(['target', '--manifest', str(self.fixture.manifest)])
         self.assertEqual(result.stdout, '{"relay":"wss://relay.fixture.test","manager":"' + 'ab' * 32 + '"}\n')
@@ -193,6 +201,13 @@ class PackageTest(unittest.TestCase):
         info.mode = 0o755
         sample.append(info, sample.helper)
         self.assertRefused(sample.verify(), 'sample manifest keeps ChatGPT sign-in disabled')
+
+    def test_release_rejects_ambiguous_or_sample_destinations(self):
+        for relay in ('wss://relay.example.INVALID.', 'wss://user@relay.test', 'wss://relay.test:bad',
+                      'wss://relay.test?query', 'wss://relay.test#fragment', 'wss://relay%2einvalid'):
+            with self.subTest(relay=relay):
+                bad = self.fixture.write_manifest('proposed', {**TARGET, 'relay': relay}, name='bad.json')
+                self.assertNotEqual(run(['target', '--manifest', str(bad)]).returncode, 0)
 
     def test_proposed_manifest_builds_only_for_review_and_never_publishes(self):
         proposed = self.fixture.write_manifest('proposed', TARGET, name='proposed.json')
@@ -248,6 +263,7 @@ class PackageTest(unittest.TestCase):
             (tarfile.TarInfo('other/file'), 'unexpected path'),
             (tarfile.TarInfo('buzz-setup/bin/codex'), 'duplicate path'),
             (tarfile.TarInfo('buzz-setup/Bin/Codex'), 'duplicate path'),
+            (tarfile.TarInfo('buzz-setup/server/extra.ts'), 'unexpected bundle file'),
             (link, 'links are not allowed'),
             (tarfile.TarInfo('buzz-setup/test-fixture.mjs'), 'bundle contains source tests'),
         ]
@@ -287,6 +303,7 @@ class PackageTest(unittest.TestCase):
         self.fixture.output.write_bytes(good + b'\0')
         self.assertRefused(self.fixture.verify(), 'does not match its .sha256 file')
         cases = [
+            ('index.server.ts', b'edited', 'plugin file differs'),
             ('paseo-plugin.json', b'{}', 'plugin manifest does not match'),
             ('bin/buzz', cli(ELF_ARM64, TARGET) + b'patch', 'bin/buzz does not match release.json'),
             ('bin/codex', ELF_ARM64 + b'patch', 'bin/codex does not match release.json'),

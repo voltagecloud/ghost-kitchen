@@ -39,12 +39,19 @@ on: workflow_dispatch
 jobs:
   setup:
     uses: voltagecloud/ghost-kitchen/.github/workflows/setup-release.yml@<full-sha>
-    with: { revision: <full-sha>, publish: true }
+    with: { revision: <full-sha>, publish: false }
     secrets: { manifest: "${{ secrets.GHOST_KITCHEN_SETUP_MANIFEST }}" }
-    permissions: { contents: write }
+    permissions: { contents: read }
 ```
 
-Store the approved manifest as that repository's
+Use the same reviewed 40-character commit in both places. The example
+disables publication but the workflow still uploads build artifacts. Do not
+use it for proposed bundles. Verify proposed builds offline on a trusted
+private host with `package --allow-unapproved` and `verify --codex-archive`.
+Only after operator approval may a separate release run use an `approved`
+manifest and `publish: true` with `contents: write`.
+
+Store the manifest as that repository's
 `GHOST_KITCHEN_SETUP_MANIFEST` secret; the repository needs at least one
 commit to hold the release tag. Enable release immutability in its settings. Each platform job builds the CLI with
 `GHOST_KITCHEN_CHATGPT_TARGET` from the manifest, fetches the helper at its
