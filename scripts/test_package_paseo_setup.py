@@ -32,6 +32,8 @@ class PackageTest(unittest.TestCase):
                 plugin = json.load(archive.extractfile('buzz-setup/paseo-plugin.json'))
                 self.assertEqual(plugin['id'], 'buzz-setup')
                 self.assertEqual(plugin['name'], 'Ghost Kitchen Setup')
+                self.assertEqual(plugin['requirements']['app'], '>=0.19.0')
+                self.assertEqual(plugin['requirements']['paseo'], '>=0.19.0 <0.22.0')
                 self.assertIn('buzz-setup/index.server.ts', archive.getnames())
                 self.assertIn('buzz-setup/index.client.tsx', archive.getnames())
                 installer = archive.extractfile('buzz-setup/install.sh').read().splitlines()

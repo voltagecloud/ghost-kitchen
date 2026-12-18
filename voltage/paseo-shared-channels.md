@@ -77,15 +77,16 @@ The client half never holds a Buzz key.
 
 ### Daemon compatibility
 
-The daemon image pins Paseo 0.19.1.
-The `buzz-channels`, `buzz-profile`, and `buzz-recorder` manifests support a Paseo daemon `>=0.16.2 <0.20.0` (`requirements.paseo`).
+The daemon image pins Paseo 0.21.6.
+The `buzz-channels`, `buzz-profile`, and `buzz-recorder` manifests declare a daemon range of `>=0.16.2 <0.22.0` (`requirements.paseo`).
 A Paseo app checks a plugin's range against its own version before it runs the plugin's client bundle.
 It uses `requirements.app` when the manifest sets it, and `requirements.paseo` otherwise.
-`buzz-channels` sets `requirements.app` to `>=0.16.2 <0.22.0`, so Paseo 0.19, 0.20, and 0.21 apps all load its client half from this daemon.
+`buzz-channels` sets `requirements.app` to `>=0.16.2` and `buzz-setup` sets it to `>=0.19.0`.
+This lets apps update independently while the daemon stays pinned.
 Apps older than 0.19.0 ignore `requirements.app` and still check `requirements.paseo`, which is why its lower bound stays at 0.16.2.
 Daemons older than 0.19.0 reject the `app` key, so `buzz-channels` needs a 0.19.0 or later daemon.
 `buzz-profile` and `buzz-recorder` have no client bundle, so apps do not check them.
-To support a new Paseo app minor version, test it, raise the upper bound of `requirements.app`, and add the version to the plugin component tests in `the image build`.
+Test each new Paseo app minor version with the plugin component tests. Check the daemon range separately when upgrading the image.
 The recorder still uses the open/turn hooks and paginated timeline API.
 The channels plugin still uses `server.handle`, `context.push`, `client.subscribe`, sidebar items, screens, and workspace row badges.
 Phase 3 plans to use `addComposerItem` for mentions and `addSidebarView` for channel navigation.

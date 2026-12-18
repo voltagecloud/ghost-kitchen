@@ -34,10 +34,12 @@ echo 'fn main() { print!("{}", include_str!("../benchmarks/order-up-core/suite.y
 cargo generate-lockfile --offline --manifest-path "$src/Cargo.toml"
 touch "$src/plugin/OVERVIEW.md" "$src/plugin/index.client.tsx" "$src/plugin/index.server.ts"
 if build incomplete; then exit 1; fi
-echo '{"id":"fixture-inbox"}' >"$src/plugin/paseo-plugin.json"
+echo '{"id":"lific-inbox","requirements":{"paseo":">=0.17.3 <0.22.0","app":">=0.19.0"}}' >"$src/plugin/paseo-plugin.json"
 ORDER_UP_REQUIRED=1 build enabled
+cmp "$src/plugin/paseo-plugin.json" "$tmp/enabled/out/plugin/paseo-plugin.json"
 # Substitute only the download. Exercise the real checksum and extraction.
 mkdir "$tmp/bin"
+echo '{"id":"lific-inbox","requirements":{"paseo":">=0.17.3 <0.22.0"}}' >"$src/plugin/paseo-plugin.json"
 tar -czf "$tmp/archive" -C "$tmp" src
 cat >"$tmp/bin/curl" <<'CURL'
 #!/bin/sh
@@ -52,6 +54,8 @@ src=$tmp/empty
 mkdir "$src"
 build pinned
 test "$("$tmp/pinned/out/bin/order-up-server")" = fixture
+jq -e '.requirements == {"paseo": ">=0.17.3 <0.22.0", "app": ">=0.17.3"}' \
+  "$tmp/pinned/out/plugin/paseo-plugin.json" >/dev/null
 echo corrupted >>"$ARCHIVE"
 if build corrupt; then exit 1; fi
 out=$tmp/enabled/out
@@ -66,7 +70,7 @@ const bin = process.argv[2] + "/bin/order-up-server";
 assert.deepEqual(orderUpPlugins(false), {});
 assert.throws(() => orderUpPlugins(true, path, bin + ".missing"));
 assert.deepEqual(orderUpPlugins(true, path, bin), {
-  "fixture-inbox": { source: "directory", path, enabled: true },
+  "lific-inbox": { source: "directory", path, enabled: true },
 });
 writeFileSync(path + "/paseo-plugin.json", '{"id":"buzz-setup"}');
 assert.throws(() => orderUpPlugins(true, path, bin));

@@ -81,7 +81,7 @@ RUN --mount=type=bind,source=scripts/with-sccache.sh,target=/tmp/with-sccache.sh
 
 # Optional static musl build of order-up-server and its Paseo plugin.
 FROM rust:1.98.1-alpine3.22@sha256:a1796ca6fa216d6727b5f61c69e4c665b120b1a4dcb969639e2f25f1ed309456 AS order-up-builder
-RUN apk add --no-cache build-base curl musl-dev
+RUN apk add --no-cache build-base curl jq musl-dev
 WORKDIR /order-up
 ENV CARGO_INCREMENTAL=0
 ARG CARGO_BUILD_JOBS=2
