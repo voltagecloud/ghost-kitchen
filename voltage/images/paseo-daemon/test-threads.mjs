@@ -1215,3 +1215,41 @@ console.log("test-threads: ok");
     if (previous === undefined) delete process.env.BUZZ_PASEO_PLUGIN_PROVIDERS; else process.env.BUZZ_PASEO_PLUGIN_PROVIDERS = previous;
   }
 }
+
+{
+  // Order Up background workers are discovered via includeBackground and must
+  // never be duplicated into visible foreground sessions by importNew or open.
+  const f = fixture();
+  const listOrig = f.paseo.agents.list;
+  let sawIncludeBackground = false;
+  f.paseo.agents.list = async (opts) => {
+    if (opts?.filter?.includeBackground === true) sawIncludeBackground = true;
+    return listOrig(opts);
+  };
+  f.agents.push({
+    id: "bg-worker-1",
+    provider: "buzz-codex",
+    cwd: "/home/paseo/assistant",
+    archivedAt: null,
+    background: true,
+    labels: { "order-up.run": "11111111-1111-4111-8111-111111111111" },
+    metadata: {},
+    persistence: { provider: "buzz-codex", sessionId: root },
+  });
+  const imported = await f.threads.importNew({ channel, root }, f.paseo);
+  assert.equal(sawIncludeBackground, true, "threads list must include background agents");
+  assert.deepEqual(imported, { agentId: "bg-worker-1", imported: false, background: true });
+  assert.equal(f.imports.length, 0, "importNew must not create a visible foreground copy of an Order Up worker");
+  await assert.rejects(
+    f.threads.open({ channel, root, worker: true }, f.paseo),
+    /background Order Up worker/,
+  );
+  assert.equal(f.imports.length, 0, "open must not foreground-import an Order Up background worker");
+
+  // Even without a local Paseo record, an owner-authored Order Up worker root is skipped by importNew.
+  const f2 = fixture();
+  f2.events[root] = { id: root, kind: 9, pubkey: owner, created_at: 1, content: "[order-up-worker run=11111111 role=implement]\nDo work", tags: [["h", channel]] };
+  const skipped = await f2.threads.importNew({ channel, root }, f2.paseo);
+  assert.deepEqual(skipped, { agentId: null, imported: false, background: true });
+  assert.equal(f2.imports.length, 0, "owner-authored Order Up worker thread must not auto-import into foreground");
+}

@@ -602,6 +602,33 @@ try {
     assert.deepEqual(fromConfig.map(({ id, threads }) => [id, threads]), [["brokkr", false], ["buzz-threads", true]], `plugin=${plugin}`);
     assert.deepEqual(restorable(fromConfig).map(({ id }) => id), ["brokkr"]);
   }
+
+  // Background Order Up worker sessions must never be restored into visible foreground chats.
+  const ouHome = await makeHome("ou-bg");
+  const nowIso = new Date().toISOString();
+  await setFixture(ouHome.home, {
+    ok: {
+      mode: "list",
+      pageSize: 10,
+      sessions: [
+        { sessionId: id(20), cwd: ouHome.home, title: "[order-up-worker run=1111 role=implement]\nFix bug", updatedAt: nowIso },
+        { sessionId: id(21), cwd: ouHome.home, title: "order up task `T-1`", updatedAt: nowIso },
+        { sessionId: id(22), cwd: ouHome.home, title: "order up independent review `T-1`", updatedAt: nowIso },
+        { sessionId: id(23), cwd: ouHome.home, title: "Normal user chat with worker", updatedAt: nowIso },
+      ],
+    },
+  });
+  const ouRestored = await restore({
+    providers: [configured("ok", "ok", ouHome.env)],
+    home: ouHome.home,
+    paseoHome: ouHome.paseoHome,
+    exec: async () => ({ code: 0 }),
+  });
+  assert.deepEqual(
+    ouRestored.map((entry) => [entry.sessionId, entry.state]),
+    [[id(23), "imported"]],
+    "restore must skip Order Up worker threads and only restore normal user conversations",
+  );
   console.log("restore: ok");
 } finally {
   await rm(directory, { recursive: true, force: true });

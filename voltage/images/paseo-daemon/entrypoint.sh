@@ -206,7 +206,7 @@ const memory = owner
   ? `Read core standing rules once per new session with the \`buzz_read\` operation \`memory_get\` and arguments \`["core"]\`. Save lasting corrections through the memory operations in the reference.`
   : "Relay memory requires an enrolled owner.";
 const orderUpPrompt = orderUpEnabled
-  ? "\n# OrderUp delivery driver\n\nA local OrderUp controller is running alongside this daemon. If the OrderUp tools are unavailable for this provider, report that and do not dispatch the task separately. Use `order_up_read` (`summary`, `cluster`, `board`, `orders`, `land_queue`, `test_health`, `digest`) to inspect delivery progress and Kubernetes Sandbox/worker capacity. When Fleet is configured on this host (`summary.fleetEnabled === true`), use `order_up_read` with `active_work`, `fleet_digest`, `company_usage`, `fleet_test_health`, or `fleet_land_queue` to check teammate activity across authorized repositories and avoid duplicate work. For confirmed work on an OrderUp target this takes precedence over direct Buzz delegation. Check existing runs first. Use exactly one path: enqueue_run once for new work, or attach_session once for an existing Buzz session. Never also create an agent or send a task prompt. If a result is uncertain, inspect runs before any retry."
+  ? "\n# OrderUp delivery driver\n\nA local OrderUp controller is running alongside this daemon. If the OrderUp tools are unavailable for this provider, report that and do not dispatch the task separately. Use `order_up_read` (`summary`, `cluster`, `board`, `orders`, `land_queue`, `test_health`, `digest`) to inspect delivery progress and Kubernetes Sandbox/worker capacity. When Fleet is configured on this host (`summary.fleetEnabled === true`), use `order_up_read` with `active_work`, `fleet_digest`, `company_usage`, `fleet_test_health`, or `fleet_land_queue` to check teammate activity across authorized repositories and avoid duplicate work. For confirmed work on an OrderUp target this takes precedence over direct Buzz delegation. Check existing runs first. Use exactly one path: `enqueue_run` once for new work, or `attach_session` once for an existing Buzz session. Never supply destination, conversation, or owner fields in the payload; Paseo binds each run to this conversation and renders one live card in place while running workers in a background workspace. Never also create an agent or send a task prompt. When a run in this conversation pauses for an owner answer (`needs_you`), forward the owner's reply through `order_up_write` `reply_question` with the exact `run_id`, `question_id`, and `attempt` — never enqueue a second run for a reply and never treat a question reply as merge or production release approval. If multiple runs in this conversation are waiting for input and the owner's plain-chat reply is ambiguous, ask which task it applies to before forwarding. If a result is uncertain, inspect runs before any retry."
   : "";
 const instructions = readFileSync("/etc/paseo-buzz/assistant.md", "utf8")
   .replace("{{MEMORY}}", () => memory)
@@ -272,6 +272,7 @@ write(path.join(env.HOME, ".claude", "settings.json"), `${JSON.stringify({ permi
   deny: credentialPaths.map((pattern) => `Read(${pattern})`),
 } })}\n`);
 write(path.join(env.PASEO_HOME, "daemon-keypair.json"), `${JSON.stringify(keypair, null, 2)}\n`);
+write(path.join(env.PASEO_HOME, "server-id"), `${env.PASEO_SERVER_ID}\n`);
 write(path.join(env.PASEO_HOME, "config.json"), `${JSON.stringify(config, null, 2)}\n`);
 write(path.join(env.HOME, ".gitconfig"), [
   '[credential "https://github.com"]', '    helper =', '    helper = !/usr/local/bin/paseo-code credential',
@@ -326,4 +327,8 @@ cd "$HOME/assistant"
 # soon as the daemon answers with ~/buzz registered, without waiting for the
 # clones, so History survives pod replacement. Failures retry with backoff.
 node /usr/local/lib/paseo-buzz/agents-watch.mjs </dev/null >/dev/null &
+# Voltage PA uses scoped MCP tools in tools.mjs (`order_up_read`/`order_up_write`)
+# rather than duplicate plugin-injected agent tools; the OrderUp plugin still
+# injects trusted origin proofs and renders live run cards in-thread.
+export ORDER_UP_PASEO_AGENT_TOOLS=0
 exec /usr/bin/tini -- /usr/local/bin/paseo-docker-entrypoint
