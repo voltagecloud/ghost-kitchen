@@ -428,9 +428,24 @@ async function ackRun(baseUrl, runId, body) {
   assert.equal(res.status, 200);
 }
 
+function enableExecutionHold() {
+  // Hold controller dispatch so event-driven Notify wakeups on enqueue_run / retry_run
+  // do not race this test's synthetic run_questions fixtures against the mock paseo CLI.
+  const db = new DatabaseSync(orderUpDbPath);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('execution_hold', ?)`).run(
+      JSON.stringify({ enabled: true, reason: "split-home origin contract test" }),
+    );
+  } finally {
+    db.close();
+  }
+}
+
 function seedPendingQuestion(runId, questionId, attempt, promptText) {
   const db = new DatabaseSync(orderUpDbPath);
   try {
+    db.exec("PRAGMA busy_timeout = 5000;");
     const now = "2026-12-17T20:00:00Z";
     db.prepare(
       `INSERT INTO run_questions (question_id, run_id, attempt, worker_agent_id, prompt, status, created, updated)
@@ -471,6 +486,7 @@ let plugin = null;
 try {
   // === Phase 1: Pre-restart (separate daemonHome & orderUpHome) ===
   sidecar = await startOrderUpSidecar();
+  enableExecutionHold();
   plugin = startPluginInstance(sidecar.baseUrl);
 
   // Controller must read PASEO_SERVER_ID and never generate a local origin key in order-up-home.
