@@ -280,8 +280,12 @@ Remove it once `--deny-list-manager` is set.
 
 A bound harness drops every event outside the bound thread, including owner
 `!shutdown`, `!cancel`, and `!rotate` commands. It resolves an edit to its
-original message's thread before it admits the edit. `cancel_turn` and
-`switch_model` observer controls for another channel are also dropped.
+original message's thread before it admits the edit. It drops observer controls
+for another channel. Thread-bound workers accept only scoped `cancel_turn`
+frames that match the bound root and any supplied turn ID. See
+[the control payload](../../docs/nips/NIP-AO.md#control-framecontrol).
+Upgrade workers and the bridge together. During a mixed rollout, a stop
+request can time out locally while the remote worker continues.
 
 A bound session requires `--respond-to owner`, `--subscribe mentions`,
 `--session-policy thread`, and `--heartbeat-interval 0`. It refuses

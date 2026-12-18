@@ -2390,7 +2390,7 @@ fn handle_relay_observer_control_event(
     owner_pubkey_hex: &str,
     gateway: Option<PublicKey>,
     event_publisher: RelayEventPublisher,
-    bound_channel: Option<Uuid>,
+    binding: Option<&config::BoundSession>,
 ) {
     let Some(payload) = authorized_control_payload(keys, &event, owner_pubkey_hex, gateway) else {
         return;
@@ -2398,10 +2398,15 @@ fn handle_relay_observer_control_event(
     let command_type = payload.get("type").and_then(|value| value.as_str());
     match command_type {
         Some("cancel_turn") => {
-            handle_cancel_turn_control(&payload, pool, observer, bound_channel);
+            handle_cancel_turn_control(&payload, pool, observer, binding);
         }
         Some("switch_model") => {
-            handle_switch_model_control(&payload, pool, observer, bound_channel);
+            handle_switch_model_control(
+                &payload,
+                pool,
+                observer,
+                binding.map(config::BoundSession::channel_id),
+            );
         }
         Some("publish_project_owner_announcements") => {
             handle_publish_project_owner_announcements_control(
@@ -2559,7 +2564,6 @@ fn emit_project_owner_control_result(
     );
 }
 
-/// Handle a `cancel_turn` control frame: signal the in-flight task to cancel.
 /// Read a channel control frame's `channelId`. A bound harness refuses every
 /// channel except its bound one.
 fn control_frame_channel_id(
@@ -2585,22 +2589,95 @@ fn control_frame_channel_id(
     Some(channel_id)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CancelTarget {
+    channel_id: Uuid,
+    thread_root_event_id: String,
+    turn_id: Option<String>,
+}
+
+impl CancelTarget {
+    fn matches(&self, task: &pool::TaskMeta) -> bool {
+        let Some(scope) = task.scope.as_ref() else {
+            return false;
+        };
+        if scope.channel_id() != self.channel_id
+            || self
+                .turn_id
+                .as_ref()
+                .is_some_and(|turn| turn != &task.turn_id)
+        {
+            return false;
+        }
+        match scope.root_event_id() {
+            Some(root) => root == self.thread_root_event_id,
+            // DM and channel-policy tasks do not retain a root. Only the
+            // exact turn observed for this signed prompt can identify one.
+            None => self.turn_id.is_some(),
+        }
+    }
+}
+
 fn handle_cancel_turn_control(
     payload: &serde_json::Value,
     pool: &mut AgentPool,
     observer: Option<&observer::ObserverHandle>,
-    bound_channel: Option<Uuid>,
+    binding: Option<&config::BoundSession>,
 ) {
-    let Some(channel_id) = control_frame_channel_id(payload, "cancel_turn", bound_channel) else {
-        return;
-    };
-
-    let status = if pool.channel_control_is_ambiguous(channel_id) {
-        "ambiguous_target"
-    } else if signal_in_flight_task(pool, channel_id, ControlSignal::Cancel) {
-        "sent"
+    // Independent Sandboxes for one provider all receive this frame. Only
+    // the addressed task may signal or acknowledge it, even during rollout.
+    let (channel_id, status) = if let Some(raw) = payload.get("target") {
+        let Ok(target) = <CancelTarget as serde::Deserialize>::deserialize(raw) else {
+            return;
+        };
+        let root = &target.thread_root_event_id;
+        if payload.get("channelId").is_some()
+            || root.len() != 64
+            || !root
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return;
+        }
+        let Some(task) = pool.task_map_mut().values_mut().find(|task| {
+            target.matches(task)
+                && binding.is_none_or(|b| task.scope.as_ref().is_some_and(|s| b.accepts(s)))
+        }) else {
+            return;
+        };
+        let Some(tx) = task.control_tx.take() else {
+            return;
+        };
+        let status = if tx.send(ControlSignal::Cancel).is_ok() {
+            "sent"
+        } else {
+            "no_active_turn"
+        };
+        (target.channel_id, status)
     } else {
-        "no_active_turn"
+        // Channel-only desktop controls cannot identify a bound thread.
+        if binding
+            .and_then(config::BoundSession::thread_root)
+            .is_some()
+        {
+            return;
+        }
+        let Some(channel_id) = control_frame_channel_id(
+            payload,
+            "cancel_turn",
+            binding.map(config::BoundSession::channel_id),
+        ) else {
+            return;
+        };
+        let status = if pool.channel_control_is_ambiguous(channel_id) {
+            "ambiguous_target"
+        } else if signal_in_flight_task(pool, channel_id, ControlSignal::Cancel) {
+            "sent"
+        } else {
+            "no_active_turn"
+        };
+        (channel_id, status)
     };
     if let Some(observer) = observer {
         observer.emit(
@@ -4171,7 +4248,7 @@ async fn run_harness(
                                     owner_hex,
                                     gateway,
                                     relay.event_publisher(),
-                                    config.bound_session.as_ref().map(|binding| binding.channel_id()),
+                                    config.bound_session.as_ref(),
                                 );
                             } else {
                                 tracing::warn!("observer control frame received but no owner resolved — dropping");
@@ -8002,6 +8079,89 @@ mod owner_control_command_tests {
     }
 
     #[tokio::test]
+    async fn observer_cancel_reaches_only_the_addressed_sandbox_in_a_channel() {
+        let channel_id = Uuid::new_v4();
+        let root = "a".repeat(64);
+        let target = serde_json::json!({
+            "channelId": channel_id, "threadRootEventId": root, "turnId": "t"
+        });
+        let frame =
+            serde_json::json!({"type":"cancel_turn", "target": target, "requestId":"cancel-a"});
+        // Two Pods subscribe under one agent identity. Each pool sees only
+        // one task and would accept a channel-wide cancellation on its own.
+        for thread_root in ["b".repeat(64), root.clone()] {
+            let mut pool = AgentPool::from_slots(vec![]);
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            insert_task_meta(&mut pool, 0, thread_scope(channel_id, &thread_root), tx);
+            let binding = config::BoundSession::Thread {
+                channel_id,
+                thread_root: thread_root.clone(),
+            };
+            let observer = observer::ObserverHandle::in_process();
+            let deliver = |pool: &mut AgentPool, payload: &serde_json::Value| {
+                handle_cancel_turn_control(payload, pool, Some(&observer), Some(&binding))
+            };
+            for rejected in [
+                serde_json::json!({"channelId":channel_id}),
+                serde_json::json!({"channelId":channel_id, "target": target}),
+                serde_json::json!({"target":null}),
+                serde_json::json!({"target":{"channelId":channel_id,"threadRootEventId":thread_root,"turnId":"old"}}),
+                serde_json::json!({"target":{"channelId":Uuid::new_v4(),"threadRootEventId":thread_root,"turnId":"t"}}),
+            ] {
+                deliver(&mut pool, &rejected);
+            }
+            assert!(observer.snapshot().is_empty());
+            assert_eq!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+            deliver(&mut pool, &frame);
+            if thread_root == root {
+                assert_eq!(rx.await.unwrap(), ControlSignal::Cancel);
+                let results = observer.snapshot();
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0].payload["status"], "sent");
+                assert_eq!(results[0].payload["requestId"], "cancel-a");
+            } else {
+                assert_eq!(
+                    rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                );
+                assert!(observer.snapshot().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_cancel_without_turn_is_limited_to_the_exact_thread() {
+        let channel_id = Uuid::new_v4();
+        let root = "a".repeat(64);
+        let mut pool = AgentPool::from_slots(vec![]);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let (dm_tx, mut dm_rx) = tokio::sync::oneshot::channel();
+        insert_task_meta(&mut pool, 0, thread_scope(channel_id, &root), tx);
+        insert_task_meta(
+            &mut pool,
+            1,
+            scope::SessionScope::Conversation { channel_id },
+            dm_tx,
+        );
+        let mut payload = serde_json::json!({"target":{"channelId":channel_id,"threadRootEventId":root,"turnId":null}});
+        handle_cancel_turn_control(&payload, &mut pool, None, None);
+        assert_eq!(rx.try_recv().unwrap(), ControlSignal::Cancel);
+        assert_eq!(
+            dm_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        payload["target"]["turnId"] = serde_json::json!("t");
+        let binding = config::BoundSession::DirectMessage {
+            dm_channel_id: channel_id,
+        };
+        handle_cancel_turn_control(&payload, &mut pool, None, Some(&binding));
+        assert_eq!(dm_rx.try_recv().unwrap(), ControlSignal::Cancel);
+    }
+
+    #[tokio::test]
     async fn observer_channel_controls_reject_sibling_sessions_without_signalling() {
         let mut pool = AgentPool::from_slots(vec![]);
         let ch = Uuid::new_v4();
@@ -8105,7 +8265,14 @@ mod owner_control_command_tests {
                     "channelId": channel_id.to_string(), "modelId": "new-model",
                 });
                 if cancel {
-                    handle_cancel_turn_control(&payload, &mut pool, Some(&observer), Some(bound));
+                    handle_cancel_turn_control(
+                        &payload,
+                        &mut pool,
+                        Some(&observer),
+                        Some(&config::BoundSession::DirectMessage {
+                            dm_channel_id: bound,
+                        }),
+                    );
                 } else {
                     handle_switch_model_control(&payload, &mut pool, Some(&observer), Some(bound));
                 }
