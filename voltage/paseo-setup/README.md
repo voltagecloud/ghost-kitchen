@@ -41,15 +41,17 @@ jobs:
     uses: voltagecloud/ghost-kitchen/.github/workflows/setup-release.yml@<full-sha>
     with: { revision: <full-sha>, publish: false }
     secrets: { manifest: "${{ secrets.GHOST_KITCHEN_SETUP_MANIFEST }}" }
-    permissions: { contents: read }
+    permissions: { contents: write }
 ```
 
-Use the same reviewed 40-character commit in both places. The example
-disables publication but the workflow still uploads build artifacts. It accepts
-only sample or approved manifests. Verify proposed builds offline on a trusted
+Use the same reviewed 40-character commit in both places. GitHub checks the
+publish job's permissions even when it will skip that job. The caller must
+allow `contents: write`. The build jobs use only `contents: read`.
+With `publish: false`, the workflow uploads artifacts and skips publication.
+It accepts only sample or approved manifests. Verify proposed builds offline on a trusted
 private host with `package --allow-unapproved` and `verify --codex-archive`.
 Only after operator approval may a separate release run use an `approved`
-manifest and `publish: true` with `contents: write`.
+manifest and `publish: true`.
 
 Store the manifest as that repository's
 `GHOST_KITCHEN_SETUP_MANIFEST` secret; the repository needs at least one
