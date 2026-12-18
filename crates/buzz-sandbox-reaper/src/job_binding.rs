@@ -90,6 +90,29 @@ fn refused(code: &str, error: &str) -> Value {
     json!({"ok": false, "code": code, "error": error})
 }
 
+pub(crate) fn journal_pin_with_key(
+    developer: &Developer,
+    channel_id: &str,
+    thread_root: &str,
+    relay_url: &str,
+    key_bytes: &[u8],
+) -> Result<String, Value> {
+    let file = hex_encode(Sha256::digest(key_bytes));
+    let binding = serde_json::to_vec(&(
+        &developer.namespace,
+        developer.owner,
+        relay_url,
+        channel_id,
+        thread_root,
+        &file,
+    ))
+    .map_err(|_| refused("job_bind_invalid", "invalid job journal binding"))?;
+    Ok(format!(
+        "job-{}",
+        &hex_encode(Sha256::digest(binding))[..48]
+    ))
+}
+
 /// Deterministic journal binding pin matching
 /// `buzz_backend_kubernetes::job_journal::Journal::resolve` byte-for-byte.
 pub(crate) fn journal_pin(
@@ -100,20 +123,13 @@ pub(crate) fn journal_pin(
 ) -> Result<String, Value> {
     let key = serde_json::to_vec(&(controller, request.agent, &request.scope))
         .map_err(|_| refused("job_bind_invalid", "invalid job scope"))?;
-    let file = hex_encode(Sha256::digest(key));
-    let binding = serde_json::to_vec(&(
-        &developer.namespace,
-        developer.owner,
+    journal_pin_with_key(
+        developer,
+        &request.channel_id.to_string(),
+        &request.thread_root.to_hex(),
         relay_url,
-        request.channel_id.to_string(),
-        request.thread_root.to_hex(),
-        &file,
-    ))
-    .map_err(|_| refused("job_bind_invalid", "invalid job journal binding"))?;
-    Ok(format!(
-        "job-{}",
-        &hex_encode(Sha256::digest(binding))[..48]
-    ))
+        &key,
+    )
 }
 
 fn binding_secret_name(
@@ -138,7 +154,7 @@ fn binding_secret_name(
     ))
 }
 
-fn validate_grant(
+pub(crate) fn validate_grant(
     developer: &Developer,
     controller: PublicKey,
     agent: PublicKey,

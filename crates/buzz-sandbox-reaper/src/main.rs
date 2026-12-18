@@ -23,6 +23,7 @@ mod codex_login;
 mod config;
 mod continuation;
 mod deny_only;
+mod direct_jobs;
 mod enroll;
 mod evidence;
 mod gateway_delegation;
@@ -470,7 +471,16 @@ mod tests {
         ])
         .is_err());
         assert!(Cli::try_parse_from(["buzz-sandbox-reaper", "api"]).is_err());
-        let serve = ["buzz-sandbox-reaper", "serve", "--relay-url", "wss://relay"];
+        let serve = [
+            "buzz-sandbox-reaper",
+            "serve",
+            "--relay-url",
+            "wss://relay",
+            "--jobs-listen",
+            "0.0.0.0:8081",
+            "--jobs-token-file",
+            "/run/secrets/jobs-token",
+        ];
         assert!(matches!(
             Cli::try_parse_from(serve).unwrap().command,
             Command::Serve(_)

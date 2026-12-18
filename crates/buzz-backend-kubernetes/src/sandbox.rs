@@ -143,6 +143,11 @@ impl Options {
     }
 
     fn name(&self, identity: &naming::AgentIdentity) -> String {
+        self.sandbox_name(identity.pubkey_hex())
+    }
+
+    /// Deterministic Sandbox name for an agent's lowercase 64-hex public key.
+    pub fn sandbox_name(&self, agent_pubkey_hex: &str) -> String {
         let key = match self {
             Self::Thread {
                 channel_id,
@@ -152,7 +157,11 @@ impl Options {
             Self::DirectMessage { dm_channel_id, .. } => format!("dm:{dm_channel_id}"),
         };
         let scope = Sha256::digest(key.as_bytes());
-        format!("{}-{}", identity.pod_name(), &hex::encode(scope)[..12])
+        format!(
+            "buzz-agent-{}-{}",
+            &agent_pubkey_hex[..12],
+            &hex::encode(scope)[..12]
+        )
     }
 
     /// Parse a legacy thread scope or an explicit direct-message scope.
@@ -224,7 +233,7 @@ fn session_pod(
     // matches the fingerprinted intent.
     let spec = child.spec.as_mut().ok_or("agent Pod has no spec")?;
     if let Some(journal) = &fingerprints.journal {
-        journal.mount(spec)?;
+        journal.mount(spec, generation)?;
     }
     spec.containers[0].termination_message_policy = Some("File".into());
     spec.containers[0]
@@ -1100,8 +1109,35 @@ async fn bind(
             session.secrets.get_opt(&secret_name).await.map_err(|e| {
                 format!("could not check Sandbox launch Secret: {}", api_failure(&e))
             })?;
+        let sandbox_uid = sandbox
+            .metadata
+            .uid
+            .as_deref()
+            .ok_or("Sandbox UID is missing")?;
         if let Some(secret) = secret {
             check_secret(&secret, identity, uid, &env)?;
+            if let Some(token) = session
+                .fingerprints
+                .journal
+                .as_ref()
+                .and_then(Journal::ingest_token)
+            {
+                let ingest_name = Journal::ingest_secret_name(&generation);
+                let ingest_secret = session
+                    .secrets
+                    .get_opt(&ingest_name)
+                    .await
+                    .map_err(|e| {
+                        format!("could not check Sandbox ingest Secret: {}", api_failure(&e))
+                    })?
+                    .ok_or_else(|| {
+                        ProviderError::refused(
+                            ErrorCode::CredentialsMissing,
+                            "Sandbox ingest credentials are missing; explicit recovery is required",
+                        )
+                    })?;
+                Journal::check_ingest_secret(&ingest_secret, identity, sandbox_uid, token)?;
+            }
             return wait_for_start(&session.pods, &sandbox, name, uid).await;
         }
         if container_started(&child) {
@@ -1127,6 +1163,36 @@ async fn bind(
         // before its container starts.
         if let Some(gate) = gate {
             gate.admit().await?;
+        }
+        if let Some(token) = session
+            .fingerprints
+            .journal
+            .as_ref()
+            .and_then(Journal::ingest_token)
+        {
+            let ingest_secret = Journal::build_ingest_secret(
+                identity,
+                &cfg.namespace,
+                &generation,
+                name,
+                sandbox_uid,
+                token,
+            );
+            match session
+                .secrets
+                .create(&PostParams::default(), &ingest_secret)
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if reason_is(&e, "AlreadyExists") => {}
+                Err(e) => {
+                    return Err(format!(
+                        "could not create Sandbox ingest credentials ({}); retry deploy",
+                        api_failure(&e)
+                    )
+                    .into());
+                }
+            }
         }
         let secret = bound_secret(identity, cfg, &sandbox, &generation, name, uid, env.clone());
         match session
@@ -1344,20 +1410,63 @@ pub async fn stop(
     if scope.recovery().is_some() {
         return Err("stop does not accept a recovery mode".into());
     }
-    let sandboxes = api(client, namespace);
     let name = scope.name(identity);
+    stop_named(
+        client,
+        namespace,
+        &name,
+        owner,
+        Some(identity.pubkey_hex()),
+        Some(scope),
+    )
+    .await
+}
+
+/// End a managed Sandbox session by name without needing the agent's private
+/// key. Verifies Buzz management labels, `owner`, and optional `expected_agent`
+/// / `expected_scope` annotations before applying the CAS suspend patch.
+pub async fn stop_named(
+    client: Client,
+    namespace: &str,
+    name: &str,
+    owner: &str,
+    expected_agent: Option<&str>,
+    expected_scope: Option<&Options>,
+) -> Result<(String, StopState), ProviderError> {
+    let sandboxes = api(client, namespace);
     for attempt in 1..=STOP_ATTEMPTS {
         let Some(sandbox) = sandboxes
-            .get_opt(&name)
+            .get_opt(name)
             .await
             .map_err(|e| format!("read Sandbox: {e}"))?
         else {
-            return Ok((name, StopState::Absent));
+            return Ok((name.to_owned(), StopState::Absent));
         };
-        verify_identity(&sandbox, identity, scope, owner)?;
+        let labels = sandbox.labels();
+        let marked = labels.get(naming::LABEL_MANAGED_BY).map(String::as_str)
+            == Some(naming::MANAGED_BY)
+            && labels
+                .get(naming::LABEL_BINDING_VERSION)
+                .map(String::as_str)
+                == Some(SANDBOX_BINDING_VERSION);
+        let owner_ok = annotation(&sandbox, OWNER) == Some(owner);
+        let agent_ok = expected_agent.is_none_or(|agent| {
+            annotation(&sandbox, naming::ANNOTATION_PUBKEY_FULL) == Some(agent)
+        });
+        let scope_ok = expected_scope.is_none_or(|scope| {
+            let scope_key = scope.scope_key();
+            annotation(&sandbox, CHANNEL) == Some(scope.channel_id())
+                && annotation(&sandbox, THREAD) == Some(scope_key.as_ref())
+        });
+        if !marked || !owner_ok || !agent_ok || !scope_ok {
+            return Err(ProviderError::refused(
+                ErrorCode::IdentityMismatch,
+                "Sandbox belongs to a different agent, owner, or thread",
+            ));
+        }
         match Lifecycle::of(&sandbox) {
-            Lifecycle::Ended => return Ok((name, StopState::Ended)),
-            Lifecycle::Ending => return Ok((name, StopState::Ending)),
+            Lifecycle::Ended => return Ok((name.to_owned(), StopState::Ended)),
+            Lifecycle::Ending => return Ok((name.to_owned(), StopState::Ending)),
             // Never overwrite a record this version does not understand.
             Lifecycle::Unrecognized => {
                 return Err(ProviderError::refused(
@@ -1378,10 +1487,10 @@ pub async fn stop(
             "spec": {"operatingMode": "Suspended"},
         });
         match sandboxes
-            .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
+            .patch(name, &PatchParams::default(), &Patch::Merge(&patch))
             .await
         {
-            Ok(_) => return Ok((name, StopState::Ending)),
+            Ok(_) => return Ok((name.to_owned(), StopState::Ending)),
             Err(e) if reason_is(&e, "Conflict") => {
                 if attempt < STOP_ATTEMPTS {
                     // Jittered, so concurrent writers stop colliding.

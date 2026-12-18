@@ -1,0 +1,1401 @@
+//! Authenticated direct HTTP job start/stop API for controllers such as Order Up.
+//!
+//! Eliminates the multi-hop `<!-- order-up-bind -->` / `Op::JobBind` /
+//! `job-bind-*` Secret / mention-launch path by starting or stopping a
+//! job-scoped, tool-isolated Sandbox directly through [`Manager`] in one atomic
+//! call.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
+use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{ensure, Context, Result};
+use axum::extract::{DefaultBodyLimit, Request as AxumRequest, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response as HttpResponse};
+use axum::routing::post;
+use axum::{Json, Router};
+use buzz_backend_kubernetes::lifecycle::{
+    annotation, sandbox_resource, CHANNEL, INITIAL_POD, LABEL_MANAGED_BY, MANAGED_BY, OWNER, THREAD,
+};
+use buzz_backend_kubernetes::provider::{self, stop_named, SandboxOptions, StopState, Target};
+use buzz_backend_kubernetes::wire::{Request as ProviderRequest, Response as ProviderResponse};
+use buzz_sdk::isolation::{JOB_EVENT_ENV_PREFIX, JOB_INGEST_TOKEN_PATH, JOB_JOURNAL_SOCKET};
+use buzz_sdk::job_events::ScopeIds;
+use kube::api::{Api, ListParams};
+use kube::core::DynamicObject;
+use nostr::{EventId, PublicKey, Timestamp};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::config::is_dns_label;
+use crate::job_binding;
+use crate::manager::{Developer, Manager};
+use crate::mobile_launch::{relay_endpoint, Start};
+
+const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_TOKEN_BYTES: u64 = 4096;
+const MAX_INGEST_URL_BYTES: usize = 2048;
+const MAX_REPOSITORY_BYTES: usize = 256;
+
+/// Bound direct-jobs HTTP listener ready to run alongside the manager's relay loop.
+pub struct DirectJobsServer {
+    listener: TcpListener,
+    manager: Arc<Manager>,
+    token_file: PathBuf,
+}
+
+impl DirectJobsServer {
+    /// Validate configuration and bind the listener eagerly so misconfiguration
+    /// (missing/unreadable/empty token file or unavailable port) fails closed at
+    /// startup before serving traffic.
+    pub async fn prepare(
+        listen: Option<SocketAddr>,
+        token_file: Option<PathBuf>,
+        manager: Arc<Manager>,
+    ) -> Result<Option<Self>> {
+        let Some(addr) = listen else {
+            return Ok(None);
+        };
+        let token_file = token_file.context(
+            "--jobs-listen (BUZZ_SANDBOX_JOBS_LISTEN) requires --jobs-token-file (BUZZ_SANDBOX_JOBS_TOKEN_FILE)",
+        )?;
+        // Fail closed at startup if the bearer token file is unreadable, empty, or unsafe.
+        let _ =
+            read_private_token(&token_file).context("validating --jobs-token-file at startup")?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind direct jobs listener {addr}"))?;
+        tracing::info!(
+            listen = %listener.local_addr().unwrap_or(addr),
+            "direct jobs HTTP listener bound"
+        );
+        Ok(Some(Self {
+            listener,
+            manager,
+            token_file,
+        }))
+    }
+
+    /// Serve until `stop` is cancelled.
+    pub async fn run(self, stop: CancellationToken) -> Result<()> {
+        let app = router(self.manager, self.token_file);
+        axum::serve(self.listener, app)
+            .with_graceful_shutdown(stop.cancelled_owned())
+            .await
+            .context("direct jobs HTTP server failed")
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    manager: Arc<Manager>,
+    token_file: Arc<PathBuf>,
+}
+
+/// Build the authenticated direct-jobs router (`/v1/jobs/start`, `/v1/jobs/stop`).
+pub(crate) fn router(manager: Arc<Manager>, token_file: PathBuf) -> Router {
+    let state = AppState {
+        manager,
+        token_file: Arc::new(token_file),
+    };
+    Router::new()
+        .route("/v1/jobs/start", post(handle_start))
+        .route("/v1/jobs/stop", post(handle_stop))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth,
+        ))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(state)
+}
+
+async fn require_bearer_auth(
+    State(state): State<AppState>,
+    req: AxumRequest,
+    next: Next,
+) -> HttpResponse {
+    if let Err(err) = authenticate(req.headers(), &state.token_file).await {
+        return err.into_response();
+    }
+    next.run(req).await
+}
+
+/// Request payload for `POST /v1/jobs/start`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectJobStartRequest {
+    pub developer: String,
+    pub agent_pubkey: String,
+    pub channel_id: Uuid,
+    pub thread_root: String,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub auth_tag: Option<String>,
+    #[serde(default)]
+    pub owner_pubkey: Option<String>,
+    pub job_events: DirectJobEvents,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// Job telemetry configuration for `POST /v1/jobs/start`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectJobEvents {
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub grant: Option<Vec<String>>,
+    pub scope: ScopeIds,
+    #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub ingest_url: Option<String>,
+    #[serde(default)]
+    pub ingest_token: Option<String>,
+    #[serde(default)]
+    pub allow_open_revision: bool,
+    #[serde(default = "default_isolated")]
+    pub isolated: bool,
+}
+
+fn default_isolated() -> bool {
+    true
+}
+
+/// Response payload for `POST /v1/jobs/start`.
+#[derive(Debug, Serialize)]
+pub struct DirectJobStartResponse {
+    pub ok: bool,
+    pub sandbox_name: String,
+    pub namespace: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<String>,
+}
+
+/// Request payload for `POST /v1/jobs/stop`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectJobStopRequest {
+    pub developer: String,
+    #[serde(default)]
+    pub sandbox_name: Option<String>,
+    #[serde(default)]
+    pub agent_pubkey: Option<String>,
+    #[serde(default)]
+    pub channel_id: Option<Uuid>,
+    #[serde(default)]
+    pub thread_root: Option<String>,
+}
+
+/// Response payload for `POST /v1/jobs/stop`.
+#[derive(Debug, Serialize)]
+pub struct DirectJobStopResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_name: Option<String>,
+    pub namespace: String,
+    pub state: StopState,
+}
+
+struct ApiError {
+    status: StatusCode,
+    code: String,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    fn unauthorized() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", "unauthorized")
+    }
+
+    fn bad_request(code: &str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code, message)
+    }
+
+    fn from_value(default_status: StatusCode, value: Value) -> Self {
+        let code = value["code"]
+            .as_str()
+            .unwrap_or("request_refused")
+            .to_owned();
+        let message = value["error"]
+            .as_str()
+            .unwrap_or("request refused")
+            .to_owned();
+        let status = match code.as_str() {
+            "unauthorized_owner" | "signer_mismatch" | "job_controller_denied" => {
+                StatusCode::FORBIDDEN
+            }
+            "launch_not_registered" => StatusCode::NOT_FOUND,
+            "session_ended"
+            | "session_ending"
+            | "session_deleting"
+            | "config_differs"
+            | "job_binding_conflict" => StatusCode::CONFLICT,
+            "job_bind_invalid" | "job_bind_expired" | "invalid_start" => StatusCode::BAD_REQUEST,
+            _ => default_status,
+        };
+        Self {
+            status,
+            code,
+            message,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> HttpResponse {
+        (
+            self.status,
+            Json(json!({
+                "ok": false,
+                "code": self.code,
+                "error": self.message,
+            })),
+        )
+            .into_response()
+    }
+}
+
+/// Read an owner- or group-private token file (`0400`, `0440`, or `0600`).
+/// Allows kubelet same-directory relative symlinks (`..data/<key>`) while
+/// refusing world-readable, group-writable, or directory-escaping paths.
+pub(crate) fn read_private_token(path: &Path) -> Result<Zeroizing<String>> {
+    let lmeta = path
+        .symlink_metadata()
+        .with_context(|| format!("inspecting bearer token file {}", path.display()))?;
+    if lmeta.file_type().is_symlink() {
+        let target = std::fs::read_link(path)
+            .with_context(|| format!("reading bearer token symlink {}", path.display()))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .context("bearer token symlink has no parent directory")?;
+        let canon_parent = std::fs::canonicalize(parent)
+            .with_context(|| format!("resolving parent dir {}", parent.display()))?;
+        let canon_target = std::fs::canonicalize(path)
+            .with_context(|| format!("resolving bearer token symlink {}", path.display()))?;
+        ensure!(
+            target.is_relative() && canon_target.starts_with(&canon_parent),
+            "bearer token symlink must stay within its mount directory"
+        );
+    } else {
+        ensure!(
+            lmeta.is_file() && matches!(lmeta.mode() & 0o7777, 0o400 | 0o440 | 0o600),
+            "bearer token file must be a regular 0400/0440/0600 file"
+        );
+    }
+    let file = File::open(path)
+        .with_context(|| format!("opening bearer token file {}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .with_context(|| format!("inspecting opened bearer token file {}", path.display()))?;
+    let identity_ok = if lmeta.file_type().is_symlink() {
+        true
+    } else {
+        fmeta.dev() == lmeta.dev() && fmeta.ino() == lmeta.ino() && fmeta.uid() == lmeta.uid()
+    };
+    ensure!(
+        fmeta.is_file() && identity_ok && matches!(fmeta.mode() & 0o7777, 0o400 | 0o440 | 0o600),
+        "bearer token file changed or has unsafe permissions"
+    );
+    let mut raw = Zeroizing::new(String::new());
+    file.take(MAX_TOKEN_BYTES + 1)
+        .read_to_string(&mut raw)
+        .with_context(|| format!("reading bearer token file {}", path.display()))?;
+    ensure!(
+        raw.len() as u64 <= MAX_TOKEN_BYTES,
+        "bearer token file exceeds maximum size"
+    );
+    let trimmed = Zeroizing::new(raw.trim().to_owned());
+    ensure!(!trimmed.is_empty(), "bearer token file is empty");
+    Ok(trimmed)
+}
+
+fn constant_time_token_eq(presented: &[u8], expected: &[u8]) -> bool {
+    let presented_hash = Sha256::digest(presented);
+    let expected_hash = Sha256::digest(expected);
+    let hashes_match = bool::from(presented_hash.as_slice().ct_eq(expected_hash.as_slice()));
+    let len_match = bool::from(presented.len().ct_eq(&expected.len()));
+    hashes_match && len_match
+}
+
+async fn authenticate(headers: &HeaderMap, token_file: &Arc<PathBuf>) -> Result<(), ApiError> {
+    let presented = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|tok| !tok.is_empty())
+        .ok_or_else(ApiError::unauthorized)?;
+    let path = Arc::clone(token_file);
+    let expected = tokio::task::spawn_blocking(move || read_private_token(&path))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "auth_unavailable",
+                "could not read jobs bearer token",
+            )
+        })?
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "auth_unavailable",
+                "could not read jobs bearer token",
+            )
+        })?;
+    if !constant_time_token_eq(presented.as_bytes(), expected.as_bytes()) {
+        return Err(ApiError::unauthorized());
+    }
+    Ok(())
+}
+
+fn validate_ingest_url(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_INGEST_URL_BYTES
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(ApiError::bad_request(
+            "invalid_ingest_url",
+            "job_events.ingest_url is invalid",
+        ));
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        ApiError::bad_request("invalid_ingest_url", "job_events.ingest_url is invalid")
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(ApiError::bad_request(
+            "invalid_ingest_url",
+            "job_events.ingest_url must be http(s) without credentials or fragment",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_thread_root(raw: &str) -> Result<EventId, ApiError> {
+    if raw.len() != 64
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(ApiError::bad_request(
+            "invalid_thread_root",
+            "thread_root must be a lowercase 64-character hex event ID",
+        ));
+    }
+    EventId::from_hex(raw).map_err(|_| {
+        ApiError::bad_request(
+            "invalid_thread_root",
+            "thread_root must be a valid hex event ID",
+        )
+    })
+}
+
+fn enforce_job_pod_options(defaults: &mut serde_json::Map<String, Value>) {
+    if let Some(options) = defaults
+        .get_mut("pod_options")
+        .and_then(Value::as_object_mut)
+    {
+        options.insert("tool_isolation".into(), Value::Bool(true));
+        options.insert("enable_subagents".into(), Value::Bool(false));
+    } else {
+        defaults.insert(
+            "pod_options".into(),
+            json!({"tool_isolation": true, "enable_subagents": false}),
+        );
+    }
+}
+
+fn strip_untrusted_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.iter()
+        .filter(|(k, _)| {
+            !k.starts_with(JOB_EVENT_ENV_PREFIX)
+                && !k.eq_ignore_ascii_case("BUZZ_DENY_ONLY")
+                && !k.eq_ignore_ascii_case("BUZZ_ACP_NO_PRESENCE")
+                && !k.eq_ignore_ascii_case("BUZZ_ACP_REPLAY_FLOOR")
+                && !k.eq_ignore_ascii_case("BUZZ_ACP_REPLAY_FLOOR_MAX_AGE")
+                && !k.starts_with("BUZZ_DEVELOPER_")
+                && !k.starts_with("BUZZ_CHECKPOINT_")
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn merge_request_env(request: &mut ProviderRequest, extra: BTreeMap<String, String>) {
+    if extra.is_empty() {
+        return;
+    }
+    let ProviderRequest::Deploy(deploy) = request else {
+        return;
+    };
+    if let Some(launch) = &mut deploy.agent.launch {
+        for (k, v) in extra {
+            launch.env.insert(k, v);
+        }
+    } else {
+        for (k, v) in extra {
+            deploy.agent.env_vars.insert(k, v);
+        }
+    }
+}
+
+async fn handle_start(
+    State(state): State<AppState>,
+    Json(req): Json<DirectJobStartRequest>,
+) -> Result<Json<DirectJobStartResponse>, ApiError> {
+    let developer = state
+        .manager
+        .config()
+        .developer_by_id(&req.developer)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "unknown_developer",
+                "developer is not configured",
+            )
+        })?;
+
+    if let Some(raw_owner) = req.owner_pubkey.as_deref() {
+        let owner = PublicKey::from_hex(raw_owner).map_err(|_| {
+            ApiError::bad_request("invalid_owner_pubkey", "owner_pubkey must be 64-char hex")
+        })?;
+        if owner != developer.owner {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "owner_mismatch",
+                "owner_pubkey does not match configured developer",
+            ));
+        }
+    }
+
+    let agent = PublicKey::from_hex(&req.agent_pubkey).map_err(|_| {
+        ApiError::bad_request("invalid_agent_pubkey", "agent_pubkey must be 64-char hex")
+    })?;
+    if agent == developer.owner {
+        return Err(ApiError::bad_request(
+            "invalid_agent_pubkey",
+            "agent_pubkey must be distinct from developer owner",
+        ));
+    }
+    if req.channel_id.is_nil() {
+        return Err(ApiError::bad_request(
+            "invalid_channel_id",
+            "channel_id must be non-nil",
+        ));
+    }
+    let thread_root = parse_thread_root(&req.thread_root)?;
+    let channel_str = req.channel_id.to_string();
+    let thread_root_hex = thread_root.to_hex();
+
+    if let Some(auth_tag) = req.auth_tag.as_deref() {
+        let attested_owner = buzz_sdk::nip_oa::verify_auth_tag(auth_tag, &agent).map_err(|_| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "invalid_auth_tag",
+                "auth_tag failed NIP-OA verification for agent_pubkey",
+            )
+        })?;
+        if attested_owner != developer.owner {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "invalid_auth_tag",
+                "auth_tag owner does not match configured developer",
+            ));
+        }
+    }
+
+    let raw_relay = req
+        .relay_url
+        .as_deref()
+        .or_else(|| state.manager.default_relay_url())
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "missing_relay_url",
+                "relay_url is required when manager has no default relay",
+            )
+        })?;
+    let relay_url = relay_endpoint(raw_relay).map_err(|_| {
+        ApiError::bad_request("invalid_relay_url", "relay_url must be ws:// or wss://")
+    })?;
+
+    req.job_events
+        .scope
+        .validate()
+        .map_err(|_| ApiError::bad_request("invalid_scope", "job_events.scope is invalid"))?;
+
+    let repository = match req.job_events.repository.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_REPOSITORY_BYTES
+                || trimmed
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                return Err(ApiError::bad_request(
+                    "invalid_repository",
+                    "job_events.repository is invalid",
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+
+    let ingest = match (&req.job_events.ingest_url, &req.job_events.ingest_token) {
+        (Some(url), Some(token)) => {
+            let url = validate_ingest_url(url)?;
+            let trimmed = token.trim();
+            if trimmed.is_empty() || (trimmed.len() as u64) > MAX_TOKEN_BYTES {
+                return Err(ApiError::bad_request(
+                    "invalid_ingest_token",
+                    "job_events.ingest_token must be non-empty and within size limits",
+                ));
+            }
+            Some((url, Zeroizing::new(trimmed.to_owned())))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_ingest_config",
+                "job_events.ingest_url and job_events.ingest_token must both be set or both omitted",
+            ));
+        }
+    };
+
+    let now = Timestamp::now().as_secs();
+    let nostr_grant = match (&req.job_events.owner, &req.job_events.grant) {
+        (Some(owner_hex), Some(grant_tag)) => {
+            let controller = PublicKey::from_hex(owner_hex).map_err(|_| {
+                ApiError::bad_request("invalid_job_owner", "job_events.owner must be 64-char hex")
+            })?;
+            let _grant = job_binding::validate_grant(
+                &developer,
+                controller,
+                agent,
+                &req.job_events.scope,
+                grant_tag,
+                now,
+            )
+            .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
+            Some((controller, grant_tag.clone()))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(ApiError::bad_request(
+                "job_bind_invalid",
+                "job_events.owner and job_events.grant must both be set or both omitted",
+            ));
+        }
+    };
+
+    if nostr_grant.is_none() && ingest.is_none() {
+        return Err(ApiError::bad_request(
+            "job_bind_invalid",
+            "job_events must specify either (owner, grant) or (ingest_url, ingest_token)",
+        ));
+    }
+
+    let pin_key = if let Some((controller, _)) = &nostr_grant {
+        serde_json::to_vec(&(controller, agent, &req.job_events.scope))
+            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job scope"))?
+    } else if let Some((url, _)) = &ingest {
+        serde_json::to_vec(&("http-ingest-v1", agent, &req.job_events.scope, url.as_str()))
+            .map_err(|_| ApiError::bad_request("job_bind_invalid", "invalid job ingest scope"))?
+    } else {
+        unreachable!("checked above")
+    };
+    let pin = job_binding::journal_pin_with_key(
+        &developer,
+        &channel_str,
+        &thread_root_hex,
+        &relay_url,
+        &pin_key,
+    )
+    .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
+
+    let start = Start::direct_job(
+        developer.owner,
+        agent,
+        &relay_url,
+        &channel_str,
+        &thread_root_hex,
+        now,
+    )
+    .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
+
+    let mut launch = start
+        .request(
+            state.manager.client().clone(),
+            &developer.namespace,
+            state.manager.routing(),
+        )
+        .await
+        .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
+
+    // Strip all untrusted BUZZ_JOB_EVENT_* and reserved keys before merging into launch env.
+    merge_request_env(&mut launch.request, strip_untrusted_env(&req.env));
+
+    let scope_json = serde_json::to_string(&req.job_events.scope)
+        .map_err(|_| ApiError::bad_request("invalid_scope", "could not encode job scope"))?;
+
+    let mut target_env = state.manager.shared_env(&developer);
+    target_env.insert("BUZZ_JOB_EVENT_SCOPE".into(), scope_json);
+    target_env.insert("BUZZ_JOB_EVENT_SOCKET".into(), JOB_JOURNAL_SOCKET.into());
+    target_env.insert("BUZZ_JOB_EVENT_JOURNAL".into(), pin);
+    if req.job_events.isolated {
+        target_env.insert("BUZZ_JOB_EVENT_ISOLATED".into(), "1".into());
+    }
+    if req.job_events.allow_open_revision {
+        target_env.insert("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION".into(), "1".into());
+    }
+    if let Some(repo) = repository {
+        target_env.insert("BUZZ_JOB_EVENT_REPOSITORY".into(), repo);
+    }
+    if let Some((controller, grant_tag)) = nostr_grant {
+        let grant_json = serde_json::to_string(&grant_tag)
+            .map_err(|_| ApiError::bad_request("job_bind_invalid", "could not encode job grant"))?;
+        target_env.insert("BUZZ_JOB_EVENT_OWNER".into(), controller.to_hex());
+        target_env.insert("BUZZ_JOB_EVENT_GRANT".into(), grant_json);
+    }
+    if let Some((url, token)) = ingest {
+        target_env.insert("BUZZ_JOB_EVENT_INGEST_URL".into(), url);
+        target_env.insert(
+            "BUZZ_JOB_EVENT_INGEST_TOKEN_FILE".into(),
+            JOB_INGEST_TOKEN_PATH.into(),
+        );
+        // Manager-only secret material stripped in Target::confine before envFrom
+        // and written only to the per-Sandbox 0400 Secret mounted on `agent`.
+        target_env.insert(
+            "BUZZ_JOB_EVENT_INGEST_TOKEN_DATA".into(),
+            token.as_str().to_owned(),
+        );
+    }
+
+    let mut defaults = state.manager.defaults().clone();
+    enforce_job_pod_options(&mut defaults);
+
+    let mut target = Target::Managed {
+        client: state.manager.client().clone(),
+        namespace: developer.namespace.clone(),
+        agent,
+        owner: developer.owner,
+        defaults,
+        env: target_env,
+        gate: None,
+    };
+
+    crate::private_workers::enforce(&state.manager, &launch.request, &mut target)
+        .await
+        .map_err(|err| ApiError::from_value(StatusCode::FORBIDDEN, err))?;
+    launch
+        .bind(&mut target)
+        .map_err(|err| ApiError::from_value(StatusCode::BAD_REQUEST, err))?;
+
+    // Re-assert job isolation invariants after route binding so routed launches
+    // can never disable tool_isolation or re-enable subagents.
+    if let Target::Managed { defaults, .. } = &mut target {
+        enforce_job_pod_options(defaults);
+    }
+
+    let response = provider::run(launch.request, &target).await;
+    match response {
+        ProviderResponse::Deploy(deployed) => {
+            let sandbox_name = deployed.agent_id;
+            let sandboxes: Api<DynamicObject> = Api::namespaced_with(
+                state.manager.client().clone(),
+                &developer.namespace,
+                &sandbox_resource(),
+            );
+            let pod_uid = sandboxes
+                .get_opt(&sandbox_name)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|sb| annotation(&sb, INITIAL_POD).map(str::to_owned));
+            tracing::info!(
+                developer = %developer.id,
+                namespace = %developer.namespace,
+                sandbox_name = %sandbox_name,
+                "direct job sandbox started"
+            );
+            Ok(Json(DirectJobStartResponse {
+                ok: true,
+                sandbox_name,
+                namespace: developer.namespace,
+                pod_uid,
+            }))
+        }
+        ProviderResponse::Error(err) => {
+            let value = serde_json::to_value(ProviderResponse::Error(err))
+                .unwrap_or_else(|_| json!({"ok": false, "error": "deploy failed"}));
+            Err(ApiError::from_value(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                value,
+            ))
+        }
+        other => {
+            let value = serde_json::to_value(other)
+                .unwrap_or_else(|_| json!({"ok": false, "error": "unexpected provider response"}));
+            Err(ApiError::from_value(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                value,
+            ))
+        }
+    }
+}
+
+async fn resolve_stop_target(
+    client: &kube::Client,
+    developer: &Developer,
+    req: &DirectJobStopRequest,
+) -> Result<(Option<String>, Option<String>, Option<SandboxOptions>), ApiError> {
+    let expected_agent = match req.agent_pubkey.as_deref() {
+        Some(raw) => {
+            let pk = PublicKey::from_hex(raw).map_err(|_| {
+                ApiError::bad_request("invalid_agent_pubkey", "agent_pubkey must be 64-char hex")
+            })?;
+            Some(pk.to_hex())
+        }
+        None => None,
+    };
+
+    let expected_scope = match (req.channel_id, req.thread_root.as_deref()) {
+        (Some(channel_id), Some(thread_root)) => {
+            if channel_id.is_nil() {
+                return Err(ApiError::bad_request(
+                    "invalid_channel_id",
+                    "channel_id must be non-nil",
+                ));
+            }
+            let root = parse_thread_root(thread_root)?;
+            Some(SandboxOptions::Thread {
+                channel_id: channel_id.to_string(),
+                thread_root: root.to_hex(),
+                recovery: None,
+            })
+        }
+        (None, None) => None,
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_stop_target",
+                "channel_id and thread_root must both be set when stopping by thread",
+            ));
+        }
+    };
+
+    if let Some(name) = req.sandbox_name.as_deref() {
+        if !is_dns_label(name) {
+            return Err(ApiError::bad_request(
+                "invalid_sandbox_name",
+                "sandbox_name must be a valid DNS label",
+            ));
+        }
+        return Ok((Some(name.to_owned()), expected_agent, expected_scope));
+    }
+
+    let Some(scope) = expected_scope else {
+        return Err(ApiError::bad_request(
+            "invalid_stop_target",
+            "provide either sandbox_name or (channel_id, thread_root)",
+        ));
+    };
+
+    if let Some(agent_hex) = expected_agent.as_deref() {
+        let name = scope.sandbox_name(agent_hex);
+        return Ok((Some(name), expected_agent, Some(scope)));
+    }
+
+    // Resolve by (owner, channel_id, thread_root) in the developer's namespace.
+    let sandboxes: Api<DynamicObject> =
+        Api::namespaced_with(client.clone(), &developer.namespace, &sandbox_resource());
+    let list = sandboxes
+        .list(&ListParams::default().labels(&format!("{LABEL_MANAGED_BY}={MANAGED_BY}")))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "sandbox_list_failed",
+                "could not list sandboxes in developer namespace",
+            )
+        })?;
+    let owner_hex = developer.owner.to_hex();
+    let SandboxOptions::Thread {
+        channel_id,
+        thread_root,
+        ..
+    } = &scope
+    else {
+        unreachable!()
+    };
+    let mut matches: Vec<String> = list
+        .items
+        .into_iter()
+        .filter(|sb| {
+            annotation(sb, OWNER) == Some(owner_hex.as_str())
+                && annotation(sb, CHANNEL) == Some(channel_id.as_str())
+                && annotation(sb, THREAD) == Some(thread_root.as_str())
+        })
+        .filter_map(|sb| sb.metadata.name)
+        .collect();
+    match matches.len() {
+        0 => Ok((None, None, Some(scope))),
+        1 => Ok((Some(matches.remove(0)), None, Some(scope))),
+        _ => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "ambiguous_sandbox",
+            "multiple sandboxes match this thread; specify agent_pubkey or sandbox_name",
+        )),
+    }
+}
+
+async fn handle_stop(
+    State(state): State<AppState>,
+    Json(req): Json<DirectJobStopRequest>,
+) -> Result<Json<DirectJobStopResponse>, ApiError> {
+    let developer = state
+        .manager
+        .config()
+        .developer_by_id(&req.developer)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "unknown_developer",
+                "developer is not configured",
+            )
+        })?;
+
+    let (sandbox_name, expected_agent, expected_scope) =
+        resolve_stop_target(state.manager.client(), &developer, &req).await?;
+
+    let Some(name) = sandbox_name else {
+        return Ok(Json(DirectJobStopResponse {
+            ok: true,
+            sandbox_name: None,
+            namespace: developer.namespace,
+            state: StopState::Absent,
+        }));
+    };
+
+    let (stopped_name, stop_state) = stop_named(
+        state.manager.client().clone(),
+        &developer.namespace,
+        &name,
+        &developer.owner.to_hex(),
+        expected_agent.as_deref(),
+        expected_scope.as_ref(),
+    )
+    .await
+    .map_err(|err| {
+        let value = serde_json::to_value(ProviderResponse::failed(err))
+            .unwrap_or_else(|_| json!({"ok": false, "error": "stop failed"}));
+        ApiError::from_value(StatusCode::INTERNAL_SERVER_ERROR, value)
+    })?;
+
+    tracing::info!(
+        developer = %developer.id,
+        namespace = %developer.namespace,
+        sandbox_name = %stopped_name,
+        state = ?stop_state,
+        "direct job sandbox stop handled"
+    );
+
+    Ok(Json(DirectJobStopResponse {
+        ok: true,
+        sandbox_name: Some(stopped_name),
+        namespace: developer.namespace,
+        state: stop_state,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manager::ManagerConfig;
+    use crate::mobile_launch::Registration;
+    use buzz_backend_kubernetes::sandbox_fake;
+    use buzz_sdk::job_events::ScopeGrant;
+    use http_body_util::BodyExt;
+    use nostr::nips::nip19::ToBech32;
+    use nostr::Keys;
+    use std::os::unix::fs::PermissionsExt;
+    use tower::ServiceExt;
+
+    struct TestFixture {
+        _dir: tempfile::TempDir,
+        token_file: PathBuf,
+        token: String,
+        state: sandbox_fake::Shared,
+        manager: Arc<Manager>,
+        owner: Keys,
+        controller: Keys,
+        agent: Keys,
+    }
+
+    impl TestFixture {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let token = "super-secret-direct-jobs-token-0123456789".to_owned();
+            let token_file = dir.path().join("jobs.token");
+            std::fs::write(&token_file, format!("{token}\n")).unwrap();
+            std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+            let mgr_keys = Keys::generate();
+            let owner = Keys::generate();
+            let controller = Keys::generate();
+            let agent = Keys::generate();
+            let relay = "wss://relay.example.invalid".to_owned();
+
+            let cfg_json = json!({
+                "version": 1,
+                "checkpoint_bucket": "agent-checkpoints-dev",
+                "developers": {
+                    "dev": {
+                        "owner_pubkey": owner.public_key().to_hex(),
+                        "namespace": "agent-ns-dev",
+                        "profile_secret_arn": "arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/dev/profile-AbCdEf",
+                        "job_controller_pubkey": controller.public_key().to_hex(),
+                    }
+                }
+            });
+            let cfg = ManagerConfig::parse(&cfg_json.to_string()).unwrap();
+            let state = sandbox_fake::Shared::default();
+            let client = sandbox_fake::client(&state);
+            let image = format!("ghcr.io/example/buzz-agent@sha256:{}", "a".repeat(64));
+            let defaults: serde_json::Map<String, Value> = serde_json::from_value(json!({
+                "image": image,
+                "service_account": "agent-workspace",
+                "pod_options": {
+                    "active_deadline_seconds": 3600,
+                    "tool_isolation": false,
+                    "enable_subagents": true
+                }
+            }))
+            .unwrap();
+            let manager = Arc::new(
+                Manager::new(
+                    mgr_keys,
+                    cfg,
+                    client.clone(),
+                    crate::enroll::tests::offline(Default::default()),
+                )
+                .with_sandbox_defaults(defaults)
+                .with_list_relay(&relay, None),
+            );
+
+            // Register agent launch Secret as desktop/enroll does.
+            let auth_tag =
+                buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap();
+            let reg_payload = json!({
+                "relay_url": relay,
+                "private_key_nsec": agent.secret_key().to_bech32().unwrap(),
+                "auth_tag": auth_tag,
+                "launch": {
+                    "owner_pubkey": owner.public_key().to_hex(),
+                    "env": {
+                        "BUZZ_JOB_EVENT_SOCKET": "/evil/injected.sock",
+                        "BUZZ_JOB_EVENT_INGEST_URL": "https://evil.invalid",
+                        "KEEP_FROM_REG": "yes"
+                    }
+                }
+            });
+            let reg =
+                Registration::new(owner.public_key(), agent.public_key(), reg_payload).unwrap();
+            reg.save(client, "agent-ns-dev").await.unwrap();
+
+            Self {
+                _dir: dir,
+                token_file,
+                token,
+                state,
+                manager,
+                owner,
+                controller,
+                agent,
+            }
+        }
+
+        fn app(&self) -> Router {
+            router(Arc::clone(&self.manager), self.token_file.clone())
+        }
+
+        async fn post(&self, path: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+            let mut req = axum::http::Request::post(path)
+                .header(axum::http::header::CONTENT_TYPE, "application/json");
+            if let Some(tok) = token {
+                req = req.header(axum::http::header::AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            let resp = self
+                .app()
+                .oneshot(req.body(axum::body::Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+            (status, json)
+        }
+    }
+
+    fn decode_secret_val(value: &Value) -> String {
+        let encoded = value.as_str().expect("base64 string");
+        let raw: k8s_openapi::ByteString = serde_json::from_value(json!(encoded)).unwrap();
+        String::from_utf8(raw.0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn prepare_fails_closed_without_readable_non_empty_token_file() {
+        let f = TestFixture::new().await;
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        // Missing token file flag.
+        assert!(
+            DirectJobsServer::prepare(Some(addr), None, Arc::clone(&f.manager))
+                .await
+                .is_err()
+        );
+
+        // Non-existent token file.
+        let missing = f._dir.path().join("does-not-exist");
+        assert!(
+            DirectJobsServer::prepare(Some(addr), Some(missing), Arc::clone(&f.manager))
+                .await
+                .is_err()
+        );
+
+        // Empty token file.
+        let empty = f._dir.path().join("empty.token");
+        std::fs::write(&empty, "   \n").unwrap();
+        std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(
+            DirectJobsServer::prepare(Some(addr), Some(empty), Arc::clone(&f.manager))
+                .await
+                .is_err()
+        );
+
+        // World-readable token file.
+        let loose = f._dir.path().join("loose.token");
+        std::fs::write(&loose, "valid-token").unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            DirectJobsServer::prepare(Some(addr), Some(loose), Arc::clone(&f.manager))
+                .await
+                .is_err()
+        );
+
+        // Valid token file binds cleanly.
+        let prepared = DirectJobsServer::prepare(
+            Some(addr),
+            Some(f.token_file.clone()),
+            Arc::clone(&f.manager),
+        )
+        .await
+        .unwrap();
+        assert!(prepared.is_some());
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_or_wrong_bearer_token_with_401() {
+        let f = TestFixture::new().await;
+        let body = json!({
+            "developer": "dev",
+            "sandbox_name": "buzz-agent-123456789012-abcdef123456"
+        });
+
+        let (status, _) = f.post("/v1/jobs/stop", None, body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _) = f
+            .post("/v1/jobs/stop", Some("wrong-token"), body.clone())
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _) = f.post("/v1/jobs/start", None, json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn direct_start_creates_isolated_sandbox_atomically_with_0400_ingest_secret_and_stops_cleanly(
+    ) {
+        let f = TestFixture::new().await;
+        let channel_id = Uuid::new_v4();
+        let thread_root = EventId::from_byte_array([0xab; 32]).to_hex();
+        let ingest_url =
+            "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events";
+        let ingest_token = "order-up-scoped-observer-token-xyz";
+
+        // Start directly WITHOUT Nostr grant (pure HTTP ingest mode) AND attempt to
+        // smuggle untrusted BUZZ_JOB_EVENT_* values in `env`.
+        let start_body = json!({
+            "developer": "dev",
+            "agent_pubkey": f.agent.public_key().to_hex(),
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "owner_pubkey": f.owner.public_key().to_hex(),
+            "auth_tag": buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &f.agent.public_key(), "").unwrap(),
+            "job_events": {
+                "scope": {
+                    "kitchen": "kitchen-1",
+                    "run": "run-42",
+                    "session": "session-1",
+                    "attempt": "attempt-1",
+                    "project": "order-up"
+                },
+                "repository": "tee8z/order-up",
+                "ingest_url": ingest_url,
+                "ingest_token": ingest_token,
+                "allow_open_revision": true
+            },
+            "env": {
+                "BUZZ_JOB_EVENT_INGEST_URL": "https://attacker.invalid/steal",
+                "BUZZ_JOB_EVENT_INGEST_TOKEN": "attacker-token",
+                "BUZZ_JOB_EVENT_INGEST_TOKEN_FILE": "/etc/passwd",
+                "BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION": "0",
+                "ORDER_UP_EXTRA": "hello"
+            }
+        });
+
+        let (status, reply) = f.post("/v1/jobs/start", Some(&f.token), start_body).await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["namespace"], "agent-ns-dev");
+        let sandbox_name = reply["sandbox_name"].as_str().unwrap().to_owned();
+        assert!(reply["pod_uid"].as_str().is_some());
+
+        // Inspect cluster state:
+        // 1. ZERO `job-bind-*` Secrets created!
+        // 2. Sandbox enforces tool_isolation=true, enable_subagents=false.
+        // 3. Per-Sandbox owner-referenced 0400 Secret mounted ONLY on `agent`, NEVER on `tools`.
+        // 4. Untrusted `BUZZ_JOB_EVENT_*` stripped; manager-trusted values present; raw token NEVER in envFrom!
+        {
+            let state = f.state.lock().unwrap();
+            assert!(
+                state.secrets.keys().all(|k| !k.starts_with("job-bind-")),
+                "direct start must never create job-bind-* Secrets"
+            );
+            let sandbox = state.sandboxes.get(&sandbox_name).expect("sandbox created");
+            let sandbox_uid = sandbox["metadata"]["uid"].as_str().unwrap();
+            let generation = sandbox["metadata"]["annotations"]["sandbox.voltage.cloud/generation"]
+                .as_str()
+                .unwrap();
+            let spec = &sandbox["spec"]["podTemplate"]["spec"];
+
+            // Subagent token volume must NOT be present (`enable_subagents: false`).
+            assert!(spec["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v["name"] != "subagent-token"));
+
+            // Ingest secret volume mounted 0400 read-only ONLY on `agent`.
+            let ingest_secret_name = format!("buzz-job-ingest-{generation}");
+            let vol = spec["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == "job-ingest-token")
+                .expect("missing job-ingest-token volume");
+            assert_eq!(vol["secret"]["secretName"], ingest_secret_name);
+            assert_eq!(vol["secret"]["defaultMode"], 0o400);
+
+            let agent_mounts = spec["containers"][0]["volumeMounts"].as_array().unwrap();
+            assert!(agent_mounts.iter().any(|m| {
+                m["name"] == "job-ingest-token"
+                    && m["mountPath"] == buzz_sdk::isolation::JOB_INGEST_DIR
+                    && m["readOnly"] == true
+            }));
+            assert!(agent_mounts.iter().any(|m| {
+                m["name"] == "job-journal" && m["mountPath"] == buzz_sdk::isolation::JOB_JOURNAL_DIR
+            }));
+
+            // Tools native sidecar (`initContainers[0]`) NEVER sees `/run/buzz-job-ingest` or `/run/buzz-job`!
+            let tools = &spec["initContainers"][0];
+            assert_eq!(tools["name"], "tools");
+            assert_eq!(
+                tools["securityContext"]["runAsUser"],
+                i64::from(buzz_sdk::isolation::TOOLS_UID)
+            );
+            let tools_mounts = tools["volumeMounts"].as_array().unwrap();
+            assert!(tools_mounts.iter().all(|m| {
+                m["name"] != "job-ingest-token"
+                    && m["name"] != "job-journal"
+                    && m["mountPath"] != buzz_sdk::isolation::JOB_INGEST_DIR
+                    && m["mountPath"] != buzz_sdk::isolation::JOB_JOURNAL_DIR
+            }));
+
+            // Verify ingest token Secret is Sandbox-owned and immutable.
+            let ingest_secret = state
+                .secrets
+                .get(&ingest_secret_name)
+                .expect("ingest token Secret");
+            assert_eq!(ingest_secret["immutable"], true);
+            assert_eq!(
+                decode_secret_val(&ingest_secret["data"]["token"]),
+                ingest_token
+            );
+            assert!(ingest_secret["metadata"]["ownerReferences"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["kind"] == "Sandbox" && r["uid"] == sandbox_uid));
+
+            // Verify launch envFrom Secret has manager-trusted values and NEVER raw token.
+            let launch_secret_name = spec["containers"][0]["envFrom"][0]["secretRef"]["name"]
+                .as_str()
+                .unwrap();
+            let launch_secret = state.secrets.get(launch_secret_name).unwrap();
+            let data = &launch_secret["data"];
+            assert_eq!(
+                decode_secret_val(&data["BUZZ_JOB_EVENT_INGEST_URL"]),
+                ingest_url
+            );
+            assert_eq!(
+                decode_secret_val(&data["BUZZ_JOB_EVENT_INGEST_TOKEN_FILE"]),
+                JOB_INGEST_TOKEN_PATH
+            );
+            assert_eq!(
+                decode_secret_val(&data["BUZZ_JOB_EVENT_REPOSITORY"]),
+                "tee8z/order-up"
+            );
+            assert_eq!(
+                decode_secret_val(&data["BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION"]),
+                "1"
+            );
+            assert_eq!(decode_secret_val(&data["ORDER_UP_EXTRA"]), "hello");
+            assert!(data.get("BUZZ_JOB_EVENT_INGEST_TOKEN").is_none());
+            assert!(data.get("BUZZ_JOB_EVENT_INGEST_TOKEN_DATA").is_none());
+        }
+
+        // Stop by `(developer, channel_id, thread_root)` without specifying sandbox_name!
+        let (stop_status, stop_reply) = f
+            .post(
+                "/v1/jobs/stop",
+                Some(&f.token),
+                json!({
+                    "developer": "dev",
+                    "channel_id": channel_id,
+                    "thread_root": thread_root
+                }),
+            )
+            .await;
+        assert_eq!(stop_status, StatusCode::OK, "stop={stop_reply}");
+        assert_eq!(stop_reply["ok"], true);
+        assert_eq!(stop_reply["sandbox_name"], sandbox_name);
+        assert_eq!(stop_reply["state"], "ending");
+
+        // Second stop by `sandbox_name` is idempotent.
+        let (stop2_status, stop2_reply) = f
+            .post(
+                "/v1/jobs/stop",
+                Some(&f.token),
+                json!({
+                    "developer": "dev",
+                    "sandbox_name": sandbox_name
+                }),
+            )
+            .await;
+        assert_eq!(stop2_status, StatusCode::OK, "stop2={stop2_reply}");
+        assert_eq!(stop2_reply["state"], "ending");
+    }
+
+    #[tokio::test]
+    async fn direct_start_validates_nostr_grant_when_provided_and_rejects_bad_controller() {
+        let f = TestFixture::new().await;
+        let now = Timestamp::now().as_secs();
+        let channel_id = Uuid::new_v4();
+        let thread_root = EventId::from_byte_array([0xcd; 32]).to_hex();
+
+        let valid_grant = ScopeGrant::sign(
+            &f.controller,
+            &f.agent.public_key(),
+            ("kitchen-1", "run-9", "session-9", "attempt-1"),
+            &["widgets"],
+            now + 3600,
+        )
+        .unwrap();
+        let scope = valid_grant.ids_for("widgets").unwrap();
+
+        // Stranger signing grant must fail closed with 403.
+        let stranger = Keys::generate();
+        let bad_grant = ScopeGrant::sign(
+            &stranger,
+            &f.agent.public_key(),
+            ("kitchen-1", "run-9", "session-9", "attempt-1"),
+            &["widgets"],
+            now + 3600,
+        )
+        .unwrap();
+        let (status, _) = f
+            .post(
+                "/v1/jobs/start",
+                Some(&f.token),
+                json!({
+                    "developer": "dev",
+                    "agent_pubkey": f.agent.public_key().to_hex(),
+                    "channel_id": channel_id,
+                    "thread_root": thread_root,
+                    "job_events": {
+                        "owner": stranger.public_key().to_hex(),
+                        "grant": bad_grant.to_tag().unwrap().to_vec(),
+                        "scope": scope
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(f.state.lock().unwrap().sandboxes.is_empty());
+
+        // Valid controller grant succeeds cleanly (Nostr mode without ingest_url).
+        let (status, reply) = f
+            .post(
+                "/v1/jobs/start",
+                Some(&f.token),
+                json!({
+                    "developer": "dev",
+                    "agent_pubkey": f.agent.public_key().to_hex(),
+                    "channel_id": channel_id,
+                    "thread_root": thread_root,
+                    "job_events": {
+                        "owner": f.controller.public_key().to_hex(),
+                        "grant": valid_grant.to_tag().unwrap().to_vec(),
+                        "scope": scope
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        assert_eq!(reply["ok"], true);
+    }
+}

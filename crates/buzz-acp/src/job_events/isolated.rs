@@ -20,13 +20,19 @@ pub(super) fn bind(producer: &Producer) -> Result<Option<(UnixListener, std::pat
     if !dir.try_exists()? {
         return Ok(None);
     }
+    let binding_ok = match (&producer.grant, &producer.http_ingest) {
+        (Some(grant), _) => {
+            grant.projects.len() == 1 && env::var("BUZZ_JOB_EVENT_OWNER")? == grant.owner.to_hex()
+        }
+        (None, Some(http)) => env::var("BUZZ_JOB_EVENT_INGEST_URL")? == http.url,
+        (None, None) => false,
+    };
     ensure!(
         dir.canonicalize()? == dir
             && nix::unistd::Uid::effective().as_raw() == buzz_sdk::isolation::PROVIDER_UID
             && producer.socket == Path::new(buzz_sdk::isolation::JOB_JOURNAL_SOCKET)
-            && producer.grant.projects.len() == 1
             && env::var("BUZZ_TOOLS_SOCKET")? == buzz_sdk::isolation::TOOLS_SOCKET_PATH
-            && env::var("BUZZ_JOB_EVENT_OWNER")? == producer.grant.owner.to_hex(),
+            && binding_ok,
         "isolated observations require a managed journal"
     );
     // Pod replacement must always provide a fresh volume. Never unlink or

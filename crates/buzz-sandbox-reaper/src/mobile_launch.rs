@@ -572,6 +572,30 @@ impl Start {
         })
     }
 
+    /// A direct controller-authenticated job launch (`POST /v1/jobs/start`)
+    /// bypassing Nostr mention-launch and `job-bind-*` Secrets while reusing
+    /// registration verification and work-account routing.
+    pub(crate) fn direct_job(
+        owner: PublicKey,
+        agent: PublicKey,
+        relay: &str,
+        channel_id: &str,
+        thread_root: &str,
+        replay_floor: u64,
+    ) -> Result<Self, Value> {
+        let scope = json!({"channel_id": channel_id, "thread_root": thread_root});
+        provider::check_sandbox_scope(&json!({"sandbox": scope})).map_err(|_| invalid())?;
+        Ok(Self {
+            owner,
+            agent,
+            relay: relay_endpoint(relay)?,
+            scope,
+            replay_floor,
+            requester: crate::routing::Requester::Owner,
+            replay_max_age: None,
+        })
+    }
+
     /// The addressed agent, used to confine the managed provider target.
     pub fn agent(&self) -> PublicKey {
         self.agent

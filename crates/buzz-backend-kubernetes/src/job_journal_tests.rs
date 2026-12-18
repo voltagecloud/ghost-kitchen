@@ -450,3 +450,195 @@ async fn all_routed_subscriptions_work_uniformly_with_job_journal_and_isolated_o
             .starts_with("provider-")));
     }
 }
+
+#[tokio::test]
+async fn direct_http_ingest_mounts_0400_sandbox_owned_secret_only_on_agent() {
+    for with_grant in [true, false] {
+        let mut launch = Launch::new();
+        let ingest_url =
+            "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events";
+        let ingest_token = "scoped-observer-bearer-token-secret";
+        launch.env().insert(ISOLATED.into(), "1".into());
+        launch.env().insert(INGEST_URL.into(), ingest_url.into());
+        launch.env().insert(
+            INGEST_TOKEN_FILE.into(),
+            buzz_sdk::isolation::JOB_INGEST_TOKEN_PATH.into(),
+        );
+        launch
+            .env()
+            .insert(INGEST_TOKEN_DATA.into(), ingest_token.into());
+
+        if !with_grant {
+            // Recompute pin for direct HTTP-only mode without Nostr grant.
+            let ids: ScopeIds =
+                serde_json::from_str(launch.env().get("BUZZ_JOB_EVENT_SCOPE").unwrap()).unwrap();
+            let Target::Managed {
+                agent,
+                owner,
+                namespace,
+                ..
+            } = &launch.target
+            else {
+                unreachable!()
+            };
+            let relay = launch.request["agent"]["relay_url"].as_str().unwrap();
+            let channel = launch.request["provider_config"]["sandbox"]["channel_id"]
+                .as_str()
+                .unwrap();
+            let root = launch.request["provider_config"]["sandbox"]["thread_root"]
+                .as_str()
+                .unwrap();
+            let key = serde_json::to_vec(&("http-ingest-v1", agent, &ids, ingest_url)).unwrap();
+            let file = hex::encode(Sha256::digest(key));
+            let binding =
+                serde_json::to_vec(&(namespace, owner, relay, channel, root, &file)).unwrap();
+            let direct_pin = format!("job-{}", &hex::encode(Sha256::digest(binding))[..48]);
+            launch.env().remove("BUZZ_JOB_EVENT_GRANT");
+            launch.env().remove("BUZZ_JOB_EVENT_OWNER");
+            launch.env().insert(PIN.into(), direct_pin);
+        }
+
+        // First deploy + idempotent redeploy both succeed.
+        for _ in 0..2 {
+            let resp = launch.deploy().await;
+            assert!(
+                matches!(resp, Response::Deploy(_)),
+                "with_grant={with_grant}: {resp:?}"
+            );
+        }
+
+        {
+            let mut state = launch.state.lock().unwrap();
+            let sandbox = state.sandboxes.values_mut().next().unwrap();
+            let sandbox_uid = sandbox["metadata"]["uid"].as_str().unwrap().to_owned();
+            let generation = sandbox["metadata"]["annotations"]["sandbox.voltage.cloud/generation"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let ingest_secret_name = Journal::ingest_secret_name(&generation);
+
+            let spec = &mut sandbox["spec"]["podTemplate"]["spec"];
+            // Volume must reference the per-Sandbox Secret with mode 0400.
+            let vol = spec["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == INGEST_VOLUME)
+                .expect("missing job-ingest-token volume");
+            assert_eq!(vol["secret"]["secretName"], ingest_secret_name);
+            assert_eq!(vol["secret"]["defaultMode"], 0o400);
+            assert_eq!(vol["secret"]["optional"], false);
+            assert_eq!(
+                vol["secret"]["items"][0]["key"],
+                buzz_sdk::isolation::JOB_INGEST_TOKEN_KEY
+            );
+            assert_eq!(vol["secret"]["items"][0]["mode"], 0o400);
+
+            // Mounted read-only ONLY on `agent`, NEVER on `tools`!
+            let agent_mounts = spec["containers"][0]["volumeMounts"].as_array().unwrap();
+            assert!(agent_mounts.iter().any(|m| {
+                m["name"] == INGEST_VOLUME
+                    && m["mountPath"] == buzz_sdk::isolation::JOB_INGEST_DIR
+                    && m["readOnly"] == true
+            }));
+            let tools_mounts = spec["initContainers"][0]["volumeMounts"]
+                .as_array()
+                .unwrap();
+            assert!(tools_mounts.iter().all(|m| {
+                m["name"] != INGEST_VOLUME
+                    && m["name"] != VOLUME
+                    && m["mountPath"] != buzz_sdk::isolation::JOB_INGEST_DIR
+            }));
+
+            // Verify the Secret itself: immutable, Sandbox-owned, contains only `token`.
+            let ingest_secret = state
+                .secrets
+                .get(&ingest_secret_name)
+                .expect("missing ingest token Secret");
+            assert_eq!(ingest_secret["immutable"], true);
+            let owners = ingest_secret["metadata"]["ownerReferences"]
+                .as_array()
+                .unwrap();
+            assert!(owners.iter().any(|r| {
+                r["apiVersion"] == "agents.x-k8s.io/v1beta1"
+                    && r["kind"] == "Sandbox"
+                    && r["uid"] == sandbox_uid
+            }));
+            let decoded = base64_decode_secret_field(&ingest_secret["data"]["token"]);
+            assert_eq!(decoded, ingest_token);
+
+            // Launch envFrom Secret must NEVER carry raw token material!
+            let launch_secret = state
+                .secrets
+                .iter()
+                .find(|(k, _)| k.as_str() != ingest_secret_name)
+                .map(|(_, v)| v)
+                .expect("missing launch envFrom Secret");
+            assert!(launch_secret["data"].get(INGEST_TOKEN_DATA).is_none());
+            assert!(launch_secret["data"].get(INGEST_TOKEN).is_none());
+            assert_eq!(
+                base64_decode_secret_field(&launch_secret["data"][INGEST_URL]),
+                ingest_url
+            );
+            assert_eq!(
+                base64_decode_secret_field(&launch_secret["data"][INGEST_TOKEN_FILE]),
+                buzz_sdk::isolation::JOB_INGEST_TOKEN_PATH
+            );
+
+            // Tampering to expose `job-ingest-token` on `tools` must be refused by verify().
+            let sandbox = state.sandboxes.values_mut().next().unwrap();
+            sandbox["spec"]["podTemplate"]["spec"]["initContainers"][0]["volumeMounts"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": INGEST_VOLUME, "mountPath": "/exposed-ingest", "readOnly": true}));
+        }
+        assert!(matches!(launch.deploy().await, Response::Error(_)));
+    }
+}
+
+fn base64_decode_secret_field(value: &Value) -> String {
+    let encoded = value.as_str().expect("base64 string");
+    let raw: k8s_openapi::ByteString = serde_json::from_value(json!(encoded)).unwrap();
+    String::from_utf8(raw.0).unwrap()
+}
+
+#[tokio::test]
+async fn direct_http_ingest_fails_closed_on_missing_token_or_bad_url() {
+    let mut bad_url = Launch::new();
+    bad_url
+        .env()
+        .insert(INGEST_URL.into(), "ftp://bad.invalid".into());
+    bad_url.env().insert(
+        INGEST_TOKEN_FILE.into(),
+        buzz_sdk::isolation::JOB_INGEST_TOKEN_PATH.into(),
+    );
+    bad_url.env().insert(INGEST_TOKEN_DATA.into(), "tok".into());
+    assert!(matches!(bad_url.deploy().await, Response::Error(_)));
+    assert!(bad_url.state.lock().unwrap().sandboxes.is_empty());
+
+    let mut missing_token = Launch::new();
+    missing_token.env().insert(
+        INGEST_URL.into(),
+        "http://order-up.svc.cluster.local:8741/api/v1/job-events".into(),
+    );
+    missing_token.env().insert(
+        INGEST_TOKEN_FILE.into(),
+        buzz_sdk::isolation::JOB_INGEST_TOKEN_PATH.into(),
+    );
+    assert!(matches!(missing_token.deploy().await, Response::Error(_)));
+    assert!(missing_token.state.lock().unwrap().sandboxes.is_empty());
+
+    let mut wrong_path = Launch::new();
+    wrong_path.env().insert(
+        INGEST_URL.into(),
+        "http://order-up.svc.cluster.local:8741/api/v1/job-events".into(),
+    );
+    wrong_path
+        .env()
+        .insert(INGEST_TOKEN_FILE.into(), "/home/agent/token".into());
+    wrong_path
+        .env()
+        .insert(INGEST_TOKEN_DATA.into(), "tok".into());
+    assert!(matches!(wrong_path.deploy().await, Response::Error(_)));
+    assert!(wrong_path.state.lock().unwrap().sandboxes.is_empty());
+}

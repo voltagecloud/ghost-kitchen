@@ -359,16 +359,22 @@ fn shell_config() -> crate::config::Config {
 }
 
 fn shell_env(config: &crate::config::Config, path: &Path) -> crate::mcp_env::McpEnvironment {
-    let servers = crate::mcp_servers_with_env(config, |name| match name {
+    let servers = crate::mcp_servers_with_env(config, |name| {
+        match name {
         "BUZZ_ACP_MCP_FORWARD_ENV" => Some(
-            "BUZZ_JOB_EVENT_GRANT,BUZZ_JOB_EVENT_SCOPE,BUZZ_JOB_EVENT_OWNER,BUZZ_JOB_EVENT_SOCKET"
+            "BUZZ_JOB_EVENT_GRANT,BUZZ_JOB_EVENT_SCOPE,BUZZ_JOB_EVENT_OWNER,BUZZ_JOB_EVENT_SOCKET,BUZZ_JOB_EVENT_INGEST_URL,BUZZ_JOB_EVENT_INGEST_TOKEN_FILE,BUZZ_JOB_EVENT_INGEST_TOKEN,BUZZ_JOB_EVENT_REPOSITORY"
                 .into(),
         ),
-        "BUZZ_JOB_EVENT_GRANT" | "BUZZ_JOB_EVENT_SCOPE" | "BUZZ_JOB_EVENT_OWNER" => {
-            Some("harness-only".into())
-        }
+        "BUZZ_JOB_EVENT_GRANT"
+        | "BUZZ_JOB_EVENT_SCOPE"
+        | "BUZZ_JOB_EVENT_OWNER"
+        | "BUZZ_JOB_EVENT_INGEST_URL"
+        | "BUZZ_JOB_EVENT_INGEST_TOKEN_FILE"
+        | "BUZZ_JOB_EVENT_INGEST_TOKEN"
+        | "BUZZ_JOB_EVENT_REPOSITORY" => Some("harness-only".into()),
         "BUZZ_JOB_EVENT_SOCKET" => Some(path.to_str().unwrap().into()),
         _ => None,
+    }
     });
     crate::mcp_env::McpEnvironment::seal(servers).unwrap()
 }
@@ -719,4 +725,226 @@ async fn fresh_emptydir_creates_private_dir_and_outbox_without_preseeding() {
     assert_eq!(submit(&socket, RESULT.as_bytes()).await, b"OK\n");
     tasks.shutdown().await;
     assert_eq!(producer.outbox.lock().unwrap().pending(), 1);
+}
+
+#[tokio::test]
+async fn direct_http_ingest_posts_batched_observations_retries_and_drains() {
+    use axum::{
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Json, Router,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct MockIngest {
+        expected_token: String,
+        attempts: Arc<AtomicUsize>,
+        received: Arc<Mutex<Vec<Value>>>,
+    }
+
+    let expected_token = "scoped-gate-token-abc123".to_owned();
+    let received: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let state = MockIngest {
+        expected_token: expected_token.clone(),
+        attempts: Arc::clone(&attempts),
+        received: Arc::clone(&received),
+    };
+
+    let app = Router::new()
+        .route(
+            "/api/v1/job-events",
+            post(
+                |State(st): State<MockIngest>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if auth != format!("Bearer {}", st.expected_token) {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"ok": false, "error": "unauthorized"})),
+                        );
+                    }
+                    let attempt = st.attempts.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        // First request fails with 500; producer must retain all pending entries.
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"ok": false, "error": "transient"})),
+                        );
+                    }
+                    let events = body["events"].as_array().cloned().unwrap_or_default();
+                    st.received.lock().unwrap().push(body);
+                    if attempt == 1 && events.len() >= 2 {
+                        // Partial acknowledgement: only ack first seq so second retries.
+                        let first = events[0]["seq"].as_u64().unwrap();
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "ok": true,
+                                "accepted": 1,
+                                "deduplicated": 0,
+                                "acked_seqs": [first]
+                            })),
+                        );
+                    }
+                    let acked: Vec<u64> = events
+                        .iter()
+                        .filter_map(|e| e["seq"].as_u64())
+                        .collect();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "ok": true,
+                            "accepted": acked.len(),
+                            "deduplicated": 0,
+                            "acked_seqs": acked
+                        })),
+                    )
+                },
+            ),
+        )
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Write mode-0400 token file (simulating kubelet Secret mount).
+    let token_dir = tempfile::tempdir().unwrap();
+    let token_file = token_dir.path().join("token");
+    fs::write(&token_file, format!("{expected_token}\n")).unwrap();
+    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o400)).unwrap();
+
+    // Test direct HTTP mode WITHOUT Nostr grant/owner!
+    let f = Fixture::new();
+    let mut config = shell_config();
+    config.keys = f.keys.clone();
+    let scope = f.grant.ids_for("project").unwrap();
+    let ingest_url = format!("http://{addr}/api/v1/job-events");
+    let env: HashMap<&str, OsString> = HashMap::from([
+        ("BUZZ_JOB_EVENT_SOCKET", f.socket.clone().into_os_string()),
+        ("BUZZ_JOB_EVENT_SCOPE", json!(scope).to_string().into()),
+        ("BUZZ_JOB_EVENT_INGEST_URL", ingest_url.into()),
+        (
+            "BUZZ_JOB_EVENT_INGEST_TOKEN_FILE",
+            token_file.clone().into_os_string(),
+        ),
+        ("BUZZ_JOB_EVENT_REPOSITORY", "tee8z/order-up".into()),
+    ]);
+    let chat_owner = Keys::generate().public_key().to_hex();
+    let (producer, unix_listener) =
+        Producer::from_launch(&config, Some(&chat_owner), |key| env.get(key).cloned())
+            .unwrap()
+            .unwrap();
+    assert!(producer.grant.is_none());
+    assert!(producer.http_ingest.is_some());
+
+    let mut tasks = JoinSet::new();
+    tasks.spawn(producer.clone().listen(unix_listener));
+    // Enqueue two observations BEFORE starting delivery so first batch has both.
+    assert_eq!(submit(&f.socket, RESULT.as_bytes()).await, b"OK\n");
+    let work_split =
+        "{\"kind\":\"work_split\",\"observed_ms\":10,\"managed_ms\":33,\"idle_ms\":0}\n";
+    assert_eq!(submit(&f.socket, work_split.as_bytes()).await, b"OK\n");
+    assert_eq!(producer.outbox.lock().unwrap().pending(), 2);
+
+    tasks.spawn(
+        producer
+            .clone()
+            .deliver_http(Duration::from_millis(20), Duration::from_millis(100)),
+    );
+    let handle = JobEventsHandle {
+        producer: producer.clone(),
+        tasks,
+    };
+    handle.drain(Duration::from_secs(5)).await;
+    server_task.abort();
+
+    assert_eq!(producer.outbox.lock().unwrap().pending(), 0);
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 3,
+        "expected 500 retry + partial ack + final ack"
+    );
+    let batches = received.lock().unwrap();
+    assert_eq!(batches.len(), 2);
+    // First accepted batch had both seq=0 and seq=1; only seq=0 was acked.
+    let first_events = batches[0]["events"].as_array().unwrap();
+    assert_eq!(first_events.len(), 2);
+    assert_eq!(first_events[0]["seq"], 0);
+    assert_eq!(first_events[0]["kind"], "runner_result");
+    assert_eq!(first_events[0]["payload"]["kind"], "runner_result");
+    assert_eq!(first_events[0]["payload"]["runner"], "worker");
+    assert_eq!(first_events[0]["scope"]["kitchen"], "kitchen");
+    assert_eq!(first_events[0]["scope"]["run"], "run");
+    assert_eq!(first_events[0]["scope"]["session"], "session");
+    assert_eq!(first_events[0]["scope"]["attempt"], "attempt");
+    assert_eq!(first_events[0]["scope"]["project"], "project");
+    assert_eq!(first_events[0]["scope"]["repository"], "tee8z/order-up");
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(first_events[0]["observed_at"].as_str().unwrap())
+            .is_ok()
+    );
+
+    // Second accepted batch retried only the unacknowledged seq=1.
+    let second_events = batches[1]["events"].as_array().unwrap();
+    assert_eq!(second_events.len(), 1);
+    assert_eq!(second_events[0]["seq"], 1);
+    assert_eq!(second_events[0]["kind"], "work_split");
+    assert_eq!(second_events[0]["payload"]["managed_ms"], 33);
+}
+
+#[tokio::test]
+async fn direct_http_ingest_fails_closed_on_invalid_config_or_unsafe_token_file() {
+    let f = Fixture::new();
+    let (config, mut base_env) = f.launch();
+    let owner = f.owner.public_key().to_hex();
+    let token_dir = tempfile::tempdir().unwrap();
+    let world_readable = token_dir.path().join("loose-token");
+    fs::write(&world_readable, "secret-token").unwrap();
+    fs::set_permissions(&world_readable, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Missing token while ingest URL is set -> refused.
+    let mut no_tok = base_env.clone();
+    no_tok.insert(
+        "BUZZ_JOB_EVENT_INGEST_URL",
+        "http://127.0.0.1:8741/api/v1/job-events".into(),
+    );
+    assert!(Producer::from_launch(&config, Some(&owner), |k| no_tok.get(k).cloned()).is_err());
+
+    // World-readable token file -> refused.
+    let mut loose = no_tok.clone();
+    loose.insert(
+        "BUZZ_JOB_EVENT_INGEST_TOKEN_FILE",
+        world_readable.into_os_string(),
+    );
+    assert!(Producer::from_launch(&config, Some(&owner), |k| loose.get(k).cloned()).is_err());
+
+    // Invalid scheme -> refused.
+    let mut bad_url = base_env.clone();
+    bad_url.insert("BUZZ_JOB_EVENT_INGEST_URL", "ftp://example.invalid".into());
+    bad_url.insert("BUZZ_JOB_EVENT_INGEST_TOKEN", "tok".into());
+    assert!(Producer::from_launch(&config, Some(&owner), |k| bad_url.get(k).cloned()).is_err());
+
+    // Token set without ingest URL -> refused.
+    base_env.insert("BUZZ_JOB_EVENT_INGEST_TOKEN", "tok".into());
+    assert!(Producer::from_launch(&config, Some(&owner), |k| base_env.get(k).cloned()).is_err());
+
+    // Inline token works when ingest URL is valid.
+    let mut inline = f.launch().1;
+    inline.insert(
+        "BUZZ_JOB_EVENT_INGEST_URL",
+        "https://order-up.example.invalid/api/v1/job-events".into(),
+    );
+    inline.insert("BUZZ_JOB_EVENT_INGEST_TOKEN", "inline-bearer".into());
+    let (prod, _l) = Producer::from_launch(&config, Some(&owner), |k| inline.get(k).cloned())
+        .unwrap()
+        .unwrap();
+    assert!(prod.http_ingest.is_some());
+    assert!(prod.grant.is_some());
 }

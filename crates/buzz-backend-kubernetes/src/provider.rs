@@ -5,7 +5,7 @@
 use crate::wire::{self, Request, Response};
 use crate::{client, cluster, config, env, identity, naming, reconcile, sandbox};
 
-pub use crate::sandbox::RECOVERY_BUDGET_SECS;
+pub use crate::sandbox::{stop_named, Options as SandboxOptions, StopState, RECOVERY_BUDGET_SECS};
 
 /// The provider a shared-compute agent resolves to. Refused here as the
 /// spec's backstop: a mesh agent runs on the relay's compute, so deploying it
@@ -157,9 +157,12 @@ impl Target {
             &mut request.agent.env_vars
         };
         user_env.extend(env.clone());
-        // The claim pin is manager metadata. Never forward it to the process.
+        // Manager-only metadata and raw ingest token material must never enter
+        // the Pod's `envFrom` Secret.
         user_env.remove(crate::job_journal::PIN);
         user_env.remove(crate::job_journal::ISOLATED);
+        user_env.remove(crate::job_journal::INGEST_TOKEN_DATA);
+        user_env.remove(crate::job_journal::INGEST_TOKEN);
         let config = request
             .provider_config
             .as_object_mut()
@@ -614,11 +617,16 @@ mod tests {
         let keys = [
             crate::job_journal::PIN,
             crate::job_journal::ISOLATED,
+            crate::job_journal::INGEST_TOKEN_DATA,
+            crate::job_journal::INGEST_TOKEN,
+            crate::job_journal::INGEST_URL,
+            crate::job_journal::INGEST_TOKEN_FILE,
             "BUZZ_JOB_EVENT_SOCKET",
             "BUZZ_JOB_EVENT_GRANT",
             "BUZZ_JOB_EVENT_SCOPE",
             "BUZZ_JOB_EVENT_OWNER",
             "BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION",
+            "BUZZ_JOB_EVENT_REPOSITORY",
         ];
         if let Target::Managed { env, .. } = &mut configured {
             for key in keys {
@@ -661,14 +669,18 @@ mod tests {
                 )
                 .unwrap();
                 for key in keys {
-                    let forwarded =
-                        if matches!(key, crate::job_journal::PIN | crate::job_journal::ISOLATED)
-                            && matches!(target, Target::Managed { .. })
-                        {
-                            None
-                        } else {
-                            expected
-                        };
+                    let forwarded = if matches!(
+                        key,
+                        crate::job_journal::PIN
+                            | crate::job_journal::ISOLATED
+                            | crate::job_journal::INGEST_TOKEN_DATA
+                            | crate::job_journal::INGEST_TOKEN
+                    ) && matches!(target, Target::Managed { .. })
+                    {
+                        None
+                    } else {
+                        expected
+                    };
                     assert_eq!(rendered.get(key).map(String::as_str), forwarded, "{key}");
                 }
                 if launch {
