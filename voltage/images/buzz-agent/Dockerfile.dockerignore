@@ -86,6 +86,7 @@ voltage/
 !voltage/images/buzz-agent/entrypoint.sh
 !voltage/images/buzz-agent/account.py
 !voltage/images/buzz-agent/profile.py
+!voltage/images/buzz-agent/job-git.py
 !voltage/images/buzz-agent/tool-isolation.py
 !voltage/images/buzz-agent/buzz_gemini.py
 !voltage/images/buzz-agent/claude-signin.py

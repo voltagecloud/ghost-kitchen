@@ -26,6 +26,40 @@ class ToolIsolation(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         self.env = {'HOME': self.dir.name, 'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}
 
+    def test_managed_git_requires_the_pinned_controller_and_original_scope(self):
+        profile = load('agent_profile', 'profile.py')
+        owner = 'c' * 64
+        run = '12345678-abcd-1234-abcd-123456789012'
+        fields = f'v=1&kitchen=k&run={run}&session=s&attempt=1&projects=p&exp=2000000000'
+        events = dict(BUZZ_JOB_EVENT_OWNER=owner,
+                      BUZZ_JOB_EVENT_SCOPE=json.dumps(dict(project='p', kitchen='k', run=run, session='s', attempt='1')),
+                      BUZZ_JOB_EVENT_SOCKET='/run/buzz-job/private/events.sock',
+                      BUZZ_JOB_EVENT_GRANT=json.dumps(['scope', owner, fields, 'sig']))
+        record = dict(developer='fixture', git={}, github={'token': 'fixture-value'}, models={'other': 'private'})
+        policy = Path(self.dir.name) / 'pin.json'
+        policy.write_text(json.dumps({'fixture': dict(controller=owner, projects={'p': dict(
+            repository='org/project', base='main')})}))
+        with patch.object(profile.os.path, 'ismount', return_value=True), \
+                patch.dict(os.environ, {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}), \
+                patch.object(profile.subprocess, 'Popen') as spawn:
+            with patch.object(profile.os.path, 'ismount', return_value=False):
+                profile.start_job_git(record, events, policy)
+            profile.start_job_git(dict(record, developer='other'), events, policy)
+            for invalid in [dict(events, BUZZ_JOB_EVENT_SOCKET='/other'),
+                            dict(events, BUZZ_JOB_EVENT_OWNER='a'*64),
+                            dict(events, BUZZ_JOB_EVENT_GRANT=json.dumps(['scope',owner,fields+'x','sig'])),
+                            dict(events, BUZZ_JOB_EVENT_SCOPE=events['BUZZ_JOB_EVENT_SCOPE'].replace(run, run[::-1]))]:
+                with self.assertRaises(profile.Refused):
+                    profile.start_job_git(record, invalid, policy)
+            spawn.assert_not_called()
+            spawn.return_value.stdout.readline.return_value = b'ready\n'
+            profile.start_job_git(record, events, policy)
+            launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+            self.assertEqual(launch['repository'], 'org/project')
+            self.assertEqual(launch['branch'], 'order-up/pa-12345678-12345678')
+            self.assertNotIn('models', launch)
+            self.assertNotIn('fixture-value', str(spawn.call_args))
+
     def settings(self):
         return json.loads((Path(self.dir.name) / '.claude/settings.json').read_text())
 

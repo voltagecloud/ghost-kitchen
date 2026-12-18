@@ -201,7 +201,7 @@ impl Journal {
             .volume_mounts
             .get_or_insert_default()
             .push(mount.clone());
-        spec.init_containers = Some(vec![Container {
+        let mut init = vec![Container {
             name: "check-job-journal".into(),
             image: agent.image.clone(),
             command: Some(vec!["/bin/sh".into(), "-ec".into(), CHECK.into()]),
@@ -217,7 +217,15 @@ impl Journal {
             resources: agent.resources.clone(),
             security_context: agent.security_context.clone(),
             ..Default::default()
-        }]);
+        }];
+        if self.isolated {
+            // Keep the journal guard first. A native sidecar stops when the agent
+            // exits so a finished job cannot hold its subscription indefinitely.
+            let mut tools = spec.containers.pop().ok_or(REFUSED)?;
+            tools.restart_policy = Some("Always".into());
+            init.push(tools);
+        }
+        spec.init_containers = Some(init);
         Ok(())
     }
 

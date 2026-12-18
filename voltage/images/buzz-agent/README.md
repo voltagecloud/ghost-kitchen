@@ -331,6 +331,28 @@ The GPUI enroll form generates it with `ssh-keygen`. Once the manager stores the
 The bootstrap writes it to `.config/buzz-agent/ssh-signing-key` (mode `0600`, excluded from checkpoints), and `buzz-agent-account init` configures `gpg.format ssh` with `commit.gpgsign` and `tag.gpgsign`. Without the key, Git refuses to commit.
 The developer's own GPG key never leaves their device. Revoke agent signing by deleting that key under GitHub → Settings → SSH and GPG keys; enrolling again creates a new one.
 
+### Git for isolated Order Up jobs
+
+An operator can install a root-owned `/etc/buzz-agent/job-repositories.json` in a private image. Each developer entry pins the signed controller and the project mapping. A missing entry keeps this feature off.
+
+```json
+{"alice":{"controller":"<64 lowercase hex>","projects":{"example":{"repository":"org/example","base":"main"}}}}
+```
+
+The manager verifies the grant and creates the isolated observation mount. Profile startup checks the controller, project and scope of the managed job. A process in the provider container accepts requests on a separate Unix socket on that mount until the grant expires. It receives the profile Git identity and GitHub token over a pipe. It only runs Git inside a new private bare repository. Tools cannot supply a remote, Git command, provider path or signer.
+
+Run these commands from the tools shell. For an existing draft, pass `--pr NUMBER` to both commands. The PR must be an open, same-repository Order Up draft by the enrolled user against the configured base.
+
+```sh
+buzz-job-git checkout work
+cd work
+# Edit, test, review the diff and stage the intended files.
+git add path/to/file
+buzz-job-git publish -m 'fix: describe the change' --body-file /tmp/pr.md
+```
+
+The checkout is shallow. Publishing compares the exact parent and staged tree, signs the commit with the enrolled SSH key and pushes without force. It creates a draft for a new run or verifies the updated draft head. The response includes the branch, full commit ID and PR URL. The local checkout stays at the original parent. Patches are limited to 16 MiB. Changes to workflow files and submodule configuration are refused. If the branch moved, start a fresh checkout and reapply the changes. If a push succeeded and opening the draft failed, preserve the branch for recovery.
+
 ### Depot build cache
 
 Every developer's agents share one Depot organization token, kept in the development vault.
