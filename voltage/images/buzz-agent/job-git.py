@@ -139,8 +139,19 @@ class Forge:
                 number = created['number']
             except Exception:
                 raise Refused('signed branch pushed, draft creation failed') from None
-        check(self.pull(number) == (branch, signed), 'draft head did not match push')
+        self.confirm_push(number, branch, parent, signed)
         return dict(info, status='done', head=signed, pr_url=f'https://github.com/{self.repo}/pull/{number}')
+
+    def confirm_push(self, number, branch, parent, signed):
+        # GitHub can still serve the previous draft head just after a push.
+        # Recheck only that exact state. Never repeat the push or draft creation.
+        current = self.pull(number)
+        for delay in (0.5, 1, 2):
+            if current != (branch, parent):
+                break
+            time.sleep(delay)
+            current = self.pull(number)
+        check(current == (branch, signed), 'draft head did not match push')
 
     def commit(self, head, req, patch):
         message = req['message']

@@ -32,6 +32,11 @@ test -s Cargo.toml
 test -s Cargo.lock
 test -s plugin/paseo-plugin.json
 cp -a plugin/paseo-plugin.json plugin/OVERVIEW.md plugin/index.client.tsx plugin/index.server.ts plugin/client plugin/server plugin/shared "$out/plugin/"
+# The pinned Order Up archive predates separate app requirements. Retire
+# this fallback when the pin includes the app range.
+if jq -e '.id == "lific-inbox" and .requirements == {"paseo": ">=0.17.3 <0.22.0"}' plugin/paseo-plugin.json >/dev/null; then
+  jq '.requirements.app = ">=0.17.3"' plugin/paseo-plugin.json >"$out/plugin/paseo-plugin.json"
+fi
 sh "$wrapper" cargo build --locked --release -p order-up-server --bin order-up-server
 install -m 0755 -s target/release/order-up-server "$out/bin/order-up-server"
 readelf -l "$out/bin/order-up-server" > headers
