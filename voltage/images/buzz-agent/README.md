@@ -351,7 +351,7 @@ git add path/to/file
 buzz-job-git publish -m 'fix: describe the change' --body-file /tmp/pr.md
 ```
 
-The checkout is shallow. Publishing compares the exact parent and staged tree, signs the commit with the enrolled SSH key and pushes without force. It creates a draft for a new run or verifies the updated draft head. The response includes the branch, full commit ID and PR URL. The local checkout stays at the original parent. Patches are limited to 16 MiB. Changes to workflow files and submodule configuration are refused. If the branch moved, start a fresh checkout and reapply the changes. If a push succeeded and opening the draft failed, preserve the branch for recovery.
+The checkout is shallow. Publishing compares the exact parent and staged tree, signs the commit with the enrolled SSH key and pushes without force. It creates a draft for a new run or verifies the updated draft head. The response includes the branch, full commit ID and PR URL. The local checkout stays at the original parent. Patches are limited to 16 MiB. Changes to workflow files and submodule configuration are refused. When GitHub still shows the previous head after a push, the helper checks the same draft up to three more times. It never repeats the push. If confirmation fails, inspect the draft and branch before retrying. If the branch moved, start a fresh checkout and reapply the changes. If a push succeeded and opening the draft failed, preserve the branch for recovery.
 
 ### Depot build cache
 
