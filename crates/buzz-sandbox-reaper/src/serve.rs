@@ -7,7 +7,9 @@
 //! whole frames at debug level, so `main` caps that target at info.
 
 use crate::codex_login::server::{Options as CodexLoginOptions, Server as CodexLoginServer};
+use crate::direct_jobs::DirectJobsServer;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -78,6 +80,14 @@ pub struct ServeArgs {
     /// GitHub REST API base for the enrollment login check.
     #[arg(long, env = "BUZZ_GITHUB_API_URL", default_value = enroll::DEFAULT_GITHUB_API_URL)]
     github_api_url: String,
+    /// Optional bind address for the authenticated direct jobs HTTP API
+    /// (`POST /v1/jobs/start`, `POST /v1/jobs/stop`).
+    #[arg(long, env = "BUZZ_SANDBOX_JOBS_LISTEN")]
+    jobs_listen: Option<SocketAddr>,
+    /// Path to the bearer token file authenticating `--jobs-listen` requests.
+    /// Required (readable and non-empty) whenever `--jobs-listen` is set.
+    #[arg(long, env = "BUZZ_SANDBOX_JOBS_TOKEN_FILE")]
+    jobs_token_file: Option<PathBuf>,
 }
 
 fn sandbox_defaults(text: Option<&str>) -> Result<serde_json::Map<String, serde_json::Value>> {
@@ -157,10 +167,31 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
             .with_sandbox_defaults(defaults)
             .with_list_relay(&args.relay_url, auth_tag.clone()),
     );
+    let jobs_server =
+        DirectJobsServer::prepare(args.jobs_listen, args.jobs_token_file, Arc::clone(&manager))
+            .await?;
     tracing::info!(manager = %manager.keys().public_key(), developers,
         "buzz-sandbox-reaper serve started");
-    if let Some(broker) = broker {
+    if broker.is_some() || jobs_server.is_some() {
         let stop = CancellationToken::new();
+        let broker_task = async {
+            if let Some(broker) = broker {
+                let res = broker.run(stop.clone()).await;
+                stop.cancel();
+                res
+            } else {
+                Ok(())
+            }
+        };
+        let jobs_task = async {
+            if let Some(jobs) = jobs_server {
+                let res = jobs.run(stop.clone()).await;
+                stop.cancel();
+                res
+            } else {
+                Ok(())
+            }
+        };
         let relay = async {
             run_services(
                 manager,
@@ -178,8 +209,9 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
                 () = stop.cancelled() => {},
             }
         };
-        let (result, (), ()) = join!(broker.run(stop.clone()), relay, signal);
-        result?;
+        let (broker_res, jobs_res, (), ()) = join!(broker_task, jobs_task, relay, signal);
+        broker_res?;
+        jobs_res?;
     } else {
         run_services(
             manager,

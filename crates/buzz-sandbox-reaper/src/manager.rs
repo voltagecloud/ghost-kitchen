@@ -445,6 +445,11 @@ impl ManagerConfig {
         self.developers.get(owner)
     }
 
+    /// The developer whose configured developer ID is `id`.
+    pub fn developer_by_id(&self, id: &str) -> Option<&Developer> {
+        self.developers.values().find(|dev| dev.id == id)
+    }
+
     /// The developer whose configured trusted job controller key is `controller`.
     pub fn developer_by_job_controller(&self, controller: &PublicKey) -> Option<&Developer> {
         let owner = self.job_controllers.get(controller)?;
@@ -1443,6 +1448,18 @@ impl Manager {
         &self.client
     }
 
+    pub(crate) fn config(&self) -> &ManagerConfig {
+        &self.config
+    }
+
+    pub(crate) fn defaults(&self) -> &serde_json::Map<String, serde_json::Value> {
+        &self.defaults
+    }
+
+    pub(crate) fn default_relay_url(&self) -> Option<&str> {
+        self.list_relay.as_ref().map(|relay| relay.url.as_str())
+    }
+
     pub(crate) fn has_job_controllers(&self) -> bool {
         self.config
             .developers()
@@ -1905,7 +1922,7 @@ impl Manager {
         })
     }
 
-    fn shared_env(&self, developer: &Developer) -> BTreeMap<String, String> {
+    pub(crate) fn shared_env(&self, developer: &Developer) -> BTreeMap<String, String> {
         let mut env = self.config.launch_env(developer);
         if self.config.shared_tasks {
             env.insert(

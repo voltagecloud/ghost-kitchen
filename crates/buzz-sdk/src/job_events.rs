@@ -133,7 +133,9 @@ pub struct ScopeIds {
 }
 
 impl ScopeIds {
-    fn validate(&self) -> Result<(), JobEventError> {
+    /// Validate that every identifier is non-empty, within [`MAX_ID_BYTES`],
+    /// and contains only `[A-Za-z0-9_.-]`.
+    pub fn validate(&self) -> Result<(), JobEventError> {
         [
             &self.kitchen,
             &self.run,
@@ -531,6 +533,15 @@ pub enum Body {
 }
 
 impl Body {
+    /// Wire `kind` discriminant for this telemetry body.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Body::HeavyGateAdmission(_) => "heavy_gate_admission",
+            Body::RunnerResult(_) => "runner_result",
+            Body::WorkSplit(_) => "work_split",
+        }
+    }
+
     fn validate(&self) -> Result<(), JobEventError> {
         match self {
             Body::RunnerResult(r) if !valid_id(&r.runner) => Err(JobEventError::InvalidField),

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use nostr::{Event, Keys, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use super::{build_message, Body, JobAck, JobEventError, Role, ScopeGrant, Validated};
+use super::{build_message, Body, JobAck, JobEventError, Role, ScopeGrant, ScopeIds, Validated};
 
 /// Most unacknowledged messages one outbox holds; `enqueue` refuses beyond it.
 pub const MAX_PENDING: usize = 1024;
@@ -58,6 +58,17 @@ struct Entry {
 struct Journal {
     next_seq: u64,
     pending: Vec<Entry>,
+}
+
+/// One pending outbox observation ready for direct HTTP ingest delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingObservation {
+    /// Producer-chosen monotonic sequence number, stable across retries.
+    pub seq: u64,
+    /// Scope identifiers this observation belongs to.
+    pub scope: ScopeIds,
+    /// Validated telemetry body.
+    pub body: Body,
 }
 
 /// What one [`Outbox::due_events`] pass produced.
@@ -114,6 +125,17 @@ impl Outbox {
         self.enqueue_batch(grant, project, vec![body])
     }
 
+    /// Persist one nonempty observation batch in a single journal snapshot
+    /// bound to `scope` (for direct HTTP ingest without a Nostr NIP-JE grant).
+    pub fn enqueue_batch_for_scope(
+        &mut self,
+        scope: &ScopeIds,
+        bodies: Vec<Body>,
+    ) -> Result<u64, OutboxError> {
+        scope.validate()?;
+        self.enqueue_batch_checked(&scope.project, bodies)
+    }
+
     /// Persist one nonempty observation batch in a single journal snapshot.
     /// Returns the first sequence. Every body still has its own sequence and
     /// requires its own owner acknowledgement.
@@ -123,14 +145,22 @@ impl Outbox {
         project: &str,
         bodies: Vec<Body>,
     ) -> Result<u64, OutboxError> {
+        if grant.ids_for(project).is_none() {
+            return Err(JobEventError::Misplaced.into());
+        }
+        self.enqueue_batch_checked(project, bodies)
+    }
+
+    fn enqueue_batch_checked(
+        &mut self,
+        project: &str,
+        bodies: Vec<Body>,
+    ) -> Result<u64, OutboxError> {
         if bodies.is_empty() {
             return Err(JobEventError::MalformedPayload.into());
         }
         if bodies.len() > MAX_PENDING.saturating_sub(self.journal.pending.len()) {
             return Err(OutboxError::Full);
-        }
-        if grant.ids_for(project).is_none() {
-            return Err(JobEventError::Misplaced.into());
         }
         let first = self.journal.next_seq;
         let mut next = Journal {
@@ -151,6 +181,49 @@ impl Outbox {
         }
         self.commit(next)?;
         Ok(first)
+    }
+
+    /// Return all pending observations for `scope` in sequence order for direct
+    /// HTTP delivery without mutating retry timestamps (caller manages HTTP
+    /// backoff and shutdown drain).
+    pub fn pending_observations(
+        &self,
+        scope: &ScopeIds,
+    ) -> Result<Vec<PendingObservation>, OutboxError> {
+        scope.validate()?;
+        let mut out = Vec::with_capacity(self.journal.pending.len());
+        for entry in &self.journal.pending {
+            if entry.project != scope.project {
+                return Err(JobEventError::Misplaced.into());
+            }
+            entry.body.validate()?;
+            out.push(PendingObservation {
+                seq: entry.seq,
+                scope: scope.clone(),
+                body: entry.body.clone(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Drop pending entries for `project` whose sequence numbers were
+    /// acknowledged by direct HTTP ingest (HTTP 2xx). Returns how many pending
+    /// entries were removed.
+    pub fn acknowledge_seqs(&mut self, project: &str, seqs: &[u64]) -> Result<usize, OutboxError> {
+        if seqs.is_empty() {
+            return Ok(0);
+        }
+        let mut next = Journal {
+            next_seq: self.journal.next_seq,
+            pending: self.journal.pending.clone(),
+        };
+        next.pending
+            .retain(|e| !(e.project == project && seqs.contains(&e.seq)));
+        let removed = self.journal.pending.len() - next.pending.len();
+        if removed > 0 {
+            self.commit(next)?;
+        }
+        Ok(removed)
     }
 
     /// Rebuild every message due at `now` as a fresh signed event and record

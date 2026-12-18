@@ -5,6 +5,7 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File},
+    io::Read,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -12,12 +13,16 @@ use std::{
 };
 
 use crate::{config::Config, job_env};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use buzz_sdk::job_events::{
-    open_ack, outbox::Outbox, Body, ScopeGrant, ScopeIds, KIND, MAX_GRANT_LIFETIME_SECS,
+    open_ack,
+    outbox::{Outbox, PendingObservation},
+    Body, ScopeGrant, ScopeIds, KIND, MAX_GRANT_LIFETIME_SECS,
 };
 use buzz_ws_client::{NostrWsConnection, RelayMessage};
 use nostr::{Keys, PublicKey, Tag, Timestamp};
+use reqwest::header::{HeaderValue, AUTHORIZATION};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -27,6 +32,8 @@ use tokio::{
     task::{spawn_blocking, JoinSet},
     time::{sleep, timeout},
 };
+use url::Url;
+use zeroize::Zeroizing;
 
 mod isolated;
 
@@ -35,6 +42,9 @@ const ACK_WINDOW: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_ACCEPTS: usize = 16;
 const MIN_DELIVERY_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_DELIVERY_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_INGEST_URL_BYTES: usize = 2048;
+const MAX_INGEST_TOKEN_BYTES: u64 = 4096;
+const MAX_HTTP_REPLY_BYTES: usize = 64 * 1024;
 
 pub(super) struct JobEventsHandle {
     producer: Arc<Producer>,
@@ -105,10 +115,149 @@ pub(super) fn start(
     Ok(Some(JobEventsHandle { producer, tasks }))
 }
 
+enum HttpAuth {
+    TokenFile(PathBuf),
+    InlineToken(Zeroizing<String>),
+}
+
+impl HttpAuth {
+    async fn load_token(&self) -> Result<Zeroizing<String>> {
+        match self {
+            HttpAuth::TokenFile(path) => {
+                let path = path.clone();
+                spawn_blocking(move || read_private_token(&path))
+                    .await
+                    .context("reading job ingest token file")?
+            }
+            HttpAuth::InlineToken(token) => Ok(token.clone()),
+        }
+    }
+}
+
+struct HttpIngest {
+    url: String,
+    auth: HttpAuth,
+    repository: Option<String>,
+    client: reqwest::Client,
+}
+
+#[derive(Serialize)]
+struct HttpIngestBatch {
+    events: Vec<HttpIngestEvent>,
+}
+
+#[derive(Serialize)]
+struct HttpIngestEvent {
+    scope: HttpIngestScope,
+    seq: u64,
+    kind: &'static str,
+    payload: Body,
+    observed_at: String,
+}
+
+#[derive(Serialize)]
+struct HttpIngestScope {
+    kitchen: String,
+    run: String,
+    session: String,
+    attempt: String,
+    project: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repository: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HttpIngestReply {
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    acked_seqs: Option<Vec<u64>>,
+}
+
+fn parse_ingest_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= MAX_INGEST_URL_BYTES
+            && !trimmed
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control()),
+        "invalid job event ingest URL"
+    );
+    let parsed = Url::parse(trimmed).context("invalid job event ingest URL")?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.host_str().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.fragment().is_none(),
+        "job event ingest URL must be http(s) without credentials or fragment"
+    );
+    Ok(trimmed.to_owned())
+}
+
+/// Read an owner- or group-private token file (`0400`, `0440`, or `0600`).
+/// Allows same-directory relative symlinks (such as kubelet's `..data/token`
+/// Secret projection) while refusing world-readable, group-writable, or
+/// directory-escaping paths.
+fn read_private_token(path: &Path) -> Result<Zeroizing<String>> {
+    let lmeta = path
+        .symlink_metadata()
+        .with_context(|| format!("inspecting job ingest token file {}", path.display()))?;
+    if lmeta.file_type().is_symlink() {
+        let target = fs::read_link(path)
+            .with_context(|| format!("reading job ingest token symlink {}", path.display()))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .context("job ingest token symlink has no parent directory")?;
+        let canon_parent = fs::canonicalize(parent)
+            .with_context(|| format!("resolving parent dir {}", parent.display()))?;
+        let canon_target = fs::canonicalize(path)
+            .with_context(|| format!("resolving job ingest token symlink {}", path.display()))?;
+        ensure!(
+            target.is_relative() && canon_target.starts_with(&canon_parent),
+            "job ingest token symlink must stay within its mount directory"
+        );
+    } else {
+        ensure!(
+            lmeta.is_file() && matches!(lmeta.mode() & 0o7777, 0o400 | 0o440 | 0o600),
+            "job ingest token file must be a regular 0400/0440/0600 file"
+        );
+    }
+    let file = File::open(path)
+        .with_context(|| format!("opening job ingest token file {}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .with_context(|| format!("inspecting opened job ingest token file {}", path.display()))?;
+    let identity_ok = if lmeta.file_type().is_symlink() {
+        true
+    } else {
+        fmeta.dev() == lmeta.dev() && fmeta.ino() == lmeta.ino() && fmeta.uid() == lmeta.uid()
+    };
+    ensure!(
+        fmeta.is_file() && identity_ok && matches!(fmeta.mode() & 0o7777, 0o400 | 0o440 | 0o600),
+        "job ingest token file changed or has unsafe permissions"
+    );
+    let mut raw = Zeroizing::new(String::new());
+    file.take(MAX_INGEST_TOKEN_BYTES + 1)
+        .read_to_string(&mut raw)
+        .with_context(|| format!("reading job ingest token file {}", path.display()))?;
+    ensure!(
+        raw.len() as u64 <= MAX_INGEST_TOKEN_BYTES,
+        "job ingest token file exceeds maximum size"
+    );
+    let trimmed = Zeroizing::new(raw.trim().to_owned());
+    ensure!(!trimmed.is_empty(), "job ingest token file is empty");
+    Ok(trimmed)
+}
+
 struct Producer {
     keys: Keys,
-    grant: ScopeGrant,
+    grant: Option<ScopeGrant>,
     scope: ScopeIds,
+    http_ingest: Option<HttpIngest>,
+    expires_at: u64,
     outbox: Mutex<Outbox>,
     wake: Notify,
     socket: PathBuf,
@@ -129,6 +278,15 @@ impl Drop for Producer {
 }
 
 impl Producer {
+    fn check_live(&self, now: u64) -> Result<()> {
+        if let Some(grant) = &self.grant {
+            grant.check_live(now)?;
+        } else {
+            ensure!(now < self.expires_at, "job ingest session expired");
+        }
+        Ok(())
+    }
+
     fn from_launch(
         config: &Config,
         chat_owner: Option<&str>,
@@ -142,26 +300,126 @@ impl Producer {
         let chat_owner =
             PublicKey::from_hex(chat_owner.context("job events require a launch owner")?)?;
         chat_owner.xonly().context("invalid launch owner")?;
-        let controller = match lookup(job_env::OWNER) {
-            Some(value) => PublicKey::from_hex(value.to_str().context("invalid job event owner")?)
-                .context("invalid job event owner")?,
-            None => chat_owner,
+
+        let raw_ingest_url = lookup(job_env::INGEST_URL);
+        let raw_token_file = lookup(job_env::INGEST_TOKEN_FILE);
+        let raw_token = lookup(job_env::INGEST_TOKEN);
+        let http_ingest = match raw_ingest_url {
+            Some(url_os) => {
+                let url_str = url_os.to_str().context("invalid job event ingest URL")?;
+                let url = parse_ingest_url(url_str)?;
+                let auth = if let Some(file_os) = raw_token_file {
+                    ensure!(
+                        !file_os.is_empty(),
+                        "empty job event ingest token file path"
+                    );
+                    let token_path = PathBuf::from(file_os);
+                    // Fail closed at startup if the mounted token file is unreadable or empty.
+                    let _ = read_private_token(&token_path)?;
+                    HttpAuth::TokenFile(token_path)
+                } else if let Some(tok_os) = raw_token {
+                    let tok_str = tok_os
+                        .to_str()
+                        .context("invalid job event ingest token")?
+                        .trim();
+                    ensure!(
+                        !tok_str.is_empty() && (tok_str.len() as u64) <= MAX_INGEST_TOKEN_BYTES,
+                        "invalid job event ingest token"
+                    );
+                    HttpAuth::InlineToken(Zeroizing::new(tok_str.to_owned()))
+                } else {
+                    bail!(
+                        "BUZZ_JOB_EVENT_INGEST_URL requires BUZZ_JOB_EVENT_INGEST_TOKEN_FILE or BUZZ_JOB_EVENT_INGEST_TOKEN"
+                    );
+                };
+                let repository = match lookup(job_env::REPOSITORY) {
+                    Some(repo_os) => {
+                        let repo = repo_os
+                            .to_str()
+                            .context("invalid job event repository")?
+                            .trim();
+                        ensure!(!repo.is_empty(), "empty job event repository");
+                        Some(repo.to_owned())
+                    }
+                    None => None,
+                };
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(ACK_WINDOW)
+                    .build()
+                    .context("building job event HTTP ingest client")?;
+                Some(HttpIngest {
+                    url,
+                    auth,
+                    repository,
+                    client,
+                })
+            }
+            None => {
+                ensure!(
+                    raw_token_file.is_none() && raw_token.is_none(),
+                    "job event ingest token requires BUZZ_JOB_EVENT_INGEST_URL"
+                );
+                None
+            }
         };
+
         let scope = lookup(job_env::SCOPE).context("missing job event scope")?;
-        let scope = serde_json::from_slice(scope.as_encoded_bytes())
+        let scope: ScopeIds = serde_json::from_slice(scope.as_encoded_bytes())
             .map_err(|_| anyhow::anyhow!("invalid job event scope"))?;
-        let grant = lookup(job_env::GRANT).context("missing job event grant")?;
-        let tag: Vec<String> = serde_json::from_slice(grant.as_encoded_bytes())
-            .map_err(|_| anyhow::anyhow!("invalid job event grant"))?;
-        Self::open(Path::new(&path), &config.keys, controller, scope, &tag).map(Some)
+        scope
+            .validate()
+            .map_err(|_| anyhow::anyhow!("invalid job event scope"))?;
+
+        let raw_owner = lookup(job_env::OWNER);
+        let raw_grant = lookup(job_env::GRANT);
+        match (http_ingest, raw_owner, raw_grant) {
+            (Some(http_ingest), None, None) => {
+                Self::open_http(Path::new(&path), &config.keys, scope, http_ingest).map(Some)
+            }
+            (http_ingest, raw_owner, raw_grant) => {
+                let controller = match raw_owner {
+                    Some(value) => {
+                        PublicKey::from_hex(value.to_str().context("invalid job event owner")?)
+                            .context("invalid job event owner")?
+                    }
+                    None => chat_owner,
+                };
+                let grant = raw_grant.context("missing job event grant")?;
+                let tag: Vec<String> = serde_json::from_slice(grant.as_encoded_bytes())
+                    .map_err(|_| anyhow::anyhow!("invalid job event grant"))?;
+                Self::open_with_transport(
+                    Path::new(&path),
+                    &config.keys,
+                    controller,
+                    scope,
+                    &tag,
+                    http_ingest,
+                )
+                .map(Some)
+            }
+        }
     }
 
+    #[cfg(test)]
     fn open(
         socket: &Path,
         keys: &Keys,
         owner: PublicKey,
         scope: ScopeIds,
         tag: &[String],
+    ) -> Result<(Arc<Self>, UnixListener)> {
+        Self::open_with_transport(socket, keys, owner, scope, tag, None)
+    }
+
+    fn open_with_transport(
+        socket: &Path,
+        keys: &Keys,
+        owner: PublicKey,
+        scope: ScopeIds,
+        tag: &[String],
+        http_ingest: Option<HttpIngest>,
     ) -> Result<(Arc<Self>, UnixListener)> {
         let grant = ScopeGrant::from_tag(tag, &keys.public_key())?;
         let now = Timestamp::now().as_secs();
@@ -174,7 +432,57 @@ impl Producer {
             grant.owner == owner && grant.ids_for(&scope.project).as_ref() == Some(&scope),
             "job grant does not match launch"
         );
+        let expires_at = grant.expires_at;
+        // The SDK journal only contains project and sequence. Partition it by
+        // the entire launch identity, stable across renewals of the same grant.
+        let identity = serde_json::to_vec(&(owner, grant.producer, &scope))?;
+        Self::open_journal(
+            socket,
+            keys,
+            Some(grant),
+            scope,
+            http_ingest,
+            expires_at,
+            &identity,
+        )
+    }
 
+    fn open_http(
+        socket: &Path,
+        keys: &Keys,
+        scope: ScopeIds,
+        http_ingest: HttpIngest,
+    ) -> Result<(Arc<Self>, UnixListener)> {
+        scope.validate()?;
+        let expires_at = Timestamp::now()
+            .as_secs()
+            .saturating_add(MAX_GRANT_LIFETIME_SECS);
+        let identity = serde_json::to_vec(&(
+            "http-ingest-v1",
+            keys.public_key(),
+            &scope,
+            &http_ingest.url,
+        ))?;
+        Self::open_journal(
+            socket,
+            keys,
+            None,
+            scope,
+            Some(http_ingest),
+            expires_at,
+            &identity,
+        )
+    }
+
+    fn open_journal(
+        socket: &Path,
+        keys: &Keys,
+        grant: Option<ScopeGrant>,
+        scope: ScopeIds,
+        http_ingest: Option<HttpIngest>,
+        expires_at: u64,
+        identity: &[u8],
+    ) -> Result<(Arc<Self>, UnixListener)> {
         let dir = socket.parent().context("missing job directory")?;
         ensure!(
             socket.is_absolute() && socket.extension().is_some_and(|ext| ext == "sock"),
@@ -213,9 +521,6 @@ impl Producer {
         );
         fs2::FileExt::try_lock_exclusive(&lock).context("job directory in use")?;
 
-        // The SDK journal only contains project and sequence. Partition it by
-        // the entire launch identity, stable across renewals of the same grant.
-        let identity = serde_json::to_vec(&(owner, grant.producer, &scope))?;
         let name = hex::encode(Sha256::digest(identity));
         let path = dir.join(format!("{name}.json"));
         for file in [&path, &path.with_extension("tmp")] {
@@ -241,6 +546,8 @@ impl Producer {
                 keys: keys.clone(),
                 grant,
                 scope,
+                http_ingest,
+                expires_at,
                 outbox: Mutex::new(outbox),
                 wake: Notify::new(),
                 socket: socket.into(),
@@ -275,7 +582,7 @@ impl Producer {
         let bodies = timeout(Duration::from_millis(250), async {
             let challenge = if let Some(uid) = tools_uid {
                 ensure!(stream.peer_cred()?.uid() == uid, "wrong sender");
-                self.grant.check_live(Timestamp::now().as_secs())?;
+                self.check_live(Timestamp::now().as_secs())?;
                 let nonce = uuid::Uuid::new_v4().simple().to_string();
                 stream.write_all(nonce.as_bytes()).await?;
                 Some(nonce)
@@ -312,8 +619,12 @@ impl Producer {
             }
         }
         self.journal(move |p, outbox| {
-            p.grant.check_live(Timestamp::now().as_secs())?;
-            outbox.enqueue_batch(&p.grant, &p.scope.project, bodies)?;
+            p.check_live(Timestamp::now().as_secs())?;
+            if let Some(grant) = &p.grant {
+                outbox.enqueue_batch(grant, &p.scope.project, bodies)?;
+            } else {
+                outbox.enqueue_batch_for_scope(&p.scope, bodies)?;
+            }
             Ok(())
         })
         .await?;
@@ -352,14 +663,20 @@ impl Producer {
     }
 
     async fn deliver(self: Arc<Self>, url: String, auth: Option<Tag>) {
+        if self.http_ingest.is_some() {
+            self.deliver_http(MIN_DELIVERY_BACKOFF, MAX_DELIVERY_BACKOFF)
+                .await;
+            return;
+        }
         let mut backoff = MIN_DELIVERY_BACKOFF;
-        while self.grant.check_live(Timestamp::now().as_secs()).is_ok() {
+        while self.check_live(Timestamp::now().as_secs()).is_ok() {
             match self
                 .journal(|p, outbox| {
                     if outbox.pending() == 0 {
                         return Ok(None);
                     }
-                    let due = outbox.due_events(&p.keys, &p.grant, Timestamp::now().as_secs())?;
+                    let grant = p.grant.as_ref().context("missing job event grant")?;
+                    let due = outbox.due_events(&p.keys, grant, Timestamp::now().as_secs())?;
                     ensure!(due.unbuildable.is_empty(), "unbuildable job event");
                     Ok(Some(due.events))
                 })
@@ -398,15 +715,144 @@ impl Producer {
         }
     }
 
+    async fn deliver_http(self: Arc<Self>, min_backoff: Duration, max_backoff: Duration) {
+        let mut backoff = min_backoff;
+        while self.check_live(Timestamp::now().as_secs()).is_ok() {
+            match self
+                .journal(|p, outbox| {
+                    if outbox.pending() == 0 {
+                        return Ok(None);
+                    }
+                    Ok(Some(outbox.pending_observations(&p.scope)?))
+                })
+                .await
+            {
+                Ok(None) => {
+                    backoff = min_backoff;
+                    self.wake.notified().await;
+                }
+                Ok(Some(pending)) if !pending.is_empty() => {
+                    if matches!(
+                        timeout(ACK_WINDOW, self.post_http_batch(pending)).await,
+                        Ok(Ok(()))
+                    ) {
+                        backoff = min_backoff;
+                    } else {
+                        tracing::warn!(
+                            backoff_secs = backoff.as_secs(),
+                            "HTTP job event ingest failed, retaining unacknowledged observations"
+                        );
+                        tokio::select! {
+                            _ = self.wake.notified() => (),
+                            _ = sleep(backoff) => (),
+                        }
+                        backoff = (backoff * 2).min(max_backoff);
+                    }
+                }
+                Ok(Some(_)) | Err(_) => {
+                    tokio::select! {
+                        _ = self.wake.notified() => (),
+                        _ = sleep(backoff) => (),
+                    }
+                    backoff = (backoff * 2).min(max_backoff);
+                }
+            }
+        }
+    }
+
+    async fn post_http_batch(self: &Arc<Self>, pending: Vec<PendingObservation>) -> Result<()> {
+        let http = self
+            .http_ingest
+            .as_ref()
+            .context("HTTP job ingest not configured")?;
+        self.check_live(Timestamp::now().as_secs())?;
+        let token = http.auth.load_token().await?;
+        let observed_at = chrono::Utc::now().to_rfc3339();
+        let sent_seqs: Vec<u64> = pending.iter().map(|obs| obs.seq).collect();
+        let batch = HttpIngestBatch {
+            events: pending
+                .into_iter()
+                .map(|obs| HttpIngestEvent {
+                    scope: HttpIngestScope {
+                        kitchen: obs.scope.kitchen,
+                        run: obs.scope.run,
+                        session: obs.scope.session,
+                        attempt: obs.scope.attempt,
+                        project: obs.scope.project,
+                        repository: http.repository.clone(),
+                    },
+                    seq: obs.seq,
+                    kind: obs.body.kind(),
+                    payload: obs.body,
+                    observed_at: observed_at.clone(),
+                })
+                .collect(),
+        };
+        let bearer = Zeroizing::new(format!("Bearer {}", token.as_str()));
+        let mut header =
+            HeaderValue::from_str(bearer.as_str()).context("invalid bearer token header")?;
+        header.set_sensitive(true);
+        let response = http
+            .client
+            .post(&http.url)
+            .header(AUTHORIZATION, header)
+            .json(&batch)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("HTTP job event ingest request failed"))?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("HTTP job event ingest returned status {}", status.as_u16());
+        }
+        let body = response
+            .bytes()
+            .await
+            .map_err(|_| anyhow::anyhow!("reading HTTP job event ingest response failed"))?;
+        ensure!(
+            body.len() <= MAX_HTTP_REPLY_BYTES,
+            "HTTP job event ingest response too large"
+        );
+        let acked = if body.iter().all(|b| b.is_ascii_whitespace()) {
+            sent_seqs
+        } else {
+            let reply: HttpIngestReply =
+                serde_json::from_slice(&body).context("decoding HTTP job event ingest response")?;
+            ensure!(
+                reply.ok != Some(false),
+                "HTTP job event ingest reported ok=false"
+            );
+            match reply.acked_seqs {
+                Some(seqs) => {
+                    let filtered: Vec<u64> =
+                        seqs.into_iter().filter(|s| sent_seqs.contains(s)).collect();
+                    ensure!(
+                        !filtered.is_empty(),
+                        "HTTP job event ingest acknowledged no sent sequence numbers"
+                    );
+                    filtered
+                }
+                None => sent_seqs,
+            }
+        };
+        let removed = self
+            .journal(move |p, outbox| Ok(outbox.acknowledge_seqs(&p.scope.project, &acked)?))
+            .await?;
+        for _ in 0..removed {
+            crate::observer::pod_event_counters().record_job_event_published();
+        }
+        Ok(())
+    }
+
     async fn publish(
         self: &Arc<Self>,
         url: &str,
         auth: Option<&Tag>,
         events: Vec<(u64, nostr::Event)>,
     ) -> Result<()> {
+        let grant = self.grant.as_ref().context("missing job event grant")?;
         let mut relay = NostrWsConnection::connect_authenticated(url, &self.keys, auth).await?;
         relay
-            .send_raw(&json!(["REQ", "jobs", {"kinds":[KIND],"#p":[self.grant.producer.to_hex()]}]))
+            .send_raw(&json!(["REQ", "jobs", {"kinds":[KIND],"#p":[grant.producer.to_hex()]}]))
             .await?;
         ensure!(
             matches!(relay.next_event(ACK_WINDOW).await?, RelayMessage::Eose{subscription_id} if subscription_id == "jobs"),
@@ -414,7 +860,7 @@ impl Producer {
         );
         let mut pending = std::collections::HashMap::new();
         for (seq, event) in events {
-            self.grant.check_live(Timestamp::now().as_secs())?;
+            self.check_live(Timestamp::now().as_secs())?;
             pending.insert(seq, event.id);
             relay.send_raw(&json!(["EVENT", event])).await?;
             crate::observer::pod_event_counters().record_job_event_published();
@@ -425,12 +871,9 @@ impl Producer {
                     subscription_id,
                     event,
                 } if subscription_id == "jobs" => {
-                    let Ok((proof, ack)) = open_ack(
-                        &self.keys,
-                        &self.grant.owner,
-                        &event,
-                        Timestamp::now().as_secs(),
-                    ) else {
+                    let Ok((proof, ack)) =
+                        open_ack(&self.keys, &grant.owner, &event, Timestamp::now().as_secs())
+                    else {
                         continue;
                     };
                     // A relay OK and an owner's receipt for a different

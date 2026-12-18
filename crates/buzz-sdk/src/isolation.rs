@@ -29,6 +29,13 @@ pub const JOB_JOURNAL_DIR: &str = "/run/buzz-job";
 /// Provider-only Unix socket path inside the managed job journal directory.
 pub const JOB_JOURNAL_SOCKET: &str = "/run/buzz-job/private/events.sock";
 
+/// Provider-only read-only Secret mount directory for direct HTTP job-event ingest credentials.
+pub const JOB_INGEST_DIR: &str = "/run/buzz-job-ingest";
+/// Secret key holding the direct HTTP job-event ingest bearer token.
+pub const JOB_INGEST_TOKEN_KEY: &str = "token";
+/// Provider-only (`0400`, UID 10001) file path for the direct HTTP job-event ingest bearer token.
+pub const JOB_INGEST_TOKEN_PATH: &str = "/run/buzz-job-ingest/token";
+
 /// Provider-side read-write mount path for isolated job observations.
 pub const OBSERVATIONS_DIR: &str = "/run/buzz-observations";
 /// Tools-side read-only mount path for isolated job observations.
