@@ -19,16 +19,20 @@ spec.loader.exec_module(packager)
 def fetch(url, destination, expected, limit):
     digest = hashlib.sha256()
     size = 0
-    with urllib.request.urlopen(url, timeout=60) as response, destination.open('wb') as output:
-        while chunk := response.read(1024 * 1024):
-            size += len(chunk)
-            if size > limit:
-                raise ValueError(f'{url} exceeds its size limit')
-            digest.update(chunk)
-            output.write(chunk)
-    if digest.hexdigest() != expected:
-        destination.unlink()
-        raise ValueError(f'{url} does not match the approved digest')
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response, destination.open('wb') as output:
+            while chunk := response.read(1024 * 1024):
+                size += len(chunk)
+                if size > limit:
+                    raise ValueError(f'{url} exceeds its size limit')
+                digest.update(chunk)
+                output.write(chunk)
+        if digest.hexdigest() != expected:
+            raise ValueError(f'{url} does not match the approved digest')
+    except BaseException:
+        # Never leave an unverified download where the packager could pick it up.
+        destination.unlink(missing_ok=True)
+        raise
 
 
 parser = argparse.ArgumentParser(description=__doc__)

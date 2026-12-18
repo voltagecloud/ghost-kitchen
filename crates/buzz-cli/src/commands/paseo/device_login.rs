@@ -20,14 +20,14 @@ const TARGET: &str = match option_env!("GHOST_KITCHEN_CHATGPT_TARGET") {
     }
 };
 
-/// Parse a compiled target. Anything but a relay URL and a lowercase hex key fails closed.
+/// Parse a compiled target. Anything but a `wss://` relay URL and a lowercase hex key
+/// fails closed: sign-in sends a ChatGPT credential to this relay, never over plain `ws://`.
 fn parse_target(text: &str) -> Option<(String, String)> {
     let value: Value = serde_json::from_str(text).ok()?;
     let object = value.as_object()?;
     let relay = object.get("relay")?.as_str()?;
     let manager = object.get("manager")?.as_str()?;
-    let relay_ok = (relay.starts_with("wss://") || relay.starts_with("ws://"))
-        && !relay.chars().any(char::is_whitespace);
+    let relay_ok = relay.starts_with("wss://") && !relay.chars().any(char::is_whitespace);
     let manager_ok = manager.len() == 64
         && manager
             .bytes()
@@ -228,6 +228,7 @@ mod tests {
             String::new(),
             "not json".into(),
             format!(r#"{{"relay":"https://relay.test","manager":"{key}"}}"#),
+            format!(r#"{{"relay":"ws://relay.test","manager":"{key}"}}"#),
             format!(r#"{{"relay":"wss://relay .test","manager":"{key}"}}"#),
             format!(
                 r#"{{"relay":"wss://relay.test","manager":"{}"}}"#,
