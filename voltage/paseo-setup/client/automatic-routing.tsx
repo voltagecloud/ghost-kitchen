@@ -116,9 +116,13 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
     {!busy && !preview && routingOff && <SettingsRow label="Routing is off. Refresh routing to check whether you can move stopped agents to Developer profile." />}
     {!busy && !preview && !routingOff && <SettingsRow label="Agent assignments unavailable. Refresh routing to retry."
       hint="An older manager cannot route agents automatically yet. Check the saved order in Agent accounts on the hosted daemon or registered agent settings on your personal host. A confirmed empty order uses the developer profile." />}
-    {preview && reviewed !== snapshot && <SettingsRow label="Accounts changed. Refresh routing to check assignments." />}
+    {preview && reviewed !== snapshot && <SettingsRow label="Accounts changed. Refresh routing to check assignments."
+      hint="Choose Refresh routing below to preview how updated accounts assign to your agents." />}
     {preview && reviewed === snapshot && <View>
       <SettingsAction label={routingOff ? "Change stopped agents to Developer profile" : `New threads · Default: ${defaultLabels[preview.default]}`}
+        hint={!routingOff && preview.workers.length > 0
+          ? `${preview.workers.filter(w => w.uses === "auto").length} of ${preview.workers.length} agent${preview.workers.length === 1 ? "" : "s"} currently use all ready accounts.`
+          : undefined}
         actionLabel={editing ? "Hide routing settings" : "Edit routing"} disabled={locked} onPress={() => setEditing(value => !value)} />
       {editing && <>
       <SettingsSelect<OwnerDefault> label="Default for agents without their own setting" value={ownerChoice} disabled={locked || routingOff}

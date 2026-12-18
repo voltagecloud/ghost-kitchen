@@ -22,14 +22,38 @@ channel thread without addressing an agent.
 
 ### Another account
 
-Open **Ghost Kitchen Setup → Accounts** on the hosted daemon. When accounts
-are enabled, **Add account** stays above the list after the first account.
-Use a distinct name. Finish sign-in privately and check **Ready for workers**
-before changing routing. Never put a code, key, sign-in link or token in chat.
-With routing enabled, use **Agent accounts → Agent** to select the worker,
-choose the subscription under **Add to this list**, review the order and
-choose **Save account list**. Changes apply to
-new threads. Check the subscription before authorizing worker use.
+Open **Ghost Kitchen Setup → Accounts** on either your hosted daemon or your
+enrolled personal host. When accounts are enabled, **Add account** stays above
+the list after the first account. Ready accounts collapse behind **Manage** so
+the list stays scannable; pending or sign-in accounts stay expanded. Use a
+distinct name, finish sign-in privately, and check **Ready for workers** and
+**Automatic routing** before starting new threads. Never put a code, key,
+sign-in link, or token in chat.
+
+- **Hosted daemon** can add and sign in Claude/Codex/Gemini accounts, paste or
+  remove Paseo assistant tokens, edit automatic or per-agent routing
+  (**Agent accounts → Agent → Add to this list → Save account list**), and
+  manage channel members.
+- **Personal host** is required to enable Codex worker billing
+  (**Use `<name>` for workers**), revoke an account (two-step confirmation:
+  **Revoke** → **Confirm revoke**), enroll Gemini via CLI
+  (**Copy enroll command**), and rotate stored profile credentials.
+
+### Rotating credentials and API keys
+
+Once your hosted daemon is enrolled, open **Ghost Kitchen Setup → Credentials &
+API keys** on your personal host and choose **Edit enrollment and credentials**.
+Leave fields blank to keep their stored values.
+
+- **Agent GitHub, Git identity, and 1Password tokens** take effect in new
+  Sandbox sessions.
+- **Developer profile API keys** (OpenRouter, Anthropic, OpenAI, or fallback
+  subscription tokens) are used only by agents routed to **Developer profile**;
+  multi-account subscriptions belong under **Accounts** above.
+- **Daemon read-only credentials** (Paseo GitHub read token, or fallback Claude
+  and Codex tokens) require the operator to restart the hosted daemon after you
+  choose **Save credential changes**. Mounted daemon `via` credentials refresh
+  automatically.
 
 ### Shared workspace
 

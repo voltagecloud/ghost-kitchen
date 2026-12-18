@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, TextInput } from "@getpaseo/plugin/client/ui";
+import { copyText, SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, TextInput } from "@getpaseo/plugin/client/ui";
 import {
   accountAlias, accountRoutes, enableCodex, hostedConnect, hostedList, hostedRoster, hostedProviders, hostedRename, hostedRevoke, hostedSetToken, hostedSignin, hostedSigninCancel, hostedSigninStatus,
   maxRoutes, providerLabel, isAccountRoute, takesToken, tokenFor, tokenPrefixes, tokenRefusals, workerAssign, workerShow,
@@ -131,10 +131,10 @@ type TokenRequest = { revision: string; token: string | null };
  * its Retry: until a retry succeeds, another token request replaces it, or
  * the card unmounts.
  */
-function PaseoToken({ account, name, provider, hosted, revision, targetRevision, locked, perform, active, adopt, changed, theme }: {
+function PaseoToken({ account, name, provider, hosted, revision, targetRevision, locked, perform, active, adopt, changed, onEnabled, theme }: {
   account: HostedAccount; name: string; provider: TokenProvider; hosted: boolean; revision: string; targetRevision: string; locked: boolean;
   perform: ReturnType<typeof useOnce>["perform"]; active: ReturnType<typeof useOnce>["active"];
-  adopt: (store: HostedAccounts) => void; changed: () => Promise<void>; theme?: Theme;
+  adopt: (store: HostedAccounts) => void; changed: () => Promise<void>; onEnabled?: () => void; theme?: Theme;
 }) {
   const setToken = useRpc(hostedSetToken), enable = useRpc(enableCodex);
   const [draft, setDraft] = useState(""), [notice, setNotice] = useState<Notice>(null);
@@ -231,6 +231,7 @@ function PaseoToken({ account, name, provider, hosted, revision, targetRevision,
           if (!active.current) return;
           adopt(result);
           const enabled = result.accounts.some(a => a.id === account.id && a.provider === "codex" && a.status === "ready");
+          if (enabled) onEnabled?.();
           setNotice(enabled
             ? { message: `${name} is ready for Codex workers. Check Automatic routing for new threads.`, error: false }
             : { message: "Worker enrollment was not confirmed. Refresh accounts.", error: true });
@@ -268,9 +269,10 @@ function RenameDuplicate({ name, accounts, locked, save }: {
  * Ghost Kitchen Setup → Accounts: the owner's hosted accounts. Hidden while the
  * Sandbox manager has routing off or does not support it.
  */
-export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, theme, onSnapshot, children }: {
+export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, theme, onSnapshot, onAccountsChanged, children }: {
   targetRevision: string; disabled: boolean; hosted?: boolean; theme?: Theme;
   onSnapshot?: (value: { targetRevision: string; store: HostedAccounts }) => void;
+  onAccountsChanged?: () => void;
   children?: (store: HostedAccounts, update: (next: HostedAccounts) => void) => React.ReactNode;
 }) {
   const list = useRpc(hostedList), connect = useRpc(hostedConnect), rename = useRpc(hostedRename), revoke = useRpc(hostedRevoke), signin = useRpc(providerConnect);
@@ -278,12 +280,16 @@ export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, t
   const [provider, setProvider] = useState<HostedProvider>("claude");
   const [alias, setAlias] = useState(""), [generation, setGeneration] = useState(0);
   const [notice, setNotice] = useState<Notice>(null);
-  // Accounts shown with the terminal sign-in, and the first reply of a sign-in started on add.
+  // Accounts shown with the terminal sign-in, expanded ready cards, pending revoke confirmation, and first reply of a sign-in started on add.
   const [terminal, setTerminal] = useState<ReadonlySet<string>>(new Set());
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+  const [confirmRevoke, setConfirmRevoke] = useState<string | null>(null);
   const [newest, setNewest] = useState<string>();
   const [started, setStarted] = useState<Record<string, ConnectReply>>({});
   const { busy, perform, poll, active } = useOnce();
+  useEffect(() => { setConfirmRevoke(null); }, [targetRevision]);
   const load = () => perform(async () => {
+    setConfirmRevoke(null);
     const result = await list({ targetRevision });
     if (active.current) { setStore(result); setNotice(null); }
   }, error => setNotice({ message: message(error, "Could not read accounts. Refresh accounts to retry."), error: true }));
@@ -294,6 +300,12 @@ export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, t
   const refresh = async () => {
     const result = await list({ targetRevision });
     if (active.current) setStore(result);
+  };
+  const keepOpen = (id: string) => setExpanded(current => current.has(id) ? current : new Set([...current, id]));
+  const refreshAfterChange = (id: string) => async () => {
+    keepOpen(id);
+    await refresh();
+    if (active.current) onAccountsChanged?.();
   };
   useEffect(() => { if (!store && !disabled) void load(); }, [disabled]);
   if (!store) return notice && <SettingsSection title="Accounts"><SettingsCard>
@@ -311,11 +323,33 @@ export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, t
     if (!next.delete(id)) next.add(id);
     return next;
   });
+  const toggleExpand = (id: string, currentlyOpen: boolean) => {
+    setExpanded(current => {
+      const next = new Set(current);
+      if (currentlyOpen) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    if (confirmRevoke === id) setConfirmRevoke(null);
+  };
   // Keep the next step beside Add account, even with a long account list.
   const first = store.accounts.find(a => a.id === newest);
   const rows = first ? [first, ...store.accounts.filter(a => a !== first)] : store.accounts;
   const duplicate = provider === "codex" && codexNameTaken(store.accounts, alias || "Codex");
   const ready = store.accounts.filter(account => account.status === "ready" && !account.cleanup_pending);
+  const executeRevoke = (account: HostedAccount) => void perform(async () => {
+    setConfirmRevoke(null);
+    const result = await revoke({ targetRevision, revision: store.revision, account: account.id });
+    if (!active.current) return;
+    setStore(result);
+    onAccountsChanged?.();
+    setNotice({ message: `${account.alias} is revoked. Its running sessions ended, and their uncheckpointed work is lost. Threads pinned to it stop at their next launch. Agents that use all ready accounts move to your other ready accounts of its provider. When none is left, their new threads stop until you connect an account or choose Developer profile for them.`, error: false });
+  }, error => {
+    setNotice({ message: message(error, "Could not revoke the account."), error: true });
+    // The revoke may have been stored before its cleanup failed: read
+    // the accounts again so a retry, if needed, is offered.
+    void refresh().catch(() => undefined);
+  });
   return <>{store.enabled && <SettingsSection title="Accounts"><SettingsCard>
     <SettingsRow label={ready.length ? `Ready for workers · ${ready.map(account => account.alias).join(", ")}` : "No subscriptions ready for workers"}
       hint="Check Automatic routing for each agent’s next thread. Hosted Gemini requires a Voltage Google account." />
@@ -349,35 +383,50 @@ export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, t
         if (failure) setNotice({ message: `${added?.alias} was added. ${message(failure, "Its sign-in did not start.")} Select Sign in to retry.`, error: true });
         else if (!reply && provider !== "codex") setNotice({ message: `${added?.alias ?? "The account"} was added. Enroll its sign-in before an agent can use it.`, error: false });
       }, error => setNotice({ message: message(error, "Could not add the account."), error: true }))} />
-    {rows.length
-      ? rows.map(account => {
-        const matches = namesakes(store.accounts, account.alias).filter(a => a.id !== account.id);
-        const repeated = account.provider === "codex" && account.status !== "revoked" && matches.some(a => a.provider === "codex");
-        const name = matches.length && account.status !== "revoked" ? `${account.alias} · ${account.id.slice(3, 11)}` : account.alias;
-        const label = account.provider === "codex" && account.status === "pending" && !account.token && !account.cleanup_pending
-          ? name === "Codex" ? name : `Codex · ${name}`
-          : describe({ ...account, alias: name }, account.id);
-        return <View key={account.id}>{hosted
-        // Revoking stays with the owner key.
-        ? <SettingsRow label={label} hint={account.status === "revoked" ? undefined : "Revoke from Ghost Kitchen Setup on your personal host."} />
-        : <SettingsAction label={label}
-          actionLabel={account.status !== "revoked" ? `Revoke ${name}`
-            : account.cleanup_pending ? `Finish revoking ${account.alias}` : "Revoked"}
-          disabled={locked || (account.status === "revoked" && !account.cleanup_pending)}
-          onPress={() => void perform(async () => {
-            const result = await revoke({ targetRevision, revision: store.revision, account: account.id });
-            if (!active.current) return;
-            setStore(result); setNotice({ message: `${account.alias} is revoked. Its running sessions ended, and their uncheckpointed work is lost. Threads pinned to it stop at their next launch. Agents that use all ready accounts move to your other ready accounts of its provider. When none is left, their new threads stop until you connect an account or choose Developer profile for them.`, error: false });
-          }, error => {
-            setNotice({ message: message(error, "Could not revoke the account."), error: true });
-            // The revoke may have been stored before its cleanup failed: read
-            // the accounts again so a retry, if needed, is offered.
-            void refresh().catch(() => undefined);
-          })} />}
+    {!rows.length && <SettingsRow label="No accounts yet." />}
+    <SettingsAction label="Read the accounts again." actionLabel="Refresh accounts" disabled={locked} onPress={() => void load()} />
+    <Announce notice={notice} label="Accounts" />
+  </SettingsCard>
+    {rows.map(account => {
+      const matches = namesakes(store.accounts, account.alias).filter(a => a.id !== account.id);
+      const repeated = account.provider === "codex" && account.status !== "revoked" && matches.some(a => a.provider === "codex");
+      const name = matches.length && account.status !== "revoked" ? `${account.alias} · ${account.id.slice(3, 11)}` : account.alias;
+      const label = account.provider === "codex" && account.status === "pending" && !account.token && !account.cleanup_pending
+        ? name === "Codex" ? name : `Codex · ${name}`
+        : describe({ ...account, alias: name }, account.id);
+      const collapsible = account.status === "ready" && !account.cleanup_pending && !repeated
+        && account.id !== newest && !(account.id in started) && !terminal.has(account.id);
+      const open = !collapsible || expanded.has(account.id) || confirmRevoke === account.id;
+      const confirming = !hosted && account.status !== "revoked" && confirmRevoke === account.id;
+      return <SettingsCard key={account.id}>
+        {collapsible && <SettingsAction
+          label={`${label}${account.token === true ? " · Paseo on" : ""}`}
+          hint={hosted
+            ? "Manage sign-in and Paseo assistant access. Revoke from Ghost Kitchen Setup on your personal host."
+            : "Manage sign-in, Paseo assistant access, or revoke."}
+          actionLabel={open ? `Hide ${name}` : `Manage ${name}`}
+          disabled={false}
+          onPress={() => toggleExpand(account.id, open)} />}
+        {open && <View>
+          {(!collapsible || !hosted) && (hosted
+            // Revoking stays with the owner key.
+            ? <SettingsRow label={label} hint={account.status === "revoked" ? undefined : "Revoke from Ghost Kitchen Setup on your personal host."} />
+            : confirming ? <>
+              <SettingsRow label={`Revoke ${name}?`}
+                error="Running sessions end immediately and uncheckpointed work is lost. Pinned threads stop at their next launch. Agents using all ready accounts move to your remaining ready accounts." />
+              <SettingsAction label={`Permanently revoke ${name}`} actionLabel={`Confirm revoke ${name}`} disabled={locked}
+                onPress={() => executeRevoke(account)} />
+              <SettingsAction label={`Keep ${name} active`} actionLabel="Cancel revoke" disabled={locked}
+                onPress={() => setConfirmRevoke(null)} />
+            </> : <SettingsAction label={collapsible ? `Revoke ${name} and end its sessions` : label}
+              actionLabel={account.status !== "revoked" ? `Revoke ${name}`
+                : account.cleanup_pending ? `Finish revoking ${account.alias}` : "Revoked"}
+              disabled={locked || (account.status === "revoked" && !account.cleanup_pending)}
+              onPress={() => account.status === "revoked" ? executeRevoke(account) : setConfirmRevoke(account.id)} />)}
           {account.provider === "claude" && account.status !== "revoked" && (terminal.has(account.id)
-            ? <ClaudeSigninControls account={account} targetRevision={targetRevision} locked={locked} perform={perform} active={active} signedIn={refresh} />
+            ? <ClaudeSigninControls account={account} targetRevision={targetRevision} locked={locked} perform={perform} active={active} signedIn={refreshAfterChange(account.id)} />
             : <ProviderConnect account={account} targetRevision={targetRevision} locked={locked} perform={perform} poll={poll}
-                active={active} changed={refresh} initial={started[account.id]} />)}
+                active={active} changed={refreshAfterChange(account.id)} initial={started[account.id]} />)}
           {account.provider === "claude" && account.status !== "revoked" && <SettingsAction
             label={terminal.has(account.id) ? `Sign in ${account.alias} in the browser instead.` : `Sign in ${account.alias} from a terminal on your hosted Paseo host instead.`}
             actionLabel={terminal.has(account.id) ? "Use the browser instead" : "Use a terminal instead"} disabled={locked}
@@ -385,19 +434,25 @@ export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, t
           {repeated && <RenameDuplicate name={name} accounts={store.accounts} locked={locked}
             save={alias => void perform(async () => {
               const result = await rename({ targetRevision, revision: store.revision, account: account.id, alias });
-              if (active.current) { setStore(result); setNotice(null); }
+              if (active.current) { setStore(result); setNotice(null); onAccountsChanged?.(); }
             }, error => setNotice({ message: message(error, "Could not rename the account. Refresh accounts before retrying."), error: true }))} />}
           {takesToken(account.provider) && account.status !== "revoked" &&
             <PaseoToken hosted={hosted} account={account} name={name} provider={account.provider} revision={store.revision} targetRevision={targetRevision} locked={locked}
-              perform={perform} active={active} adopt={setStore} changed={refresh} theme={theme} />}
+              perform={perform} active={active} adopt={setStore} changed={refresh} onEnabled={() => { keepOpen(account.id); onAccountsChanged?.(); }} theme={theme} />}
           {account.provider === "gemini" && account.status === "pending" &&
-            <SettingsRow label="Enroll Gemini from your terminal with buzz paseo work-accounts enroll-gemini." />}
-        </View>;
-      })
-      : <SettingsRow label="No accounts yet." />}
-    <SettingsAction label="Read the accounts again." actionLabel="Refresh accounts" disabled={locked} onPress={() => void load()} />
-    <Announce notice={notice} label="Accounts" />
-  </SettingsCard></SettingsSection>}{children?.(store, update)}</>;
+            <SettingsAction
+              label="Enroll Gemini from your terminal with buzz paseo work-accounts enroll-gemini."
+              hint="Run this on your enrolled personal host, then choose Refresh accounts."
+              actionLabel="Copy enroll command"
+              disabled={locked}
+              onPress={() => void perform(async () => {
+                await copyText("buzz paseo work-accounts enroll-gemini");
+                if (active.current) setNotice({ message: "Gemini enroll command copied. Run it in your terminal, then refresh accounts.", error: false });
+              }, () => setNotice({ message: "Cannot copy to the clipboard.", error: true }))} />}
+        </View>}
+      </SettingsCard>;
+    })}
+  </SettingsSection>}{children?.(store, update)}</>;
 }
 
 /**

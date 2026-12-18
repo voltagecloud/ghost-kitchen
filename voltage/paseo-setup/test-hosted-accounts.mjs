@@ -93,6 +93,8 @@ test("connect sends only provider, name and revision, and revoke names the immut
   // Codex has no browser sign-in while it is paused.
   assert.equal(fixture.calls.some((call) => call.name.startsWith("setup.provider.")), false);
   await act(() => view.action("Revoke Voltage A").props.onPress());
+  assert.equal(fixture.last("revoke"), undefined, "revoke requires confirmation");
+  await act(() => view.action("Confirm revoke Voltage A").props.onPress());
   assert.deepEqual(fixture.last("revoke").input, { targetRevision: "t", revision: "5", account: id("a") });
   await fixture.refuse("revoke", "Work accounts changed. Refresh them before trying again.");
   assert.match(view.text(), /Work accounts changed/);
@@ -195,6 +197,7 @@ test("a Claude sign-in can be cancelled, and refusals are shown", async () => {
   const fixture = rpc();
   const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
   await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
+  await act(() => view.action("Manage Voltage C").props.onPress());
   await act(() => view.action("Use a terminal instead").props.onPress());
   await act(() => view.action("Reconnect Voltage C").props.onPress());
   await fixture.refuse("signin", "This Claude account's runner is in use. Sign in again when its thread ends.");
@@ -235,7 +238,9 @@ test("a revoke whose cleanup failed keeps a retry and shows its state", async ()
   const fixture = rpc();
   const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
   await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
+  await act(() => view.action("Manage Voltage C").props.onPress());
   await act(() => view.action("Revoke Voltage C").props.onPress());
+  await act(() => view.action("Confirm revoke Voltage C").props.onPress());
   await fixture.refuse("revoke", "Work accounts were not confirmed.");
   // The card reads the accounts again: revoked, with its volume still present.
   await fixture.answer("list", store([account("c", { provider: "claude", status: "revoked", cleanup_pending: true })], { revision: "6" }));
@@ -253,7 +258,9 @@ test("a Gemini revoke whose session cleanup timed out keeps Finish revoking, als
   const fixture = rpc();
   let view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
   await fixture.answer("list", store([account("g", { provider: "gemini", status: "ready" })]));
+  await act(() => view.action("Manage Voltage G").props.onPress());
   await act(() => view.action("Revoke Voltage G").props.onPress());
+  await act(() => view.action("Confirm revoke Voltage G").props.onPress());
   await fixture.refuse("revoke", "The account is revoked, but a session that could still start on it has not stopped yet. Revoke it again to finish.");
   assert.match(view.text(), /has not stopped yet/);
   // The card reads the accounts again: revoked, with a session still being ended.
@@ -410,6 +417,7 @@ test("a cancel that finds the login already saved shows the result instead of cl
     const fixture = rpc();
     const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
     await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
+    await act(() => view.action("Manage Voltage C").props.onPress());
     await act(() => view.action("Reconnect Voltage C").props.onPress());
     await fixture.answer("setup.provider.connect", { account: id("c"), attempt: "pod-uid-1", state: "verifying", needs_code: false });
     await act(() => view.action("Cancel sign-in").props.onPress());
@@ -428,6 +436,7 @@ test("a cancel queued behind a poll that saved the login shows the saved account
     const fixture = rpc();
     const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
     await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
+    await act(() => view.action("Manage Voltage C").props.onPress());
     await act(() => view.action("Reconnect Voltage C").props.onPress());
     await fixture.answer("setup.provider.connect", { account: id("c"), attempt: "pod-uid-1", state: "verifying", needs_code: false });
     await tick();
@@ -466,6 +475,7 @@ test("a cancelled reconnect keeps the previous login, and an ended attempt's err
     const fixture = rpc();
     const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
     await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
+    await act(() => view.action("Manage Voltage C").props.onPress());
     // Reconnect, then the poll finishes the attempt as failed while Cancel waits.
     await act(() => view.action("Reconnect Voltage C").props.onPress());
     await fixture.answer("setup.provider.connect", { account: id("c"), attempt: "pod-uid-1", state: "verifying", needs_code: false });
@@ -698,6 +708,8 @@ test("an account is used in Paseo with a pasted token and removed again", async 
   const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
   await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" }), account("g", { provider: "gemini", status: "ready" }),
     account("x", { provider: "claude", status: "revoked" })]));
+  await act(() => view.action("Manage Voltage C").props.onPress());
+  await act(() => view.action("Manage Voltage G").props.onPress());
   assert.equal(view.field("Paseo for Voltage C: on"), undefined);
   assert.match(view.text(), /claude setup-token/);
   // Gemini and revoked accounts have no token.
@@ -734,6 +746,7 @@ test("Enter in the token field sends it like the button, on the hosted daemon to
   const fixture = rpc();
   const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false, hosted: true });
   await fixture.answer("list", store([account("a", { status: "ready" })]));
+  await act(() => view.action("Manage Voltage A").props.onPress());
   const field = () => view.input("ChatGPT workspace access token for Voltage A");
   assert.match(view.text(), /ChatGPT workspace access token/);
   // Enter with an invalid token sends nothing.
@@ -763,6 +776,7 @@ test("a token the daemon did not receive keeps a Retry of the same request", asy
   const fixture = rpc();
   const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
   await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
+  await act(() => view.action("Manage Voltage C").props.onPress());
   await act(() => view.input("Claude subscription token from claude setup-token for Voltage C").props.onChangeText(CLAUDE_TOKEN));
   await act(() => view.action("Use Voltage C in Paseo").props.onPress());
   const sent = fixture.last("set-token").input;
@@ -800,6 +814,7 @@ test("an older manager and a conflict are explained, and the token is not kept",
   const fixture = rpc();
   const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
   await fixture.answer("list", store([account("a", { status: "ready" })]));
+  await act(() => view.action("Manage Voltage A").props.onPress());
   const field = () => view.input("ChatGPT workspace access token for Voltage A");
   await act(() => field().props.onChangeText(CODEX_TOKEN));
   await act(() => view.action("Use Voltage A in Paseo").props.onPress());
@@ -833,6 +848,7 @@ test("account load can recover and a second Claude subscription keeps its own si
   assert.equal(fixture.last("setup.provider.connect").input.account, second.id);
   await fixture.refuse("setup.provider.connect", "Unavailable");
   assert.ok(view.action("Sign in Voltage B"));
+  await act(() => view.action("Manage Voltage A").props.onPress());
   assert.ok(view.action("Reconnect Voltage A"));
   assert.equal(view.actions("Add account").length, 1);
   assert.match(view.text(), /Select Sign in to retry/);
@@ -1045,6 +1061,9 @@ test("the owner can enable only a saved Codex token for workers without sending 
   await act(() => button().props.onPress());
   await fixture.answer("enable-codex", store([a, { ...b, status: "ready" }], { revision: "5" }));
   assert.ok(view.field("Ready for workers · Voltage B"));
+  // Enabling an existing pending Codex account keeps its card open so the confirmation notice stays visible.
+  assert.match(view.text(), /Voltage B is ready for Codex workers/);
+  assert.ok(view.action("Hide Voltage B"));
   assert.ok(view.action("Use Voltage A for workers"));
   assert.equal(button(), undefined);
   assert.equal(fixture.last("set-token"), undefined);
@@ -1054,4 +1073,54 @@ test("the owner can enable only a saved Codex token for workers without sending 
   assert.equal(hosted.action("Use Voltage A for workers"), undefined);
   assert.match(hosted.text(), /Enable Voltage A for workers.*personal host/);
   await hosted.unmount();
+});
+
+test("ready accounts collapse behind Manage while pending accounts stay open, revoke requires confirmation, and Gemini enroll command copies", async () => {
+  const fixture = rpc();
+  const copied = [];
+  globalThis.__copied = async (text) => { copied.push(text); };
+  let changed = 0;
+  const readyClaude = account("a", { provider: "claude", status: "ready", token: true });
+  const pendingGemini = account("g", { provider: "gemini", status: "pending" });
+  const view = await mount(HostedWorkAccounts, {
+    targetRevision: "r", disabled: false, onAccountsChanged: () => { changed++; },
+  });
+  await fixture.answer("list", store([readyClaude, pendingGemini]));
+  // Healthy ready account starts collapsed with Paseo indicator; pending Gemini stays open.
+  assert.ok(view.action("Manage Voltage A"));
+  assert.match(view.text(), /Claude Code · Voltage A \(ready\) · Paseo on/);
+  assert.equal(view.action("Reconnect Voltage A"), undefined);
+  assert.equal(view.action("Revoke Voltage A"), undefined);
+  assert.ok(view.action("Copy enroll command"));
+  await act(() => view.action("Copy enroll command").props.onPress());
+  assert.deepEqual(copied, ["buzz paseo work-accounts enroll-gemini"]);
+  // Expanding reveals Revoke, which requires explicit confirmation before any RPC.
+  await act(() => view.action("Manage Voltage A").props.onPress());
+  assert.ok(view.action("Hide Voltage A"));
+  await act(() => view.action("Revoke Voltage A").props.onPress());
+  assert.equal(fixture.last("revoke"), undefined);
+  assert.match(view.text(), /Running sessions end immediately/);
+  await act(() => view.action("Cancel revoke").props.onPress());
+  assert.equal(fixture.last("revoke"), undefined);
+  assert.equal(view.action("Confirm revoke Voltage A"), undefined);
+  // Refresh accounts clears an armed revoke confirmation.
+  await act(() => view.action("Revoke Voltage A").props.onPress());
+  assert.ok(view.action("Confirm revoke Voltage A"));
+  await act(() => view.action("Refresh accounts").props.onPress());
+  await fixture.answer("list", store([readyClaude, pendingGemini]));
+  assert.equal(view.action("Confirm revoke Voltage A"), undefined);
+  // Hide collapses a card even if confirmRevoke was holding it open after a status transition.
+  await act(() => view.action("Revoke Voltage G").props.onPress());
+  assert.ok(view.action("Confirm revoke Voltage G"));
+  await act(() => view.action("Refresh accounts").props.onPress());
+  await fixture.answer("list", store([readyClaude, { ...pendingGemini, status: "ready" }]));
+  assert.equal(view.action("Confirm revoke Voltage G"), undefined);
+  assert.ok(view.action("Manage Voltage G"));
+  // Confirming revoke sends the RPC and notifies routing.
+  await act(() => view.action("Revoke Voltage A").props.onPress());
+  await act(() => view.action("Confirm revoke Voltage A").props.onPress());
+  assert.deepEqual(fixture.last("revoke").input, { targetRevision: "r", revision: "4", account: readyClaude.id });
+  await fixture.answer("revoke", store([{ ...readyClaude, status: "revoked" }, pendingGemini], { revision: "5" }));
+  assert.equal(changed, 1);
+  await view.unmount();
 });
