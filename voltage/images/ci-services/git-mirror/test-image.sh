@@ -22,7 +22,10 @@ cat > "$tmp/mirror.json" <<'JSON'
   "push_listen_addr": "127.0.0.1:8443",
   "allowed_push_prefix": "refs/order-up/verify/",
   "sync_interval_secs": 60,
-  "repositories": [{"slug": "demo", "repository": "example/demo", "branch": "main"}]
+  "repositories": [
+    {"slug": "demo", "repository": "example/demo", "branch": "main"},
+    {"repository": "example/advisories", "read_only_ref": "refs/heads/main"}
+  ]
 }
 JSON
 chmod 0444 "$tmp/tls.crt" "$tmp/tls.key" "$tmp/token" "$tmp/mirror.json"
@@ -66,6 +69,13 @@ echo "hello" > file.txt
 git add file.txt
 git commit -qm "initial"
 sha=$(git rev-parse HEAD)
+
+# A dependency stays read-only even for an authenticated verify-ref push.
+git ls-remote https://127.0.0.1:8444/example/advisories.git >/dev/null
+if git push https://order-up-ci:fixture-push-token-123@127.0.0.1:8443/example/advisories.git "$sha:refs/order-up/verify/$sha" 2>/dev/null; then
+  echo "Expected a read-only dependency to reject pushes" >&2
+  exit 1
+fi
 
 # 1. Push to RO :8444 must fail
 if git push https://127.0.0.1:8444/example/demo.git "$sha:refs/order-up/verify/$sha" 2>/dev/null; then

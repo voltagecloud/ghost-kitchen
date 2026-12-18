@@ -53,7 +53,11 @@ done
     hook.chmod(0o755)
 
 
-def ensure_bare_repo(repos_dir: Path, repository: str, allowed_prefix: str) -> Path:
+def ensure_bare_repo(repos_dir: Path, repo: dict, allowed_prefix: str) -> Path:
+    repository = repo["repository"]
+    ref = repo.get("read_only_ref")
+    if ref is not None and not re.fullmatch(r"[a-f0-9]{40}|refs/heads/[a-zA-Z0-9_-]+", ref):
+        raise ValueError("invalid dependency revision")
     if not REPO_RE.fullmatch(repository):
         raise ValueError(f"invalid repository slug: {repository}")
     bare = (repos_dir / f"{repository}.git").resolve()
@@ -63,8 +67,12 @@ def ensure_bare_repo(repos_dir: Path, repository: str, allowed_prefix: str) -> P
         bare.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
     subprocess.run(["git", "-C", str(bare), "config", "http.uploadpack", "true"], check=True)
-    subprocess.run(["git", "-C", str(bare), "config", "http.receivepack", "true"], check=True)
-    install_pre_receive_hook(bare, allowed_prefix)
+    git = ["git", "-C", str(bare)]
+    subprocess.run([*git, "config", "http.receivepack", "false" if ref else "true"], check=True)
+    if ref:
+        subprocess.run([*git, "symbolic-ref", "HEAD", "refs/heads/upstream"], check=True)
+    else:
+        install_pre_receive_hook(bare, allowed_prefix)
     return bare
 
 
@@ -274,7 +282,7 @@ def sync_loop(repos_dir: Path, cfg: dict, stop: threading.Event) -> None:
     repos = cfg.get("repositories", [])
     for repo in repos:
         try:
-            ensure_bare_repo(repos_dir, repo["repository"], prefix)
+            ensure_bare_repo(repos_dir, repo, prefix)
         except Exception as err:
             sys.stderr.write(f"[git-mirror:sync] init failed for {repo}: {err}\n")
 
@@ -285,20 +293,22 @@ def sync_loop(repos_dir: Path, cfg: dict, stop: threading.Event) -> None:
         for repo in repos:
             slug = repo["repository"]
             try:
-                bare = ensure_bare_repo(repos_dir, slug, prefix)
+                bare = ensure_bare_repo(repos_dir, repo, prefix)
                 url = f"https://github.com/{slug}.git"
+                git = ["git", "-C", str(bare)]
+                ref = repo.get("read_only_ref")
+                if ref:
+                    # An immutable Cargo pin needs no further upstream polling.
+                    if not ref.startswith("refs/") and subprocess.run(
+                        [*git, "rev-parse", "--verify", "--quiet", "HEAD"], capture_output=True, text=True
+                    ).stdout.strip() == ref:
+                        continue
+                    args = ["--no-tags", url, f"+{ref}:refs/heads/upstream"]
+                else:
+                    args = [url, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*",
+                            "+refs/pull/*/head:refs/pull/*/head"]
                 subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(bare),
-                        "fetch",
-                        "--quiet",
-                        url,
-                        "+refs/heads/*:refs/heads/*",
-                        "+refs/tags/*:refs/tags/*",
-                        "+refs/pull/*/head:refs/pull/*/head",
-                    ],
+                    [*git, "fetch", "--quiet", *args],
                     env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
                     timeout=90,
                     check=False,
@@ -324,7 +334,7 @@ def main() -> int:
     prefix = str(cfg.get("allowed_push_prefix", "refs/order-up/verify/"))
 
     for repo in cfg.get("repositories", []):
-        ensure_bare_repo(repos_dir, repo["repository"], prefix)
+        ensure_bare_repo(repos_dir, repo, prefix)
 
     stop = threading.Event()
     threading.Thread(target=sync_loop, args=(repos_dir, cfg, stop), daemon=True).start()
