@@ -568,3 +568,26 @@ collide with chart-owned containers or volumes, mounts must reference existing
 volumes, and each init container must define an appropriate security context
 and resources. Empty `relay.command` and `relay.args` arrays preserve the image
 defaults; non-empty values override its entrypoint and arguments respectively.
+
+### Restricted PSA, warm Sandbox pool, and bare Git mirror
+
+The chart sets `automountServiceAccountToken: false` on the relay, pairing-relay,
+and quickstart MinIO pods, and applies restricted Pod Security Admission
+(`runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`,
+`seccompProfile.type: RuntimeDefault`) with resource bounds to quickstart MinIO
+and its init Job. Validate restricted-PSA handoffs locally with
+[deploy/local/k3d-e2e/README.md](../../local/k3d-e2e/README.md).
+
+Two optional fast-boot resources are disabled by default in [`values.yaml`](values.yaml):
+
+- **`.Values.warmPool`** (`templates/warm-pool.yaml`): renders a `SandboxTemplate`
+  and `SandboxWarmPool` (`extensions.agents.x-k8s.io/v1alpha1`) with restricted
+  security contexts, `toolIsolation: true` (agent UID `10001`, tools UID `10002`,
+  `fsGroup: 10001`, `fsGroupChangePolicy: OnRootMismatch`), and optional
+  `gitMirrorClaim`. Requires a digest-pinned `warmPool.image` when enabled.
+- **`.Values.gitMirror`** (`templates/git-mirror.yaml`): renders a
+  `PersistentVolumeClaim` (`ReadWriteMany`, default `20Gi`) and a `CronJob`
+  (default `*/5 * * * *`, `runAsUser: 10001`, `readOnlyRootFilesystem: true`)
+  that mirrors bare Git repositories listed in `gitMirror.repositories` into
+  `/var/lib/buzz-git-mirror`. Mount that PVC read-only exclusively on `agent`
+  via `pod_options.git_mirror_claim` or `warmPool.gitMirrorClaim`.

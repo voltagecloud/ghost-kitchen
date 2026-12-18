@@ -217,33 +217,44 @@ Claude can still enforce managed permission settings and explicit tool rules.
 ### Private job timing
 
 Job timing is off by default. A trusted launcher can dedicate a bound developer
-harness to one job attempt and supply three environment variables together.
+harness to one job attempt and supply `BUZZ_JOB_EVENT_SOCKET`,
+`BUZZ_JOB_EVENT_SCOPE`, and either direct HTTP ingest settings or a signed
+[NIP-JE](../../../docs/nips/NIP-JE.md) grant.
 
-- `BUZZ_JOB_EVENT_SOCKET` is an absolute path ending in `.sock` in a dedicated,
-  persistent directory owned by the harness user with mode 0700. Keep it
-  outside checkouts and checkpoints. Use a distinct directory per attempt.
-- `BUZZ_JOB_EVENT_SCOPE` is a JSON object with the expected opaque string IDs
-  `kitchen`, `run`, `session`, `attempt` and `project`.
-- `BUZZ_JOB_EVENT_GRANT` is the JSON scope tag from
-  [NIP-JE](../../../docs/nips/NIP-JE.md), signed for this harness key and scope.
+- `BUZZ_JOB_EVENT_SOCKET` is an absolute path ending in `.sock` in a private
+  directory owned by the harness user (`0700`). Managed Kubernetes Sandboxes
+  back `/run/buzz-job` with a Pod-local in-memory `emptyDir` (`medium: Memory`,
+  `sizeLimit: 4Mi`) mounted only on `agent` (UID `10001`), never on `tools`
+  (UID `10002`). On startup, `buzz-acp` creates `/run/buzz-job/private`
+  (`0700`, clearing any `fsGroup` setgid bit) without pre-seeding, per-attempt
+  PVCs, `seed-job-*` Pods, or `check-job-journal` initContainers.
+- `BUZZ_JOB_EVENT_SCOPE` is a JSON object with opaque string IDs `kitchen`,
+  `run`, `session`, `attempt`, and `project`.
+- **Direct HTTP ingest (preferred for Order Up):** Set `BUZZ_JOB_EVENT_INGEST_URL`
+  and `BUZZ_JOB_EVENT_INGEST_TOKEN_FILE` (`/run/buzz-job-ingest/token`, mounted
+  mode `0400` from a per-Sandbox owner-referenced Secret on `agent` UID `10001`
+  only), plus optional `BUZZ_JOB_EVENT_REPOSITORY`. `buzz-acp` posts JSON batches
+  directly to Order Up's `POST /api/v1/job-events` with `Authorization: Bearer`
+  and exponential backoff (`1s` to `30s`), bypassing `Op::JobBind`,
+  `job-bind-*` Secrets, mention-launch, and `buzz-job-receiver`.
+- **Nostr relay fallback:** Leave `BUZZ_JOB_EVENT_INGEST_URL` unset and supply
+  `BUZZ_JOB_EVENT_GRANT` (plus optional `BUZZ_JOB_EVENT_OWNER` for a controller
+  key separate from the chat owner). The harness publishes signed NIP-JE events
+  to the relay and retires each entry only on a matching signed owner receipt.
 
-By default, the chat owner signs the grant and receipts. A trusted launcher
-can set `BUZZ_JOB_EVENT_OWNER` to a separate controller's hex public key.
-The harness then sends observations to that controller and accepts only its
-grants and receipts. The session still requires a valid chat owner, who keeps
-the same chat permissions. Reserve all `BUZZ_JOB_EVENT_*` settings against
-caller overrides. Keep both private signing keys outside the harness.
+Reserve all `BUZZ_JOB_EVENT_*` settings against caller overrides. Keep signing
+keys and ingest tokens out of `tools` and helper subprocesses.
 
-The harness rejects invalid grants at startup. It accepts one newline-terminated
-JSON body (up to 512 bytes) per Unix stream followed by write shutdown. Its
-`OK` line confirms a durable local enqueue. Only a matching signed owner
-receipt retires the encrypted relay message. To replay after expiry, restart
-with the same identities and directory and a renewed grant. Keep the journal
-even after delivery so sequence numbers remain unique.
+The harness validates the grant or token file fail-closed at startup. It accepts
+one newline-terminated JSON body (up to 512 bytes) per Unix stream followed by
+write shutdown. Its `OK` line confirms a durable local enqueue (`0600` outbox
+files even under `umask 002`). On shutdown, `buzz-acp` drains pending outbox
+observations and unlinks `submit.sock`.
 
 For local tools the bound harness passes only the socket path through the Ghost Kitchen MCP server's
 private environment file so the shell can report even when the adapter clears
-its environment. Keep the scope, grant and controller public key in the harness.
+its environment. Keep the scope, grant, ingest settings, and controller public
+key in the harness.
 
 A separately provisioned worker needs
 a local producer sharing that socket with its supervisor. Keep the isolated
@@ -256,11 +267,37 @@ can leave gaps. Treat these as agent observations, never verification evidence.
 ## Developer accounts
 
 Each developer enrolls one profile with `buzz paseo setup`, through the Sandbox manager over the relay. Every one of their Sandboxes and workers loads it.
-Terraform creates the empty Secrets Manager secret per developer; the manager writes it, and the developer's `agent-workspace` and `agent-worker` service accounts can only read its exact ARN.
-The manager sets `BUZZ_DEVELOPER_ID`, `BUZZ_DEVELOPER_PROFILE_ARN`, `BUZZ_CHECKPOINT_BUCKET`, and `BUZZ_CHECKPOINT_PREFIX` (`<id>/`) in each launch from its developer config, replacing any value the request sends, and fills in the profile's `developer` from the signing owner's entry.
+Two profile sources are supported:
+
+- **Projected profile Secret (fast boot):** Set `pod_options.profile_secret_name`
+  so Kubernetes mounts the profile Secret read-only (`defaultMode: 0o400`) at
+  `/run/buzz-profile/profile.json` exclusively on `agent` (UID `10001`, never
+  `tools`) and sets `BUZZ_DEVELOPER_PROFILE_FILE=/run/buzz-profile/profile.json`.
+  `profile.py` reads and validates the file fail-closed (`O_NOFOLLOW`, regular
+  file, mode `& 0o077 == 0`) with zero `aws` CLI subprocess fork.
+- **AWS Secrets Manager (fallback):** Terraform creates the empty Secrets Manager
+  secret per developer; the manager writes it, and the developer's
+  `agent-workspace` and `agent-worker` service accounts read its exact ARN via
+  `BUZZ_DEVELOPER_PROFILE_ARN`.
+
+The manager sets `BUZZ_DEVELOPER_ID`, `BUZZ_DEVELOPER_PROFILE_ARN` (or the
+projected `BUZZ_DEVELOPER_PROFILE_FILE`), `BUZZ_CHECKPOINT_BUCKET`, and
+`BUZZ_CHECKPOINT_PREFIX` (`<id>/`) in each launch from its developer config,
+replacing any value the request sends, and fills in the profile's `developer`
+from the signing owner's entry.
 [profile.example.json](profile.example.json) shows the stored shape.
 
-The bootstrap checks the profile against Ghost Kitchen's verified owner, then writes Git identity, GitHub, via, the agent signing key, and the vault's Depot credential to private workspace files.
+On profile-backed Sandboxes, `entrypoint.sh` execs `buzz-agent-profile run`,
+which runs `tool-isolation.py` in-process after stripping `BUZZ_JOB_EVENT_*`
+(eliminating a redundant Python interpreter startup).
+The bootstrap checks the profile against Ghost Kitchen's verified owner, then
+uses `buzz_env.py` to write Git identity, GitHub, via, the agent signing key,
+and the vault's Depot credential atomically (`0700` directories, `0600` files)
+under `/home/agent-provider/.config/buzz-agent` when `BUZZ_TOOLS_SOCKET` is set
+(or `/home/agent/.config/buzz-agent` without isolation).
+`buzz_env.py` scopes `umask 0077` strictly to those private writes and restores
+`umask 002` before checkpoint restore, skill linking, and `buzz-acp` exec so
+`tools` (UID `10002`, `fsGroup: 10001`) can read and write shared workspace files.
 Missing profiles, owner mismatches, and unsafe paths refuse startup. A new enrollment takes effect for new sessions; running sessions keep their credentials, so revoke upstream tokens when required.
 Credential files are excluded from checkpoints, including quarantines. The image test uses a Secrets Manager emulator.
 
@@ -313,7 +350,7 @@ For EKS Pod Identity, it forwards `AWS_CONTAINER_CREDENTIALS_FULL_URI` and `AWS_
 Unset or empty settings are skipped. The projected tokens stay in pod-local files; only their paths and identity configuration are forwarded.
 Tool shells use the same pod identity as native harness shells.
 This requires an agent-image rebuild and deployment, followed by Pod recreation.
-The entrypoint path without `BUZZ_DEVELOPER_PROFILE_ARN` does not generate this forward list and is unchanged.
+The entrypoint path without `BUZZ_DEVELOPER_PROFILE_ARN`, `BUZZ_DEVELOPER_PROFILE_FILE`, or `BUZZ_DEVELOPER_ID` does not generate this forward list and is unchanged.
 The checkpoint secret scan also refuses Claude subscription tokens and the agent's Nostr private key, as an `nsec` anywhere or as hex after `BUZZ_PRIVATE_KEY`, `BUZZ_ACP_PRIVATE_KEY`, or `NOSTR_PRIVATE_KEY`.
 Its allowlist names only the public test keys in this repository, by exact value; `test-gitleaks.py` fails if a tracked file holds any other.
 
@@ -328,7 +365,7 @@ The harness still asks agents to include their public key in an `Agent-Pubkey` t
 
 Every commit and tag is signed with an agent-only SSH key, `git.ssh_signing_key` in the profile: one OpenSSH Ed25519 private key.
 The GPUI enroll form generates it with `ssh-keygen`. Once the manager stores the profile, the developer's local GitHub CLI (`gh`) adds the public half to their GitHub account as a signing key; otherwise the form shows the key and the steps to add it. Commits then show as Verified with the developer's verified Git email. The agents' GitHub token needs no account permission.
-The bootstrap writes it to `.config/buzz-agent/ssh-signing-key` (mode `0600`, excluded from checkpoints), and `buzz-agent-account init` configures `gpg.format ssh` with `commit.gpgsign` and `tag.gpgsign`. Without the key, Git refuses to commit.
+The bootstrap writes it via `buzz_env.py` to `/home/agent-provider/.config/buzz-agent/ssh-signing-key` under tool isolation (or `/home/agent/.config/buzz-agent/ssh-signing-key` without isolation; mode `0600`, excluded from checkpoints), and `buzz-agent-account init` configures `gpg.format ssh` with `commit.gpgsign` and `tag.gpgsign`. Without the key, Git refuses to commit.
 The developer's own GPG key never leaves their device. Revoke agent signing by deleting that key under GitHub → Settings → SSH and GPG keys; enrolling again creates a new one.
 
 ### Git for isolated Order Up jobs
@@ -341,7 +378,14 @@ An operator can install a root-owned `/etc/buzz-agent/job-repositories.json` in 
 
 The manager verifies the grant and creates the isolated observation mount. Profile startup checks the controller, project and scope of the managed job. A process in the provider container accepts requests on a separate Unix socket on that mount until the grant expires. It receives the profile Git identity and GitHub token over a pipe. It only runs Git inside a new private bare repository. Tools cannot supply a remote, Git command, provider path or signer.
 
-Run these commands from the tools shell. For an existing draft, pass `--pr NUMBER` to both commands. The PR must be an open, same-repository Order Up draft by the enrolled user against the configured base.
+Run these commands from the tools shell. For an existing pull request, pass
+`--pr NUMBER` to both commands. By default, the PR must be an open,
+same-repository Order Up draft by the enrolled user against the configured base.
+When the controller sets `BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION=1`, `job-git.py`
+enables `allow_open_revision` so updates can target an existing open non-draft
+PR that strictly matches `state == "open"`, `head.ref == self.branch`,
+`base.ref == self.base`, the assigned repository, and the enrolled bot user ID.
+New pull requests always remain drafts (`draft=True`).
 
 ```sh
 buzz-job-git checkout work
@@ -351,7 +395,20 @@ git add path/to/file
 buzz-job-git publish -m 'fix: describe the change' --body-file /tmp/pr.md
 ```
 
-The checkout is shallow. Publishing compares the exact parent and staged tree, signs the commit with the enrolled SSH key and pushes without force. It creates a draft for a new run or verifies the updated draft head. The response includes the branch, full commit ID and PR URL. The local checkout stays at the original parent. Patches are limited to 16 MiB. Changes to workflow files and submodule configuration are refused. When GitHub still shows the previous head after a push, the helper checks the same draft up to three more times. It never repeats the push. If confirmation fails, inspect the draft and branch before retrying. If the branch moved, start a fresh checkout and reapply the changes. If a push succeeded and opening the draft failed, preserve the branch for recovery.
+The checkout is shallow. When `pod_options.git_mirror_claim` mounts a read-only
+cluster bare Git mirror at `/var/lib/buzz-git-mirror` on `agent` (UID `10001`
+only) and sets `BUZZ_GIT_MIRROR_DIR`, `job-git.py` prefetches the matching
+`<mirror>/<owner>/<repo>.git` bare repository locally before fetching the delta
+from GitHub. Publishing compares the exact parent and staged tree, signs the
+commit with the enrolled SSH key and pushes without force. It creates a draft
+for a new run or verifies the updated PR head. The response includes the branch,
+full commit ID and PR URL. The local checkout stays at the original parent.
+Patches are limited to 16 MiB. Changes to workflow files and submodule
+configuration are refused. When GitHub still shows the previous head after a
+push, the helper checks the same PR up to three more times. It never repeats the
+push. If confirmation fails, inspect the PR and branch before retrying. If the
+branch moved, start a fresh checkout and reapply the changes. If a push
+succeeded and opening the draft failed, preserve the branch for recovery.
 
 ### Depot build cache
 

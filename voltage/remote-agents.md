@@ -17,11 +17,11 @@ relay alone cannot provision a Sandbox.
 
 | Component | What the operator supplies |
 | --- | --- |
-| Ghost Kitchen relay | TLS, PostgreSQL, Redis and object storage. Configure closed membership and back up the signing identity. See the [chart](../deploy/charts/buzz/README.md). |
+| Ghost Kitchen relay | TLS, PostgreSQL, Redis and object storage. Configure closed membership and back up the signing identity. The [chart](../deploy/charts/buzz/README.md) enforces restricted-PSA defaults (`automountServiceAccountToken: false` and non-root security contexts) and provides optional `.Values.warmPool` (`SandboxTemplate` + `SandboxWarmPool`) and `.Values.gitMirror` (`PVC` + sync `CronJob`). |
 | Paseo | A compatible [transport relay](../docs/paseo-relay.md), client and [daemon](images/paseo-daemon/README.md) with persistent storage for each developer. Restrict access to paired devices. |
-| Kubernetes | Agent Sandbox controller and CRDs, isolated worker namespaces, resource limits, admission policies, network isolation and service accounts. |
-| Manager and reaper | Build the [controller image](images/buzz-sandbox-reaper/Dockerfile). Configure the manager identity, explicit developer mapping, allowed namespaces, agent image digest and per-owner checkpoint storage. |
-| Worker | Supply the [agent image](images/buzz-agent/README.md), a dedicated profile and narrowly scoped repository and model credentials. Keep secrets out of image layers, prompts and logs. |
+| Kubernetes | Agent Sandbox controller and CRDs, restricted-PSA worker namespaces, resource limits, admission policies, network isolation and service accounts. Validate locally with [deploy/local/k3d-e2e](../deploy/local/k3d-e2e/README.md). |
+| Manager and reaper | Build the [controller image](images/buzz-sandbox-reaper/Dockerfile). Configure the manager identity, explicit developer mapping, allowed namespaces, agent image digest, per-owner checkpoint storage, and optional `--jobs-listen` / `--jobs-token-file` for direct Order Up job control. |
+| Worker | Supply the [agent image](images/buzz-agent/README.md), a dedicated profile (AWS Secrets Manager or projected `pod_options.profile_secret_name`), optional `pod_options.git_mirror_claim`, and narrowly scoped repository and model credentials. Keep secrets out of image layers, prompts and logs. |
 
 Review compiled trust settings before building. The CLI's
 [device login allowlist](../crates/buzz-cli/src/commands/paseo/device_login.rs)
@@ -63,9 +63,26 @@ membership, manager routing, image digest, admission and quota in that order.
 For failed recovery, compare session ownership and checkpoint availability
 before replacing anything. Share only redacted diagnostic information.
 
-### Order Up job journals
+### Order Up jobs and telemetry
+
+Controllers such as Order Up can start and stop tool-isolated Sandboxes directly
+through `buzz-sandbox-reaper serve` (`POST /v1/jobs/start` and `POST /v1/jobs/stop`)
+authenticated with `--jobs-listen` (`BUZZ_SANDBOX_JOBS_LISTEN`) and
+`--jobs-token-file` (`BUZZ_SANDBOX_JOBS_TOKEN_FILE`).
+In direct mode, the provider mounts a per-Sandbox owner-referenced `0400` Secret at
+`/run/buzz-job-ingest/token` on `agent` (UID `10001`) only, and `buzz-acp` posts
+observations straight to Order Up's `POST /api/v1/job-events`.
+This bypasses `<!-- order-up-bind -->`, `Op::JobBind`, `job-bind-*` Secrets,
+mention-launch, and the in-cluster `buzz-job-receiver` sidecar.
 
 Managed Order Up jobs back `/run/buzz-job` with a Pod-local in-memory `emptyDir`
-mounted exclusively in the `agent` container (UID `10001`), never in `tools`
-(UID `10002`). No per-attempt PVC, `seed-job-*` Pod, `check-job-journal`
-initContainer, or zone pinning is required.
+(`medium: Memory`, `sizeLimit: 4Mi`) mounted exclusively in `agent` (UID `10001`),
+never in `tools` (UID `10002`).
+`buzz-acp` auto-creates `0700` `/run/buzz-job/private` on startup.
+No per-attempt PVC, `seed-job-*` Pod, `check-job-journal` initContainer, or zone
+pinning is required.
+When `BUZZ_JOB_EVENT_INGEST_URL` is unset, `buzz-acp` preserves the signed NIP-JE
+Nostr relay path, and `buzz-job-receiver` accepts Kubernetes `fsGroup` setgid
+(`02700`) directories in `GrantStore`.
+See [Ghost Kitchen with Order Up](../docs/order-up.md) for the full diagram and
+isolation table.
