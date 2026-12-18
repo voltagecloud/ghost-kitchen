@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { z } from "zod";
 import { threadSpeaker } from "../shared/contracts";
+import { personColor } from "../shared/colors.mjs";
 import { createSpeakerCache, roleLabel, speakerItems, SPEAKER_KIND, SPEAKER_VERSION, unwrapped } from "../shared/speakers.mjs";
 import { THREAD_KEY } from "../shared/handoffs.mjs";
 import { CHANNEL_KEY, PROVIDER } from "../shared/threads.mjs";
@@ -54,7 +55,7 @@ function speakerRow(client: PluginClientContext) {
       return (
         <View testID="buzz-speaker-fallback" style={styles.row}>
           {error ? (
-            <Text accessibilityRole="header" numberOfLines={1} style={[styles.caption, { color: colors.statusWarning }]}>
+            <Text accessibilityRole="alert" style={[styles.caption, { color: colors.statusWarning }]}>
               <Text style={styles.name}>Speaker not verified</Text>
               <Text style={{ color: colors.foregroundMuted }}> · {error}</Text>
             </Text>
@@ -70,9 +71,9 @@ function speakerRow(client: PluginClientContext) {
         {/* The role is a badge, not text after the name: a profile name that
             ends in "· Agent" cannot pass for a verified role. */}
         <View accessible accessibilityRole="header" accessibilityLabel={`${name}, ${role}`} style={styles.header}>
-          <Text numberOfLines={1} style={[styles.name, { color: colors.foreground }]}>{name}</Text>
+          <Text numberOfLines={1} style={[styles.name, { color: personColor(speaker.author, colors, colors.foreground) }]}>{name}</Text>
           <View style={[styles.badge, { backgroundColor: colors.surface2 }]}>
-            <Text style={[styles.role, { color: colors.foregroundMuted }]}>{role}</Text>
+            <Text style={[styles.role, { color: colors.foreground }]}>{role}</Text>
           </View>
         </View>
         {/* The signed content as written: leading indentation can be a code block. */}

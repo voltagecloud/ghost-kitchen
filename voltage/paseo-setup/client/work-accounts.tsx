@@ -41,19 +41,22 @@ export function WorkAccounts() {
 
   const parsedName = newAccountName.safeParse(name);
   const input = parsedName.success ? { provider, name: parsedName.data } : undefined;
+  const nameError = name.trim() && !parsedName.success
+    ? (parsedName.error.issues[0]?.message ?? "Use lowercase letters, digits or hyphens.")
+    : null;
   return <SettingsSection title="Work accounts">
     <SettingsCard>
-      {accounts?.local && <SettingsRow label="Choose a work account in the provider picker when you start a new agent." />}
-      {accounts?.local === false && <SettingsRow label="Connect named subscriptions on your workstation’s Paseo host. This hosted daemon still uses its existing Ghost Kitchen Setup enrollment." />}
+      {accounts?.local && <SettingsRow label="Local workstation accounts" hint="Choose a named subscription in the provider picker when you start a new agent on this machine. Hosted daemon accounts live in Ghost Kitchen Setup." />}
+      {accounts?.local === false && <SettingsRow label="Hosted daemon — manage accounts in Ghost Kitchen Setup" hint="Connect named subscriptions on your workstation’s Paseo host. This hosted daemon still uses its existing Ghost Kitchen Setup enrollment." />}
       {accounts?.local && (accounts.routes.length
         ? accounts.routes.map(route => <SettingsRow key={route.id} label={route.label} hint={route.org ? `Organization ${route.org}` : undefined} />)
-        : <SettingsRow label="No named work accounts on this host yet." />)}
+        : <SettingsRow label="No named work accounts on this host yet." hint="Add a Codex or Claude Code subscription below to separate work and personal usage." />)}
     </SettingsCard>
     {accounts?.local && <SettingsCard>
       <SettingsSelect label="Provider" value={provider} disabled={busy}
         options={[{ label: "Codex", value: "codex" }, { label: "Claude Code", value: "claude" }]}
         onValueChange={value => { setProvider(accountProvider.parse(value)); setCommand(undefined); setNotice(undefined); }} />
-      <SettingsInput label="Account name" initialValue="" hint="Use lowercase letters, digits or hyphens, such as code-review." disabled={busy}
+      <SettingsInput label="Account name" initialValue="" hint="Use lowercase letters, digits or hyphens, such as code-review." error={nameError} disabled={busy}
         onChangeText={value => { setName(value); setCommand(undefined); setNotice(undefined); }} />
       <SettingsAction label="Open the provider’s sign-in in a terminal on this host." actionLabel="Prepare sign-in" disabled={busy || !input}
         onPress={() => input && void perform(async () => {

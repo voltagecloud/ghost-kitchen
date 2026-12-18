@@ -152,22 +152,28 @@ const over = (shade, background, alpha) => `#${[1, 3, 5].map((i) => Math.round(
 
 test("contrast in light and dark: names in each shade, and body text on each bubble tint, reach 4.5:1", () => {
   const themes = [
-    { foreground: "#18181b", background: "#ffffff", shade: "light" },
-    { foreground: "#fafafa", background: "#18181b", shade: "dark" },
+    { foreground: "#18181b", backgrounds: ["#ffffff", "#f4f4f5"], shade: "light" },
+    { foreground: "#fafafa", backgrounds: ["#18181b", "#27272a"], shade: "dark" },
   ];
   for (const theme of themes) {
-    for (const entry of PALETTE) {
-      const shade = entry[theme.shade];
-      assert.ok(contrast(shade, theme.background) >= 4.5, `${shade} on ${theme.background}`);
-      // Bubble body text keeps the theme's foreground on a 10% tint.
-      const tint = over(shade, theme.background, 0x1a / 255);
-      assert.ok(contrast(theme.foreground, tint) >= 4.5, `${theme.foreground} on ${tint}`);
+    for (const background of theme.backgrounds) {
+      for (const entry of PALETTE) {
+        const shade = entry[theme.shade];
+        assert.ok(contrast(shade, background) >= 4.5, `${shade} on ${background}`);
+        // Bubble body text keeps the theme's foreground on a 10% tint.
+        const tint = over(shade, background, 0x1a / 255);
+        assert.ok(contrast(theme.foreground, tint) >= 4.5, `${theme.foreground} on ${tint}`);
+      }
     }
   }
   const key = hex(7);
   const light = bubbleColors(key, { foreground: "#18181b" });
   const dark = bubbleColors(key, { foreground: "#fafafa" });
+  const shortDark = bubbleColors(key, { foreground: "#fff" });
+  const shortLight = bubbleColors(key, { foreground: "#111" });
   assert.notEqual(light.border, dark.border);
+  assert.equal(shortDark.border, dark.border);
+  assert.equal(shortLight.border, light.border);
   assert.equal(light.fill, `${light.border}1a`);
 });
 

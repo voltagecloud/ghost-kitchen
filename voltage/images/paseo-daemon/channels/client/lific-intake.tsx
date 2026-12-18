@@ -1,7 +1,7 @@
 import { openExternalUrl, type PluginClientContext, type PluginComposerPillItemProps, type PluginComposerPillPopoverProps } from "@getpaseo/plugin/client";
-import { ComposerPill, ScrollView } from "@getpaseo/plugin/client/ui";
+import { ComposerPill, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { z } from "zod";
 import { lificAccess, lificDraft, lificFixture, lificIntake, type ActivitySnapshot } from "../shared/contracts";
 import { freshness } from "../shared/thread-status.mjs";
@@ -80,19 +80,24 @@ export function IntakeForm({ route, access, theme, apply, draft, retry }: {
     }
   }
 
-  const button = (label: string, press: () => void, disabled = false, selected = false) => (
+  const button = (label: string, press: () => void, disabled = false, selected = false, primary = false) => (
     <Pressable key={label} accessibilityRole="button" accessibilityLabel={label}
       accessibilityState={{ disabled, selected }} disabled={disabled} onPress={press}
-      style={[styles.button, { borderColor: colors.border, opacity: disabled ? 0.5 : 1, backgroundColor: selected ? colors.surface2 : undefined }]}>
-      <Text accessible={false} style={{ color: colors.foreground }}>{label}</Text>
+      style={({ pressed }) => [styles.button, {
+        borderColor: primary || selected ? colors.accent : colors.border,
+        opacity: disabled ? 0.5 : pressed ? 0.72 : 1,
+        backgroundColor: primary ? colors.accent : selected ? colors.surface2 : undefined,
+      }]}>
+      <Text accessible={false} style={{ color: primary ? colors.accentForeground : colors.foreground, fontWeight: primary || selected ? "600" : "500" }}>{label}</Text>
     </Pressable>
   );
-  const field = (label: string, value: string, change: (value: string) => void, maxLength: number, multiline = false) => (
+  const field = (label: string, value: string, change: (value: string) => void, maxLength: number, multiline = false, placeholder?: string) => (
     <View style={styles.field}>
-      <Text accessible={false} style={{ color: colors.foregroundMuted }}>{label}</Text>
+      <Text accessible={false} style={{ color: colors.foregroundMuted, fontSize: 13 }}>{label}</Text>
       <TextInput accessibilityLabel={label} value={value} editable={!pending && !drafting} onChangeText={change}
+        placeholder={placeholder} placeholderTextColor={colors.foregroundMuted}
         maxLength={maxLength} multiline={multiline} autoCapitalize="none"
-        style={[styles.input, multiline && styles.multiline, { color: colors.foreground, borderColor: colors.border }]} />
+        style={[styles.input, multiline && styles.multiline, { color: colors.foreground, borderColor: colors.border, backgroundColor: colors.surface1 }]} />
     </View>
   );
   const reset = () => {
@@ -171,7 +176,9 @@ export function IntakeForm({ route, access, theme, apply, draft, retry }: {
             {refs.map((id) => button(id, () => { setRef(id); choose("link"); }, !!pending, id === ref))}
             {access.canCreate ? button("Create separate task", () => choose("create-issue"), !!pending) : null}
           </View> : null}
-          {isCreate ? field("Title", title, setTitle, 240) : field(action === "link" ? "Issue or plan" : "Issue", ref, setRef, 64)}
+          {isCreate
+            ? field("Title", title, setTitle, 240, false, "Short summary of the task")
+            : field(action === "link" ? "Issue or plan" : "Issue", ref, setRef, 64, false, action === "link" ? "e.g. PROJ-12 or PROJ-PLAN-3" : "e.g. PROJ-12")}
           {action === "sync" ? (
             <View style={styles.choices}>
               {(["progress", "decision", "pr"] as const).map((type) =>
@@ -179,20 +186,30 @@ export function IntakeForm({ route, access, theme, apply, draft, retry }: {
                   () => setCategory(type), Boolean(pending), category === type))}
             </View>
           ) : null}
-          {action === "sync" && category === "pr" ? field("GitHub pull request URL", pr, setPr, 512) : null}
-          {field(action === "sync" ? "Summary" : "Scope and acceptance criteria", text, setText, 4000, true)}
+          {action === "sync" && category === "pr" ? field("GitHub pull request URL", pr, setPr, 512, false, "https://github.com/org/repo/pull/123") : null}
+          {field(action === "sync" ? "Summary" : "Scope and acceptance criteria", text, setText, 4000, true, action === "sync" ? "What changed or was decided" : "Expected behavior and verification criteria")}
           {expired ? <>
             <Text style={muted}>Check Lific and this thread for the original update before clearing this request.</Text>
             {button("I checked Lific and the thread. Clear request", () => {
               retry?.forget(pending);
               reset();
-            })}
+            }, false, false, true)}
           </> : <View style={styles.choices}>
             {button(busy ? "Saving…" : pending ? "Retry same request" : labels[action], () => { void submit(); },
-              busy || drafting || !canSubmit || (refs.length > 1 && action !== "link"), true)}
+              busy || drafting || !canSubmit || (refs.length > 1 && action !== "link"), true, true)}
             {!pending ? button(advanced ? "Less" : "More options", () => setAdvanced(!advanced), drafting) : null}
           </View>}
-          {overLimit ? <Text style={{ color: colors.statusWarning }}>Use up to 240 bytes for the title and 4,000 bytes for scope.</Text> : null}
+          {overLimit ? <Text accessibilityRole="alert" style={{ color: colors.statusWarning }}>Use up to 240 bytes for the title and 4,000 bytes for scope.</Text> : null}
+          {!overLimit && !canSubmit && (title.trim() || ref.trim() || text.trim() || pr.trim()) ? (
+            <Text style={muted}>
+              {isCreate && !title.trim() ? "Enter a title to continue."
+                : !isCreate && !/^[A-Z][A-Z0-9]{0,4}-(?:PLAN-)?[1-9][0-9]{0,15}$/.test(ref.trim().toUpperCase()) ? "Enter a valid reference like PROJ-12."
+                : action === "sync" && ref.toUpperCase().includes("-PLAN-") ? "Progress updates must target an issue, not a plan."
+                : action === "sync" && category === "pr" && !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9][0-9]{0,15}$/.test(pr.trim()) ? "Enter a full GitHub pull request URL."
+                : !text.trim() ? `Add ${action === "sync" ? "a summary" : "scope and acceptance criteria"} to continue.`
+                : ""}
+            </Text>
+          ) : null}
           {action === "create-issue" ? <Text style={muted}>Saving adds a backlog task and a thread link. No agents start.</Text> : null}
           {advanced && !pending ? <View style={styles.choices}>
             {(Object.keys(labels) as Input["action"][]).filter((key) => key !== action && (access.canCreate || !key.startsWith("create-")))
@@ -261,14 +278,15 @@ export function contributeLificIntake(client: PluginClientContext, useActivity: 
     const route = usePostingRoute(agentId);
     const permission = usePermission(route);
     if (route && permission?.access === null) {
-      return <Pressable accessibilityRole="button" onPress={permission.retry} style={styles.button}>
-        <Text style={{ color: theme.colors.foreground }}>Retry project access</Text>
+      return <Pressable accessibilityRole="button" accessibilityLabel="Retry project access" onPress={permission.retry}
+        style={({ pressed }) => [styles.button, { borderColor: theme.colors.border, opacity: pressed ? 0.72 : 1 }]}>
+        <Text accessible={false} style={{ color: theme.colors.foreground }}>Retry project access</Text>
       </Pressable>;
     }
     if (!route || (permission && !permission.access?.enabled)) {
-      return <Text style={{ color: theme.colors.foreground }}>New tasks are unavailable in this thread.</Text>;
+      return <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foreground }}>New tasks are unavailable in this thread.</Text>;
     }
-    if (!permission?.access) return <Text style={{ color: theme.colors.foreground }}>Checking project access…</Text>;
+    if (!permission?.access) return <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foreground }}>Checking project access…</Text>;
     return form(route, permission.access, theme);
   }
   function Pill({ agentId, openPopover }: PluginComposerPillItemProps) {
@@ -289,15 +307,17 @@ export function contributeLificIntake(client: PluginClientContext, useActivity: 
     const permission = usePermission(route);
     const [open, setOpen] = useState("");
     if (route && permission?.access === null) {
-      return <Pressable accessibilityRole="button" onPress={permission.retry} style={styles.button}>
-        <Text style={{ color: theme.colors.foreground }}>Retry project access</Text>
+      return <Pressable accessibilityRole="button" accessibilityLabel="Retry project access" onPress={permission.retry}
+        style={({ pressed }) => [styles.button, { borderColor: theme.colors.border, opacity: pressed ? 0.72 : 1 }]}>
+        <Text accessible={false} style={{ color: theme.colors.foreground }}>Retry project access</Text>
       </Pressable>;
     }
     if (!route || !permission?.access?.enabled) return null;
     const scope = JSON.stringify([route.viewer, route.channel, route.root]);
     return open === scope
       ? form(route, permission.access, theme)
-      : <Pressable accessibilityRole="button" accessibilityLabel="+ New task" onPress={() => setOpen(scope)} style={styles.button}>
+      : <Pressable accessibilityRole="button" accessibilityLabel="+ New task" onPress={() => setOpen(scope)}
+          style={({ pressed }) => [styles.button, { borderColor: theme.colors.border, opacity: pressed ? 0.72 : 1 }]}>
         <Text accessible={false} style={{ color: theme.colors.foreground }}>+ New task</Text>
       </Pressable>;
   }
@@ -310,7 +330,7 @@ const styles = StyleSheet.create({
   body: { padding: 12, gap: 12 },
   choices: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   field: { gap: 4 },
-  input: { borderWidth: 1, borderRadius: 6, padding: 8, minHeight: 40 },
+  input: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8, minHeight: 44 },
   multiline: { minHeight: 96, textAlignVertical: "top" },
-  button: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 8 },
+  button: { borderWidth: 1, borderRadius: 8, minHeight: 44, minWidth: 44, justifyContent: "center", alignItems: "center", paddingHorizontal: 12, paddingVertical: 8 },
 });
