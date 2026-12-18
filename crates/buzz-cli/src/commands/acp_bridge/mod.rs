@@ -734,7 +734,9 @@ fn thread_filter(channels: &[Uuid], since: u64, typing: bool) -> serde_json::Val
 const ORDER_UP_JOB_BIND_URL_ENV: &str = "ORDER_UP_JOB_BIND_URL";
 const ORDER_UP_BIND_MARKER_PREFIX: &str = "<!-- order-up-bind:";
 const ORDER_UP_BIND_MARKER_SUFFIX: &str = " -->";
-const ORDER_UP_JOB_BIND_TIMEOUT: Duration = Duration::from_secs(75);
+// Allow the receiver to wait for a worker node, its storage driver and a journal.
+// Keep this above the hosted 210s bind budget plus the controller process timeout.
+const ORDER_UP_JOB_BIND_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// Strip a leading single-use Order Up bind marker line (`<!-- order-up-bind:<32-hex> -->`)
 /// so the opaque correlation token never enters the channel message or agent prompt.

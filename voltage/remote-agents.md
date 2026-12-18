@@ -62,3 +62,20 @@ advertised key. If a post succeeds but a worker never starts, check channel
 membership, manager routing, image digest, admission and quota in that order.
 For failed recovery, compare session ownership and checkpoint availability
 before replacing anything. Share only redacted diagnostic information.
+
+### Order Up journal placement
+
+On a cluster with zonal storage, check the zone of any existing account disk
+before enabling job events. For a home whose accounts share a zone, set the
+manager environment variable `BUZZ_JOB_JOURNAL_ZONES` to a JSON map such as
+`{"agent-namespace":"zone-a"}`. This adds a zone selector only to that home's
+journal seed pods. Keep the worker pool selector and ensure the pool can
+scale up in that zone. Omit homes without a zone constraint. Recheck the
+mapping when moving an account or adding another disk.
+
+The seed waits up to 180 seconds for a new node, storage driver and disk.
+Set the hosted receiver timeout to 210 seconds. The bridge allows 240
+seconds for the controller callback. No worker starts before a successful
+bind. If the scheduler reports a volume affinity conflict, check both
+volumes and start a fresh job after correcting placement. Existing disks
+stay in their original zones.
