@@ -19,7 +19,7 @@ pub(crate) const PIN: &str = "BUZZ_JOB_EVENT_JOURNAL";
 pub(crate) const ISOLATED: &str = "BUZZ_JOB_EVENT_ISOLATED";
 const REPORTS: &str = "job-observations";
 const ISOLATED_SUFFIX: &str = ":isolated-v1";
-const SOCKET: &str = "/run/buzz-job/private/events.sock";
+const SOCKET: &str = buzz_sdk::isolation::JOB_JOURNAL_SOCKET;
 const VOLUME: &str = "job-journal";
 const REFUSED: &str = "managed job journal does not match this launch";
 
@@ -167,8 +167,8 @@ impl Journal {
                 ..Default::default()
             });
             for (container, path, read_only) in [
-                (agent, "/run/buzz-observations", false),
-                (tools, "/run/buzz-tools-observations", true),
+                (agent, buzz_sdk::isolation::OBSERVATIONS_DIR, false),
+                (tools, buzz_sdk::isolation::TOOLS_OBSERVATIONS_DIR, true),
             ] {
                 container
                     .volume_mounts

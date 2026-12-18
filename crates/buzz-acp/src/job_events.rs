@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    sync::Notify,
+    sync::{Notify, Semaphore},
     task::{spawn_blocking, JoinSet},
     time::{sleep, timeout},
 };
@@ -32,6 +32,37 @@ mod isolated;
 
 const FRAME_LIMIT: u64 = 512;
 const ACK_WINDOW: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_ACCEPTS: usize = 16;
+const MIN_DELIVERY_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_DELIVERY_BACKOFF: Duration = Duration::from_secs(30);
+
+pub(super) struct JobEventsHandle {
+    producer: Arc<Producer>,
+    tasks: JoinSet<()>,
+}
+
+impl JobEventsHandle {
+    /// Give pending outbox observations a bounded window to flush and receive
+    /// owner receipts before tearing down the harness.
+    pub(super) async fn drain(mut self, budget: Duration) {
+        self.producer.wake.notify_one();
+        let deadline = tokio::time::Instant::now() + budget;
+        while tokio::time::Instant::now() < deadline {
+            let pending = self
+                .producer
+                .outbox
+                .lock()
+                .map(|o| o.pending())
+                .unwrap_or(0);
+            if pending == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        self.tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
+    }
+}
 
 pub(super) fn launch_socket(
     config: &Config,
@@ -49,14 +80,17 @@ pub(super) fn start(
     config: &Config,
     chat_owner: Option<&str>,
     auth: Option<Tag>,
-) -> Result<Option<JoinSet<()>>> {
+) -> Result<Option<JobEventsHandle>> {
     let Some((producer, listener)) =
         Producer::from_launch(config, chat_owner, |key| env::var_os(key))?
     else {
         return Ok(None);
     };
     let mut tasks = JoinSet::new();
-    if let Some(reports) = isolated::bind(&producer)? {
+    if let Some((reports, isolated_path)) = isolated::bind(&producer)? {
+        if let Ok(mut slot) = producer.isolated_socket.lock() {
+            *slot = Some(isolated_path);
+        }
         // An isolated launch accepts only the restricted, tools-side protocol.
         drop(listener);
         tasks.spawn(
@@ -67,8 +101,8 @@ pub(super) fn start(
     } else {
         tasks.spawn(producer.clone().listen(listener));
     }
-    tasks.spawn(producer.deliver(config.relay_url.clone(), auth));
-    Ok(Some(tasks))
+    tasks.spawn(producer.clone().deliver(config.relay_url.clone(), auth));
+    Ok(Some(JobEventsHandle { producer, tasks }))
 }
 
 struct Producer {
@@ -78,6 +112,7 @@ struct Producer {
     outbox: Mutex<Outbox>,
     wake: Notify,
     socket: PathBuf,
+    isolated_socket: Mutex<Option<PathBuf>>,
     // Keep the directory locked through the last in-flight blocking write.
     _lock: File,
 }
@@ -85,6 +120,11 @@ struct Producer {
 impl Drop for Producer {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.socket);
+        if let Ok(mut slot) = self.isolated_socket.lock() {
+            if let Some(path) = slot.take() {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -160,7 +200,7 @@ impl Producer {
         for file in [&path, &path.with_extension("tmp")] {
             if let Ok(m) = file.symlink_metadata() {
                 ensure!(
-                    m.is_file() && m.nlink() == 1 && m.uid() == meta.uid(),
+                    m.is_file() && m.nlink() == 1 && m.uid() == meta.uid() && m.mode() & 0o077 == 0,
                     "unsafe job journal"
                 );
             }
@@ -170,7 +210,10 @@ impl Producer {
             ensure!(m.file_type().is_socket(), "unexpected file at job socket");
             fs::remove_file(socket)?;
         }
-        let listener = UnixListener::bind(socket)?;
+        let previous = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+        let bind_res = UnixListener::bind(socket);
+        nix::sys::stat::umask(previous);
+        let listener = bind_res?;
         fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
         Ok((
             Arc::new(Self {
@@ -180,6 +223,7 @@ impl Producer {
                 outbox: Mutex::new(outbox),
                 wake: Notify::new(),
                 socket: socket.into(),
+                isolated_socket: Mutex::new(None),
                 _lock: lock,
             }),
             listener,
@@ -263,13 +307,23 @@ impl Producer {
     }
 
     async fn listen_from(self: Arc<Self>, listener: UnixListener, tools_uid: Option<u32>) {
+        let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_ACCEPTS));
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
-                    // One bounded frame per connection. Never log client bytes.
-                    if self.accept(stream, tools_uid).await.is_err() {
-                        tracing::warn!("job observation not confirmed");
-                    }
+                    let Ok(permit) = limit.clone().try_acquire_owned() else {
+                        tracing::warn!("job observation listener saturated; dropping connection");
+                        drop(stream);
+                        continue;
+                    };
+                    let producer = self.clone();
+                    tokio::spawn(async move {
+                        // One bounded frame per connection. Never log client bytes.
+                        if producer.accept(stream, tools_uid).await.is_err() {
+                            tracing::warn!("job observation not confirmed");
+                        }
+                        drop(permit);
+                    });
                 }
                 Err(_) => sleep(Duration::from_secs(1)).await,
             }
@@ -277,6 +331,7 @@ impl Producer {
     }
 
     async fn deliver(self: Arc<Self>, url: String, auth: Option<Tag>) {
+        let mut backoff = MIN_DELIVERY_BACKOFF;
         while self.grant.check_live(Timestamp::now().as_secs()).is_ok() {
             match self
                 .journal(|p, outbox| {
@@ -289,22 +344,34 @@ impl Producer {
                 })
                 .await
             {
-                Ok(None) => self.wake.notified().await,
+                Ok(None) => {
+                    backoff = MIN_DELIVERY_BACKOFF;
+                    self.wake.notified().await;
+                }
                 Ok(Some(events)) if !events.is_empty() => {
-                    if !matches!(
+                    if matches!(
                         timeout(ACK_WINDOW, self.publish(&url, auth.as_ref(), events)).await,
                         Ok(Ok(()))
                     ) {
+                        backoff = MIN_DELIVERY_BACKOFF;
+                    } else {
                         tracing::warn!(
+                            backoff_secs = backoff.as_secs(),
                             "job delivery incomplete, retaining unacknowledged observations"
                         );
+                        tokio::select! {
+                            _ = self.wake.notified() => (),
+                            _ = sleep(backoff) => (),
+                        }
+                        backoff = (backoff * 2).min(MAX_DELIVERY_BACKOFF);
                     }
                 }
                 Ok(Some(_)) | Err(_) => {
                     tokio::select! {
                         _ = self.wake.notified() => (),
-                        _ = sleep(Duration::from_secs(1)) => (),
+                        _ = sleep(backoff) => (),
                     }
+                    backoff = (backoff * 2).min(MAX_DELIVERY_BACKOFF);
                 }
             }
         }

@@ -281,3 +281,18 @@ async fn isolated_connector_and_shell_send_no_signing_key_to_tools() {
         );
     }
 }
+
+#[tokio::test]
+async fn connect_with_retry_waits_for_delayed_bridge_bind() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("tools.sock");
+    let delayed = socket.clone();
+    let server = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let listener = UnixListener::bind(&delayed).unwrap();
+        let (_stream, _) = listener.accept().await.unwrap();
+    });
+    let stream = connect_with_retry(&socket).await.unwrap();
+    drop(stream);
+    server.await.unwrap();
+}

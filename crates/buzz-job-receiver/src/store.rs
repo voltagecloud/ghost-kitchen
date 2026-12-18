@@ -142,7 +142,10 @@ impl GrantStore {
 
 fn check_private_dir(dir: &Path) -> Result<u32, issuance::Error> {
     let meta = dir.symlink_metadata()?;
-    if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 {
+    // Kubernetes fsGroup volumes propagate the setgid bit (0o2000) onto
+    // subdirectories while keeping group/other permissions 0 (0o2700). Reject
+    // any group/other access, setuid (0o4000), or sticky (0o1000) bits.
+    if !meta.is_dir() || meta.mode() & 0o5777 != 0o700 {
         return Err(issuance::Error::Permissions);
     }
     Ok(meta.uid())
@@ -220,5 +223,33 @@ fn persist_binding_once(
             Ok(())
         }
         Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn check_private_dir_accepts_fsgroup_setgid_02700_and_rejects_group_or_world_bits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("slot");
+        fs::create_dir(&dir).unwrap();
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(check_private_dir(&dir).is_ok());
+
+        // Kubernetes fsGroup volumes propagate setgid (0o2700) on subdirs.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o2700)).unwrap();
+        assert!(check_private_dir(&dir).is_ok());
+
+        for bad in [0o750, 0o770, 0o705, 0o2750, 0o1700] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(bad)).unwrap();
+            assert!(
+                matches!(check_private_dir(&dir), Err(issuance::Error::Permissions)),
+                "mode {bad:o} should be refused"
+            );
+        }
     }
 }

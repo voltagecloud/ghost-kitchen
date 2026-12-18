@@ -16,9 +16,10 @@ use std::time::Duration;
 
 use buzz_backend_kubernetes::provider::Target;
 use buzz_backend_kubernetes::wire::Request;
+use buzz_sdk::isolation::{JOB_JOURNAL_SOCKET, PROVIDER_GID, PROVIDER_UID};
 
-const RUN_AS_UID: i64 = 10001;
-const RUN_AS_GID: i64 = 10001;
+const RUN_AS_UID: i64 = PROVIDER_UID as i64;
+const RUN_AS_GID: i64 = PROVIDER_GID as i64;
 
 fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
     let bytes = bytes.as_ref();
@@ -37,7 +38,7 @@ use k8s_openapi::api::core::v1::{
     VolumeResourceRequirements,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use kube::api::{DeleteParams, ListParams, PostParams};
+use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::{Api, Client};
 use nostr::{EventId, PublicKey, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -51,7 +52,7 @@ pub(crate) const BINDING_LABEL: &str = "buzz.voltage.cloud/job-binding";
 pub(crate) const JOURNAL_LABEL: &str = "buzz.voltage.cloud/job-journal";
 pub(crate) const EXPIRES_LABEL: &str = "buzz.voltage.cloud/job-expires-at";
 const DATA_KEY: &str = "binding.json";
-const JOURNAL_SOCKET: &str = "/run/buzz-job/private/events.sock";
+const JOURNAL_SOCKET: &str = JOB_JOURNAL_SOCKET;
 const JOURNAL_SIZE: &str = "64Mi";
 /// Grace window after grant expiry before reaping an unused journal PVC.
 const REAP_GRACE_SECS: u64 = 15 * 60;
@@ -387,12 +388,36 @@ async fn ensure_journal_pvc(
 
     let created = match api.create(&PostParams::default(), &pvc).await {
         Ok(p) => p,
-        Err(kube::Error::Api(err)) if err.code == 409 => api.get(claim).await.map_err(|_| {
-            refused(
-                "job_journal_unavailable",
-                "could not inspect job journal PVC",
-            )
-        })?,
+        Err(kube::Error::Api(err)) if err.code == 409 => {
+            let existing = api.get(claim).await.map_err(|_| {
+                refused(
+                    "job_journal_unavailable",
+                    "could not inspect job journal PVC",
+                )
+            })?;
+            // Extend EXPIRES_LABEL when re-binding an existing journal PVC so
+            // prune_expired cannot reap an active re-bound journal using the prior expiry.
+            let prior_expiry = existing
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get(EXPIRES_LABEL))
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if prior_expiry < expires_at && existing.metadata.deletion_timestamp.is_none() {
+                let patch = json!({
+                    "metadata": {
+                        "labels": {
+                            EXPIRES_LABEL: expires_at.to_string(),
+                        }
+                    }
+                });
+                let _ = api
+                    .patch(claim, &PatchParams::default(), &Patch::Merge(&patch))
+                    .await;
+            }
+            existing
+        }
         Err(_) => {
             return Err(refused(
                 "job_journal_unavailable",
@@ -578,9 +603,37 @@ async fn seed_journal_pvc(
         ..Default::default()
     };
 
+    let deadline = tokio::time::Instant::now() + SEED_TIMEOUT;
     match pods.create(&PostParams::default(), &seed_pod).await {
         Ok(_) => {}
-        Err(kube::Error::Api(err)) if err.code == 409 => {}
+        Err(kube::Error::Api(err)) if err.code == 409 => {
+            // A prior Failed or terminating seed pod would cause the loop below
+            // to immediately observe the stale Failed status and abort bind.
+            if let Ok(existing) = pods.get(&pod_name).await {
+                let phase = existing.status.as_ref().and_then(|s| s.phase.as_deref());
+                let stale = existing.metadata.deletion_timestamp.is_some()
+                    || matches!(phase, Some("Failed"));
+                if stale {
+                    let _ = pods.delete(&pod_name, &DeleteParams::default()).await;
+                    while tokio::time::Instant::now() < deadline {
+                        match pods.get(&pod_name).await {
+                            Err(kube::Error::Api(e)) if e.code == 404 => break,
+                            _ => tokio::time::sleep(SEED_POLL).await,
+                        }
+                    }
+                    match pods.create(&PostParams::default(), &seed_pod).await {
+                        Ok(_) => {}
+                        Err(kube::Error::Api(e)) if e.code == 409 => {}
+                        Err(_) => {
+                            return Err(refused(
+                                "job_journal_unavailable",
+                                "could not restart job journal seed pod",
+                            ))
+                        }
+                    }
+                }
+            }
+        }
         Err(_) => {
             return Err(refused(
                 "job_journal_unavailable",
@@ -589,7 +642,6 @@ async fn seed_journal_pvc(
         }
     }
 
-    let deadline = tokio::time::Instant::now() + SEED_TIMEOUT;
     let outcome = loop {
         match pods.get(&pod_name).await {
             Ok(p) => match p.status.and_then(|s| s.phase).as_deref() {
@@ -657,10 +709,11 @@ async fn save_binding_secret(
                     return Ok(());
                 }
                 if prev.expires_at <= now {
-                    // Prior binding expired; delete and install the new one.
-                    let _ = secrets.delete(name, &DeleteParams::default()).await;
+                    // Prior binding expired; replace atomically using its resourceVersion
+                    // so concurrent binds/launches never observe a missing Secret window.
+                    secret.metadata.resource_version = existing.metadata.resource_version;
                     secrets
-                        .create(&PostParams::default(), &secret)
+                        .replace(name, &PostParams::default(), &secret)
                         .await
                         .map_err(|_| {
                             refused(

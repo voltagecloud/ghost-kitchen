@@ -3711,7 +3711,7 @@ async fn run_harness(
     }
 
     #[cfg(unix)]
-    let _job_events = job_events::start(config, startup_owner.as_deref(), relay_auth_tag)?;
+    let job_events = job_events::start(config, startup_owner.as_deref(), relay_auth_tag)?;
 
     tracing::info!("discovered {} channel(s)", channel_info_map.len());
     let channel_ids: Vec<Uuid> = channel_info_map.keys().copied().collect();
@@ -5319,6 +5319,11 @@ async fn run_harness(
     };
 
     drain_observer_publisher(relay_observer_publisher_task, observer.as_ref()).await;
+
+    #[cfg(unix)]
+    if let Some(handle) = job_events {
+        handle.drain(Duration::from_secs(5)).await;
+    }
 
     // Graceful relay shutdown — sends WebSocket close frame and waits up to 5s
     // for the background task to finish, rather than aborting immediately (#40).
