@@ -55,8 +55,16 @@ export PGSCHEMA_PLAN_DB="$template_database"
 export PGSCHEMA_PLAN_USER="${PGSCHEMA_PLAN_USER:-$PGUSER}"
 export PGSCHEMA_PLAN_PASSWORD="${PGSCHEMA_PLAN_PASSWORD:-$PGPASSWORD}"
 
+if [[ -n "${PGSCHEMA_BIN:-}" ]]; then
+  pgschema="$PGSCHEMA_BIN"
+elif command -v pgschema >/dev/null 2>&1; then
+  pgschema="$(command -v pgschema)"
+else
+  pgschema="$workspace_root/bin/pgschema"
+fi
+
 schema_log="${TMPDIR:-/tmp}/buzz-pgschema-${run_hash}.log"
-if ! "$workspace_root/bin/pgschema" apply \
+if ! "$pgschema" apply \
   --file "$workspace_root/schema/schema.sql" \
   --auto-approve >"$schema_log" 2>&1; then
   cat "$schema_log" >&2

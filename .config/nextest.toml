@@ -12,6 +12,27 @@ slow-timeout = "60s"
 # Clone or create a unique database for each test process, then drop it on exit.
 command = { command-line = "scripts/postgres-test-wrapper.sh", relative-to = "workspace-root" }
 
+# Bundle helper binaries built under the `ci` profile into nextest archives so
+# Stage B (`integration-full.sh --archive`) can launch the relay and CLI tools
+# with zero compilation.
+[[profile.default.archive.include]]
+path = "ci/buzz-relay"
+relative-to = "target"
+depth = 0
+on-missing = "ignore"
+
+[[profile.default.archive.include]]
+path = "ci/buzz"
+relative-to = "target"
+depth = 0
+on-missing = "ignore"
+
+[[profile.default.archive.include]]
+path = "ci/git-credential-nostr"
+relative-to = "target"
+depth = 0
+on-missing = "ignore"
+
 [test-groups.relay-media]
 # These tests share a relay with eight upload permits. A single test can make
 # two concurrent uploads, so reserve capacity for both requests.
