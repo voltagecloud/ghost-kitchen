@@ -196,6 +196,7 @@ if __name__ == '__main__':
         result = subprocess.run([
             'docker', 'run', '--rm', '--network', 'none', '--cap-drop', 'ALL',
             '--security-opt', 'no-new-privileges', '--env', 'BUZZ_TEST_PACKAGED_CODEX=1',
+            '--mount', f'type=bind,src={directory / "buzz_env.py"},dst=/tmp/buzz_env.py,readonly',
             '--mount', f'type=bind,src={directory / "profile.py"},dst=/tmp/profile.py,readonly',
             '--mount', f'type=bind,src={Path(__file__).resolve()},dst=/tmp/test-codex-login.py,readonly',
             '--entrypoint', 'python3', sys.argv[1], '/tmp/test-codex-login.py',
