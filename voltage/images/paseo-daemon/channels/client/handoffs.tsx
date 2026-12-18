@@ -61,10 +61,10 @@ function WorkerButton({ client, target, theme }: {
           }
         }}
         style={({ pressed }) => [styles.action, styles.primary, {
-          backgroundColor: colors.surface2, borderColor: colors.border, opacity: pressed ? 0.65 : 1,
+          backgroundColor: colors.accent, borderColor: colors.accent, opacity: pressed ? 0.72 : 1,
         }]}>
-        <Icon name="MessageSquare" size={15} color={colors.foreground} />
-        <Text style={[styles.actionText, { color: colors.foreground }]}>Open worker chat</Text>
+        <View accessible={false}><Icon name="MessageSquare" size={15} color={colors.accentForeground} /></View>
+        <Text accessible={false} style={[styles.actionText, styles.primaryText, { color: colors.accentForeground }]}>Open worker chat</Text>
       </Pressable>
       {failed ? <Text accessibilityRole="alert" style={{ color: colors.foregroundMuted }}>
         Could not open this chat. Reconnect or update Paseo and try again.
@@ -127,7 +127,7 @@ function HandoffCard({ client, item, agentId, theme, useGoals }: PluginTimelineI
         </View>
         <View style={[styles.status, { backgroundColor: colors.surface0 }]}>
           <View accessible={false} style={[styles.dot, { backgroundColor: statusColor }]} />
-          <Text accessibilityLiveRegion="polite" style={[styles.statusText, { color: statusColor }]}>{status}</Text>
+          <Text style={[styles.statusText, { color: statusColor }]}>{status}</Text>
         </View>
       </View>
       {goal ? <LinkedGoal goal={goal} colors={colors} /> : null}
@@ -135,9 +135,11 @@ function HandoffCard({ client, item, agentId, theme, useGoals }: PluginTimelineI
       {error ? (
         <View style={[styles.notice, { backgroundColor: colors.surface0 }]}>
           <Text accessibilityLiveRegion="polite" style={[styles.noticeText, muted]}>{error}</Text>
-          <Pressable accessibilityRole="button" onPress={() => setRetry((count) => count + 1)} style={styles.action}>
+          <Pressable accessibilityRole="button" accessibilityLabel="Refresh status"
+            onPress={() => setRetry((count) => count + 1)}
+            style={({ pressed }) => [styles.action, { opacity: pressed ? 0.65 : 1 }]}>
             <View accessible={false}><Icon name="RefreshCw" size={15} color={colors.foregroundMuted} /></View>
-            <Text style={[styles.actionText, text]}>Refresh status</Text>
+            <Text accessible={false} style={[styles.actionText, text]}>Refresh status</Text>
           </Pressable>
         </View>
       ) : null}
@@ -205,9 +207,10 @@ const styles = StyleSheet.create({
   detail: { fontSize: 14, lineHeight: 20 },
   notice: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4, paddingHorizontal: 8, borderRadius: 6 },
   noticeText: { fontSize: 13, lineHeight: 18, flexShrink: 1, paddingVertical: 5 },
-  footer: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, borderTopWidth: 1, paddingTop: 8 },
-  action: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 9, borderRadius: 7 },
+  footer: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, borderTopWidth: 1, paddingTop: 8 },
+  action: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, borderRadius: 8 },
   primary: { borderWidth: 1 },
+  primaryText: { fontWeight: "600" },
   pull: { borderWidth: 1, maxWidth: "100%" },
   pullLabel: { flexShrink: 1 },
   actionText: { fontSize: 13, lineHeight: 18, fontWeight: "500" },
@@ -220,7 +223,7 @@ export function contributeHandoffs(client: PluginClientContext, useGoals = useLi
     kind: WORKER_CHAT, version: 1, schema: workerChat,
     Component: ({ item, theme }: PluginTimelineItemProps<z.infer<typeof workerChat>>) => (
       <View style={[styles.card, { borderColor: theme.colors.border }]}>
-        <Text style={[styles.title, { color: theme.colors.foreground }]}>{item.data.title}</Text>
+        <Text accessibilityRole="header" style={[styles.title, { color: theme.colors.foreground }]}>{item.data.title}</Text>
         <WorkerButton client={client} theme={theme} target={{ ...item.data, worker: true }} />
       </View>
     ),

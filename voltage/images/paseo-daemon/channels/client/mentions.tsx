@@ -38,8 +38,14 @@ function MentionSuggestions({ theme, options, onSelect }: {
         <Pressable key={option.id} accessible focusable
           accessibilityRole="button"
           accessibilityLabel={`Mention ${option.label}${option.description ? ", agent" : ""}`}
-          onPress={() => onSelect(option)} style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 8 }}>
-          <Text accessible={false} aria-hidden style={{ color: theme.colors.foreground }}>
+          onPress={() => onSelect(option)}
+          style={({ pressed }) => ({
+            minHeight: 44,
+            justifyContent: "center",
+            paddingHorizontal: 10,
+            backgroundColor: pressed ? theme.colors.surface1 : "transparent",
+          })}>
+          <Text accessible={false} aria-hidden numberOfLines={1} style={{ color: theme.colors.foreground }}>
             @{option.label}{option.description ? " · Agent" : ""}
           </Text>
         </Pressable>

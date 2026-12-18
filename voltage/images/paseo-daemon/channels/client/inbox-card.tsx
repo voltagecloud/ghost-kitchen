@@ -60,9 +60,9 @@ function excerpt(message: string) {
  * `Sam's agent Scout is waiting on a decision`. The words carry everything;
  * the color only marks the person.
  */
-function NeedsLine({ needs, colors }: { needs: NeedsYou; colors: Colors }) {
+function NeedsLine({ needs, nowSecs, colors }: { needs: NeedsYou; nowSecs: number; colors: Colors }) {
   // Every agent here waits on a decision; `stateWords` gives the words the roster uses for it.
-  const words = stateWords(needs.agents[0], Math.floor(Date.now() / 1000));
+  const words = stateWords(needs.agents[0], nowSecs);
   return (
     <Text testID="buzz-inbox-needs-you-line" numberOfLines={2} style={[styles.meta, { color: colors.foreground }]}>
       {needs.agents.map((agent, index) => (
@@ -82,8 +82,8 @@ function NeedsLine({ needs, colors }: { needs: NeedsYou; colors: Colors }) {
  * inbox: the thread's text, who waits, and **Open thread**. It leaves the
  * inbox once those agents report another state, so it has no Mark read.
  */
-export function NeedsYouCard({ needs, channel, colors, busy, onOpen }: {
-  needs: NeedsYou; channel: string; colors: Colors; busy: boolean; onOpen(): void;
+export function NeedsYouCard({ needs, channel, nowSecs = Math.floor(Date.now() / 1000), colors, busy, onOpen }: {
+  needs: NeedsYou; channel: string; nowSecs?: number; colors: Colors; busy: boolean; onOpen(): void;
 }) {
   const heading = excerpt(needs.thread.rootPreview || needs.thread.lastPreview || "") || "Channel thread";
   const rowLabel = `${Array.from(heading).slice(0, 85).join("")} in ${channel}`;
@@ -94,7 +94,7 @@ export function NeedsYouCard({ needs, channel, colors, busy, onOpen }: {
       <View style={styles.top}>
         <View style={styles.identity}>
           <Text accessibilityRole="header" numberOfLines={2} style={[styles.title, { color: colors.foreground }]}>{heading}</Text>
-          <NeedsLine needs={needs} colors={colors} />
+          <NeedsLine needs={needs} nowSecs={nowSecs} colors={colors} />
         </View>
         <View style={styles.status}>
           <Text accessibilityLabel={fullTimestamp.format(date)} style={[styles.meta, { color: colors.foregroundMuted }]}>{timestamp}</Text>
@@ -107,16 +107,16 @@ export function NeedsYouCard({ needs, channel, colors, busy, onOpen }: {
       <View style={[styles.actions, { borderTopColor: colors.border }]}>
         <Pressable accessibilityRole="button" accessibilityLabel={`Open thread: ${rowLabel}`}
           accessibilityState={{ disabled: busy }} disabled={busy} onPress={onOpen}
-          style={({ pressed }) => [styles.action, { backgroundColor: colors.surface0, borderColor: colors.border, borderWidth: 1, opacity: busy || pressed ? 0.55 : 1 }]}>
-          <View accessible={false}><Icon name="MessageSquare" size={15} color={colors.foreground} /></View>
-          <Text accessible={false} style={[styles.actionText, { color: colors.foreground }]}>Open thread</Text>
+          style={({ pressed }) => [styles.action, { backgroundColor: colors.accent, borderColor: colors.accent, borderWidth: 1, opacity: busy || pressed ? 0.65 : 1 }]}>
+          <View accessible={false}><Icon name="MessageSquare" size={15} color={colors.accentForeground} /></View>
+          <Text accessible={false} style={[styles.actionText, styles.primaryText, { color: colors.accentForeground }]}>Open thread</Text>
         </Pressable>
       </View>
     </View>
   );
 }
 
-export function InboxCard({ item, channel, thread, people, needs = null, readOnly = false, colors, busy, onAction }: {
+export function InboxCard({ item, channel, thread, people, needs = null, readOnly = false, nowSecs = Math.floor(Date.now() / 1000), colors, busy, onAction }: {
   item: InboxItem;
   channel: string;
   thread?: ThreadSummary;
@@ -125,6 +125,7 @@ export function InboxCard({ item, channel, thread, people, needs = null, readOnl
   needs?: NeedsYou | null;
   /** The viewer's role cannot post here: no Reply, and the reason in words. */
   readOnly?: boolean;
+  nowSecs?: number;
   colors: Colors;
   busy: boolean;
   onAction(action: InboxAction): void;
@@ -151,26 +152,32 @@ export function InboxCard({ item, channel, thread, people, needs = null, readOnl
     .filter((reply) => reply.id !== shownId && reply.id !== item.latest_event_id)
     .map((reply) => ({ id: reply.id, at: reply.at, sender: people.get(reply.author.pubkey), text: excerpt(reply.preview) }))]
     .filter((reply) => reply.text).sort((a, b) => b.at - a.at || b.id.localeCompare(a.id)).slice(0, 3);
-  const renderAction = ({ id, label, icon }: typeof actions[number]) => (
-    <Pressable key={id} accessibilityRole="button" accessibilityLabel={`${label}: ${rowLabel}`}
-      accessibilityState={{ disabled: busy }} disabled={busy}
-      onPress={() => onAction(id)} style={({ pressed }) => [
-        styles.action,
-        id === "open" && { backgroundColor: colors.surface0, borderColor: colors.border, borderWidth: 1 },
-        { opacity: busy || pressed ? 0.55 : 1 },
-      ]}>
-      <View accessible={false}>
-        <Icon name={icon} size={15} color={id === "open" ? colors.foreground : colors.foregroundMuted} />
-      </View>
-      <Text accessible={false} style={[styles.actionText, { color: colors.foreground }]}>{label}</Text>
-    </Pressable>
-  );
+  const urgent = Boolean(attention || needs);
+  const renderAction = ({ id, label, icon }: typeof actions[number]) => {
+    const primary = id === "open" && urgent;
+    return (
+      <Pressable key={id} accessibilityRole="button" accessibilityLabel={`${label}: ${rowLabel}`}
+        accessibilityState={{ disabled: busy }} disabled={busy}
+        onPress={() => onAction(id)} style={({ pressed }) => [
+          styles.action,
+          primary
+            ? { backgroundColor: colors.accent, borderColor: colors.accent, borderWidth: 1 }
+            : id === "open" && { backgroundColor: colors.surface0, borderColor: colors.border, borderWidth: 1 },
+          { opacity: busy || pressed ? 0.65 : 1 },
+        ]}>
+        <View accessible={false}>
+          <Icon name={icon} size={15} color={primary ? colors.accentForeground : id === "open" ? colors.foreground : colors.foregroundMuted} />
+        </View>
+        <Text accessible={false} style={[styles.actionText, primary && styles.primaryText, { color: primary ? colors.accentForeground : colors.foreground }]}>{label}</Text>
+      </Pressable>
+    );
+  };
 
   return (
     <View testID="buzz-inbox-card" style={[
       styles.card,
       { backgroundColor: colors.surface1, borderColor: colors.border },
-      (attention || needs) && { borderLeftColor: colors.accent },
+      urgent && { borderLeftColor: colors.accent },
     ]}>
       <View style={styles.top}>
         <View style={styles.identity}>
@@ -178,7 +185,7 @@ export function InboxCard({ item, channel, thread, people, needs = null, readOnl
           <Text numberOfLines={1} style={[styles.meta, { color: colors.foregroundMuted }]}>
             {attribution}
           </Text>
-          {needs ? <NeedsLine needs={needs} colors={colors} /> : null}
+          {needs ? <NeedsLine needs={needs} nowSecs={nowSecs} colors={colors} /> : null}
         </View>
         <View style={styles.status}>
           {timestamp ? (
@@ -239,11 +246,12 @@ const styles = StyleSheet.create({
   unread: { flexDirection: "row", alignItems: "center", gap: 5 },
   dot: { width: 6, height: 6, borderRadius: 3 },
   preview: { fontSize: 14, lineHeight: 20 },
-  actions: { flexDirection: "row", flexWrap: "wrap", gap: 4, paddingTop: 4, borderTopWidth: 1 },
-  action: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 9, borderRadius: 7 },
+  actions: { flexDirection: "row", flexWrap: "wrap", gap: 8, paddingTop: 6, borderTopWidth: 1 },
+  action: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, borderRadius: 8 },
   actionText: { fontSize: 13, lineHeight: 18, fontWeight: "500" },
+  primaryText: { fontWeight: "600" },
   details: { gap: 8, paddingTop: 4 },
   reply: { paddingLeft: 10, borderLeftWidth: 2, gap: 2 },
   replyAuthor: { fontSize: 12, lineHeight: 16, fontWeight: "600" },
-  detailActions: { flexDirection: "row", flexWrap: "wrap", gap: 4 },
+  detailActions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
 });

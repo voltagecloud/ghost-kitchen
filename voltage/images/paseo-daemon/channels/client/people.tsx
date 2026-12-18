@@ -4,7 +4,7 @@
 // yourself or to ownership, and the panel shows each reason it reports.
 import type { PluginClientContext, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
-import { ScrollView, SettingsCard, SettingsRow, SettingsSelect } from "@getpaseo/plugin/client/ui";
+import { ScrollView, SettingsAction, SettingsCard, SettingsRow, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { View } from "react-native";
 import type { z } from "zod";
@@ -68,7 +68,15 @@ export function peoplePanel(useActivity: () => ActivitySnapshot | null, useInbox
 
     if (!channel) return <SettingsCard><SettingsRow label="People" hint="This workspace is not bound to a Ghost Kitchen channel." /></SettingsCard>;
     if (!view) {
-      return <SettingsCard><SettingsRow label="People" hint={error ? "" : "Loading…"} error={error || undefined} /></SettingsCard>;
+      return (
+        <SettingsCard>
+          <SettingsRow label="People" hint={error ? "" : "Loading…"} error={error || undefined} />
+          {error ? (
+            <SettingsAction label="Reload the people in this channel." actionLabel="Retry" disabled={busy}
+              onPress={() => { setError(""); void load(); }} />
+          ) : null}
+        </SettingsCard>
+      );
     }
     const roles = view.canGuest ? ROLES : ROLES.filter((role: string) => role !== "guest");
     const note = (pubkey: string) => {

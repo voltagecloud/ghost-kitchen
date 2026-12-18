@@ -13,13 +13,22 @@ export function SetupProgress({ step, theme }: Pick<PluginSurfaceProps, "theme">
   step: 1 | 2 | 3 | 4 | 5;
 }) {
   const { foreground, foregroundMuted, accent, border } = theme.colors;
+  const nextStep = step !== 5 ? steps[step] : null;
   return (
     <View style={{ gap: 8, paddingHorizontal: 4, paddingVertical: 8 }}>
-      <Text style={{ color: foregroundMuted, fontSize: theme.fontSize?.sm ?? 13 }}>Step {step} of {steps.length}</Text>
+      <Text style={{ color: foregroundMuted, fontSize: theme.fontSize?.sm ?? 13 }}>
+        Step {step} of {steps.length}{nextStep ? ` · Next: ${nextStep}` : " · Final step"}
+      </Text>
       <Text accessibilityRole="header" style={{ color: foreground, fontSize: theme.fontSize?.xl ?? 21, fontWeight: "600" }}>
         {steps[step - 1]}
       </Text>
-      <View aria-hidden style={{ flexDirection: "row", gap: 5 }}>
+      <View
+        accessible
+        accessibilityRole="progressbar"
+        accessibilityLabel={`Setup progress: step ${step} of ${steps.length}, ${steps[step - 1]}`}
+        accessibilityValue={{ min: 1, max: steps.length, now: step }}
+        style={{ flexDirection: "row", gap: 5 }}
+      >
         {steps.map((label, index) => (
           <View key={label} style={{ flex: 1, height: 4, borderRadius: 2, backgroundColor: index < step ? accent : border }} />
         ))}

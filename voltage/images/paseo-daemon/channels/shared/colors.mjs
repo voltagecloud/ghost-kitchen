@@ -6,21 +6,22 @@
 
 /**
  * Index, hue, and one shade per theme. Every shade has at least 4.5:1
- * contrast against its background: white for light, `#18181b` for dark.
+ * contrast against both primary and elevated card surfaces: `#ffffff` and
+ * `#f4f4f5` for light, `#18181b` and `#27272a` for dark.
  */
 export const PALETTE = Object.freeze([
-  { hue: 0, light: "#e12d2d", dark: "#e54848" },
-  { hue: 25, light: "#b75b1a", dark: "#cd671d" },
-  { hue: 45, light: "#8f7014", dark: "#b38c19" },
-  { hue: 90, light: "#4a8112", dark: "#66b319" },
-  { hue: 140, light: "#138639", dark: "#19b34d" },
-  { hue: 170, light: "#12816f", dark: "#19b399" },
-  { hue: 195, light: "#177ea1", dark: "#198cb3" },
-  { hue: 215, light: "#2472e0", dark: "#3b81e3" },
-  { hue: 245, light: "#594ce6", dark: "#7a70eb" },
-  { hue: 275, light: "#a448e5", dark: "#ac5ae7" },
-  { hue: 300, light: "#cd1dcd", dark: "#df20df" },
-  { hue: 330, light: "#df2080", dark: "#e43f91" },
+  { hue: 0, light: "#d51e1e", dark: "#e96868" },
+  { hue: 25, light: "#ab5518", dark: "#e07325" },
+  { hue: 45, light: "#866913", dark: "#c99e1c" },
+  { hue: 90, light: "#467a11", dark: "#73c91c" },
+  { hue: 140, light: "#127e36", dark: "#1cc956" },
+  { hue: 170, light: "#117b69", dark: "#1cc9ac" },
+  { hue: 195, light: "#157696", dark: "#1c9ec9" },
+  { hue: 215, light: "#1e69d3", dark: "#5592e7" },
+  { hue: 245, light: "#4b3ee0", dark: "#8c84ee" },
+  { hue: 275, light: "#932cdd", dark: "#b872ea" },
+  { hue: 300, light: "#bd1bbd", dark: "#e650e6" },
+  { hue: 330, light: "#cd1d75", dark: "#e95fa4" },
 ]);
 
 const K = new Uint32Array([
@@ -83,10 +84,15 @@ export function colorIndex(pubkey) {
 
 /** Whether a theme is dark, from its foreground: light text means a dark background. */
 export function isDarkTheme(colors) {
-  const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(colors?.foreground ?? "");
-  if (!match) return false;
-  const [r, g, b] = match.slice(1).map((part) => Number.parseInt(part, 16) / 255);
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5;
+  const raw = (colors?.foreground ?? "").trim();
+  const long = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(raw);
+  const short = !long ? /^#([0-9a-f])([0-9a-f])([0-9a-f])$/i.exec(raw) : null;
+  const parts = long ? long.slice(1) : short ? short.slice(1).map((c) => c + c) : null;
+  if (!parts) return false;
+  const [r, g, b] = parts
+    .map((part) => Number.parseInt(part, 16) / 255)
+    .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.25;
 }
 
 /** The person's shade for this theme, or `fallback` for a key that is not a public key. */

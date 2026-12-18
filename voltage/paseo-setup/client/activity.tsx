@@ -31,10 +31,29 @@ export function contributeActivity(client: PluginClientContext) {
     const unverified = subscription.status !== "live" || !current || clock - current.at > 5000;
     const rows = current?.data.workItem.stations.flatMap(station => station.agents) ?? [];
     return <ScrollView style={{ flex: 1, padding: 12 }}>
-      <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontWeight: "600" }}>Agents in this thread</Text>
-      <Pressable accessibilityRole="button" accessibilityLabel={state.compact ? "Show activity headlines" : "Hide activity headlines"} onPress={() => setState({ compact: !state.compact })}>
-        <Text style={{ color: theme.colors.foregroundMuted }}>{state.compact ? "Show headlines" : "Hide headlines"}</Text>
-      </Pressable>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 4 }}>
+        <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "600" }}>Agents in this thread</Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: !state.compact }}
+          accessibilityLabel={state.compact ? "Show activity headlines" : "Hide activity headlines"}
+          onPress={() => setState({ compact: !state.compact })}
+          style={({ pressed }) => ({
+            minHeight: 44,
+            minWidth: 44,
+            justifyContent: "center",
+            paddingHorizontal: 10,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            opacity: pressed ? 0.72 : 1,
+          })}
+        >
+          <Text accessible={false} style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+            {state.compact ? "Show headlines" : "Hide headlines"}
+          </Text>
+        </Pressable>
+      </View>
       {unverified ? <Text accessibilityRole="alert" style={{ color: theme.colors.foregroundMuted }}>Activity unknown — subscription lost or freshness unverified.{subscription.status === "error" ? ` ${subscription.error.message}` : ""}</Text> : null}
       {current?.data.notice ? <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted }}>{current.data.notice}</Text> : null}
       {!rows.length ? <Text style={{ color: theme.colors.foregroundMuted }}>{unverified ? "Waiting for the thread’s agent roster…" : "No agent participants discovered in this thread."}</Text> : null}
@@ -45,7 +64,9 @@ export function contributeActivity(client: PluginClientContext) {
         const label = LABELS[status] ?? "Unknown";
         // Where the state comes from: the daemon's own telemetry, or a public owner's summary and its age.
         const source = unverified ? "" : row.source === "live" ? " · live" : row.source === "summary" && row.at ? ` · summary · ${ago(row.at)}` : "";
-        return <Pressable key={row.pubkey} accessibilityRole="button" accessibilityLabel={`${row.name}: ${label}${source}. ${reason}. Open thread`} onPress={() => client.workspaceLayout(workspaceId).open({ panelId: "paseo/agent", params: { agentId: params.agentId } })} style={{ paddingVertical: 12, borderBottomWidth: 1, borderColor: theme.colors.border }}>
+        return <Pressable key={row.pubkey} accessibilityRole="button" accessibilityLabel={`${row.name}: ${label}${source}. ${reason}. Open thread`}
+          onPress={() => client.workspaceLayout(workspaceId).open({ panelId: "paseo/agent", params: { agentId: params.agentId } })}
+          style={({ pressed }) => ({ minHeight: 44, justifyContent: "center", paddingVertical: 12, borderBottomWidth: 1, borderColor: theme.colors.border, opacity: pressed ? 0.72 : 1 })}>
           <View style={{ flexDirection: "row", gap: 8 }}><Text style={{ color }}>{status === "unknown" ? "◇" : status === "stopped" ? "○" : "●"}</Text><Text style={{ color: theme.colors.foreground }}>{row.name} · {label}{source}</Text></View>
           {reason ? <Text style={{ color: status === "needs-you" ? color : theme.colors.foregroundMuted }}>{reason}</Text> : null}
           {!state.compact && row.headline && status !== "unknown" ? <Text style={{ color: theme.colors.foregroundMuted }}>{row.headline}</Text> : null}

@@ -186,13 +186,33 @@ function PaseoToken({ account, name, provider, hosted, revision, targetRevision,
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
         <TextInput accessibilityLabel={label} value={draft} secureTextEntry editable={!locked}
           placeholder={`${tokenPrefixes[provider]}…`} placeholderTextColor={theme?.colors.foregroundMuted} autoCapitalize="none" autoCorrect={false}
-          style={[textStyle, { flexGrow: 1, flexShrink: 1, flexBasis: 240, minWidth: 0, maxWidth: "100%", minHeight: 34,
-            borderWidth: 1, borderRadius: 6, borderColor, backgroundColor: theme?.colors.surface2, paddingHorizontal: 10, paddingVertical: 6 }]}
+          style={[textStyle, { flexGrow: 1, flexShrink: 1, flexBasis: 240, minWidth: 0, maxWidth: "100%", minHeight: 44,
+            borderWidth: 1, borderRadius: 8, borderColor, backgroundColor: theme?.colors.surface2, paddingHorizontal: 12, paddingVertical: 8 }]}
           onChangeText={setDraft} onSubmitEditing={save} />
         <Pressable accessibilityRole="button" accessibilityLabel={action} accessibilityState={{ disabled: unavailable }}
-          disabled={unavailable} onPress={save} style={{ maxWidth: "100%", borderWidth: 1, borderColor, borderRadius: 16,
-            paddingHorizontal: 16, paddingVertical: 7, opacity: unavailable ? 0.5 : 1 }}>
-          <Text style={textStyle} numberOfLines={1} ellipsizeMode="middle">{action}</Text>
+          disabled={unavailable} onPress={save}
+          style={({ pressed }) => ({
+            maxWidth: "100%",
+            minHeight: 44,
+            minWidth: 44,
+            justifyContent: "center",
+            alignItems: "center",
+            borderWidth: 1,
+            borderColor: unavailable ? borderColor : (theme?.colors.accent ?? borderColor),
+            backgroundColor: unavailable ? "transparent" : theme?.colors.accent,
+            borderRadius: 10,
+            paddingHorizontal: 16,
+            paddingVertical: 8,
+            opacity: unavailable ? 0.5 : pressed ? 0.72 : 1,
+          })}>
+          <Text
+            accessible={false}
+            style={{ color: unavailable ? theme?.colors.foreground : (theme?.colors.accentForeground ?? theme?.colors.foreground), fontWeight: "600" }}
+            numberOfLines={1}
+            ellipsizeMode="middle"
+          >
+            {action}
+          </Text>
         </Pressable>
       </View>
       {parsed && !parsed.success && <Text accessibilityRole="alert" style={{ color: theme?.colors.statusDanger }}>{parsed.error.issues[0]?.message}</Text>}

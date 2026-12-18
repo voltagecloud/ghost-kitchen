@@ -228,9 +228,9 @@ export function contributeInbox(client: PluginClientContext, useActivity: () => 
           )
         ) : null}
         {!decisions && (current || items.length) ? (
-          <View style={styles.filters}>
+          <View accessibilityRole="tablist" style={styles.filters}>
             {([ ["all", "All", items.length], ["unread", "Unread", unread.length] ] as const).map(([id, label, count]) => (
-              <Pressable key={id} accessibilityRole="button" accessibilityLabel={`${label}, ${count} ${count === 1 ? "thread" : "threads"}`}
+              <Pressable key={id} accessibilityRole="tab" accessibilityLabel={`${label}, ${count} ${count === 1 ? "thread" : "threads"}`}
                 accessibilityState={{ selected: filter === id }} onPress={() => setFilter(id)}
                 style={({ pressed }) => [styles.filter, { borderColor: filter === id ? colors.accent : colors.border,
                   backgroundColor: filter === id ? colors.surface2 : colors.surface1, opacity: pressed ? 0.65 : 1 }]}>
@@ -262,9 +262,9 @@ export function contributeInbox(client: PluginClientContext, useActivity: () => 
                 {startsChannel ? <Text accessibilityRole="header" style={[styles.channel, muted]}>{channel}</Text> : null}
                 {item ? (
                   <InboxCard item={item} channel={channel} thread={threads.get(`${entry.channel}:${entry.root}`) ?? needs?.thread}
-                    people={people} needs={needs} readOnly={readOnly.has(entry.channel)} colors={colors} busy={busy.has(key)} onAction={(action) => { void act(entry, action); }} />
+                    people={people} needs={needs} readOnly={readOnly.has(entry.channel)} nowSecs={nowSecs} colors={colors} busy={busy.has(key)} onAction={(action) => { void act(entry, action); }} />
                 ) : needs ? (
-                  <NeedsYouCard needs={needs} channel={channel} colors={colors} busy={busy.has(key)}
+                  <NeedsYouCard needs={needs} channel={channel} nowSecs={nowSecs} colors={colors} busy={busy.has(key)}
                     onOpen={() => { void act(entry, "open"); }} />
                 ) : null}
               </View>

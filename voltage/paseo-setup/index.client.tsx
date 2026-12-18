@@ -16,7 +16,7 @@ export default function contribute(client: PluginClientContext) {
   const stopAccounts = client.addSettingsScreen({
     id: "work-accounts",
     title: "Work accounts",
-    icon: "Settings",
+    icon: "Users",
     Component: WorkAccounts,
   });
   return () => { stopActivity(); stopWorkspaceRequests(); stopSettings(); stopAccounts(); };
