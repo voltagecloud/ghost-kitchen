@@ -69,12 +69,12 @@ export function createLinkedDecisions({ owner, read, granted, notifications, sta
     const listed = [...new Set([...named.map((d) => d.route), ...state.open.map((e) => e.route)])].slice(0, MAX_ROUTES);
     let changed = unsaved;
     if (listed.length) await prepare();
-    for (const route of listed) {
-      // Stop early but still save what this pass already sent.
-      if (closed) break;
+    const sending = new Set();
+    const visit = async (route) => {
       let parentId, channel, root;
-      try { [parentId, channel, root] = JSON.parse(route); } catch { continue; }
+      try { [parentId, channel, root] = JSON.parse(route); } catch { return; }
       const result = await read({ parentId, channel, root, generation: 0 }, paseo, abort.signal).catch(() => null);
+      if (closed) return;
       const current = new Map();
       for (const b of result?.bindings ?? []) {
         const s = result.snapshots.find((x) => x.handoffId === b.handoffId);
@@ -100,12 +100,24 @@ export function createLinkedDecisions({ owner, read, granted, notifications, sta
           }
           continue;
         }
+        // A grant may move the same decision between routes during this pass.
+        if (closed || sending.has(entry.key)) continue;
+        sending.add(entry.key);
         if (!await send(entry)) continue;
         state.sent = [...state.sent, entry.key].slice(-MAX_SENT);
         state.open.push({ key: entry.key, route, childId: entry.childId });
         changed = true;
       }
-    }
+    };
+    // Bound concurrent CLI checks while letting ready routes deliver immediately.
+    const routes = listed.values();
+    const worker = async () => {
+      for (const route of routes) {
+        if (closed) break;
+        await visit(route);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, listed.length) }, worker));
     if (!changed) return;
     // A failed save keeps the sent keys in memory and retries on the next pass.
     unsaved = true;

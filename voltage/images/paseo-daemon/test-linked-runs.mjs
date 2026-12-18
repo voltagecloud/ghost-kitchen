@@ -35,6 +35,7 @@ function fixture(logbook = origin, viewer = owner) {
     request: async (url, options) => {
       f.calls.push([url, options.method, options.redirect]);
       f.during?.(options.signal);
+      if (f.forbidden) return new Response("PRIVATE", { status: 403 });
       return Response.json({ run, transitions: ["PRIVATE"] });
     },
   });
@@ -289,3 +290,31 @@ test("two personal daemons reconstruct one shared goal with private decisions af
     for (const row of common) assert.deepEqual(row, common[0]);
   }
 });
+
+test("a native 403 clears the row and recovery requires fresh authorization", async () => {
+  const f = fixture();
+  const allowed = await f.read(input);
+  f.forbidden = true;
+  const denied = await f.read(input);
+  assert.deepEqual(denied.bindings, []);
+  assert.deepEqual(denied.snapshots, []);
+  f.forbidden = false;
+  f.revoked = true;
+  assert.equal(await f.read(input), null);
+  assert.equal(f.calls.length, 2);
+  f.revoked = false;
+  assert.deepEqual(await f.read(input), allowed);
+});
+
+for (const field of ["childId", "runId", "handoffId"]) {
+  test("unrelated duplicate " + field + " does not hide an unambiguous thread", async () => {
+    const f = fixture();
+    const other = { ...f.link, root: "d".repeat(64), childId: "other", handoffId: "e".repeat(64),
+      runId: "33333333-3333-4333-8333-333333333333" };
+    f.grant.links.push(other, { ...other, root: "f".repeat(64) });
+    assert.equal((await f.read(input)).bindings.length, 1);
+    other[field] = f.link[field];
+    assert.equal(await f.read(input), null);
+    assert.equal(f.calls.length, 1);
+  });
+}

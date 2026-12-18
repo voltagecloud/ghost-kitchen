@@ -53,7 +53,9 @@ export function createLinkedRuns({ owner, feed, speakers, cli, env = process.env
       const links = grant.links.filter((l) => l.parentId === parentId && l.channel === channel && l.root === root);
       if (!links.length || links.length > 8) return null;
       for (const field of ["handoffId", "runId", "childId"]) {
-        if (new Set(grant.links.map((l) => l[field])).size !== grant.links.length) return null;
+        // Check selected identities against the entire grant. Conflicts solely
+        // between other routes cannot make this route ambiguous.
+        if (links.some((link) => grant.links.filter((l) => l[field] === link[field]).length !== 1)) return null;
       }
       const authorized = async () => {
         if (signal?.aborted) return false;

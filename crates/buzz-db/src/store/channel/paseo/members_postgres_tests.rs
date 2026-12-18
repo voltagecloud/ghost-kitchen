@@ -1270,3 +1270,33 @@ async fn linked_read_requires_both_posting_roles_and_a_live_grant_on_this_channe
         .await;
     refused(check(other).await, "unavailable");
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn linked_read_rechecks_expiry_revocation_and_renewal() {
+    let f = Fixture::new(all()).await;
+    let channel = f.workspace().await;
+    let gateway = f.gateway.public_key();
+    let check = || {
+        f.db.authorize_linked_read(f.community, f.owner.public_key(), gateway, channel)
+    };
+    check().await.unwrap();
+    // Each signed replacement is newer than the previous head. No wall-clock sleeps.
+    for (offset, active) in [(20, false), (19, true), (18, false), (17, true)] {
+        let at = f.time - offset;
+        let builder = match offset {
+            20 => Delegation::grant_with(gateway, f.time - 1, at, all()),
+            18 => Delegation::revoke(gateway, at),
+            _ => Delegation::grant_with(gateway, at + 600, at, all()),
+        };
+        let event = builder.unwrap().sign_with_keys(&f.owner).unwrap();
+        f.db.replace_parameterized_event(f.community, &event, &gateway.to_hex(), None)
+            .await
+            .unwrap();
+        if active {
+            check().await.unwrap();
+        } else {
+            refused(check().await, "no active delegation");
+        }
+    }
+}

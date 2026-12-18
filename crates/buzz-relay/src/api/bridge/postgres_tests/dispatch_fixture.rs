@@ -63,10 +63,16 @@ mod external_infra_dispatch {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires loopback network, disposable PostgreSQL, Redis, Buzz CLI and OrderUp test binary"]
     async fn paired_order_up() {
-        super::exercise().await;
+        super::exercise(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires disposable PostgreSQL and Redis"]
+    async fn linked_read_and_signed_reservations() {
+        super::exercise(false).await;
     }
 }
-async fn exercise() {
+async fn exercise(paired: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = listener.local_addr().unwrap().to_string();
     let mut state = bridge_handler_test_state().await.unwrap();
@@ -263,6 +269,34 @@ async fn exercise() {
     .await
     .unwrap();
     assert_eq!(marks, 0);
+    if !paired {
+        for (i, (owner, gateway, scope, _, _, _)) in pairs.iter().enumerate() {
+            let path = "/paseo/linked-read";
+            for (key, expected) in [(gateway, 200), (&pairs[1 - i].1, 403)] {
+                let request = Uuid::new_v4();
+                let bytes = serde_json::to_vec(&json!({
+                    "owner":owner.public_key(),"channel":scope.channel,"request":request
+                }))
+                .unwrap();
+                let headers =
+                    make_nip98_headers(key, &format!("http://{host}{path}"), "POST", &bytes);
+                let (status, _, data) =
+                    oneshot_request_full(state.clone(), "POST", path, &host, headers, &bytes).await;
+                assert_eq!(status.as_u16(), expected);
+                if expected == 200 {
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&data).unwrap(),
+                        json!({
+                            "owner":owner.public_key(),"gateway":gateway.public_key(),
+                            "channel":scope.channel,"request":request,"allowed":true
+                        })
+                    );
+                } else {
+                    assert!(data.is_empty());
+                }
+            }
+        }
+    }
     let router = crate::router::build_router(state.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     if let Ok(binary) = std::env::var("TEST_DISPATCH_CLIENT") {
@@ -291,6 +325,9 @@ async fn exercise() {
         let mut mismatch = check.clone();
         mismatch["scope"]["destination"] = json!(other.2.destination);
         post(&state, &host, gateway, mismatch, 403).await;
+        if !paired {
+            continue;
+        }
         let home = tempfile::tempdir().unwrap();
         let mut child = tokio::process::Command::new(std::env::var("ORDER_UP_TEST_BIN").unwrap());
         child
@@ -355,6 +392,6 @@ async fn exercise() {
     .fetch_one(state.db.pool())
     .await
     .unwrap();
-    assert_eq!(marks, 8);
+    assert_eq!(marks, if paired { 8 } else { 2 });
     server.abort();
 }

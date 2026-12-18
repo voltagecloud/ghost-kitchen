@@ -230,3 +230,28 @@ test("concurrent ticks share one pass", async (t) => {
   await Promise.all([n.tick(), n.tick(), n.tick()]);
   assert.equal(w.sent.length, 1);
 });
+
+test("a pending failed read does not hold another thread's decision", async (t) => {
+  const w = await setup(t);
+  const slow = w.link(1, { root: "f".repeat(64) });
+  w.grant.links.push(slow, w.link(2));
+  const pending = Promise.withResolvers();
+  const delivered = Promise.withResolvers();
+  const n = w.make({ notifications: { send: async (notice) => {
+    w.sent.push(notice);
+    delivered.resolve();
+    return { status: "sent" };
+  } }, read: async (route, ...args) =>
+    route.root === slow.root ? pending.promise : w.read(route, ...args) });
+  const running = pass(n);
+  try {
+    await Promise.race([delivered.promise, new Promise((resolve) => setTimeout(resolve, 2000).unref())]);
+    assert.equal(w.sent.length, 1);
+  } finally {
+    pending.resolve(null);
+    await running;
+    await n.close();
+  }
+  assert.equal(w.sent.length, 1);
+  assert.ok(n.covers("child-2"));
+});

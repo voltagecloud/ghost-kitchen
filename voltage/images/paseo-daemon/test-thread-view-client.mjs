@@ -492,7 +492,7 @@ function meetingThread(now, extra = {}) {
 }
 
 /** The pill of `agentId`'s tab, its popover once opened, and setters for the snapshot and inbox. */
-async function pillOf(t, { useRead, registered = false, rpc = async () => ({ accepted: true }), viewer = owner, canPost = true, names = ["Tyr"], role = () => "member", members, inbox = null, agentId = "session" } = {}) {
+async function pillOf(t, { compact = true, useRead, registered = false, rpc = async () => ({ accepted: true }), viewer = owner, canPost = true, names = ["Tyr"], role = () => "member", members, inbox = null, agentId = "session" } = {}) {
   const calls = [];
   const { pills, client, renderers } = contributed({
     pill: true,
@@ -520,7 +520,7 @@ async function pillOf(t, { useRead, registered = false, rpc = async () => ({ acc
   t.after(cleanup);
   const { Component } = pills.get("buzz-thread");
   let Popover = null, closed = 0;
-  const host = { theme: { colors: dark }, host: { id: "h", label: "h" }, layout: { compact: true, platform: "web" }, workspaceId: "w", agentId };
+  const host = { theme: { colors: dark }, host: { id: "h", label: "h" }, layout: { compact, platform: compact ? "ios" : "web" }, workspaceId: "w", agentId };
   const props = { ...host, openScreen: () => {}, openPopover: (Content) => { Popover = Content; } };
   let pill, popover = null;
   await act(async () => { pill = create(React.createElement(Component, props)); });
@@ -1085,7 +1085,7 @@ test("the goal card is legible to screen readers with one stop for its summary a
     /^Linked run\. g\. Status: Done\. Step: merged\. Outcome: Released$/);
 });
 
-test("registered handoff cards and pill share retry, revocation and late-read handling across tab changes", async (t) => {
+for (const compact of [true, false]) test((compact ? "phone: " : "desktop: ") + "registered handoff cards and pill share retry, revocation and late-read handling across tab changes", async (t) => {
   const now = clock(t, ["setTimeout"]);
   const read = projection();
   read.bindings.reverse(); // Fixture order is opposite the cards.
@@ -1103,10 +1103,10 @@ test("registered handoff cards and pill share retry, revocation and late-read ha
   }, (url) => opened.push(url));
   let resolveRole;
   const pending = new Promise((resolve) => { resolveRole = resolve; });
-  const pill = await pillOf(t, { viewer: read.viewer, agentId: read.parentId, role: () => pending, useRead });
+  const pill = await pillOf(t, { compact, viewer: read.viewer, agentId: read.parentId, role: () => pending, useRead });
   await pill.set({ ...meetingThread(now), root: read.root }, now * 1000);
   const { Component } = pill.renderers.get("buzz-handoff");
-  const card = (item, agentId = read.parentId) => React.createElement(Component, { item, agentId, theme: { colors: light } });
+  const card = (item, agentId = read.parentId) => React.createElement(Component, { item, layout: { compact, platform: compact ? "ios" : "web" }, agentId, theme: { colors: light } });
   let views;
   await act(async () => { views = joinCase.cards.map((item) => create(card(item))); });
   t.after(() => {
@@ -1561,7 +1561,7 @@ test("reconnect cannot change state at equal revision or reopen a terminal attem
   assert.equal(accept("running", 5, 2), 1);
 });
 
-test("a peer's local handoff card and roster agree across reconnect and completion", async (t) => {
+for (const compact of [true, false]) test((compact ? "phone: " : "desktop: ") + "a peer's local handoff card and roster agree across reconnect and completion", async (t) => {
   const now = clock(t, ["setTimeout"]);
   const read = projection();
   const parentId = "peer-session";
@@ -1574,7 +1574,7 @@ test("a peer's local handoff card and roster agree across reconnect and completi
   globalThis.goalPaseo = { agents: { ref: (id) => ({ subscribe, timeline: { subscribe, refetch: async () => ({
     agent: { id, labels: { "paseo.parent-agent-id": parentId } }, entries: [], epoch: "a" }) } }) } };
   const { begin, useRead } = goalReads(assert.fail, assert.fail);
-  const pill = await pillOf(t, { viewer: sam, agentId: parentId, useRead });
+  const pill = await pillOf(t, { compact, viewer: sam, agentId: parentId, useRead });
   const connect = (epoch) => pill.set({ ...meetingThread(now), root: read.root }, now * 1000, { marker: { epoch, sequence: 1 } });
   await connect("a");
   const { Component } = pill.renderers.get("buzz-handoff");
@@ -1586,7 +1586,7 @@ test("a peer's local handoff card and roster agree across reconnect and completi
     delete globalThis.goalPaseo;
     delete globalThis.threadViewAgents[parentId];
   });
-  await act(async () => { card = create(React.createElement(Component, { item, agentId: parentId, theme: { colors: light } })); });
+  await act(async () => { card = create(React.createElement(Component, { item, layout: { compact, platform: compact ? "ios" : "web" }, agentId: parentId, theme: { colors: light } })); });
   await act(async () => t.mock.timers.tick(1500));
   await pill.open();
   const both = () => [texts(card).join(" "), pill.inPopover().join(" ")];
