@@ -397,24 +397,22 @@ pub(crate) fn prompt_usage(usage: &Value) -> Option<Value> {
     Some(Value::Object(rebuilt))
 }
 
-/// Build a signed `cancel_turn` control frame for the agent's turn in
-/// `channel`.
-///
-/// Matches what `handle_relay_observer_control_event` and
-/// `handle_cancel_turn_control` in `crates/buzz-acp/src/lib.rs` accept: kind
-/// 24200 with `p` and `agent` set to the agent, `frame` = `control`, content
-/// NIP-44 encrypted to the agent, a `channelId`, and a `requestId` the harness
-/// echoes in its `control_result`. The harness only accepts frames signed by
-/// the agent's owner and created within five minutes of its clock, so the
-/// frame is stamped now and must be published promptly.
+/// Encrypt the target with the request. Older harnesses require a top-level
+/// channelId, so they ignore the new frame instead of cancelling the channel.
 pub(crate) fn cancel_turn_frame(
     scope: &Scope,
     channel: Uuid,
+    thread_root: &str,
+    turn_id: Option<&str>,
     request_id: &str,
 ) -> Result<Event, CliError> {
     let payload = json!({
         "type": "cancel_turn",
-        "channelId": channel.to_string(),
+        "target": {
+            "channelId": channel.to_string(),
+            "threadRootEventId": thread_root,
+            "turnId": turn_id,
+        },
         "requestId": request_id,
     });
     let agent = scope

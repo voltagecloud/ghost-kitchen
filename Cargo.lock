@@ -1535,6 +1535,7 @@ dependencies = [
  "anyhow",
  "axum",
  "buzz-sdk",
+ "buzz-session-control",
  "buzz-ws-client",
  "clap",
  "futures-util",

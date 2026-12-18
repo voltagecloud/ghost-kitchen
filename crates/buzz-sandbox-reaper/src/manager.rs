@@ -1465,6 +1465,24 @@ impl Manager {
         self.seed_job_journal
     }
 
+    pub(crate) fn has_job_controllers(&self) -> bool {
+        self.config
+            .developers()
+            .any(|dev| dev.job_controller.is_some())
+    }
+
+    pub(crate) async fn prune_expired_job_bindings(&self, now_unix: u64) {
+        let namespaces: std::collections::BTreeSet<String> = self
+            .config
+            .developers()
+            .filter(|dev| dev.job_controller.is_some())
+            .map(|dev| dev.namespace)
+            .collect();
+        for namespace in namespaces {
+            crate::job_binding::prune_expired(self.client(), &namespace, now_unix).await;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn without_job_journal_seed(mut self) -> Self {
         self.seed_job_journal = false;

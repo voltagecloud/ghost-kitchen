@@ -1,1 +1,1 @@
-{"id":"buzz-profile","name":"Ghost Kitchen gateway profile","requirements":{"paseo":">=0.16.2 <0.20.0"}}
+{"id":"buzz-profile","name":"Ghost Kitchen gateway profile","requirements":{"paseo":">=0.16.2 <0.22.0"}}

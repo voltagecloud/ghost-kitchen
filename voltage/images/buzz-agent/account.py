@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 WORKSPACE_HOME = Path('/home/agent')
+PROVIDER_HOME = Path('/home/agent-provider')
 DIRECTORY = WORKSPACE_HOME / '.config/buzz-agent'
 
 
@@ -25,13 +26,21 @@ def initialize():
               'user.signingkey': 'BUZZ_GIT_SIGNING_KEY'}
     if any(not os.environ.get(key) for key in fields.values()):
         raise ValueError('developer Git identity is incomplete')
+    # With isolated tools, Git writes in the provider-only home. Never
+    # change permissions on the tools workspace or an arbitrary override.
+    home = PROVIDER_HOME if os.environ.get('BUZZ_TOOLS_SOCKET') else WORKSPACE_HOME
+    config = home / '.gitconfig'
+    if (os.environ.get('HOME') != str(home)
+            or os.environ.get('GIT_CONFIG_GLOBAL', str(config)) != str(config)
+            or config.is_symlink()):
+        raise ValueError('unexpected Git configuration path')
     for option, key in fields.items():
         run('git', 'config', '--global', option, os.environ[key])
     # Every commit and tag is signed with the developer's agent-only SSH key file.
     for option, value in {'commit.gpgsign': 'true', 'tag.gpgsign': 'true', 'gpg.format': 'ssh',
                           'credential.https://github.com.helper': '!gh auth git-credential'}.items():
         run('git', 'config', '--global', option, value)
-    os.chmod(WORKSPACE_HOME / '.gitconfig', 0o600)
+    os.chmod(config, 0o600, follow_symlinks=False)
 
 
 def main():

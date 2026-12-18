@@ -498,7 +498,9 @@ pub fn build_pod(
                     volumes.push(Volume {
                         name: PROVIDER_HOME_VOLUME.to_string(),
                         empty_dir: Some(EmptyDirVolumeSource {
-                            size_limit: Some(Quantity("64Mi".to_string())),
+                            // Provider caches and toolchain state share this private
+                            // home. 64 MiB evicted active workers during normal startup.
+                            size_limit: Some(Quantity("2Gi".to_string())),
                             ..Default::default()
                         }),
                         ..Default::default()
@@ -1276,12 +1278,11 @@ mod tests {
         };
         assert!(mounted(provider));
         assert!(!mounted(container(&pod, "tools")));
-        assert!(spec(&pod)
-            .volumes
-            .as_ref()
-            .unwrap()
-            .iter()
-            .any(|v| v.name == PROVIDER_HOME_VOLUME));
+        assert!(spec(&pod).volumes.as_ref().unwrap().iter().any(|v| v.name
+            == PROVIDER_HOME_VOLUME
+            && v.empty_dir.as_ref().is_some_and(|d| {
+                d.medium.is_none() && d.size_limit == Some(Quantity("2Gi".into()))
+            })));
         // Tools keep the shared workspace as HOME.
         let tools = container(&pod, "tools");
         assert!(tools

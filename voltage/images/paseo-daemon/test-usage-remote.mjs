@@ -8,10 +8,10 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createHostedUsageSource } from "./usage/server/usage.mjs";
 const root = path.resolve(process.argv[2]);
-assert.equal(JSON.parse(await readFile(path.join(root, "package.json"))).version, "0.19.1");
+assert.equal(JSON.parse(await readFile(path.join(root, "package.json"))).version, "0.21.6");
 const load = relative => import(pathToFileURL(path.join(root, "dist/server/server", relative)));
 const { compileDirectoryPlugin } = await load("plugins/compiler.js");
-const compiled = await compileDirectoryPlugin(path.resolve(import.meta.dirname, "usage"), "0.19.1");
+const compiled = await compileDirectoryPlugin(path.resolve(import.meta.dirname, "usage"), "0.21.6");
 assert.equal(compiled.manifest.id, "buzz-hosted-usage");
 assert.equal(typeof compiled.serverBundle, "string");
 const { UsageSourceRegistry } = await load("plugins/usage-sources/index.js");
@@ -73,7 +73,7 @@ try {
   assert.equal((await list({ forceRefresh: true })).updates[0].report.status, "unavailable");
   registry.unregister(source.id);
   assert.equal((await list()).updates.length, 0);
-  console.log("Paseo 0.19.1 remote usage: current/legacy protocol, host/native provider scoping and empty case passed");
+  console.log("Paseo 0.21.6 remote usage: current/legacy protocol, host/native provider scoping and empty case passed");
 } finally {
   client.close(); await once(client, "close");
   await new Promise(resolve => server.close(resolve));

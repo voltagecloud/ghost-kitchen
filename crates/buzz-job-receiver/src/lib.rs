@@ -6,6 +6,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod bind;
 pub mod order_up;
 pub mod relay;
 pub mod store;
@@ -449,10 +450,37 @@ mod tests {
             crate::order_up::read_private_token(&good).unwrap().as_str(),
             "secret-token"
         );
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o440)).unwrap();
+        assert_eq!(
+            crate::order_up::read_private_token(&good).unwrap().as_str(),
+            "secret-token"
+        );
 
+        // Absolute symlinks are rejected.
         let link = dir.path().join("link.key");
         std::os::unix::fs::symlink(&good, &link).unwrap();
         assert!(crate::order_up::read_private_token(&link).is_err());
+
+        // Kubernetes-style relative `..data/<key>` symlinks inside the mount dir succeed (0440),
+        // while relative symlinks escaping the mount directory are rejected.
+        let mount = dir.path().join("k8s-secret");
+        let data_rev = mount.join("..2026_12_17");
+        fs::create_dir_all(&data_rev).unwrap();
+        let projected = data_rev.join("controller.key");
+        fs::write(&projected, "k8s-secret-token\n").unwrap();
+        fs::set_permissions(&projected, fs::Permissions::from_mode(0o440)).unwrap();
+        std::os::unix::fs::symlink("..2026_12_17", mount.join("..data")).unwrap();
+        let k8s_link = mount.join("controller.key");
+        std::os::unix::fs::symlink("..data/controller.key", &k8s_link).unwrap();
+        assert_eq!(
+            crate::order_up::read_private_token(&k8s_link)
+                .unwrap()
+                .as_str(),
+            "k8s-secret-token"
+        );
+        let escape_link = mount.join("escape.key");
+        std::os::unix::fs::symlink("../good.key", &escape_link).unwrap();
+        assert!(crate::order_up::read_private_token(&escape_link).is_err());
 
         let empty = dir.path().join("empty.key");
         fs::write(&empty, "   \n").unwrap();
