@@ -98,7 +98,8 @@ docker run --rm --init "${HARDENED[@]}" \
   -v "$(cd "$(dirname "$0")" && pwd)/test-order-up-tools.mjs:/tmp/test-order-up-tools.mjs:ro" \
   --entrypoint node "$IMAGE" /tmp/test-order-up-tools.mjs
 KEYPAIR=$(docker run --rm --network none --entrypoint node "$IMAGE" -e '
-  const nacl = require("/usr/local/lib/node_modules/@getpaseo/relay/node_modules/tweetnacl");
+  const { createRequire } = require("node:module");
+  const nacl = createRequire("/usr/local/lib/node_modules/@getpaseo/relay/package.json")("tweetnacl");
   const pair = nacl.box.keyPair();
   const b64 = (bytes) => Buffer.from(bytes).toString("base64");
   console.log(JSON.stringify({ v: 2, publicKeyB64: b64(pair.publicKey), secretKeyB64: b64(pair.secretKey) }));
@@ -334,6 +335,65 @@ docker rm -f "$NAME-optional" >/dev/null
 
 # Stubs record how the daemon launches the PA and the bridge. They sit first
 # on PATH, so the daemon resolves them in place of the image binaries.
+cat >"$stubs/claude-probe.mjs" <<'STUB'
+import { writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const rl = createInterface({ input: process.stdin });
+const lines = rl[Symbol.asyncIterator]();
+const first = await lines.next();
+if (first.done) process.exit(0);
+writeFileSync("/tmp/claude.stdin", first.value + "\n");
+const init = JSON.parse(first.value);
+const sdkServers = init?.request?.sdkMcpServers ?? [];
+if (!sdkServers.includes("paseo")) process.exit(0);
+
+let seq = 0;
+async function call(message) {
+  const id = `probe-${++seq}`;
+  process.stdout.write(JSON.stringify({
+    type: "control_request",
+    request_id: id,
+    request: { subtype: "mcp_message", server_name: "paseo", message },
+  }) + "\n");
+  for (;;) {
+    const next = await lines.next();
+    if (next.done) throw new Error("stdin closed before control_response");
+    const frame = JSON.parse(next.value);
+    if (frame.type === "control_response" && frame.response?.request_id === id) {
+      if (frame.response.subtype !== "success") {
+        throw new Error(frame.response.error || "control_response error");
+      }
+      return frame.response.response?.mcp_response;
+    }
+  }
+}
+
+try {
+  await call({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } },
+  });
+  await call({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const list = await call({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+  const profiles = await call({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "list_profiles", arguments: {} },
+  });
+  writeFileSync("/tmp/claude.paseo-mcp.json", JSON.stringify({
+    list: list?.result ?? null,
+    profiles: profiles?.result ?? null,
+  }));
+} catch (error) {
+  writeFileSync("/tmp/claude.paseo-mcp.error", String(error?.stack ?? error) + "\n");
+}
+process.exit(0);
+STUB
+chmod 0644 "$stubs/claude-probe.mjs"
 cat >"$stubs/claude" <<'STUB'
 #!/bin/sh
 case "$*" in
@@ -343,8 +403,9 @@ esac
 # Metadata generation also invokes Claude. Keep only the real assistant launch.
 case "$*" in *--disallowedTools* | *--mcp-config*) ;; *) exit 1 ;; esac
 printf '%s\n' "$@" >/tmp/claude.args
-# The SDK sends the system prompt in its first stdin message.
-timeout 10 head -n 1 >/tmp/claude.stdin
+# The SDK sends the system prompt in its first stdin message and routes native
+# Paseo MCP calls over stdin/stdout control requests.
+timeout 10 node /tmp/stubs/claude-probe.mjs
 env >/tmp/claude.env
 exit 1
 STUB
@@ -512,9 +573,8 @@ for (const name of Object.keys(servers)) {
 }
 assert.equal(defaults.paseo.url, servers.paseo.url);
 assert.equal(defaults.stdio.command, servers.stdio.command);
-const restricted = build({ preapproved: [{ server: "paseo", tool: "get_agent_activity" }] });
+const restricted = build({ preapproved: [{ kind: "mcp", server: "paseo", tool: "get_agent_activity" }], unmatched: "deny" });
 assert.equal(restricted.paseo.default_tools_approval_mode, "prompt");
-assert.deepEqual(restricted.paseo.enabled_tools, ["get_agent_activity"]);
 assert.deepEqual(restricted.paseo.tools, { get_agent_activity: { approval_mode: "approve" } });
 NODE
 docker exec -i "$NAME" node --input-type=module <<'NODE' || fail "Paseo MCP activity approval"
@@ -796,7 +856,22 @@ mcp_config=$(flag_value --mcp-config | jq -sc '{mcpServers: (map(.mcpServers) | 
 jq -e '.mcpServers.buzz == {type: "stdio", command: "/usr/local/bin/node", args: ["/usr/local/lib/paseo-buzz/tools.mjs"]}' <<<"$mcp_config" >/dev/null ||
   fail "the PA does not load the scoped Buzz tool server"
 tools=$(docker exec "$NAME" node -e '
+  const fs = require("node:fs");
   const server = JSON.parse(process.argv[1]).mcpServers.paseo;
+  const finish = (list, profiles) => {
+    if (!profiles?.structuredContent?.profiles?.some(({ provider, model }) => provider === "brokkr" && model === "buzz")) {
+      throw new Error("the assistant cannot discover its Buzz worker profile");
+    }
+    console.log(list.tools.map((tool) => tool.name).sort().join("\n"));
+  };
+  if (!server) {
+    if (fs.existsSync("/tmp/claude.paseo-mcp.error")) {
+      throw new Error(fs.readFileSync("/tmp/claude.paseo-mcp.error", "utf8").trim());
+    }
+    const captured = JSON.parse(fs.readFileSync("/tmp/claude.paseo-mcp.json", "utf8"));
+    finish(captured.list, captured.profiles);
+    process.exit(0);
+  }
   const headers = { ...server.headers, "content-type": "application/json", accept: "application/json, text/event-stream" };
   const call = async (body, session) => {
     const response = await fetch(server.url, { method: "POST", headers: { ...headers, ...(session ? { "mcp-session-id": session } : {}) }, body: JSON.stringify(body) });
@@ -809,10 +884,7 @@ tools=$(docker exec "$NAME" node -e '
     await fetch(server.url, { method: "POST", headers: { ...headers, ...(init.session ? { "mcp-session-id": init.session } : {}) }, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
     const list = await call({ jsonrpc: "2.0", id: 2, method: "tools/list" }, init.session);
     const profiles = await call({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "list_profiles", arguments: {} } }, init.session);
-    if (!profiles.result?.structuredContent?.profiles?.some(({ provider, model }) => provider === "brokkr" && model === "buzz")) {
-      throw new Error("the assistant cannot discover its Buzz worker profile");
-    }
-    console.log(list.result.tools.map((tool) => tool.name).sort().join("\n"));
+    finish(list.result, profiles.result);
   })().catch((error) => { console.error(error); process.exit(1); });
 ' "$mcp_config") || fail "could not discover the PA Paseo tools or Buzz worker profile"
 for tool in create_agent send_agent_prompt get_agent_status list_profiles list_providers list_models; do

@@ -27,21 +27,21 @@ let index = readFileSync(indexTarget, "utf8");
 if (index.includes("buzzMutualFollow")) throw new Error("Finish-subscription cycle patch already applied.");
 index = replaceOnce(
   index,
-  "awaitsDelegates(record.childAgentId, new Set())",
-  "awaitsDelegates(record.childAgentId, new Set([record.callerAgentId]))",
+  "awaitsDelegates(record.childAgentId, new Set(), observer)",
+  "awaitsDelegates(record.childAgentId, new Set([record.callerAgentId]), observer)",
 );
 index = replaceOnce(
   index,
-  "            reportedToCaller: () => watch.reportTracker.isReported(),\n",
-  "            reportedToCaller: () => watch.reportTracker.isReported(),\n" +
-    "            buzzMutualFollow: () => !record.serverId && delegations(record.childAgentId).some((delegation) => !delegation.serverId && delegation.childAgentId === record.callerAgentId),\n",
+  "                reportedToCaller: () => watch.reportTracker.isReported(),\n",
+  "                reportedToCaller: () => watch.reportTracker.isReported(),\n" +
+    "                buzzMutualFollow: () => !record.serverId && delegations(record.childAgentId).some((delegation) => !delegation.serverId && delegation.childAgentId === record.callerAgentId),\n",
 );
 writeFileSync(indexTarget, index);
 
 let following = readFileSync(followingTarget, "utf8");
 following = replaceOnce(
   following,
-  "            if (outcome.workChanged || reported)\n                return KEEP_WATCHING;",
-  "            if (outcome.workChanged || reported || options.buzzMutualFollow?.())\n                return KEEP_WATCHING;",
+  "            if (outcome.workChanged || reported || (wasFollowing && outcome.notificationOnly))\n                return KEEP_WATCHING;",
+  "            if (outcome.workChanged || reported || (wasFollowing && outcome.notificationOnly) || options.buzzMutualFollow?.())\n                return KEEP_WATCHING;",
 );
 writeFileSync(followingTarget, following);

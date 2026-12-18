@@ -7,9 +7,50 @@ import { pathToFileURL } from "node:url";
 import { approvedIntake, createLificIntake, hostedConfig, hostedReader, intakeConfig } from "./channels/server/lific-intake.mjs";
 
 const require = createRequire("/usr/local/lib/node_modules/@getpaseo/server/package.json");
-const { Server } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/server/index.js")));
-const { StdioServerTransport } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/server/stdio.js")));
-const { CallToolRequestSchema, ListToolsRequestSchema } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/types.js")));
+const { Server } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/server")));
+const { ReadBuffer, serializeMessage } = await import(pathToFileURL("/usr/local/lib/node_modules/@getpaseo/server/node_modules/@modelcontextprotocol/sdk/dist/esm/shared/stdio.js"));
+
+class StdioServerTransport {
+  constructor(stdin = process.stdin, stdout = process.stdout) {
+    this._stdin = stdin;
+    this._stdout = stdout;
+    this._readBuffer = new ReadBuffer();
+    this._started = false;
+    this._ondata = (chunk) => {
+      this._readBuffer.append(chunk);
+      for (;;) {
+        try {
+          const message = this._readBuffer.readMessage();
+          if (message === null) break;
+          this.onmessage?.(message);
+        } catch (error) {
+          this.onerror?.(error);
+        }
+      }
+    };
+    this._onerror = (error) => { this.onerror?.(error); };
+  }
+  async start() {
+    if (this._started) throw new Error("StdioServerTransport already started");
+    this._started = true;
+    this._stdin.on("data", this._ondata);
+    this._stdin.on("error", this._onerror);
+  }
+  async close() {
+    this._stdin.off("data", this._ondata);
+    this._stdin.off("error", this._onerror);
+    if (this._stdin.listenerCount("data") === 0) this._stdin.pause();
+    this._readBuffer.clear();
+    this.onclose?.();
+  }
+  send(message) {
+    return new Promise((resolve) => {
+      const json = serializeMessage(message);
+      if (this._stdout.write(json)) resolve();
+      else this._stdout.once("drain", resolve);
+    });
+  }
+}
 
 const reads = {
   channels: [["channels", "list"], []],
@@ -466,8 +507,9 @@ if (lificConfig?.hosted) {
   }
 }
 const server = new Server({ name: "buzz-personal-assistant", version: "1.0.0" }, { capabilities: { tools: {} } });
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
-server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
+server.setRequestHandler("tools/list", async () => ({ tools }));
+server.setRequestHandler("tools/call", async (request, ctx) => {
+  const signal = ctx?.mcpReq?.signal ?? ctx?.signal;
   try {
     if (request.params.name === "lific_intake" && lific) {
       const input = request.params.arguments;
