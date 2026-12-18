@@ -26,7 +26,7 @@ const host = {
     export const useAgents = () => [];
     export const useWorkspace = (id, select) => { const w = globalThis.paseoHost.workspaces[id]; return w ? select(w) : null; };
     export const useWorkspaces = () => [];`,
-  "@getpaseo/plugin/client/ui": `export const ${["ScrollView", "SettingsCard", "SettingsRow", "SettingsSelect", "WorkspaceRowBadge"]
+  "@getpaseo/plugin/client/ui": `export const ${["ScrollView", "SettingsAction", "SettingsCard", "SettingsRow", "SettingsSelect", "WorkspaceRowBadge"]
     .map((name) => `${name} = "${name}"`).join(", ")};`,
 };
 await build({
@@ -80,6 +80,7 @@ async function mount(t, { path = "/home/fixture/workspaces/launch", rpc }) {
     writes,
     rows: () => all("SettingsRow"),
     row: (label) => all("SettingsRow").find((row) => row.label === label),
+    actions: () => all("SettingsAction"),
     selects: () => all("SettingsSelect"),
     select: (label) => all("SettingsSelect").find((row) => row.label === label),
   };
@@ -168,6 +169,21 @@ test("a gateway whose person is gone or restricted is flagged", async (t) => {
   }) });
   assert.match(ui.row("Gateway Ana's gateway").error, /guest, but this gateway can still post/);
   assert.match(ui.row("Gateway Orphan").error, /no longer in this channel/);
+});
+
+test("a failed load offers a Retry action that reloads the roster", async (t) => {
+  let attempts = 0;
+  const ui = await mount(t, { rpc: () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error("offline");
+    return view();
+  } });
+  assert.match(ui.row("People").error, /could not be loaded/);
+  const retry = ui.actions().find((entry) => entry.actionLabel === "Retry");
+  assert.ok(retry, "failed load shows a Retry button");
+  await act(() => retry.onPress());
+  assert.equal(attempts, 2);
+  assert.ok(ui.row("Me"));
 });
 
 test("the panel is contributed only where the host opens workspace panels", () => {

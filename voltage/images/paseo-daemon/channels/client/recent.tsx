@@ -39,7 +39,7 @@ function WorkspaceRow({ reference, lastAgentActivity, theme, active, layout, onO
         <Text accessible={false} numberOfLines={1} style={{ color: colors.foreground, fontSize: 14 }}>{title}</Text>
         {status || project ? (
           <Text accessible={false} numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>
-            {status ?? project}
+            {[status, project].filter(Boolean).join(" · ")}
           </Text>
         ) : null}
       </View>
@@ -98,7 +98,8 @@ function RecentSidebar({ active, theme, layout, navigation, dismiss }: ViewProps
       {older.length ? <>
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: olderOpen }}
           accessibilityLabel={`${olderOpen ? "Hide" : "Show"} ${older.length} older ${older.length === 1 ? "workspace" : "workspaces"}`}
-          onPress={() => setOlderOpen((open) => !open)} style={styles.older}>
+          onPress={() => setOlderOpen((open) => !open)}
+          style={({ pressed }) => [styles.older, { borderRadius: 7, backgroundColor: pressed ? theme.colors.surface2 : "transparent" }]}>
           <View accessible={false}><Icon name={olderOpen ? "ChevronDown" : "ChevronRight"} size={15} color={theme.colors.foregroundMuted} /></View>
           <Text accessible={false} style={[styles.heading, heading]}>Older ({older.length})</Text>
         </Pressable>
