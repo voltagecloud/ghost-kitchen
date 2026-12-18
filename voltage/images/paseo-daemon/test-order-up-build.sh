@@ -48,7 +48,8 @@ CURL
 chmod +x "$tmp/bin/curl"
 export PATH="$tmp/bin:$PATH" ARCHIVE="$tmp/archive"
 export ORDER_UP_TARBALL_URL=https://example.invalid/archive
-export ORDER_UP_TARBALL_SHA256=$(sha256sum "$ARCHIVE" | cut -d ' ' -f1)
+ORDER_UP_TARBALL_SHA256=$(sha256sum "$ARCHIVE" | cut -d ' ' -f1)
+export ORDER_UP_TARBALL_SHA256
 if build ambiguous; then exit 1; fi
 src=$tmp/empty
 mkdir "$src"
@@ -76,7 +77,8 @@ writeFileSync(path + "/paseo-plugin.json", '{"id":"buzz-setup"}');
 assert.throws(() => orderUpPlugins(true, path, bin));
 JS
 
-export BUZZ_PASEO_OWNER=$(printf '%064d' 1)
+BUZZ_PASEO_OWNER=$(printf '%064d' 1)
+export BUZZ_PASEO_OWNER
 export BUZZ_PASEO_AGENTS_FILE="$tmp/agents.json"
 for data in '' '[]' '[{}]'; do
   echo "$data" >"$BUZZ_PASEO_AGENTS_FILE"
@@ -84,7 +86,8 @@ for data in '' '[]' '[{}]'; do
 done
 printf '[{"id":"worker","label":"Worker","agent":"%064d"}]' 2 >"$BUZZ_PASEO_AGENTS_FILE"
 node check-order-up-agents.mjs
-export BUZZ_PASEO_AGENTS=$(cat "$BUZZ_PASEO_AGENTS_FILE")
+BUZZ_PASEO_AGENTS=$(cat "$BUZZ_PASEO_AGENTS_FILE")
+export BUZZ_PASEO_AGENTS
 rm "$BUZZ_PASEO_AGENTS_FILE"
 if node check-order-up-agents.mjs; then exit 1; fi
 unset BUZZ_PASEO_AGENTS_FILE
