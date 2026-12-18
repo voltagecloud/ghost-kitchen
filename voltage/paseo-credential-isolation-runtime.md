@@ -9,38 +9,68 @@ containers (option B), reusing `via` and the ChatGPT broker unchanged.
 
 ## Shape
 
-```
-Pod (shareProcessNamespace: false)
-├─ agent container   UID 10001   model login, buzz-acp, adapter, connector, shell shim
-│    mounts: workspace, tools-socket, provider-only ~/.codex and ~/.claude,
-│            Claude account volume, sub-agent token (when enabled)
-└─ tools container   UID 10002   buzz-tools-bridge → MCP server, shells, file tools
-     mounts: workspace, tools-socket        env: HOME PATH LANG BUZZ_TOOLS_SOCKET
-     no envFrom Secret, no account volume, no token, no op-token or via.toml
+```text
+Pod (shareProcessNamespace: false, fsGroup: 10001, fsGroupChangePolicy: OnRootMismatch)
+├─ agent container   UID 10001   HOME=/home/agent-provider, model login, buzz-acp, adapter, connector, shell shim
+│    mounts: /home/agent (RW), /run/buzz-tools (RO), /home/agent-provider (2Gi RW),
+│            /home/agent/.{codex,claude,gemini} (64Mi RW each), /run/buzz-job (4Mi Memory RW),
+│            /run/buzz-observations (1Mi Memory RW), /run/buzz-profile (0400 Secret RO),
+│            /run/buzz-job-ingest (0400 Secret RO), /var/lib/buzz-git-mirror (PVC RO),
+│            Claude account volume (when set), sub-agent token (when enabled)
+└─ tools container   UID 10002   HOME=/home/agent, buzz-tools-bridge -> MCP server, shells, file tools
+     mounts: /home/agent (RW), /run/buzz-tools (1Mi Memory RW),
+             /run/buzz-tools-observations (1Mi Memory RO, isolated jobs only)
+     env: HOME PATH LANG BUZZ_TOOLS_SOCKET (no envFrom Secret, no account volume, no token, no op-token or via.toml)
 ```
 
-The two containers share only the `workspace` emptyDir and a 1 MiB in-memory
-`tools-socket` emptyDir. The pod `fsGroup` (10001) gives both containers group
-access to the workspace; the bridge and the entrypoint set `umask 002` so files
-stay group-writable both ways.
+All UIDs, GIDs, mount paths, socket paths, and `BUZZ_JOB_EVENT_` prefixes come
+from a single source of truth in `buzz_sdk::isolation`
+(`crates/buzz-sdk/src/isolation.rs`).
 
-The tools container starts `buzz-tools-bridge` as PID 1. The bridge registers
-for SIGTERM before binding its socket. On Pod termination it stops serving
-and exits, and interrupted shell calls report failure. The tools container
-has its own PID namespace, so its remaining processes exit with PID 1.
-The agent retains its full checkpoint grace period. Existing Pods keep
-the bridge in their pinned image until replacement.
+| Resource or setting | `agent` (UID `10001`) | `tools` (UID `10002`) |
+| --- | --- | --- |
+| UID / GID / `fsGroup` | `10001` / `10001` / `10001` (`OnRootMismatch`) | `10002` / `10002` / supplemental `10001` (`OnRootMismatch`) |
+| `HOME` and `umask` | `/home/agent-provider`; `umask 002` shared, `0077` scoped in `buzz_env.py` | `/home/agent`; `umask 002` workspace, `0007` when binding `tools.sock` |
+| `/home/agent` | Shared `emptyDir` (RW) | Shared `emptyDir` (RW) |
+| `/home/agent-provider` | Provider-only `2Gi` `emptyDir` (RW); `.config/buzz-agent` `0700`/`0600` | Not mounted |
+| `/home/agent/.{codex,claude,gemini}` | Provider-only `64Mi` `emptyDir` each (RW) | Not mounted |
+| `/run/buzz-tools` | `1Mi` Memory `emptyDir` (RO) | `1Mi` Memory `emptyDir` (RW; owns `tools.sock`, mode `0660`) |
+| `/run/buzz-job` | `4Mi` Memory `emptyDir` (RW; `buzz-acp` creates `0700` `private/`) | Not mounted |
+| Job observations (`submit.sock`) | `/run/buzz-observations` (`1Mi` Memory RW) | `/run/buzz-tools-observations` (`1Mi` Memory RO; native sidecar) |
+| `/run/buzz-profile/profile.json` | Mode `0400` Secret RO (`pod_options.profile_secret_name`) | Not mounted |
+| `/run/buzz-job-ingest/token` | Mode `0400` owner-referenced Secret RO (direct HTTP ingest) | Not mounted |
+| `/var/lib/buzz-git-mirror` | Bare Git mirror PVC RO (`pod_options.git_mirror_claim`) | Not mounted |
+
+The two containers share only the `workspace` emptyDir, the 1 MiB in-memory
+`tools-socket` emptyDir (RO in `agent`, RW in `tools`), and—for isolated jobs—the
+1 MiB in-memory `job-observations` emptyDir (RW in `agent`, RO in `tools`).
+The pod `fsGroup` (`10001`, `fsGroupChangePolicy: OnRootMismatch`) gives both
+containers group access to the workspace.
+`entrypoint.sh` and `buzz-tools-bridge` use `umask 002` for shared files, while
+`buzz_env.py` scopes `umask 0077` to atomic `0700`/`0600` credential writes under
+`/home/agent-provider/.config/buzz-agent` and restores `umask 002` before
+checkpoint restore and `buzz-acp` exec.
+
+The tools container starts `buzz-tools-bridge` as PID 1 (and runs as a Kubernetes
+native sidecar in `initContainers` with `restartPolicy: Always` for isolated
+jobs so it stops when `agent` exits). The bridge registers for SIGTERM before
+binding `tools.sock` under `umask 0007`, kills active exec process groups, and
+unlinks its socket on exit. The tools container has its own PID namespace, so
+its remaining processes exit with PID 1. The agent retains its full checkpoint
+grace period. Existing Pods keep the bridge in their pinned image until
+replacement.
 
 ## Pieces
 
 | Piece | Where | Role |
 | --- | --- | --- |
-| Pod builder | `crates/buzz-backend-kubernetes/src/pod.rs` (`tools_container`), `config.rs` | Adds the tools container, volumes, and provider env when the option is on. The create intent changes only when the option is set. Rejected with `gemini_account`. |
-| Bridge server | `crates/buzz-dev-mcp/src/bridge.rs`, personality `buzz-tools-bridge` | Listens on the socket (mode 0660, 32 connections). Reads one JSON header, then starts the stdio MCP server (`mcp`) or `bash argv` (`exec`) with an environment built from allow-lists. `exec` output is framed and capped at 64 MiB; the process group is killed when the client goes away. |
-| Connector | same crate, `buzz-dev-mcp` with `BUZZ_TOOLS_SOCKET` set | The MCP command the harness already starts. It proxies stdio to the bridge and never falls back to local tools. Because the name is unchanged, deny-only sessions keep it (`BUZZ_MCP_SERVERS` in `buzz-acp` needs no edit). |
+| Isolation constants | `crates/buzz-sdk/src/isolation.rs` (`buzz_sdk::isolation`) | Single source of truth for UID `10001`/`10002`, GID/fsGroup, mount paths, socket paths, and `BUZZ_JOB_EVENT_` prefix. |
+| Pod builder | `crates/buzz-backend-kubernetes/src/pod.rs`, `config.rs`, `job_journal.rs` | Adds `tools`, `fsGroupChangePolicy: OnRootMismatch`, RO `/run/buzz-tools` on `agent`, provider-only `/home/agent-provider`, `/run/buzz-job`, `/run/buzz-profile`, `/run/buzz-job-ingest`, and `/var/lib/buzz-git-mirror`. Rejected with `gemini_account`. |
+| Bridge server | `crates/buzz-dev-mcp/src/bridge.rs`, personality `buzz-tools-bridge` | Binds `tools.sock` under `umask 0007` (mode `0660`, 32 connections). Starts stdio MCP server (`mcp`) or `bash argv` (`exec`) from an allow-listed env. Caps `exec` output at 64 MiB and kills active process groups on disconnect or SIGTERM. |
+| Connector | same crate, `buzz-dev-mcp` with `BUZZ_TOOLS_SOCKET` set | Retries socket connection briefly at startup, proxies stdio to the bridge, and never falls back to local tools. |
 | Shell shim | `buzz-tools-shell` | A `bash`-compatible command for `CLAUDE_CODE_SHELL`. |
 | Self-check | `isolation.rs`, personalities `buzz-tools-selfcheck` and `buzz-tools-probe` | See below. |
-| Image | `buzz-agent/Dockerfile`, `entrypoint.sh`, `tool-isolation.py`, `profile.py` | Personality symlinks, Claude deny rules, Codex config, `umask`. |
+| Image | `buzz-agent/Dockerfile`, `entrypoint.sh`, `buzz_env.py`, `tool-isolation.py`, `profile.py` | Personality symlinks, private `0700`/`0600` credential writes under `/home/agent-provider/.config/buzz-agent`, in-process `tool-isolation.py` inside `profile.py`, Claude deny rules, Codex config, and scoped `umask`. |
 
 Environment policy (both sides; unit-tested in `bridge/tests.rs`). The tools
 child starts from an empty environment and gets: `HOME PATH LANG LANGUAGE TZ TERM LC_*`
@@ -111,7 +141,8 @@ report and the routing gate belongs to #428.
 | Bridge: env allow-list, no credential passthrough, header rejection, cwd confinement, output framing | `cargo test -p buzz-dev-mcp --lib bridge` |
 | Self-check verdict: every open route fails closed | `cargo test -p buzz-dev-mcp --lib isolation` |
 | Hostile tool, fake Claude and Codex shared turns, control, restored session, self-check fail-closed | `cargo test -p buzz-dev-mcp --test isolation_e2e` |
-| Claude deny rules, Codex config | `python3 -I voltage/images/buzz-agent/test-tool-isolation.py` |
+| Claude deny rules, Codex config, in-process isolation, projected profile | `python3 -I voltage/images/buzz-agent/test-tool-isolation.py` |
+| Restricted-PSA two-container handoff on disposable `k3d` cluster | `bash deploy/local/k3d-e2e/run.sh` |
 
 Run the end-to-end suite as an unprivileged Linux user with `python3` on
 `PATH`. Clear the inherited `BUZZ_*` variables before running the Rust tests.

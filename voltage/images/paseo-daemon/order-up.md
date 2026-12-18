@@ -5,7 +5,33 @@ OrderUp can run as an opt-in **sibling container** inside a developer's `paseo-d
 ## Security boundary
 
 - **`paseo-daemon` container (PA + Paseo server):** keeps `automountServiceAccountToken: false` and has **no** Kubernetes token. It connects to `order-up-server` over pod-local loopback (`http://127.0.0.1:8741`) via the bundled OrderUp Paseo plugin (`/opt/paseo-buzz/order-up`) and scoped MCP tools (`order_up_read` / `order_up_write` in `tools.mjs`).
-- **`order-up` sibling container:** mounts a projected ServiceAccount token scoped **strictly** to the developer's own `buzz-agent-staging-<developer>` namespace (no Secrets, no exec/attach/port-forward, no cluster-admin). It uses a **read-only GitHub App** for Git and API requests. Remote Ghost Kitchen Sandboxes perform signed commits, branch pushes, and draft PR creation.
+- **`order-up` sibling container:** mounts a projected ServiceAccount token scoped **strictly** to the developer's own `buzz-agent-staging-<developer>` namespace (no Secrets, no exec/attach/port-forward, no cluster-admin). It uses a **read-only GitHub App** (`GITHUB_READ_TOKEN_FILE`) for Git and API reads. Remote Ghost Kitchen Sandboxes perform signed commits, branch pushes, draft PR creation, and controller-authorized open-PR revisions (`BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION`).
+
+## Direct Ghost Kitchen job control and telemetry
+
+OrderUp can launch and stop isolated Ghost Kitchen Sandboxes directly through
+`buzz-sandbox-reaper serve`'s authenticated HTTP API (`POST /v1/jobs/start` and
+`POST /v1/jobs/stop`, configured with `--jobs-listen` and `--jobs-token-file`).
+When `job_events.ingest_url` and `job_events.ingest_token` are passed in the
+start request:
+
+1. `buzz-backend-kubernetes` creates an immutable, Sandbox-owned Secret
+   (`buzz-job-ingest-<generation>`) and mounts it mode `0400` at
+   `/run/buzz-job-ingest/token` exclusively on `agent` (UID `10001`), never on
+   `tools` (UID `10002`).
+2. `buzz-acp` backs `/run/buzz-job` with a Pod-local in-memory `emptyDir`
+   (`medium: Memory`, `sizeLimit: 4Mi`), auto-creates `0700` `/run/buzz-job/private`,
+   and posts batched observations directly to OrderUp's `POST /api/v1/job-events`.
+3. This direct path eliminates `<!-- order-up-bind -->`, `Op::JobBind`,
+   `job-bind-*` Secrets, mention-launch, per-attempt `job-*` PVCs, `seed-job-*`
+   Pods, `check-job-journal` initContainers, and the in-cluster `buzz-job-receiver`
+   sidecar.
+
+When `BUZZ_JOB_EVENT_INGEST_URL` is unset, `buzz-acp` preserves signed NIP-JE
+delivery over the Nostr relay. If a deployment still runs `buzz-job-receiver`,
+its `GrantStore` accepts Kubernetes `fsGroup` setgid (`02700`) directories.
+See [Ghost Kitchen with Order Up](../../../docs/order-up.md) for the end-to-end
+flowchart and UID `10001`/`10002` isolation table.
 
 ## Opt-in environment variables
 
