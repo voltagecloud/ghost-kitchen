@@ -12,7 +12,13 @@ def run(*args,input=None,env=None):
         raise AssertionError('fixture command failed: '+args[0]+', output suppressed')
     return result.stdout
 
-home=Path('/home/agent')
+workspace=Path('/home/agent')
+home=Path(os.environ['HOME'])
+config=home/'.gitconfig'
+isolated=bool(os.environ.get('BUZZ_TOOLS_SOCKET'))
+if isolated:
+    assert home==Path('/home/agent-provider')
+    assert not (workspace/'.gitconfig').exists()
 with tempfile.TemporaryDirectory() as temp:
     # A profile Sandbox signs with the developer's agent-only SSH key file.
     key=Path(temp)/'agent-signing-key'
@@ -21,7 +27,13 @@ with tempfile.TemporaryDirectory() as temp:
     env={**os.environ,'BUZZ_GIT_IDENTITY':'user','BUZZ_GIT_NAME':'Signing Fixture',
          'BUZZ_GIT_EMAIL':'fixture@example.invalid','BUZZ_GIT_SIGNING_KEY':str(key)}
     run('buzz-agent-account','init',env=env)
-    repo=home/'fixture-repo'
+    assert config.stat().st_mode & 0o777 == 0o600
+    if isolated:
+        assert not (workspace/'.gitconfig').exists()
+        wrong={**env,'GIT_CONFIG_GLOBAL':str(workspace/'.gitconfig')}
+        refused=subprocess.run(['buzz-agent-account','init'],env=wrong,capture_output=True,timeout=15)
+        assert refused.returncode != 0 and not (workspace/'.gitconfig').exists()
+    repo=workspace/'fixture-repo'
     repo.mkdir()
     run('git','-C',str(repo),'init')
     (repo/'source.txt').write_text('signed fixture\n')
@@ -43,10 +55,16 @@ with tempfile.TemporaryDirectory() as temp:
     print('PASS: author/committer identity and SSH signature verified; a missing key refuses commits')
 '''
 
-result = subprocess.run(['docker', 'run', '--rm', '-i', '--network', 'none',
-                         '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-                         '--entrypoint', 'python3', sys.argv[1], '-'],
-                        input=SCRIPT, text=True, capture_output=True, timeout=180)
-print(result.stdout, end='')
-print(result.stderr, end='', file=sys.stderr)
-sys.exit(result.returncode)
+for options in ([], ['--tmpfs', '/home/agent-provider:uid=10001,gid=10001,mode=0700',
+                     '-e', 'HOME=/home/agent-provider',
+                     '-e', 'GIT_CONFIG_GLOBAL=/home/agent-provider/.gitconfig',
+                     '-e', 'GIT_CONFIG_NOSYSTEM=1',
+                     '-e', 'BUZZ_TOOLS_SOCKET=/run/buzz-tools/tools.sock']):
+    result = subprocess.run(['docker', 'run', '--rm', '-i', '--network', 'none',
+                             '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+                             *options, '--entrypoint', 'python3', sys.argv[1], '-'],
+                            input=SCRIPT, text=True, capture_output=True, timeout=180)
+    print(result.stdout, end='')
+    print(result.stderr, end='', file=sys.stderr)
+    if result.returncode:
+        sys.exit(result.returncode)
