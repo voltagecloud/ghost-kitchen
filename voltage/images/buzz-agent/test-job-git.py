@@ -106,16 +106,19 @@ with tempfile.TemporaryDirectory() as tmp:
     assert first['head'] == second
     # The draft endpoint can still show the old head after Git accepted the push.
     pull = forge.pull
+    after_push = []
 
     def delayed_pull(number):
         branch, head = pull(number)
-        if head != second and not sleep.called:
-            return branch, second
+        if head != second:
+            after_push.append(head)
+            if len(after_push) == 1:
+                return branch, second
         return branch, head
 
-    with patch.object(time, 'sleep') as sleep, patch.object(forge, 'pull', delayed_pull):
+    with patch.object(forge, 'pull', delayed_pull):
         update = publish(forge, root / 'second', second, 31)
-        sleep.assert_called_once()
+    assert after_push[:2] == [update['head'], update['head']]
 
     expected = (31, forge.branch, second, update['head'])
     with patch.object(time, 'sleep') as sleep, patch.object(forge, 'pull', return_value=(forge.branch, second)):
