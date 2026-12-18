@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "status": "sample",
+  "target": {
+    "relay": "wss://relay.example.invalid",
+    "manager": "5555555555555555555555555555555555555555555555555555555555555555"
+  },
+  "codex": {
+    "version": "rust-v0.174.0",
+    "archives": {
+      "darwin-arm64": {
+        "target": "aarch64-apple-darwin",
+        "sha256": "129aec211a2fcaffc7292fca4b7d9a413daa87b1cb562b83b31ed3058bb222d0"
+      },
+      "linux-arm64": {
+        "target": "aarch64-unknown-linux-musl",
+        "sha256": "0e9d1672dababe7ff0acdb78126d44faefaba7481805e7f1adad6f96e371275f"
+      },
+      "linux-x64": {
+        "target": "x86_64-unknown-linux-musl",
+        "sha256": "f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1"
+      }
+    },
+    "notices": {
+      "LICENSE": "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
+      "NOTICE": "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915"
+    }
+  }
+}

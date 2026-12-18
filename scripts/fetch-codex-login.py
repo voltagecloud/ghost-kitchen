@@ -1,52 +1,57 @@
 #!/usr/bin/env python3
-"""Fetch the pinned official Codex helper and notices for private setup bundles."""
+"""Fetch the manifest-approved official Codex helper archive and notices.
+
+Writes codex-<target>.tar.gz, CODEX_LICENSE and CODEX_NOTICE to --output-dir.
+package-paseo-setup.py verifies them again, offline, before it packages them.
+"""
 import argparse
 import hashlib
+import importlib.util
 import pathlib
-import shutil
-import tarfile
-import tempfile
+import sys
 import urllib.request
 
-VERSION = 'rust-v0.174.0'
-DIGESTS = {
-    'aarch64-apple-darwin': '129aec211a2fcaffc7292fca4b7d9a413daa87b1cb562b83b31ed3058bb222d0',
-    'aarch64-unknown-linux-musl': '0e9d1672dababe7ff0acdb78126d44faefaba7481805e7f1adad6f96e371275f',
-    'x86_64-unknown-linux-musl': 'f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1',
-}
-NOTICES = {
-    'LICENSE': 'd17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc',
-    'NOTICE': '9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915',
-}
+spec = importlib.util.spec_from_file_location('packager', pathlib.Path(__file__).with_name('package-paseo-setup.py'))
+packager = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(packager)
+
 
 def fetch(url, destination, expected, limit):
     digest = hashlib.sha256()
     size = 0
-    with urllib.request.urlopen(url, timeout=60) as response, destination.open('wb') as output:
-        while chunk := response.read(1024 * 1024):
-            size += len(chunk)
-            if size > limit:
-                raise ValueError('Pinned helper download exceeds its size limit')
-            digest.update(chunk)
-            output.write(chunk)
-    if digest.hexdigest() != expected:
-        raise ValueError('Pinned helper download digest mismatch')
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response, destination.open('wb') as output:
+            while chunk := response.read(1024 * 1024):
+                size += len(chunk)
+                if size > limit:
+                    raise ValueError(f'{url} exceeds its size limit')
+                digest.update(chunk)
+                output.write(chunk)
+        if digest.hexdigest() != expected:
+            raise ValueError(f'{url} does not match the approved digest')
+    except BaseException:
+        # Never leave an unverified download where the packager could pick it up.
+        destination.unlink(missing_ok=True)
+        raise
+
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--target', choices=DIGESTS, required=True)
-parser.add_argument('--output', type=pathlib.Path, required=True)
+parser.add_argument('--manifest', type=pathlib.Path, required=True)
+parser.add_argument('--platform', choices=['darwin', 'linux'], required=True)
+parser.add_argument('--arch', choices=['arm64', 'x64'], required=True)
+parser.add_argument('--output-dir', type=pathlib.Path, required=True)
 args = parser.parse_args()
-args.output.parent.mkdir(parents=True, exist_ok=True)
-with tempfile.TemporaryDirectory() as temporary:
-    archive = pathlib.Path(temporary) / 'codex.tar.gz'
-    filename = f'codex-{args.target}'
-    fetch(f'https://github.com/openai/codex/releases/download/{VERSION}/{filename}.tar.gz', archive, DIGESTS[args.target], 150 * 1024 * 1024)
-    with tarfile.open(archive) as source:
-        member = source.getmember(filename)
-        if not member.isfile() or member.size > 512 * 1024 * 1024:
-            raise ValueError('Unexpected pinned helper archive layout')
-        with source.extractfile(member) as binary, args.output.open('wb') as output:
-            shutil.copyfileobj(binary, output)
-    args.output.chmod(0o755)
-    for name, digest in NOTICES.items():
-        fetch(f'https://raw.githubusercontent.com/openai/codex/{VERSION}/{name}', args.output.parent / f'CODEX_{name}', digest, 1024 * 1024)
+try:
+    manifest = packager.load_manifest(args.manifest)
+    entry = packager.helper_entry(manifest, args.platform, args.arch)
+except packager.ReleaseError as error:
+    sys.exit(f'fetch-codex-login: {error}')
+version = manifest['codex']['version']
+args.output_dir.mkdir(parents=True, exist_ok=True)
+name = f"codex-{entry['target']}.tar.gz"
+fetch(f'https://github.com/openai/codex/releases/download/{version}/{name}',
+      args.output_dir / name, entry['sha256'], packager.ARCHIVE_LIMIT)
+for notice, digest in manifest['codex']['notices'].items():
+    fetch(f'https://raw.githubusercontent.com/openai/codex/{version}/{notice}',
+          args.output_dir / f'CODEX_{notice}', digest, packager.NOTICE_LIMIT)
+print(args.output_dir / name)

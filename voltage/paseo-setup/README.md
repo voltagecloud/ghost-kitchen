@@ -11,3 +11,73 @@ bundle. A checkout alone does not provide one.
 
 See [developer onboarding](../onboarding.md) and the
 [operator checklist](../remote-agents.md).
+
+## Release a bundle
+
+A release manifest binds a bundle to one enrollment destination and one
+approved sign-in helper. It is nonsecret, but it names your deployment, so
+keep it out of this public repository. Start from
+[the sample](../../scripts/paseo-setup-manifest.sample.json):
+
+- `target`: the relay URL and manager public key, copied from the deployment's
+  reviewed configuration (for example its Terraform and manager values). Never
+  copy them from what a live relay reports.
+- `codex`: the official Codex release version, the SHA-256 of each platform's
+  release archive, and the SHA-256 of its `LICENSE` and `NOTICE`. Take them
+  from the upstream release and review them like code.
+- `status`: `sample` (sign-in stays disabled), `proposed` (review builds
+  only), or `approved`. Only the operator who owns the deployment sets
+  `approved`.
+
+The [Setup release workflow](../../.github/workflows/setup-release.yml) is the
+supported build path. In this public repository it builds only the sample.
+Release from a private repository that calls it, so the manifest, run logs,
+artifacts, caches and releases stay private:
+
+```yaml
+on: workflow_dispatch
+jobs:
+  setup:
+    uses: voltagecloud/ghost-kitchen/.github/workflows/setup-release.yml@<full-sha>
+    with: { revision: <full-sha>, publish: false }
+    secrets: { manifest: "${{ secrets.GHOST_KITCHEN_SETUP_MANIFEST }}" }
+    permissions: { contents: write }
+```
+
+Use the same reviewed 40-character commit in both places. GitHub checks the
+publish job's permissions even when it will skip that job. The caller must
+allow `contents: write`. The build jobs use only `contents: read`.
+With `publish: false`, the workflow uploads artifacts and skips publication.
+It accepts only sample or approved manifests. Verify proposed builds offline on a trusted
+private host with `package --allow-unapproved` and `verify --codex-archive`.
+Only after operator approval may a separate release run use an `approved`
+manifest and `publish: true`.
+
+Store the manifest as that repository's
+`GHOST_KITCHEN_SETUP_MANIFEST` secret; the repository needs at least one
+commit to hold the release tag. Enable release immutability in its settings. Each platform job builds the CLI with
+`GHOST_KITCHEN_CHATGPT_TARGET` from the manifest, fetches the helper at its
+approved digest, then packages and verifies the bundle. Publishing verifies
+every bundle again and creates the `buzz-cli-<first-12-hex>` prerelease. It never
+overwrites an existing one. A `proposed` manifest packages review bundles
+whose sign-in works once installed; never distribute them.
+
+Every check also runs offline on any host:
+
+```bash
+python3 -I scripts/package-paseo-setup.py target --manifest manifest.json
+python3 -I scripts/package-paseo-setup.py verify --require-approved \
+  --codex-archive codex-aarch64-apple-darwin.tar.gz \
+  --manifest manifest.json --archive buzz-setup-macos-arm64.tar.gz \
+  --revision <full-sha> --platform darwin --arch arm64
+python3 -I scripts/test_package_paseo_setup.py
+```
+
+`verify` checks the archive against its `.sha256` file, the CLI and helper
+against `release.json`, and the plugin target against the manifest. It also
+checks that the CLI was compiled for that target, that both executables match
+the platform, and that the helper version and notices are the approved ones.
+For publication, supply the official helper archive so verification can compare the executable byte for byte.
+Private releases require a pinned install for each update. The plugin does not discover them automatically.
+Developers install with
+`BUZZ_SETUP_REPO=<private-repo> install.sh --tag buzz-cli-<first-12-hex> --revision <full-sha>`.
