@@ -264,7 +264,11 @@ def client():
     if args.action == 'publish':
         def git(*args):
             return execute(['git', *args], os.environ, Path.cwd())
-        patch = git('diff', '--binary', '--cached', '--no-ext-diff', '--no-textconv', '--no-renames', 'HEAD')
+        with tempfile.TemporaryFile() as staged:
+            execute(['git', 'diff', '--binary', '--cached', '--no-ext-diff', '--no-textconv',
+                     '--no-renames', 'HEAD'], os.environ, Path.cwd(), output=staged)
+            staged.seek(0)
+            patch = staged.read(MAX_PATCH + 1)
         check(0 < len(patch) <= MAX_PATCH, 'stage your changes first (16 MiB maximum patch)')
         req.update(parent=git('rev-parse', 'HEAD').decode().strip(), tree=git('write-tree').decode().strip(),
                    length=len(patch), message=args.message,

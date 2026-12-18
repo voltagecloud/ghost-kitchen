@@ -31,9 +31,10 @@ class ToolIsolation(unittest.TestCase):
         owner = 'c' * 64
         run = '12345678-abcd-1234-abcd-123456789012'
         fields = f'v=1&kitchen=k&run={run}&session=s&attempt=1&projects=p&exp=2000000000'
-        events = dict(BUZZ_JOB_EVENT_OWNER=owner, BUZZ_JOB_EVENT_ISOLATED='1',
+        events = dict(BUZZ_JOB_EVENT_OWNER=owner,
                       BUZZ_JOB_EVENT_SCOPE=json.dumps(dict(project='p', kitchen='k', run=run, session='s', attempt='1')),
-                      BUZZ_JOB_EVENT_JOURNAL='mount', BUZZ_JOB_EVENT_GRANT=json.dumps(['scope', owner, fields, 'sig']))
+                      BUZZ_JOB_EVENT_SOCKET='/run/buzz-job/private/events.sock',
+                      BUZZ_JOB_EVENT_GRANT=json.dumps(['scope', owner, fields, 'sig']))
         record = dict(developer='fixture', git={}, github={'token': 'fixture-value'}, models={'other': 'private'})
         policy = Path(self.dir.name) / 'pin.json'
         policy.write_text(json.dumps({'fixture': dict(controller=owner, projects={'p': dict(
@@ -41,9 +42,11 @@ class ToolIsolation(unittest.TestCase):
         with patch.object(profile.os.path, 'ismount', return_value=True), \
                 patch.dict(os.environ, {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}), \
                 patch.object(profile.subprocess, 'Popen') as spawn:
-            profile.start_job_git(record, {}, policy)
+            with patch.object(profile.os.path, 'ismount', return_value=False):
+                profile.start_job_git(record, events, policy)
             profile.start_job_git(dict(record, developer='other'), events, policy)
-            for invalid in [dict(events, BUZZ_JOB_EVENT_OWNER='a'*64),
+            for invalid in [dict(events, BUZZ_JOB_EVENT_SOCKET='/other'),
+                            dict(events, BUZZ_JOB_EVENT_OWNER='a'*64),
                             dict(events, BUZZ_JOB_EVENT_GRANT=json.dumps(['scope',owner,fields+'x','sig'])),
                             dict(events, BUZZ_JOB_EVENT_SCOPE=events['BUZZ_JOB_EVENT_SCOPE'].replace(run, run[::-1]))]:
                 with self.assertRaises(profile.Refused):
