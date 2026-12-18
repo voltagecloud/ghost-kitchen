@@ -104,7 +104,28 @@ with tempfile.TemporaryDirectory() as tmp:
     first = publish(forge, root / 'first', original)
     second = checkout(forge, root / 'second', 31)
     assert first['head'] == second
-    publish(forge, root / 'second', second, 31)
+    # The draft endpoint can still show the old head after Git accepted the push.
+    pull = forge.pull
+
+    def delayed_pull(number):
+        branch, head = pull(number)
+        if head != second and not sleep.called:
+            return branch, second
+        return branch, head
+
+    with patch.object(time, 'sleep') as sleep, patch.object(forge, 'pull', delayed_pull):
+        update = publish(forge, root / 'second', second, 31)
+        sleep.assert_called_once()
+
+    expected = (31, forge.branch, second, update['head'])
+    with patch.object(time, 'sleep') as sleep, patch.object(forge, 'pull', return_value=(forge.branch, second)):
+        refused(forge.confirm_push, *expected)
+        assert sleep.call_count == 3
+    for changed in [(forge.branch, original), ('order-up/other', second)]:
+        with patch.object(time, 'sleep') as sleep, patch.object(forge, 'pull', return_value=changed):
+            refused(forge.confirm_push, *expected)
+            sleep.assert_not_called()
+
     assert git(remote, 'rev-parse', 'main').decode().strip() == original
     pr = forge.api('repos/org/project/pulls/31')
     for bad in [dict(pr, draft=False), dict(pr, user={'id': 5}), dict(pr, state='closed'),
@@ -115,4 +136,4 @@ with tempfile.TemporaryDirectory() as tmp:
     refused(forge.pull, '../other')
     forge.expires = 1
     refused(dispatch, forge, {'action': 'status'})
-    print('PASS: signed draft, signed update, tree identity, replay, stale head, scope and expiry')
+    print('PASS: signed draft, delayed update, tree identity, replay, stale and divergent heads, scope and expiry')
