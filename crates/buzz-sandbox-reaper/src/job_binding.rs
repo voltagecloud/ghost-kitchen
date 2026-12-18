@@ -1,5 +1,4 @@
-//! Manager-side binding of controller-signed NIP-JE job grants and private
-//! per-attempt journal PVCs.
+//! Manager-side binding of controller-signed NIP-JE job grants.
 //!
 //! Only a developer's configured `job_controller_pubkey` (strictly distinct
 //! from the human chat owner and agent keys) may register a job binding via
@@ -9,36 +8,18 @@
 //! manager injects the verified `BUZZ_JOB_EVENT_*` settings into
 //! `Target::Managed.env` and enables `pod_options.tool_isolation = true` with
 //! `enable_subagents = false` per launch—working uniformly across direct,
-//! Claude, Codex, and Gemini routed subscriptions.
+//! Claude, Codex, and Gemini routed subscriptions. The Sandbox Pod backs
+//! `/run/buzz-job` with a provider-only in-memory `emptyDir` instead of a
+//! per-attempt PVC or seed Pod.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use buzz_backend_kubernetes::provider::Target;
 use buzz_backend_kubernetes::wire::Request;
-use buzz_sdk::isolation::{JOB_JOURNAL_SOCKET, PROVIDER_GID, PROVIDER_UID};
-
-const RUN_AS_UID: i64 = PROVIDER_UID as i64;
-const RUN_AS_GID: i64 = PROVIDER_GID as i64;
-
-fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
-    let bytes = bytes.as_ref();
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
+use buzz_sdk::isolation::JOB_JOURNAL_SOCKET;
 use buzz_sdk::job_events::{ScopeGrant, ScopeIds, MAX_GRANT_LIFETIME_SECS};
-use k8s_openapi::api::core::v1::{
-    Capabilities, Container, PersistentVolumeClaim, PersistentVolumeClaimSpec,
-    PersistentVolumeClaimVolumeSource, Pod, PodSecurityContext, PodSpec, ResourceRequirements,
-    SeccompProfile, Secret, SecurityContext, Toleration, Volume, VolumeMount,
-    VolumeResourceRequirements,
-};
-use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
+use k8s_openapi::api::core::v1::Secret;
+use kube::api::{DeleteParams, ListParams, PostParams};
 use kube::{Api, Client};
 use nostr::{EventId, PublicKey, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -49,36 +30,21 @@ use uuid::Uuid;
 use crate::manager::{Developer, Manager};
 
 pub(crate) const BINDING_LABEL: &str = "buzz.voltage.cloud/job-binding";
-pub(crate) const JOURNAL_LABEL: &str = "buzz.voltage.cloud/job-journal";
 pub(crate) const EXPIRES_LABEL: &str = "buzz.voltage.cloud/job-expires-at";
 const DATA_KEY: &str = "binding.json";
 const JOURNAL_SOCKET: &str = JOB_JOURNAL_SOCKET;
-const JOURNAL_SIZE: &str = "64Mi";
-/// Grace window after grant expiry before reaping an unused journal PVC.
+/// Grace window after grant expiry before reaping an unused job-binding Secret.
 const REAP_GRACE_SECS: u64 = 15 * 60;
-// Include cluster scale-up, CSI registration and volume attachment on cold nodes.
-// The hosted receiver waits 210 seconds, leaving room for cleanup and the reply.
-const SEED_TIMEOUT: Duration = Duration::from_secs(180);
-const SEED_POLL: Duration = Duration::from_millis(250);
 
-/// Seed script executed once by a rootless `10001:10001` Pod to initialize a
-/// newly provisioned journal PVC. Matches `job_journal.rs::CHECK` byte-for-byte.
-const SEED_SCRIPT: &str = r#"
-set -eu
-cd /run/buzz-job
-marker=".claim-$1"
-file="private/$2.json"
-if [ -f "$marker" ] && [ -f "$file" ]; then
-    exit 0
-fi
-umask 077
-mkdir -p private
-chmod g-s,u=rwx,go= private
-: > "$marker"
-chmod 0600 "$marker"
-printf '%s' '{"next_seq":0,"pending":[]}' > "$file"
-chmod 0600 "$file"
-"#;
+fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 /// Signed `Op::JobBind` payload sent by a developer's configured job controller.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -92,6 +58,8 @@ pub(crate) struct JobBindRequest {
     pub grant_tag: Vec<String>,
     #[serde(default = "default_isolated")]
     pub isolated: bool,
+    #[serde(default)]
+    pub allow_open_revision: bool,
 }
 
 fn default_isolated() -> bool {
@@ -112,23 +80,24 @@ struct StoredBinding {
     scope: ScopeIds,
     grant_tag: Vec<String>,
     claim: String,
-    claim_uid: Uuid,
     expires_at: u64,
     isolated: bool,
+    #[serde(default)]
+    allow_open_revision: bool,
 }
 
 fn refused(code: &str, error: &str) -> Value {
     json!({"ok": false, "code": code, "error": error})
 }
 
-/// Deterministic journal filename and PVC name matching
+/// Deterministic journal binding pin matching
 /// `buzz_backend_kubernetes::job_journal::Journal::resolve` byte-for-byte.
-pub(crate) fn journal_names(
+pub(crate) fn journal_pin(
     developer: &Developer,
     controller: PublicKey,
     request: &JobBindRequest,
     relay_url: &str,
-) -> Result<(String, String), Value> {
+) -> Result<String, Value> {
     let key = serde_json::to_vec(&(controller, request.agent, &request.scope))
         .map_err(|_| refused("job_bind_invalid", "invalid job scope"))?;
     let file = hex_encode(Sha256::digest(key));
@@ -141,8 +110,10 @@ pub(crate) fn journal_names(
         &file,
     ))
     .map_err(|_| refused("job_bind_invalid", "invalid job journal binding"))?;
-    let claim = format!("job-{}", &hex_encode(Sha256::digest(binding))[..48]);
-    Ok((file, claim))
+    Ok(format!(
+        "job-{}",
+        &hex_encode(Sha256::digest(binding))[..48]
+    ))
 }
 
 fn binding_secret_name(
@@ -205,8 +176,8 @@ fn validate_grant(
     Ok(grant)
 }
 
-/// Handle `Op::JobBind`: validate the controller-signed grant, ensure and seed
-/// the private `job-<48-hex>` PVC, and persist the launch binding Secret.
+/// Handle `Op::JobBind`: validate the controller-signed grant and persist the
+/// launch binding Secret (without creating any per-attempt PVC or seed Pod).
 pub(crate) async fn bind(
     manager: &Manager,
     developer: &Developer,
@@ -246,7 +217,7 @@ async fn bind_inner(
         now,
     )?;
 
-    let (file, claim) = journal_names(developer, controller, &request, &relay_url)?;
+    let claim = journal_pin(developer, controller, &request, &relay_url)?;
     let secret_name = binding_secret_name(
         &developer.namespace,
         request.agent,
@@ -255,8 +226,6 @@ async fn bind_inner(
         &relay_url,
     )?;
 
-    // Pre-check any existing binding before creating or seeding a PVC so a
-    // conflicting active attempt never leaks an orphan PVC.
     let secrets: Api<Secret> = Api::namespaced(manager.client().clone(), &developer.namespace);
     if let Some(existing) = secrets.get_opt(&secret_name).await.map_err(|_| {
         refused(
@@ -275,13 +244,14 @@ async fn bind_inner(
                     && prev.grant_tag == request.grant_tag
                     && prev.claim == claim
                     && prev.isolated == request.isolated
+                    && prev.allow_open_revision == request.allow_open_revision
                 {
                     return Ok(json!({
                         "ok": true,
                         "claim": prev.claim,
-                        "claim_uid": prev.claim_uid.to_string(),
                         "expires_at": prev.expires_at,
                         "isolated": prev.isolated,
+                        "allow_open_revision": prev.allow_open_revision,
                     }));
                 }
                 return Err(refused(
@@ -297,33 +267,6 @@ async fn bind_inner(
         }
     }
 
-    let claim_uid = ensure_journal_pvc(
-        manager.client(),
-        &developer.namespace,
-        &claim,
-        grant.expires_at,
-        manager.job_journal_storage_class(),
-    )
-    .await?;
-
-    if manager.should_seed_job_journal() {
-        let image = manager
-            .sandbox_defaults()
-            .get("image")
-            .and_then(Value::as_str)
-            .ok_or_else(|| refused("job_journal_unavailable", "manager has no agent image"))?;
-        seed_journal_pvc(
-            manager.client(),
-            &developer.namespace,
-            image,
-            manager.sandbox_defaults(),
-            &claim,
-            claim_uid,
-            &file,
-        )
-        .await?;
-    }
-
     let stored = StoredBinding {
         version: 1,
         controller,
@@ -334,9 +277,9 @@ async fn bind_inner(
         scope: request.scope,
         grant_tag: request.grant_tag,
         claim: claim.clone(),
-        claim_uid,
         expires_at: grant.expires_at,
         isolated: request.isolated,
+        allow_open_revision: request.allow_open_revision,
     };
     save_binding_secret(
         manager.client(),
@@ -350,327 +293,10 @@ async fn bind_inner(
     Ok(json!({
         "ok": true,
         "claim": claim,
-        "claim_uid": claim_uid.to_string(),
         "expires_at": grant.expires_at,
         "isolated": request.isolated,
+        "allow_open_revision": request.allow_open_revision,
     }))
-}
-
-async fn ensure_journal_pvc(
-    client: &Client,
-    namespace: &str,
-    claim: &str,
-    expires_at: u64,
-    storage_class: Option<&str>,
-) -> Result<Uuid, Value> {
-    let api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
-    let mut pvc = PersistentVolumeClaim {
-        spec: Some(PersistentVolumeClaimSpec {
-            access_modes: Some(vec!["ReadWriteOnce".into()]),
-            storage_class_name: storage_class.map(str::to_owned),
-            resources: Some(VolumeResourceRequirements {
-                requests: Some(BTreeMap::from([(
-                    "storage".into(),
-                    Quantity(JOURNAL_SIZE.into()),
-                )])),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    pvc.metadata.name = Some(claim.to_owned());
-    pvc.metadata.namespace = Some(namespace.to_owned());
-    pvc.metadata.labels = Some(BTreeMap::from([
-        (JOURNAL_LABEL.into(), "true".into()),
-        (EXPIRES_LABEL.into(), expires_at.to_string()),
-    ]));
-
-    let created = match api.create(&PostParams::default(), &pvc).await {
-        Ok(p) => p,
-        Err(kube::Error::Api(err)) if err.code == 409 => {
-            let existing = api.get(claim).await.map_err(|_| {
-                refused(
-                    "job_journal_unavailable",
-                    "could not inspect job journal PVC",
-                )
-            })?;
-            // Extend EXPIRES_LABEL when re-binding an existing journal PVC so
-            // prune_expired cannot reap an active re-bound journal using the prior expiry.
-            let prior_expiry = existing
-                .metadata
-                .labels
-                .as_ref()
-                .and_then(|l| l.get(EXPIRES_LABEL))
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            if prior_expiry < expires_at && existing.metadata.deletion_timestamp.is_none() {
-                let patch = json!({
-                    "metadata": {
-                        "labels": {
-                            EXPIRES_LABEL: expires_at.to_string(),
-                        }
-                    }
-                });
-                let _ = api
-                    .patch(claim, &PatchParams::default(), &Patch::Merge(&patch))
-                    .await;
-            }
-            existing
-        }
-        Err(_) => {
-            return Err(refused(
-                "job_journal_unavailable",
-                "could not create job journal PVC",
-            ))
-        }
-    };
-    if created.metadata.deletion_timestamp.is_some()
-        || created
-            .metadata
-            .labels
-            .as_ref()
-            .and_then(|l| l.get(JOURNAL_LABEL))
-            .map(String::as_str)
-            != Some("true")
-    {
-        return Err(refused(
-            "job_journal_unavailable",
-            "existing PVC is not an active managed job journal",
-        ));
-    }
-    let raw_uid = created
-        .metadata
-        .uid
-        .as_deref()
-        .ok_or_else(|| refused("job_journal_unavailable", "job journal PVC missing UID"))?;
-    let uid = Uuid::parse_str(raw_uid)
-        .map_err(|_| refused("job_journal_unavailable", "invalid job journal PVC UID"))?;
-    if uid.is_nil() {
-        return Err(refused(
-            "job_journal_unavailable",
-            "nil job journal PVC UID",
-        ));
-    }
-    Ok(uid)
-}
-
-// WaitForFirstConsumer binds the journal in the seed pod's zone. A worker
-// with a zonal account disk must be able to mount both disks on one node.
-// Only an operator can set these per-namespace hints, never a job request.
-fn seed_selector(
-    mut selector: Option<BTreeMap<String, String>>,
-    namespace: &str,
-    zones: Option<&str>,
-) -> Result<Option<BTreeMap<String, String>>, Value> {
-    const ZONE: &str = "topology.kubernetes.io/zone";
-    let invalid = || {
-        refused(
-            "job_journal_unavailable",
-            "invalid journal zone configuration",
-        )
-    };
-    let Some(zones) = zones else {
-        return Ok(selector);
-    };
-    let zones: BTreeMap<String, String> = serde_json::from_str(zones).map_err(|_| invalid())?;
-    if let Some(zone) = zones.get(namespace) {
-        let labels = selector.get_or_insert_default();
-        if zone.is_empty()
-            || zone.len() > 63
-            || !zone.starts_with(|c: char| c.is_ascii_alphanumeric())
-            || !zone.ends_with(|c: char| c.is_ascii_alphanumeric())
-            || !zone
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-            || labels
-                .get(ZONE)
-                .is_some_and(|configured| configured != zone)
-        {
-            return Err(invalid());
-        }
-        labels.insert(ZONE.into(), zone.clone());
-    }
-    Ok(selector)
-}
-
-async fn seed_journal_pvc(
-    client: &Client,
-    namespace: &str,
-    image: &str,
-    defaults: &serde_json::Map<String, Value>,
-    claim: &str,
-    claim_uid: Uuid,
-    file: &str,
-) -> Result<(), Value> {
-    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
-    let pod_name = format!("seed-{claim}");
-    let pod_opts = defaults.get("pod_options").and_then(Value::as_object);
-    let node_selector: Option<BTreeMap<String, String>> = pod_opts
-        .and_then(|o| o.get("node_selector"))
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let zones =
-        std::env::var_os("BUZZ_JOB_JOURNAL_ZONES").map(|s| s.to_string_lossy().into_owned());
-    let node_selector = seed_selector(node_selector, namespace, zones.as_deref())?;
-    let tolerations: Option<Vec<Toleration>> = pod_opts
-        .and_then(|o| o.get("tolerations"))
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let service_account_name = defaults
-        .get("service_account")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let priority_class_name = pod_opts
-        .and_then(|o| o.get("priority_class_name"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let seed_pod = Pod {
-        metadata: kube::core::ObjectMeta {
-            name: Some(pod_name.clone()),
-            namespace: Some(namespace.to_owned()),
-            labels: Some(BTreeMap::from([
-                (JOURNAL_LABEL.into(), "seed".into()),
-                (
-                    "app.kubernetes.io/managed-by".into(),
-                    "buzz-backend-kubernetes".into(),
-                ),
-            ])),
-            ..Default::default()
-        },
-        spec: Some(PodSpec {
-            restart_policy: Some("Never".into()),
-            service_account_name,
-            automount_service_account_token: Some(false),
-            active_deadline_seconds: Some(60),
-            node_selector,
-            tolerations,
-            priority_class_name,
-            security_context: Some(PodSecurityContext {
-                run_as_non_root: Some(true),
-                run_as_user: Some(RUN_AS_UID),
-                run_as_group: Some(RUN_AS_GID),
-                fs_group: Some(RUN_AS_GID),
-                fs_group_change_policy: Some("OnRootMismatch".into()),
-                seccomp_profile: Some(SeccompProfile {
-                    type_: "RuntimeDefault".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            containers: vec![Container {
-                name: "seed-job-journal".into(),
-                image: Some(image.to_owned()),
-                command: Some(vec!["/bin/sh".into(), "-ec".into(), SEED_SCRIPT.into()]),
-                args: Some(vec!["seed".into(), claim_uid.to_string(), file.to_owned()]),
-                volume_mounts: Some(vec![VolumeMount {
-                    name: "job-journal".into(),
-                    mount_path: "/run/buzz-job".into(),
-                    ..Default::default()
-                }]),
-                resources: Some(ResourceRequirements {
-                    requests: Some(BTreeMap::from([
-                        ("cpu".into(), Quantity("50m".into())),
-                        ("memory".into(), Quantity("64Mi".into())),
-                        ("ephemeral-storage".into(), Quantity("64Mi".into())),
-                    ])),
-                    limits: Some(BTreeMap::from([
-                        ("cpu".into(), Quantity("200m".into())),
-                        ("memory".into(), Quantity("128Mi".into())),
-                        ("ephemeral-storage".into(), Quantity("64Mi".into())),
-                    ])),
-                    ..Default::default()
-                }),
-                security_context: Some(SecurityContext {
-                    allow_privilege_escalation: Some(false),
-                    read_only_root_filesystem: Some(true),
-                    capabilities: Some(Capabilities {
-                        drop: Some(vec!["ALL".into()]),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }],
-            volumes: Some(vec![Volume {
-                name: "job-journal".into(),
-                persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
-                    claim_name: claim.to_owned(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-
-    let deadline = tokio::time::Instant::now() + SEED_TIMEOUT;
-    match pods.create(&PostParams::default(), &seed_pod).await {
-        Ok(_) => {}
-        Err(kube::Error::Api(err)) if err.code == 409 => {
-            // A prior Failed or terminating seed pod would cause the loop below
-            // to immediately observe the stale Failed status and abort bind.
-            if let Ok(existing) = pods.get(&pod_name).await {
-                let phase = existing.status.as_ref().and_then(|s| s.phase.as_deref());
-                let stale = existing.metadata.deletion_timestamp.is_some()
-                    || matches!(phase, Some("Failed"));
-                if stale {
-                    let _ = pods.delete(&pod_name, &DeleteParams::default()).await;
-                    while tokio::time::Instant::now() < deadline {
-                        match pods.get(&pod_name).await {
-                            Err(kube::Error::Api(e)) if e.code == 404 => break,
-                            _ => tokio::time::sleep(SEED_POLL).await,
-                        }
-                    }
-                    match pods.create(&PostParams::default(), &seed_pod).await {
-                        Ok(_) => {}
-                        Err(kube::Error::Api(e)) if e.code == 409 => {}
-                        Err(_) => {
-                            return Err(refused(
-                                "job_journal_unavailable",
-                                "could not restart job journal seed pod",
-                            ))
-                        }
-                    }
-                }
-            }
-        }
-        Err(_) => {
-            return Err(refused(
-                "job_journal_unavailable",
-                "could not start job journal seed pod",
-            ))
-        }
-    }
-
-    let outcome = loop {
-        match pods.get(&pod_name).await {
-            Ok(p) => match p.status.and_then(|s| s.phase).as_deref() {
-                Some("Succeeded") => break Ok(()),
-                Some("Failed") => {
-                    break Err(refused(
-                        "job_journal_unavailable",
-                        "job journal seed pod failed",
-                    ))
-                }
-                _ => {}
-            },
-            Err(_) => {
-                break Err(refused(
-                    "job_journal_unavailable",
-                    "lost track of job journal seed pod",
-                ))
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break Err(refused(
-                "job_journal_unavailable",
-                "timed out waiting for job journal seed pod",
-            ));
-        }
-        tokio::time::sleep(SEED_POLL).await;
-    };
-    let _ = pods.delete(&pod_name, &DeleteParams::background()).await;
-    outcome
 }
 
 async fn save_binding_secret(
@@ -832,12 +458,12 @@ pub(crate) async fn apply(
     env.insert("BUZZ_JOB_EVENT_GRANT".into(), grant_json);
     env.insert("BUZZ_JOB_EVENT_SCOPE".into(), scope_json);
     env.insert("BUZZ_JOB_EVENT_SOCKET".into(), JOURNAL_SOCKET.into());
-    env.insert(
-        "BUZZ_JOB_EVENT_JOURNAL".into(),
-        format!("{}@{}", stored.claim, stored.claim_uid),
-    );
+    env.insert("BUZZ_JOB_EVENT_JOURNAL".into(), stored.claim);
     if stored.isolated {
         env.insert("BUZZ_JOB_EVENT_ISOLATED".into(), "1".into());
+    }
+    if stored.allow_open_revision {
+        env.insert("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION".into(), "1".into());
     }
 
     // Enable tool isolation and disable subagents per-launch so job observations
@@ -858,8 +484,7 @@ pub(crate) async fn apply(
     Ok(())
 }
 
-/// Best-effort cleanup of expired job-binding Secrets and unmounted expired
-/// `job-journal` PVCs in `namespace`. Never deletes a PVC referenced by any Pod.
+/// Best-effort cleanup of expired job-binding Secrets in `namespace`.
 pub(crate) async fn prune_expired(client: &Client, namespace: &str, now_unix: u64) {
     let secrets: Api<Secret> = Api::namespaced(client.clone(), namespace);
     if let Ok(list) = secrets
@@ -879,42 +504,6 @@ pub(crate) async fn prune_expired(client: &Client, namespace: &str, now_unix: u6
                     let _ = secrets.delete(name, &DeleteParams::background()).await;
                 }
             }
-        }
-    }
-
-    let claims: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
-    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
-    let Ok(pvc_list) = claims
-        .list(&ListParams::default().labels(&format!("{JOURNAL_LABEL}=true")))
-        .await
-    else {
-        return;
-    };
-    let Ok(pod_list) = pods.list(&ListParams::default()).await else {
-        return;
-    };
-    let in_use: std::collections::HashSet<String> = pod_list
-        .into_iter()
-        .filter_map(|p| p.spec.and_then(|s| s.volumes))
-        .flatten()
-        .filter_map(|v| v.persistent_volume_claim.map(|c| c.claim_name))
-        .collect();
-    for pvc in pvc_list {
-        let Some(name) = pvc.metadata.name.as_deref() else {
-            continue;
-        };
-        if in_use.contains(name) || pvc.metadata.deletion_timestamp.is_some() {
-            continue;
-        }
-        let expired = pvc
-            .metadata
-            .labels
-            .as_ref()
-            .and_then(|l| l.get(EXPIRES_LABEL))
-            .and_then(|s| s.parse::<u64>().ok())
-            .is_some_and(|exp| exp.saturating_add(REAP_GRACE_SECS) <= now_unix);
-        if expired {
-            let _ = claims.delete(name, &DeleteParams::background()).await;
         }
     }
 }
@@ -944,31 +533,6 @@ mod tests {
     }
 
     #[test]
-    fn journal_zone_preserves_pool_and_other_homes_and_refuses_conflicts() {
-        let base = Some(BTreeMap::from([("workload".into(), "agents".into())]));
-        let map = Some(r#"{"home-a":"zone-a"}"#);
-        assert_eq!(seed_selector(base.clone(), "home-a", None).unwrap(), base);
-        assert_eq!(seed_selector(base.clone(), "home-b", map).unwrap(), base);
-        let pinned = seed_selector(base.clone(), "home-a", map).unwrap();
-        let labels = pinned.as_ref().unwrap();
-        assert_eq!(labels["topology.kubernetes.io/zone"], "zone-a");
-        assert_eq!(labels["workload"], "agents");
-        assert_eq!(
-            seed_selector(pinned.clone(), "home-a", map).unwrap(),
-            pinned
-        );
-        for bad in [
-            "{",
-            r#"{"home-a":"zone-b"}"#,
-            r#"{"home-a":"bad/value"}"#,
-            r#"{"home-a":""}"#,
-        ] {
-            assert!(seed_selector(pinned.clone(), "home-a", Some(bad)).is_err());
-        }
-        assert!(seed_selector(base, "home-a", Some(r#"{"home-a":"bad/value"}"#)).is_err());
-    }
-
-    #[test]
     fn config_rejects_owner_collision_and_accepts_distinct_job_controller() {
         let owner = Keys::generate();
         let ctrl = Keys::generate();
@@ -981,10 +545,10 @@ mod tests {
         );
         // Same key as chat owner is refused.
         assert!(ManagerConfig::parse(&test_config(&owner, Some(&owner)).to_string()).is_err());
-        // Invalid storage class is refused.
-        let mut bad_sc = test_config(&owner, Some(&ctrl));
-        bad_sc["job_journal_storage_class"] = "BAD_SC".into();
-        assert!(ManagerConfig::parse(&bad_sc.to_string()).is_err());
+        // Deprecated job_journal_storage_class is accepted and ignored so existing ConfigMaps load cleanly.
+        let mut legacy = test_config(&owner, Some(&ctrl));
+        legacy["job_journal_storage_class"] = "gp3".into();
+        assert!(ManagerConfig::parse(&legacy.to_string()).is_ok());
     }
 
     #[tokio::test]
@@ -1014,8 +578,7 @@ mod tests {
             client.clone(),
             crate::enroll::tests::offline(Default::default()),
         )
-        .with_sandbox_defaults(defaults.clone())
-        .without_job_journal_seed();
+        .with_sandbox_defaults(defaults.clone());
 
         let channel_id = Uuid::new_v4();
         let thread_root = EventId::from_byte_array([0xcd; 32]);
@@ -1048,28 +611,9 @@ mod tests {
             scope: scope.clone(),
             grant_tag: grant_tag.clone(),
             isolated: true,
+            allow_open_revision: false,
         };
-        // Pre-insert the deterministic Bound PVC with a real UUID (simulating EKS/k3d).
-        let (_, claim) =
-            journal_names(&test_dev, controller.public_key(), &bind_req_1, relay).unwrap();
-        let claim_uid = Uuid::new_v4();
-        state.lock().unwrap().claims.insert(
-            claim.clone(),
-            json!({
-                "apiVersion": "v1",
-                "kind": "PersistentVolumeClaim",
-                "metadata": {
-                    "name": claim,
-                    "namespace": "agent-ns-dev",
-                    "uid": claim_uid.to_string(),
-                    "labels": {
-                        JOURNAL_LABEL: "true",
-                        EXPIRES_LABEL: grant.expires_at.to_string(),
-                    }
-                },
-                "status": {"phase": "Bound"}
-            }),
-        );
+        let claim = journal_pin(&test_dev, controller.public_key(), &bind_req_1, relay).unwrap();
 
         let bind_payload = json!({
             "agent": agent.public_key().to_hex(),
@@ -1098,7 +642,7 @@ mod tests {
             );
         }
 
-        // Configured job controller succeeds.
+        // Configured job controller succeeds without creating any PVC or seed Pod.
         let ev = build_request(
             &controller,
             &mgr_keys.public_key(),
@@ -1113,7 +657,18 @@ mod tests {
         let reply = job.work.run(&manager).await;
         assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!(reply["claim"], claim);
-        assert_eq!(reply["claim_uid"], claim_uid.to_string());
+        assert!(reply.get("claim_uid").is_none());
+        {
+            let current = state.lock().unwrap();
+            assert!(
+                current.claims.is_empty(),
+                "Op::JobBind must not create PVCs"
+            );
+            assert!(
+                current.pods.is_empty(),
+                "Op::JobBind must not create seed pods"
+            );
+        }
 
         // Idempotent retry with identical parameters succeeds.
         let ev_retry = build_request(
@@ -1139,31 +694,6 @@ mod tests {
         )
         .unwrap();
         let scope_other = grant_other.ids_for("widgets").unwrap();
-        let bind_req_other = JobBindRequest {
-            agent: agent.public_key(),
-            channel_id,
-            thread_root,
-            relay_url: relay.into(),
-            scope: scope_other.clone(),
-            grant_tag: grant_other.to_tag().unwrap().to_vec(),
-            isolated: true,
-        };
-        let (_, claim_other) =
-            journal_names(&test_dev, controller.public_key(), &bind_req_other, relay).unwrap();
-        state.lock().unwrap().claims.insert(
-            claim_other.clone(),
-            json!({
-                "apiVersion": "v1",
-                "kind": "PersistentVolumeClaim",
-                "metadata": {
-                    "name": claim_other,
-                    "namespace": "agent-ns-dev",
-                    "uid": Uuid::new_v4().to_string(),
-                    "labels": { JOURNAL_LABEL: "true" }
-                },
-                "status": {"phase": "Bound"}
-            }),
-        );
         let conflict_payload = json!({
             "agent": agent.public_key().to_hex(),
             "channel_id": channel_id,
@@ -1228,7 +758,6 @@ mod tests {
             {
                 let mut f = fresh_state.lock().unwrap();
                 let s = state.lock().unwrap();
-                f.claims = s.claims.clone();
                 f.secrets = s.secrets.clone();
             }
             let mut target = Target::Managed {
@@ -1353,39 +882,114 @@ mod tests {
         }
     }
 
-    #[test]
-    fn seed_script_clears_inherited_setgid_and_satisfies_journal_check() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        // Simulate kubelet fsGroup=10001 setgid mount root (02770).
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o2770)).unwrap();
-        let uid = Uuid::new_v4().to_string();
-        let file = "a".repeat(64);
-        let script = SEED_SCRIPT.replace("/run/buzz-job", &dir.path().display().to_string());
-        let status = std::process::Command::new("/bin/sh")
-            .args(["-ec", &script, "seed", &uid, &file])
-            .status()
-            .unwrap();
-        assert!(status.success(), "SEED_SCRIPT failed: {status}");
-        let private_mode = std::fs::symlink_metadata(dir.path().join("private"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777;
-        assert_eq!(
-            private_mode, 0o700,
-            "setgid bit must be cleared on private/"
-        );
-        let marker = dir.path().join(format!(".claim-{uid}"));
-        assert!(marker.is_file());
-        let journal_path = dir.path().join("private").join(format!("{file}.json"));
-        let journal_bytes = std::fs::read(&journal_path).unwrap();
-        assert_eq!(journal_bytes, br#"{"next_seq":0,"pending":[]}"#);
-        let journal_mode = std::fs::symlink_metadata(&journal_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777;
-        assert_eq!(journal_mode, 0o600);
+    #[tokio::test]
+    async fn allow_open_revision_propagates_only_when_controller_enables_it() {
+        let mgr_keys = Keys::generate();
+        let owner = Keys::generate();
+        let controller = Keys::generate();
+        let agent = Keys::generate();
+        let now_ts = Timestamp::now();
+        let now = now_ts.as_secs();
+
+        let state = sandbox_fake::Shared::default();
+        let client = sandbox_fake::client(&state);
+        let cfg =
+            ManagerConfig::parse(&test_config(&owner, Some(&controller)).to_string()).unwrap();
+        let image = format!("ghcr.io/example/buzz-agent@sha256:{}", "a".repeat(64));
+        let defaults: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "image": image,
+            "service_account": "agent-workspace",
+            "pod_options": {"active_deadline_seconds": 3600}
+        }))
+        .unwrap();
+        let manager = Manager::new(
+            mgr_keys.clone(),
+            cfg,
+            client.clone(),
+            crate::enroll::tests::offline(Default::default()),
+        )
+        .with_sandbox_defaults(defaults.clone());
+
+        let channel_id = Uuid::new_v4();
+        let thread_root = EventId::from_byte_array([0xab; 32]);
+        let relay = "wss://relay.example.invalid";
+        let grant = ScopeGrant::sign(
+            &controller,
+            &agent.public_key(),
+            ("kitchen-1", "run-2", "session-2", "attempt-2"),
+            &["widgets"],
+            now + 3600,
+        )
+        .unwrap();
+        let scope = grant.ids_for("widgets").unwrap();
+        let grant_tag = grant.to_tag().unwrap().to_vec();
+
+        let bind_payload = json!({
+            "agent": agent.public_key().to_hex(),
+            "channel_id": channel_id,
+            "thread_root": thread_root.to_hex(),
+            "relay_url": relay,
+            "scope": scope,
+            "grant_tag": grant_tag,
+            "isolated": true,
+            "allow_open_revision": true,
+        });
+        let ev = build_request(
+            &controller,
+            &mgr_keys.public_key(),
+            None,
+            &Envelope::new(Op::JobBind, "req-open-rev", bind_payload),
+            now_ts,
+        )
+        .unwrap();
+        let Admission::Start { job, .. } = manager.admit(&ev, now_ts) else {
+            panic!("expected admit");
+        };
+        let reply = job.work.run(&manager).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["allow_open_revision"], true);
+
+        let developer = Developer {
+            id: "dev".into(),
+            owner: owner.public_key(),
+            namespace: "agent-ns-dev".into(),
+            profile_secret_arn: "arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/dev/profile-AbCdEf".into(),
+            region: "us-west-2".into(),
+            deny_only: None,
+            job_controller: Some(controller.public_key()),
+        };
+        let deploy_req: Request = serde_json::from_value(json!({
+            "op": "deploy",
+            "agent": {
+                "relay_url": relay,
+                "private_key_nsec": agent.secret_key().to_bech32().unwrap(),
+                "auth_tag": buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap(),
+                "launch": { "owner_pubkey": owner.public_key().to_hex(), "env": {} }
+            },
+            "provider_config": {
+                "sandbox": {
+                    "channel_id": channel_id.to_string(),
+                    "thread_root": thread_root.to_hex()
+                }
+            }
+        }))
+        .unwrap();
+        let mut target = Target::Managed {
+            client: client.clone(),
+            namespace: "agent-ns-dev".into(),
+            agent: agent.public_key(),
+            owner: owner.public_key(),
+            defaults,
+            env: BTreeMap::from([("BUZZ_DEVELOPER_ID".into(), "dev".into())]),
+            gate: None,
+        };
+        apply(&developer, &deploy_req, &mut target).await.unwrap();
+        if let Target::Managed { env, .. } = target {
+            assert_eq!(
+                env.get("BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION")
+                    .map(String::as_str),
+                Some("1")
+            );
+        }
     }
 }

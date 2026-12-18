@@ -24,7 +24,7 @@ pub const TOOLS_SOCKET_DIR: &str = "/run/buzz-tools";
 /// Unix domain socket path for `buzz-tools-bridge`.
 pub const TOOLS_SOCKET_PATH: &str = "/run/buzz-tools/tools.sock";
 
-/// Provider-only PVC mount path for a managed job's durable NIP-JE journal.
+/// Provider-only Memory `emptyDir` mount path for a managed job's NIP-JE journal.
 pub const JOB_JOURNAL_DIR: &str = "/run/buzz-job";
 /// Provider-only Unix socket path inside the managed job journal directory.
 pub const JOB_JOURNAL_SOCKET: &str = "/run/buzz-job/private/events.sock";

@@ -11,16 +11,18 @@ job-handoff pipeline end-to-end:
 2. **`buzz-relay` (TLS + Postgres 17 + Redis 7 + Moto S3)** (`buzz-relay` namespace)
    - Authenticated WebSocket relay (`wss://`) backed by ephemeral cluster CA certs.
 3. **`buzz-sandbox-reaper serve` + Moto AWS Secrets Manager** (`buzz-sandbox-manager` namespace)
-   - Handles encrypted NIP-44 kind-24210 `Op::JobBind` (creates `job-*` PVC, runs rootless
-     `10001:10001` `seed-*` Pod, stores `job-bind-*` Secret) and `Op::Start` (creates `Sandbox`
-     with `tool_isolation: true` + `check-job-journal` initContainer).
+   - Handles encrypted NIP-44 kind-24210 `Op::JobBind` (stores `job-bind-*` Secret without creating
+     any per-attempt `job-*` PVC or `seed-job-*` Pod) and `Op::Start` (creates `Sandbox` with
+     `tool_isolation: true` and a provider-only in-memory `emptyDir` at `/run/buzz-job`, with zero
+     `check-job-journal` initContainer).
 4. **Remote `buzz-agent` Pod (`agent` UID `10001` + `tools` UID `10002`)** (`buzz-agent-staging-dev1` namespace)
-   - Validates `check-job-journal` initContainer, `buzz-agent-profile` bootstrap into
-     `/home/agent-provider/.config/buzz-agent` (not shared `/home/agent`), preserved `umask 002`,
-     read-only `/run/buzz-tools` mount in `agent`, cross-UID workspace read/write (`10001` ↔ `10002`),
-     zero credential leakage into `tools`, isolated `buzz-heavy` observation round-trip
-     (`submit.sock` → `Outbox` → `buzz-relay` → `buzz-job-receiver` → `order-up-server` → signed ack),
-     and re-bind `EXPIRES_LABEL` refresh + idempotent profile re-bootstrap.
+   - Validates in-memory `tmpfs` `/run/buzz-job` mounted only on `agent` (UID `10001`, absent in
+     `tools` UID `10002`), auto-initialized `0700` `/run/buzz-job/private`, `buzz-agent-profile`
+     bootstrap into `/home/agent-provider/.config/buzz-agent` (not shared `/home/agent`), preserved
+     `umask 002`, read-only `/run/buzz-tools` mount in `agent`, cross-UID workspace read/write
+     (`10001` ↔ `10002`), zero credential leakage into `tools`, isolated `buzz-heavy` observation
+     round-trip (`submit.sock` → `Outbox` → `buzz-relay` → `buzz-job-receiver` → `order-up-server`
+     → signed ack), and idempotent re-bind + profile re-bootstrap.
 
 ## Usage
 

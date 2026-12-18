@@ -353,7 +353,7 @@ async fn deploy_agent(
             Target::Managed { gate, .. } => gate.as_ref(),
             Target::Kubeconfig => None,
         };
-        let journal = crate::job_journal::Journal::resolve(target, &cfg, &scope, &env).await?;
+        let journal = crate::job_journal::Journal::resolve(target, &cfg, &scope, &env)?;
         return sandbox::deploy_gated(
             client,
             &identity,
@@ -618,6 +618,7 @@ mod tests {
             "BUZZ_JOB_EVENT_GRANT",
             "BUZZ_JOB_EVENT_SCOPE",
             "BUZZ_JOB_EVENT_OWNER",
+            "BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION",
         ];
         if let Target::Managed { env, .. } = &mut configured {
             for key in keys {

@@ -53,6 +53,9 @@ class Forge:
         self.base = settings['base']
         self.branch = settings['branch']
         self.token = settings['token']
+        allow_open = settings.get('allow_open_revision', False)
+        check(type(allow_open) is bool, 'invalid allow_open_revision setting')
+        self.allow_open_revision = allow_open
         self.url = 'https://github.com/' + self.repo + '.git'
         key = root / 'key'
         key.write_text(settings['identity']['ssh_signing_key'].rstrip() + '\n')
@@ -94,11 +97,17 @@ class Forge:
     def pull(self, number):
         check(type(number) is int and 0 < number < 10**10)
         pr = self.api(f'repos/{self.repo}/pulls/{number}')
-        check(pr['state'] == 'open' and pr['draft'] is True and pr['number'] == number
+        draft = pr['draft']
+        draft_ok = draft is True or (self.allow_open_revision and draft is False)
+        branch_ok = (re.fullmatch(BRANCH, pr['head']['ref'])
+                     and (draft is True or pr['head']['ref'] == self.branch))
+        check(pr['state'] == 'open' and draft_ok and pr['number'] == number
               and pr['base']['ref'] == self.base and pr['head']['repo']['full_name'] == self.repo
-              and re.fullmatch(BRANCH, pr['head']['ref']) and re.fullmatch(OID, pr['head']['sha'])
+              and branch_ok and re.fullmatch(OID, pr['head']['sha'])
               and pr['user']['id'] == self.api('user')['id'],
-              'expected your open Order Up draft in the assigned repository')
+              'expected your open Order Up PR in the assigned repository'
+              if self.allow_open_revision
+              else 'expected your open Order Up draft in the assigned repository')
         return pr['head']['ref'], pr['head']['sha']
 
     def fetch(self, branch):

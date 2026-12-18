@@ -1,17 +1,13 @@
-//! Storage for a manager-authorized job. The manager pins a provisioned
-//! claim, never a caller-supplied PVC name, directory or command.
+//! Storage for a manager-authorized job. The manager pins a deterministic
+//! binding hash, and the Pod backs `/run/buzz-job` with a provider-only
+//! in-memory `emptyDir` (never mounted in `tools`, never a caller-supplied PVC).
 use std::collections::BTreeMap;
 
 use buzz_sdk::job_events::{ScopeGrant, ScopeIds, MAX_GRANT_LIFETIME_SECS};
-use k8s_openapi::api::core::v1::{
-    Container, EmptyDirVolumeSource, PersistentVolumeClaim, PersistentVolumeClaimVolumeSource,
-    PodSpec, Volume, VolumeMount,
-};
+use k8s_openapi::api::core::v1::{Container, EmptyDirVolumeSource, PodSpec, Volume, VolumeMount};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use kube::Api;
 use nostr::Timestamp;
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 use crate::{config::ProviderConfig, provider::Target, sandbox::Options};
 
@@ -19,40 +15,26 @@ pub(crate) const PIN: &str = "BUZZ_JOB_EVENT_JOURNAL";
 pub(crate) const ISOLATED: &str = "BUZZ_JOB_EVENT_ISOLATED";
 const REPORTS: &str = "job-observations";
 const ISOLATED_SUFFIX: &str = ":isolated-v1";
+const INTENT_V2_PREFIX: &str = "job-journal-v2:";
+const INTENT_V1_PREFIX: &str = "job-journal-v1:";
 const SOCKET: &str = buzz_sdk::isolation::JOB_JOURNAL_SOCKET;
 const VOLUME: &str = "job-journal";
+const JOURNAL_SIZE_LIMIT: &str = "4Mi";
 const REFUSED: &str = "managed job journal does not match this launch";
 
-// The journal is seeded once by the provisioner. Outbox::open would treat a
-// lost file as a new attempt, so even the first start requires a real file.
-// No shell interpolation of launch data. Only fixed-length digests and a
-// canonical UID reach the positional arguments.
-const CHECK: &str = r#"
-cd /run/buzz-job
-test "$(stat -c %u:%g:%a private)" = 10001:10001:700
-test -d private && test ! -L private || exit 1
-test -f ".claim-$1" && test ! -L ".claim-$1" || exit 1
-file="private/$2.json"
-test -f "$file" && test ! -L "$file" && test -s "$file" || exit 1
-test "$(stat -c %u:%g:%h "$file")" = 10001:10001:1
-"#;
-
 pub(crate) struct Journal {
-    claim: String,
-    uid: Uuid,
-    file: String,
+    pin: String,
     isolated: bool,
 }
 
 impl Journal {
-    pub(crate) async fn resolve(
+    pub(crate) fn resolve(
         target: &Target,
         cfg: &ProviderConfig,
         scope: &Options,
         env: &BTreeMap<String, String>,
     ) -> Result<Option<Self>, &'static str> {
         let Target::Managed {
-            client,
             agent,
             owner,
             env: trusted,
@@ -110,8 +92,8 @@ impl Journal {
             return Err(REFUSED);
         }
 
-        // Match the producer's filename across renewals. Bind the PVC to
-        // the wider chat context as well, independent of the grant expiry.
+        // Bind the manager pin to the full launch context so a binding for one
+        // thread, relay, or attempt can never be replayed onto another.
         let key = serde_json::to_vec(&(grant.owner, agent, ids)).map_err(|_| REFUSED)?;
         let file = hex::encode(Sha256::digest(key));
         let binding = serde_json::to_vec(&(
@@ -123,27 +105,12 @@ impl Journal {
             &file,
         ))
         .map_err(|_| REFUSED)?;
-        let claim = format!("job-{}", &hex::encode(Sha256::digest(binding))[..48]);
-        let (name, raw_uid) = pin.split_once('@').ok_or(REFUSED)?;
-        let uid = Uuid::parse_str(raw_uid).map_err(|_| REFUSED)?;
-        if name != claim || uid.is_nil() || raw_uid != uid.to_string() {
-            return Err(REFUSED);
-        }
-        let claims: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), &cfg.namespace);
-        let pvc = claims
-            .get(&claim)
-            .await
-            .map_err(|_| "managed job journal unavailable")?;
-        if pvc.metadata.uid.as_deref() != Some(raw_uid)
-            || pvc.metadata.deletion_timestamp.is_some()
-            || pvc.status.and_then(|s| s.phase).as_deref() != Some("Bound")
-        {
+        let expected_pin = format!("job-{}", &hex::encode(Sha256::digest(binding))[..48]);
+        if pin != &expected_pin {
             return Err(REFUSED);
         }
         Ok(Some(Self {
-            claim,
-            uid,
-            file,
+            pin: expected_pin,
             isolated,
         }))
     }
@@ -183,59 +150,54 @@ impl Journal {
         }
         let security = spec.security_context.as_mut().ok_or(REFUSED)?;
         security.fs_group_change_policy = Some("OnRootMismatch".into());
+        // Back /run/buzz-job with a Pod-local in-memory emptyDir mounted
+        // exclusively on `agent` (UID 10001), never on `tools` (UID 10002).
         spec.volumes.get_or_insert_default().push(Volume {
             name: VOLUME.into(),
-            persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
-                claim_name: self.claim.clone(),
-                ..Default::default()
+            empty_dir: Some(EmptyDirVolumeSource {
+                medium: Some("Memory".into()),
+                size_limit: Some(Quantity(JOURNAL_SIZE_LIMIT.into())),
             }),
             ..Default::default()
         });
-        let mount = VolumeMount {
-            name: VOLUME.into(),
-            mount_path: "/run/buzz-job".into(),
-            ..Default::default()
-        };
-        let agent = &mut spec.containers[0];
+        let agent = spec.containers.first_mut().ok_or(REFUSED)?;
+        if agent.name != "agent" {
+            return Err(REFUSED.into());
+        }
         agent
             .volume_mounts
             .get_or_insert_default()
-            .push(mount.clone());
-        let mut init = vec![Container {
-            name: "check-job-journal".into(),
-            image: agent.image.clone(),
-            command: Some(vec!["/bin/sh".into(), "-ec".into(), CHECK.into()]),
-            args: Some(vec![
-                "check".into(),
-                self.uid.to_string(),
-                self.file.clone(),
-            ]),
-            volume_mounts: Some(vec![VolumeMount {
-                read_only: Some(true),
-                ..mount
-            }]),
-            resources: agent.resources.clone(),
-            security_context: agent.security_context.clone(),
-            ..Default::default()
-        }];
+            .push(VolumeMount {
+                name: VOLUME.into(),
+                mount_path: buzz_sdk::isolation::JOB_JOURNAL_DIR.into(),
+                ..Default::default()
+            });
         if self.isolated {
-            // Keep the journal guard first. A native sidecar stops when the agent
-            // exits so a finished job cannot hold its subscription indefinitely.
+            // A native sidecar stops when the agent exits so a finished job
+            // cannot hold its subscription indefinitely.
             let mut tools = spec.containers.pop().ok_or(REFUSED)?;
             tools.restart_policy = Some("Always".into());
-            init.push(tools);
+            spec.init_containers = Some(vec![tools]);
         }
-        spec.init_containers = Some(init);
         Ok(())
     }
 
     pub(crate) fn check_previous(pin: &str, next: Option<&Self>) -> Result<(), &'static str> {
         // The previous launch owns the isolation requirement. A manager that
         // lost its settings must not restore this workspace with relay keys.
-        let (claim, _) = pin.split_once('@').ok_or(REFUSED)?;
-        let same_claim =
-            next.is_some_and(|journal| claim == format!("job-journal-v1:{}", journal.claim));
-        if (pin.ends_with(ISOLATED_SUFFIX) || same_claim)
+        let stripped = pin.strip_suffix(ISOLATED_SUFFIX).unwrap_or(pin);
+        let valid = stripped.starts_with(INTENT_V2_PREFIX)
+            || (stripped.starts_with(INTENT_V1_PREFIX) && stripped.contains('@'));
+        if !valid {
+            return Err(REFUSED);
+        }
+        let same_pin = next.is_some_and(|journal| {
+            stripped == format!("{INTENT_V2_PREFIX}{}", journal.pin)
+                || stripped
+                    .split_once('@')
+                    .is_some_and(|(claim, _)| claim == format!("{INTENT_V1_PREFIX}{}", journal.pin))
+        });
+        if (pin.ends_with(ISOLATED_SUFFIX) || same_pin)
             && next.is_none_or(|journal| pin != journal.intent())
         {
             return Err(REFUSED);
@@ -245,7 +207,7 @@ impl Journal {
 
     pub(crate) fn intent(&self) -> String {
         let mode = if self.isolated { ISOLATED_SUFFIX } else { "" };
-        format!("job-journal-v1:{}@{}{mode}", self.claim, self.uid)
+        format!("{INTENT_V2_PREFIX}{}{mode}", self.pin)
     }
 }
 
@@ -293,8 +255,7 @@ pub(crate) fn verify(
         )
         || actual.volumes != expected.volumes
         || actual.security_context != expected.security_context
-        // An in-place restart can skip the successful init guard and keep
-        // the original Pod UID. Recovery must always create a new Pod.
+        // Recovery must always create a new Pod with a fresh Pod UID.
         || actual.restart_policy != expected.restart_policy
         || actual.active_deadline_seconds != expected.active_deadline_seconds
         || actual.host_pid.unwrap_or_default()
