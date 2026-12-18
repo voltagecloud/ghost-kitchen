@@ -1,3 +1,4 @@
+import { InvitedTeams } from "./invited-team";
 import type { z } from "zod";
 import type { HostedAccounts } from "../shared/hosted-accounts";
 import { BundleLocation, ConnectionForm, SetupProgress } from "./first-run";
@@ -205,16 +206,16 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
   const [namePrefix, setNamePrefix] = useState("");
   const [runtime, setRuntime] = useState<"codex" | "claude">("codex");
   const [customImport, setCustomImport] = useState(false);
-  // The team is shared in the channels it joins by default.
+  // Sharing requires an explicit owner choice.
   const [firstChannelOnly, setFirstChannelOnly] = useState(false);
-  const [shareTeam, setShareTeam] = useState(true);
+  const [shareTeam, setShareTeam] = useState(false);
   // The team channel step asks New workspace to open with a channel chosen.
   const [teamRequest, setTeamRequest] = useState<{ channel: string; workspaceName: string; serial: number } | null>(null);
   const [snapshot, setSnapshot] = useState("");
   const [channelId, setChannel] = useState("");
   const [workspaceSlug, setWorkspace] = useState("");
   const [agentKey, setAgent] = useState("");
-  const [shareWorkspaceAgent, setShareWorkspaceAgent] = useState(true);
+  const [shareWorkspaceAgent, setShareWorkspaceAgent] = useState(false);
   // Starts from the channel's default name when a channel or "New workspace…" is chosen.
   const [workspaceName, setWorkspaceName] = useState("");
   const [sourceText, setSourceText] = useState("");
@@ -288,9 +289,9 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       <>
       <SettingsSection title="Hosted Paseo">
         <SettingsCard>
-          <SettingsRow label="Open a workspace in Paseo to start or resume a chat."
+          <SettingsRow label="Choose Workspaces → Open, then pick an agent to start a chat."
             hint={visibility} />
-          <SettingsRow label="Use Ghost Kitchen Setup on your personal host for enrollment, pairing and starter teams." />
+          <SettingsRow label="For another account, choose Add account under Accounts. Keep sign-in codes and links out of chat. Use your personal host for enrollment, pairing and starter teams." />
         </SettingsCard>
       </SettingsSection>
       {/* Acts for the owner with this daemon's gateway key, as its grant allows. */}
@@ -697,6 +698,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       {current.cleanupWarning && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={textStyle}>{cliCleanupWarning}</Text>}
       {current.job && <Text accessibilityRole={current.job.phase === "error" ? "alert" : undefined}
         accessibilityLiveRegion="polite" style={textStyle}>{current.job.message}</Text>}
+      {approved && <InvitedTeams key={`invited-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={!!disabled} />}
       <WorkspaceRequestInbox key={current.targetRevision} embedded ready={current.gatewayState === "ready" && !disabled} />
       {(!approved || needsRefresh) && accessControls}
       {approved && !enrolled && hostedSetup}

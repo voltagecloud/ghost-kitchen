@@ -254,6 +254,21 @@ export const requestWorkspace = defineRpc({
   output: z.object({ accepted: z.literal(true) }),
 });
 
+/** Current signed-in owner's routing roots, including shared channels. */
+export const workspaceViewerRole = defineRpc({
+  name: "channels.workspace.viewer-role",
+  input: z.object({ channel: uuid }),
+  output: z.object({ role: z.enum(["owner", "admin", "member", "guest", "bot"]).nullable() }),
+});
+
+export const discoverWorkspaces = defineRpc({
+  name: "channels.workspace.discover",
+  input: z.object({}),
+  output: z.array(z.object({
+    channel: z.string().uuid(), name: z.string(), directory: z.string(), guest: z.boolean(),
+  })).max(64),
+});
+
 /**
  * What the owner's grant lets this daemon do for a new workspace: create it
  * directly, and add teammates (Manage channel members).

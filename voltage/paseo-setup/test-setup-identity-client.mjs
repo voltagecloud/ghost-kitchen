@@ -21,7 +21,8 @@ after(() => rm(root, { recursive: true, force: true }));
 const output = join(root, "setup.cjs");
 const hostComponents = ["SettingsAction", "SettingsCard", "SettingsInput", "SettingsRow", "SettingsSection", "SettingsSelect", "SettingsSwitch", "TextInput", "Combobox", "SidebarRow"];
 await build({
-  entryPoints: [fileURLToPath(new URL("./client/setup.tsx", import.meta.url))],
+  stdin: { contents: 'export { BuzzSetup } from "./setup"; export { WorkspaceRequestInbox } from "./workspace-requests";',
+    resolveDir: fileURLToPath(new URL("./client/", import.meta.url)) },
   outfile: output, bundle: true, platform: "node", format: "cjs", jsx: "automatic",
   nodePaths: [join(prefix, "node_modules")], logLevel: "error",
   plugins: [{ name: "host", setup(builder) {
@@ -43,7 +44,7 @@ await build({
          export function useSettings() { return globalThis.__hostSettings; }` }));
   } }],
 });
-const { BuzzSetup } = load(output);
+const { BuzzSetup, WorkspaceRequestInbox } = load(output);
 
 const OWNER = "a1".repeat(32);
 const status = (patch = {}) => ({
@@ -54,14 +55,14 @@ const status = (patch = {}) => ({
 });
 const flush = () => act(() => new Promise((resolve) => setImmediate(resolve)));
 
-async function mount(answer, settings = {}) {
+async function mount(answer, settings = {}, Component = BuzzSetup) {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   globalThis.__hostSettings = { status: "ready", revision: "1", values: { enabled: true, relay: "wss://relay.example", manager: "c".repeat(64), bundleDirectory: "/bundle" }, save: async () => true, ...settings };
   const calls = [];
   const clipboard = globalThis.__setupClipboard = [];
   globalThis.__setupFixture = async (name, input) => { calls.push({ name, input }); return answer(name, input); };
   let rendered;
-  await act(() => { rendered = create(React.createElement(BuzzSetup, { theme: { colors: { foreground: "#000", foregroundMuted: "#666" } } })); });
+  await act(() => { rendered = create(React.createElement(Component, { theme: { colors: { foreground: "#000", foregroundMuted: "#666" } } })); });
   await flush();
   const nodes = () => rendered.root.findAll((node) => typeof node.type === "string");
   const text = () => nodes().filter((node) => node.type === "Text").map((node) => [node.props.children].flat().join("")).join("\n");
@@ -634,4 +635,96 @@ test("a delayed save refreshes only the original session and keeps the selected 
       }
     } finally { await view.unmount(); }
   }
+});
+
+test("an invited owner approves the default team inline and exclusions stay under Advanced", async () => {
+  const agents = ["b", "c"].map(name => ({ name, pubkey: name.repeat(64) }));
+  const approvals = [];
+  const view = await mount((name, input) => {
+    if (name === "setup.status") return status({ identity: { source: "saved", pubkey: OWNER }, admission: "admitted" });
+    if (name === "setup.invited-teams") return [{ channel: "11111111-1111-4111-8111-111111111111",
+      name: "Studio", revision: "one", retry: false, uncertain: false, agents }];
+    if (name === "setup.approve-team") {
+      approvals.push(input);
+      return { confirmed: 1, remaining: 0, uncertain: false };
+    }
+    return {};
+  });
+  try {
+    assert.equal(approvals.length, 0);
+    const advanced = view.nodes().find(n => n.props.label === "Agents joining (2)");
+    assert.equal(advanced.props.actionLabel, "Advanced");
+    await act(() => advanced.props.onPress());
+    await act(() => view.nodes().find(n => n.props.hint === agents[0].pubkey).props.onValueChange(false));
+    await act(() => view.action("Approve team").props.onPress());
+    assert.deepEqual(approvals.map(input => input.agents), [[agents[1].pubkey]]);
+  } finally { await view.unmount(); }
+});
+
+test("the same missing membership can be retried after consecutive refusals", async () => {
+  const agent = { name: "Scout", pubkey: "e".repeat(64) };
+  let attempts = 0;
+  const view = await mount((name) => {
+    if (name === "setup.status") return status({ identity: { source: "saved", pubkey: OWNER }, admission: "admitted" });
+    if (name === "setup.invited-teams") return [{ channel: "11111111-1111-4111-8111-111111111111",
+      name: "Studio", revision: "same", retry: true, uncertain: false, agents: [agent] }];
+    if (name === "setup.approve-team") {
+      attempts++;
+      return { confirmed: 0, remaining: 1, uncertain: false };
+    }
+    return {};
+  });
+  try {
+    for (let i = 0; i < 2; i++) {
+      await act(() => view.action("Retry").props.onPress());
+      await act(() => view.action("Check again").props.onPress());
+      await flush();
+    }
+    assert.equal(attempts, 2);
+  } finally { await view.unmount(); }
+});
+
+test("personal sidebar inbox offers the full private team without opening setup", async () => {
+  const agents = ["b", "c"].map(name => ({ name, pubkey: name.repeat(64) }));
+  const approvals = [];
+  const view = await mount((name, input) => {
+    if (name === "setup.status") return status({ identity: { source: "saved", pubkey: OWNER },
+      admission: "admitted", gatewayState: "ready" });
+    if (name === "setup.workspace-requests.list") return { requests: [], truncated: false, pending: null };
+    if (name === "setup.invited-teams") return [{ channel: "11111111-1111-4111-8111-111111111111",
+      name: "Studio", revision: "one", retry: false, uncertain: false, agents }];
+    if (name === "setup.approve-team") {
+      approvals.push(input);
+      return { confirmed: 2, remaining: 0, uncertain: false };
+    }
+    throw new Error(name);
+  }, {}, WorkspaceRequestInbox);
+  try {
+    assert.equal(approvals.length, 0);
+    assert.equal(view.action("Advanced").props.label, "Agents joining (2)");
+    assert.equal(view.action("Exclude all"), undefined);
+    await act(() => view.action("Approve team").props.onPress());
+    assert.deepEqual(approvals.map(input => input.agents), [agents.map(agent => agent.pubkey)]);
+  } finally { await view.unmount(); }
+});
+
+test("unconfirmed invitations stay visible while Retry sends only the refused membership", async () => {
+  const unknown = "a".repeat(64);
+  const safe = { name: "Scout", pubkey: "e".repeat(64) };
+  const writes = [];
+  const view = await mount((name, input) => {
+    if (name === "setup.status") return status({ identity: { source: "saved", pubkey: OWNER }, admission: "admitted" });
+    if (name === "setup.invited-teams") return [{ channel: "11111111-1111-4111-8111-111111111111",
+      name: "Studio", revision: "mixed", retry: true, uncertain: true, unconfirmed: [unknown], agents: [safe] }];
+    if (name === "setup.approve-team") {
+      writes.push(input.agents);
+      return { confirmed: 1, remaining: 0, uncertain: true };
+    }
+    return {};
+  });
+  try {
+    assert.ok(view.nodes().some(n => n.props.hint === unknown));
+    await act(() => view.action("Retry").props.onPress());
+    assert.deepEqual(writes, [[safe.pubkey]]);
+  } finally { await view.unmount(); }
 });

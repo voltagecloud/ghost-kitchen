@@ -501,12 +501,13 @@ test("the hosted view keeps revoke with the owner key and orders an agent's acco
   assert.ok(view.action("Add account"), "Add account is missing on the hosted daemon");
   await view.unmount();
 
+  const subscriptions = ["a", "c"].map(key => account(key, { provider: "claude", status: "ready" }));
   const agents = await mount(HostedAgentAccounts, { targetRevision: "r", disabled: false });
-  await fixture.answer("roster", { ...store([account("c", { provider: "claude", status: "ready" })]), pool: { tiers: [] },
+  await fixture.answer("roster", { ...store(subscriptions), pool: { tiers: [] },
     workers: [{ agent: AGENT, name: "Scout", accounts: [] }], workers_truncated: false, marks_unavailable: false });
   assert.deepEqual(agents.field("Agent").props.options.map(({ label }) => label), ["Choose an agent", "Scout"]);
   await act(() => agents.field("Agent").props.onValueChange(AGENT));
-  await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
+  await fixture.answer("list", store(subscriptions));
   assert.deepEqual(fixture.last("show").input, { targetRevision: "r", agent: AGENT });
   await fixture.answer("show", worker([]));
   await act(() => agents.field("Add to this list").props.onValueChange(id("c")));
@@ -835,7 +836,22 @@ test("account load can recover and a second Claude subscription keeps its own si
   assert.ok(view.action("Reconnect Voltage A"));
   assert.equal(view.actions("Add account").length, 1);
   assert.match(view.text(), /Select Sign in to retry/);
+  await act(() => view.action("Refresh accounts").props.onPress());
+  const subscriptions = [first, { ...second, status: "ready" }];
+  await fixture.answer("list", store(subscriptions, { revision: "6" }));
+  assert.match(view.text(), /Ready for workers · Voltage A, Voltage B/);
   await view.unmount();
+
+  const routes = await mount(HostedAgentAccounts, { targetRevision: "t", disabled: false });
+  await fixture.answer("roster", { ...store(subscriptions), pool: { tiers: [] },
+    workers: [{ agent: AGENT, name: "Scout", accounts: [] }], workers_truncated: false, marks_unavailable: false });
+  await act(() => routes.field("Agent").props.onValueChange(AGENT));
+  await fixture.answer("list", store(subscriptions));
+  await fixture.answer("show", worker([]));
+  await act(() => routes.field("Add to this list").props.onValueChange(second.id));
+  await act(() => routes.action("Save account list").props.onPress());
+  assert.deepEqual(fixture.last("assign").input.routes, [{ provider: "claude", account: second.id }]);
+  await routes.unmount();
 });
 
 test("Setup reads accounts before routing and hides stale assignments after a refresh", async () => {

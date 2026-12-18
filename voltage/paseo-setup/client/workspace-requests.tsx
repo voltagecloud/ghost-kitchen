@@ -1,3 +1,4 @@
+import { InvitedTeams } from "./invited-team";
 import { useRpc, type PluginClientContext, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -70,6 +71,7 @@ export function WorkspaceRequestInbox({ embedded = false, ready = false }: { emb
   const approve = useRpc(workspaceRequestApprove);
   const discard = useRpc(newWorkspaceDiscard);
   const [snapshot, setSnapshot] = useState<Awaited<ReturnType<typeof readRequests>> | null>(null);
+  const [invitationRevision, setInvitationRevision] = useState("");
   const [revision, setRevision] = useState("");
   const [review, setReview] = useState<(Awaited<ReturnType<typeof readReview>> & { id: string }) | null>(null);
   const [person, setPerson] = useState("");
@@ -90,6 +92,7 @@ export function WorkspaceRequestInbox({ embedded = false, ready = false }: { emb
       await check({});
       current = await readStatus({});
     }
+    setInvitationRevision(!embedded && !current.hosted && current.admission === "admitted" ? current.targetRevision : "");
     setRevision(current.targetRevision);
     setRunning(current.job?.phase === "running");
     setMessage(current.job?.message ?? "");
@@ -111,6 +114,7 @@ export function WorkspaceRequestInbox({ embedded = false, ready = false }: { emb
         const current = await readStatus({});
         if (!active) return;
         if (current.targetRevision !== revision) {
+          setInvitationRevision("");
           setSnapshot(null);
           setError("Your Ghost Kitchen connection changed. Refresh to continue.");
           setRunning(false);
@@ -167,6 +171,9 @@ export function WorkspaceRequestInbox({ embedded = false, ready = false }: { emb
     : snapshot?.truncated ? "Recent requests checked. Refresh to look again."
     : "Open the inbox to check for requests";
   return (
+    <>
+    {invitationRevision && <InvitedTeams key={invitationRevision} targetRevision={invitationRevision}
+      disabled={disabled || !!review || !!pending || !!error} />}
     <SettingsSection title="Workspace requests">
       {embedded && <SettingsCard>
         <SettingsAction label={summary} actionLabel={expanded ? "Hide inbox" : "Open inbox"} onPress={() => {
@@ -246,5 +253,6 @@ export function WorkspaceRequestInbox({ embedded = false, ready = false }: { emb
           onPress={() => void action(() => load(true))} />}
       </SettingsCard>}
     </SettingsSection>
+    </>
   );
 }

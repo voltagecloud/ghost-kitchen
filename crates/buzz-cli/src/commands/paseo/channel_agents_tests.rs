@@ -305,6 +305,9 @@ struct Relay {
     events: Vec<Event>,
     writes: Vec<Event>,
     refuse_remove: bool,
+    refuse_add: Option<String>,
+    lost_ack: Option<String>,
+    lost_ack_requests: usize,
     /// Answer membership writes as an already-stored event, without applying them.
     duplicate: bool,
     reads: usize,
@@ -368,7 +371,11 @@ async fn query(Axum(state): Axum<Arc<Mutex<Relay>>>, Json(filters): Json<Value>)
     Json(json!(values))
 }
 
-async fn publish(Axum(state): Axum<Arc<Mutex<Relay>>>, Json(event): Json<Event>) -> Json<Value> {
+async fn publish(
+    Axum(state): Axum<Arc<Mutex<Relay>>>,
+    Json(event): Json<Event>,
+) -> axum::response::Response {
+    use axum::{http::StatusCode, response::IntoResponse};
     event.verify().unwrap();
     let mut state = state.lock().unwrap();
     let tag = |key: &str| {
@@ -382,6 +389,20 @@ async fn publish(Axum(state): Axum<Arc<Mutex<Relay>>>, Json(event): Json<Event>)
         9000 | 9001 => {
             let channel = Uuid::parse_str(&tag("h").unwrap()).unwrap();
             let key = tag("p").unwrap();
+            if state.refuse_add.as_ref() == Some(&key) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"add refused"})),
+                )
+                    .into_response();
+            }
+            if state.lost_ack.as_ref() == Some(&key) {
+                state.lost_ack_requests += 1;
+                let lost = futures_util::stream::once(async {
+                    Err::<Vec<u8>, _>(std::io::Error::other("lost response body"))
+                });
+                return axum::response::Response::new(axum::body::Body::from_stream(lost));
+            }
             if event.kind.as_u16() == 9001 && state.refuse_remove {
                 message = "invalid: actor not authorized".into();
             } else if state.duplicate {
@@ -420,7 +441,7 @@ async fn publish(Axum(state): Axum<Arc<Mutex<Relay>>>, Json(event): Json<Event>)
     let accepted = message.is_empty() || message.starts_with("duplicate");
     let id = event.id;
     state.writes.push(event);
-    Json(json!({"accepted": accepted, "event_id": id, "message": message}))
+    Json(json!({"accepted": accepted, "event_id": id, "message": message})).into_response()
 }
 
 struct Fixture {
@@ -1667,4 +1688,80 @@ fn replacement_preserves_the_shape_of_the_head_it_replaces() {
         grant_v2::replacement(off, Some(&restricted), agent, channel, false, None).unwrap(),
     );
     assert!(!got.v2 && !got.enabled);
+}
+
+#[test]
+fn joining_only_considers_absent_unshared_pairs() {
+    for presence in [
+        Presence::Absent,
+        Presence::Posting,
+        Presence::NonPosting,
+        Presence::Unknown,
+    ] {
+        for sharing in [Sharing::Off, Sharing::On, Sharing::Unknown] {
+            assert_eq!(
+                super::missing_private(pair(presence, sharing)),
+                presence == Presence::Absent && sharing == Sharing::Off
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn joining_adds_only_owned_missing_agents_and_never_writes_grants() {
+    let f = Fixture::new().await;
+    let team = f.channel("team", "stream", false, "member");
+    let guest = f.channel("view", "stream", false, "guest");
+    let ada = Keys::generate();
+    let shared = Keys::generate();
+    f.agent(&ada, "Ada", Some(&f.owner));
+    f.agent(&shared, "Already shared", Some(&f.owner));
+    f.grant(shared.public_key(), team, true);
+    let input = |channel: Uuid| {
+        json!({"changes": ([ada.public_key(), shared.public_key(), Keys::generate().public_key()].map(|agent|
+        json!({"channel_id":channel,"agent":agent,"state":"private"})))}).to_string()
+    };
+    assert!(join_private(&f.client, &input(guest)).await.is_err());
+    assert!(f.writes().is_empty());
+    let result = join_private(&f.client, &input(team)).await.unwrap();
+    assert_eq!(result["confirmed"], 1);
+    join_private(&f.client, &input(team)).await.unwrap();
+    assert_eq!(f.writes().len(), 1);
+    assert_eq!(f.writes()[0].0, 9000);
+}
+
+#[test]
+fn retry_requires_an_explicit_refusal() {
+    for raw in [
+        "{}",
+        "invalid",
+        r#"{"accepted":true}"#,
+        r#"{"accepted":"false"}"#,
+    ] {
+        assert!(!explicitly_rejected(raw));
+    }
+    assert!(explicitly_rejected(r#"{"accepted":false}"#));
+}
+
+#[tokio::test]
+async fn joining_separates_relay_refusal_from_success_and_unknown_delivery() {
+    let f = Fixture::new().await;
+    let team = f.channel("team", "stream", false, "member");
+    let agents = ["Added", "Refused", "Unknown"].map(|name| {
+        let key = Keys::generate();
+        f.agent(&key, name, Some(&f.owner));
+        key.public_key()
+    });
+    {
+        let mut relay = f.relay.lock().unwrap();
+        relay.refuse_add = Some(agents[1].to_hex());
+        relay.lost_ack = Some(agents[2].to_hex());
+    }
+    let input = json!({"changes":agents.map(|agent|json!({"channel_id":team,"agent":agent,"state":"private"}))});
+    let report = join_private(&f.client, &input.to_string()).await.unwrap();
+    assert_eq!(f.relay.lock().unwrap().lost_ack_requests, 1);
+    assert_eq!(
+        report,
+        json!({"confirmed":1,"retry":[agents[1]],"unconfirmed":[agents[2]]})
+    );
 }

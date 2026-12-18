@@ -752,3 +752,16 @@ test("the contract carries allowlists, bounded and read-only on the members pane
   for (const reason of ["feature_unavailable", "not_shared", "invalid_people"])
     assert.ok(contract.channelAgentReasonMessage(reason, "Ada", "#team").length > 20, reason);
 });
+
+test("invited owner reviews only missing private additions, with exclusions", async () => {
+  const h = harness();
+  await h.answer("read", { snapshot: snapshot([pair(TEAM, ADA, "shared")]), results: null });
+  h.controller.selectChannel(TEAM);
+  assert.equal(render(h).action("Review team").props.label, "Agents joining (2)");
+  render(h).action("Review team").props.onPress();
+  assert.equal(h.count("apply"), 0);
+  render(h).select("Cy").props.onValueChange("absent");
+  assert.deepEqual(view.pendingChanges(h.state()).map(({ channel_id, agent, state }) => [channel_id, agent, state]), [[TEAM, BEA, "private"]]);
+  h.controller.joinTeam("missing");
+  assert.equal(h.count("apply"), 0);
+});

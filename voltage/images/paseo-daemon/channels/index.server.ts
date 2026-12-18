@@ -1,3 +1,5 @@
+import { discover, viewerRole } from "./server/discovery.mjs";
+import { discoverWorkspaces, workspaceViewerRole } from "./shared/contracts";
 import { registerWorkerChat, registerChatNavigation } from "./server/worker-chat";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 // runAcpProvider is exported from server/acp, not from server (0.19 to 0.21).
@@ -58,8 +60,11 @@ export default function contribute(server: PluginServerContext) {
   const cli = (args: string[], timeout: number, input?: string) => run("buzz", args, timeout, requests.signal, input);
   const access = async () => {
     const result = await cli(["--format", "json", "paseo", "delegation", "--owner=" + owner], 30_000);
-    return result.code === 0 ? accessFrom(result.stdout) : { create: false, members: false };
+    if (result.code !== 0) throw new Error("Could not check workspace permissions.");
+    return accessFrom(result.stdout);
   };
+  server.handle(workspaceViewerRole, ({ channel }) => viewerRole(cli, owner, channel));
+  server.handle(discoverWorkspaces, () => discover(cli, owner, process.env.HOME));
   server.handle(workspaceAccess, access);
   server.handle(workspaceTeam, async () => readTeam({ cli, owner, members: (await access()).members }));
   server.handle(createWorkspace, async (input) => {

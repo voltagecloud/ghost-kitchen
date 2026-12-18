@@ -432,7 +432,8 @@ export function registerNewWorkspace(server: PluginServerContext, host: NewWorks
       } : {}),
       errors: { channel: null, workspace: null, agents: null },
       created: saved?.created ?? { channel: null, slug: null },
-      agent_results: null,
+      agent_results: saved?.agent_results?.filter(result => result.ok && result.channel_id === channel &&
+        plan.agents.some(choice => choice.agent === result.agent && choice.state === result.requested)) ?? null,
     };
     await store.save(key, pending);
     completed = null;
@@ -552,12 +553,15 @@ export function registerNewWorkspace(server: PluginServerContext, host: NewWorks
           pending.created.slug = slug;
           await save();
         }
-        if (plan.agents.length) {
+        // A confirmed addition belongs to the earlier attempt. A later
+        // removal must survive retrying another agent's failure.
+        const remaining = plan.agents.filter(choice => !pending.agent_results?.some(result => result.agent === choice.agent));
+        if (remaining.length) {
           const count = plan.agents.length === 1 ? "1 agent" : `${plan.agents.length} agents`;
           progress("agents", `setting ${count} in the channel…`);
           const { stdout, stderr } = await host.run(
             ["paseo", "channel-agents", "set"],
-            JSON.stringify({ changes: plan.agents.map(({ agent, state }) => ({ channel_id: channel, agent, state })) }),
+            JSON.stringify({ changes: remaining.map(({ agent, state }) => ({ channel_id: channel, agent, state })) }),
             5 * 60_000,
           );
           // A partial failure exits nonzero with its report on stdout.
@@ -565,8 +569,9 @@ export function registerNewWorkspace(server: PluginServerContext, host: NewWorks
           let report;
           try { report = channelAgentsSetReport.parse(JSON.parse(stdout)); }
           catch { throw new Error(unexpected); }
-          if (report.results.length !== plan.agents.length) throw new Error(unexpected);
-          pending.agent_results = report.results;
+          if (report.results.length !== remaining.length || !remaining.every(choice => report.results.some(result =>
+            result.channel_id === channel && result.agent === choice.agent && result.requested === choice.state))) throw new Error(unexpected);
+          pending.agent_results = [...(pending.agent_results ?? []), ...report.results];
           const failed = report.results.filter(({ ok }) => !ok).length;
           if (failed) throw new Error(`${failed} of ${count} did not reach the chosen state. New workspace lists what the relay confirmed for each.`);
         }

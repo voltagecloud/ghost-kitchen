@@ -140,7 +140,7 @@ async function managed(target: string) {
   await chmod(target, 0o700);
 }
 
-async function privateConfigDirectory(directory: string) {
+export async function privateConfigDirectory(directory: string) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const info = await lstat(directory);
   if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) throw new Error("The Ghost Kitchen Setup directory must be private to the Paseo host user.");

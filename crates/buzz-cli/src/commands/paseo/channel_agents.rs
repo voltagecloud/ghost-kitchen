@@ -48,6 +48,9 @@ pub(crate) enum ChannelAgentsCmd {
     /// Adds before sharing and unshares before removing; removal also
     /// disables the agent's grant there.
     Set,
+    /// Add only missing private memberships in a shared workspace. Same
+    /// stdin as set, restricted to one channel and private states.
+    JoinPrivate,
     /// Share your agents in a channel only while it is solo, then print each
     /// pair's re-read state as `set` does.
     ///
@@ -94,6 +97,11 @@ pub(super) async fn dispatch(
     match command {
         ChannelAgentsCmd::Show { manager } => {
             println!("{}", show(client, manager.as_deref()).await?);
+            Ok(())
+        }
+        ChannelAgentsCmd::JoinPrivate => {
+            let input = super::read_stdin(super::MAX_SETUP_INPUT_BYTES)?;
+            println!("{}", join_private(client, &input).await?);
             Ok(())
         }
         ChannelAgentsCmd::Set => {
@@ -1129,6 +1137,119 @@ async fn apply(
         done.push(*step);
     }
     (steps, done, None)
+}
+
+// The ordinary private-state planner can disable or create a grant.
+// Joining a workspace must never do either, even if sharing changed.
+fn missing_private(pair: Pair) -> bool {
+    pair.presence == Presence::Absent && pair.sharing == Sharing::Off
+}
+
+fn explicitly_rejected(response: &str) -> bool {
+    serde_json::from_str::<Value>(response).is_ok_and(|value| value["accepted"] == false)
+}
+
+async fn join_private(client: &BuzzClient, input: &str) -> Result<Value, CliError> {
+    let changes = parse_changes(input)?;
+    let channel = changes[0].0;
+    if changes
+        .iter()
+        .any(|(id, _, state)| *id != channel || *state != State::Private)
+    {
+        return Err(CliError::Usage(
+            "expected private additions in one workspace".into(),
+        ));
+    }
+    let owner = client.keys().public_key();
+    // Until a submission starts, a failed read leaves the entire unattempted
+    // suffix retryable. Never replay an accepted or ambiguous submission.
+    let requested: Vec<_> = changes.iter().map(|(_, agent, _)| *agent).collect();
+    let mut retry = requested.clone();
+    let Ok(before) = load(client).await else {
+        return Ok(json!({"retry": retry, "confirmed": 0}));
+    };
+    if before.unresolved.contains(&channel) {
+        return Ok(json!({"retry": retry, "confirmed": 0}));
+    }
+    if !before.channels.iter().any(|c| c.id == channel) {
+        return Err(CliError::Auth("active posting membership required".into()));
+    }
+    let Ok(archived) = crate::commands::agents::fetch_archived_snapshot_with(client, true).await
+    else {
+        return Ok(json!({"retry": retry, "confirmed": 0}));
+    };
+    let mut attempted = Vec::new();
+    for (_, agent, _) in changes {
+        if before.pair(channel, agent).state().is_none() {
+            continue;
+        }
+        if !before.agents.iter().any(|a| a.pubkey == agent)
+            || archived.contains(&agent.to_hex())
+            || !missing_private(before.pair(channel, agent))
+        {
+            retry.retain(|key| *key != agent);
+            continue;
+        }
+        if !matches!(
+            super::workspace_membership::posting_member(client, channel, owner).await,
+            Ok(true)
+        ) {
+            break;
+        }
+        match super::workspace_membership::roster_role(client, channel, agent).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                retry.retain(|key| *key != agent);
+                continue;
+            }
+            Err(_) => break,
+        }
+        attempted.push(agent);
+        // Preserve the raw acknowledgement. The general write parser also
+        // reports a malformed acknowledgement as a refusal.
+        let builder = buzz_sdk::build_add_member(
+            channel,
+            &agent.to_hex(),
+            Some(buzz_sdk::MemberRole::Member),
+        )
+        .map_err(|error| CliError::Other(error.to_string()))?;
+        let event = client.sign_event(super::super::unique_write(builder)?)?;
+        // Send once. A second connection failure could hide a lost response
+        // to an already committed add and make it appear safe to replay.
+        let rejected = match client.post_json_once_authed("/events", &json!(event)).await {
+            Ok(raw) => explicitly_rejected(&raw),
+            Err(CliError::Relay {
+                status: 400 | 401 | 403 | 404 | 422 | 429,
+                ..
+            }) => true,
+            Err(CliError::Network(error)) => error.is_connect(),
+            // A timeout, lost acknowledgement or server error may follow a committed add.
+            Err(_) => false,
+        };
+        if !rejected {
+            retry.retain(|key| *key != agent);
+        }
+    }
+    let after = load(client).await;
+    if let Ok(snapshot) = &after {
+        retry.retain(|agent| {
+            let pair = snapshot.pair(channel, *agent);
+            pair.state().is_none() || missing_private(pair)
+        });
+    }
+    let unconfirmed: Vec<_> = requested
+        .iter()
+        .filter(|agent| {
+            let confirmed = attempted.contains(agent)
+                && after.as_ref().is_ok_and(|snapshot| {
+                    snapshot.pair(channel, **agent).state() == Some(State::Private)
+                });
+            !retry.contains(agent) && !confirmed
+        })
+        .copied()
+        .collect();
+    let confirmed = requested.len() - retry.len() - unconfirmed.len();
+    Ok(json!({"retry": retry, "confirmed": confirmed, "unconfirmed": unconfirmed}))
 }
 
 pub(super) async fn set(client: &BuzzClient, input: &str) -> Result<Value, CliError> {

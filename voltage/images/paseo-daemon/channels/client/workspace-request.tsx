@@ -18,7 +18,7 @@ export function requestId() {
 }
 
 /** How this daemon can add a workspace: create it under the owner's grant, or ask for approval. */
-type Mode = "checking" | "create" | "request";
+type Mode = "failed" | "checking" | "create" | "request";
 /** The direct create's steps: choose, review exactly who joins, then the result. */
 type Step = "edit" | "review" | "done";
 type Team = { agents: Named[]; agentsError: string | null; people: Named[] | null; peopleError: string | null };
@@ -30,7 +30,8 @@ type Created = { directory: string; joined: string[] | null; teammates: { pubkey
 const short = (pubkey: string) => `${pubkey.slice(0, 8)}…`;
 const validName = (name: string) => /[a-z0-9]/i.test(name);
 
-export function WorkspaceRequestForm() {
+export function WorkspaceRequestForm({ title = "Ghost Kitchen workspace" }: { title?: string }) {
+  const [advanced, setAdvanced] = useState(false);
   const send = useRpc(requestWorkspace);
   const create = useRpc(createWorkspace);
   const access = useRpc(workspaceAccess);
@@ -60,11 +61,16 @@ export function WorkspaceRequestForm() {
   function show() {
     const current = ++generation.current;
     setOpen(true);
+    setAdvanced(false);
     setMode("checking");
-    // Both forms choose agents; only a direct create adds teammates. A failed
-    // read still lets the owner review and send a request naming no agents.
+    // A failed read never authorizes an empty selection.
+    setTeam(null);
     const loadTeam = (members: boolean) => readTeam({}).then(
-      (loaded) => { if (current === generation.current) setTeam(loaded); },
+      (loaded) => {
+        if (current !== generation.current) return;
+        setTeam(loaded);
+        if (!attempt.current) setAgents(loaded.agents.map(agent => agent.pubkey));
+      },
       () => {
         if (current === generation.current) setTeam({
           agents: [], agentsError: "Your agents could not be loaded. Close the form and open it again to retry.",
@@ -75,12 +81,11 @@ export function WorkspaceRequestForm() {
     access({}).then(({ create, members }) => {
       if (current !== generation.current) return;
       setMembers(members);
-      setMode(create ? "create" : "request");
+      setMode(attempt.current || create ? "create" : "request");
       void loadTeam(members);
     }, () => {
       if (current !== generation.current) return;
-      setMode("request");
-      void loadTeam(false);
+      setMode("failed");
     });
   }
 
@@ -111,7 +116,7 @@ export function WorkspaceRequestForm() {
   const toggle = (list: string[], key: string, on: boolean) => (on ? [...list.filter((k) => k !== key), key] : list.filter((k) => k !== key));
 
   async function submit() {
-    if (sending.current || !validName(name)) return;
+    if (sending.current || !validName(name) || (!attempt.current && (!team || team.agentsError || agents.length > maxWorkspaceAgents))) return;
     sending.current = true;
     setBusy(true);
     setError("");
@@ -179,7 +184,7 @@ export function WorkspaceRequestForm() {
   }
 
   const direct = mode === "create";
-  const choosing = mode !== "checking" && !sent;
+  const choosing = (direct || mode === "request") && !sent;
   const locked = busy || !!attempt.current;
   const people = team?.people ?? [];
   const nameOf = (pubkey: string) =>
@@ -191,10 +196,13 @@ export function WorkspaceRequestForm() {
 
   return (
     <>
-      <Action title="Ghost Kitchen workspace" icon="FolderPlus" onPress={show} />
+      <Action title={title} icon="FolderPlus" onPress={show} />
       {open && (
         <Modal title={direct ? "Create a Ghost Kitchen workspace" : "Request a Ghost Kitchen workspace"} open={open} onOpenChange={(next) => { if (!next) close(); }}>
           <Modal.Content>
+            {mode === "failed" && <SettingsCard>
+              <SettingsAction label="Could not check workspace permissions." actionLabel="Retry" onPress={show} />
+            </SettingsCard>}
             {mode === "checking" && <SettingsCard><SettingsRow label="Checking what your owner's grant allows…" /></SettingsCard>}
 
             {choosing && step === "edit" && (
@@ -207,13 +215,22 @@ export function WorkspaceRequestForm() {
                   />
                 </SettingsCard>
                 <SettingsCard>
-                  <SettingsRow label="Your agents" hint="Turn on each agent that should join. None join unless you turn them on." />
+                  {team && !team.agentsError && <>
+                    <SettingsAction label={`Agents joining (${agents.length})`} actionLabel={advanced ? "Hide advanced" : "Advanced"}
+                      hint="Your team joins privately. Exclude agents under Advanced." onPress={() => setAdvanced(!advanced)} />
+                    {agents.length > maxWorkspaceAgents && <SettingsRow label="Up to 64 agents can join at once."
+                      hint="Exclude agents under Advanced, then add the rest in Agents in channels." />}
+                    {advanced && <SettingsAction label="Agents joining" actionLabel="Exclude all" disabled={locked} onPress={() => setAgents([])} />}
+                  </>}
                   {!team && <SettingsRow label="Loading your agents…" />}
-                  {team?.agentsError && <SettingsRow label="Agents not loaded" error={team.agentsError} />}
+                  {team?.agentsError && <>
+                    <SettingsRow label="Agents not loaded" error={team.agentsError} />
+                    <SettingsAction label="Reload team" actionLabel="Retry" onPress={show} />
+                  </>}
                   {team && !team.agentsError && team.agents.length === 0 && (
                     <SettingsRow label="You have no agents to add." hint="The workspace starts with you and this hosted daemon." />
                   )}
-                  {team?.agents.map((agent) => (
+                  {advanced && team?.agents.map((agent) => (
                     <SettingsSwitch
                       key={agent.pubkey}
                       label={agent.name}
@@ -273,7 +290,7 @@ export function WorkspaceRequestForm() {
                   <SettingsAction
                     label={direct ? "Check exactly who joins before anything is created." : "Check exactly what your owner will review."}
                     actionLabel="Review"
-                    disabled={!team || !validName(name)}
+                    disabled={!team || !!team.agentsError || agents.length > maxWorkspaceAgents || !validName(name)}
                     onPress={() => { setError(""); setStep("review"); }}
                   />
                 </SettingsCard>
