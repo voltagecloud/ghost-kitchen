@@ -1,0 +1,118 @@
+"""Offline integration test with a disposable signing key, private bare origin and isolated checkout."""
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import time
+from unittest.mock import patch
+
+source = Path('/usr/local/bin/buzz-job-git')
+if not source.exists():
+    source = Path(__file__).with_name('job-git.py')
+lib = runpy.run_path(str(source))
+Forge, Refused = lib['Forge'], lib['Refused']
+
+
+def refused(fn, *args):
+    try:
+        fn(*args)
+    except Refused:
+        return
+    raise AssertionError('unsafe job accepted')
+
+
+def git(path, *args):
+    return subprocess.check_output(['git', '-C', path, *args], stderr=subprocess.DEVNULL)
+
+
+class Local(Forge):
+    def git(self, *args, **kw):
+        self.env.update(PATH=os.environ['PATH'], GIT_ALLOW_PROTOCOL='file')
+        return super().git(*args, **kw)
+
+    def api(self, path, body=None):
+        self.live()
+        if path == 'user':
+            return {'id': 23}
+        if body:
+            assert path == 'repos/org/project/pulls' and body['draft'] and body['base'] == 'main'
+            return {'number': 31}
+        assert path == 'repos/org/project/pulls/31'
+        return {'state': 'open', 'draft': True, 'number': 31, 'base': {'ref': 'main'},
+                'user': {'id': 23}, 'head': {'repo': {'full_name': 'org/project'}, 'ref': self.branch,
+                'sha': git(self.remote, 'rev-parse', self.branch).decode().strip()}}
+
+
+def dispatch(forge, req, patch_bytes=b''):
+    pack = tempfile.TemporaryFile()
+    info = forge.dispatch(req, patch_bytes, pack)
+    pack.seek(0)
+    return info, pack
+
+
+def checkout(forge, path, number=None):
+    info, pack = dispatch(forge, {'action': 'checkout', 'pr': number})
+    lib['install'](path, info, pack)
+    assert git(path, 'rev-parse', 'HEAD').decode().strip() == info['head']
+    assert not (path / 'key').exists()
+    return info['head']
+
+
+def publish(forge, path, parent, number=None):
+    (path / 'sample').write_bytes(b'modified\0file' + parent.encode())
+    git(path, 'add', 'sample')
+    data = git(path, 'diff', '--cached', '--binary', 'HEAD')
+    tree = git(path, 'write-tree').decode().strip()
+    req = dict(action='publish', pr=number, parent=parent, message='test: verify changes', tree=tree, body='tests')
+    refused(dispatch, forge, dict(req, tree='0' * 40), data)
+    refused(dispatch, forge, dict(req, parent='0' * 40), data)
+    info, _ = dispatch(forge, req, data)
+    assert info['head'] == git(forge.remote, 'rev-parse', forge.branch).decode().strip()
+    assert git(forge.remote, 'rev-parse', forge.branch + '^{tree}').decode().strip() == tree
+    assert info['pr_url'] == 'https://github.com/org/project/pull/31'
+    git(forge.remote, '-c', 'gpg.ssh.allowedSignersFile=' + str(signers), 'verify-commit', info['head'])
+    assert b'Signed-off-by: Fixture <fixture@example.com>' in git(forge.remote, 'log', '-1', '--format=%B', info['head'])
+    refused(dispatch, forge, req, data)
+    return info
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    key = root / 'sign'
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True)
+    signers = root / 'signers'
+    signers.write_text('fixture@example.com ' + key.with_suffix('.pub').read_text())
+    repo = root / 'source'
+    repo.mkdir()
+    git(repo, 'init', '-b', 'main')
+    for i in range(2):
+        (repo / 'sample').write_text(str(i))
+        git(repo, 'add', 'sample')
+        git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
+            '-c', 'commit.gpgsign=false', 'commit', '-m', 'fixture')
+    remote = root / 'origin'
+    git(root, 'clone', '--bare', str(repo), str(remote))
+    private = root / 'private'
+    private.mkdir()
+    forge = Local(private, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                 branch='order-up/pa-abcd-abcd', token='disposable-fixture', identity=dict(
+                 name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+    forge.remote = remote
+    forge.url = remote.as_uri()
+    original = checkout(forge, root / 'first')
+    first = publish(forge, root / 'first', original)
+    second = checkout(forge, root / 'second', 31)
+    assert first['head'] == second
+    publish(forge, root / 'second', second, 31)
+    assert git(remote, 'rev-parse', 'main').decode().strip() == original
+    pr = forge.api('repos/org/project/pulls/31')
+    for bad in [dict(pr, draft=False), dict(pr, user={'id': 5}), dict(pr, state='closed'),
+                dict(pr, head=dict(pr['head'], repo={'full_name': 'stranger/else'})),
+                dict(pr, head=dict(pr['head'], ref='main'))]:
+        with patch.object(forge, 'api', side_effect=[bad, {'id': 23}]):
+            refused(forge.pull, 31)
+    refused(forge.pull, '../other')
+    forge.expires = 1
+    refused(dispatch, forge, {'action': 'status'})
+    print('PASS: signed draft, signed update, tree identity, replay, stale head, scope and expiry')
