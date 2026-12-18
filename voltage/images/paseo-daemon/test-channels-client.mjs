@@ -981,8 +981,11 @@ for (const compact of [true, false]) test("Workspaces checks access before Open,
   globalThis.paseoHost.workspaces.here.directory = directory;
   rows = [{ ...entry, directory, guest: false }];
   await press("Retry");
-  assert.match(action("Open").props.hint, /Invited workspaces/);
+  assert.match(action("Open").props.hint, /Workspace requests → Invited workspaces/);
+  const openCount = () => screen.root.findAllByType("SettingsAction").filter(node => node.props.actionLabel === "Open").length;
+  assert.equal(openCount(), 1);
   await press("Open");
+  assert.equal(openCount(), 1);
   await press("Open");
   assert.equal(opened.length, 3);
 });

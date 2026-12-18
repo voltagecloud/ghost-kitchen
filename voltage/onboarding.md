@@ -44,8 +44,9 @@ a teammate there.
 For an existing workspace, use **People → Add a person** if authorized.
 The invited person can open the workspace immediately after access syncs.
 Only the joining user can approve their team. On their personal host,
-**Ghost Kitchen Setup** shows **Invited workspaces** beside the status
-summary. Check the workspace and choose **Approve team**. Missing private
+open **Workspace requests** in the sidebar. Under **Invited workspaces**,
+check the channel and choose **Approve team**. The same approval appears
+in **Ghost Kitchen Setup**. Missing private
 memberships are selected by default. **Advanced** lets you exclude individual
 agents or **Exclude all**. Personal approval supports up to 128 additions,
 compared with 64 for hosted creation. Guests cannot add agents.
