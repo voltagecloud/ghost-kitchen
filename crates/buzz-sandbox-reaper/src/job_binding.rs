@@ -55,7 +55,9 @@ const JOURNAL_SOCKET: &str = "/run/buzz-job/private/events.sock";
 const JOURNAL_SIZE: &str = "64Mi";
 /// Grace window after grant expiry before reaping an unused journal PVC.
 const REAP_GRACE_SECS: u64 = 15 * 60;
-const SEED_TIMEOUT: Duration = Duration::from_secs(45);
+// Include cluster scale-up, CSI registration and volume attachment on cold nodes.
+// The hosted receiver waits 210 seconds, leaving room for cleanup and the reply.
+const SEED_TIMEOUT: Duration = Duration::from_secs(180);
 const SEED_POLL: Duration = Duration::from_millis(250);
 
 /// Seed script executed once by a rootless `10001:10001` Pod to initialize a
@@ -428,6 +430,45 @@ async fn ensure_journal_pvc(
     Ok(uid)
 }
 
+// WaitForFirstConsumer binds the journal in the seed pod's zone. A worker
+// with a zonal account disk must be able to mount both disks on one node.
+// Only an operator can set these per-namespace hints, never a job request.
+fn seed_selector(
+    mut selector: Option<BTreeMap<String, String>>,
+    namespace: &str,
+    zones: Option<&str>,
+) -> Result<Option<BTreeMap<String, String>>, Value> {
+    const ZONE: &str = "topology.kubernetes.io/zone";
+    let invalid = || {
+        refused(
+            "job_journal_unavailable",
+            "invalid journal zone configuration",
+        )
+    };
+    let Some(zones) = zones else {
+        return Ok(selector);
+    };
+    let zones: BTreeMap<String, String> = serde_json::from_str(zones).map_err(|_| invalid())?;
+    if let Some(zone) = zones.get(namespace) {
+        let labels = selector.get_or_insert_default();
+        if zone.is_empty()
+            || zone.len() > 63
+            || !zone.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !zone.ends_with(|c: char| c.is_ascii_alphanumeric())
+            || !zone
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+            || labels
+                .get(ZONE)
+                .is_some_and(|configured| configured != zone)
+        {
+            return Err(invalid());
+        }
+        labels.insert(ZONE.into(), zone.clone());
+    }
+    Ok(selector)
+}
+
 async fn seed_journal_pvc(
     client: &Client,
     namespace: &str,
@@ -443,6 +484,9 @@ async fn seed_journal_pvc(
     let node_selector: Option<BTreeMap<String, String>> = pod_opts
         .and_then(|o| o.get("node_selector"))
         .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let zones =
+        std::env::var_os("BUZZ_JOB_JOURNAL_ZONES").map(|s| s.to_string_lossy().into_owned());
+    let node_selector = seed_selector(node_selector, namespace, zones.as_deref())?;
     let tolerations: Option<Vec<Toleration>> = pod_opts
         .and_then(|o| o.get("tolerations"))
         .and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -844,6 +888,31 @@ mod tests {
             "checkpoint_bucket": "agent-checkpoints-dev",
             "developers": { "dev": dev },
         })
+    }
+
+    #[test]
+    fn journal_zone_preserves_pool_and_other_homes_and_refuses_conflicts() {
+        let base = Some(BTreeMap::from([("workload".into(), "agents".into())]));
+        let map = Some(r#"{"home-a":"zone-a"}"#);
+        assert_eq!(seed_selector(base.clone(), "home-a", None).unwrap(), base);
+        assert_eq!(seed_selector(base.clone(), "home-b", map).unwrap(), base);
+        let pinned = seed_selector(base.clone(), "home-a", map).unwrap();
+        let labels = pinned.as_ref().unwrap();
+        assert_eq!(labels["topology.kubernetes.io/zone"], "zone-a");
+        assert_eq!(labels["workload"], "agents");
+        assert_eq!(
+            seed_selector(pinned.clone(), "home-a", map).unwrap(),
+            pinned
+        );
+        for bad in [
+            "{",
+            r#"{"home-a":"zone-b"}"#,
+            r#"{"home-a":"bad/value"}"#,
+            r#"{"home-a":""}"#,
+        ] {
+            assert!(seed_selector(pinned.clone(), "home-a", Some(bad)).is_err());
+        }
+        assert!(seed_selector(base, "home-a", Some(r#"{"home-a":"bad/value"}"#)).is_err());
     }
 
     #[test]
