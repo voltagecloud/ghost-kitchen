@@ -166,6 +166,9 @@ pub struct PodOptions {
     /// mirror, mounted read-only exclusively into the `agent` container at
     /// [`GIT_MIRROR_MOUNT_PATH`].
     pub git_mirror_claim: Option<String>,
+    /// Explicit EKS web identity for the agent, keyed by namespace/service account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eks_irsa: Option<crate::irsa::Config>,
 }
 
 impl PodOptions {
@@ -435,6 +438,11 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
     let service_account = optional_string(cfg, "service_account")?;
     // Without a named ServiceAccount the token would be minted for the
     // namespace's `default` account, which the deployment does not scope.
+    if pod_options.eks_irsa.is_some() && service_account.is_none() {
+        return Err(
+            "provider_config.pod_options.eks_irsa requires provider_config.service_account".into(),
+        );
+    }
     if pod_options.enable_subagents && service_account.is_none() {
         return Err(
             "provider_config.pod_options.enable_subagents requires provider_config.service_account: \
@@ -551,6 +559,13 @@ pub fn config_schema() -> serde_json::Value {
                 "description": "Optional structured provider configuration; omit to preserve the original Pod shape.",
                 "additionalProperties": false,
                 "properties": {
+                    "eks_irsa": {
+                        "type":"object", "additionalProperties":false, "required":["region","roles"],
+                        "properties":{
+                            "region":{"type":"string","minLength":1},
+                            "roles":{"type":"object","additionalProperties":{"type":"string","minLength":1}}
+                        }
+                    },
                     "node_selector": {"type": "object", "additionalProperties": {"type": "string"}},
                     "tolerations": {"type": "array", "items": {
                         "type": "object",

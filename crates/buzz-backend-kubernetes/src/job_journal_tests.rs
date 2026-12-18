@@ -642,3 +642,71 @@ async fn direct_http_ingest_fails_closed_on_missing_token_or_bad_url() {
     assert!(matches!(wrong_path.deploy().await, Response::Error(_)));
     assert!(wrong_path.state.lock().unwrap().sandboxes.is_empty());
 }
+
+#[tokio::test]
+async fn eks_job_identity_is_confined_to_the_agent_and_verified_after_admission() {
+    let mut launch = Launch::new();
+    launch.env().insert(ISOLATED.into(), "1".into());
+    if let Target::Managed { defaults, .. } = &mut launch.target {
+        defaults.insert("service_account".into(), json!("runner"));
+        defaults.insert("claude_account".into(), json!("a".repeat(26)));
+        defaults.get_mut("pod_options").unwrap()["eks_irsa"] = json!({
+            "region":"us-west-2", "roles":{"agents/runner":"arn:aws:iam::123456789012:role/worker"}
+        });
+    }
+    assert!(matches!(launch.deploy().await, Response::Deploy(_)));
+    let state = launch.state.lock().unwrap();
+    let pod = &state.sandboxes.values().next().unwrap()["spec"]["podTemplate"];
+    assert_eq!(
+        pod["metadata"]["annotations"]["eks.amazonaws.com/skip-containers"],
+        "agent,tools"
+    );
+    let spec = &pod["spec"];
+    let tools = &spec["initContainers"][0];
+    assert!(!tools.to_string().contains("aws-iam-token"));
+    assert!(!tools.to_string().contains("AWS_"));
+    let agent = &spec["containers"][0];
+    assert!(agent["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["name"] == "AWS_ROLE_ARN"
+            && v["value"] == "arn:aws:iam::123456789012:role/worker"));
+    let projection = spec["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "aws-iam-token")
+        .unwrap();
+    assert_eq!(
+        projection["projected"]["sources"][0]["serviceAccountToken"]["audience"],
+        "sts.amazonaws.com"
+    );
+    let mount = agent["volumeMounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "aws-iam-token")
+        .unwrap();
+    assert_eq!(mount["readOnly"], true);
+    let expected: PodSpec = serde_json::from_value(spec.clone()).unwrap();
+    let mut actual = expected.clone();
+    let claim = actual
+        .volumes
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .find_map(|v| v.persistent_volume_claim.as_mut())
+        .unwrap();
+    claim.read_only = None;
+    assert_eq!(verify(Some(&actual), Some(&expected)), Ok(()));
+    actual.service_account_name = Some("other".into());
+    assert_eq!(verify(Some(&actual), Some(&expected)), Err(REFUSED));
+    let mut actual = expected.clone();
+    actual.init_containers.as_mut().unwrap()[0]
+        .volume_mounts
+        .as_mut()
+        .unwrap()
+        .push(serde_json::from_value(mount.clone()).unwrap());
+    assert_eq!(verify(Some(&actual), Some(&expected)), Err(REFUSED));
+}

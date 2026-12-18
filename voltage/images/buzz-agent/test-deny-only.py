@@ -35,6 +35,24 @@ ENV = {'BUZZ_DENY_ONLY': '1', 'BUZZ_DEVELOPER_ID': 'alice', 'BUZZ_DEVELOPER_PROF
 
 
 class DenyOnlyTests(unittest.TestCase):
+    def test_read_restricts_the_profile_arn_before_invoking_aws(self):
+        result = {'ARN': ARN, 'SecretString': json.dumps(DENY_ONLY), 'VersionId': 'v1'}
+        with patch.dict(os.environ, ENV, clear=True), patch.object(profile, 'command', return_value=json.dumps(result)) as call:
+            self.assertEqual(profile.verified_profile(), (DENY_ONLY, 'v1'))
+            call.assert_called_once()
+            self.assertIn(ARN, call.call_args.args)
+            call.reset_mock()
+            for arn in (ARN.replace('/alice/', '/bob/'), ARN.replace('deny-only-', ''),
+                        ARN.replace('deny-only-', 'routed-')):
+                with self.subTest(arn=arn), self.assertRaises(profile.Refused):
+                    os.environ['BUZZ_DEVELOPER_PROFILE_ARN'] = arn
+                    profile.verified_profile()
+            call.assert_not_called()
+            self.assertRaises(profile.Refused, profile.secret_region, ARN, 'alice', True)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertRaises(profile.Refused, profile.secret_region, ARN, 'alice')
+            self.assertRaises(profile.Refused, profile.secret_region, ARN, 'alice', True)
+
     def boot(self, stored):
         written = []
         with patch.dict(os.environ, ENV, clear=True), \
@@ -52,6 +70,18 @@ class DenyOnlyTests(unittest.TestCase):
         self.assertNotIn('BUZZ_GIT_IDENTITY', env)
         self.assertEqual(env['ANTHROPIC_API_KEY'], 'synthetic-anthropic')
         command.assert_not_called()
+
+    def test_harness_receives_an_explicit_flag_and_keeps_the_checkpoint_marker(self):
+        with patch.dict(os.environ, ENV, clear=True), \
+                patch.object(sys, 'argv', ['profile', 'run', '--', '--lazy-pool']), \
+                patch.object(profile, 'apply_tool_isolation'), patch.object(profile, 'restore_checkpoint'), \
+                patch.object(profile, 'bootstrap', return_value=ENV.copy()), patch.object(os, 'umask'), \
+                patch.object(profile, 'install_sandbox_instructions'), patch.object(profile, 'install_skills'), \
+                patch.object(os, 'execvpe') as run:
+            profile.main()
+            _, args, env = run.call_args.args
+            self.assertEqual(args[2:], ['--deny-only', '--lazy-pool'])
+            self.assertEqual(env['BUZZ_DENY_ONLY'], '1')
 
     def test_a_profile_with_any_write_or_data_credential_is_refused(self):
         cases = [dict(DENY_ONLY, github=FULL_ONLY['github']), dict(DENY_ONLY, via=FULL_ONLY['via']),

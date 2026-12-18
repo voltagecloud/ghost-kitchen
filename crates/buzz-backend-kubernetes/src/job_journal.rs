@@ -465,6 +465,7 @@ pub(crate) fn verify(
             actual.init_containers.as_deref().unwrap_or_default(),
             expected.init_containers.as_deref().unwrap_or_default(),
         )
+        || actual.service_account_name.as_deref().unwrap_or("default") != expected.service_account_name.as_deref().unwrap_or("default")
         || actual.volumes != expected.volumes
         || actual.security_context != expected.security_context
         // Recovery must always create a new Pod with a fresh Pod UID.

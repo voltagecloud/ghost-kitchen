@@ -243,8 +243,13 @@ def secret_region(arn, developer, routed=False):
     # A Claude or Codex account runner reads only the owner's routed profile, which the
     # manager writes without model credentials; its role is denied the others.
     agents = r'agents/' + re.escape(developer)
-    name = (agents + r'/routed-profile' if routed
-            else r'(?:' + agents + r'/profile|silverbullet/agent/[0-9a-f]{64})')
+    if deny_only():
+        require(not routed, 'A subscription runner cannot use a shared profile')
+        name = agents + r'/deny-only-profile'
+    elif routed:
+        name = agents + r'/routed-profile'
+    else:
+        name = r'(?:' + agents + r'/profile|silverbullet/agent/[0-9a-f]{64})'
     match = re.fullmatch(r'arn:aws:secretsmanager:([a-z0-9-]+):[0-9]{12}:secret:voltage/staging/'
                          + name + r'-[a-zA-Z0-9]{6}', arn)
     require(match, 'Profile ARN does not belong to this developer')
@@ -881,6 +886,10 @@ def main():
         if env.get('BUZZ_ACP_BOUND_SESSION') and not deny_only():
             scope = hashlib.sha256(env['BUZZ_ACP_BOUND_SESSION'].encode()).hexdigest()
             env['BUZZ_JOB_WAKE_INBOX'] = str(Path('/home/agent/.buzz/job-wakes') / scope)
+        # Checkpoint helpers expect BUZZ_DENY_ONLY=1, but clap parses only
+        # true/false from the environment. The explicit flag takes precedence.
+        if deny_only():
+            arguments = ['--deny-only', *arguments]
         harness = ['/usr/local/bin/buzz-agent-cache', '/usr/local/bin/buzz-acp', *arguments]
         if codex_token is not None:
             # Only the harness receives this login. Keep it out of setup helpers,

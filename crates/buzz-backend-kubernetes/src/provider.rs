@@ -167,8 +167,21 @@ impl Target {
             .provider_config
             .as_object_mut()
             .ok_or("provider_config must be an object")?;
-        // Only the manager's routing selects a Claude account volume, per
-        // launch, through `defaults`. A request never names one.
+        // Only managed defaults may choose an EKS projection and its account.
+        if defaults
+            .get("pod_options")
+            .and_then(|opts| opts.get("eks_irsa"))
+            .is_some()
+        {
+            config.remove("service_account");
+        }
+        if let Some(options) = config
+            .get_mut("pod_options")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            options.remove("eks_irsa");
+        }
+        // Only the manager's routing selects an enrolled account volume.
         config.remove("claude_account");
         config.remove("gemini_account");
         config.remove("codex_account");
@@ -710,17 +723,59 @@ mod tests {
         let mut request: wire::DeployRequest = serde_json::from_value(serde_json::json!({
             "agent": {"relay_url": "wss://r", "private_key_nsec": "nsec1x"},
             "provider_config": {"image": "attacker.invalid/x@sha256:00",
+                "pod_options":{"eks_irsa":{"region":"other","roles":{}}},
                 "sandbox": {"channel_id": uuid::Uuid::new_v4().to_string(),
                     "thread_root": "a".repeat(64)}}
         }))
         .unwrap();
         target.confine(&mut request).unwrap();
         assert_eq!(request.provider_config["image"], image);
+        assert!(request.provider_config["pod_options"]
+            .get("eks_irsa")
+            .is_none());
         for field in MANAGED_FIELDS {
             let mut bad = defaults.clone();
             bad.insert(field.to_string(), serde_json::json!("x"));
             assert!(check_managed_defaults(&bad).unwrap_err().contains(field));
         }
+    }
+
+    #[tokio::test]
+    async fn managed_irsa_requires_a_manager_selected_service_account() {
+        let mut target = managed(&nostr::Keys::generate(), &nostr::Keys::generate());
+        let make_request = || -> wire::DeployRequest {
+            serde_json::from_value(serde_json::json!({
+                "agent": {"relay_url":"wss://r", "private_key_nsec":"nsec1x"},
+                "provider_config": {"service_account":"other", "sandbox": {
+                    "channel_id":uuid::Uuid::new_v4().to_string(), "thread_root":"a".repeat(64)}}
+            }))
+            .unwrap()
+        };
+        if let Target::Managed { defaults, .. } = &mut target {
+            defaults.insert(
+                "image".into(),
+                format!("example.invalid/agent@sha256:{}", "b".repeat(64)).into(),
+            );
+            defaults.insert("pod_options".into(), serde_json::json!({"eks_irsa":{
+                "region":"us-west-2", "roles":{"buzz-agent-staging-dev/other":"other-role", "buzz-agent-staging-dev/worker":"worker-role"}
+            }}));
+            assert!(check_managed_defaults(defaults)
+                .unwrap_err()
+                .contains("service_account"));
+        }
+        let mut missing = make_request();
+        target.confine(&mut missing).unwrap();
+        assert!(missing.provider_config.get("service_account").is_none());
+        assert!(config::parse(&missing.provider_config)
+            .unwrap_err()
+            .contains("service_account"));
+        if let Target::Managed { defaults, .. } = &mut target {
+            defaults.insert("service_account".into(), "worker".into());
+            check_managed_defaults(defaults).unwrap();
+        }
+        let mut routed = make_request();
+        target.confine(&mut routed).unwrap();
+        assert_eq!(routed.provider_config["service_account"], "worker");
     }
 
     /// A request never selects a Claude account volume: a managed target

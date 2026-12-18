@@ -86,3 +86,15 @@ Nostr relay path, and `buzz-job-receiver` accepts Kubernetes `fsGroup` setgid
 (`02700`) directories in `GrantStore`.
 See [Ghost Kitchen with Order Up](../docs/order-up.md) for the full diagram and
 isolation table.
+
+### EKS web identity for hosted Sandboxes
+
+When the EKS webhook normally injects web identity, configure the manager's
+`pod_options.eks_irsa` with a `region` and a `roles` map from each exact
+`namespace/service-account` to its existing IAM role ARN. Include every
+account selected by routing, including restricted sessions. An unknown
+account stops the launch. The manager renders the rotating STS projection
+and AWS environment for the agent and opts both containers out of webhook
+injection. The tools container must have neither the mount nor those
+variables. Check a fresh Sandbox before enabling job dispatch. An unexpected
+mutation still prevents job credential binding.
