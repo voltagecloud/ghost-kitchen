@@ -110,7 +110,10 @@ jobs:
           else
             cp scripts/paseo-setup-manifest.sample.json dist/manifest.json
           fi
-          status="$(jq -er .status dist/manifest.json)"
+          status="$(jq -ers 'select(length == 1) | .[0].status | select(. == "sample" or . == "approved")' dist/manifest.json)" || {
+            echo 'Setup CI accepts only sample or approved manifests. Review proposed bundles offline.' >&2
+            exit 1
+          }
           echo "MANIFEST_STATUS=$status" >> "$GITHUB_ENV"
           echo "Release manifest status: $status"
       - name: Test packaging offline
@@ -176,7 +179,6 @@ jobs:
               --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --output-dir dist/helper)"
             package_args+=(--codex-archive "$archive" --codex-notices dist/helper)
           fi
-          if [ "$MANIFEST_STATUS" = proposed ]; then package_args+=(--allow-unapproved); fi
           python3 -I scripts/package-paseo-setup.py package "${package_args[@]}" \
             --revision "$SOURCE_SHA" --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} \
             --output "dist/$ASSET"

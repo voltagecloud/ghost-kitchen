@@ -45,8 +45,8 @@ jobs:
 ```
 
 Use the same reviewed 40-character commit in both places. The example
-disables publication but the workflow still uploads build artifacts. Do not
-use it for proposed bundles. Verify proposed builds offline on a trusted
+disables publication but the workflow still uploads build artifacts. It accepts
+only sample or approved manifests. Verify proposed builds offline on a trusted
 private host with `package --allow-unapproved` and `verify --codex-archive`.
 Only after operator approval may a separate release run use an `approved`
 manifest and `publish: true` with `contents: write`.
