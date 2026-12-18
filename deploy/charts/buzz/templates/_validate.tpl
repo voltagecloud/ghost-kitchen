@@ -90,4 +90,29 @@ surface at template time regardless of which manifest helm renders first.
   {{- fail "S3/object-storage source missing: enable minio.enabled=true (quickstart in-cluster), set s3.endpoint + s3.bucket + credentials, or provide secrets.existingSecret with keys BUZZ_S3_ACCESS_KEY + BUZZ_S3_SECRET_KEY. By default the relay runs a startup S3 conformance probe and exits if storage is unreachable; disabling BUZZ_GIT_CONFORMANCE_PROBE also removes that startup storage check." -}}
 {{- end -}}
 
+{{/* Warm Sandbox Pool requires an explicit agent image. */}}
+{{- if .Values.warmPool.enabled -}}
+  {{- if not .Values.warmPool.image -}}
+    {{- fail "warmPool.image is required when warmPool.enabled=true" -}}
+  {{- end -}}
+  {{- if lt (.Values.warmPool.replicas | int) 0 -}}
+    {{- fail "warmPool.replicas must be non-negative" -}}
+  {{- end -}}
+{{- end -}}
+
+{{/* Cluster bare Git mirror requires an image and at least one safe owner/repo entry. */}}
+{{- if .Values.gitMirror.enabled -}}
+  {{- if not .Values.gitMirror.image -}}
+    {{- fail "gitMirror.image is required when gitMirror.enabled=true" -}}
+  {{- end -}}
+  {{- if eq (len .Values.gitMirror.repositories) 0 -}}
+    {{- fail "gitMirror.repositories must list at least one owner/repo when gitMirror.enabled=true" -}}
+  {{- end -}}
+  {{- range .Values.gitMirror.repositories -}}
+    {{- if or (contains ".." .) (not (regexMatch "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$" .)) -}}
+      {{- fail (printf "gitMirror.repositories entry %q must be a safe owner/repo name without '..'" .) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+
 {{- end -}}

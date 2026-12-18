@@ -38,3 +38,17 @@ pub const OBSERVATIONS_SOCKET_NAME: &str = "submit.sock";
 
 /// Environment variable prefix reserved for manager-injected NIP-JE settings.
 pub const JOB_EVENT_ENV_PREFIX: &str = "BUZZ_JOB_EVENT_";
+
+/// Provider-only read-only mount path for a projected developer profile Secret
+/// (mounted with mode `0400` exclusively on `agent`, never on `tools`).
+pub const PROFILE_MOUNT_PATH: &str = "/run/buzz-profile";
+/// Default filename inside [`PROFILE_MOUNT_PATH`] holding the profile JSON.
+pub const PROFILE_FILE_PATH: &str = "/run/buzz-profile/profile.json";
+/// Environment variable pointing `buzz-agent-profile` at the projected file.
+pub const PROFILE_FILE_ENV: &str = "BUZZ_DEVELOPER_PROFILE_FILE";
+
+/// Provider-only read-only mount path for a cluster-local bare Git mirror PVC
+/// (mounted exclusively on `agent`, never on `tools`).
+pub const GIT_MIRROR_MOUNT_PATH: &str = "/var/lib/buzz-git-mirror";
+/// Environment variable pointing `buzz-job-git` at the bare Git mirror root.
+pub const GIT_MIRROR_DIR_ENV: &str = "BUZZ_GIT_MIRROR_DIR";

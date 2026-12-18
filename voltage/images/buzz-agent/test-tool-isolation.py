@@ -64,6 +64,11 @@ class ToolIsolation(unittest.TestCase):
             profile.start_job_git(record, dict(events, BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION='1'), policy)
             rev_launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
             self.assertIs(rev_launch['allow_open_revision'], True)
+            self.assertNotIn('mirror_dir', rev_launch)
+            with patch.dict(os.environ, {'BUZZ_GIT_MIRROR_DIR': '/var/lib/buzz-git-mirror'}):
+                profile.start_job_git(record, events, policy)
+            mirror_launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+            self.assertEqual(mirror_launch['mirror_dir'], '/var/lib/buzz-git-mirror')
 
     def settings(self):
         return json.loads((Path(self.dir.name) / '.claude/settings.json').read_text())
@@ -121,7 +126,8 @@ class ToolIsolation(unittest.TestCase):
 
         previous = os.umask(0o077)
         try:
-            with patch.dict(os.environ, {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}, clear=True), \
+            with patch.dict(os.environ, {'HOME': self.dir.name, 'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'},
+                            clear=True), \
                     patch('sys.argv', ['profile', 'run']), \
                     patch.object(profile, 'bootstrap', side_effect=lambda **kw: os.environ.copy()), \
                     patch.object(profile, 'restore_checkpoint'), patch.object(profile, 'install_cluster_access'), \
@@ -129,6 +135,7 @@ class ToolIsolation(unittest.TestCase):
                     patch('os.execvpe', side_effect=fake_execvpe):
                 profile.main()
             self.assertEqual(observed_umasks, [0o002])
+            self.assertIn('Read', self.settings()['permissions']['deny'])
         finally:
             os.umask(previous)
 
@@ -262,8 +269,11 @@ with open('calls', 'a') as log:
                                                   if k.startswith('BUZZ_JOB_EVENT_')}]), file=log)
 """)
                 probe.chmod(0o700)
-            for extra, expected in [({}, ['tool-isolation', 'account', 'checkpoint', 'cache']),
-                                    ({'BUZZ_DEVELOPER_ID': 'test'}, ['tool-isolation', 'profile'])]:
+            for extra, expected in [
+                ({}, ['tool-isolation', 'account', 'checkpoint', 'cache']),
+                ({'BUZZ_DEVELOPER_ID': 'test'}, ['profile']),
+                ({'BUZZ_DEVELOPER_PROFILE_FILE': '/run/buzz-profile/profile.json'}, ['profile']),
+            ]:
                 env = dict(self.settings, PATH=os.environ['PATH'], BUZZ_TOOLS_SOCKET='tools',
                            BUZZ_CHECKPOINT_RESTORE_KEY='fixture', **extra)
                 calls = Path(directory) / 'calls'
@@ -272,6 +282,25 @@ with open('calls', 'a') as log:
                 self.assertEqual([json.loads(line) for line in calls.read_text().splitlines()],
                                  [['buzz-agent-' + name, self.settings if name == expected[-1] else {}]
                                   for name in expected])
+
+    def test_profile_strips_job_settings_before_in_process_tool_isolation(self):
+        profile = load('agent_profile', 'profile.py')
+        seen = []
+
+        def fake_apply(env):
+            seen.append(dict(env))
+
+        with patch.dict(os.environ, self.settings | {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}, clear=True), \
+                patch('sys.argv', ['profile', 'run']), \
+                patch.object(profile, 'apply_tool_isolation', side_effect=fake_apply), \
+                patch.object(profile, 'bootstrap', side_effect=lambda **kw: os.environ.copy()), \
+                patch.object(profile, 'restore_checkpoint'), patch.object(profile, 'install_cluster_access'), \
+                patch.object(profile, 'install_skills'), patch.object(profile, 'install_sandbox_instructions'), \
+                patch('os.execvpe') as launch:
+            profile.main()
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(self.events(seen[0]), {})
+            self.assertEqual(self.events(launch.call_args.args[-1]), self.settings)
 
     def test_profile_only_restores_authorization_for_the_harness(self):
         profile = load('agent_profile', 'profile.py')
@@ -296,6 +325,111 @@ with open('calls', 'a') as log:
                 self.assertEqual(self.events(launch.call_args.args[-1]), expected)
                 if action == 'run':
                     self.assertEqual(self.events(profile.install_skills.call_args.args[0]), {})
+
+
+class ProjectedProfileFile(unittest.TestCase):
+    OWNER = 'a' * 64
+    PROFILE = {
+        'version': 1, 'developer': 'alice', 'owner_pubkey': OWNER,
+        'git': {'name': 'Alice Fixture', 'email': 'alice@example.invalid',
+                'ssh_signing_key': '-----BEGIN OPENSSH PRIVATE KEY-----\nc3ludGhldGljLWtleQ==\n-----END OPENSSH PRIVATE KEY-----\n'},
+        'github': {'login': 'alice', 'token': 'synthetic-profile-github'},
+        'via': {'profile': '[providers.f]\ntype="f"\n[services.f]\nprovider="f"\n', 'op_token': 'synthetic-op'},
+        'models': {'anthropic_api_key': 'synthetic-anthropic'},
+    }
+
+    def setUp(self):
+        self.profile = load('agent_profile', 'profile.py')
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.mount = Path(self.tmp.name).resolve() / 'buzz-profile'
+        self.mount.mkdir(mode=0o700)
+        self.base_env = {'BUZZ_DEVELOPER_ID': 'alice', 'BUZZ_ACP_AGENT_OWNER': self.OWNER}
+
+    def write_secret(self, name, content, mode=0o400):
+        path = self.mount / name
+        path.write_text(content)
+        path.chmod(mode)
+        return path
+
+    def test_loads_envelope_and_raw_profile_without_spawning_aws(self):
+        envelope_path = self.write_secret('envelope.json', json.dumps({'profile': self.PROFILE, 'version_id': 'v42'}), 0o400)
+        raw_path = self.write_secret('raw.json', json.dumps(self.PROFILE), 0o600)
+        with patch.object(self.profile, 'PROFILE_MOUNT_DIR', self.mount), \
+                patch.object(self.profile, 'aws', side_effect=AssertionError('aws must not be called')):
+            with patch.dict(os.environ, {**self.base_env, 'BUZZ_DEVELOPER_PROFILE_FILE': str(envelope_path)}, clear=True):
+                loaded, version = self.profile.verified_profile()
+                self.assertEqual(loaded['developer'], 'alice')
+                self.assertEqual(version, 'v42')
+            with patch.dict(os.environ, {**self.base_env, 'BUZZ_DEVELOPER_PROFILE_FILE': str(raw_path),
+                                         'BUZZ_DEVELOPER_PROFILE_VERSION': 'v99'}, clear=True):
+                loaded, version = self.profile.verified_profile()
+                self.assertEqual(loaded['developer'], 'alice')
+                self.assertEqual(version, 'v99')
+
+    def test_falls_back_to_aws_when_profile_file_unset(self):
+        arn = 'arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/alice/profile-AbCdEf'
+        with patch.dict(os.environ, {**self.base_env, 'BUZZ_DEVELOPER_PROFILE_ARN': arn}, clear=True), \
+                patch.object(self.profile, 'aws', return_value={
+                    'SecretString': json.dumps(self.PROFILE), 'ARN': arn, 'VersionId': 'aws-v1'
+                }) as mock_aws:
+            loaded, version = self.profile.verified_profile()
+            mock_aws.assert_called_once()
+            self.assertEqual(loaded['developer'], 'alice')
+            self.assertEqual(version, 'aws-v1')
+
+    def test_refuses_symlinks_outside_mount_broad_mode_oversize_untrusted_uid_and_mismatch(self):
+        outside = Path(self.tmp.name).resolve() / 'outside.json'
+        outside.write_text(json.dumps(self.PROFILE))
+        outside.chmod(0o400)
+        symlink_file = self.mount / 'link.json'
+        symlink_file.symlink_to(outside)
+        symlink_dir = self.mount / 'sub'
+        symlink_dir.symlink_to(Path(self.tmp.name).resolve())
+        broad_group = self.write_secret('group.json', json.dumps(self.PROFILE), 0o640)
+        broad_other = self.write_secret('other.json', json.dumps(self.PROFILE), 0o604)
+        oversized = self.write_secret('big.json', 'x' * (self.profile.MAX_BYTES + 1), 0o400)
+        bad_envelope = self.write_secret('extra.json', json.dumps({'profile': self.PROFILE, 'extra': 1}), 0o400)
+        valid = self.write_secret('valid.json', json.dumps(self.PROFILE), 0o400)
+
+        with patch.object(self.profile, 'PROFILE_MOUNT_DIR', self.mount), \
+                patch.object(self.profile, 'aws', side_effect=AssertionError('aws must not be called')):
+            for bad_path in [
+                '', str(outside), str(self.mount / '../outside.json'), str(self.mount),
+                str(symlink_file), str(symlink_dir / 'outside.json'),
+                str(broad_group), str(broad_other), str(oversized), str(bad_envelope),
+                str(self.mount / 'missing.json'),
+            ]:
+                with self.subTest(bad_path=bad_path), \
+                        patch.dict(os.environ, {**self.base_env, 'BUZZ_DEVELOPER_PROFILE_FILE': bad_path}, clear=True), \
+                        self.assertRaises(self.profile.Refused):
+                    self.profile.verified_profile()
+
+            # Wrong owner / developer refused.
+            with patch.dict(os.environ, {**self.base_env, 'BUZZ_ACP_AGENT_OWNER': 'b' * 64,
+                                         'BUZZ_DEVELOPER_PROFILE_FILE': str(valid)}, clear=True), \
+                    self.assertRaises(self.profile.Refused):
+                self.profile.verified_profile()
+
+            # Untrusted UID refused; UID 0 accepted.
+            real_fstat = os.fstat
+
+            def fake_fstat(uid):
+                def _inner(fd):
+                    st = real_fstat(fd)
+                    return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink,
+                                           uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+                return _inner
+
+            with patch.dict(os.environ, {**self.base_env, 'BUZZ_DEVELOPER_PROFILE_FILE': str(valid)}, clear=True), \
+                    patch.object(self.profile.os, 'fstat', side_effect=fake_fstat(10002)), \
+                    self.assertRaises(self.profile.Refused):
+                self.profile.verified_profile()
+            with patch.dict(os.environ, {**self.base_env, 'BUZZ_DEVELOPER_PROFILE_FILE': str(valid)}, clear=True), \
+                    patch.object(self.profile.os, 'fstat', side_effect=fake_fstat(0)):
+                loaded, version = self.profile.verified_profile()
+                self.assertEqual(loaded['developer'], 'alice')
+                self.assertEqual(version, 'projected')
 
 
 if __name__ == '__main__':
