@@ -115,6 +115,9 @@ class DepProxy:
         self.registries: dict[str, str] = {
             k: v.rstrip("/") for k, v in cfg.get("registries", {}).items() if SAFE_REG.match(k)
         }
+        self.cargo_download_url = cfg.get("cargo_download_url")
+        if self.cargo_download_url and not {"crates_index", "crates_dl"} <= self.registries.keys():
+            raise ValueError("cargo_download_url requires crates_index and crates_dl")
         allowed_hosts = {h.lower() for h in cfg.get("allowed_redirect_hosts", DEFAULT_REDIRECT_HOSTS)}
         for base in self.registries.values():
             h = (urlparse(base).hostname or "").lower()
@@ -213,10 +216,10 @@ def make_handler(proxy: DepProxy):
         def log_message(self, fmt, *args):
             sys.stderr.write(f"[dep-proxy] {self.address_string()} {fmt % args}\n")
 
-        def _send_text(self, code: int, body: str):
+        def _send_text(self, code: int, body: str, content_type: str = "text/plain; charset=utf-8"):
             data = body.encode()
             self.send_response(code)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             if self.command != "HEAD":
@@ -237,6 +240,11 @@ def make_handler(proxy: DepProxy):
             rel = "/".join(parts[1:]) + ("/" if trailing_slash else "")
             if registry not in proxy.registries:
                 self._send_text(404, "unknown registry\n")
+                return
+            # Cargo follows the index download URL for every crate. Use only
+            # the configured origin, independent of the request Host header.
+            if registry == "crates_index" and rel == "config.json" and proxy.cargo_download_url:
+                self._send_text(200, json.dumps({"dl": proxy.cargo_download_url}), "application/json")
                 return
             code, ctype, path = proxy.fetch(registry, rel)
             if code != 200 or path is None:

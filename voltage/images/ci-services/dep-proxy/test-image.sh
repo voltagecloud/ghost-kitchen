@@ -16,7 +16,9 @@ cat > "$tmp/upstreams.json" <<'JSON'
   "listen_addr": "127.0.0.1:8080",
   "cache_dir": "/cache/deps",
   "s3_bucket": "",
+  "cargo_download_url": "http://127.0.0.1:8080/crates_dl/crates/{crate}/{crate}-{version}.crate",
   "registries": {
+    "crates_index": "http://127.0.0.1:18080",
     "crates_dl": "http://127.0.0.1:18080"
   }
 }
@@ -31,7 +33,7 @@ id=$(docker run -d --network none "${flags[@]}" \
   "$image")
 
 docker run --rm -i "${flags[@]}" --network "container:$id" --entrypoint python3 "$image" - <<'PY'
-import threading, time, urllib.error, urllib.request
+import json, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 hits = [0]
@@ -82,8 +84,14 @@ assert st == 400, st
 # SSRF redirect to IMDS blocked with 403
 st, _ = get("/crates_dl/ssrf-redirect")
 assert st == 403, f"expected 403 on IMDS redirect, got {st}"
-# First fetch populates cache (including trailing-slash PyPI-style index path)
-st, body = get("/crates_dl/crates/demo/demo-0.1.0.crate")
+# A cold Cargo client follows only the internal download template.
+index = f"{base}/crates_index/config.json"
+with urllib.request.urlopen(urllib.request.Request(index, method="HEAD"), timeout=5) as r:
+    assert r.headers.get_content_type() == "application/json" and r.read() == b""
+with urllib.request.urlopen(index, timeout=5) as r:
+    dl = json.load(r)["dl"].format(crate="demo", version="0.1.0")
+assert dl == f"{base}/crates_dl/crates/demo/demo-0.1.0.crate" and hits[0] == 0
+st, body = get(dl.removeprefix(base))
 assert st == 200 and body == b"crate-tarball-bytes" and hits[0] == 1
 st, body = get("/crates_dl/simple/requests/")
 assert st == 200 and body == b"crate-tarball-bytes" and hits[0] == 2
