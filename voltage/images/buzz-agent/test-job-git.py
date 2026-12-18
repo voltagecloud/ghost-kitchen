@@ -137,6 +137,60 @@ with tempfile.TemporaryDirectory() as tmp:
         with patch.object(forge, 'api', side_effect=[bad, {'id': 23}]):
             refused(forge.pull, 31)
     refused(forge.pull, '../other')
+
+    # Controller-authorized open-PR revision: allows pushing to own open non-draft
+    # PR on self.branch, still hardcodes draft=True for new PRs, and still refuses
+    # foreign repo, different branch (even order-up/*), wrong base, foreign author,
+    # or closed PR.
+    bad_dir = root / 'bad-setting'
+    bad_dir.mkdir()
+    refused(Local, bad_dir, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+            branch='order-up/pa-abcd-abcd', token='disposable-fixture', allow_open_revision='yes',
+            identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+
+    rev_dir = root / 'private-open-rev'
+    rev_dir.mkdir()
+
+    class OpenPrLocal(Local):
+        def api(self, path, body=None):
+            res = super().api(path, body)
+            if path == 'repos/org/project/pulls/31' and body is None:
+                res['draft'] = False
+            return res
+
+    open_forge = OpenPrLocal(rev_dir, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                             branch='order-up/pa-abcd-abcd', token='disposable-fixture', allow_open_revision=True,
+                             identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+    open_forge.remote = remote
+    open_forge.url = remote.as_uri()
+    open_head = checkout(open_forge, root / 'third', 31)
+    assert open_head == update['head']
+    open_update = publish(open_forge, root / 'third', open_head, 31)
+    assert open_update['head'] != open_head
+
+    # Even with allow_open_revision=True, creating a new PR still passes draft=True
+    # (asserted in Local.api when body is passed).
+    new_branch_dir = root / 'private-new-draft'
+    new_branch_dir.mkdir()
+    new_draft_forge = Local(new_branch_dir, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                            branch='order-up/pa-ef01-ef01', token='disposable-fixture', allow_open_revision=True,
+                            identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+    new_draft_forge.remote = remote
+    new_draft_forge.url = remote.as_uri()
+    new_orig = checkout(new_draft_forge, root / 'fourth')
+    publish(new_draft_forge, root / 'fourth', new_orig)
+
+    open_pr = open_forge.api('repos/org/project/pulls/31')
+    assert open_pr['draft'] is False
+    for bad in [dict(open_pr, user={'id': 5}),
+                dict(open_pr, state='closed'),
+                dict(open_pr, base={'ref': 'other'}),
+                dict(open_pr, head=dict(open_pr['head'], repo={'full_name': 'stranger/else'})),
+                dict(open_pr, head=dict(open_pr['head'], ref='order-up/pa-9999-9999')),
+                dict(open_pr, head=dict(open_pr['head'], ref='main'))]:
+        with patch.object(open_forge, 'api', side_effect=[bad, {'id': 23}]):
+            refused(open_forge.pull, 31)
+
     forge.expires = 1
     refused(dispatch, forge, {'action': 'status'})
-    print('PASS: signed draft, delayed update, tree identity, replay, stale and divergent heads, scope and expiry')
+    print('PASS: signed draft, open-PR revision, delayed update, tree identity, replay, stale and divergent heads, scope and expiry')

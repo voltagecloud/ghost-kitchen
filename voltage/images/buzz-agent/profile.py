@@ -378,9 +378,12 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
     expected = ('v=1&kitchen={kitchen}&run={run}&session={session}&attempt={attempt}'
                 '&projects={project}&exp=').format(**scope)
     require(fields.startswith(expected) and fields[len(expected):].isdecimal(), 'Invalid job Git scope')
+    allow_open = events.get('BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION')
+    require(allow_open in (None, '1'), 'Invalid job Git authority')
     short = scope['run'][:8]
     settings = dict(repository=target['repository'], base=target['base'], expires=int(fields[len(expected):]),
-                    branch=f'order-up/pa-{short}-{short}', identity=profile['git'], token=profile['github']['token'])
+                    branch=f'order-up/pa-{short}-{short}', identity=profile['git'], token=profile['github']['token'],
+                    allow_open_revision=(allow_open == '1'))
     child = subprocess.Popen(['/usr/bin/python3', '-I', '/usr/local/bin/buzz-job-git', 'serve'],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              cwd='/', env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})

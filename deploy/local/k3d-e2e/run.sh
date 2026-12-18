@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end disposable k3d validation of Ghost Kitchen:
 # Paseo + Order Up + buzz-job-receiver + buzz-relay + buzz-sandbox-reaper + remote buzz-agent
-# (UID 10001/10002 tool_isolation + managed job journal PVC + check-job-journal initContainer).
+# (UID 10001/10002 tool_isolation + provider-only memory emptyDir job journal, zero job PVCs/seed pods).
 set -Eeuo pipefail
 umask 077
 
@@ -718,7 +718,7 @@ rules:
     resources: ["sandboxes"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: [""]
-    resources: ["pods", "pods/log", "secrets", "persistentvolumeclaims", "events"]
+    resources: ["pods", "pods/log", "secrets", "events"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -1009,4 +1009,46 @@ kc -n buzz-paseo wait --for=condition=Ready pod/paseo-order-up-e2e --timeout=300
 
 log "7/7 Running end-to-end verification suite inside paseo-order-up-e2e"
 kc -n buzz-paseo exec paseo-order-up-e2e -c paseo-daemon -- python3 /usr/local/bin/k3d-e2e-verify.py
+
+log "Verifying live K8s state in buzz-agent-staging-dev1 (zero job-* PVCs, zero seed-job-* pods, memory emptyDir on UID 10001 only)"
+PVCS_JSON="$(kc -n buzz-agent-staging-dev1 get pvc -o json)"
+PODS_JSON="$(kc -n buzz-agent-staging-dev1 get pods -o json)"
+SECRETS_JSON="$(kc -n buzz-agent-staging-dev1 get secrets -l buzz.voltage.cloud/job-binding=true -o json)"
+python3 - <<'PY' "${PVCS_JSON}" "${PODS_JSON}" "${SECRETS_JSON}"
+import json, sys
+
+pvcs = json.loads(sys.argv[1]).get("items", [])
+pods = json.loads(sys.argv[2]).get("items", [])
+secrets = json.loads(sys.argv[3]).get("items", [])
+
+job_pvcs = [p["metadata"]["name"] for p in pvcs if p["metadata"]["name"].startswith("job-")]
+assert not job_pvcs, f"expected zero job-* PVCs, found {job_pvcs}"
+
+seed_pods = [p["metadata"]["name"] for p in pods if p["metadata"]["name"].startswith("seed-job-")]
+assert not seed_pods, f"expected zero seed-job-* pods, found {seed_pods}"
+
+assert secrets, "expected at least one job-bind-* Secret"
+
+assert pods, "expected at least one Sandbox agent Pod"
+agent_pod = pods[0]
+spec = agent_pod["spec"]
+vols = {v["name"]: v for v in spec.get("volumes", [])}
+assert "job-journal" in vols, f"missing job-journal volume: {list(vols)}"
+jj = vols["job-journal"]
+assert "persistentVolumeClaim" not in jj, f"job-journal must not be a PVC: {jj}"
+ed = jj.get("emptyDir", {})
+assert ed.get("medium") == "Memory" and ed.get("sizeLimit") == "4Mi", f"unexpected job-journal emptyDir: {jj}"
+
+inits = spec.get("initContainers", [])
+init_names = [c["name"] for c in inits]
+assert init_names == ["tools"], f"expected only native tools sidecar in initContainers, got {init_names}"
+assert inits[0].get("restartPolicy") == "Always", f"tools sidecar missing restartPolicy=Always: {inits[0]}"
+
+agent_mounts = {m["name"]: m for m in spec["containers"][0].get("volumeMounts", [])}
+assert agent_mounts.get("job-journal", {}).get("mountPath") == "/run/buzz-job", f"agent missing /run/buzz-job mount: {agent_mounts}"
+tools_mounts = {m["name"]: m for m in inits[0].get("volumeMounts", [])}
+assert "job-journal" not in tools_mounts, f"tools must never mount job-journal: {tools_mounts}"
+assert tools_mounts.get("job-observations", {}).get("readOnly") is True, f"tools observations mount must be readOnly: {tools_mounts}"
+print("K8S STATE OK: zero job-* PVCs, zero seed-job-* pods, zero check-job-journal init, Memory emptyDir on agent (10001) only", flush=True)
+PY
 log "SUCCESS: Full Paseo -> Order Up -> buzz-job-receiver -> buzz-relay -> buzz-sandbox-reaper -> remote buzz-agent (UID 10001/10002) k3d E2E passed!"

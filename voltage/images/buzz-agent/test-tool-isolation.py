@@ -48,7 +48,8 @@ class ToolIsolation(unittest.TestCase):
             for invalid in [dict(events, BUZZ_JOB_EVENT_SOCKET='/other'),
                             dict(events, BUZZ_JOB_EVENT_OWNER='a'*64),
                             dict(events, BUZZ_JOB_EVENT_GRANT=json.dumps(['scope',owner,fields+'x','sig'])),
-                            dict(events, BUZZ_JOB_EVENT_SCOPE=events['BUZZ_JOB_EVENT_SCOPE'].replace(run, run[::-1]))]:
+                            dict(events, BUZZ_JOB_EVENT_SCOPE=events['BUZZ_JOB_EVENT_SCOPE'].replace(run, run[::-1])),
+                            dict(events, BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION='true')]:
                 with self.assertRaises(profile.Refused):
                     profile.start_job_git(record, invalid, policy)
             spawn.assert_not_called()
@@ -57,8 +58,12 @@ class ToolIsolation(unittest.TestCase):
             launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
             self.assertEqual(launch['repository'], 'org/project')
             self.assertEqual(launch['branch'], 'order-up/pa-12345678-12345678')
+            self.assertIs(launch['allow_open_revision'], False)
             self.assertNotIn('models', launch)
             self.assertNotIn('fixture-value', str(spawn.call_args))
+            profile.start_job_git(record, dict(events, BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION='1'), policy)
+            rev_launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+            self.assertIs(rev_launch['allow_open_revision'], True)
 
     def settings(self):
         return json.loads((Path(self.dir.name) / '.claude/settings.json').read_text())

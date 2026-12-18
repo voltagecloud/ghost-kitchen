@@ -9,14 +9,15 @@ Exercises the real end-to-end flow:
      (which sends encrypted kind-24210 Op::JobBind to buzz-sandbox-reaper).
   4. Drives real `buzz acp-bridge` with `<!-- order-up-bind:<nonce> -->` over ACP JSON-RPC,
      triggering pre-launch bind -> signed kind-9 thread root -> mention-launch of the real
-     two-container `buzz-agent` Sandbox Pod (UID 10001 + UID 10002, check-job-journal init).
+     two-container `buzz-agent` Sandbox Pod (UID 10001 + UID 10002, provider-only memory emptyDir).
   5. Waits for the K3D_E2E_VERDICT reply from `fixture-acp-adapter` (proving provider/tools
      cross-UID rw, preserved umask 002, provider-home credential isolation, RO /run/buzz-tools,
-     zero secret leakage into tools, and isolated buzz-heavy observation submission).
+     tmpfs /run/buzz-job on UID 10001 only, zero secret leakage into tools, and isolated
+     buzz-heavy observation submission).
   6. Confirms `buzz-job-receiver serve` committed the observation to `order-up-server`
      (`job_observation_stored: true`) and published the signed kind-24211 ack.
   7. Re-runs `buzz-job-receiver bind` on the same bound thread to verify idempotent
-     GrantStore recovery and existing journal PVC reuse.
+     GrantStore recovery and existing job-binding Secret reuse.
 """
 import http.server
 import json
@@ -325,8 +326,8 @@ def main():
             bridge.kill()
         httpd.shutdown()
 
-    # 5. Re-bind idempotently on the existing durable slot & journal PVC
-    log("Verifying idempotent re-bind on existing durable slot & journal PVC...")
+    # 5. Re-bind idempotently on the existing durable slot & job-binding Secret
+    log("Verifying idempotent re-bind on existing durable slot & job-binding Secret...")
     rebind = invoke_receiver_bind(bind_state["thread_root"], lifetime_secs=3600)
     log(f"Re-bind succeeded: {rebind}")
     require(rebind.get("ok") is True, f"Re-bind failed: {rebind}")

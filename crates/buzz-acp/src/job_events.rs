@@ -177,9 +177,30 @@ impl Producer {
 
         let dir = socket.parent().context("missing job directory")?;
         ensure!(
-            socket.is_absolute()
-                && dir.canonicalize()? == dir
-                && socket.extension().is_some_and(|ext| ext == "sock"),
+            socket.is_absolute() && socket.extension().is_some_and(|ext| ext == "sock"),
+            "expected an absolute .sock path in a private job directory"
+        );
+        // On a fresh Pod-local emptyDir (e.g. /run/buzz-job), create the private
+        // subdirectory once under umask 077 and clear any fsGroup setgid bit.
+        if !dir.try_exists()? {
+            let parent = dir.parent().context("missing job parent directory")?;
+            ensure!(
+                parent.canonicalize()? == parent,
+                "expected an absolute .sock path in a private job directory"
+            );
+            let previous = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+            let create_res = fs::create_dir(dir);
+            nix::sys::stat::umask(previous);
+            match create_res {
+                Ok(()) => {
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        ensure!(
+            dir.canonicalize()? == dir,
             "expected an absolute .sock path in a private job directory"
         );
         let lock = File::open(dir)?;

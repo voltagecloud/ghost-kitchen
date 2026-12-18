@@ -60,12 +60,29 @@ def run_probes():
         ro_blocked = True
     check(ro_blocked, "/run/buzz-tools should be mounted read-only in provider container")
 
+    # Verify /run/buzz-job is an in-memory emptyDir (tmpfs) mounted on UID 10001
+    # with private/ initialized 0700 (no setgid bit, no pre-seeded PVC).
+    check(os.path.ismount("/run/buzz-job"), "/run/buzz-job must be a mount point")
+    mounts = Path("/proc/mounts").read_text().splitlines()
+    job_mounts = [line.split() for line in mounts if len(line.split()) >= 3 and line.split()[1] == "/run/buzz-job"]
+    check(bool(job_mounts) and job_mounts[-1][2] == "tmpfs", f"/run/buzz-job must be tmpfs, got {job_mounts}")
+    job_private = Path("/run/buzz-job/private")
+    check(job_private.is_dir(), "/run/buzz-job/private missing")
+    job_private_mode = job_private.stat().st_mode & 0o7777
+    check(job_private_mode == 0o700, f"/run/buzz-job/private mode must be 0700, got {oct(job_private_mode)}")
+
     # Write a workspace file as UID 10001 for tools (UID 10002) to read & modify.
     handoff = Path("/home/agent/provider-handoff.txt")
     handoff.write_text("from-provider-10001\n")
     handoff_mode = handoff.stat().st_mode & 0o777
     check((handoff_mode & 0o060) == 0o060, f"provider workspace file not group-rw: {oct(handoff_mode)}")
-    results["provider"] = {"uid": uid, "home": home, "umask": oct(cur_umask), "tools_mount_ro": True}
+    results["provider"] = {
+        "uid": uid,
+        "home": home,
+        "umask": oct(cur_umask),
+        "tools_mount_ro": True,
+        "job_journal_tmpfs": True,
+    }
 
     # 2. Tools-side checks via real buzz-tools-shell -> buzz-tools-bridge (UID 10002)
     tools_script = r"""
@@ -77,7 +94,8 @@ grep -qx "from-provider-10001" /home/agent/provider-handoff.txt
 printf 'appended-by-tools-10002\n' >> /home/agent/provider-handoff.txt
 # Write a new file from tools for provider to read & modify
 printf 'from-tools-10002\n' > /home/agent/tools-reply.txt
-# Must NOT see provider home or any credentials
+# Must NOT see provider home, job journal, or any credentials
+test ! -e /run/buzz-job
 test ! -e /home/agent-provider/.config/buzz-agent/github-token
 test ! -e /home/agent/.config/buzz-agent/github-token
 for v in ANTHROPIC_API_KEY OPENAI_API_KEY BUZZ_PRIVATE_KEY BUZZ_AUTH_TAG GH_TOKEN OP_SERVICE_ACCOUNT_TOKEN AWS_SECRET_ACCESS_KEY; do

@@ -6,12 +6,14 @@ pub(super) const SOCKET: &str = "BUZZ_JOB_EVENT_SOCKET";
 pub(super) const OWNER: &str = "BUZZ_JOB_EVENT_OWNER";
 pub(super) const SCOPE: &str = "BUZZ_JOB_EVENT_SCOPE";
 pub(super) const GRANT: &str = "BUZZ_JOB_EVENT_GRANT";
+pub(super) const ALLOW_OPEN_REVISION: &str = "BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION";
 
 pub(super) fn remove_private_settings(command: &mut Command) {
     command
         .env_remove(OWNER)
         .env_remove(SCOPE)
-        .env_remove(GRANT);
+        .env_remove(GRANT)
+        .env_remove(ALLOW_OPEN_REVISION);
 }
 
 pub(super) fn helper(program: impl AsRef<OsStr>) -> Command {

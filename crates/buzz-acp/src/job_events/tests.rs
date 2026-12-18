@@ -681,3 +681,42 @@ fn managed_shell_receives_the_bridge_route_even_if_profile_replaced_the_forward_
         .iter()
         .all(|item| item["name"] != "BUZZ_JOB_EVENT_SOCKET"));
 }
+
+#[tokio::test]
+async fn fresh_emptydir_creates_private_dir_and_outbox_without_preseeding() {
+    let mount_root = tempfile::tempdir().unwrap();
+    // Simulate kubelet fsGroup setgid mount root (02770) with no pre-seeded files.
+    fs::set_permissions(mount_root.path(), fs::Permissions::from_mode(0o2770)).unwrap();
+    let root = mount_root.path().canonicalize().unwrap();
+    let private_dir = root.join("private");
+    let socket = private_dir.join("events.sock");
+    assert!(!private_dir.exists());
+
+    let keys = Keys::generate();
+    let owner = Keys::generate();
+    let g = grant(
+        &owner,
+        &keys,
+        "emptydir-run",
+        Timestamp::now().as_secs() + 600,
+    );
+    let (producer, listener) = Producer::open(
+        &socket,
+        &keys,
+        owner.public_key(),
+        g.ids_for("project").unwrap(),
+        &g.to_tag().unwrap().to_vec(),
+    )
+    .unwrap();
+
+    let dir_mode = fs::symlink_metadata(&private_dir).unwrap().mode() & 0o7777;
+    assert_eq!(dir_mode, 0o700, "private dir must be 0700 without setgid");
+    let sock_mode = fs::symlink_metadata(&socket).unwrap().mode() & 0o777;
+    assert_eq!(sock_mode, 0o600);
+
+    let mut tasks = JoinSet::new();
+    tasks.spawn(producer.clone().listen(listener));
+    assert_eq!(submit(&socket, RESULT.as_bytes()).await, b"OK\n");
+    tasks.shutdown().await;
+    assert_eq!(producer.outbox.lock().unwrap().pending(), 1);
+}
