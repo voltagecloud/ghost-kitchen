@@ -1182,7 +1182,18 @@ impl<R: BridgeRelay> Bridge<R> {
             request_id: request_id.clone(),
             deadline: Instant::now() + self.timing.cancel_wait,
         });
-        let frame = match frames::cancel_turn_frame(&self.scope, channel, &request_id) {
+        let Some(root) = session.root.as_deref() else {
+            return self
+                .fail(session_id, "cannot cancel without a signed thread root")
+                .await;
+        };
+        let frame = match frames::cancel_turn_frame(
+            &self.scope,
+            channel,
+            root,
+            pending.turn_id.as_deref(),
+            &request_id,
+        ) {
             Ok(frame) => frame,
             Err(e) => return self.fail(session_id, &cancel_failed(&e)).await,
         };

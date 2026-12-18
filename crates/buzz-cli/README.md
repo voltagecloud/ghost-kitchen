@@ -330,7 +330,7 @@ ghost-kitchen acp-bridge --agent <agent pubkey hex|npub> --channel <channel uuid
 | later `session/prompt` | Kind 9 NIP-10 reply in that thread, mentioning the agent. |
 | `session/update` | The agent's kind 24200 telemetry (`acp_read` updates of the turn that answers the prompt). Teammates' and other agents' thread messages appear as attributed text. The agent's kind 9 replies appear too, except a reply whose text the turn already streamed. |
 | `stopReason` | `turn_completed` for that turn. Without telemetry, the prompt ends 15 s after the agent's reply. |
-| `session/cancel` | Owner-signed `cancel_turn` observer control frame. |
+| `session/cancel` | Signed `cancel_turn` for this channel, thread root and observed turn ID. Older workers ignore the scoped request. |
 
 The harness encrypts live telemetry to the owner and currently authorized gateway
 keys. Pass `--owner <owner pubkey>` when the signer is a delegated gateway.
