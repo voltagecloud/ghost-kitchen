@@ -973,9 +973,7 @@ test("linked goals require an unambiguous current grant and exact immutable bind
   for (const runLink of [decision.runLink + "?x", decision.runLink.replace("https", "http"), "https://other.invalid/runs/" + decision.runId]) {
     assert.equal(select({}, {}, { ...decision, runLink })[0].open, null);
   }
-  const [guest] = select({}, { channels: [{ channel, canPost: false }] });
-  assert.equal(guest.question, null);
-  assert.equal(guest.open, null);
+  assert.deepEqual(select({}, { channels: [{ channel, canPost: false }] }), []);
   const stripped = { ...read, bindings: read.bindings.map(({ childId, handoffId, runId, revision }) =>
     ({ childId, handoffId, runId, revision })) };
   const [revoked] = select({ bindings: stripped.bindings });
@@ -1000,7 +998,7 @@ test("open roster replaces grants at equal revision, drops old epoch and priorit
   assert.match(text(), /Your decision.*Schedule pending.*Open run.*Notes ready/);
   role = "guest";
   await open();
-  assert.doesNotMatch(text(), /Your decision|Should the sample|Open run/);
+  assert.doesNotMatch(text(), /Your decision|Should the sample|Open run|Prepare a sample release|Notes ready/);
   assert.doesNotMatch(label(), /Your decision/);
   role = "member";
   await open();
@@ -1545,5 +1543,66 @@ test("overlapping refresh and Open require both reads and a mounted route", asyn
     else auth.resolve(authorization);
     await pending;
     assert.ok(!stream.get()?.checking);
+  }
+});
+
+test("reconnect cannot change state at equal revision or reopen a terminal attempt", () => {
+  const read = projection();
+  const history = load(output).goalHistory();
+  const accept = (state, revision, attempt = 1) => {
+    const stream = goalReads(assert.fail, assert.fail, history);
+    return stream.begin()({ ...read, bindings: [{ ...read.bindings[1], revision, attempt }],
+      snapshots: [{ ...decision, state, revision, decision: null }] }).bindings.length;
+  };
+  assert.equal(accept("running", 3), 1);
+  assert.equal(accept("waiting", 3), 0);
+  assert.equal(accept("failed", 4), 1);
+  assert.equal(accept("running", 5), 0);
+  assert.equal(accept("running", 5, 2), 1);
+});
+
+test("a peer's local handoff card and roster agree across reconnect and completion", async (t) => {
+  const now = clock(t, ["setTimeout"]);
+  const read = projection();
+  const parentId = "peer-session";
+  const childId = "peer-child";
+  const binding = { childId, handoffId: peer.handoffId, runId: peer.runId, revision: peer.revision, attempt: 1 };
+  Object.assign(read, { parentId, viewer: sam, bindings: [binding], snapshots: [peer] });
+  globalThis.threadViewAgents[parentId] = { provider: "buzz-threads", metadata: {
+    "buzz-channels.channel": channel, "buzz-channels.thread": link(channel, read.root) } };
+  const subscribe = () => () => {};
+  globalThis.goalPaseo = { agents: { ref: (id) => ({ subscribe, timeline: { subscribe, refetch: async () => ({
+    agent: { id, labels: { "paseo.parent-agent-id": parentId } }, entries: [], epoch: "a" }) } }) } };
+  const { begin, useRead } = goalReads(assert.fail, assert.fail);
+  const pill = await pillOf(t, { viewer: sam, agentId: parentId, useRead });
+  const connect = (epoch) => pill.set({ ...meetingThread(now), root: read.root }, now * 1000, { marker: { epoch, sequence: 1 } });
+  await connect("a");
+  const { Component } = pill.renderers.get("buzz-handoff");
+  const item = structuredClone(joinCase.cards[1]);
+  item.data.childId = childId;
+  let card;
+  t.after(() => {
+    act(() => card?.unmount());
+    delete globalThis.goalPaseo;
+    delete globalThis.threadViewAgents[parentId];
+  });
+  await act(async () => { card = create(React.createElement(Component, { item, agentId: parentId, theme: { colors: light } })); });
+  await act(async () => t.mock.timers.tick(1500));
+  await pill.open();
+  const both = () => [texts(card).join(" "), pill.inPopover().join(" ")];
+  for (const epoch of ["a", "b"]) {
+    await connect(epoch);
+    for (const text of both()) assert.doesNotMatch(text, /Schedule pending/);
+    await act(async () => begin()({ ...read, epoch }));
+    for (const text of both()) {
+      assert.match(text, /Prepare a sample release.*Choose a release window.*Schedule pending/);
+      assert.doesNotMatch(text, /Your decision|Should the sample|Open run/);
+    }
+  }
+  await act(async () => begin()({ ...read, epoch: "b", bindings: [{ ...binding, revision: 5 }],
+    snapshots: [{ ...peer, revision: 5, state: "succeeded", step: "merged", blocker: null, outcome: "Released" }] }));
+  for (const text of both()) {
+    assert.match(text, /Prepare a sample release.*merged.*Released/);
+    assert.doesNotMatch(text, /Schedule pending|Open run/);
   }
 });

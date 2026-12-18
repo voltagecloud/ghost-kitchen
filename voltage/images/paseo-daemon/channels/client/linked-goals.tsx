@@ -46,7 +46,7 @@ const maxRetiredDecisions = 64;
 // Stop admitting new identities at capacity instead of evicting a replay fence.
 export function goalHistory() {
   type Seen = Pick<Binding, "childId" | "runId" | "attempt" | "revision" | "decisionId">;
-  return new Map<string, Seen & { retired: Set<string> }>();
+  return new Map<string, Seen & { state: z.infer<typeof snapshot>["state"]; retired: Set<string> }>();
 }
 
 export function goalReads(
@@ -102,12 +102,17 @@ export function goalReads(
         // change, a different decision, or confirmed progress past waiting.
         const row = boundSnapshot(read, binding);
         if (!row) return [];
+        // Permissions can change at equal revision. Run state cannot, and a
+        // terminal attempt can only be superseded by a new attempt.
+        if (previous && row.state !== previous.state &&
+            (revision === previous.revision || (attempt === previous.attempt &&
+              ["succeeded", "failed", "cancelled"].includes(previous.state)))) return [];
         const resolved = row.state !== "waiting";
         if (retired.size < maxRetiredDecisions && previous?.decisionId && (attempt > previous.attempt || resolved ||
             (binding.decisionId && previous.decisionId !== binding.decisionId))) retired.add(previous.decisionId);
         const decisionId = retired.size < maxRetiredDecisions && binding.decisionId && !retired.has(binding.decisionId) ? binding.decisionId : undefined;
         const remembered = decisionId ?? (previous?.decisionId && !retired.has(previous.decisionId) ? previous.decisionId : undefined);
-        latest.set(id, { childId, runId, attempt, revision, decisionId: remembered, retired });
+        latest.set(id, { childId, runId, attempt, revision, state: row.state, decisionId: remembered, retired });
         const recheckAndOpen = async (stillAllowed: () => boolean) => {
           if (!stillAllowed() || !current || current.checking ||
               !current.bindings.some((b) => b.recheckAndOpen === recheckAndOpen)) return;
@@ -194,17 +199,16 @@ export function linkedGoals(parentId: string, route: Route | null, activity: Act
       read.channel !== route.channel || read.root !== route.root) return [];
 
   const member = activity.channels.find((c) => c.channel === route.channel);
-  if (!member) return [];
-  const privateAccess = member.canPost === true;
+  if (member?.canPost !== true) return [];
   return read.bindings.flatMap((binding) => {
     const { childId, runId, recheckAndOpen } = binding;
     if (!childId || !uniqueBinding(binding, read.bindings)) return [];
     const s = boundSnapshot(read, binding);
     if (!s) return [];
-    const mine = privateAccess && !!runId && s.state === "waiting" && s.decision?.assignee === read.viewer &&
+    const mine = !!runId && s.state === "waiting" && s.decision?.assignee === read.viewer &&
       s.decision.id === binding.decisionId;
     const question = mine ? line.safeParse(s.decision?.question) : null;
-    const canOpen = privateAccess && recheckAndOpen && permittedUrl(read, binding);
+    const canOpen = recheckAndOpen && permittedUrl(read, binding);
     return [{ childId, runId, decisionId: mine ? binding.decisionId ?? null : null, mine, checking: read.checking,
       question: question?.success ? question.data : null,
       open: canOpen ? recheckAndOpen : null, state: s.state, goal: s.goal, step: s.step,

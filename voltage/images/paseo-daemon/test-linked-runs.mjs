@@ -8,26 +8,26 @@ const root = "b".repeat(64);
 const input = { channel, root, parentId: "parent", generation: 1 };
 const origin = "https://logbook.example.org";
 
-function fixture(logbook = origin) {
+function fixture(logbook = origin, viewer = owner) {
   const link = { parentId: input.parentId, channel, root, handoffId: "c".repeat(64), childId: "child", goal: "Sample",
     runId: "22222222-2222-4222-8222-222222222222", attempt: 1, revision: 4, open: true,
     stage: "failed", updated: "2026-01-01T01:00:00Z" };
-  const grant = { version: 1, viewer: owner, expiresAt: Date.now() + 60000, links: [link] };
+  const grant = { version: 1, viewer, expiresAt: Date.now() + 60000, links: [link] };
   const run = { id: link.runId, stage: link.stage, attempt: 1, updated: link.updated, summary: "PRIVATE" };
-  const activity = { viewer: owner, refreshedAt: Date.now(), status: "live",
+  const activity = { viewer, refreshedAt: Date.now(), status: "live",
     marker: { epoch: "first" }, channels: [{ channel, canPost: true }] };
   const f = { grant, link, activity, run, calls: [], role: "member", route: { channel, root } };
   f.read = createLinkedRuns({
-    owner, read: async () => JSON.stringify(f.grant),
+    owner: viewer, read: async () => JSON.stringify(f.grant),
     env: { ORDER_UP_SERVER_API: "http://127.0.0.1:8741", ORDER_UP_AUTHENTICATED_LOGBOOK_ORIGIN: logbook },
     feed: { current: () => activity, viewerRole: async () => "member" },
     cli: async (args) => {
       const nonce = args[6].slice("--request=".length);
       assert.deepEqual(args, ["--format", "json", "paseo", "linked-read",
-        "--owner=" + owner, "--channel=" + channel, "--request=" + nonce]);
+        "--owner=" + viewer, "--channel=" + channel, "--request=" + nonce]);
       await f.onDecision?.();
       const allowed = !f.revoked && !f.inactive && f.role === "member" && !f.gatewayGuest && !f.archived;
-      const decision = { owner, channel, request: nonce, allowed, ...f.override };
+      const decision = { owner: viewer, channel, request: nonce, allowed, ...f.override };
       f.last = decision;
       return { code: f.unsupported ? 1 : 0, stdout: JSON.stringify(decision) };
     },
@@ -252,4 +252,40 @@ test("granted decisions list only owner decisions and nothing when OrderUp is of
   assert.deepEqual(await f.read.grantedDecisions(), []);
   const off = createLinkedRuns({ owner, env: {}, read: async () => { throw new Error("must not read"); } });
   assert.deepEqual(await off.grantedDecisions(), []);
+});
+
+test("two personal daemons reconstruct one shared goal with private decisions after reconnect", async () => {
+  const peer = "e".repeat(64);
+  const decision = { id: "window", assignee: owner, question: "Ship Friday?" };
+  for (const stage of ["needs_you", "merged"]) {
+    const common = [];
+    for (const viewer of [owner, peer]) {
+      // Recreate the reader from the same durable identifiers, with local session IDs.
+      const f = fixture(origin, viewer);
+      const parentId = "parent-" + viewer;
+      Object.assign(f.link, { parentId, childId: "child-" + viewer, stage, decision,
+        revision: stage === "merged" ? 5 : 4, open: viewer === owner,
+        blocker: "Schedule pending", outcome: "Released" });
+      f.run.stage = stage;
+      const route = { ...input, parentId };
+      assert.equal(await f.read({ ...route, root: peer }), null);
+      assert.equal(f.calls.length, 0);
+      for (const epoch of ["initial", "reconnected"]) {
+        f.activity.marker.epoch = epoch;
+        const read = await f.read(route);
+        assert.equal(read.epoch, epoch);
+        assert.equal(read.snapshots.length, 1);
+        const { decision: ask, runLink, allowedActions, ...shared } = read.snapshots[0];
+        assert.equal(!!runLink, viewer === owner);
+        assert.deepEqual(allowedActions, viewer === owner ? ["status", "open"] : ["status"]);
+        assert.deepEqual(ask, viewer === owner && stage === "needs_you" ? decision : null);
+        if (viewer === peer) assert.doesNotMatch(JSON.stringify(read), /Ship Friday|window|logbook/);
+        assert.equal(shared.blocker, stage === "needs_you" ? "Schedule pending" : null);
+        assert.equal(shared.outcome, stage === "merged" ? "Released" : null);
+        common.push(shared);
+      }
+      assert.deepEqual(f.calls.map(([, method]) => method), ["GET", "GET"]);
+    }
+    for (const row of common) assert.deepEqual(row, common[0]);
+  }
 });
