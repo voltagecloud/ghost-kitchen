@@ -71,6 +71,18 @@ class DenyOnlyTests(unittest.TestCase):
         self.assertEqual(env['ANTHROPIC_API_KEY'], 'synthetic-anthropic')
         command.assert_not_called()
 
+    def test_harness_receives_an_explicit_flag_and_keeps_the_checkpoint_marker(self):
+        with patch.dict(os.environ, ENV, clear=True), \
+                patch.object(sys, 'argv', ['profile', 'run', '--', '--lazy-pool']), \
+                patch.object(profile, 'apply_tool_isolation'), patch.object(profile, 'restore_checkpoint'), \
+                patch.object(profile, 'bootstrap', return_value=ENV.copy()), patch.object(os, 'umask'), \
+                patch.object(profile, 'install_sandbox_instructions'), patch.object(profile, 'install_skills'), \
+                patch.object(os, 'execvpe') as run:
+            profile.main()
+            _, args, env = run.call_args.args
+            self.assertEqual(args[2:], ['--deny-only', '--lazy-pool'])
+            self.assertEqual(env['BUZZ_DENY_ONLY'], '1')
+
     def test_a_profile_with_any_write_or_data_credential_is_refused(self):
         cases = [dict(DENY_ONLY, github=FULL_ONLY['github']), dict(DENY_ONLY, via=FULL_ONLY['via']),
                  dict(DENY_ONLY, git=dict(DENY_ONLY['git'], ssh_signing_key='-----BEGIN OPENSSH PRIVATE KEY-----\nx\n-----END OPENSSH PRIVATE KEY-----\n')),

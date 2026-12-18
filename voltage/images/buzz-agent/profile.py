@@ -886,6 +886,10 @@ def main():
         if env.get('BUZZ_ACP_BOUND_SESSION') and not deny_only():
             scope = hashlib.sha256(env['BUZZ_ACP_BOUND_SESSION'].encode()).hexdigest()
             env['BUZZ_JOB_WAKE_INBOX'] = str(Path('/home/agent/.buzz/job-wakes') / scope)
+        # Checkpoint helpers expect BUZZ_DENY_ONLY=1, but clap parses only
+        # true/false from the environment. The explicit flag takes precedence.
+        if deny_only():
+            arguments = ['--deny-only', *arguments]
         harness = ['/usr/local/bin/buzz-agent-cache', '/usr/local/bin/buzz-acp', *arguments]
         if codex_token is not None:
             # Only the harness receives this login. Keep it out of setup helpers,

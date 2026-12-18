@@ -438,6 +438,11 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
     let service_account = optional_string(cfg, "service_account")?;
     // Without a named ServiceAccount the token would be minted for the
     // namespace's `default` account, which the deployment does not scope.
+    if pod_options.eks_irsa.is_some() && service_account.is_none() {
+        return Err(
+            "provider_config.pod_options.eks_irsa requires provider_config.service_account".into(),
+        );
+    }
     if pod_options.enable_subagents && service_account.is_none() {
         return Err(
             "provider_config.pod_options.enable_subagents requires provider_config.service_account: \

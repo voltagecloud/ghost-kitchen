@@ -600,6 +600,12 @@ pub fn intent_template(
         env_keys,
     );
     template.pod_options = cfg.pod_options.clone();
+    if let Some(irsa) = &mut template.pod_options.eks_irsa {
+        irsa.retain_role(
+            &cfg.namespace,
+            cfg.service_account.as_deref().unwrap_or_default(),
+        );
+    }
     template.claude_account = cfg.claude_account.clone();
     template.gemini_account = cfg.gemini_account.clone();
     template.codex_account = cfg.codex_account.clone();
@@ -713,6 +719,28 @@ mod tests {
         let container = &spec(&pod).containers[0];
         assert!(container.command.is_none(), "overrode the entrypoint");
         assert!(container.args.is_none());
+    }
+
+    #[test]
+    fn irsa_intent_tracks_only_the_projected_role_and_region() {
+        let mut cfg = provider_config();
+        cfg.service_account = Some("worker".into());
+        let mut irsa = serde_json::json!({
+            "region":"us-west-2", "roles":{"buzz-agents-test/worker":"role-a"}
+        });
+        let mut fingerprint = |value: &serde_json::Value| {
+            cfg.pod_options.eks_irsa = Some(serde_json::from_value(value.clone()).unwrap());
+            intent_template(&cfg, ["A".into()]).fingerprint()
+        };
+        let original = fingerprint(&irsa);
+        irsa["roles"]["another-namespace/worker"] = "role-b".into();
+        irsa["roles"]["buzz-agents-test/other"] = "role-c".into();
+        assert_eq!(original, fingerprint(&irsa));
+        irsa["roles"]["buzz-agents-test/worker"] = "role-d".into();
+        assert_ne!(original, fingerprint(&irsa));
+        irsa["roles"]["buzz-agents-test/worker"] = "role-a".into();
+        irsa["region"] = "us-east-1".into();
+        assert_ne!(original, fingerprint(&irsa));
     }
 
     #[test]

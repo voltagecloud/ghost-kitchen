@@ -18,6 +18,12 @@ pub struct Config {
 }
 
 impl Config {
+    /// A Sandbox intent depends only on the projection it will use.
+    pub(crate) fn retain_role(&mut self, namespace: &str, account: &str) {
+        let selected = format!("{namespace}/{account}");
+        self.roles.retain(|key, _| key == &selected);
+    }
+
     pub(crate) fn project(&self, pod: &mut Pod, namespace: &str) -> Result<(), String> {
         let spec = pod.spec.as_mut().ok_or("agent Pod has no spec")?;
         let account = spec
