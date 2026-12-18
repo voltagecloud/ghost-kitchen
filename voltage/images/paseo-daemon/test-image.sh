@@ -176,6 +176,13 @@ PROBE
     docker run --rm "${HARDENED[@]}" --entrypoint node "$IMAGE" --input-type=module -e '
       import { orderUpPlugins } from "/usr/local/lib/paseo-buzz/order-up.mjs";
       orderUpPlugins(true);'
+    mkdir -p "$stubs/split-home-work"
+    chmod 0777 "$stubs/split-home-work"
+    docker run --rm --init "${HARDENED[@]}" -e TMPDIR=/test-work \
+      -v "$stubs/split-home-work:/test-work" \
+      -v "$(cd "$(dirname "$0")" && pwd)/test-paseo-origin-separate-homes.mjs:/tmp/test-paseo-origin-separate-homes.mjs:ro" \
+      --entrypoint node "$IMAGE" /tmp/test-paseo-origin-separate-homes.mjs ||
+      fail "split-home Paseo + OrderUp origin binding contract failed"
     ;;
   *) fail "EXPECT_ORDER_UP must be 0 or 1" ;;
 esac
@@ -908,8 +915,8 @@ logs=$(docker logs "$NAME" 2>&1)
 [ "$(docker exec "$NAME" stat -c %a /home/paseo/.paseo/config.json)" = 600 ] || fail "config file mode"
 docker exec "$NAME" cat /home/paseo/.claude/settings.json | jq -e '.permissions.disableBypassPermissionsMode == "disable"' >/dev/null || fail "Claude bypass protection"
 docker exec "$NAME" cat /home/paseo/.claude/settings.json |
-  jq -e '[.permissions.deny[]] | (index("Read(//proc/**)") != null) and (index("Read(~/.paseo/**)") != null)' >/dev/null ||
-  fail "Claude can read process environments or the pairing keypair"
+  jq -e '[.permissions.deny[]] | (index("Read(//proc/**)") != null) and (index("Read(~/.paseo/**)") != null) and (index("Read(//run/**)") != null) and (index("Read(//var/run/**)") != null)' >/dev/null ||
+  fail "Claude can read process environments, runtime secrets, or the pairing keypair"
 docker exec "$NAME" cat /home/paseo/.paseo/config.json |
   jq -e '[.. | .allow? // empty | .[]] | (map(select(test("messages send|^Read$"))) | length) == 0' >/dev/null ||
   fail "posting or unrestricted reads are pre-approved"

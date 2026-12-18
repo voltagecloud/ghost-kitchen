@@ -266,7 +266,7 @@ const write = (target, content) => {
   renameSync(temporary, target);
 };
 // Deny rules win over any allow rule and apply to Grep and Glob as well.
-const credentialPaths = ["//tmp/paseo-codex/**", "//proc/**", "//sys/**", "//etc/**", "//run/**", "~/.paseo/**", "~/.claude/**", "~/.codex/**", "~/.codex-logs/**", "~/.config/**", "~/.git-credentials", "~/.ssh/**"];
+const credentialPaths = ["//tmp/paseo-codex/**", "//proc/**", "//sys/**", "//etc/**", "//run/**", "//var/run/**", "~/.paseo/**", "~/.claude/**", "~/.codex/**", "~/.codex-logs/**", "~/.config/**", "~/.git-credentials", "~/.ssh/**"];
 write(path.join(env.HOME, ".claude", "settings.json"), `${JSON.stringify({ permissions: {
   disableBypassPermissionsMode: "disable",
   deny: credentialPaths.map((pattern) => `Read(${pattern})`),
