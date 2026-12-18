@@ -6,13 +6,17 @@ from pathlib import Path
 import re
 import sys
 
-DIRECTORY = Path('/home/agent/.config/buzz-agent')
+for _dir in ('/usr/local/bin', str(Path(__file__).resolve().parent)):
+    if _dir not in sys.path:
+        sys.path.insert(0, _dir)
+import buzz_env
 
 
 def environment():
     env = os.environ.copy()
-    configuration = DIRECTORY / 'depot.json'
-    token_file = DIRECTORY / 'depot-token'
+    directory = buzz_env.credential_dir(env)
+    configuration = directory / 'depot.json'
+    token_file = directory / 'depot-token'
     if not configuration.exists() and not token_file.exists():
         return env
     if not configuration.is_file() or not token_file.is_file():

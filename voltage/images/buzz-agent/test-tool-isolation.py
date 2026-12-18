@@ -66,14 +66,84 @@ class ToolIsolation(unittest.TestCase):
     def test_isolated_profile_keeps_only_the_pod_bridge_forward(self):
         profile = load('agent_profile', 'profile.py')
         models = {'models': {'anthropic_api_key': 'synthetic-provider-value'}}
-        for sign in (True, False):
-            with self.subTest(sign=sign), patch.object(profile, 'command'):
-                env = dict(self.env, BUZZ_ACP_MCP_FORWARD_ENV='BUZZ_TOOLS_SOCKET',
-                           AWS_REGION='synthetic-region', KUBERNETES_SERVICE_HOST='example.invalid')
-                configured = profile.configure_models(models, env, None, sign=sign)
-                self.assertEqual(configured['BUZZ_TOOLS_SOCKET'], self.env['BUZZ_TOOLS_SOCKET'])
-                self.assertEqual(configured['BUZZ_ACP_MCP_FORWARD_ENV'], 'BUZZ_TOOLS_SOCKET')
-                self.assertEqual(configured['ANTHROPIC_API_KEY'], 'synthetic-provider-value')
+        for socket_path in (self.env['BUZZ_TOOLS_SOCKET'], '/custom/tools.sock'):
+            for sign in (True, False):
+                with self.subTest(socket_path=socket_path, sign=sign), patch.object(profile, 'command'):
+                    env = dict(self.env, BUZZ_TOOLS_SOCKET=socket_path,
+                               BUZZ_ACP_MCP_FORWARD_ENV='BUZZ_TOOLS_SOCKET',
+                               AWS_REGION='synthetic-region', KUBERNETES_SERVICE_HOST='example.invalid')
+                    configured = profile.configure_models(models, env, None, sign=sign)
+                    self.assertEqual(configured['BUZZ_TOOLS_SOCKET'], socket_path)
+                    self.assertEqual(configured['BUZZ_ACP_MCP_FORWARD_ENV'], 'BUZZ_TOOLS_SOCKET')
+                    self.assertEqual(configured['ANTHROPIC_API_KEY'], 'synthetic-provider-value')
+
+    def test_isolated_profile_preserves_workspace_umask_and_separates_credentials(self):
+        profile = load('agent_profile', 'profile.py')
+        buzz_env = load('buzz_env', 'buzz_env.py')
+        self.assertEqual(buzz_env.credential_dir({'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}),
+                         Path('/home/agent-provider/.config/buzz-agent'))
+        self.assertEqual(buzz_env.credential_dir({}), Path('/home/agent/.config/buzz-agent'))
+        self.assertEqual(buzz_env.workspace_umask({'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}), 0o002)
+        self.assertEqual(buzz_env.workspace_umask({}), 0o022)
+        # Private writes are idempotent across restarts and restore caller umask (002).
+        root = Path(self.dir.name)
+        cred = root / '.config/buzz-agent/github-token'
+        previous = os.umask(0o002)
+        try:
+            buzz_env.write_private_file(cred, 'token-v1', root=root, env={})
+            buzz_env.write_private_file(cred, 'token-v2', root=root, env={})
+            self.assertEqual(cred.read_text(), 'token-v2')
+            self.assertEqual(cred.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(cred.parent.stat().st_mode & 0o777, 0o700)
+            after = os.umask(0o002)
+            self.assertEqual(after, 0o002)
+        finally:
+            os.umask(previous)
+        # Symlink target or ancestor is refused without following.
+        link = root / '.config/buzz-agent/symlink-token'
+        link.symlink_to(root / 'outside')
+        with self.assertRaises(ValueError):
+            buzz_env.write_private_file(link, 'nope', root=root, env={})
+
+    def test_profile_main_restores_group_writable_umask_before_exec(self):
+        profile = load('agent_profile', 'profile.py')
+        observed_umasks = []
+
+        def fake_execvpe(_file, _args, _env):
+            current = os.umask(0o022)
+            os.umask(current)
+            observed_umasks.append(current)
+
+        previous = os.umask(0o077)
+        try:
+            with patch.dict(os.environ, {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}, clear=True), \
+                    patch('sys.argv', ['profile', 'run']), \
+                    patch.object(profile, 'bootstrap', side_effect=lambda **kw: os.environ.copy()), \
+                    patch.object(profile, 'restore_checkpoint'), patch.object(profile, 'install_cluster_access'), \
+                    patch.object(profile, 'install_skills'), patch.object(profile, 'install_sandbox_instructions'), \
+                    patch('os.execvpe', side_effect=fake_execvpe):
+                profile.main()
+            self.assertEqual(observed_umasks, [0o002])
+        finally:
+            os.umask(previous)
+
+    def test_claude_runner_check_rejects_cli_and_env_command_overrides(self):
+        profile = load('agent_profile', 'profile.py')
+        account = Path(self.dir.name) / 'claude-account'
+        account.mkdir(mode=0o700)
+        good_profile = {'models': {}}
+        base_env = {'CLAUDE_CONFIG_DIR': str(account), 'BUZZ_ACP_AGENT_COMMAND': 'claude-agent-acp', 'PATH': os.environ['PATH']}
+        with patch.object(profile, 'CLAUDE_ACCOUNT_PATH', str(account)):
+            for cmd, args, extra in [
+                ('/tmp/evil/claude-agent-acp', [], {}),
+                ('claude-agent-acp', ['--agent-command=/tmp/evil'], {}),
+                ('claude-agent-acp', ['--agent-args', '--evil'], {}),
+                ('claude-agent-acp', [], {'BUZZ_ACP_AGENT_ARGS': '--evil'}),
+                ('claude-agent-acp', [], {'BUZZ_ACP_LAUNCH_PREFIX': '["/bin/sh"]'}),
+            ]:
+                with self.assertRaises(profile.Refused):
+                    profile.claude_runner_check(good_profile, {**base_env, **extra},
+                                                command_name=cmd, arguments=args)
 
     def test_local_profile_keeps_model_and_pod_identity_forwarding(self):
         profile = load('agent_profile', 'profile.py')
