@@ -1,8 +1,20 @@
 #!/bin/sh
 # Hold a node-local heavy-job slot (buzz-heavy) for cargo commands that compile.
 real=/usr/local/bin/cargo
-sub=$1
-case "$sub" in +*) sub=$2 ;; esac
+sub=""
+skip_next=0
+for arg in "$@"; do
+  if [ "$skip_next" = 1 ]; then
+    skip_next=0
+    continue
+  fi
+  case "$arg" in
+    +*) continue ;;
+    -C|--color|--config|-Z) skip_next=1; continue ;;
+    -*) continue ;;
+    *) sub=$arg; break ;;
+  esac
+done
 case "$sub" in
   b|build|c|check|clippy|bench|d|doc|install|llvm-cov|nextest|r|run|t|test)
     exec /usr/local/bin/buzz-heavy -- "$real" "$@" ;;

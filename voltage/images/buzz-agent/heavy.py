@@ -132,6 +132,8 @@ async def serve(port, slots):
 def acquire(address, deadline=None):
     """Return a connection that holds a slot, or None to run without admission."""
     host, _, port = address.rpartition(':')
+    if host.startswith('[') and host.endswith(']'):
+        host = host[1:-1]
     connection = None
 
     def remaining():
