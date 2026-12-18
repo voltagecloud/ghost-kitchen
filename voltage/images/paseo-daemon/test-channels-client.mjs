@@ -131,7 +131,7 @@ test("the sidebar shows only decisions, never ordinary unread mentions", async (
   const props = { theme, currentScreen: null, openScreen: (destination) => opened.push(destination) };
   const Mentions = app.sidebar.get("buzz-mentions").Component;
   assert.deepEqual([...app.sidebar.keys()], ["team-workspaces", "buzz-mentions"]);
-  assert.deepEqual([...app.screens.keys()], ["team-workspaces", "inbox"]);
+  assert.deepEqual([...app.screens.keys()], ["inbox", "team-workspaces"]);
   assert.deepEqual([...app.badges.keys()], ["buzz-channel-activity"]);
   assert.deepEqual([...app.views.keys()], ["recent-workspaces"]);
   // No work board panel: OrderUp owns it. The only panel is People.
@@ -976,4 +976,13 @@ for (const compact of [true, false]) test("Workspaces checks access before Open,
   await press("Open");
   assert.ok(action("Retry"));
   assert.equal(opened.length, 1);
+  role = "member";
+  const directory = "/home/fixture/workspaces/@" + entry.channel;
+  globalThis.paseoHost.workspaces.here.directory = directory;
+  rows = [{ ...entry, directory, guest: false }];
+  await press("Retry");
+  assert.match(action("Open").props.hint, /Invited workspaces/);
+  await press("Open");
+  await press("Open");
+  assert.equal(opened.length, 3);
 });

@@ -118,6 +118,7 @@ const setupFixture = async (t, profileChanges = {}) => {
   const requests = [];
   globalThis.__credentialFormFixture = {
     "setup.status": async () => structuredClone(current),
+    "setup.invited-teams": async () => [],
     "setup.start": async request => {
       requests.push(request);
       const setupId = randomUUID();

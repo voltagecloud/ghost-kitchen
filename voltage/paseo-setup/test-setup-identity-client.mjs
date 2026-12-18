@@ -635,3 +635,50 @@ test("a delayed save refreshes only the original session and keeps the selected 
     } finally { await view.unmount(); }
   }
 });
+
+test("an invited owner approves the default team inline and exclusions stay under Advanced", async () => {
+  const agents = ["b", "c"].map(name => ({ name, pubkey: name.repeat(64) }));
+  const approvals = [];
+  const view = await mount((name, input) => {
+    if (name === "setup.status") return status({ identity: { source: "saved", pubkey: OWNER }, admission: "admitted" });
+    if (name === "setup.invited-teams") return [{ channel: "11111111-1111-4111-8111-111111111111",
+      name: "Studio", revision: "one", retry: false, uncertain: false, agents }];
+    if (name === "setup.approve-team") {
+      approvals.push(input);
+      return { confirmed: 1, remaining: 0, uncertain: false };
+    }
+    return {};
+  });
+  try {
+    assert.equal(approvals.length, 0);
+    const advanced = view.nodes().find(n => n.props.label === "Agents joining (2)");
+    assert.equal(advanced.props.actionLabel, "Advanced");
+    await act(() => advanced.props.onPress());
+    await act(() => view.nodes().find(n => n.props.hint === agents[0].pubkey).props.onValueChange(false));
+    await act(() => view.action("Approve team").props.onPress());
+    assert.deepEqual(approvals.map(input => input.agents), [[agents[1].pubkey]]);
+  } finally { await view.unmount(); }
+});
+
+test("the same missing membership can be retried after consecutive refusals", async () => {
+  const agent = { name: "Scout", pubkey: "e".repeat(64) };
+  let attempts = 0;
+  const view = await mount((name) => {
+    if (name === "setup.status") return status({ identity: { source: "saved", pubkey: OWNER }, admission: "admitted" });
+    if (name === "setup.invited-teams") return [{ channel: "11111111-1111-4111-8111-111111111111",
+      name: "Studio", revision: "same", retry: true, uncertain: false, agents: [agent] }];
+    if (name === "setup.approve-team") {
+      attempts++;
+      return { confirmed: 0, remaining: 1, uncertain: false };
+    }
+    return {};
+  });
+  try {
+    for (let i = 0; i < 2; i++) {
+      await act(() => view.action("Retry").props.onPress());
+      await act(() => view.action("Check again").props.onPress());
+      await flush();
+    }
+    assert.equal(attempts, 2);
+  } finally { await view.unmount(); }
+});

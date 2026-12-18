@@ -501,12 +501,13 @@ test("the hosted view keeps revoke with the owner key and orders an agent's acco
   assert.ok(view.action("Add account"), "Add account is missing on the hosted daemon");
   await view.unmount();
 
+  const subscriptions = ["a", "c"].map(key => account(key, { provider: "claude", status: "ready" }));
   const agents = await mount(HostedAgentAccounts, { targetRevision: "r", disabled: false });
-  await fixture.answer("roster", { ...store([account("c", { provider: "claude", status: "ready" })]), pool: { tiers: [] },
+  await fixture.answer("roster", { ...store(subscriptions), pool: { tiers: [] },
     workers: [{ agent: AGENT, name: "Scout", accounts: [] }], workers_truncated: false, marks_unavailable: false });
   assert.deepEqual(agents.field("Agent").props.options.map(({ label }) => label), ["Choose an agent", "Scout"]);
   await act(() => agents.field("Agent").props.onValueChange(AGENT));
-  await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
+  await fixture.answer("list", store(subscriptions));
   assert.deepEqual(fixture.last("show").input, { targetRevision: "r", agent: AGENT });
   await fixture.answer("show", worker([]));
   await act(() => agents.field("Add to this list").props.onValueChange(id("c")));

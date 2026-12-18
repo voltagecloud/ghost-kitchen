@@ -1,3 +1,4 @@
+import { InvitedTeams } from "./invited-team";
 import type { z } from "zod";
 import type { HostedAccounts } from "../shared/hosted-accounts";
 import { BundleLocation, ConnectionForm, SetupProgress } from "./first-run";
@@ -697,6 +698,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       {current.cleanupWarning && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={textStyle}>{cliCleanupWarning}</Text>}
       {current.job && <Text accessibilityRole={current.job.phase === "error" ? "alert" : undefined}
         accessibilityLiveRegion="polite" style={textStyle}>{current.job.message}</Text>}
+      {approved && <InvitedTeams key={`invited-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={!!disabled} />}
       <WorkspaceRequestInbox key={current.targetRevision} embedded ready={current.gatewayState === "ready" && !disabled} />
       {(!approved || needsRefresh) && accessControls}
       {approved && !enrolled && hostedSetup}

@@ -1668,3 +1668,56 @@ fn replacement_preserves_the_shape_of_the_head_it_replaces() {
     );
     assert!(!got.v2 && !got.enabled);
 }
+
+#[test]
+fn joining_only_considers_absent_unshared_pairs() {
+    for presence in [
+        Presence::Absent,
+        Presence::Posting,
+        Presence::NonPosting,
+        Presence::Unknown,
+    ] {
+        for sharing in [Sharing::Off, Sharing::On, Sharing::Unknown] {
+            assert_eq!(
+                super::missing_private(pair(presence, sharing)),
+                presence == Presence::Absent && sharing == Sharing::Off
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn joining_adds_only_owned_missing_agents_and_never_writes_grants() {
+    let f = Fixture::new().await;
+    let team = f.channel("team", "stream", false, "member");
+    let guest = f.channel("view", "stream", false, "guest");
+    let ada = Keys::generate();
+    let shared = Keys::generate();
+    f.agent(&ada, "Ada", Some(&f.owner));
+    f.agent(&shared, "Already shared", Some(&f.owner));
+    f.grant(shared.public_key(), team, true);
+    let input = |channel: Uuid| {
+        json!({"changes": ([ada.public_key(), shared.public_key(), Keys::generate().public_key()].map(|agent|
+        json!({"channel_id":channel,"agent":agent,"state":"private"})))}).to_string()
+    };
+    assert!(join_private(&f.client, &input(guest)).await.is_err());
+    assert!(f.writes().is_empty());
+    let result = join_private(&f.client, &input(team)).await.unwrap();
+    assert_eq!(result["confirmed"], 1);
+    join_private(&f.client, &input(team)).await.unwrap();
+    assert_eq!(f.writes().len(), 1);
+    assert_eq!(f.writes()[0].0, 9000);
+}
+
+#[test]
+fn retry_requires_an_explicit_refusal() {
+    for raw in [
+        "{}",
+        "invalid",
+        r#"{"accepted":true}"#,
+        r#"{"accepted":"false"}"#,
+    ] {
+        assert!(!explicitly_rejected(raw));
+    }
+    assert!(explicitly_rejected(r#"{"accepted":false}"#));
+}

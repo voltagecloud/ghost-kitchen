@@ -1,3 +1,4 @@
+import { registerInvitedTeams } from "./invited-team";
 import { registerBundleUpdates } from "./updates";
 import { registeredAgents, registeredList, registeredRead, registeredApply, registeredSummary } from "../shared/registered-settings";
 import { browserProviders, connectReply, providerConnect, providerConnectCancel, providerConnectCode, providerConnectStatus } from "../shared/provider-connect";
@@ -1071,6 +1072,7 @@ export default function contribute(server: PluginServerContext) {
     run: (args, input, timeout) => run(args, input, timeout),
   };
   registerChannelAgents(server, channelHost);
+  if (!hosted) registerInvitedTeams(server, channelHost, () => target?.relay ?? process.env.BUZZ_RELAY_URL ?? "");
   // On the hosted daemon, People in channels acts for the owner with the
   // daemon's gateway key; the relay checks the owner's grant at commit.
   registerChannelMembers(server, hosted

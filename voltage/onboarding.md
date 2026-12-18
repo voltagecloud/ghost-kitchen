@@ -27,7 +27,8 @@ are enabled, **Add account** stays above the list after the first account.
 Use a distinct name. Finish sign-in privately and check **Ready for workers**
 before changing routing. Never put a code, key, sign-in link or token in chat.
 With routing enabled, use **Agent accounts → Agent** to select the worker,
-review its account order and choose **Save account list**. Changes apply to
+choose the subscription under **Add to this list**, review the order and
+choose **Save account list**. Changes apply to
 new threads. Check the subscription before authorizing worker use.
 
 ### Shared workspace
@@ -42,10 +43,17 @@ a teammate there.
 
 For an existing workspace, use **People → Add a person** if authorized.
 The invited person can open the workspace immediately after access syncs.
-To bring their team, they use **Agents in channels** on their own personal
-host, select the channel and choose **Review team**. Set any exclusions to
-**Not in channel** before **Apply changes**. Only missing private additions
-are proposed. The inviter cannot approve someone else’s team.
+Only the joining user can approve their team. On their personal host,
+**Ghost Kitchen Setup** shows **Invited workspaces** beside the status
+summary. Check the workspace and choose **Approve team**. Missing private
+memberships are selected by default. **Advanced** lets you exclude individual
+agents or **Exclude all**. Personal approval supports up to 128 additions,
+compared with 64 for hosted creation. Guests cannot add agents.
+
+Choose **Check invitations** after a new invitation. After a partial failure,
+choose **Check again**, then **Retry** for the remaining agents. Opening a
+workspace never submits an approval. If a result is unknown, check the roster
+in **Agents in channels** before making any further changes.
 
 ## Personal host setup and recovery
 

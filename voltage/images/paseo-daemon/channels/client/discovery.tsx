@@ -14,7 +14,8 @@ function Destination({ entry, host, navigation, open }: Pick<PluginScreenProps, 
     w.directory.replace(/\/+$/, "") === entry.directory });
   return <SettingsAction label={entry.name} actionLabel="Open" disabled={!ref || !navigation}
     hint={!navigation ? "Update Paseo to open here." : !ref ? "Waiting for hosted sync. Check again shortly." :
-      entry.guest ? "Guest · read only" : "Open without changing membership."}
+      entry.guest ? "Guest · read only" : entry.directory.endsWith("/@" + entry.channel) ?
+      "Open now. For pending team approval, use Ghost Kitchen Setup → Invited workspaces on your personal host." : "Open without changing membership."}
     onPress={() => ref && navigation && open(entry, () => navigation.openWorkspace({ workspaceId: ref.id, serverId: host.id }))} />;
 }
 
