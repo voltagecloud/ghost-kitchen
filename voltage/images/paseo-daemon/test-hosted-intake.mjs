@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 
-const require = createRequire("/usr/local/lib/node_modules/@getpaseo/server/package.json");
-const { Client } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/client/index.js")));
-const { StdioClientTransport } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/client/stdio.js")));
+const mcpEsm = "/usr/local/lib/node_modules/@getpaseo/server/node_modules/@modelcontextprotocol/sdk/dist/esm";
+const { Client } = await import(pathToFileURL(`${mcpEsm}/client/index.js`));
+const { StdioClientTransport } = await import(pathToFileURL(`${mcpEsm}/client/stdio.js`));
 const channel = "11111111-1111-4111-8111-111111111111";
 const root = "b".repeat(64);
 const env = {

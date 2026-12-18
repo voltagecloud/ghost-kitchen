@@ -117,10 +117,27 @@ The `content` field decrypts to:
 
 ```json
 {
-  "type":      "cancel_turn",
-  "channelId": "<channel_uuid>"
+  "type": "cancel_turn",
+  "target": {
+    "channelId": "<channel_uuid>",
+    "threadRootEventId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "turnId": "af42eae3-dc77-475b-badc-46246adcab38"
+  },
+  "requestId": "1981d4ef-36d7-40cd-b6df-4695521bd0ae"
 }
 ```
+
+Paseo sends the channel and signed thread root inside `target`. The root is a
+64-character lowercase hexadecimal event ID. Once the bridge has observed the
+turn that picked up its prompt, it includes that turn ID. Until then `turnId`
+can be null. A thread worker MUST match the channel, root and any supplied
+turn ID before signalling or acknowledging. A conversation without a thread
+scope requires an exact channel and turn ID match for this form.
+
+Legacy desktop clients use a top-level `channelId`. A thread-bound deployment
+MUST ignore that form because separate workers can share the same agent key
+and channel. A scoped frame MUST omit the top-level `channelId` so that older
+workers ignore it. Receivers MUST ignore malformed or mixed targets.
 
 The only defined control type is `cancel_turn`. Implementations MUST ignore
 events with unrecognized `type` values.
@@ -290,7 +307,12 @@ of decrypted payloads and MUST NOT log it at INFO level or above.
 
 ```json
 {
-  "type":      "cancel_turn",
-  "channelId": "52a85618-0f8f-4542-94ec-599e6e1c6f2e"
+  "type": "cancel_turn",
+  "target": {
+    "channelId": "52a85618-0f8f-4542-94ec-599e6e1c6f2e",
+    "threadRootEventId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "turnId": "af42eae3-dc77-475b-badc-46246adcab38"
+  },
+  "requestId": "1981d4ef-36d7-40cd-b6df-4695521bd0ae"
 }
 ```

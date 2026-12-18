@@ -1,0 +1,300 @@
+#!/usr/bin/python3 -I
+"""Publish staged changes from an isolated Order Up job. No shared credentials or Git config."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+SERVER = "/run/buzz-observations/job-git.sock"
+CLIENT = "/run/buzz-tools-observations/job-git.sock"
+MAX_PATCH = 16 * 1024 * 1024
+MAX_HEADER = 80 * 1024
+MAX_PACK = 1024 * 1024 * 1024
+BRANCH = r'order-up/[a-zA-Z0-9][a-zA-Z0-9_-]{0,150}'
+OID = r'[a-f0-9]{40}'
+
+
+class Refused(Exception):
+    """Only fixed, non-sensitive messages cross the process boundary."""
+
+
+def check(condition, reason='request refused'):
+    if not condition:
+        raise Refused(reason)
+
+
+def execute(args, env, cwd, data=b'', output=subprocess.PIPE):
+    result = subprocess.run(args, env=env, cwd=cwd, input=data, stdout=output,
+                            stderr=subprocess.DEVNULL, timeout=180)
+    check(result.returncode == 0, 'Git operation failed')
+    return result.stdout
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+class Forge:
+    """All provider work stays in a fresh private directory. Never enter a tools checkout."""
+    def __init__(self, root, settings):
+        self.root = root
+        self.expires = settings['expires']
+        self.repo = settings['repository']
+        self.base = settings['base']
+        self.branch = settings['branch']
+        self.token = settings['token']
+        self.url = 'https://github.com/' + self.repo + '.git'
+        key = root / 'key'
+        key.write_text(settings['identity']['ssh_signing_key'].rstrip() + '\n')
+        key.chmod(0o600)
+        self.env = dict(PATH='/usr/bin:/bin', HOME=str(root), LANG='C.UTF-8',
+                        GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
+                        GIT_TERMINAL_PROMPT='0')
+        self.git('init', '--bare', '--quiet')
+        identity = settings['identity']
+        for name, value in [('user.name', identity['name']), ('user.email', identity['email']),
+                            ('user.signingKey', str(key)), ('gpg.format', 'ssh'),
+                            ('core.hooksPath', '/dev/null'), ('http.followRedirects', 'false'),
+                            ('protocol.allow', 'never'), ('protocol.https.allow', 'always')]:
+            self.git('config', '--local', name, value)
+
+    def live(self):
+        check(time.time() < self.expires, 'job grant expired')
+
+    def git(self, *args, data=b'', output=subprocess.PIPE, remote=False):
+        self.live()
+        env = self.env
+        if remote:
+            env = dict(env, GH_TOKEN=self.token, GH_PROMPT_DISABLED='1')
+            args = ('-c', 'credential.helper=!/usr/bin/gh auth git-credential', *args)
+        return execute(['git', *args], env, self.root, data, output)
+
+    def api(self, path, body=None):
+        self.live()
+        url = 'https://api.github.com/' + path
+        headers = {'Authorization': 'Bearer ' + self.token, 'Accept': 'application/vnd.github+json',
+                   'Content-Type': 'application/json', 'User-Agent': 'buzz-job-git'}
+        req = urllib.request.Request(url, json.dumps(body).encode() if body else None, headers)
+        try:
+            with urllib.request.build_opener(NoRedirect).open(req, timeout=30) as reply:
+                return json.loads(reply.read(2 * 1024 * 1024))
+        except urllib.error.HTTPError as e:
+            raise Refused('GitHub rejected the request (HTTP %d)' % e.code) from None
+
+    def pull(self, number):
+        check(type(number) is int and 0 < number < 10**10)
+        pr = self.api(f'repos/{self.repo}/pulls/{number}')
+        check(pr['state'] == 'open' and pr['draft'] is True and pr['number'] == number
+              and pr['base']['ref'] == self.base and pr['head']['repo']['full_name'] == self.repo
+              and re.fullmatch(BRANCH, pr['head']['ref']) and re.fullmatch(OID, pr['head']['sha'])
+              and pr['user']['id'] == self.api('user')['id'],
+              'expected your open Order Up draft in the assigned repository')
+        return pr['head']['ref'], pr['head']['sha']
+
+    def fetch(self, branch):
+        self.git('fetch', '--quiet', '--depth=1', '--no-tags', self.url, 'refs/heads/' + branch, remote=True)
+        return self.git('rev-parse', '--verify', 'FETCH_HEAD^{commit}').decode().strip()
+
+    def dispatch(self, req, patch, pack):
+        self.live()
+        number = req.get('pr')
+        branch, parent = self.pull(number) if number is not None else (self.branch, None)
+        action = req['action']
+        info = dict(branch=branch, repository=self.repo, base=self.base)
+        if number is not None:
+            info.update(pr_url=f'https://github.com/{self.repo}/pull/{number}', head=parent)
+        if action == 'status':
+            return info
+        check(action in ('checkout', 'publish'))
+        source = branch if number is not None else self.base
+        head = self.fetch(source)
+        check(parent is None or parent == head, 'draft branch moved')
+        if action == 'checkout':
+            self.git('pack-objects', '--stdout', '--revs', data=(head + '\n').encode(), output=pack)
+            check(0 < pack.tell() <= MAX_PACK, 'checkout too large')
+            return dict(info, head=head, source=source, size=pack.tell())
+        check(req['parent'] == head, 'source moved, check out again and reapply changes')
+        signed = self.commit(head, req, patch)
+        # Re-check eligibility after preparing the commit. No force updates, even on retries.
+        if number is not None:
+            check(self.pull(number) == (branch, head), 'draft branch moved')
+        else:
+            check(not self.git('ls-remote', '--heads', self.url, 'refs/heads/' + branch, remote=True),
+                  'run branch already exists')
+        self.git('push', '--quiet', self.url, signed + ':refs/heads/' + branch, remote=True)
+        if number is None:
+            try:
+                created = self.api(f'repos/{self.repo}/pulls', dict(head=branch, base=self.base,
+                                   draft=True, title=req['message'].splitlines()[0], body=req['body']))
+                number = created['number']
+            except Exception:
+                raise Refused('signed branch pushed, draft creation failed') from None
+        check(self.pull(number) == (branch, signed), 'draft head did not match push')
+        return dict(info, status='done', head=signed, pr_url=f'https://github.com/{self.repo}/pull/{number}')
+
+    def commit(self, head, req, patch):
+        message = req['message']
+        check(isinstance(message, str) and 0 < len(message.strip()) <= 4096
+              and 0 < len(message.splitlines()[0].strip()) <= 200 and '\0' not in message)
+        check(isinstance(req['body'], str) and len(req['body']) <= 60000)
+        check(0 < len(patch) <= MAX_PATCH and re.fullmatch(OID, req['tree']))
+        self.git('read-tree', head)
+        self.git('apply', '--cached', '--binary', '--whitespace=nowarn', '-', data=patch)
+        tree = self.git('write-tree').decode().strip()
+        check(tree == req['tree'], 'staged tree did not match')
+        changed = self.git('diff-tree', '--no-renames', '--name-only', '-r', '-z', head, tree)
+        check(changed and not any(p.lower().startswith((b'.github/workflows/', b'.gitmodules'))
+                                  for p in changed.split(b'\0')), 'empty or restricted changes')
+        signer = self.git('var', 'GIT_COMMITTER_IDENT').decode().rsplit(' ', 2)[0]
+        body = message.strip() + '\n\nSigned-off-by: ' + signer + '\n'
+        return self.git('commit-tree', '-S', tree, '-p', head, data=body.encode()).decode().strip()
+
+
+def peer(conn, expected):
+    _, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    check(uid == expected, 'unexpected socket peer')
+
+
+def receive(stream):
+    line = stream.readline(MAX_HEADER + 1)
+    check(len(line) <= MAX_HEADER and line.endswith(b'\n'))
+    return json.loads(line)
+
+
+def send(stream, obj):
+    stream.write(json.dumps(obj).encode() + b'\n')
+    stream.flush()
+
+
+def transfer(src, dest, size):
+    check(type(size) is int and 0 < size <= MAX_PACK)
+    while size:
+        block = src.read(min(size, 262144))
+        check(block, 'incomplete checkout')
+        dest.write(block)
+        size -= len(block)
+
+
+def handle(conn, forge):
+    peer(conn, 10002)
+    conn.settimeout(30)
+    with conn.makefile('rwb') as stream, tempfile.TemporaryFile() as pack:
+        try:
+            req = receive(stream)
+            size = req.get('length', 0)
+            check(type(size) is int and 0 <= size <= MAX_PATCH)
+            patch = stream.read(size)
+            check(len(patch) == size)
+            info = forge.dispatch(req, patch, pack)
+        except Refused as e:
+            send(stream, {'error': str(e)})
+            return
+        except Exception:
+            send(stream, {'error': 'invalid job request or unavailable forge'})
+            return
+        send(stream, info)
+        if 'size' in info:
+            pack.seek(0)
+            transfer(pack, stream, info['size'])
+
+
+def serve():
+    check(os.getuid() == 10001)
+    os.umask(0o077)
+    settings = json.loads(sys.stdin.buffer.read(131072))
+    with tempfile.TemporaryDirectory(dir='/tmp') as root, socket.socket(socket.AF_UNIX) as server:
+        forge = Forge(Path(root), settings)
+        server.bind(SERVER)
+        os.chmod(SERVER, 0o660)
+        server.listen(4)
+        print('ready', flush=True)
+        while time.time() < forge.expires:
+            server.settimeout(max(1, forge.expires - time.time()))
+            try:
+                conn, _ = server.accept()
+            except TimeoutError:
+                return
+            with conn:
+                try:
+                    handle(conn, forge)
+                except (Refused, OSError):
+                    pass
+
+
+def install(path, info, stream):
+    path.mkdir()
+    def git(*args, data=b''):
+        return execute(['git', *args], os.environ, path, data)
+    git('init', '--quiet')
+    (path / '.git/shallow').write_text(info['head'] + '\n')
+    with tempfile.TemporaryFile() as pack:
+        transfer(stream, pack, info['size'])
+        pack.seek(0)
+        subprocess.run(['git', 'index-pack', '--stdin'], stdin=pack, cwd=path, check=True,
+                       stdout=subprocess.DEVNULL, timeout=180)
+    git('remote', 'add', 'origin', 'https://github.com/' + info['repository'] + '.git')
+    git('update-ref', 'refs/remotes/origin/' + info['source'], info['head'])
+    git('checkout', '--quiet', '-b', info['branch'], info['head'])
+
+
+def client():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest='action', required=True)
+    for name in ('status', 'checkout', 'publish'):
+        cmd = actions.add_parser(name)
+        cmd.add_argument('--pr', type=int, help='existing personal Order Up draft number')
+        if name == 'checkout':
+            cmd.add_argument('directory', type=Path)
+        if name == 'publish':
+            cmd.add_argument('-m', '--message', required=True)
+            cmd.add_argument('--body-file', type=Path)
+    args = parser.parse_args()
+    req = dict(action=args.action, pr=args.pr)
+    patch = b''
+    if args.action == 'publish':
+        def git(*args):
+            return execute(['git', *args], os.environ, Path.cwd())
+        with tempfile.TemporaryFile() as staged:
+            execute(['git', 'diff', '--binary', '--cached', '--no-ext-diff', '--no-textconv',
+                     '--no-renames', 'HEAD'], os.environ, Path.cwd(), output=staged)
+            staged.seek(0)
+            patch = staged.read(MAX_PATCH + 1)
+        check(0 < len(patch) <= MAX_PATCH, 'stage your changes first (16 MiB maximum patch)')
+        req.update(parent=git('rev-parse', 'HEAD').decode().strip(), tree=git('write-tree').decode().strip(),
+                   length=len(patch), message=args.message,
+                   body=args.body_file.read_text() if args.body_file else args.message)
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(600)
+        conn.connect(CLIENT)
+        peer(conn, 10001)
+        with conn.makefile('rwb') as stream:
+            send(stream, req)
+            stream.write(patch)
+            stream.flush()
+            info = receive(stream)
+            check('error' not in info, info.get('error'))
+            if args.action == 'checkout':
+                install(args.directory, info, stream)
+            print(json.dumps(info))
+
+
+if __name__ == '__main__':
+    try:
+        if sys.argv[1:] == ['serve']:
+            serve()
+        else:
+            client()
+    except Refused as error:
+        sys.exit(str(error))
+    except Exception:
+        sys.exit('job Git operation unavailable')

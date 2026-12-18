@@ -24,19 +24,20 @@ const rows = [
 rows.push(routingWorkspace);
 const catalog = await createPaseoToolCatalog({
   logger: { child() { return this; } },
-  agentManager: {},
-  projectRegistry: { list: async () => [project] },
+  agentManager: { listAgents: () => [] },
+  agentStorage: { list: async () => [], listByWorkspaces: async () => [], lastUserMessageAtByWorkspace: async () => new Map() },
+  projectRegistry: { list: async () => [project], get: async (id) => (id === project.projectId ? project : null) },
   workspaceRegistry: { listActive: async () => rows },
 });
 async function ids(args) {
   const reply = await catalog.executeTool("list_workspaces", args);
   return reply.structuredContent.workspaces.map((workspace) => workspace.workspaceId);
 }
-assert.deepEqual(await ids({}), ["one", "two", "five"]);
+assert.deepEqual((await ids({})).sort(), ["five", "one", "two"]);
 assert.deepEqual(await ids({ name: "Builder" }), ["one"]);
-assert.deepEqual(await ids({ name: "team" }), ["one", "two"]);
+assert.deepEqual((await ids({ name: "team" })).sort(), ["one", "two"]);
 assert.deepEqual(await ids({ name: "unknown" }), []);
-assert.deepEqual(await ids({ name: "Builder", includeBackground: true }), ["one", "three"]);
+assert.deepEqual((await ids({ name: "Builder", includeBackground: true })).sort(), ["one", "three"]);
 assert.equal(routingWorkspace.title, null);
 assert.deepEqual(await ids({ name: "Payments Review" }), ["five"]);
 project.customName = "Payments QA";

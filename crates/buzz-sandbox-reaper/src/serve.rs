@@ -219,12 +219,29 @@ pub(crate) async fn run_services(
     };
     let gateways = crate::gateway_index::run(Arc::clone(&manager), stop.clone());
     let work_accounts = manager.deliver_work_accounts(stop.clone());
+    let job_bindings = async {
+        if !manager.has_job_controllers() {
+            return;
+        }
+        let mut tick = tokio::time::interval(Duration::from_secs(10 * 60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            select! {
+                biased;
+                () = stop.cancelled() => break,
+                _ = tick.tick() => {
+                    manager.prune_expired_job_bindings(Timestamp::now().as_secs()).await;
+                }
+            }
+        }
+    };
     join!(
         run(Arc::clone(&manager), relay, auth, stop.cancelled()),
         mentions,
         continuation,
         gateways,
         work_accounts,
+        job_bindings,
         signal
     );
 }

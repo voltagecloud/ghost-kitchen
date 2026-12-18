@@ -194,28 +194,49 @@ impl OrderUpClient {
     }
 }
 
-/// Read an owner-private secret file (strict mode `0400` or `0600`, regular
-/// file, not symlink, with post-open `(dev, ino)` & mode verification).
+/// Read an owner- or group-private secret file (`0400`, `0600`, or Kubernetes
+/// `0440` Secret mount). Allows same-directory relative symlinks such as
+/// kubelet's `..data/<key>` projection while refusing world-readable,
+/// group-writable, or directory-escaping paths.
 pub fn read_private_token(path: &Path) -> Result<Zeroizing<String>> {
     let lmeta = path
         .symlink_metadata()
         .with_context(|| format!("inspecting private credential file {}", path.display()))?;
-    ensure!(
-        lmeta.is_file() && matches!(lmeta.mode() & 0o7777, 0o400 | 0o600),
-        "credential file {} must be a regular 0400/0600 file",
-        path.display()
-    );
+    if lmeta.file_type().is_symlink() {
+        let target = std::fs::read_link(path)
+            .with_context(|| format!("reading credential symlink {}", path.display()))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .context("credential symlink has no parent directory")?;
+        let canon_parent = std::fs::canonicalize(parent)
+            .with_context(|| format!("resolving parent dir {}", parent.display()))?;
+        let canon_target = std::fs::canonicalize(path)
+            .with_context(|| format!("resolving credential symlink {}", path.display()))?;
+        ensure!(
+            target.is_relative() && canon_target.starts_with(&canon_parent),
+            "credential symlink {} must stay within its mount directory",
+            path.display()
+        );
+    } else {
+        ensure!(
+            lmeta.is_file() && matches!(lmeta.mode() & 0o7777, 0o400 | 0o440 | 0o600),
+            "credential file {} must be a regular 0400/0440/0600 file",
+            path.display()
+        );
+    }
     let file =
         File::open(path).with_context(|| format!("opening credential file {}", path.display()))?;
     let fmeta = file
         .metadata()
         .with_context(|| format!("inspecting opened credential file {}", path.display()))?;
+    let identity_ok = if lmeta.file_type().is_symlink() {
+        true
+    } else {
+        fmeta.dev() == lmeta.dev() && fmeta.ino() == lmeta.ino() && fmeta.uid() == lmeta.uid()
+    };
     ensure!(
-        fmeta.is_file()
-            && fmeta.dev() == lmeta.dev()
-            && fmeta.ino() == lmeta.ino()
-            && fmeta.uid() == lmeta.uid()
-            && matches!(fmeta.mode() & 0o7777, 0o400 | 0o600),
+        fmeta.is_file() && identity_ok && matches!(fmeta.mode() & 0o7777, 0o400 | 0o440 | 0o600),
         "credential file {} changed or has unsafe permissions",
         path.display()
     );

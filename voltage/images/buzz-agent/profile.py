@@ -354,7 +354,54 @@ def codex_runner_token(command, arguments):
     return value
 
 
-def bootstrap(*, gemini):
+def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories.json')):
+    """Only managed, isolated launches with an operator-pinned controller and project."""
+    # The provider strips its journal pin and isolation marker before
+    # launch. Only an isolated job has this provider-side observation mount.
+    if not policy.is_file() or deny_only() or not os.path.ismount('/run/buzz-observations'):
+        return
+    allowed = json.loads(policy.read_text()).get(profile['developer'])
+    if not allowed:
+        return
+    # The manager verifies the signature and claim before creating this pod.
+    # The tools side never receives the grant or chooses the repository.
+    scope = json.loads(events['BUZZ_JOB_EVENT_SCOPE'])
+    target = allowed['projects'].get(scope['project'])
+    if not target:
+        return
+    owner = events['BUZZ_JOB_EVENT_OWNER']
+    tag, signer, fields, _ = json.loads(events['BUZZ_JOB_EVENT_GRANT'])
+    require(os.environ.get('BUZZ_TOOLS_SOCKET') == '/run/buzz-tools/tools.sock'
+            and os.path.ismount('/run/buzz-job')
+            and events.get('BUZZ_JOB_EVENT_SOCKET') == '/run/buzz-job/private/events.sock'
+            and allowed['controller'] == owner == signer and tag == 'scope'
+            and re.fullmatch('[0-9a-f]{64}', owner)
+            and re.fullmatch('[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', scope['run'])
+            and re.fullmatch(r'[\w.-]+/[\w.-]+', target['repository'], re.ASCII)
+            and re.fullmatch(r'[\w-]+', target['base'], re.ASCII),
+            'Invalid job Git authority')
+    expected = ('v=1&kitchen={kitchen}&run={run}&session={session}&attempt={attempt}'
+                '&projects={project}&exp=').format(**scope)
+    require(fields.startswith(expected) and fields[len(expected):].isdecimal(), 'Invalid job Git scope')
+    short = scope['run'][:8]
+    settings = dict(repository=target['repository'], base=target['base'], expires=int(fields[len(expected):]),
+                    branch=f'order-up/pa-{short}-{short}', identity=profile['git'], token=profile['github']['token'])
+    child = subprocess.Popen(['/usr/bin/python3', '-I', '/usr/local/bin/buzz-job-git', 'serve'],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             cwd='/', env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+    try:
+        child.stdin.write(json.dumps(settings).encode())
+        child.stdin.close()
+        require(child.stdout.readline() == b'ready\n', 'Job Git setup failed')
+    except Exception:
+        child.kill()
+        child.wait()
+        raise
+    finally:
+        child.stdout.close()
+
+
+def bootstrap(*, gemini, job_events=None):
     # This value is bound to the selected Sandbox generation by the manager.
     # Remove it before any helpers run or the environment is copied.
     login = os.environ.pop('BUZZ_ROUTED_GEMINI_LOGIN', None)
@@ -396,7 +443,10 @@ def bootstrap(*, gemini):
     step('writing credential files')
     for name, value in files.items():
         write_file(DIRECTORY / name, value)
-    return configure_models(profile, env, gemini_login)
+    env = configure_models(profile, env, gemini_login)
+    if job_events:
+        start_job_git(profile, job_events)
+    return env
 
 
 def bootstrap_deny_only(profile, version, env, gemini_login):
@@ -692,7 +742,7 @@ def main():
         command_name = selection.agent_command or os.environ.get('BUZZ_ACP_AGENT_COMMAND', '')
         codex_token = codex_runner_token(command_name, arguments)
         gemini = Path(command_name).name == 'agy'
-        env = bootstrap(gemini=gemini)
+        env = bootstrap(gemini=gemini, job_events=job_events)
         if gemini:
             from buzz_gemini import ACP, GOOGLE_ENV
 

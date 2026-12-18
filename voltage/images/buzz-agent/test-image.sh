@@ -7,6 +7,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 python3 "$HERE/test-silverbullet.py"
 python3 -I "$HERE/test-claude-signin.py"
 python3 -I "$HERE/test-tool-isolation.py"
+docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git.py"
 python3 -I "$HERE/test-codex-worker.py"
 # check-bwrap.sh must reject a setuid Bubblewrap and accept the same file without it.
 fixture="$(mktemp -d)"

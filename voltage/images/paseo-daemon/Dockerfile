@@ -122,11 +122,19 @@ RUN apt-get update \
 RUN --mount=type=bind,source=voltage/images/buzz-agent/install-agy.sh,target=/tmp/install-agy.sh \
     sh /tmp/install-agy.sh /out/agy
 
-# ghcr.io/getpaseo/paseo:0.19.1 (linux/amd64 and linux/arm64)
-FROM ghcr.io/getpaseo/paseo@sha256:dea57169c3b9aaa6baab1ba0160aba960c6f1318eb47c7a571a0dad936297067
+# ghcr.io/getpaseo/paseo:0.21.6 (linux/amd64 and linux/arm64)
+FROM ghcr.io/getpaseo/paseo@sha256:a2cf4bfc3613555839dba824d095ad8d2268145c61ddd4607e8948383763bb79
 LABEL maintainer="Voltage <hello@voltage.cloud>"
 USER root
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+# Paseo 0.21.6 installs its workspace packages under /opt/paseo/packages and
+# shared dependencies under /opt/paseo/node_modules; keep /usr/local/lib/node_modules/@getpaseo
+# symlinks so existing scripts, tests, and createRequire() calls resolve cleanly.
+RUN mkdir -p /usr/local/lib/node_modules/@getpaseo \
+    && ln -s /opt/paseo/node_modules /usr/local/lib/node_modules/@getpaseo/node_modules \
+    && for pkg in server relay client cli protocol plugin; do \
+         ln -s "/opt/paseo/packages/$pkg" "/usr/local/lib/node_modules/@getpaseo/$pkg"; \
+       done
 # Advertise the timeline lookup as read-only until upstream adds the annotation.
 RUN --mount=type=bind,source=voltage/images/paseo-daemon/annotate-activity.mjs,target=/tmp/annotate-activity.mjs \
     node /tmp/annotate-activity.mjs
@@ -146,6 +154,9 @@ RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-uploaded-files.mj
 # Agents that follow each other must not notify each other forever.
 RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-finish-cycles.mjs,target=/tmp/patch-finish-cycles.mjs \
     node /tmp/patch-finish-cycles.mjs
+# Grant the image-bundled buzz-hosted-usage plugin launch visibility for hosted Claude/Codex accounts.
+RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-hosted-usage-launch.mjs,target=/tmp/patch-hosted-usage-launch.mjs \
+    node /tmp/patch-hosted-usage-launch.mjs
 # Paseo's Claude provider resolves the executable from PATH.
 COPY --from=assistant-runtimes /out/claude /usr/local/bin/claude
 COPY --from=assistant-runtimes /out/codex /opt/paseo-buzz/codex

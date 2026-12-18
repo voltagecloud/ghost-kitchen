@@ -160,25 +160,29 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
     // Match findAgent's duplicate scan, including archives and this pass's imports.
     for (let page = 0; page < AGENT_PAGES; page++) {
       signal.throwIfAborted();
-      const listed = await paseo.agents.list({ filter: { includeArchived: true }, page: { limit: AGENT_PAGE, ...(cursor ? { cursor } : {}) } });
+      const listed = await paseo.agents.list({ filter: { includeArchived: true, includeBackground: true }, page: { limit: AGENT_PAGE, ...(cursor ? { cursor } : {}) } });
       if (!Array.isArray(listed.entries) || listed.entries.length > AGENT_PAGE ||
           typeof listed.pageInfo?.hasMore !== "boolean" || (listed.pageInfo.hasMore && !listed.entries.length)) {
         throw new Error("incomplete Paseo agent page");
       }
       for (const { agent } of listed.entries) {
         total++;
+        const managedBackground = Boolean(agent.background || agent.labels?.["order-up.run"] || agent.labels?.["kitchen.run"]);
         if (admission) {
           const provider = agent.persistence?.provider ?? agent.provider;
           if (typeof provider !== "string" || !provider) throw new Error("missing Paseo agent provider");
           for (const id of [sessionIdOf(agent.persistence), agent.persistence?.nativeHandle]) {
-            if (id) sessions.add(`${provider}\0${id}`);
-            if (provider === PROVIDER && id === alias && HEX64.test(alias)) {
+            if (id) {
+              sessions.add(`${provider}\0${id}`);
+              if (managedBackground) sessions.add(`${PROVIDER}\0${id}`);
+            }
+            if (!managedBackground && provider === PROVIDER && id === alias && HEX64.test(alias)) {
               if (candidate && candidate !== agent) throw new Error("ambiguous thread alias");
               candidate = agent;
             }
           }
         }
-        if (admission || agent.archivedAt) continue;
+        if (admission || agent.archivedAt || managedBackground) continue;
         const provider = agent.persistence?.provider ?? agent.provider;
         // The plugin can register buzz-threads without an ACP config entry.
         if (!provider || provider === PROVIDER || provider.startsWith(`${PROVIDER}/`) || await bridgeProvider({ provider }, providers)) live++;

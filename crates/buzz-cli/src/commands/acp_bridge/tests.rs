@@ -882,7 +882,10 @@ async fn acp_session_drives_a_remote_agent_through_the_relay() {
     );
     let cancel: Value = decrypt_observer_payload(&ids.agent, &control).unwrap();
     assert_eq!(cancel["type"], "cancel_turn");
-    assert_eq!(cancel["channelId"], channel.to_string());
+    assert!(cancel.get("channelId").is_none());
+    assert_eq!(cancel["target"]["channelId"], channel.to_string());
+    assert_eq!(cancel["target"]["threadRootEventId"], root_id);
+    assert_eq!(cancel["target"]["turnId"], "t2");
     let request_id = cancel["requestId"].as_str().unwrap().to_owned();
     h.inject(ids.telemetry(&observer(
         "control_result",
@@ -1997,7 +2000,7 @@ fn telemetry_is_accepted_only_from_the_agent_to_the_signer() {
         FrameError::NotForSigner
     );
 
-    let control = cancel_turn_frame(&scope, ids.channel, "r1").unwrap();
+    let control = cancel_turn_frame(&scope, ids.channel, &"a".repeat(64), None, "r1").unwrap();
     assert_eq!(
         decode_telemetry(&scope, &control).unwrap_err(),
         FrameError::NotTelemetry

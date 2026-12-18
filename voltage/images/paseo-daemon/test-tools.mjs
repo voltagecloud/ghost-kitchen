@@ -4,9 +4,9 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 
-const require = createRequire("/usr/local/lib/node_modules/@getpaseo/server/package.json");
-const { Client } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/client/index.js")));
-const { StdioClientTransport } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/client/stdio.js")));
+const mcpEsm = "/usr/local/lib/node_modules/@getpaseo/server/node_modules/@modelcontextprotocol/sdk/dist/esm";
+const { Client } = await import(pathToFileURL(`${mcpEsm}/client/index.js`));
+const { StdioClientTransport } = await import(pathToFileURL(`${mcpEsm}/client/stdio.js`));
 await mkdir("/tmp/records", { recursive: true });
 await mkdir("/tmp/mcp-bin", { recursive: true });
 await mkdir(path.join(process.env.HOME, "code/fixture/repository"), { recursive: true });

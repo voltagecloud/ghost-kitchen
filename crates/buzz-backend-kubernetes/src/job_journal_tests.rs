@@ -464,11 +464,13 @@ async fn isolated_observations_need_a_manager_pin_and_read_only_tools_mount() {
             .unwrap()
             .iter()
             .any(|v| v["name"] == REPORTS && v["emptyDir"]["sizeLimit"] == "1Mi"));
-        assert!(spec["containers"][1].get("envFrom").is_none());
-        for index in [0, 1] {
-            let mounts = spec["containers"][index]["volumeMounts"]
-                .as_array_mut()
-                .unwrap();
+        assert_eq!(spec["containers"].as_array().unwrap().len(), 1);
+        assert_eq!(spec["initContainers"][0]["name"], "check-job-journal");
+        assert_eq!(spec["initContainers"][1]["name"], "tools");
+        assert_eq!(spec["initContainers"][1]["restartPolicy"], "Always");
+        assert!(spec["initContainers"][1].get("envFrom").is_none());
+        for (index, key) in ["containers", "initContainers"].into_iter().enumerate() {
+            let mounts = spec[key][index]["volumeMounts"].as_array_mut().unwrap();
             if index == 1 {
                 assert!(mounts.iter().all(|m| m["name"] != VOLUME));
             }
@@ -515,7 +517,9 @@ async fn all_routed_subscriptions_work_uniformly_with_job_journal_and_isolated_o
             "OnRootMismatch"
         );
         // Tools container never sees the job journal, account PVC, or provider login dirs.
-        let tools_mounts = spec["containers"][1]["volumeMounts"].as_array().unwrap();
+        let tools_mounts = spec["initContainers"][1]["volumeMounts"]
+            .as_array()
+            .unwrap();
         assert!(tools_mounts.iter().all(|m| m["name"] != VOLUME));
         assert!(tools_mounts.iter().all(|m| m["name"] != "claude-account"));
         assert!(tools_mounts.iter().all(|m| !m["name"]

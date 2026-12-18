@@ -1,14 +1,56 @@
 #!/usr/bin/env node
 // The model gets structured Buzz operations, never the gateway or Git token.
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { approvedIntake, createLificIntake, hostedConfig, hostedReader, intakeConfig } from "./channels/server/lific-intake.mjs";
 
 const require = createRequire("/usr/local/lib/node_modules/@getpaseo/server/package.json");
-const { Server } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/server/index.js")));
-const { StdioServerTransport } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/server/stdio.js")));
-const { CallToolRequestSchema, ListToolsRequestSchema } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/types.js")));
+const { Server } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/server")));
+const { ReadBuffer, serializeMessage } = await import(pathToFileURL("/usr/local/lib/node_modules/@getpaseo/server/node_modules/@modelcontextprotocol/sdk/dist/esm/shared/stdio.js"));
+
+class StdioServerTransport {
+  constructor(stdin = process.stdin, stdout = process.stdout) {
+    this._stdin = stdin;
+    this._stdout = stdout;
+    this._readBuffer = new ReadBuffer();
+    this._started = false;
+    this._ondata = (chunk) => {
+      this._readBuffer.append(chunk);
+      for (;;) {
+        try {
+          const message = this._readBuffer.readMessage();
+          if (message === null) break;
+          this.onmessage?.(message);
+        } catch (error) {
+          this.onerror?.(error);
+        }
+      }
+    };
+    this._onerror = (error) => { this.onerror?.(error); };
+  }
+  async start() {
+    if (this._started) throw new Error("StdioServerTransport already started");
+    this._started = true;
+    this._stdin.on("data", this._ondata);
+    this._stdin.on("error", this._onerror);
+  }
+  async close() {
+    this._stdin.off("data", this._ondata);
+    this._stdin.off("error", this._onerror);
+    if (this._stdin.listenerCount("data") === 0) this._stdin.pause();
+    this._readBuffer.clear();
+    this.onclose?.();
+  }
+  send(message) {
+    return new Promise((resolve) => {
+      const json = serializeMessage(message);
+      if (this._stdout.write(json)) resolve();
+      else this._stdout.once("drain", resolve);
+    });
+  }
+}
 
 const reads = {
   channels: [["channels", "list"], []],
@@ -37,6 +79,8 @@ const lificConfig = process.env.BUZZ_LIFIC_HOSTED ? hostedConfig() : intakeConfi
 const readRun = lificConfig?.hosted && hostedReader();
 const lific = lificConfig && createLificIntake({ config: lificConfig, readRun });
 const orderUpToken = (process.env.ORDER_UP_API_TOKEN ?? "").trim();
+const orderUpOriginContext = (process.env.ORDER_UP_ORIGIN_CONTEXT ?? "").trim();
+const orderUpOriginProof = (process.env.ORDER_UP_ORIGIN_PROOF ?? "").trim();
 const orderUpBaseUrl = (() => {
   const raw = (process.env.ORDER_UP_SERVER_API ?? "").trim();
   if (!raw) return "";
@@ -49,7 +93,7 @@ const orderUpBaseUrl = (() => {
     return "";
   }
 })();
-const secrets = [environment.BUZZ_PRIVATE_KEY, environment.GITHUB_READ_TOKEN, orderUpToken].filter(Boolean);
+const secrets = [environment.BUZZ_PRIVATE_KEY, environment.GITHUB_READ_TOKEN, orderUpToken, orderUpOriginProof].filter(Boolean);
 const redact = (value) => secrets.reduce((text, secret) => text.split(secret).join("[redacted]"), value);
 const owner = environment.BUZZ_PASEO_OWNER;
 const slug = /^[a-zA-Z0-9][a-zA-Z0-9/_-]{0,127}$/;
@@ -57,6 +101,20 @@ const repoSlug = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
 const devIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const k8sName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const submissionIdPattern = /^[A-Za-z0-9._:-]{8,128}$/;
+const forbiddenOriginKeys = new Set([
+  "origin",
+  "paseo_origin",
+  "paseo_agent_id",
+  "conversation_agent_id",
+  "paseo_server_id",
+  "paseo_workspace_id",
+  "destination",
+  "chat_id",
+  "parent_agent_id",
+  "owner",
+  "_verified_paseo_origin",
+]);
 const fleetWindows = ["24h", "7d", "30d", "90d"];
 const testHealthStatuses = ["flaky", "broken", "healthy", "unknown"];
 const activeLandStates = new Set(["queued", "rebasing", "verifying", "waiting_checks", "merging"]);
@@ -74,7 +132,7 @@ const orderUpReadOps = [
   "fleet_test_health",
   "fleet_land_queue",
 ];
-const orderUpWriteOps = ["enqueue_run", "attach_session", "cancel_run", "retry_run", "stop_sandbox", "spawn_worker", "cancel_worker"];
+const orderUpWriteOps = ["enqueue_run", "attach_session", "reply_question", "cancel_run", "retry_run", "stop_sandbox", "spawn_worker", "cancel_worker"];
 
 function flagArguments(args, allowed) {
   for (let i = 0; i < args.length; i += 2) {
@@ -199,6 +257,7 @@ async function executeOrderUp(name, input, signal) {
   let reqPath = "";
   let body;
   let postProcess = null;
+  const extraHeaders = {};
   if (name === "order_up_read") {
     if (text !== undefined) throw new Error("order_up_read does not accept text");
     if (operation === "digest" || operation === "fleet_digest") {
@@ -291,14 +350,58 @@ async function executeOrderUp(name, input, signal) {
     }
   } else {
     method = "POST";
-    if (operation === "enqueue_run") {
-      if (args.length) throw new Error("enqueue_run takes no arguments; pass JSON in text");
-      reqPath = "/api/v1/runs";
+    if (operation === "enqueue_run" || operation === "attach_session") {
+      if (args.length) throw new Error(`${operation} takes no arguments; pass JSON in text`);
+      reqPath = operation === "enqueue_run" ? "/api/v1/runs" : "/api/v1/runs/attach";
       body = parseJsonText();
-    } else if (operation === "attach_session") {
-      if (args.length) throw new Error("attach_session takes no arguments; pass JSON in text");
-      reqPath = "/api/v1/runs/attach";
-      body = parseJsonText();
+      for (const key of Object.keys(body)) {
+        if (forbiddenOriginKeys.has(key)) {
+          throw new Error(`${operation} must not supply origin or destination field '${key}'`);
+        }
+      }
+      let submissionId;
+      if (body.submission_id !== undefined) {
+        if (typeof body.submission_id !== "string" || !submissionIdPattern.test(body.submission_id.trim())) {
+          throw new Error(`${operation} submission_id must be 8..=128 safe ASCII characters`);
+        }
+        submissionId = body.submission_id.trim();
+        delete body.submission_id;
+      }
+      if (orderUpOriginContext && orderUpOriginProof) {
+        extraHeaders["X-Order-Up-Origin-Context"] = orderUpOriginContext;
+        extraHeaders["X-Order-Up-Origin-Proof"] = orderUpOriginProof;
+        extraHeaders["X-Order-Up-Submission-Id"] = submissionId ?? randomUUID();
+      } else if (submissionId) {
+        extraHeaders["X-Order-Up-Submission-Id"] = submissionId;
+      }
+    } else if (operation === "reply_question") {
+      if (args.length !== 1 || !uuidPattern.test(args[0])) {
+        throw new Error("reply_question requires arguments: [<run-uuid>] and JSON text");
+      }
+      const parsed = parseJsonText();
+      const allowedKeys = new Set(["question_id", "attempt", "answer", "reply_id"]);
+      for (const key of Object.keys(parsed)) {
+        if (!allowedKeys.has(key)) throw new Error(`unsupported reply_question field '${key}'`);
+      }
+      if (typeof parsed.question_id !== "string" || !parsed.question_id.trim() || parsed.question_id.length > 128) {
+        throw new Error("reply_question requires a non-empty string question_id");
+      }
+      if (!Number.isInteger(parsed.attempt) || parsed.attempt < 1) {
+        throw new Error("reply_question requires an integer attempt >= 1");
+      }
+      if (typeof parsed.answer !== "string" || !parsed.answer.trim() || parsed.answer.length > 12000) {
+        throw new Error("reply_question requires a non-empty string answer");
+      }
+      if (parsed.reply_id !== undefined && (typeof parsed.reply_id !== "string" || !parsed.reply_id.trim() || parsed.reply_id.length > 128)) {
+        throw new Error("reply_question reply_id must be a non-empty string <= 128 chars");
+      }
+      reqPath = `/api/v1/runs/${encodeURIComponent(args[0])}/reply`;
+      body = {
+        question_id: parsed.question_id.trim(),
+        attempt: parsed.attempt,
+        answer: parsed.answer.trim(),
+        ...(parsed.reply_id ? { reply_id: parsed.reply_id.trim() } : {}),
+      };
     } else if (operation === "spawn_worker") {
       if (args.length) throw new Error("spawn_worker takes no arguments; pass JSON in text");
       reqPath = "/api/v1/cluster/workers/spawn";
@@ -319,7 +422,7 @@ async function executeOrderUp(name, input, signal) {
       body = {};
     }
   }
-  const headers = { Accept: "application/json", "X-Order-Up-Local": "1" };
+  const headers = { Accept: "application/json", "X-Order-Up-Local": "1", ...extraHeaders };
   if (orderUpToken) headers["X-Order-Up-Token"] = orderUpToken;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const timeoutSignal = AbortSignal.timeout(30000);
@@ -368,7 +471,7 @@ const toolDefs = [
   ...(orderUpBaseUrl ? [
     { name: "order_up_read", description: "Read local OrderUp delivery status (summary, digest, cluster, board, orders, land_queue, test_health) and, when Fleet is enabled on the sibling order-up-server, company-wide authorized-repo rollups (fleet_digest [hours], active_work [--repo], company_usage [--window 24h|7d|30d|90d] [--repo] [--dev], fleet_test_health [--repo] [--status], fleet_land_queue [--repo] [--active-only true|false]).",
       annotations: { readOnlyHint: true }, operations: orderUpReadOps },
-    { name: "order_up_write", description: "Hand off a scoped task to OrderUp (enqueue_run), adopt an already-started Buzz agent session (attach_session), cancel/retry a run, or manage Kubernetes Sandboxes/workers (stop_sandbox, spawn_worker, cancel_worker). Pass JSON payload in text for enqueue_run/attach_session/spawn_worker.",
+    { name: "order_up_write", description: "Hand off a scoped task to OrderUp (enqueue_run), adopt an already-started Buzz agent session (attach_session), answer a pending run question (reply_question), cancel/retry a run, or manage Kubernetes Sandboxes/workers (stop_sandbox, spawn_worker, cancel_worker). Pass JSON payload in text for enqueue_run/attach_session/reply_question/spawn_worker; never supply destination or owner fields.",
       annotations: { readOnlyHint: false }, operations: orderUpWriteOps },
   ] : []),
 ];
@@ -404,8 +507,9 @@ if (lificConfig?.hosted) {
   }
 }
 const server = new Server({ name: "buzz-personal-assistant", version: "1.0.0" }, { capabilities: { tools: {} } });
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
-server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
+server.setRequestHandler("tools/list", async () => ({ tools }));
+server.setRequestHandler("tools/call", async (request, ctx) => {
+  const signal = ctx?.mcpReq?.signal ?? ctx?.signal;
   try {
     if (request.params.name === "lific_intake" && lific) {
       const input = request.params.arguments;
