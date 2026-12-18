@@ -342,6 +342,7 @@ An operator can install a root-owned `/etc/buzz-agent/job-repositories.json` in 
 The manager verifies the grant and creates the isolated observation mount. Profile startup checks the controller, project and scope of the managed job. A process in the provider container accepts requests on a separate Unix socket on that mount until the grant expires. It receives the profile Git identity and GitHub token over a pipe. It only runs Git inside a new private bare repository. Tools cannot supply a remote, Git command, provider path or signer.
 
 Run these commands from the tools shell. For an existing draft, pass `--pr NUMBER` to both commands. The PR must be an open, same-repository Order Up draft by the enrolled user against the configured base.
+Before checkout, run `buzz-job-git status --pr NUMBER` to confirm the existing draft's branch, head and PR URL.
 
 ```sh
 buzz-job-git checkout work
