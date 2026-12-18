@@ -3,9 +3,9 @@ import http from "node:http";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 
-const require = createRequire("/usr/local/lib/node_modules/@getpaseo/server/package.json");
-const { Client } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/client/index.js")));
-const { StdioClientTransport } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/client/stdio.js")));
+const mcpEsm = "/usr/local/lib/node_modules/@getpaseo/server/node_modules/@modelcontextprotocol/sdk/dist/esm";
+const { Client } = await import(pathToFileURL(`${mcpEsm}/client/index.js`));
+const { StdioClientTransport } = await import(pathToFileURL(`${mcpEsm}/client/stdio.js`));
 
 const key = "a".repeat(64);
 const owner = "c".repeat(64);

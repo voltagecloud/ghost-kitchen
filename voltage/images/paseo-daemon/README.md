@@ -1,7 +1,7 @@
 # Paseo personal daemon
 
 One developer's headless Paseo daemon stays available while their laptop is closed.
-The image uses Paseo 0.19.1 with Claude Code 2.1.325 and Codex CLI 0.177.4 from the shared runtime lockfile.
+The image uses Paseo 0.21.6 with Claude Code 2.1.325 and Codex CLI 0.177.4 from the shared runtime lockfile.
 It also installs the Antigravity CLI (`agy` 1.5.29) through the agent image's `install-agy.sh`. Hosted Paseo keeps its `antigravity` provider disabled until it can enforce approval for agy file writes and shell commands.
 On each restart the daemon rewrites the provider configuration and drops any inherited Gemini enrollment variable before launching helpers.
 Re-enrollment does not enable the hosted assistant. The Gemini sign-in remains available to Ghost Kitchen workers.

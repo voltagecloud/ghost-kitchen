@@ -9,7 +9,7 @@ const indexPath = process.argv[3] ?? `${dir}/index.js`;
 const { createFollowing } = await import(followingPath);
 
 const index = readFileSync(indexPath, "utf8");
-assert.match(index, /awaitsDelegates\(record\.childAgentId, new Set\(\[record\.callerAgentId\]\)\)/);
+assert.match(index, /awaitsDelegates\(record\.childAgentId, new Set\(\[record\.callerAgentId\]\), observer\)/);
 assert.match(index, /buzzMutualFollow: \(\) =>/);
 
 const store = { put: async () => {} };
