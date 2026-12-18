@@ -288,13 +288,14 @@ async fn request_cannot_opt_in_even_with_a_valid_pin() {
     assert!(matches!(launch.deploy().await, Response::Deploy(_)));
     let state = launch.state.lock().unwrap();
     let spec = &state.sandboxes.values().next().unwrap()["spec"]["podTemplate"]["spec"];
-    assert!(spec["securityContext"].get("fsGroupChangePolicy").is_none());
+    assert_eq!(
+        spec["securityContext"]["fsGroupChangePolicy"],
+        "OnRootMismatch"
+    );
     assert!(spec.get("initContainers").is_none());
-    assert!(spec["volumes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|v| v.get("persistentVolumeClaim").is_none()));
+    assert!(spec["volumes"].as_array().unwrap().iter().all(|v| {
+        v.get("persistentVolumeClaim").is_none() && v["name"] != VOLUME && v["name"] != REPORTS
+    }));
 }
 
 #[tokio::test]

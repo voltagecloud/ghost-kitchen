@@ -15,6 +15,7 @@
 pub mod broker;
 pub mod builders;
 pub mod gateway;
+pub mod isolation;
 pub mod job_events;
 pub mod mentions;
 pub mod nip_oa;

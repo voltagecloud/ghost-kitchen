@@ -21,17 +21,19 @@
 //! model credential; the server refuses one even if a client sends it.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Semaphore;
+
+const CONNECT_RETRY_BUDGET: Duration = Duration::from_secs(3);
 
 /// Names the bridge socket. Set in the provider container to select connector
 /// mode; set in the tools container for the bridge to bind.
@@ -202,17 +204,58 @@ pub async fn serve(socket: &Path, workspace: &Path) -> io::Result<()> {
     serve_with(socket, workspace, std::env::vars().collect()).await
 }
 
+type ActiveGroups = Arc<Mutex<HashSet<i32>>>;
+
+struct GroupGuard {
+    groups: ActiveGroups,
+    pgid: i32,
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.groups.lock() {
+            set.remove(&self.pgid);
+        }
+    }
+}
+
+fn kill_active_groups(groups: &ActiveGroups) {
+    let snapshot: Vec<i32> = groups
+        .lock()
+        .map(|s| s.iter().copied().collect())
+        .unwrap_or_default();
+    for pgid in snapshot {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
 /// [`serve`] with an explicit snapshot of the server environment.
 pub async fn serve_with(
     socket: &Path,
     workspace: &Path,
     snapshot: BTreeMap<String, String>,
 ) -> io::Result<()> {
+    serve_with_groups(socket, workspace, snapshot, Arc::default()).await
+}
+
+async fn serve_with_groups(
+    socket: &Path,
+    workspace: &Path,
+    snapshot: BTreeMap<String, String>,
+    groups: ActiveGroups,
+) -> io::Result<()> {
     let workspace = std::fs::canonicalize(workspace)?;
-    // Files tools create stay group-writable for the provider UID (shared fsGroup).
-    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o002));
     let _ = std::fs::remove_file(socket);
-    let listener = UnixListener::bind(socket)?;
+    // Bind under umask 0o007 so the socket inode is born 0o660 (no pre-chmod
+    // world-writable window), then switch to 0o002 so files tools create stay
+    // group-writable for the provider UID via the shared pod fsGroup.
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o007));
+    let bind_res = UnixListener::bind(socket);
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o002));
+    let listener = bind_res?;
     {
         use std::os::unix::fs::PermissionsExt;
         // Owner and the shared pod group: the provider UID reaches it by group.
@@ -226,9 +269,9 @@ pub async fn serve_with(
             drop(stream); // over the bound: refuse rather than queue
             continue;
         };
-        let (snapshot, workspace) = (snapshot.clone(), workspace.clone());
+        let (snapshot, workspace, groups) = (snapshot.clone(), workspace.clone(), groups.clone());
         tokio::spawn(async move {
-            if let Err(error) = handle(stream, &snapshot, &workspace).await {
+            if let Err(error) = handle(stream, &snapshot, &workspace, groups).await {
                 eprintln!("buzz-tools-bridge: connection ended: {error}");
             }
             drop(permit);
@@ -245,6 +288,7 @@ async fn handle(
     stream: UnixStream,
     snapshot: &BTreeMap<String, String>,
     workspace: &Path,
+    groups: ActiveGroups,
 ) -> io::Result<()> {
     let (r, mut w) = stream.into_split();
     let mut r = BufReader::new(r);
@@ -268,7 +312,7 @@ async fn handle(
     let cwd = resolve_cwd(workspace, header.cwd.as_deref());
     match header.mode {
         Mode::Mcp => run_mcp(r, w, env, cwd).await,
-        Mode::Exec => run_exec(w, env, cwd, header.argv).await,
+        Mode::Exec => run_exec(w, env, cwd, header.argv, groups).await,
     }
 }
 
@@ -293,14 +337,16 @@ async fn run_mcp(
     let (Some(mut cin), Some(mut cout)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(io::Error::other("child pipes missing"));
     };
-    let up = async move {
+    let up = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut r, &mut cin).await;
         drop(cin);
-    };
-    let down = async move {
-        let _ = tokio::io::copy(&mut cout, &mut w).await;
-    };
-    tokio::select! { _ = async { tokio::join!(up, down) } => {}, _ = child.wait() => {} }
+    });
+    // Always drain child stdout to EOF before returning so trailing JSON-RPC
+    // responses are never truncated when the child exits right after writing.
+    let _ = tokio::io::copy(&mut cout, &mut w).await;
+    let _ = w.shutdown().await;
+    up.abort();
+    let _ = child.wait().await;
     Ok(())
 }
 
@@ -322,6 +368,7 @@ async fn run_exec(
     env: BTreeMap<String, String>,
     cwd: PathBuf,
     argv: Vec<String>,
+    groups: ActiveGroups,
 ) -> io::Result<()> {
     if argv.iter().map(String::len).sum::<usize>() > 1 << 20 {
         return reject(&mut w, "argv too large").await;
@@ -341,6 +388,13 @@ async fn run_exec(
         Err(_) => return reject(&mut w, "spawn failed").await,
     };
     let pgid = child.id().map(|p| nix::unistd::Pid::from_raw(p as i32));
+    let _guard = pgid.map(|pg| {
+        let raw = pg.as_raw();
+        if let Ok(mut set) = groups.lock() {
+            set.insert(raw);
+        }
+        GroupGuard { groups, pgid: raw }
+    });
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     if let Some(o) = child.stdout.take() {
         tokio::spawn(pump(o, TAG_OUT, tx.clone()));
@@ -386,6 +440,29 @@ fn restrict_job_env(
     Ok(())
 }
 
+async fn connect_with_retry(socket: &Path) -> io::Result<UnixStream> {
+    let parent_exists = socket.parent().is_some_and(Path::is_dir);
+    let deadline = tokio::time::Instant::now() + CONNECT_RETRY_BUDGET;
+    let mut delay = Duration::from_millis(25);
+    loop {
+        match UnixStream::connect(socket).await {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if parent_exists
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    )
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(200));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Connect, send `header`, and return the stream.
 async fn open(
     socket: &Path,
@@ -396,7 +473,7 @@ async fn open(
     tokio::net::unix::OwnedWriteHalf,
 )> {
     restrict_job_env(&mut header.env, mount, false)?;
-    let stream = UnixStream::connect(socket).await?;
+    let stream = connect_with_retry(socket).await?;
     let (r, mut w) = stream.into_split();
     let mut line = serde_json::to_vec(&header).map_err(io::Error::other)?;
     line.push(b'\n');
@@ -436,14 +513,23 @@ pub async fn run_connector(socket: &Path) -> i32 {
             return 1;
         }
     };
-    let up = async {
+    let mut up = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut w).await;
         let _ = w.shutdown().await;
-    };
-    let down = async {
+    });
+    let mut down = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut r, &mut tokio::io::stdout()).await;
-    };
-    tokio::join!(up, down);
+    });
+    // Exit as soon as the remote MCP stream closes so an idle stdin pipe
+    // never hangs connector shutdown; if stdin closes first, drain stdout.
+    tokio::select! {
+        _ = &mut down => {
+            up.abort();
+        }
+        _ = &mut up => {
+            let _ = down.await;
+        }
+    }
     0
 }
 
@@ -555,15 +641,20 @@ pub async fn run_server(arg: Option<String>) -> Result<(), Box<dyn std::error::E
         .or_else(socket_from_env)
         .ok_or("no socket path")?;
     let workspace = std::env::current_dir()?;
+    let groups: ActiveGroups = Arc::default();
+    let snapshot = std::env::vars().collect();
     // The tools container starts this process as PID 1. Linux ignores the
     // default action for SIGTERM there. Register before exposing the socket
     // so shutdown never waits out the agent's checkpoint grace period.
     let mut terminate = signal(SignalKind::terminate())?;
-    tokio::select! {
+    let result = tokio::select! {
         biased;
-        _ = terminate.recv() => (),
-        result = serve(&socket, &workspace) => result?,
-    }
+        _ = terminate.recv() => Ok(()),
+        result = serve_with_groups(&socket, &workspace, snapshot, groups.clone()) => result,
+    };
+    kill_active_groups(&groups);
+    let _ = std::fs::remove_file(&socket);
+    result?;
     Ok(())
 }
 

@@ -52,7 +52,7 @@ const PROVIDER_PRIVATE_MOUNTS: [(&str, &str); 3] = [
 /// Provider-only HOME under tool isolation. It is a separate emptyDir the tools
 /// container does not mount, so `~/.gitconfig` and the like cannot be planted.
 const PROVIDER_HOME_VOLUME: &str = "provider-home";
-const PROVIDER_HOME_PATH: &str = "/home/agent-provider";
+const PROVIDER_HOME_PATH: &str = buzz_sdk::isolation::PROVIDER_HOME_PATH;
 /// Git settings the provider's git runs with. `GIT_CONFIG_COUNT` entries are
 /// command-line scope and win over the workspace's `.git/config`, which tools
 /// can write: no fsmonitor, hooks, credential helper, ssh command, pager,
@@ -333,6 +333,7 @@ pub fn build_pod(
                 mounts.push(VolumeMount {
                     name: TOOLS_SOCKET_VOLUME.to_string(),
                     mount_path: TOOLS_SOCKET_DIR.to_string(),
+                    read_only: Some(true),
                     ..Default::default()
                 });
                 // Provider-only login and settings directories: the same
@@ -458,6 +459,10 @@ pub fn build_pod(
                 run_as_user: Some(RUN_AS_UID),
                 run_as_group: Some(RUN_AS_GID),
                 fs_group: Some(RUN_AS_GID),
+                fs_group_change_policy: cfg
+                    .pod_options
+                    .tool_isolation
+                    .then(|| "OnRootMismatch".to_string()),
                 seccomp_profile: Some(SeccompProfile {
                     type_: "RuntimeDefault".to_string(),
                     ..Default::default()
@@ -1219,6 +1224,16 @@ mod tests {
             Some("/usr/local/bin/buzz-tools-shell")
         );
         let mounts = provider.volume_mounts.as_ref().unwrap();
+        assert!(mounts.iter().any(|m| m.name == TOOLS_SOCKET_VOLUME
+            && m.mount_path == TOOLS_SOCKET_DIR
+            && m.read_only == Some(true)));
+        assert_eq!(
+            spec(&pod)
+                .security_context
+                .as_ref()
+                .and_then(|sc| sc.fs_group_change_policy.as_deref()),
+            Some("OnRootMismatch")
+        );
         for (name, path) in PROVIDER_PRIVATE_MOUNTS {
             assert!(mounts
                 .iter()

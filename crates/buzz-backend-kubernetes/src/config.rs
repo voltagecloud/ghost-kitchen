@@ -38,23 +38,23 @@ impl Default for Resources {
 pub const DEFAULT_INACTIVITY_SECONDS: u64 = 7200;
 
 /// Fixed nonzero UID/GID for the agent container (§Pod shape hardening).
-pub const RUN_AS_UID: i64 = 10001;
-pub const RUN_AS_GID: i64 = 10001;
+pub const RUN_AS_UID: i64 = buzz_sdk::isolation::PROVIDER_UID as i64;
+pub const RUN_AS_GID: i64 = buzz_sdk::isolation::PROVIDER_GID as i64;
 
 /// Writable workspace root; also `HOME` and the harness's cwd
 /// (§Working directory).
-pub const WORKSPACE_PATH: &str = "/home/agent";
+pub const WORKSPACE_PATH: &str = buzz_sdk::isolation::WORKSPACE_PATH;
 
 /// Where a Claude subscription runner mounts its account's volume, and the
 /// `CLAUDE_CONFIG_DIR` it runs with. Outside [`WORKSPACE_PATH`], so no
 /// checkpoint or quarantine copy ever includes it.
 /// UID of the tools container when `pod_options.tool_isolation` is on. Distinct
 /// from [`RUN_AS_UID`]; both share `RUN_AS_GID` through the pod `fsGroup`.
-pub const TOOLS_RUN_AS_UID: i64 = 10002;
+pub const TOOLS_RUN_AS_UID: i64 = buzz_sdk::isolation::TOOLS_UID as i64;
 /// Directory (an emptyDir shared by the two containers) holding the bridge socket.
-pub const TOOLS_SOCKET_DIR: &str = "/run/buzz-tools";
+pub const TOOLS_SOCKET_DIR: &str = buzz_sdk::isolation::TOOLS_SOCKET_DIR;
 /// The bridge socket the provider container's connector and shell shim use.
-pub const TOOLS_SOCKET_PATH: &str = "/run/buzz-tools/tools.sock";
+pub const TOOLS_SOCKET_PATH: &str = buzz_sdk::isolation::TOOLS_SOCKET_PATH;
 
 pub const CLAUDE_ACCOUNT_PATH: &str = "/var/lib/buzz/claude-account";
 /// The PVC name prefix of a Claude account volume. The suffix is the
