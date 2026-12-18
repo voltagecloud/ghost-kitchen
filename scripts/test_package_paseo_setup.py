@@ -156,7 +156,8 @@ class PackageTest(unittest.TestCase):
             self.assertFalse(any(name.startswith('buzz-setup/test-') for name in archive.getnames()))
         sidecar = self.fixture.output.with_name(self.fixture.output.name + '.sha256').read_text()
         self.assertEqual(sidecar, f'{hashlib.sha256(self.fixture.output.read_bytes()).hexdigest()}  buzz-setup-linux-aarch64.tar.gz\n')
-        verified = self.fixture.verify('--revision', 'b' * 40, '--platform', 'linux', '--arch', 'arm64', '--require-approved')
+        verified = self.fixture.verify('--revision', 'b' * 40, '--platform', 'linux', '--arch', 'arm64',
+                                       '--require-approved', '--codex-archive', str(self.fixture.archive))
         self.assertEqual(verified.returncode, 0, verified.stderr)
         self.assertIn('helper=rust-v0.174.0 manifest=approved', verified.stdout)
 
@@ -246,6 +247,7 @@ class PackageTest(unittest.TestCase):
             (tarfile.TarInfo('buzz-setup/../escape'), 'unexpected path'),
             (tarfile.TarInfo('other/file'), 'unexpected path'),
             (tarfile.TarInfo('buzz-setup/bin/codex'), 'duplicate path'),
+            (tarfile.TarInfo('buzz-setup/Bin/Codex'), 'duplicate path'),
             (link, 'links are not allowed'),
             (tarfile.TarInfo('buzz-setup/test-fixture.mjs'), 'bundle contains source tests'),
         ]
@@ -254,6 +256,17 @@ class PackageTest(unittest.TestCase):
                 self.fixture.output.write_bytes(good)
                 self.fixture.append(member, ELF_ARM64 + b'shadow')
                 self.assertRefused(self.fixture.verify(), message)
+
+    def test_publish_checks_the_official_archive(self):
+        self.assertEqual(self.fixture.package().returncode, 0)
+        self.assertRefused(self.fixture.verify('--require-approved'), 'requires --codex-archive')
+        release = self.fixture.release()
+        helper = ELF_ARM64 + b'other fixture'
+        release['codexSha256'] = hashlib.sha256(helper).hexdigest()
+        self.fixture.rewrite('bin/codex', helper)
+        self.fixture.rewrite('shared/release.json', json.dumps(release).encode())
+        self.assertRefused(self.fixture.verify('--require-approved', '--codex-archive', str(self.fixture.archive)),
+                           'differs from the approved archive')
 
     def test_helper_tampering_and_wrong_version_are_refused(self):
         original = self.fixture.archive.read_bytes()
@@ -274,6 +287,7 @@ class PackageTest(unittest.TestCase):
         self.fixture.output.write_bytes(good + b'\0')
         self.assertRefused(self.fixture.verify(), 'does not match its .sha256 file')
         cases = [
+            ('paseo-plugin.json', b'{}', 'plugin manifest does not match'),
             ('bin/buzz', cli(ELF_ARM64, TARGET) + b'patch', 'bin/buzz does not match release.json'),
             ('bin/codex', ELF_ARM64 + b'patch', 'bin/codex does not match release.json'),
             ('shared/chatgpt-target.json', json.dumps(OTHER).encode(), 'enrollment target does not match'),

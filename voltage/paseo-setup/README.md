@@ -46,10 +46,10 @@ jobs:
 
 Store the approved manifest as that repository's
 `GHOST_KITCHEN_SETUP_MANIFEST` secret; the repository needs at least one
-commit to hold the release tag. Each platform job builds the CLI with
+commit to hold the release tag. Enable release immutability in its settings. Each platform job builds the CLI with
 `GHOST_KITCHEN_CHATGPT_TARGET` from the manifest, fetches the helper at its
 approved digest, then packages and verifies the bundle. Publishing verifies
-every bundle again and creates the `buzz-cli-<revision>` prerelease. It never
+every bundle again and creates the `buzz-cli-<first-12-hex>` prerelease. It never
 overwrites an existing one. A `proposed` manifest packages review bundles
 whose sign-in works once installed; never distribute them.
 
@@ -58,6 +58,7 @@ Every check also runs offline on any host:
 ```bash
 python3 -I scripts/package-paseo-setup.py target --manifest manifest.json
 python3 -I scripts/package-paseo-setup.py verify --require-approved \
+  --codex-archive codex-aarch64-apple-darwin.tar.gz \
   --manifest manifest.json --archive buzz-setup-macos-arm64.tar.gz \
   --revision <full-sha> --platform darwin --arch arm64
 python3 -I scripts/test_package_paseo_setup.py
@@ -67,5 +68,7 @@ python3 -I scripts/test_package_paseo_setup.py
 against `release.json`, and the plugin target against the manifest. It also
 checks that the CLI was compiled for that target, that both executables match
 the platform, and that the helper version and notices are the approved ones.
+For publication, supply the official helper archive so verification can compare the executable byte for byte.
+Private releases require a pinned install for each update. The plugin does not discover them automatically.
 Developers install with
-`BUZZ_SETUP_REPO=<private-repo> install.sh --tag buzz-cli-<revision> --revision <full-sha>`.
+`BUZZ_SETUP_REPO=<private-repo> install.sh --tag buzz-cli-<first-12-hex> --revision <full-sha>`.

@@ -163,21 +163,21 @@ jobs:
           "$binary" --help
           "$binary" paseo setup --help
       - name: Package and verify
+        shell: /bin/bash {0}
         env:
           SOURCE_SHA: ${{ inputs.revision || github.sha }}
           ASSET: buzz-setup-${{ matrix.asset }}.tar.gz
         run: |
           set -euo pipefail
-          helper=()
+          # macOS Bash 3.2 treats empty arrays as unbound under set -u.
+          package_args=(--manifest dist/manifest.json --binary "target/$TARGET/release/buzz")
           if [ "$MANIFEST_STATUS" != sample ]; then
             archive="$(python3 -I scripts/fetch-codex-login.py --manifest dist/manifest.json \
               --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --output-dir dist/helper)"
-            helper=(--codex-archive "$archive" --codex-notices dist/helper)
+            package_args+=(--codex-archive "$archive" --codex-notices dist/helper)
           fi
-          review=()
-          if [ "$MANIFEST_STATUS" = proposed ]; then review=(--allow-unapproved); fi
-          python3 -I scripts/package-paseo-setup.py package --manifest dist/manifest.json \
-            --binary "target/$TARGET/release/buzz" "${helper[@]}" "${review[@]}" \
+          if [ "$MANIFEST_STATUS" = proposed ]; then package_args+=(--allow-unapproved); fi
+          python3 -I scripts/package-paseo-setup.py package "${package_args[@]}" \
             --revision "$SOURCE_SHA" --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} \
             --output "dist/$ASSET"
           python3 -I scripts/package-paseo-setup.py verify --manifest dist/manifest.json \
@@ -228,7 +228,9 @@ jobs:
           printf '%s\n' "$OPERATOR_MANIFEST" > "$RUNNER_TEMP/manifest.json"
           for bundle in macos-arm64:darwin:arm64 linux-x86_64:linux:x64 linux-aarch64:linux:arm64; do
             IFS=: read -r asset platform arch <<< "$bundle"
-            python3 -I source/scripts/package-paseo-setup.py verify --require-approved \
+            archive="$(python3 -I source/scripts/fetch-codex-login.py --manifest "$RUNNER_TEMP/manifest.json" \
+              --platform "$platform" --arch "$arch" --output-dir "$RUNNER_TEMP/$asset")"
+            python3 -I source/scripts/package-paseo-setup.py verify --require-approved --codex-archive "$archive" \
               --manifest "$RUNNER_TEMP/manifest.json" --archive "dist/buzz-setup-$asset.tar.gz" \
               --revision "$SOURCE_SHA" --platform "$platform" --arch "$arch"
           done
@@ -244,4 +246,4 @@ jobs:
           gh release create "$tag" -R "$GITHUB_REPOSITORY" \
             --title "Ghost Kitchen Setup ${SOURCE_SHA:0:12}" --prerelease --latest=false \
             --notes "Ghost Kitchen Setup built from voltagecloud/ghost-kitchen@$SOURCE_SHA for Apple Silicon macOS and Linux x86_64/aarch64. Each bundle carries its source revision; each has a .sha256 file." \
-            dist/buzz-setup-*.tar.gz dist/buzz-setup-*.tar.gz.sha256
+            dist/buzz-setup-{macos-arm64,linux-x86_64,linux-aarch64}.tar.gz{,.sha256}

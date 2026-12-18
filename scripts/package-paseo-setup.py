@@ -180,7 +180,7 @@ def package(args):
     verify_bundle(args.output, manifest, args.revision, args.platform, args.arch)
 
 
-def verify_bundle(path, manifest, revision=None, platform=None, arch=None, require_approved=False):
+def verify_bundle(path, manifest, revision=None, platform=None, arch=None, require_approved=False, codex_archive=None):
     """Check every binding in a packaged bundle; raise ReleaseError on the first failure."""
     path = pathlib.Path(path)
     sidecar = pathlib.Path(f'{path}.sha256')
@@ -198,8 +198,8 @@ def verify_bundle(path, manifest, revision=None, platform=None, arch=None, requi
             parts = member.name.split('/')
             require(parts[0] == 'buzz-setup' and all(part not in ('', '.', '..') for part in parts),
                     f'unexpected path {member.name}')
-            require(member.name not in seen, f'duplicate path {member.name}')
-            seen.add(member.name)
+            require(member.name.casefold() not in seen, f'duplicate path {member.name}')
+            seen.add(member.name.casefold())
             require(member.isdir() or member.isfile(), f'links are not allowed: {member.name}')
             if member.isfile():
                 files[member.name[len('buzz-setup/'):]] = (member, archive.extractfile(member).read())
@@ -208,6 +208,8 @@ def verify_bundle(path, manifest, revision=None, platform=None, arch=None, requi
         require(name in files, f'bundle is missing {name}')
         return files[name][1]
 
+    require(content('paseo-plugin.json') == (SOURCE / 'paseo-plugin.json').read_bytes(),
+            'plugin manifest does not match the source checkout')
     release = json.loads(content('shared/release.json'))
     require(not any(name.startswith('test-') for name in files), 'bundle contains source tests')
     require(release.get('manifestStatus') == manifest['status'], 'bundle was packaged from a different manifest status')
@@ -231,9 +233,15 @@ def verify_bundle(path, manifest, revision=None, platform=None, arch=None, requi
         require(release.get('codexVersion') == manifest['codex']['version'], 'sign-in helper version is not the approved version')
         require(executable_platform(helper) == bundle_platform, 'sign-in helper does not match the bundle platform')
         helper_entry(manifest, *bundle_platform)
+        if require_approved:
+            require(codex_archive is not None, 'publishing requires --codex-archive')
+        if codex_archive is not None:
+            require(helper == read_helper_archive(codex_archive, manifest, *bundle_platform),
+                    'sign-in helper differs from the approved archive')
         for name, digest in manifest['codex']['notices'].items():
             require(sha256(content(f'CODEX_{name}')) == digest, f'CODEX_{name} does not match the approved digest')
     else:
+        require(not require_approved and codex_archive is None, 'expected a bundled sign-in helper')
         require(release.get('codexVersion') is None, 'release.json names a helper the bundle does not carry')
     return release
 
@@ -259,6 +267,7 @@ def main(argv=None):
     check.add_argument('--revision')
     check.add_argument('--platform', choices=['darwin', 'linux'])
     check.add_argument('--arch', choices=['arm64', 'x64'])
+    check.add_argument('--codex-archive', type=pathlib.Path, help='official helper archive for comparison')
     check.add_argument('--require-approved', action='store_true', help='fail unless the manifest is approved (publishing)')
     args = parser.parse_args(argv)
     try:
@@ -268,7 +277,7 @@ def main(argv=None):
             package(args)
         else:
             release = verify_bundle(args.archive, load_manifest(args.manifest), args.revision,
-                                    args.platform, args.arch, args.require_approved)
+                                    args.platform, args.arch, args.require_approved, args.codex_archive)
             print(f"verified {args.archive.name}: {release['platform']}-{release['arch']} "
                   f"{release['sourceRevision'][:12]} helper={release['codexVersion'] or 'none'} "
                   f"manifest={release['manifestStatus']}")
