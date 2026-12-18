@@ -28,6 +28,10 @@ escalate_all = [
   "scripts/run-tests.sh",
   "scripts/ensure-local-relay-key.sh",
   "scripts/test-ensure-local-relay-key.sh",
+  "scripts/postgres-test-*.sh",
+  "scripts/reconcile-schema-after-pgschema.sql",
+  "scripts/repair-events-pkey.sql",
+  "scripts/start-relay-for-tests.sh",
   "scripts/model-capabilities.json",
   "scripts/normative-corpus.json",
   "test-fixtures/**",
@@ -37,6 +41,8 @@ escalate_all = [
 name = "Rust formatting"
 trigger = ["quick", "extended", "scheduled", "pre-release"]
 argv = ["cargo", "fmt", "--all", "--", "--check"]
+sandbox_template = "ci-rust"
+parallel_sandbox = true
 hours = 1
 jobs_per_shard = 2
 mem_per_shard_gb = 2
@@ -46,6 +52,8 @@ paths = ["crates/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo
 name = "Dependency policy (cargo-deny)"
 trigger = ["quick", "extended", "scheduled", "pre-release"]
 argv = ["cargo-deny", "check"]
+sandbox_template = "ci-rust"
+parallel_sandbox = true
 hours = 1
 jobs_per_shard = 2
 mem_per_shard_gb = 2
@@ -55,6 +63,8 @@ paths = ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "deny.toml"]
 name = "Rust clippy"
 trigger = ["quick", "extended", "scheduled", "pre-release"]
 argv = ["bash", "scripts/ci/clippy.sh", "order-up"]
+sandbox_template = "ci-rust"
+parallel_sandbox = true
 hours = 1
 jobs_per_shard = 6
 mem_per_shard_gb = 8
@@ -75,6 +85,8 @@ paths = [
 name = "Repository helper and file-size checks"
 trigger = ["quick"]
 argv = ["bash", "scripts/ci/repo.sh"]
+sandbox_template = "ci-rust"
+parallel_sandbox = true
 hours = 1
 jobs_per_shard = 2
 mem_per_shard_gb = 2
@@ -96,6 +108,8 @@ paths = [
 name = "PostgreSQL test discovery checks"
 trigger = ["quick"]
 argv = ["bash", "scripts/ci/discovery.sh"]
+sandbox_template = "ci-rust"
+parallel_sandbox = true
 hours = 1
 jobs_per_shard = 2
 mem_per_shard_gb = 2
@@ -109,13 +123,52 @@ paths = [
   "schema/**",
 ]
 
+[stages.build-tests]
+name = "Build Rust test archive"
+trigger = ["verification", "extended", "scheduled", "pre-release"]
+argv = ["bash", "scripts/ci/build-archive.sh", "order-up"]
+sandbox_template = "ci-rust"
+parallel_sandbox = true
+produces_artifact = "nextest-ci"
+hours = 2
+jobs_per_shard = 8
+mem_per_shard_gb = 16
+paths = [
+  "crates/**",
+  "migrations/**",
+  "schema/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".cargo/**",
+  ".config/nextest.toml",
+  "scripts/ensure-local-relay-key.sh",
+  "scripts/test-ensure-local-relay-key.sh",
+  "scripts/postgres-test-*.sh",
+  "scripts/check-postgres-test-discovery.py",
+  "scripts/reconcile-schema-after-pgschema.sql",
+  "scripts/repair-events-pkey.sql",
+  "scripts/start-relay-for-tests.sh",
+  ".env.example",
+  "scripts/run-tests.sh",
+  "scripts/model-capabilities.json",
+  "scripts/normative-corpus.json",
+  "test-fixtures/**",
+  "deny.toml",
+  "Justfile",
+]
+
 [stages.unit]
 name = "Scoped infra-free Rust unit tests"
 trigger = ["verification", "extended", "scheduled", "pre-release"]
-argv = ["bash", "scripts/ci/unit.sh", "order-up"]
-hours = 2
-jobs_per_shard = 6
-mem_per_shard_gb = 8
+argv = ["bash", "scripts/ci/unit.sh", "--archive", "order-up"]
+sandbox_template = "ci-test-runner"
+parallel_sandbox = true
+depends_on = ["build-tests"]
+consumes_artifact = "nextest-ci"
+hours = 1
+jobs_per_shard = 4
+mem_per_shard_gb = 4
 paths = [
   "crates/**",
   "migrations/**",
@@ -136,10 +189,99 @@ paths = [
   "Justfile",
 ]
 
+[stages.postgres-buzz-db]
+name = "PostgreSQL tests (buzz-db)"
+trigger = ["verification", "extended", "scheduled", "pre-release"]
+argv = ["bash", "scripts/ci/postgres.sh", "--archive", "buzz-db"]
+sandbox_template = "ci-test-services"
+parallel_sandbox = true
+depends_on = ["build-tests"]
+consumes_artifact = "nextest-ci"
+hours = 1
+jobs_per_shard = 4
+mem_per_shard_gb = 6
+paths = [
+  "crates/**",
+  "migrations/**",
+  "schema/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".cargo/**",
+  ".config/nextest.toml",
+  "scripts/postgres-test-*.sh",
+  "scripts/check-postgres-test-discovery.py",
+  "scripts/reconcile-schema-after-pgschema.sql",
+  "scripts/repair-events-pkey.sql",
+  "test-fixtures/**",
+]
+
+[stages.postgres-other]
+name = "PostgreSQL tests (other packages)"
+trigger = ["verification", "extended", "scheduled", "pre-release"]
+argv = ["bash", "scripts/ci/postgres.sh", "--archive", "other"]
+sandbox_template = "ci-test-services"
+parallel_sandbox = true
+depends_on = ["build-tests"]
+consumes_artifact = "nextest-ci"
+hours = 1
+jobs_per_shard = 4
+mem_per_shard_gb = 6
+paths = [
+  "crates/**",
+  "migrations/**",
+  "schema/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".cargo/**",
+  ".config/nextest.toml",
+  "scripts/postgres-test-*.sh",
+  "scripts/check-postgres-test-discovery.py",
+  "scripts/reconcile-schema-after-pgschema.sql",
+  "scripts/repair-events-pkey.sql",
+  "test-fixtures/**",
+]
+
+[stages.integration]
+name = "Integration and relay e2e tests"
+trigger = ["verification", "extended", "scheduled", "pre-release"]
+argv = ["bash", "scripts/ci/integration-full.sh", "--archive"]
+sandbox_template = "ci-test-services"
+parallel_sandbox = true
+depends_on = ["build-tests"]
+consumes_artifact = "nextest-ci"
+hours = 1
+jobs_per_shard = 4
+mem_per_shard_gb = 6
+paths = [
+  "crates/**",
+  "migrations/**",
+  "schema/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".cargo/**",
+  ".config/nextest.toml",
+  "scripts/reconcile-schema-after-pgschema.sql",
+  "scripts/repair-events-pkey.sql",
+  "scripts/start-relay-for-tests.sh",
+  ".env.example",
+  "scripts/model-capabilities.json",
+  "scripts/normative-corpus.json",
+  "test-fixtures/**",
+]
+
 [stages.web-check]
 name = "Web lint and typecheck"
 trigger = ["verification"]
-argv = ["sh", "-c", "set -eu; pnpm -C web check && pnpm -C web typecheck"]
+argv = [
+  "sh",
+  "-c",
+  "set -eu; pnpm install --frozen-lockfile --ignore-scripts && pnpm -C web check && pnpm -C web typecheck",
+]
+sandbox_template = "ci-rust"
+parallel_sandbox = true
 hours = 1
 jobs_per_shard = 2
 mem_per_shard_gb = 4
@@ -155,7 +297,13 @@ paths = [
 [stages.admin-web-check]
 name = "Admin web lint check"
 trigger = ["verification"]
-argv = ["pnpm", "-C", "admin-web", "check"]
+argv = [
+  "sh",
+  "-c",
+  "set -eu; pnpm install --frozen-lockfile --ignore-scripts && pnpm -C admin-web check",
+]
+sandbox_template = "ci-rust"
+parallel_sandbox = true
 hours = 1
 jobs_per_shard = 2
 mem_per_shard_gb = 2
@@ -172,6 +320,8 @@ paths = [
 name = "Paseo setup packaging tests"
 trigger = ["verification", "scheduled", "pre-release"]
 argv = ["python3", "-m", "unittest", "scripts/test_package_paseo_setup.py"]
+sandbox_template = "ci-rust"
+parallel_sandbox = true
 hours = 1
 jobs_per_shard = 1
 mem_per_shard_gb = 1
@@ -188,21 +338,46 @@ argv = [
   "sh", "-c",
   "set -eu; python3 voltage/images/image-inputs.py pr >/dev/null && python3 voltage/images/image-inputs.py main >/dev/null",
 ]
+sandbox_template = "ci-rust"
+parallel_sandbox = true
 hours = 1
 jobs_per_shard = 1
 mem_per_shard_gb = 1
 paths = ["voltage/images/**"]
 
 [stages.helm-chart]
-name = "Helm chart packaging verification"
-trigger = ["verification"]
-argv = ["bash", "scripts/test-chart-packaging.sh", "deploy/charts/buzz"]
+name = "Helm chart lint, unittest, and render matrix"
+trigger = ["verification", "extended", "scheduled", "pre-release"]
+argv = ["bash", "scripts/ci/helm-full.sh", "deploy/charts/buzz"]
+sandbox_template = "ci-rust"
+parallel_sandbox = true
 hours = 1
-jobs_per_shard = 1
+jobs_per_shard = 2
 mem_per_shard_gb = 2
 paths = [
   "deploy/charts/buzz/**",
   "scripts/package-chart.sh",
   "scripts/test-chart-packaging.sh",
+  "scripts/ci/helm-full.sh",
   "ct.yaml",
+]
+
+[stages.cache-warm]
+name = "Warm main Rust compiler cache and target seed"
+trigger = ["post-merge-batch", "scheduled"]
+argv = ["bash", "scripts/ci/build-archive.sh", "full"]
+sandbox_template = "ci-rust-warmer"
+parallel_sandbox = true
+hours = 2
+jobs_per_shard = 8
+mem_per_shard_gb = 16
+paths = [
+  "crates/**",
+  "migrations/**",
+  "schema/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".cargo/**",
+  ".config/nextest.toml",
 ]

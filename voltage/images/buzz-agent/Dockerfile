@@ -52,7 +52,7 @@ FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d9
 LABEL maintainer="Voltage <hello@voltage.cloud>"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends bash ca-certificates curl git gh gnupg openssh-client socat tini \
-        build-essential clang cmake pkg-config libssl-dev protobuf-compiler \
+        build-essential clang cmake mold pkg-config libssl-dev protobuf-compiler \
         python3 python3-venv python3-pip python3-tomli-w golang-go postgresql-client sqlite3 \
         jq unzip time procps just awscli ffmpeg bubblewrap \
     && rm -rf /var/lib/apt/lists/* \
@@ -60,7 +60,13 @@ RUN apt-get update \
     && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/agent agent
 COPY --from=development-rust /usr/local/rustup /opt/rustup
 COPY --from=development-rust /usr/local/cargo/bin /usr/local/bin
-ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/home/agent/.cargo CARGO_BUILD_JOBS=2
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/home/agent/.cargo \
+    CARGO_BUILD_JOBS=2 \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 # Release assets are public and pinned by checksum per architecture;
 # credentials enter only at runtime.
 ARG TARGETARCH
@@ -166,6 +172,7 @@ COPY --chmod=0755 voltage/images/buzz-agent/claude-signin.py /usr/local/bin/buzz
 RUN install -d -m 0755 /etc/claude-code
 COPY --chmod=0644 voltage/images/buzz-agent/claude-managed-settings.json /etc/claude-code/managed-settings.json
 COPY --chmod=0755 voltage/images/buzz-agent/cache.py /usr/local/bin/buzz-agent-cache
+COPY --chmod=0755 voltage/images/buzz-agent/seed_cargo.py /usr/local/bin/buzz-seed-cargo
 COPY --chmod=0755 voltage/images/buzz-agent/checkpoint.py /usr/local/bin/buzz-agent-checkpoint
 COPY --chmod=0755 voltage/images/buzz-agent/review.py /usr/local/bin/buzz-agent-review
 COPY --chmod=0755 voltage/images/buzz-agent/heavy.py /usr/local/bin/buzz-heavy
