@@ -1,0 +1,123 @@
+suite: optional cluster bare git mirror
+templates:
+  - templates/git-mirror.yaml
+tests:
+  - it: does not render git mirror resources by default
+    set:
+      relayUrl: wss://buzz.example.com
+      ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+      externalPostgresql.url: postgres://u:p@h:5432/d
+      externalRedis.url: redis://h:6379
+      s3.endpoint: http://minio:9000
+      s3.accessKey: a
+      s3.secretKey: s
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: fails validation when gitMirror.enabled=true without repositories
+    set:
+      relayUrl: wss://buzz.example.com
+      ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+      externalPostgresql.url: postgres://u:p@h:5432/d
+      externalRedis.url: redis://h:6379
+      s3.endpoint: http://minio:9000
+      s3.accessKey: a
+      s3.secretKey: s
+      gitMirror.enabled: true
+      gitMirror.image: ghcr.io/voltagecloud/buzz-agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    asserts:
+      - failedTemplate:
+          errorPattern: "gitMirror.repositories must list at least one owner/repo"
+
+  - it: renders PVC and CronJob with restricted PSA securityContext
+    set:
+      relayUrl: wss://buzz.example.com
+      ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+      externalPostgresql.url: postgres://u:p@h:5432/d
+      externalRedis.url: redis://h:6379
+      s3.endpoint: http://minio:9000
+      s3.accessKey: a
+      s3.secretKey: s
+      gitMirror.enabled: true
+      gitMirror.image: ghcr.io/voltagecloud/buzz-agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      gitMirror.repositories:
+        - voltagecloud/ghost-kitchen
+        - tee8z/order-up
+      gitMirror.authSecretName: mirror-github-token
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: kind
+          value: PersistentVolumeClaim
+        documentIndex: 0
+      - equal:
+          path: spec.accessModes[0]
+          value: ReadWriteMany
+        documentIndex: 0
+      - equal:
+          path: kind
+          value: CronJob
+        documentIndex: 1
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.automountServiceAccountToken
+          value: false
+        documentIndex: 1
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.securityContext.runAsNonRoot
+          value: true
+        documentIndex: 1
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.securityContext.runAsUser
+          value: 10001
+        documentIndex: 1
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+        documentIndex: 1
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: BUZZ_GIT_MIRROR_REPOS
+            value: voltagecloud/ghost-kitchen tee8z/order-up
+        documentIndex: 1
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: GITHUB_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: mirror-github-token
+                key: token
+                optional: false
+        documentIndex: 1
+
+  - it: reuses an existing PVC when persistence.existingClaim is set
+    set:
+      relayUrl: wss://buzz.example.com
+      ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+      externalPostgresql.url: postgres://u:p@h:5432/d
+      externalRedis.url: redis://h:6379
+      s3.endpoint: http://minio:9000
+      s3.accessKey: a
+      s3.secretKey: s
+      gitMirror.enabled: true
+      gitMirror.image: ghcr.io/voltagecloud/buzz-agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      gitMirror.repositories:
+        - voltagecloud/ghost-kitchen
+      gitMirror.persistence.existingClaim: preprovisioned-mirror
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: kind
+          value: CronJob
+        documentIndex: 0
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content:
+            name: git-mirror
+            persistentVolumeClaim:
+              claimName: preprovisioned-mirror
+        documentIndex: 0

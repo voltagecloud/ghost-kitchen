@@ -154,6 +154,7 @@ COPY --chmod=0644 voltage/images/buzz-agent/buzz_env.py /usr/local/bin/buzz_env.
 COPY --chmod=0755 voltage/images/buzz-agent/account.py /usr/local/bin/buzz-agent-account
 COPY --chmod=0755 voltage/images/buzz-agent/job-git.py /usr/local/bin/buzz-job-git
 COPY --chmod=0755 voltage/images/buzz-agent/profile.py /usr/local/bin/buzz-agent-profile
+COPY --chmod=0644 voltage/images/buzz-agent/tool-isolation.py /usr/local/bin/tool_isolation.py
 COPY --chmod=0755 voltage/images/buzz-agent/tool-isolation.py /usr/local/bin/buzz-agent-tool-isolation
 COPY --chmod=0644 voltage/images/buzz-agent/buzz_gemini.py /usr/local/bin/buzz_gemini.py
 RUN install -d -m 0755 /usr/local/lib/buzz-gemini

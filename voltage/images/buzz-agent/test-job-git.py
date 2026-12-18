@@ -193,4 +193,62 @@ with tempfile.TemporaryDirectory() as tmp:
 
     forge.expires = 1
     refused(dispatch, forge, {'action': 'status'})
-    print('PASS: signed draft, open-PR revision, delayed update, tree identity, replay, stale and divergent heads, scope and expiry')
+
+    # Read-only cluster bare git mirror: validates settings, prefetches valid bare
+    # mirror before remote delta fetch, refuses symlinks / traversal, and falls back
+    # cleanly when mirror is absent or stale.
+    for bad_mirror in ('', 'relative/path', '/tmp/../etc', 123):
+        bad_m_dir = root / ('bad-mirror-' + str(abs(hash(str(bad_mirror)))))
+        bad_m_dir.mkdir(exist_ok=True)
+        refused(Local, bad_m_dir, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                branch='order-up/pa-abcd-abcd', token='disposable-fixture', mirror_dir=bad_mirror,
+                identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+
+    mirror_root = root / 'git-mirror'
+    (mirror_root / 'org').mkdir(parents=True)
+    mirror_bare = mirror_root / 'org' / 'project.git'
+    git(root, 'clone', '--bare', str(remote), str(mirror_bare))
+    # Advance remote main by one commit so mirror is behind origin (delta fetch path).
+    advance = root / 'advance'
+    git(root, 'clone', str(remote), str(advance))
+    (advance / 'delta.txt').write_text('delta\n')
+    git(advance, 'add', 'delta.txt')
+    git(advance, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
+        '-c', 'commit.gpgsign=false', 'commit', '-m', 'delta commit')
+    delta_head = git(advance, 'rev-parse', 'HEAD').decode().strip()
+    git(remote, 'fetch', str(advance), 'HEAD:refs/heads/main')
+    assert git(remote, 'rev-parse', 'main').decode().strip() == delta_head
+    assert git(mirror_bare, 'rev-parse', 'main').decode().strip() == original
+
+    mirror_priv = root / 'private-mirror'
+    mirror_priv.mkdir()
+    mirror_forge = Local(mirror_priv, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                         branch='order-up/pa-mirror-mirror', token='disposable-fixture', mirror_dir=str(mirror_root),
+                         identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+    mirror_forge.remote = remote
+    mirror_forge.url = remote.as_uri()
+    assert mirror_forge._mirror_repo() == mirror_bare
+    checked_out = checkout(mirror_forge, root / 'mirror-checkout')
+    assert checked_out == delta_head
+    assert git(mirror_priv, 'rev-parse', 'refs/mirror/main').decode().strip() == original
+
+    # Symlink mirror or missing mirror must be skipped cleanly and fall back to origin.
+    sym_root = root / 'sym-mirror'
+    (sym_root / 'org').mkdir(parents=True)
+    (sym_root / 'org' / 'project.git').symlink_to(mirror_bare)
+    sym_priv = root / 'private-sym'
+    sym_priv.mkdir()
+    sym_forge = Local(sym_priv, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                      branch='order-up/pa-sym-sym', token='disposable-fixture', mirror_dir=str(sym_root),
+                      identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+    sym_forge.remote = remote
+    sym_forge.url = remote.as_uri()
+    assert sym_forge._mirror_repo() is None
+    assert checkout(sym_forge, root / 'sym-checkout') == delta_head
+
+    # Traversal in repo name is rejected by _mirror_repo.
+    sym_forge.mirror_dir = mirror_root
+    sym_forge.repo = 'org/../project'
+    assert sym_forge._mirror_repo() is None
+
+    print('PASS: signed draft, open-PR revision, delayed update, tree identity, replay, stale and divergent heads, scope, mirror, and expiry')

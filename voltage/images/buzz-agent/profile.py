@@ -4,6 +4,7 @@ import argparse
 import base64
 from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ for _dir in ('/usr/local/bin', str(Path(__file__).resolve().parent)):
 import buzz_env
 
 MAX_BYTES = 65536
+PROFILE_MOUNT_DIR = Path('/run/buzz-profile')
 DIRECTORY = buzz_env.WORKSPACE_HOME / '.config/buzz-agent'
 FIELDS = {'version', 'developer', 'owner_pubkey', 'git', 'github', 'via', 'models'}
 # A deny-only Sandbox runs an agent that non-owners can wake: its profile has no
@@ -313,8 +315,96 @@ def depot(profile):
     return organization, value
 
 
+def _load_tool_isolation():
+    try:
+        import tool_isolation
+        return tool_isolation
+    except ImportError:
+        pass
+    for candidate in (Path('/usr/local/bin/buzz-agent-tool-isolation'),
+                      Path(__file__).resolve().with_name('tool-isolation.py')):
+        if candidate.is_file():
+            spec = importlib.util.spec_from_file_location('tool_isolation', candidate)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+    raise Refused('Tool isolation helper unavailable')
+
+
+def apply_tool_isolation(env):
+    """Apply (or restore) Claude Code native tool isolation in-process."""
+    try:
+        _load_tool_isolation().apply(dict(env))
+    except OSError:
+        raise Refused('Tool isolation setup failed') from None
+
+
+def read_profile_file(path_str):
+    """Read a projected developer profile JSON file fail-closed without spawning aws."""
+    require(isinstance(path_str, str) and bool(path_str) and '\0' not in path_str,
+            'Invalid developer profile file path')
+    path = Path(path_str)
+    mount_dir = PROFILE_MOUNT_DIR
+    require(path.is_absolute() and '..' not in path.parts
+            and path.is_relative_to(mount_dir) and path != mount_dir,
+            'Developer profile file must be under the profile mount')
+    current = Path(path.anchor)
+    for part in path.parts[1:-1]:
+        current = current / part
+        try:
+            dir_info = current.lstat()
+        except OSError:
+            raise Refused('Unsafe developer profile directory') from None
+        require(stat.S_ISDIR(dir_info.st_mode), 'Unsafe developer profile directory')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise Refused('Developer profile file is unreadable') from None
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode), 'Developer profile must be a regular file')
+        require(info.st_size <= MAX_BYTES, 'Profile is too large')
+        require((info.st_mode & 0o077) == 0, 'Developer profile permissions are too broad')
+        require(info.st_uid in (0, os.getuid()), 'Developer profile owner is not trusted')
+        with os.fdopen(fd, 'rb') as stream:
+            fd = None
+            raw_bytes = stream.read(MAX_BYTES + 1)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    require(len(raw_bytes) <= MAX_BYTES, 'Profile is too large')
+    try:
+        payload = json.loads(raw_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        raise Refused('Invalid developer profile JSON') from None
+    require(isinstance(payload, dict), 'Invalid developer profile JSON')
+    if 'profile' in payload:
+        require(set(payload) <= {'profile', 'version_id'}, 'Invalid developer profile envelope')
+        profile = payload['profile']
+        version = payload.get('version_id')
+        if version is None:
+            version = os.environ.get('BUZZ_DEVELOPER_PROFILE_VERSION') or 'projected'
+    else:
+        profile = payload
+        version = os.environ.get('BUZZ_DEVELOPER_PROFILE_VERSION') or 'projected'
+    require(isinstance(version, str) and 0 < len(version) <= 256
+            and not any(ord(c) < 32 for c in version), 'Invalid profile version')
+    return profile, version
+
+
 def verified_profile(timeout=60):
     developer = os.environ.get('BUZZ_DEVELOPER_ID', '')
+    profile_file = os.environ.get('BUZZ_DEVELOPER_PROFILE_FILE')
+    if profile_file is not None:
+        step('reading the profile secret')
+        profile, version = read_profile_file(profile_file)
+        step('validating the profile')
+        validate(profile, deny_only())
+        require(profile['developer'] == developer
+                and profile['owner_pubkey'] == os.environ.get('BUZZ_ACP_AGENT_OWNER'),
+                'Developer profile owner does not match the verified launch owner')
+        return profile, version
     arn = os.environ.get('BUZZ_DEVELOPER_PROFILE_ARN', '')
     step('reading the profile secret')
     routed = (os.environ.get('BUZZ_CLAUDE_SUBSCRIPTION_RUNNER') == '1'
@@ -384,6 +474,9 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
     settings = dict(repository=target['repository'], base=target['base'], expires=int(fields[len(expected):]),
                     branch=f'order-up/pa-{short}-{short}', identity=profile['git'], token=profile['github']['token'],
                     allow_open_revision=(allow_open == '1'))
+    mirror_dir = os.environ.get('BUZZ_GIT_MIRROR_DIR')
+    if mirror_dir:
+        settings['mirror_dir'] = mirror_dir
     child = subprocess.Popen(['/usr/bin/python3', '-I', '/usr/local/bin/buzz-job-git', 'serve'],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              cwd='/', env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
@@ -747,6 +840,8 @@ def main():
         worker = ['/usr/local/bin/buzz-agent-cache', '/usr/local/bin/buzz-agent-worker']
         os.execvpe(worker[0], worker, env | worker_events)
     else:
+        step('applying tool isolation')
+        apply_tool_isolation(os.environ)
         arguments = args.arguments[1:] if args.arguments[:1] == ['--'] else args.arguments
         selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
         selector.add_argument('--agent-command')

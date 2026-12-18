@@ -5,8 +5,9 @@
 
 use crate::config::{
     ProviderConfig, CLAUDE_ACCOUNT_CLAIM_PREFIX, CLAUDE_ACCOUNT_LABEL, CLAUDE_ACCOUNT_PATH,
-    RESTART_POLICY, RUN_AS_GID, RUN_AS_UID, TERMINATION_GRACE_SECONDS, TOOLS_RUN_AS_UID,
-    TOOLS_SOCKET_DIR, TOOLS_SOCKET_PATH, WORKSPACE_PATH,
+    GIT_MIRROR_DIR_ENV, GIT_MIRROR_MOUNT_PATH, PROFILE_FILE_ENV, PROFILE_FILE_PATH,
+    PROFILE_MOUNT_PATH, RESTART_POLICY, RUN_AS_GID, RUN_AS_UID, TERMINATION_GRACE_SECONDS,
+    TOOLS_RUN_AS_UID, TOOLS_SOCKET_DIR, TOOLS_SOCKET_PATH, WORKSPACE_PATH,
 };
 use crate::intent::{Fingerprint, IntentTemplate};
 use crate::naming::{
@@ -16,8 +17,8 @@ use k8s_openapi::api::core::v1::{
     Capabilities, ConfigMapProjection, Container, DownwardAPIProjection, DownwardAPIVolumeFile,
     EmptyDirVolumeSource, EnvFromSource, EnvVar, KeyToPath, ObjectFieldSelector,
     PersistentVolumeClaimVolumeSource, Pod, PodSecurityContext, PodSpec, ProjectedVolumeSource,
-    ResourceRequirements, SeccompProfile, Secret, SecretEnvSource, SecurityContext,
-    ServiceAccountTokenProjection, Volume, VolumeMount, VolumeProjection,
+    ResourceRequirements, SeccompProfile, Secret, SecretEnvSource, SecretVolumeSource,
+    SecurityContext, ServiceAccountTokenProjection, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -38,6 +39,10 @@ pub const SUBAGENT_TOKEN_SECONDS: i64 = 600;
 const SUBAGENT_TOKEN_VOLUME: &str = "subagent-token";
 /// Volume name of a Claude subscription runner's account directory.
 const CLAUDE_ACCOUNT_VOLUME: &str = "claude-account";
+/// Volume name for a projected developer profile Secret (provider-only).
+const PROFILE_SECRET_VOLUME: &str = "buzz-profile";
+/// Volume name for a read-only cluster bare Git mirror PVC (provider-only).
+const GIT_MIRROR_VOLUME: &str = "buzz-git-mirror";
 
 /// Container, volume and mount names for tool isolation.
 const TOOLS_CONTAINER_NAME: &str = "tools";
@@ -329,6 +334,22 @@ pub fn build_pod(
                     ..Default::default()
                 });
             }
+            if cfg.pod_options.profile_secret_name.is_some() {
+                mounts.push(VolumeMount {
+                    name: PROFILE_SECRET_VOLUME.to_string(),
+                    mount_path: PROFILE_MOUNT_PATH.to_string(),
+                    read_only: Some(true),
+                    ..Default::default()
+                });
+            }
+            if cfg.pod_options.git_mirror_claim.is_some() {
+                mounts.push(VolumeMount {
+                    name: GIT_MIRROR_VOLUME.to_string(),
+                    mount_path: GIT_MIRROR_MOUNT_PATH.to_string(),
+                    read_only: Some(true),
+                    ..Default::default()
+                });
+            }
             if cfg.pod_options.tool_isolation {
                 mounts.push(VolumeMount {
                     name: TOOLS_SOCKET_VOLUME.to_string(),
@@ -383,6 +404,20 @@ pub fn build_pod(
                     });
                 }
                 env.extend(provider_home_env(cfg.claude_account.is_some()));
+            }
+            if cfg.pod_options.profile_secret_name.is_some() {
+                env.push(EnvVar {
+                    name: PROFILE_FILE_ENV.into(),
+                    value: Some(PROFILE_FILE_PATH.into()),
+                    ..Default::default()
+                });
+            }
+            if cfg.pod_options.git_mirror_claim.is_some() {
+                env.push(EnvVar {
+                    name: GIT_MIRROR_DIR_ENV.into(),
+                    value: Some(GIT_MIRROR_MOUNT_PATH.into()),
+                    ..Default::default()
+                });
             }
             (!env.is_empty()).then_some(env)
         },
@@ -487,6 +522,28 @@ pub fn build_pod(
                         persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
                             claim_name: format!("{CLAUDE_ACCOUNT_CLAIM_PREFIX}{key}"),
                             read_only: Some(false),
+                        }),
+                        ..Default::default()
+                    });
+                }
+                if let Some(secret_name) = &cfg.pod_options.profile_secret_name {
+                    volumes.push(Volume {
+                        name: PROFILE_SECRET_VOLUME.to_string(),
+                        secret: Some(SecretVolumeSource {
+                            secret_name: Some(secret_name.clone()),
+                            default_mode: Some(0o400),
+                            optional: Some(false),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    });
+                }
+                if let Some(claim_name) = &cfg.pod_options.git_mirror_claim {
+                    volumes.push(Volume {
+                        name: GIT_MIRROR_VOLUME.to_string(),
+                        persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                            claim_name: claim_name.clone(),
+                            read_only: Some(true),
                         }),
                         ..Default::default()
                     });
@@ -804,6 +861,8 @@ mod tests {
             serde_json::json!({"active_deadline_seconds": 28800}),
             serde_json::json!({"enable_subagents": true}),
             serde_json::json!({"priority_class_name": "agent-session"}),
+            serde_json::json!({"profile_secret_name": "alice-profile"}),
+            serde_json::json!({"git_mirror_claim": "buzz-git-mirror"}),
         ] {
             let mut changed = cfg.clone();
             changed.pod_options = serde_json::from_value(value).unwrap();
@@ -1351,5 +1410,80 @@ mod tests {
             }
             assert!(!tools_mounts.contains(&CLAUDE_ACCOUNT_PATH));
         }
+    }
+
+    #[test]
+    fn profile_secret_and_git_mirror_mount_exclusively_on_agent_never_tools() {
+        let pod = isolated_pod(serde_json::json!({
+            "pod_options": {
+                "tool_isolation": true,
+                "profile_secret_name": "alice-profile-v1",
+                "git_mirror_claim": "buzz-git-mirror",
+            },
+        }));
+        let spec = spec(&pod);
+
+        // Secret volume uses defaultMode 0o400 and is non-optional.
+        let profile_vol = spec
+            .volumes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|v| v.name == PROFILE_SECRET_VOLUME)
+            .expect("profile secret volume");
+        let secret_src = profile_vol.secret.as_ref().expect("secret volume source");
+        assert_eq!(secret_src.secret_name.as_deref(), Some("alice-profile-v1"));
+        assert_eq!(secret_src.default_mode, Some(0o400));
+        assert_eq!(secret_src.optional, Some(false));
+
+        // Git mirror PVC volume is read-only.
+        let mirror_vol = spec
+            .volumes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|v| v.name == GIT_MIRROR_VOLUME)
+            .expect("git mirror volume");
+        let pvc_src = mirror_vol
+            .persistent_volume_claim
+            .as_ref()
+            .expect("pvc volume source");
+        assert_eq!(pvc_src.claim_name, "buzz-git-mirror");
+        assert_eq!(pvc_src.read_only, Some(true));
+
+        // Agent container mounts both read-only and receives both env vars.
+        let agent = container(&pod, CONTAINER_NAME);
+        let agent_mounts = agent.volume_mounts.as_ref().unwrap();
+        assert!(agent_mounts.iter().any(|m| {
+            m.name == PROFILE_SECRET_VOLUME
+                && m.mount_path == PROFILE_MOUNT_PATH
+                && m.read_only == Some(true)
+        }));
+        assert!(agent_mounts.iter().any(|m| {
+            m.name == GIT_MIRROR_VOLUME
+                && m.mount_path == GIT_MIRROR_MOUNT_PATH
+                && m.read_only == Some(true)
+        }));
+        let agent_env = agent.env.as_ref().unwrap();
+        assert!(agent_env
+            .iter()
+            .any(|v| v.name == PROFILE_FILE_ENV && v.value.as_deref() == Some(PROFILE_FILE_PATH)));
+        assert!(agent_env.iter().any(|v| {
+            v.name == GIT_MIRROR_DIR_ENV && v.value.as_deref() == Some(GIT_MIRROR_MOUNT_PATH)
+        }));
+
+        // Tools container NEVER receives either volume mount or env var.
+        let tools = container(&pod, TOOLS_CONTAINER_NAME);
+        let tools_mounts = tools.volume_mounts.as_ref().unwrap();
+        assert!(tools_mounts
+            .iter()
+            .all(|m| m.name != PROFILE_SECRET_VOLUME && m.name != GIT_MIRROR_VOLUME));
+        assert!(tools_mounts
+            .iter()
+            .all(|m| m.mount_path != PROFILE_MOUNT_PATH && m.mount_path != GIT_MIRROR_MOUNT_PATH));
+        let tools_env = tools.env.as_ref().unwrap();
+        assert!(tools_env
+            .iter()
+            .all(|v| v.name != PROFILE_FILE_ENV && v.name != GIT_MIRROR_DIR_ENV));
     }
 }
