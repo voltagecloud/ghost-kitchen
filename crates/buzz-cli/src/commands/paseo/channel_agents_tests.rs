@@ -307,6 +307,7 @@ struct Relay {
     refuse_remove: bool,
     refuse_add: Option<String>,
     lost_ack: Option<String>,
+    lost_ack_requests: usize,
     /// Answer membership writes as an already-stored event, without applying them.
     duplicate: bool,
     reads: usize,
@@ -396,6 +397,7 @@ async fn publish(
                     .into_response();
             }
             if state.lost_ack.as_ref() == Some(&key) {
+                state.lost_ack_requests += 1;
                 let lost = futures_util::stream::once(async {
                     Err::<Vec<u8>, _>(std::io::Error::other("lost response body"))
                 });
@@ -1757,6 +1759,7 @@ async fn joining_separates_relay_refusal_from_success_and_unknown_delivery() {
     }
     let input = json!({"changes":agents.map(|agent|json!({"channel_id":team,"agent":agent,"state":"private"}))});
     let report = join_private(&f.client, &input.to_string()).await.unwrap();
+    assert_eq!(f.relay.lock().unwrap().lost_ack_requests, 1);
     assert_eq!(
         report,
         json!({"confirmed":1,"retry":[agents[1]],"unconfirmed":[agents[2]]})

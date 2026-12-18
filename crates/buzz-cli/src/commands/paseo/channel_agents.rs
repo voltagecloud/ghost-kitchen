@@ -1214,7 +1214,9 @@ async fn join_private(client: &BuzzClient, input: &str) -> Result<Value, CliErro
         )
         .map_err(|error| CliError::Other(error.to_string()))?;
         let event = client.sign_event(super::super::unique_write(builder)?)?;
-        let rejected = match client.submit_event(event).await {
+        // Send once. A second connection failure could hide a lost response
+        // to an already committed add and make it appear safe to replay.
+        let rejected = match client.post_json_once_authed("/events", &json!(event)).await {
             Ok(raw) => explicitly_rejected(&raw),
             Err(CliError::Relay {
                 status: 400 | 401 | 403 | 404 | 422 | 429,
