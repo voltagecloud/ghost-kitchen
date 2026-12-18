@@ -1300,3 +1300,45 @@ async fn linked_read_rechecks_expiry_revocation_and_renewal() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn linked_read_follows_removal_bot_owner_and_promotion() {
+    let f = &Fixture::new(all()).await;
+    let channel = f.workspace().await;
+    let owner = f.owner.public_key();
+    let gateway = f.gateway.public_key();
+    let check = || {
+        f.db.authorize_linked_read(f.community, owner, gateway, channel)
+    };
+    let removed = move |key: PublicKey, gone: bool| async move {
+        sqlx::query(
+            "UPDATE channel_members SET removed_at = CASE WHEN $4 THEN now() END
+             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+        )
+        .bind(f.community.as_uuid())
+        .bind(channel)
+        .bind(key.to_bytes().as_slice())
+        .bind(gone)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    };
+    check().await.unwrap();
+    // Leaving the channel refuses the next read; rejoining allows it again.
+    for key in [owner, gateway] {
+        removed(key, true).await;
+        refused(check().await, "unavailable");
+        removed(key, false).await;
+        check().await.unwrap();
+    }
+    // An owner whose seat is a bot role reads nothing through a gateway.
+    f.set_role(channel, owner, "bot").await;
+    refused(check().await, "unavailable");
+    // Any posting human role allows the read, including a promoted gateway.
+    for (owner_role, gateway_role) in [("member", "member"), ("admin", "admin"), ("owner", "bot")] {
+        f.set_role(channel, owner, owner_role).await;
+        f.set_role(channel, gateway, gateway_role).await;
+        check().await.unwrap();
+    }
+}

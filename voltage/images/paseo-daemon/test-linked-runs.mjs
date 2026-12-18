@@ -318,3 +318,15 @@ for (const field of ["childId", "runId", "handoffId"]) {
     assert.equal(f.calls.length, 1);
   });
 }
+
+for (const field of ["childId", "runId", "handoffId"]) {
+  test("a duplicate " + field + " within one thread fails closed", async () => {
+    const f = fixture();
+    const twin = { ...f.link, childId: "twin", handoffId: "e".repeat(64),
+      runId: "33333333-3333-4333-8333-333333333333" };
+    twin[field] = f.link[field];
+    f.grant.links.push(twin);
+    assert.equal(await f.read(input), null);
+    assert.equal(f.calls.length, 0);
+  });
+}
