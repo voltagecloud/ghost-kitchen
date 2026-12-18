@@ -4,6 +4,101 @@ Use `ghost-kitchen` as the Order Up target ID and `voltagecloud/ghost-kitchen`
 as the GitHub repository. The [registry example](../deploy/order-up/projects.example.toml)
 identifies the project. The [stage manifest](../.order-up.toml) defines the checks.
 
+## Direct Ghost Kitchen and Order Up job flow
+
+Order Up can launch and stop isolated Ghost Kitchen Sandboxes directly through
+`buzz-sandbox-reaper serve` and receive job telemetry over direct HTTP.
+This path removes `<!-- order-up-bind -->`, `Op::JobBind`, `job-bind-*` Secrets,
+mention-launch, and the in-cluster `buzz-job-receiver` sidecar.
+When `BUZZ_JOB_EVENT_INGEST_URL` is unset, `buzz-acp` falls back to signed
+[NIP-JE](nips/NIP-JE.md) delivery over the Nostr relay.
+
+```mermaid
+flowchart LR
+    OU["Order Up controller"]
+    REAPER["buzz-sandbox-reaper serve"]
+    INGEST["Order Up POST /api/v1/job-events"]
+    RELAY["Nostr relay (NIP-JE fallback)"]
+
+    subgraph POD["Kubernetes Sandbox Pod (fsGroup 10001, OnRootMismatch)"]
+        AGENT["agent container (UID 10001, HOME=/home/agent-provider) - buzz-acp, profile.py, job-git.py"]
+        TOOLS["tools native sidecar (UID 10002, HOME=/home/agent) - buzz-tools-bridge, build shells"]
+        WS["/home/agent (shared emptyDir, umask 002)"]
+        SOCK["/run/buzz-tools/tools.sock (1Mi Memory)"]
+        OBS["/run/buzz-observations (RW) / /run/buzz-tools-observations (RO)"]
+        PRIV["agent-only: /run/buzz-job (4Mi Memory), /run/buzz-profile (0400), /run/buzz-job-ingest/token (0400), /var/lib/buzz-git-mirror (RO)"]
+    end
+
+    OU -->|"POST /v1/jobs/start and /v1/jobs/stop (Bearer token)"| REAPER
+    REAPER -->|"Creates Sandbox + buzz-job-ingest Secret"| POD
+    AGENT <-->|"RO socket mount"| SOCK
+    TOOLS <-->|"RW socket mount"| SOCK
+    AGENT <--> WS
+    TOOLS <--> WS
+    TOOLS -->|"submit.sock (512B frame)"| OBS
+    OBS --> AGENT
+    PRIV --> AGENT
+    AGENT -->|"Direct HTTP batch POST (Bearer /run/buzz-job-ingest/token)"| INGEST
+    AGENT -.->|"When BUZZ_JOB_EVENT_INGEST_URL is unset"| RELAY
+```
+
+### Direct control API and telemetry
+
+- Configure `buzz-sandbox-reaper serve` with `--jobs-listen` (`BUZZ_SANDBOX_JOBS_LISTEN`)
+  and `--jobs-token-file` (`BUZZ_SANDBOX_JOBS_TOKEN_FILE`).
+- Startup fails closed if the token file is missing, empty, or broader than mode
+  `0400`, `0440`, or `0600`.
+- Every request authenticates with a Bearer token checked by constant-time SHA-256
+  digest and length comparison.
+- `POST /v1/jobs/start` enforces `tool_isolation: true` and `enable_subagents: false`,
+  strips untrusted `BUZZ_JOB_EVENT_*` and reserved keys from caller `env`, and starts
+  the Sandbox in one atomic call.
+- When `job_events.ingest_url` and `job_events.ingest_token` are provided, the
+  provider creates an immutable, Sandbox-owned Secret (`buzz-job-ingest-<generation>`)
+  and mounts it mode `0400` at `/run/buzz-job-ingest/token` on `agent` only.
+- `POST /v1/jobs/stop` stops a Sandbox by `sandbox_name` or `(channel_id, thread_root)`
+  scoped to `developer`.
+- `buzz-acp` posts batched JSON observations to `BUZZ_JOB_EVENT_INGEST_URL` (Order Up
+  `POST /api/v1/job-events`) with exponential backoff and shutdown drain.
+- New pull requests from `job-git.py` remain drafts (`draft=True`). When
+  `BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION=1` is set by the controller, `job-git.py` can
+  also update an existing open PR that matches the assigned branch, base, repository,
+  and bot account.
+
+### UID 10001 vs UID 10002 isolation invariants
+
+All UID, GID, mount, and socket constants come from `buzz_sdk::isolation`
+(`crates/buzz-sdk/src/isolation.rs`).
+
+| Resource or setting | `agent` container (UID `10001`) | `tools` container (UID `10002`) |
+| --- | --- | --- |
+| Identity and `HOME` | UID `10001`, GID `10001`, `HOME=/home/agent-provider`, `umask 002` for shared writes | UID `10002`, GID `10002`, supplemental `fsGroup` `10001` (`OnRootMismatch`), `HOME=/home/agent` |
+| Shared workspace (`/home/agent`) | Read-write `emptyDir` | Read-write `emptyDir` |
+| Provider home & credentials (`/home/agent-provider`) | Read-write `2Gi` `emptyDir`; `buzz_env.py` writes `0700`/`0600` files under `.config/buzz-agent` | Not mounted |
+| Shadowed login dirs (`/home/agent/.{codex,claude,gemini}`) | Read-write `64Mi` `emptyDir` per directory | Not mounted (sees only shared workspace) |
+| Tools bridge socket (`/run/buzz-tools`) | Read-only `1Mi` Memory `emptyDir` | Read-write `1Mi` Memory `emptyDir` (`tools.sock`, mode `0660`) |
+| Job journal (`/run/buzz-job`) | Read-write `4Mi` Memory `emptyDir`; `buzz-acp` auto-creates `0700` `private/` | Not mounted |
+| Job observations (`submit.sock`) | Read-write `1Mi` Memory `emptyDir` at `/run/buzz-observations` | Read-only at `/run/buzz-tools-observations` (native sidecar) |
+| Projected profile Secret (`/run/buzz-profile/profile.json`) | Read-only mode `0400` Secret (`pod_options.profile_secret_name`, zero `aws` CLI fork) | Not mounted |
+| Direct ingest token (`/run/buzz-job-ingest/token`) | Read-only mode `0400` owner-referenced Secret (`BUZZ_JOB_EVENT_INGEST_TOKEN_FILE`) | Not mounted |
+| Cluster bare Git mirror (`/var/lib/buzz-git-mirror`) | Read-only PVC (`pod_options.git_mirror_claim`, `BUZZ_GIT_MIRROR_DIR`) | Not mounted |
+| Launch Secret (`envFrom`) | Mounted | Not mounted; explicit non-secret `env` only |
+
+### Fast-boot and local restricted-PSA validation
+
+- **Projected profile Secret:** Set `pod_options.profile_secret_name` so `profile.py`
+  reads `/run/buzz-profile/profile.json` directly without spawning the AWS CLI.
+- **Consolidated boot:** On profile-backed Sandboxes, `profile.py` applies
+  `tool-isolation.py` in-process instead of starting a second Python interpreter.
+- **Cluster bare Git mirror and warm pool:** Enable `.Values.gitMirror` (PVC + sync
+  `CronJob`) and `.Values.warmPool` (`SandboxTemplate` + `SandboxWarmPool`) in the
+  [Helm chart](../deploy/charts/buzz/values.yaml), and pass `pod_options.git_mirror_claim`
+  to prefetch deltas before GitHub fetch.
+- **Local end-to-end validation:** Run `bash deploy/local/k3d-e2e/run.sh` to validate
+  restricted Pod Security Admission (`pod-security.kubernetes.io/enforce=restricted`),
+  `fsGroup` `02700` grant storage, and UID `10001`/`10002` isolation on a disposable
+  `k3d` cluster. See [deploy/local/k3d-e2e/README.md](../deploy/local/k3d-e2e/README.md).
+
 ## Agent handoff
 
 > Work from a new clone of `voltagecloud/ghost-kitchen` on `main`. Use Order Up

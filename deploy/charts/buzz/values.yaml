@@ -487,5 +487,68 @@ serviceMonitor:
   scrapeTimeout: 10s
   labels: {}
 
+# ── Warm Sandbox Pool (Agent Sandbox extensions) ─────────────────────────────
+# Optional pre-warmed SandboxTemplate + SandboxWarmPool
+# (extensions.agents.x-k8s.io/v1alpha1) for fast Sandbox claims. Disabled by
+# default.
+warmPool:
+  enabled: false
+  replicas: 1
+  templateName: ""               # empty → <fullname>-sandbox
+  poolName: ""                   # empty → <fullname>-warm-pool
+  image: ""                      # required when enabled (digest-pinned buzz-agent image)
+  imagePullPolicy: IfNotPresent
+  serviceAccountName: ""
+  priorityClassName: ""
+  toolIsolation: true
+  workspaceSizeLimit: 10Gi
+  gitMirrorClaim: ""             # optional read-only PVC mounted exclusively on agent (UID 10001)
+  nodeSelector: {}
+  tolerations: []
+  podAnnotations: {}
+  podLabels: {}
+  resources:
+    requests:
+      cpu: "1"
+      memory: "2Gi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+
+# ── Cluster bare Git mirror ──────────────────────────────────────────────────
+# Optional read-only cluster PVC + CronJob syncing bare Git mirrors for fast
+# delta checkouts in agent pods (mounted read-only ONLY on agent, never tools).
+gitMirror:
+  enabled: false
+  schedule: "*/5 * * * *"
+  image: ""                      # required when enabled (git-capable image)
+  imagePullPolicy: IfNotPresent
+  repositories: []               # list of "owner/repo" strings to mirror from GitHub
+  authSecretName: ""             # optional Secret holding a GitHub token for private repos
+  authSecretKey: "token"
+  mountPath: /var/lib/buzz-git-mirror
+  activeDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  serviceAccountName: ""
+  nodeSelector: {}
+  tolerations: []
+  podAnnotations:
+    sidecar.istio.io/inject: "false"
+  podLabels: {}
+  persistence:
+    existingClaim: ""
+    storageClass: ""
+    accessMode: ReadWriteMany
+    size: 20Gi
+    annotations: {}
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "512Mi"
+    limits:
+      cpu: "1"
+      memory: "2Gi"
+
 # ── Free-form extra manifests ────────────────────────────────────────────────
 extraManifests: []

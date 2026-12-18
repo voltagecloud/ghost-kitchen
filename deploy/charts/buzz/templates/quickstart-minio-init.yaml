@@ -36,11 +36,32 @@ spec:
         {{- include "buzz.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: minio-init
     spec:
+      automountServiceAccountToken: false
       restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: mc
           image: {{ .Values.minio.mcImage | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
           env:
+            - name: MC_CONFIG_DIR
+              value: /tmp/.mc
             - name: S3_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
@@ -61,4 +82,10 @@ spec:
               mc mb --ignore-existing local/{{ .Values.s3.bucket }}
               mc anonymous set none local/{{ .Values.s3.bucket }}
               echo "bucket {{ .Values.s3.bucket }} ready"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
 {{- end -}}

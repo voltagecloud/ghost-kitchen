@@ -1,58 +1,177 @@
-//! Storage for a manager-authorized job. The manager pins a provisioned
-//! claim, never a caller-supplied PVC name, directory or command.
+//! Storage for a manager-authorized job. The manager pins a deterministic
+//! binding hash, and the Pod backs `/run/buzz-job` with a provider-only
+//! in-memory `emptyDir` (never mounted in `tools`, never a caller-supplied PVC).
 use std::collections::BTreeMap;
 
 use buzz_sdk::job_events::{ScopeGrant, ScopeIds, MAX_GRANT_LIFETIME_SECS};
 use k8s_openapi::api::core::v1::{
-    Container, EmptyDirVolumeSource, PersistentVolumeClaim, PersistentVolumeClaimVolumeSource,
-    PodSpec, Volume, VolumeMount,
+    Container, EmptyDirVolumeSource, KeyToPath, PodSpec, Secret, SecretVolumeSource, Volume,
+    VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use kube::Api;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
+use kube::ResourceExt;
 use nostr::Timestamp;
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
-use crate::{config::ProviderConfig, provider::Target, sandbox::Options};
+use crate::{
+    config::ProviderConfig,
+    lifecycle::SANDBOX_BINDING_VERSION,
+    naming::{self, AgentIdentity},
+    provider::Target,
+    sandbox::Options,
+    wire::{ErrorCode, ProviderError},
+};
 
 pub(crate) const PIN: &str = "BUZZ_JOB_EVENT_JOURNAL";
 pub(crate) const ISOLATED: &str = "BUZZ_JOB_EVENT_ISOLATED";
+pub(crate) const INGEST_URL: &str = "BUZZ_JOB_EVENT_INGEST_URL";
+pub(crate) const INGEST_TOKEN_FILE: &str = "BUZZ_JOB_EVENT_INGEST_TOKEN_FILE";
+pub(crate) const INGEST_TOKEN: &str = "BUZZ_JOB_EVENT_INGEST_TOKEN";
+/// Manager-only secret material for creating the per-Sandbox `0400` ingest
+/// token Secret; always stripped in `Target::confine` before `envFrom`.
+pub(crate) const INGEST_TOKEN_DATA: &str = "BUZZ_JOB_EVENT_INGEST_TOKEN_DATA";
 const REPORTS: &str = "job-observations";
+const INGEST_VOLUME: &str = "job-ingest-token";
 const ISOLATED_SUFFIX: &str = ":isolated-v1";
-const SOCKET: &str = "/run/buzz-job/private/events.sock";
+const HTTP_INGEST_SUFFIX: &str = ":http-ingest-v1";
+const INTENT_V2_PREFIX: &str = "job-journal-v2:";
+const INTENT_V1_PREFIX: &str = "job-journal-v1:";
+const SOCKET: &str = buzz_sdk::isolation::JOB_JOURNAL_SOCKET;
 const VOLUME: &str = "job-journal";
+const JOURNAL_SIZE_LIMIT: &str = "4Mi";
+const MAX_INGEST_URL_BYTES: usize = 2048;
+const MAX_INGEST_TOKEN_BYTES: usize = 4096;
 const REFUSED: &str = "managed job journal does not match this launch";
 
-// The journal is seeded once by the provisioner. Outbox::open would treat a
-// lost file as a new attempt, so even the first start requires a real file.
-// No shell interpolation of launch data. Only fixed-length digests and a
-// canonical UID reach the positional arguments.
-const CHECK: &str = r#"
-cd /run/buzz-job
-test "$(stat -c %u:%g:%a private)" = 10001:10001:700
-test -d private && test ! -L private || exit 1
-test -f ".claim-$1" && test ! -L ".claim-$1" || exit 1
-file="private/$2.json"
-test -f "$file" && test ! -L "$file" && test -s "$file" || exit 1
-test "$(stat -c %u:%g:%h "$file")" = 10001:10001:1
-"#;
+pub(crate) fn is_valid_ingest_url(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > MAX_INGEST_URL_BYTES
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || raw.contains('#')
+    {
+        return false;
+    }
+    let Some(rest) = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty() || !(tail.is_empty() || tail.starts_with(':')) {
+            return false;
+        }
+        ipv6
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    !host.is_empty()
+}
 
 pub(crate) struct Journal {
-    claim: String,
-    uid: Uuid,
-    file: String,
+    pin: String,
     isolated: bool,
+    ingest_token: Option<String>,
 }
 
 impl Journal {
-    pub(crate) async fn resolve(
+    pub(crate) fn ingest_secret_name(generation: &str) -> String {
+        format!("buzz-job-ingest-{generation}")
+    }
+
+    pub(crate) fn ingest_token(&self) -> Option<&str> {
+        self.ingest_token.as_deref()
+    }
+
+    pub(crate) fn build_ingest_secret(
+        identity: &AgentIdentity,
+        namespace: &str,
+        generation: &str,
+        sandbox_name: &str,
+        sandbox_uid: &str,
+        token: &str,
+    ) -> Secret {
+        let mut labels = identity.labels();
+        labels.insert(
+            naming::LABEL_BINDING_VERSION.into(),
+            SANDBOX_BINDING_VERSION.into(),
+        );
+        Secret {
+            metadata: ObjectMeta {
+                name: Some(Self::ingest_secret_name(generation)),
+                namespace: Some(namespace.to_owned()),
+                labels: Some(labels),
+                annotations: Some(BTreeMap::from([(
+                    naming::ANNOTATION_PUBKEY_FULL.into(),
+                    identity.pubkey_hex().to_owned(),
+                )])),
+                owner_references: Some(vec![OwnerReference {
+                    api_version: "agents.x-k8s.io/v1beta1".into(),
+                    kind: "Sandbox".into(),
+                    name: sandbox_name.to_owned(),
+                    uid: sandbox_uid.to_owned(),
+                    controller: Some(true),
+                    block_owner_deletion: Some(false),
+                }]),
+                ..Default::default()
+            },
+            string_data: Some(BTreeMap::from([(
+                buzz_sdk::isolation::JOB_INGEST_TOKEN_KEY.into(),
+                token.to_owned(),
+            )])),
+            immutable: Some(true),
+            type_: Some("Opaque".into()),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn check_ingest_secret(
+        secret: &Secret,
+        identity: &AgentIdentity,
+        sandbox_uid: &str,
+        token: &str,
+    ) -> Result<(), ProviderError> {
+        let owner_ok = secret
+            .owner_references()
+            .iter()
+            .any(|owner| owner.uid == sandbox_uid && owner.kind == "Sandbox");
+        let pubkey_ok = secret
+            .annotations()
+            .get(naming::ANNOTATION_PUBKEY_FULL)
+            .map(String::as_str)
+            == Some(identity.pubkey_hex());
+        let token_ok = secret
+            .data
+            .as_ref()
+            .and_then(|data| data.get(buzz_sdk::isolation::JOB_INGEST_TOKEN_KEY))
+            .map(|value| value.0.as_slice())
+            == Some(token.as_bytes());
+        if secret.immutable != Some(true) || !owner_ok || !pubkey_ok || !token_ok {
+            return Err(ProviderError::refused(
+                ErrorCode::CredentialsMismatch,
+                "Sandbox ingest credentials belong to a different Sandbox or token",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve(
         target: &Target,
         cfg: &ProviderConfig,
         scope: &Options,
         env: &BTreeMap<String, String>,
     ) -> Result<Option<Self>, &'static str> {
         let Target::Managed {
-            client,
             agent,
             owner,
             env: trusted,
@@ -68,7 +187,12 @@ impl Journal {
             _ => return Err(REFUSED),
         };
         let Some(pin) = trusted.get(PIN) else {
-            if trusted.get("BUZZ_JOB_EVENT_SOCKET").map(String::as_str) == Some(SOCKET) {
+            if trusted.get("BUZZ_JOB_EVENT_SOCKET").map(String::as_str) == Some(SOCKET)
+                || trusted.contains_key(INGEST_URL)
+                || trusted.contains_key(INGEST_TOKEN_FILE)
+                || trusted.contains_key(INGEST_TOKEN_DATA)
+                || trusted.contains_key(INGEST_TOKEN)
+            {
                 return Err(REFUSED);
             }
             return Ok(None);
@@ -88,31 +212,65 @@ impl Journal {
                 .get("BUZZ_DEVELOPER_ID")
                 .is_none_or(|id| id.trim().is_empty())
             || env.contains_key("BUZZ_DENY_ONLY")
+            || env.contains_key(INGEST_TOKEN)
             || env.get("BUZZ_JOB_EVENT_SOCKET").map(String::as_str) != Some(SOCKET)
         {
             return Err(REFUSED);
         }
 
         let get = |key: &str| env.get(key).ok_or(REFUSED);
-        let tag: Vec<String> =
-            serde_json::from_str(get("BUZZ_JOB_EVENT_GRANT")?).map_err(|_| REFUSED)?;
         let ids: ScopeIds =
             serde_json::from_str(get("BUZZ_JOB_EVENT_SCOPE")?).map_err(|_| REFUSED)?;
-        let grant = ScopeGrant::from_tag(&tag, agent).map_err(|_| REFUSED)?;
-        let now = Timestamp::now().as_secs();
-        grant.check_live(now).map_err(|_| REFUSED)?;
-        if grant.expires_at - now > MAX_GRANT_LIFETIME_SECS
-            || grant.owner == *owner
-            || grant.owner.to_hex() != *get("BUZZ_JOB_EVENT_OWNER")?
-            || grant.projects.len() != 1
-            || grant.ids_for(&ids.project).as_ref() != Some(&ids)
-        {
-            return Err(REFUSED);
-        }
+        ids.validate().map_err(|_| REFUSED)?;
 
-        // Match the producer's filename across renewals. Bind the PVC to
-        // the wider chat context as well, independent of the grant expiry.
-        let key = serde_json::to_vec(&(grant.owner, agent, ids)).map_err(|_| REFUSED)?;
+        let ingest_url = env.get(INGEST_URL).map(String::as_str);
+        let ingest_token = match ingest_url {
+            Some(url) => {
+                if !is_valid_ingest_url(url)
+                    || env.get(INGEST_TOKEN_FILE).map(String::as_str)
+                        != Some(buzz_sdk::isolation::JOB_INGEST_TOKEN_PATH)
+                {
+                    return Err(REFUSED);
+                }
+                let raw = trusted
+                    .get(INGEST_TOKEN_DATA)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && s.len() <= MAX_INGEST_TOKEN_BYTES)
+                    .ok_or(REFUSED)?;
+                Some(raw.to_owned())
+            }
+            None => {
+                if env.contains_key(INGEST_TOKEN_FILE) || trusted.contains_key(INGEST_TOKEN_DATA) {
+                    return Err(REFUSED);
+                }
+                None
+            }
+        };
+
+        let has_grant_env =
+            env.contains_key("BUZZ_JOB_EVENT_GRANT") || env.contains_key("BUZZ_JOB_EVENT_OWNER");
+        let key = if has_grant_env || ingest_url.is_none() {
+            let tag: Vec<String> =
+                serde_json::from_str(get("BUZZ_JOB_EVENT_GRANT")?).map_err(|_| REFUSED)?;
+            let grant = ScopeGrant::from_tag(&tag, agent).map_err(|_| REFUSED)?;
+            let now = Timestamp::now().as_secs();
+            grant.check_live(now).map_err(|_| REFUSED)?;
+            if grant.expires_at - now > MAX_GRANT_LIFETIME_SECS
+                || grant.owner == *owner
+                || grant.owner.to_hex() != *get("BUZZ_JOB_EVENT_OWNER")?
+                || grant.projects.len() != 1
+                || grant.ids_for(&ids.project).as_ref() != Some(&ids)
+            {
+                return Err(REFUSED);
+            }
+            serde_json::to_vec(&(grant.owner, agent, &ids)).map_err(|_| REFUSED)?
+        } else {
+            let url = ingest_url.ok_or(REFUSED)?;
+            serde_json::to_vec(&("http-ingest-v1", agent, &ids, url)).map_err(|_| REFUSED)?
+        };
+
+        // Bind the manager pin to the full launch context so a binding for one
+        // thread, relay, or attempt can never be replayed onto another.
         let file = hex::encode(Sha256::digest(key));
         let binding = serde_json::to_vec(&(
             &cfg.namespace,
@@ -123,32 +281,18 @@ impl Journal {
             &file,
         ))
         .map_err(|_| REFUSED)?;
-        let claim = format!("job-{}", &hex::encode(Sha256::digest(binding))[..48]);
-        let (name, raw_uid) = pin.split_once('@').ok_or(REFUSED)?;
-        let uid = Uuid::parse_str(raw_uid).map_err(|_| REFUSED)?;
-        if name != claim || uid.is_nil() || raw_uid != uid.to_string() {
-            return Err(REFUSED);
-        }
-        let claims: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), &cfg.namespace);
-        let pvc = claims
-            .get(&claim)
-            .await
-            .map_err(|_| "managed job journal unavailable")?;
-        if pvc.metadata.uid.as_deref() != Some(raw_uid)
-            || pvc.metadata.deletion_timestamp.is_some()
-            || pvc.status.and_then(|s| s.phase).as_deref() != Some("Bound")
-        {
+        let expected_pin = format!("job-{}", &hex::encode(Sha256::digest(binding))[..48]);
+        if pin != &expected_pin {
             return Err(REFUSED);
         }
         Ok(Some(Self {
-            claim,
-            uid,
-            file,
+            pin: expected_pin,
             isolated,
+            ingest_token,
         }))
     }
 
-    pub(crate) fn mount(&self, spec: &mut PodSpec) -> Result<(), String> {
+    pub(crate) fn mount(&self, spec: &mut PodSpec, generation: &str) -> Result<(), String> {
         if self.isolated {
             // The tools bridge owns its socket directory. Use a separate per-Pod
             // mount so tools cannot replace the server or forge confirmations.
@@ -167,8 +311,8 @@ impl Journal {
                 ..Default::default()
             });
             for (container, path, read_only) in [
-                (agent, "/run/buzz-observations", false),
-                (tools, "/run/buzz-tools-observations", true),
+                (agent, buzz_sdk::isolation::OBSERVATIONS_DIR, false),
+                (tools, buzz_sdk::isolation::TOOLS_OBSERVATIONS_DIR, true),
             ] {
                 container
                     .volume_mounts
@@ -183,61 +327,86 @@ impl Journal {
         }
         let security = spec.security_context.as_mut().ok_or(REFUSED)?;
         security.fs_group_change_policy = Some("OnRootMismatch".into());
+        // Back /run/buzz-job with a Pod-local in-memory emptyDir mounted
+        // exclusively on `agent` (UID 10001), never on `tools` (UID 10002).
         spec.volumes.get_or_insert_default().push(Volume {
             name: VOLUME.into(),
-            persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
-                claim_name: self.claim.clone(),
-                ..Default::default()
+            empty_dir: Some(EmptyDirVolumeSource {
+                medium: Some("Memory".into()),
+                size_limit: Some(Quantity(JOURNAL_SIZE_LIMIT.into())),
             }),
             ..Default::default()
         });
-        let mount = VolumeMount {
-            name: VOLUME.into(),
-            mount_path: "/run/buzz-job".into(),
-            ..Default::default()
-        };
-        let agent = &mut spec.containers[0];
+        let agent = spec.containers.first_mut().ok_or(REFUSED)?;
+        if agent.name != "agent" {
+            return Err(REFUSED.into());
+        }
         agent
             .volume_mounts
             .get_or_insert_default()
-            .push(mount.clone());
-        let mut init = vec![Container {
-            name: "check-job-journal".into(),
-            image: agent.image.clone(),
-            command: Some(vec!["/bin/sh".into(), "-ec".into(), CHECK.into()]),
-            args: Some(vec![
-                "check".into(),
-                self.uid.to_string(),
-                self.file.clone(),
-            ]),
-            volume_mounts: Some(vec![VolumeMount {
-                read_only: Some(true),
-                ..mount
-            }]),
-            resources: agent.resources.clone(),
-            security_context: agent.security_context.clone(),
-            ..Default::default()
-        }];
+            .push(VolumeMount {
+                name: VOLUME.into(),
+                mount_path: buzz_sdk::isolation::JOB_JOURNAL_DIR.into(),
+                ..Default::default()
+            });
+        if self.ingest_token.is_some() {
+            // Mount the per-Sandbox read-only ingest token Secret at 0400
+            // exclusively on `agent` (UID 10001), NEVER on `tools` (UID 10002).
+            spec.volumes.get_or_insert_default().push(Volume {
+                name: INGEST_VOLUME.into(),
+                secret: Some(SecretVolumeSource {
+                    secret_name: Some(Self::ingest_secret_name(generation)),
+                    default_mode: Some(0o400),
+                    optional: Some(false),
+                    items: Some(vec![KeyToPath {
+                        key: buzz_sdk::isolation::JOB_INGEST_TOKEN_KEY.into(),
+                        path: buzz_sdk::isolation::JOB_INGEST_TOKEN_KEY.into(),
+                        mode: Some(0o400),
+                    }]),
+                }),
+                ..Default::default()
+            });
+            agent
+                .volume_mounts
+                .get_or_insert_default()
+                .push(VolumeMount {
+                    name: INGEST_VOLUME.into(),
+                    mount_path: buzz_sdk::isolation::JOB_INGEST_DIR.into(),
+                    read_only: Some(true),
+                    ..Default::default()
+                });
+        }
         if self.isolated {
-            // Keep the journal guard first. A native sidecar stops when the agent
-            // exits so a finished job cannot hold its subscription indefinitely.
+            // A native sidecar stops when the agent exits so a finished job
+            // cannot hold its subscription indefinitely.
             let mut tools = spec.containers.pop().ok_or(REFUSED)?;
             tools.restart_policy = Some("Always".into());
-            init.push(tools);
+            spec.init_containers = Some(vec![tools]);
         }
-        spec.init_containers = Some(init);
         Ok(())
     }
 
     pub(crate) fn check_previous(pin: &str, next: Option<&Self>) -> Result<(), &'static str> {
         // The previous launch owns the isolation requirement. A manager that
         // lost its settings must not restore this workspace with relay keys.
-        let (claim, _) = pin.split_once('@').ok_or(REFUSED)?;
-        let same_claim =
-            next.is_some_and(|journal| claim == format!("job-journal-v1:{}", journal.claim));
-        if (pin.ends_with(ISOLATED_SUFFIX) || same_claim)
-            && next.is_none_or(|journal| pin != journal.intent())
-        {
+        let without_ingest = pin.strip_suffix(HTTP_INGEST_SUFFIX).unwrap_or(pin);
+        let stripped = without_ingest
+            .strip_suffix(ISOLATED_SUFFIX)
+            .unwrap_or(without_ingest);
+        let valid = stripped.starts_with(INTENT_V2_PREFIX)
+            || (stripped.starts_with(INTENT_V1_PREFIX) && stripped.contains('@'));
+        if !valid {
+            return Err(REFUSED);
+        }
+        let same_pin = next.is_some_and(|journal| {
+            stripped == format!("{INTENT_V2_PREFIX}{}", journal.pin)
+                || stripped
+                    .split_once('@')
+                    .is_some_and(|(claim, _)| claim == format!("{INTENT_V1_PREFIX}{}", journal.pin))
+        });
+        let had_protected_mode =
+            without_ingest.ends_with(ISOLATED_SUFFIX) || pin.ends_with(HTTP_INGEST_SUFFIX);
+        if (had_protected_mode || same_pin) && next.is_none_or(|journal| pin != journal.intent()) {
             return Err(REFUSED);
         }
         Ok(())
@@ -245,7 +414,12 @@ impl Journal {
 
     pub(crate) fn intent(&self) -> String {
         let mode = if self.isolated { ISOLATED_SUFFIX } else { "" };
-        format!("job-journal-v1:{}@{}{mode}", self.claim, self.uid)
+        let ingest = if self.ingest_token.is_some() {
+            HTTP_INGEST_SUFFIX
+        } else {
+            ""
+        };
+        format!("{INTENT_V2_PREFIX}{}{mode}{ingest}", self.pin)
     }
 }
 
@@ -293,8 +467,7 @@ pub(crate) fn verify(
         )
         || actual.volumes != expected.volumes
         || actual.security_context != expected.security_context
-        // An in-place restart can skip the successful init guard and keep
-        // the original Pod UID. Recovery must always create a new Pod.
+        // Recovery must always create a new Pod with a fresh Pod UID.
         || actual.restart_policy != expected.restart_policy
         || actual.active_deadline_seconds != expected.active_deadline_seconds
         || actual.host_pid.unwrap_or_default()

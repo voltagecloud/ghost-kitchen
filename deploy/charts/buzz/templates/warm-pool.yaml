@@ -1,0 +1,192 @@
+{{- include "buzz.validate" . -}}
+{{- if .Values.warmPool.enabled }}
+{{- $templateName := default (printf "%s-sandbox" (include "buzz.fullname" .)) .Values.warmPool.templateName }}
+{{- $poolName := default (printf "%s-warm-pool" (include "buzz.fullname" .)) .Values.warmPool.poolName }}
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxTemplate
+metadata:
+  name: {{ $templateName }}
+  labels:
+    {{- include "buzz.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-warm-pool
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        {{- include "buzz.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: sandbox-warm-pool
+        {{- with .Values.warmPool.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.warmPool.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      shareProcessNamespace: false
+      terminationGracePeriodSeconds: 300
+      {{- if .Values.warmPool.serviceAccountName }}
+      serviceAccountName: {{ .Values.warmPool.serviceAccountName | quote }}
+      {{- end }}
+      {{- if .Values.warmPool.priorityClassName }}
+      priorityClassName: {{ .Values.warmPool.priorityClassName | quote }}
+      {{- end }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.warmPool.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.warmPool.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        {{- if .Values.warmPool.toolIsolation }}
+        fsGroupChangePolicy: OnRootMismatch
+        {{- end }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: {{ .Values.warmPool.image | quote }}
+          imagePullPolicy: {{ .Values.warmPool.imagePullPolicy }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          {{- if or .Values.warmPool.toolIsolation .Values.warmPool.gitMirrorClaim }}
+          env:
+            {{- if .Values.warmPool.toolIsolation }}
+            - name: BUZZ_TOOLS_SOCKET
+              value: /run/buzz-tools/tools.sock
+            - name: BUZZ_ACP_MCP_FORWARD_ENV
+              value: BUZZ_TOOLS_SOCKET
+            - name: CLAUDE_CODE_SHELL
+              value: /usr/local/bin/buzz-tools-shell
+            - name: HOME
+              value: /home/agent-provider
+            - name: GIT_CONFIG_GLOBAL
+              value: /home/agent-provider/.gitconfig
+            - name: GIT_CONFIG_NOSYSTEM
+              value: "1"
+            - name: CLAUDE_CONFIG_DIR
+              value: /home/agent/.claude
+            {{- end }}
+            {{- if .Values.warmPool.gitMirrorClaim }}
+            - name: BUZZ_GIT_MIRROR_DIR
+              value: /var/lib/buzz-git-mirror
+            {{- end }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.warmPool.resources | nindent 12 }}
+          volumeMounts:
+            - name: workspace
+              mountPath: /home/agent
+            {{- if .Values.warmPool.toolIsolation }}
+            - name: tools-socket
+              mountPath: /run/buzz-tools
+              readOnly: true
+            - name: provider-home
+              mountPath: /home/agent-provider
+            - name: provider-codex
+              mountPath: /home/agent/.codex
+            - name: provider-claude
+              mountPath: /home/agent/.claude
+            - name: provider-gemini
+              mountPath: /home/agent/.gemini
+            {{- end }}
+            {{- if .Values.warmPool.gitMirrorClaim }}
+            - name: buzz-git-mirror
+              mountPath: /var/lib/buzz-git-mirror
+              readOnly: true
+            {{- end }}
+        {{- if .Values.warmPool.toolIsolation }}
+        - name: tools
+          image: {{ .Values.warmPool.image | quote }}
+          imagePullPolicy: {{ .Values.warmPool.imagePullPolicy }}
+          command:
+            - /usr/local/bin/buzz-tools-bridge
+          workingDir: /home/agent
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10002
+            runAsGroup: 10002
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: HOME
+              value: /home/agent
+            - name: LANG
+              value: C.UTF-8
+            - name: PATH
+              value: /opt/buzz-heavy/bin:/opt/buzz-runtimes/node_modules/.bin:/usr/local/bin:/usr/bin:/bin
+            - name: BUZZ_TOOLS_SOCKET
+              value: /run/buzz-tools/tools.sock
+          resources:
+            {{- toYaml .Values.warmPool.resources | nindent 12 }}
+          volumeMounts:
+            - name: workspace
+              mountPath: /home/agent
+            - name: tools-socket
+              mountPath: /run/buzz-tools
+        {{- end }}
+      volumes:
+        - name: workspace
+          {{- if .Values.warmPool.workspaceSizeLimit }}
+          emptyDir:
+            sizeLimit: {{ .Values.warmPool.workspaceSizeLimit }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if .Values.warmPool.toolIsolation }}
+        - name: tools-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: provider-home
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: provider-codex
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: provider-claude
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: provider-gemini
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- end }}
+        {{- if .Values.warmPool.gitMirrorClaim }}
+        - name: buzz-git-mirror
+          persistentVolumeClaim:
+            claimName: {{ .Values.warmPool.gitMirrorClaim | quote }}
+            readOnly: true
+        {{- end }}
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxWarmPool
+metadata:
+  name: {{ $poolName }}
+  labels:
+    {{- include "buzz.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sandbox-warm-pool
+spec:
+  replicas: {{ .Values.warmPool.replicas }}
+  sandboxTemplateRef:
+    name: {{ $templateName }}
+{{- end }}

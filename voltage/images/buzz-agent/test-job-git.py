@@ -104,7 +104,31 @@ with tempfile.TemporaryDirectory() as tmp:
     first = publish(forge, root / 'first', original)
     second = checkout(forge, root / 'second', 31)
     assert first['head'] == second
-    publish(forge, root / 'second', second, 31)
+    # The draft endpoint can still show the old head after Git accepted the push.
+    pull = forge.pull
+    after_push = []
+
+    def delayed_pull(number):
+        branch, head = pull(number)
+        if head != second:
+            after_push.append(head)
+            if len(after_push) == 1:
+                return branch, second
+        return branch, head
+
+    with patch.object(forge, 'pull', delayed_pull):
+        update = publish(forge, root / 'second', second, 31)
+    assert after_push[:2] == [update['head'], update['head']]
+
+    expected = (31, forge.branch, second, update['head'])
+    with patch.object(time, 'sleep') as sleep, patch.object(forge, 'pull', return_value=(forge.branch, second)):
+        refused(forge.confirm_push, *expected)
+        assert sleep.call_count == 3
+    for changed in [(forge.branch, original), ('order-up/other', second)]:
+        with patch.object(time, 'sleep') as sleep, patch.object(forge, 'pull', return_value=changed):
+            refused(forge.confirm_push, *expected)
+            sleep.assert_not_called()
+
     assert git(remote, 'rev-parse', 'main').decode().strip() == original
     pr = forge.api('repos/org/project/pulls/31')
     for bad in [dict(pr, draft=False), dict(pr, user={'id': 5}), dict(pr, state='closed'),
@@ -113,6 +137,118 @@ with tempfile.TemporaryDirectory() as tmp:
         with patch.object(forge, 'api', side_effect=[bad, {'id': 23}]):
             refused(forge.pull, 31)
     refused(forge.pull, '../other')
+
+    # Controller-authorized open-PR revision: allows pushing to own open non-draft
+    # PR on self.branch, still hardcodes draft=True for new PRs, and still refuses
+    # foreign repo, different branch (even order-up/*), wrong base, foreign author,
+    # or closed PR.
+    bad_dir = root / 'bad-setting'
+    bad_dir.mkdir()
+    refused(Local, bad_dir, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+            branch='order-up/pa-abcd-abcd', token='disposable-fixture', allow_open_revision='yes',
+            identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+
+    rev_dir = root / 'private-open-rev'
+    rev_dir.mkdir()
+
+    class OpenPrLocal(Local):
+        def api(self, path, body=None):
+            res = super().api(path, body)
+            if path == 'repos/org/project/pulls/31' and body is None:
+                res['draft'] = False
+            return res
+
+    open_forge = OpenPrLocal(rev_dir, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                             branch='order-up/pa-abcd-abcd', token='disposable-fixture', allow_open_revision=True,
+                             identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+    open_forge.remote = remote
+    open_forge.url = remote.as_uri()
+    open_head = checkout(open_forge, root / 'third', 31)
+    assert open_head == update['head']
+    open_update = publish(open_forge, root / 'third', open_head, 31)
+    assert open_update['head'] != open_head
+
+    # Even with allow_open_revision=True, creating a new PR still passes draft=True
+    # (asserted in Local.api when body is passed).
+    new_branch_dir = root / 'private-new-draft'
+    new_branch_dir.mkdir()
+    new_draft_forge = Local(new_branch_dir, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                            branch='order-up/pa-ef01-ef01', token='disposable-fixture', allow_open_revision=True,
+                            identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+    new_draft_forge.remote = remote
+    new_draft_forge.url = remote.as_uri()
+    new_orig = checkout(new_draft_forge, root / 'fourth')
+    publish(new_draft_forge, root / 'fourth', new_orig)
+
+    open_pr = open_forge.api('repos/org/project/pulls/31')
+    assert open_pr['draft'] is False
+    for bad in [dict(open_pr, user={'id': 5}),
+                dict(open_pr, state='closed'),
+                dict(open_pr, base={'ref': 'other'}),
+                dict(open_pr, head=dict(open_pr['head'], repo={'full_name': 'stranger/else'})),
+                dict(open_pr, head=dict(open_pr['head'], ref='order-up/pa-9999-9999')),
+                dict(open_pr, head=dict(open_pr['head'], ref='main'))]:
+        with patch.object(open_forge, 'api', side_effect=[bad, {'id': 23}]):
+            refused(open_forge.pull, 31)
+
     forge.expires = 1
     refused(dispatch, forge, {'action': 'status'})
-    print('PASS: signed draft, signed update, tree identity, replay, stale head, scope and expiry')
+
+    # Read-only cluster bare git mirror: validates settings, prefetches valid bare
+    # mirror before remote delta fetch, refuses symlinks / traversal, and falls back
+    # cleanly when mirror is absent or stale.
+    for bad_mirror in ('', 'relative/path', '/tmp/../etc', 123):
+        bad_m_dir = root / ('bad-mirror-' + str(abs(hash(str(bad_mirror)))))
+        bad_m_dir.mkdir(exist_ok=True)
+        refused(Local, bad_m_dir, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                branch='order-up/pa-abcd-abcd', token='disposable-fixture', mirror_dir=bad_mirror,
+                identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+
+    mirror_root = root / 'git-mirror'
+    (mirror_root / 'org').mkdir(parents=True)
+    mirror_bare = mirror_root / 'org' / 'project.git'
+    git(root, 'clone', '--bare', str(remote), str(mirror_bare))
+    # Advance remote main by one commit so mirror is behind origin (delta fetch path).
+    advance = root / 'advance'
+    git(root, 'clone', str(remote), str(advance))
+    (advance / 'delta.txt').write_text('delta\n')
+    git(advance, 'add', 'delta.txt')
+    git(advance, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
+        '-c', 'commit.gpgsign=false', 'commit', '-m', 'delta commit')
+    delta_head = git(advance, 'rev-parse', 'HEAD').decode().strip()
+    git(remote, 'fetch', str(advance), 'HEAD:refs/heads/main')
+    assert git(remote, 'rev-parse', 'main').decode().strip() == delta_head
+    assert git(mirror_bare, 'rev-parse', 'main').decode().strip() == original
+
+    mirror_priv = root / 'private-mirror'
+    mirror_priv.mkdir()
+    mirror_forge = Local(mirror_priv, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                         branch='order-up/pa-mirror-mirror', token='disposable-fixture', mirror_dir=str(mirror_root),
+                         identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+    mirror_forge.remote = remote
+    mirror_forge.url = remote.as_uri()
+    assert mirror_forge._mirror_repo() == mirror_bare
+    checked_out = checkout(mirror_forge, root / 'mirror-checkout')
+    assert checked_out == delta_head
+    assert git(mirror_priv, 'rev-parse', 'refs/mirror/main').decode().strip() == original
+
+    # Symlink mirror or missing mirror must be skipped cleanly and fall back to origin.
+    sym_root = root / 'sym-mirror'
+    (sym_root / 'org').mkdir(parents=True)
+    (sym_root / 'org' / 'project.git').symlink_to(mirror_bare)
+    sym_priv = root / 'private-sym'
+    sym_priv.mkdir()
+    sym_forge = Local(sym_priv, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                      branch='order-up/pa-sym-sym', token='disposable-fixture', mirror_dir=str(sym_root),
+                      identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+    sym_forge.remote = remote
+    sym_forge.url = remote.as_uri()
+    assert sym_forge._mirror_repo() is None
+    assert checkout(sym_forge, root / 'sym-checkout') == delta_head
+
+    # Traversal in repo name is rejected by _mirror_repo.
+    sym_forge.mirror_dir = mirror_root
+    sym_forge.repo = 'org/../project'
+    assert sym_forge._mirror_repo() is None
+
+    print('PASS: signed draft, open-PR revision, delayed update, tree identity, replay, stale and divergent heads, scope, mirror, and expiry')

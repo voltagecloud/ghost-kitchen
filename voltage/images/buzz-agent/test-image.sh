@@ -7,6 +7,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 python3 "$HERE/test-silverbullet.py"
 python3 -I "$HERE/test-claude-signin.py"
 python3 -I "$HERE/test-tool-isolation.py"
+python3 -I "$HERE/test-fast-compile.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git.py"
 python3 -I "$HERE/test-codex-worker.py"
 # check-bwrap.sh must reject a setuid Bubblewrap and accept the same file without it.
@@ -27,9 +28,10 @@ docker run --rm -v "$HERE/check-bwrap.sh:/tmp/check-bwrap.sh:ro" \
   test "$(id -g)" = 10001
   test "$HOME" = /home/agent
   test "$(pwd)" = /home/agent
-  for binary in buzz-acp buzz-dev-mcp buzz-tools-bridge buzz-tools-shell buzz-tools-probe buzz-tools-selfcheck codex-acp claude-agent-acp codex claude kubectl buzz-subagent buzz-agent-review buzz-claude-signin; do
+  for binary in buzz-acp buzz-dev-mcp buzz-tools-bridge buzz-tools-shell buzz-tools-probe buzz-tools-selfcheck codex-acp claude-agent-acp codex claude kubectl buzz-subagent buzz-agent-review buzz-claude-signin buzz-seed-cargo mold; do
     command -v "$binary" >/dev/null
   done
+  mold --version >/dev/null
   test -r /etc/buzz-agent/remote-base.md
   python3 - <<"PY"
 import json

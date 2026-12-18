@@ -17,6 +17,7 @@ on:
       - voltage/images/buzz-sandbox-reaper/**
       - voltage/images/paseo-daemon/**
       - voltage/images/order-up-fleet/**
+      - voltage/images/ci-base/**
       - voltage/paseo-setup/**
       - scripts/with-sccache.sh
   workflow_dispatch:
@@ -43,6 +44,14 @@ on:
         default: false
       order_up_fleet:
         description: "Build order-up-fleet from the shared Order Up pin"
+        type: boolean
+        default: false
+      ci_rust:
+        description: "Build ci-rust (Stage A Rust/Node/Helm CI base image)"
+        type: boolean
+        default: false
+      ci_test_runner:
+        description: "Build ci-test-runner (zero-compile Stage B CI base image)"
         type: boolean
         default: false
       republish_skills:
@@ -95,6 +104,16 @@ jobs:
             echo 'fleet:'
             echo "  - 'voltage/images/order-up-fleet/**'"
             echo "  - 'voltage/images/paseo-daemon/order-up-source.env'"
+            echo 'ci_rust:'
+            echo "  - 'voltage/images/ci-base/rust/**'"
+            echo "  - 'voltage/images/ci-base/build-order-up-verifier.sh'"
+            echo "  - 'voltage/images/paseo-daemon/order-up-source.env'"
+            echo "  - 'scripts/with-sccache.sh'"
+            echo 'ci_test_runner:'
+            echo "  - 'voltage/images/ci-base/test-runner/**'"
+            echo "  - 'voltage/images/ci-base/build-order-up-verifier.sh'"
+            echo "  - 'voltage/images/paseo-daemon/order-up-source.env'"
+            echo "  - 'scripts/with-sccache.sh'"
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
@@ -112,22 +131,28 @@ jobs:
           REAPER_CHANGED: ${{ steps.filter.outputs.reaper }}
           PASEO_CHANGED: ${{ steps.filter.outputs.paseo_daemon }}
           FLEET_CHANGED: ${{ steps.filter.outputs.fleet }}
+          CI_RUST_CHANGED: ${{ steps.filter.outputs.ci_rust }}
+          CI_TEST_RUNNER_CHANGED: ${{ steps.filter.outputs.ci_test_runner }}
           IN_PASEO: ${{ inputs.paseo_daemon }}
           IN_PASEO_OU: ${{ inputs.paseo_daemon_order_up }}
           IN_AGENT: ${{ inputs.buzz_agent }}
           IN_REAPER: ${{ inputs.buzz_sandbox_reaper }}
           IN_FLEET: ${{ inputs.order_up_fleet }}
+          IN_CI_RUST: ${{ inputs.ci_rust }}
+          IN_CI_TEST_RUNNER: ${{ inputs.ci_test_runner }}
         run: |
           set -euo pipefail
           selected=()
           if [ "$IS_PR" = true ]; then
             if [ "$WORKFLOW_CHANGED" = true ]; then
-              selected=(paseo-daemon-order-up buzz-agent buzz-sandbox-reaper order-up-fleet)
+              selected=(paseo-daemon-order-up buzz-agent buzz-sandbox-reaper order-up-fleet ci-rust ci-test-runner)
             else
               if [ "$AGENT_CHANGED" = true ]; then selected+=(buzz-agent); fi
               if [ "$REAPER_CHANGED" = true ]; then selected+=(buzz-sandbox-reaper); fi
               if [ "$PASEO_CHANGED" = true ]; then selected+=(paseo-daemon paseo-daemon-order-up); fi
               if [ "$FLEET_CHANGED" = true ]; then selected+=(order-up-fleet); fi
+              if [ "$CI_RUST_CHANGED" = true ]; then selected+=(ci-rust); fi
+              if [ "$CI_TEST_RUNNER_CHANGED" = true ]; then selected+=(ci-test-runner); fi
             fi
           else
             if [ "$IN_PASEO" = true ]; then selected+=(paseo-daemon); fi
@@ -135,6 +160,8 @@ jobs:
             if [ "$IN_AGENT" = true ]; then selected+=(buzz-agent); fi
             if [ "$IN_REAPER" = true ]; then selected+=(buzz-sandbox-reaper); fi
             if [ "$IN_FLEET" = true ]; then selected+=(order-up-fleet); fi
+            if [ "$IN_CI_RUST" = true ]; then selected+=(ci-rust); fi
+            if [ "$IN_CI_TEST_RUNNER" = true ]; then selected+=(ci-test-runner); fi
             if [ "${#selected[@]}" -eq 0 ]; then
               echo "::error::Select at least one image"
               exit 1
@@ -145,7 +172,9 @@ jobs:
             "paseo-daemon-order-up": {"file": "voltage/images/paseo-daemon/Dockerfile"},
             "buzz-agent": {"file": "voltage/images/buzz-agent/Dockerfile"},
             "buzz-sandbox-reaper": {"file": "voltage/images/buzz-sandbox-reaper/Dockerfile"},
-            "order-up-fleet": {"file": "voltage/images/order-up-fleet/Dockerfile"}
+            "order-up-fleet": {"file": "voltage/images/order-up-fleet/Dockerfile"},
+            "ci-rust": {"file": "voltage/images/ci-base/rust/Dockerfile"},
+            "ci-test-runner": {"file": "voltage/images/ci-base/test-runner/Dockerfile"}
           }')
           build=$(jq -cn --argjson images "$images" \
             '{include: [$ARGS.positional[] as $image | {image: $image} + $images[$image]]}' \
@@ -187,11 +216,21 @@ jobs:
         with:
           dockerfile: voltage/images/order-up-fleet/Dockerfile
           failure-threshold: error
+      - name: Hadolint ci-rust
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/ci-base/rust/Dockerfile
+          failure-threshold: error
+      - name: Hadolint ci-test-runner
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/ci-base/test-runner/Dockerfile
+          failure-threshold: error
       - name: BuildKit checks
         run: |
           set -euo pipefail
           sh voltage/images/buzz-agent/select-skills.sh --none "$RUNNER_TEMP/engineering-skills"
-          for file in voltage/images/buzz-agent/Dockerfile voltage/images/buzz-sandbox-reaper/Dockerfile voltage/images/paseo-daemon/Dockerfile voltage/images/order-up-fleet/Dockerfile; do
+          for file in voltage/images/buzz-agent/Dockerfile voltage/images/buzz-sandbox-reaper/Dockerfile voltage/images/paseo-daemon/Dockerfile voltage/images/order-up-fleet/Dockerfile voltage/images/ci-base/rust/Dockerfile voltage/images/ci-base/test-runner/Dockerfile; do
             echo "==> $file"
             docker buildx build --check \
               --build-context engineering-skills="$RUNNER_TEMP/engineering-skills" \
@@ -254,7 +293,7 @@ jobs:
       - &order_up_pin
         name: Validate the Order Up source pin
         id: order_up
-        if: matrix.image == 'paseo-daemon-order-up' || matrix.image == 'order-up-fleet'
+        if: matrix.image == 'paseo-daemon-order-up' || matrix.image == 'order-up-fleet' || matrix.image == 'ci-rust' || matrix.image == 'ci-test-runner'
         run: |
           set -euo pipefail
           mapfile -t pin < voltage/images/paseo-daemon/order-up-source.env
@@ -327,6 +366,14 @@ jobs:
         name: Order Up Fleet contract test
         if: matrix.image == 'order-up-fleet'
         run: bash voltage/images/order-up-fleet/test-image.sh "$IMAGE"
+      - &ci_rust_smoke
+        name: CI Rust base image contract test
+        if: matrix.image == 'ci-rust'
+        run: bash voltage/images/ci-base/rust/test-image.sh "$IMAGE"
+      - &ci_test_runner_smoke
+        name: CI test-runner base image contract test
+        if: matrix.image == 'ci-test-runner'
+        run: bash voltage/images/ci-base/test-runner/test-image.sh "$IMAGE"
       - &agent_contract_tests
         name: Agent image contract tests
         if: matrix.image == 'buzz-agent'
@@ -442,6 +489,8 @@ jobs:
           REPO_AGENT: ${{ secrets.GHOST_KITCHEN_AGENT_REPO }}
           REPO_REAPER: ${{ secrets.GHOST_KITCHEN_REAPER_REPO }}
           REPO_FLEET: ${{ secrets.GHOST_KITCHEN_FLEET_REPO }}
+          REPO_CI_RUST: ${{ secrets.GHOST_KITCHEN_CI_RUST_REPO }}
+          REPO_CI_TEST_RUNNER: ${{ secrets.GHOST_KITCHEN_CI_TEST_RUNNER_REPO }}
           REPUBLISH_SKILLS: ${{ inputs.republish_skills }}
         run: |
           set -euo pipefail
@@ -455,6 +504,8 @@ jobs:
             buzz-agent) test -n "$REPO_AGENT" ;;
             buzz-sandbox-reaper) test -n "$REPO_REAPER" ;;
             order-up-fleet) test -n "$REPO_FLEET" ;;
+            ci-rust) test -n "$REPO_CI_RUST" ;;
+            ci-test-runner) test -n "$REPO_CI_TEST_RUNNER" ;;
             *) echo "::error::Unknown image $MATRIX_IMAGE"; exit 1 ;;
           esac
       - name: Require resolved skills revision when enabled
@@ -527,6 +578,8 @@ jobs:
       - *daemon_smoke
       - *cache_order_up
       - *fleet_smoke
+      - *ci_rust_smoke
+      - *ci_test_runner_smoke
       - *agent_contract_tests
       - *agent_tool_tests
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
@@ -544,6 +597,8 @@ jobs:
           REPO_AGENT: ${{ secrets.GHOST_KITCHEN_AGENT_REPO }}
           REPO_REAPER: ${{ secrets.GHOST_KITCHEN_REAPER_REPO }}
           REPO_FLEET: ${{ secrets.GHOST_KITCHEN_FLEET_REPO }}
+          REPO_CI_RUST: ${{ secrets.GHOST_KITCHEN_CI_RUST_REPO }}
+          REPO_CI_TEST_RUNNER: ${{ secrets.GHOST_KITCHEN_CI_TEST_RUNNER_REPO }}
         run: |
           set -euo pipefail
           case "$MATRIX_IMAGE" in
@@ -551,6 +606,8 @@ jobs:
             buzz-agent) repo="$REPO_AGENT" ;;
             buzz-sandbox-reaper) repo="$REPO_REAPER" ;;
             order-up-fleet) repo="$REPO_FLEET" ;;
+            ci-rust) repo="$REPO_CI_RUST" ;;
+            ci-test-runner) repo="$REPO_CI_TEST_RUNNER" ;;
             *) echo "::error::Unknown image $MATRIX_IMAGE"; exit 1 ;;
           esac
           test -n "$repo"

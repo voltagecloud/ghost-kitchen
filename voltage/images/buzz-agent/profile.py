@@ -4,6 +4,7 @@ import argparse
 import base64
 from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,8 +17,14 @@ import tomllib
 from urllib import request as http
 from urllib.parse import urlsplit
 
+for _dir in ('/usr/local/bin', str(Path(__file__).resolve().parent)):
+    if _dir not in sys.path:
+        sys.path.insert(0, _dir)
+import buzz_env
+
 MAX_BYTES = 65536
-DIRECTORY = Path('/home/agent/.config/buzz-agent')
+PROFILE_MOUNT_DIR = Path('/run/buzz-profile')
+DIRECTORY = buzz_env.WORKSPACE_HOME / '.config/buzz-agent'
 FIELDS = {'version', 'developer', 'owner_pubkey', 'git', 'github', 'via', 'models'}
 # A deny-only Sandbox runs an agent that non-owners can wake: its profile has no
 # GitHub login, no via or 1Password credentials and no SSH signing key
@@ -268,26 +275,16 @@ def codex_config(env):
 
 
 def is_provider_private_mount(path):
-    # A mount point below the workspace is the provider's own volume when tools
-    # run in another container: the tools container never mounts it. Its root is
-    # owned by root, so the owner check below cannot apply to it.
-    return path != Path('/home/agent') and os.path.ismount(path) and bool(os.environ.get('BUZZ_TOOLS_SOCKET'))
+    return buzz_env.is_provider_private_mount(path)
 
 
 def write_file(path, value):
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # Every parent must be an owner-controlled directory, not a symlink into a repository.
-    parent = path.parent
-    while parent != Path('/home/agent'):
-        if is_provider_private_mount(parent):
-            break
-        info = parent.lstat()
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
-                and not info.st_mode & 0o077, 'Unsafe credential directory')
-        parent = parent.parent
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, 'w') as stream:
-        stream.write(value)
+    # Write atomically with 0600 permissions inside a verified private parent tree.
+    # For provider-private paths under /home/agent-provider, root is PROVIDER_HOME;
+    # for workspace-anchored shadow mounts (e.g. /home/agent/.codex), root is WORKSPACE_HOME.
+    target = Path(path)
+    root = buzz_env.PROVIDER_HOME if target.is_relative_to(buzz_env.PROVIDER_HOME) else buzz_env.WORKSPACE_HOME
+    buzz_env.write_private_file(target, value, root=root, error_cls=Refused)
 
 
 def depot(profile):
@@ -318,8 +315,96 @@ def depot(profile):
     return organization, value
 
 
+def _load_tool_isolation():
+    try:
+        import tool_isolation
+        return tool_isolation
+    except ImportError:
+        pass
+    for candidate in (Path('/usr/local/bin/buzz-agent-tool-isolation'),
+                      Path(__file__).resolve().with_name('tool-isolation.py')):
+        if candidate.is_file():
+            spec = importlib.util.spec_from_file_location('tool_isolation', candidate)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+    raise Refused('Tool isolation helper unavailable')
+
+
+def apply_tool_isolation(env):
+    """Apply (or restore) Claude Code native tool isolation in-process."""
+    try:
+        _load_tool_isolation().apply(dict(env))
+    except OSError:
+        raise Refused('Tool isolation setup failed') from None
+
+
+def read_profile_file(path_str):
+    """Read a projected developer profile JSON file fail-closed without spawning aws."""
+    require(isinstance(path_str, str) and bool(path_str) and '\0' not in path_str,
+            'Invalid developer profile file path')
+    path = Path(path_str)
+    mount_dir = PROFILE_MOUNT_DIR
+    require(path.is_absolute() and '..' not in path.parts
+            and path.is_relative_to(mount_dir) and path != mount_dir,
+            'Developer profile file must be under the profile mount')
+    current = Path(path.anchor)
+    for part in path.parts[1:-1]:
+        current = current / part
+        try:
+            dir_info = current.lstat()
+        except OSError:
+            raise Refused('Unsafe developer profile directory') from None
+        require(stat.S_ISDIR(dir_info.st_mode), 'Unsafe developer profile directory')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise Refused('Developer profile file is unreadable') from None
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode), 'Developer profile must be a regular file')
+        require(info.st_size <= MAX_BYTES, 'Profile is too large')
+        require((info.st_mode & 0o077) == 0, 'Developer profile permissions are too broad')
+        require(info.st_uid in (0, os.getuid()), 'Developer profile owner is not trusted')
+        with os.fdopen(fd, 'rb') as stream:
+            fd = None
+            raw_bytes = stream.read(MAX_BYTES + 1)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    require(len(raw_bytes) <= MAX_BYTES, 'Profile is too large')
+    try:
+        payload = json.loads(raw_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        raise Refused('Invalid developer profile JSON') from None
+    require(isinstance(payload, dict), 'Invalid developer profile JSON')
+    if 'profile' in payload:
+        require(set(payload) <= {'profile', 'version_id'}, 'Invalid developer profile envelope')
+        profile = payload['profile']
+        version = payload.get('version_id')
+        if version is None:
+            version = os.environ.get('BUZZ_DEVELOPER_PROFILE_VERSION') or 'projected'
+    else:
+        profile = payload
+        version = os.environ.get('BUZZ_DEVELOPER_PROFILE_VERSION') or 'projected'
+    require(isinstance(version, str) and 0 < len(version) <= 256
+            and not any(ord(c) < 32 for c in version), 'Invalid profile version')
+    return profile, version
+
+
 def verified_profile(timeout=60):
     developer = os.environ.get('BUZZ_DEVELOPER_ID', '')
+    profile_file = os.environ.get('BUZZ_DEVELOPER_PROFILE_FILE')
+    if profile_file is not None:
+        step('reading the profile secret')
+        profile, version = read_profile_file(profile_file)
+        step('validating the profile')
+        validate(profile, deny_only())
+        require(profile['developer'] == developer
+                and profile['owner_pubkey'] == os.environ.get('BUZZ_ACP_AGENT_OWNER'),
+                'Developer profile owner does not match the verified launch owner')
+        return profile, version
     arn = os.environ.get('BUZZ_DEVELOPER_PROFILE_ARN', '')
     step('reading the profile secret')
     routed = (os.environ.get('BUZZ_CLAUDE_SUBSCRIPTION_RUNNER') == '1'
@@ -383,9 +468,15 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
     expected = ('v=1&kitchen={kitchen}&run={run}&session={session}&attempt={attempt}'
                 '&projects={project}&exp=').format(**scope)
     require(fields.startswith(expected) and fields[len(expected):].isdecimal(), 'Invalid job Git scope')
+    allow_open = events.get('BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION')
+    require(allow_open in (None, '1'), 'Invalid job Git authority')
     short = scope['run'][:8]
     settings = dict(repository=target['repository'], base=target['base'], expires=int(fields[len(expected):]),
-                    branch=f'order-up/pa-{short}-{short}', identity=profile['git'], token=profile['github']['token'])
+                    branch=f'order-up/pa-{short}-{short}', identity=profile['git'], token=profile['github']['token'],
+                    allow_open_revision=(allow_open == '1'))
+    mirror_dir = os.environ.get('BUZZ_GIT_MIRROR_DIR')
+    if mirror_dir:
+        settings['mirror_dir'] = mirror_dir
     child = subprocess.Popen(['/usr/bin/python3', '-I', '/usr/local/bin/buzz-job-git', 'serve'],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              cwd='/', env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
@@ -424,10 +515,11 @@ def bootstrap(*, gemini, job_events=None):
         claude_runner_check(profile, env)
     # Checked non-empty above for a Gemini launch.
     gemini_login = login if gemini else None
+    cred_dir = buzz_env.credential_dir(env)
     if deny_only():
-        return bootstrap_deny_only(profile, version, env, gemini_login)
+        return bootstrap_deny_only(profile, version, env, gemini_login, cred_dir=cred_dir)
     # Commits are signed with the agent-only SSH key; the key file stays out of checkpoints.
-    signing_key = DIRECTORY / 'ssh-signing-key'
+    signing_key = cred_dir / 'ssh-signing-key'
     env.update(BUZZ_GIT_IDENTITY='user', BUZZ_GIT_NAME=profile['git']['name'],
                BUZZ_GIT_EMAIL=profile['git']['email'], BUZZ_GIT_SIGNING_KEY=str(signing_key),
                GIT_AUTHOR_NAME=profile['git']['name'], GIT_AUTHOR_EMAIL=profile['git']['email'],
@@ -442,21 +534,22 @@ def bootstrap(*, gemini, job_events=None):
         files.update({'depot-token': cache[1], 'depot.json': json.dumps({'organization': cache[0]})})
     step('writing credential files')
     for name, value in files.items():
-        write_file(DIRECTORY / name, value)
+        write_file(cred_dir / name, value)
     env = configure_models(profile, env, gemini_login)
     if job_events:
         start_job_git(profile, job_events)
     return env
 
 
-def bootstrap_deny_only(profile, version, env, gemini_login):
+def bootstrap_deny_only(profile, version, env, gemini_login, *, cred_dir=None):
     # No credential file: no GitHub token, no via or 1Password token, no
     # signing key, no Depot cache. Commits stay local and unsigned.
     env.update(GIT_AUTHOR_NAME=profile['git']['name'], GIT_AUTHOR_EMAIL=profile['git']['email'],
                GIT_COMMITTER_NAME=profile['git']['name'], GIT_COMMITTER_EMAIL=profile['git']['email'])
     step('writing credential files')
-    write_file(DIRECTORY / 'profile.json', json.dumps({'developer': profile['developer'], 'version_id': version,
-                                                       'deny_only': True}))
+    target_dir = buzz_env.credential_dir(env) if cred_dir is None else cred_dir
+    write_file(target_dir / 'profile.json', json.dumps({'developer': profile['developer'], 'version_id': version,
+                                                        'deny_only': True}))
     return configure_models(profile, env, gemini_login, sign=False)
 
 
@@ -484,9 +577,9 @@ def configure_models(profile, env, gemini_login, sign=True):
         env['CLAUDE_CODE_OAUTH_TOKEN'] = profile['models']['claude_oauth_token']
     if gemini_login is not None:
         configure_gemini(gemini_login)
-    if env.get('BUZZ_TOOLS_SOCKET') == '/run/buzz-tools/tools.sock':
+    if buzz_env.is_isolated(env):
         # Keep the Pod's route through adapters that clear the environment.
-        # The tools container has its own identity.
+        # The tools container has its own identity and must never receive model or AWS creds.
         env['BUZZ_ACP_MCP_FORWARD_ENV'] = 'BUZZ_TOOLS_SOCKET'
     else:
         # Local tools such as buzz-agent-review need the model credentials
@@ -551,22 +644,31 @@ def install_cluster_access(env):
         'contexts': [{'name': 'agent-cluster', 'context': {
             'cluster': 'agent-cluster', 'user': 'agent-observer', 'namespace': namespace}}],
     }
-    path = DIRECTORY / 'staging-kubeconfig.json'
+    path = buzz_env.credential_dir(env) / 'staging-kubeconfig.json'
     write_file(path, json.dumps(config))
     env['KUBECONFIG'] = str(path)
 
 
 def install_sandbox_instructions(env, *, primary):
     """Install the Sandbox rules and links once in each native harness."""
-    sections = [
-        "## Working in the Sandbox",
-        "Discover enrolled services with `via capabilities`. Read /etc/buzz-agent/environment.md before using enrolled services or investigating production data.",
-        "Treat this Pod as credentialed. Run code only from trusted repositories. Keep credentials, private vulnerability details, and raw customer data out of public channels and Git.",
-    ]
-    if env.get('KUBECONFIG') == str(DIRECTORY / 'staging-kubeconfig.json'):
-        sections.append("For staging diagnostics, read /etc/buzz-agent/cluster.md. Use only the mounted read identity and redact sensitive logs.")
-    if primary and (SUBAGENT_CREDENTIALS / 'token').is_file():
-        sections.append("Read /etc/buzz-agent/subagents.md before starting an implementation worker or independent review. Delegate only work that needs another session.")
+    isolated = buzz_env.is_isolated(env)
+    if isolated:
+        sections = [
+            "## Working in the Sandbox",
+            "Tools run in an isolated container without vault, GitHub, or cluster credentials. Keep secrets, private vulnerability details, and raw customer data out of public channels and Git.",
+        ]
+        if os.path.ismount('/run/buzz-observations') and Path('/etc/buzz-agent/job-repositories.json').is_file():
+            sections.append("Use `buzz-job-git checkout` and `buzz-job-git publish` to work on the assigned repository branch.")
+    else:
+        sections = [
+            "## Working in the Sandbox",
+            "Discover enrolled services with `via capabilities`. Read /etc/buzz-agent/environment.md before using enrolled services or investigating production data.",
+            "Treat this Pod as credentialed. Run code only from trusted repositories. Keep credentials, private vulnerability details, and raw customer data out of public channels and Git.",
+        ]
+        if env.get('KUBECONFIG') == str(buzz_env.credential_dir(env) / 'staging-kubeconfig.json'):
+            sections.append("For staging diagnostics, read /etc/buzz-agent/cluster.md. Use only the mounted read identity and redact sensitive logs.")
+        if primary and (SUBAGENT_CREDENTIALS / 'token').is_file():
+            sections.append("Read /etc/buzz-agent/subagents.md before starting an implementation worker or independent review. Delegate only work that needs another session.")
 
     start = '\n<!-- BEGIN BUZZ SANDBOX INSTRUCTIONS -->\n'
     end = '\n<!-- END BUZZ SANDBOX INSTRUCTIONS -->\n'
@@ -677,7 +779,7 @@ CLAUDE_RUNNER_FORBIDDEN = ('ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLA
                            'CLAUDE_CODE_USE_FOUNDRY', 'ANTHROPIC_BEDROCK_BASE_URL', 'ANTHROPIC_VERTEX_PROJECT_ID')
 
 
-def claude_runner_check(profile, env, claude='claude'):
+def claude_runner_check(profile, env, claude='claude', *, command_name=None, arguments=()):
     """A Claude account runner uses only its own subscription sign-in.
 
     The routed profile carries no model credentials, the harness is Claude
@@ -689,9 +791,11 @@ def claude_runner_check(profile, env, claude='claude'):
             'The Claude account runner has no account directory')
     require(profile['models'] == {} and 'codex_login' not in profile,
             'The Claude account runner profile must not hold model credentials')
-    require(os.path.basename(env.get('BUZZ_ACP_AGENT_COMMAND', '')) == 'claude-agent-acp',
+    resolved_command = command_name if command_name is not None else env.get('BUZZ_ACP_AGENT_COMMAND', '')
+    require(resolved_command == 'claude-agent-acp'
+            and not any(arg.split('=')[0] in ('--agent-command', '--agent-args') for arg in arguments),
             'The Claude account runner runs only Claude Code')
-    for key in CLAUDE_RUNNER_FORBIDDEN:
+    for key in (*CLAUDE_RUNNER_FORBIDDEN, 'BUZZ_ACP_AGENT_ARGS', 'BUZZ_ACP_LAUNCH_PREFIX'):
         require(not env.get(key), 'The Claude account runner uses only its subscription sign-in')
     status_env = {key: env[key] for key in ('PATH', 'HOME', 'CLAUDE_CONFIG_DIR') if key in env}
     done = subprocess.run([claude, 'auth', 'status'], env=status_env, capture_output=True,
@@ -727,6 +831,7 @@ def main():
         env = bootstrap(gemini=False)
         step('configuring staging cluster diagnostics')
         install_cluster_access(env)
+        os.umask(buzz_env.workspace_umask(env))
         step('installing engineering skills')
         install_skills(env)
         step('installing Sandbox instructions')
@@ -735,12 +840,18 @@ def main():
         worker = ['/usr/local/bin/buzz-agent-cache', '/usr/local/bin/buzz-agent-worker']
         os.execvpe(worker[0], worker, env | worker_events)
     else:
+        step('applying tool isolation')
+        apply_tool_isolation(os.environ)
         arguments = args.arguments[1:] if args.arguments[:1] == ['--'] else args.arguments
         selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
         selector.add_argument('--agent-command')
         selection, remaining = selector.parse_known_args(arguments)
         command_name = selection.agent_command or os.environ.get('BUZZ_ACP_AGENT_COMMAND', '')
         codex_token = codex_runner_token(command_name, arguments)
+        if os.environ.get('BUZZ_CLAUDE_SUBSCRIPTION_RUNNER') == '1':
+            require(command_name == 'claude-agent-acp'
+                    and not any(arg.split('=')[0] in ('--agent-command', '--agent-args') for arg in arguments),
+                    'The Claude account runner runs only Claude Code')
         gemini = Path(command_name).name == 'agy'
         env = bootstrap(gemini=gemini, job_events=job_events)
         if gemini:
@@ -754,6 +865,9 @@ def main():
             env.pop('LD_LIBRARY_PATH', None)
             env.pop('LD_AUDIT', None)
             arguments = remaining
+        # Ensure workspace-visible operations and the exec'd harness inherit the
+        # shared group-writable umask (002) under tool isolation rather than 077.
+        os.umask(buzz_env.workspace_umask(env))
         step('restoring the checkpoint')
         restore_checkpoint()
         if not deny_only():
@@ -777,7 +891,6 @@ def main():
 
 if __name__ == '__main__':
     try:
-        os.umask(0o077)
         main()
     except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as error:
         # Only a fixed refusal message or the error's type: other errors can quote a value.

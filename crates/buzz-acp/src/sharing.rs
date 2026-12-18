@@ -169,8 +169,12 @@ impl Client {
             channel: *channel_id,
             root: nostr::EventId::from_hex(thread_root).map_err(|_| Error)?,
         };
-        let directory = std::env::current_dir()
-            .map_err(|_| Error)?
+        let base = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .ok_or(Error)?;
+        let directory = base
             .join(".buzz/shared-failures")
             .join(config.keys.public_key().to_hex())
             .join(scope.root.to_hex());

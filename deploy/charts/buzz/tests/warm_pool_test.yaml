@@ -1,0 +1,143 @@
+suite: optional warm sandbox pool
+templates:
+  - templates/warm-pool.yaml
+tests:
+  - it: does not render warm pool resources by default
+    set:
+      relayUrl: wss://buzz.example.com
+      ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+      externalPostgresql.url: postgres://u:p@h:5432/d
+      externalRedis.url: redis://h:6379
+      s3.endpoint: http://minio:9000
+      s3.accessKey: a
+      s3.secretKey: s
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: fails validation when warmPool.enabled=true without warmPool.image
+    set:
+      relayUrl: wss://buzz.example.com
+      ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+      externalPostgresql.url: postgres://u:p@h:5432/d
+      externalRedis.url: redis://h:6379
+      s3.endpoint: http://minio:9000
+      s3.accessKey: a
+      s3.secretKey: s
+      warmPool.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "warmPool.image is required when warmPool.enabled=true"
+
+  - it: renders SandboxTemplate and SandboxWarmPool with tool isolation, restricted PSA, and agent-only git mirror
+    set:
+      relayUrl: wss://buzz.example.com
+      ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
+      externalPostgresql.url: postgres://u:p@h:5432/d
+      externalRedis.url: redis://h:6379
+      s3.endpoint: http://minio:9000
+      s3.accessKey: a
+      s3.secretKey: s
+      warmPool.enabled: true
+      warmPool.replicas: 2
+      warmPool.templateName: coding-warm
+      warmPool.image: ghcr.io/voltagecloud/buzz-agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      warmPool.gitMirrorClaim: buzz-git-mirror
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: apiVersion
+          value: extensions.agents.x-k8s.io/v1alpha1
+        documentIndex: 0
+      - equal:
+          path: kind
+          value: SandboxTemplate
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: coding-warm
+        documentIndex: 0
+      - equal:
+          path: spec.podTemplate.spec.automountServiceAccountToken
+          value: false
+        documentIndex: 0
+      - equal:
+          path: spec.podTemplate.spec.shareProcessNamespace
+          value: false
+        documentIndex: 0
+      - equal:
+          path: spec.podTemplate.spec.securityContext.runAsNonRoot
+          value: true
+        documentIndex: 0
+      - equal:
+          path: spec.podTemplate.spec.securityContext.runAsUser
+          value: 10001
+        documentIndex: 0
+      - equal:
+          path: spec.podTemplate.spec.securityContext.seccompProfile.type
+          value: RuntimeDefault
+        documentIndex: 0
+      - equal:
+          path: spec.podTemplate.spec.containers[0].name
+          value: agent
+        documentIndex: 0
+      - equal:
+          path: spec.podTemplate.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+        documentIndex: 0
+      - equal:
+          path: spec.podTemplate.spec.containers[0].securityContext.capabilities.drop
+          value:
+            - ALL
+        documentIndex: 0
+      - contains:
+          path: spec.podTemplate.spec.containers[0].volumeMounts
+          content:
+            name: buzz-git-mirror
+            mountPath: /var/lib/buzz-git-mirror
+            readOnly: true
+        documentIndex: 0
+      - contains:
+          path: spec.podTemplate.spec.containers[0].env
+          content:
+            name: BUZZ_GIT_MIRROR_DIR
+            value: /var/lib/buzz-git-mirror
+        documentIndex: 0
+      - equal:
+          path: spec.podTemplate.spec.containers[1].name
+          value: tools
+        documentIndex: 0
+      - equal:
+          path: spec.podTemplate.spec.containers[1].securityContext.runAsUser
+          value: 10002
+        documentIndex: 0
+      - notContains:
+          path: spec.podTemplate.spec.containers[1].volumeMounts
+          content:
+            name: buzz-git-mirror
+            mountPath: /var/lib/buzz-git-mirror
+            readOnly: true
+        documentIndex: 0
+      - notContains:
+          path: spec.podTemplate.spec.containers[1].env
+          content:
+            name: BUZZ_GIT_MIRROR_DIR
+            value: /var/lib/buzz-git-mirror
+        documentIndex: 0
+      - equal:
+          path: apiVersion
+          value: extensions.agents.x-k8s.io/v1alpha1
+        documentIndex: 1
+      - equal:
+          path: kind
+          value: SandboxWarmPool
+        documentIndex: 1
+      - equal:
+          path: spec.replicas
+          value: 2
+        documentIndex: 1
+      - equal:
+          path: spec.sandboxTemplateRef.name
+          value: coding-warm
+        documentIndex: 1

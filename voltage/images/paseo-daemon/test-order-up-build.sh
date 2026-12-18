@@ -34,10 +34,12 @@ echo 'fn main() { print!("{}", include_str!("../benchmarks/order-up-core/suite.y
 cargo generate-lockfile --offline --manifest-path "$src/Cargo.toml"
 touch "$src/plugin/OVERVIEW.md" "$src/plugin/index.client.tsx" "$src/plugin/index.server.ts"
 if build incomplete; then exit 1; fi
-echo '{"id":"fixture-inbox"}' >"$src/plugin/paseo-plugin.json"
+echo '{"id":"lific-inbox","requirements":{"paseo":">=0.17.3 <0.22.0","app":">=0.19.0"}}' >"$src/plugin/paseo-plugin.json"
 ORDER_UP_REQUIRED=1 build enabled
+cmp "$src/plugin/paseo-plugin.json" "$tmp/enabled/out/plugin/paseo-plugin.json"
 # Substitute only the download. Exercise the real checksum and extraction.
 mkdir "$tmp/bin"
+echo '{"id":"lific-inbox","requirements":{"paseo":">=0.17.3 <0.22.0"}}' >"$src/plugin/paseo-plugin.json"
 tar -czf "$tmp/archive" -C "$tmp" src
 cat >"$tmp/bin/curl" <<'CURL'
 #!/bin/sh
@@ -46,12 +48,15 @@ CURL
 chmod +x "$tmp/bin/curl"
 export PATH="$tmp/bin:$PATH" ARCHIVE="$tmp/archive"
 export ORDER_UP_TARBALL_URL=https://example.invalid/archive
-export ORDER_UP_TARBALL_SHA256=$(sha256sum "$ARCHIVE" | cut -d ' ' -f1)
+ORDER_UP_TARBALL_SHA256=$(sha256sum "$ARCHIVE" | cut -d ' ' -f1)
+export ORDER_UP_TARBALL_SHA256
 if build ambiguous; then exit 1; fi
 src=$tmp/empty
 mkdir "$src"
 build pinned
 test "$("$tmp/pinned/out/bin/order-up-server")" = fixture
+jq -e '.requirements == {"paseo": ">=0.17.3 <0.22.0", "app": ">=0.17.3"}' \
+  "$tmp/pinned/out/plugin/paseo-plugin.json" >/dev/null
 echo corrupted >>"$ARCHIVE"
 if build corrupt; then exit 1; fi
 out=$tmp/enabled/out
@@ -66,13 +71,14 @@ const bin = process.argv[2] + "/bin/order-up-server";
 assert.deepEqual(orderUpPlugins(false), {});
 assert.throws(() => orderUpPlugins(true, path, bin + ".missing"));
 assert.deepEqual(orderUpPlugins(true, path, bin), {
-  "fixture-inbox": { source: "directory", path, enabled: true },
+  "lific-inbox": { source: "directory", path, enabled: true },
 });
 writeFileSync(path + "/paseo-plugin.json", '{"id":"buzz-setup"}');
 assert.throws(() => orderUpPlugins(true, path, bin));
 JS
 
-export BUZZ_PASEO_OWNER=$(printf '%064d' 1)
+BUZZ_PASEO_OWNER=$(printf '%064d' 1)
+export BUZZ_PASEO_OWNER
 export BUZZ_PASEO_AGENTS_FILE="$tmp/agents.json"
 for data in '' '[]' '[{}]'; do
   echo "$data" >"$BUZZ_PASEO_AGENTS_FILE"
@@ -80,7 +86,8 @@ for data in '' '[]' '[{}]'; do
 done
 printf '[{"id":"worker","label":"Worker","agent":"%064d"}]' 2 >"$BUZZ_PASEO_AGENTS_FILE"
 node check-order-up-agents.mjs
-export BUZZ_PASEO_AGENTS=$(cat "$BUZZ_PASEO_AGENTS_FILE")
+BUZZ_PASEO_AGENTS=$(cat "$BUZZ_PASEO_AGENTS_FILE")
+export BUZZ_PASEO_AGENTS
 rm "$BUZZ_PASEO_AGENTS_FILE"
 if node check-order-up-agents.mjs; then exit 1; fi
 unset BUZZ_PASEO_AGENTS_FILE

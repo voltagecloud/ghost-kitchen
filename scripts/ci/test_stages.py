@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -32,6 +33,78 @@ class Enrollment(unittest.TestCase):
                 if arg.startswith("scripts/"):
                     self.assertTrue((root / arg).is_file(), arg)
 
+    def test_order_up_manifest_dag_and_templates(self):
+        root = Path(__file__).resolve().parents[2]
+        manifest = tomllib.loads((root / ".order-up.toml").read_text())
+        stages = manifest["stages"]
+        # Matches order-up-controller MAX_STAGES.
+        self.assertLessEqual(len(stages), 16)
+
+        allowed_templates = {"ci-rust", "ci-test-runner", "ci-test-services", "ci-rust-warmer"}
+        for name, stage in stages.items():
+            template = stage.get("sandbox_template")
+            self.assertIn(template, allowed_templates, f"stage {name} template {template!r}")
+            self.assertIs(stage.get("parallel_sandbox"), True, f"stage {name} should allow parallel_sandbox")
+            for dep in stage.get("depends_on", []):
+                self.assertIn(dep, stages, f"stage {name} depends on unknown stage {dep}")
+
+        # Verify DAG acyclicity via Kahn's algorithm.
+        in_degree = {name: len(stage.get("depends_on", [])) for name, stage in stages.items()}
+        dependents = {name: [] for name in stages}
+        for name, stage in stages.items():
+            for dep in stage.get("depends_on", []):
+                dependents[dep].append(name)
+        queue = [name for name, deg in in_degree.items() if deg == 0]
+        visited = 0
+        while queue:
+            cur = queue.pop()
+            visited += 1
+            for nxt in dependents[cur]:
+                in_degree[nxt] -= 1
+                if in_degree[nxt] == 0:
+                    queue.append(nxt)
+        self.assertEqual(visited, len(stages), "stage DAG contains a cycle")
+
+        # Verify Stage A -> Stage B artifact handoff and path superset invariants.
+        build = stages["build-tests"]
+        self.assertEqual(build["sandbox_template"], "ci-rust")
+        self.assertEqual(build["produces_artifact"], "nextest-ci")
+        build_paths = set(build["paths"])
+
+        expected_consumers = {
+            "unit": "ci-test-runner",
+            "postgres-buzz-db": "ci-test-services",
+            "postgres-other": "ci-test-services",
+            "integration": "ci-test-services",
+        }
+        for consumer, expected_template in expected_consumers.items():
+            stage = stages[consumer]
+            self.assertEqual(stage["sandbox_template"], expected_template)
+            self.assertIn("build-tests", stage["depends_on"])
+            self.assertEqual(stage["consumes_artifact"], "nextest-ci")
+            self.assertTrue(
+                set(stage["paths"]).issubset(build_paths),
+                f"{consumer}.paths must be a subset of build-tests.paths",
+            )
+
+        # Verify main-only cache warmer never triggers on PR verification/quick.
+        warmer = stages["cache-warm"]
+        self.assertEqual(warmer["sandbox_template"], "ci-rust-warmer")
+        self.assertFalse(set(warmer["trigger"]) & {"quick", "verification"})
+
+        # Verify full Helm chart stage parity.
+        self.assertIn("scripts/ci/helm-full.sh", stages["helm-chart"]["argv"])
+
+    def test_nextest_config_bundles_helper_binaries(self):
+        root = Path(__file__).resolve().parents[2]
+        nextest = tomllib.loads((root / ".config/nextest.toml").read_text())
+        includes = nextest["profile"]["default"]["archive"]["include"]
+        paths = {entry["path"] for entry in includes}
+        self.assertTrue({"ci/buzz-relay", "ci/buzz", "ci/git-credential-nostr"}.issubset(paths))
+        for entry in includes:
+            self.assertEqual(entry["relative-to"], "target")
+            self.assertEqual(entry["on-missing"], "ignore")
+
 
 class Stages(unittest.TestCase):
     def setUp(self):
@@ -53,14 +126,17 @@ sys.exit(int(os.environ.get('FAIL_CARGO', 0)))
 
     def stub(self, name, contents):
         path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(contents + "\n")
         path.chmod(0o755)
+        return path
 
-    def stage(self, script, mode, status=0, **env):
+    def stage(self, script, *args, status=0, path_override=None, **env):
         self.log.write_text("")
+        path_val = path_override if path_override is not None else f"{self.root}:{os.environ['PATH']}"
         result = subprocess.run(
-            ["bash", f"scripts/ci/{script}.sh", mode], cwd=self.root,
-            env={"PATH": f"{self.root}:{os.environ['PATH']}", **env},
+            ["bash", f"scripts/ci/{script}.sh", *args], cwd=self.root,
+            env={"PATH": path_val, **env},
             text=True, capture_output=True,
         )
         self.assertEqual(result.returncode, status, result.stderr)
@@ -89,6 +165,66 @@ sys.exit(int(os.environ.get('FAIL_CARGO', 0)))
                                         ORDER_UP_PACKAGES=packages), full)
         self.assertEqual(self.stage("unit", "full", status=9, FAIL_CARGO="9"), full[:1])
 
+    def test_unit_archive_mode_zero_compile_and_zero_cargo(self):
+        archive = self.root / "target/ci/nextest-ci.tar.zst"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(b"stub-archive")
+
+        # Full archive run uses a single nextest invocation with zero --locked or --doc.
+        full_calls = self.stage("unit", "--archive", "full", ORDER_UP_ARTIFACT_IN=str(archive))
+        self.assertEqual(len(full_calls), 1)
+        self.assertIn("--archive-file", full_calls[0])
+        self.assertIn(str(archive), full_calls[0])
+        self.assertIn("--workspace-remap", full_calls[0])
+        self.assertNotIn("--locked", full_calls[0])
+        self.assertNotIn("--doc", full_calls[0])
+        self.assertIn("package(buzz-relay)", full_calls[0][-1])
+        self.assertIn("binary(=boot_lifecycle)", full_calls[0][-1])
+
+        # Scoped archive run selects only requested packages plus empty_ok --no-tests=pass.
+        scoped_calls = self.stage(
+            "unit", "--archive", "order-up",
+            ORDER_UP_TIER="scoped",
+            ORDER_UP_PACKAGES="buzz-core buzz-auth sprig",
+            ORDER_UP_ARTIFACT_IN=str(archive),
+        )
+        self.assertEqual(len(scoped_calls), 2)
+        self.assertIn("package(buzz-core)", scoped_calls[0][-1])
+        self.assertIn("binary(=mesh_jwks_proxy)", scoped_calls[0][-1])
+        self.assertNotIn("package(buzz-relay)", scoped_calls[0][-1])
+        self.assertIn("--no-tests=pass", scoped_calls[1])
+        self.assertIn("package(sprig)", scoped_calls[1][-1])
+
+        # Works inside ci-test-runner when cargo is completely absent and only cargo-nextest exists.
+        no_cargo_bin = self.root / "no-cargo-bin"
+        no_cargo_bin.mkdir()
+        (no_cargo_bin / "python3").symlink_to(sys.executable)
+        for tool in ("bash", "sh", "dirname"):
+            found = shutil.which(tool)
+            if found:
+                (no_cargo_bin / tool).symlink_to(found)
+        cn = no_cargo_bin / "cargo-nextest"
+        cn.write_text(f"""#!/usr/bin/env python3
+import json, sys
+with open({str(self.log)!r}, 'a') as out:
+    print(json.dumps(['cargo-nextest', *sys.argv[1:]]), file=out)
+""")
+        cn.chmod(0o755)
+        zero_cargo = self.stage(
+            "unit", "--archive", "order-up",
+            path_override=str(no_cargo_bin),
+            ORDER_UP_TIER="scoped",
+            ORDER_UP_PACKAGES="buzz-core",
+            ORDER_UP_ARTIFACT_IN=str(archive),
+        )
+        self.assertEqual(len(zero_cargo), 1)
+        self.assertEqual(zero_cargo[0][:3], ["cargo-nextest", "nextest", "run"])
+        self.assertIn("--archive-file", zero_cargo[0])
+
+        # Missing archive fails fast.
+        self.stage("unit", "--archive", "full", status=1,
+                   ORDER_UP_ARTIFACT_IN=str(self.root / "missing.tar.zst"))
+
     def test_clippy_scope(self):
         scoped = self.stage("clippy", "order-up", ORDER_UP_TIER="pr",
                             ORDER_UP_PACKAGES="buzz-core buzz-auth")[0]
@@ -108,6 +244,111 @@ sys.exit(int(os.environ.get('FAIL_CARGO', 0)))
             self.assertEqual(self.stage("postgres", lane, status=5,
                                         PACKAGES=packages, FAIL_SCAN="5"), [])
 
+    def test_postgres_scoping_and_archive_mode(self):
+        packages = "buzz-admin\nbuzz-db\nbuzz-search"
+        archive = self.root / "target/ci/nextest-ci.tar.zst"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(b"stub-archive")
+
+        # Scoped PR touching only buzz-admin: buzz-db lane skips cleanly with exit 0;
+        # other lane runs only buzz-admin from archive with default() filter.
+        self.assertEqual(
+            self.stage("postgres", "--archive", "buzz-db",
+                       PACKAGES=packages, ORDER_UP_TIER="scoped",
+                       ORDER_UP_PACKAGES="buzz-core buzz-admin",
+                       ORDER_UP_ARTIFACT_IN=str(archive)),
+            [],
+        )
+        other_call, = self.stage(
+            "postgres", "--archive", "other",
+            PACKAGES=packages, ORDER_UP_TIER="scoped",
+            ORDER_UP_PACKAGES="buzz-core buzz-admin",
+            ORDER_UP_ARTIFACT_IN=str(archive),
+        )
+        self.assertEqual(
+            other_call,
+            [
+                "wrapper",
+                "--archive-file", str(archive),
+                "--workspace-remap", ".",
+                "-E", "default() & (package(buzz-admin)) & (kind(lib) | kind(test))",
+            ],
+        )
+
+        # Full tier runs all packages in the lane from the archive.
+        full_other, = self.stage(
+            "postgres", "--archive", "other",
+            PACKAGES=packages, ORDER_UP_TIER="full",
+            ORDER_UP_ARTIFACT_IN=str(archive),
+        )
+        self.assertIn("package(buzz-admin) | package(buzz-search)", full_other[-1])
+        self.assertNotIn("--locked", full_other)
+
+        # Missing archive fails fast when packages are affected.
+        self.stage("postgres", "--archive", "buzz-db", status=1,
+                   PACKAGES=packages, ORDER_UP_ARTIFACT_IN=str(self.root / "missing.tar.zst"))
+
+    def test_build_archive_full_scoped_and_mold(self):
+        # Record RUSTFLAGS along with cargo argv.
+        self.stub("cargo", """#!/usr/bin/env python3
+import json, os, sys
+with open('commands', 'a') as out:
+    print(json.dumps({"argv": sys.argv[1:], "rustflags": os.environ.get("RUSTFLAGS", "")}), file=out)
+""")
+        self.stub("mold", "#!/bin/sh\nexit 0")
+        out_path = str(self.root / "out/nextest-ci.tar.zst")
+
+        # Full build compiles helper binaries, archives full workspace, runs both doctests, enables mold.
+        full = self.stage("build-archive", "full", ORDER_UP_ARTIFACT_OUT=out_path)
+        self.assertEqual(len(full), 4)
+        self.assertEqual(full[0]["argv"][:4], ["build", "--locked", "--profile", "ci"])
+        self.assertIn("buzz-relay", full[0]["argv"])
+        self.assertIn("buzz-cli", full[0]["argv"])
+        self.assertIn("git-credential-nostr", full[0]["argv"])
+        self.assertEqual(full[1]["argv"][:5], ["nextest", "archive", "--locked", "--cargo-profile", "ci"])
+        self.assertIn("--workspace", full[1]["argv"])
+        self.assertIn(out_path, full[1]["argv"])
+        self.assertIn("-fuse-ld=mold", full[1]["rustflags"])
+        self.assertEqual(full[2]["argv"], ["test", "--locked", "-p", "buzz-auth", "--doc"])
+        self.assertEqual(full[3]["argv"], ["test", "--locked", "-p", "buzz-db", "--doc"])
+
+        # Scoped leaf PR skips helper binaries and archives only requested packages + matching doctests.
+        scoped = self.stage(
+            "build-archive", "order-up",
+            ORDER_UP_TIER="scoped",
+            ORDER_UP_PACKAGES="buzz-core buzz-auth",
+            ORDER_UP_ARTIFACT_OUT=out_path,
+        )
+        self.assertEqual(len(scoped), 2)
+        self.assertEqual(scoped[0]["argv"][:2], ["nextest", "archive"])
+        self.assertIn("--package=buzz-core", scoped[0]["argv"])
+        self.assertIn("--package=buzz-auth", scoped[0]["argv"])
+        self.assertNotIn("--workspace", scoped[0]["argv"])
+        self.assertEqual(scoped[1]["argv"], ["test", "--locked", "-p", "buzz-auth", "--doc"])
+
+        # Scoped PR touching buzz-cli builds helper binaries and includes buzz-relay + buzz-test-client.
+        cli_scoped = self.stage(
+            "build-archive", "order-up",
+            ORDER_UP_TIER="pr",
+            ORDER_UP_PACKAGES="buzz-cli",
+            ORDER_UP_ARTIFACT_OUT=out_path,
+        )
+        self.assertEqual(len(cli_scoped), 2)
+        self.assertEqual(cli_scoped[0]["argv"][0], "build")
+        self.assertIn("--package=buzz-cli", cli_scoped[1]["argv"])
+        self.assertIn("--package=buzz-relay", cli_scoped[1]["argv"])
+        self.assertIn("--package=buzz-test-client", cli_scoped[1]["argv"])
+
+        # BUZZ_DISABLE_MOLD=1 suppresses mold injection.
+        no_mold = self.stage(
+            "build-archive", "order-up",
+            ORDER_UP_TIER="scoped",
+            ORDER_UP_PACKAGES="buzz-core",
+            BUZZ_DISABLE_MOLD="1",
+            ORDER_UP_ARTIFACT_OUT=out_path,
+        )
+        self.assertNotIn("mold", no_mold[0]["rustflags"])
+
     def test_integration_build_and_run_agree(self):
         db, e2e, tools = self.stage("integration", "build")
         self.assertIn("buzz-relay", db)
@@ -126,6 +367,143 @@ sys.exit(int(os.environ.get('FAIL_CARGO', 0)))
         self.assertIn("--no-fail-fast", relay)
         self.assertIn("binary(=e2e_relay) &", relay[-1])
         self.assertEqual(relay[-1].count("test("), 10)
+
+    def test_integration_full_archive_and_no_docker(self):
+        # Scoped PR touching an unrelated crate exits 0 with no commands run.
+        self.assertEqual(
+            self.stage("integration-full", "--archive",
+                       ORDER_UP_TIER="scoped",
+                       ORDER_UP_PACKAGES="buzz-sandbox-reaper"),
+            [],
+        )
+
+        # Create a real .tar.zst-like archive stub handled by a stubbed tar that populates extract_dir.
+        archive = self.root / "in/nextest-ci.tar.zst"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(b"archive-bytes")
+        (self.root / "scripts/reconcile-schema-after-pgschema.sql").write_text("-- reconcile\n")
+        (self.root / "schema").mkdir(exist_ok=True)
+        (self.root / "schema/schema.sql").write_text("-- schema\n")
+
+        # Build a clean bin dir WITHOUT cargo and WITHOUT docker.
+        clean = self.root / "clean-bin"
+        clean.mkdir()
+        (clean / "python3").symlink_to(sys.executable)
+        for tool in ("bash", "sh", "dirname", "mktemp", "rm", "cat", "sleep", "kill", "seq", "tail", "mkdir", "env"):
+            found = shutil.which(tool)
+            if found:
+                (clean / tool).symlink_to(found)
+
+        def clean_stub(name, body):
+            p = clean / name
+            p.write_text(body + "\n")
+            p.chmod(0o755)
+
+        log_path = str(self.log)
+        clean_stub("tar", f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+with open({log_path!r}, 'a') as out:
+    print(json.dumps(['tar', *sys.argv[1:]]), file=out)
+dest = pathlib.Path(sys.argv[sys.argv.index('-C') + 1])
+(dest / 'target/nextest').mkdir(parents=True, exist_ok=True)
+(dest / 'target/nextest/binaries-metadata.json').write_text('{{}}')
+(dest / 'target/nextest/cargo-metadata.json').write_text('{{}}')
+(dest / 'target/ci').mkdir(parents=True, exist_ok=True)
+for b in ('buzz-relay', 'buzz', 'git-credential-nostr'):
+    bp = dest / 'target/ci' / b
+    bp.write_text('#!/bin/sh\\nsleep 30\\n')
+    bp.chmod(0o755)
+""")
+        clean_stub("cargo-nextest", f"""#!/usr/bin/env python3
+import json, sys
+with open({log_path!r}, 'a') as out:
+    print(json.dumps(['cargo-nextest', *sys.argv[1:]]), file=out)
+""")
+        clean_stub("pg_isready", "#!/bin/sh\nexit 0")
+        clean_stub("redis-cli", f"""#!/usr/bin/env python3
+import json, sys
+with open({log_path!r}, 'a') as out:
+    print(json.dumps(['redis-cli', *sys.argv[1:]]), file=out)
+print('PONG')
+""")
+        clean_stub("curl", """#!/usr/bin/env python3
+import sys
+if any('_readiness' in a for a in sys.argv):
+    sys.stdout.write('200')
+""")
+        clean_stub("pgschema", f"""#!/usr/bin/env python3
+import json, sys
+with open({log_path!r}, 'a') as out:
+    print(json.dumps(['pgschema', *sys.argv[1:]]), file=out)
+""")
+        clean_stub("psql", f"""#!/usr/bin/env python3
+import json, sys
+with open({log_path!r}, 'a') as out:
+    print(json.dumps(['psql', *sys.argv[1:]]), file=out)
+""")
+        clean_stub("openssl", "#!/bin/sh\necho 0000000000000000000000000000000000000000000000000000000000000001")
+        clean_stub("docker", "#!/bin/sh\necho 'docker must not be called' >&2\nexit 99")
+        self.stub("scripts/start-relay-for-tests.sh", f"""#!/usr/bin/env python3
+import json, os, sys
+with open({log_path!r}, 'a') as out:
+    print(json.dumps(['start-relay', os.environ.get('BUZZ_EXTERNAL_SERVICES', ''), *sys.argv[1:]]), file=out)
+""")
+
+        calls = self.stage(
+            "integration-full", "--archive",
+            path_override=str(clean),
+            ORDER_UP_ARTIFACT_IN=str(archive),
+        )
+        tools_called = [c[0] for c in calls]
+        self.assertIn("tar", tools_called)
+        self.assertIn("pgschema", tools_called)
+        self.assertIn("psql", tools_called)
+        self.assertIn("start-relay", tools_called)
+        self.assertNotIn("docker", tools_called)
+        self.assertEqual(tools_called.count("cargo-nextest"), 7)
+        self.assertTrue(any(c == ["redis-cli", "-h", "127.0.0.1", "-p", "6379", "FLUSHALL"] for c in calls))
+        self.assertTrue(any(c == ["start-relay", "1", "--no-build"] for c in calls))
+        nextest_calls = [c for c in calls if c[0] == "cargo-nextest"]
+        for c in nextest_calls:
+            self.assertEqual(c[:3], ["cargo-nextest", "nextest", "run"])
+            self.assertIn("--target-dir-remap", c)
+            self.assertIn("--workspace-remap", c)
+
+    def test_helm_full_sequence(self):
+        chart = self.root / "deploy/charts/buzz"
+        (chart / "ci").mkdir(parents=True)
+        (chart / "tests/fixtures").mkdir(parents=True)
+        (chart / "examples").mkdir(parents=True)
+        (chart / "ci/eval-values.yaml").write_text("{}\n")
+        (chart / "tests/fixtures/prod-values.yaml").write_text("{}\n")
+        (chart / "examples/min-values.yaml").write_text("{}\n")
+
+        log_path = str(self.log)
+        for cmd in ("helm", "ct"):
+            self.stub(cmd, f"""#!/usr/bin/env python3
+import json, sys
+with open({log_path!r}, 'a') as out:
+    print(json.dumps([{cmd!r}, *sys.argv[1:]]), file=out)
+""")
+        self.stub("scripts/test-chart-packaging.sh", f"""#!/usr/bin/env python3
+import json, sys
+with open({log_path!r}, 'a') as out:
+    print(json.dumps(['test-chart-packaging', *sys.argv[1:]]), file=out)
+""")
+
+        calls = self.stage("helm-full", "deploy/charts/buzz")
+        self.assertEqual(calls[0], ["helm", "dependency", "build", "deploy/charts/buzz"])
+        self.assertEqual(calls[1], ["test-chart-packaging", "deploy/charts/buzz"])
+        self.assertEqual(calls[2], ["ct", "lint", "--config", "ct.yaml", "--all"])
+        self.assertEqual(calls[3], ["helm", "unittest", "deploy/charts/buzz"])
+        template_calls = calls[4:]
+        self.assertEqual(len(template_calls), 3)
+        rendered_files = {c[-1] for c in template_calls}
+        self.assertEqual(rendered_files, {
+            "deploy/charts/buzz/ci/eval-values.yaml",
+            "deploy/charts/buzz/tests/fixtures/prod-values.yaml",
+            "deploy/charts/buzz/examples/min-values.yaml",
+        })
 
 
 if __name__ == "__main__":

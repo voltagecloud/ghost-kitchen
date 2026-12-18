@@ -1458,14 +1458,18 @@ removable with `kubectl delete`.
 `cpu_limit`, `memory_limit`, `inactivity_seconds`, `service_account`.
 The optional `pod_options` object adds `node_selector`, `tolerations`,
 `workspace_size_limit`, `ephemeral_storage_request`, `ephemeral_storage_limit`,
-`active_deadline_seconds`, `setup_pending`, `enable_subagents`, and `priority_class_name`.
+`active_deadline_seconds`, `enable_subagents`, `tool_isolation`,
+`priority_class_name`, `profile_secret_name`, and `git_mirror_claim`.
 Staging uses separate priority classes to enforce five primary sessions independently of worker slots; configure the class from the Terraform output.
 Configured options participate in the create-intent fingerprint; omitted options preserve existing behavior.
 The provider rejects unknown options, nonpositive deadlines, and storage values that are not non-negative Kubernetes quantities.
 It also rejects a zero `workspace_size_limit` or `ephemeral_storage_limit`.
 Each toleration accepts only `key`, `operator` (`Exists` or `Equal`), `value`, `effect` (`NoSchedule`, `PreferNoSchedule`, or `NoExecute`), and `tolerationSeconds`.
 Kubernetes validates the remaining scheduling rules, including a storage request that is larger than its limit.
-`priority_class_name` is trimmed and must be a PriorityClass name (a DNS subdomain); a blank value is rejected.
+`priority_class_name`, `profile_secret_name`, and `git_mirror_claim` are trimmed and must be valid DNS subdomain names; blank values are rejected.
+`profile_secret_name` mounts the named Kubernetes Secret read-only (`defaultMode: 0o400`) at `/run/buzz-profile` exclusively on `agent` (UID `10001`, never `tools`) and sets `BUZZ_DEVELOPER_PROFILE_FILE=/run/buzz-profile/profile.json`, avoiding a runtime AWS CLI subprocess fork.
+`git_mirror_claim` mounts the named PersistentVolumeClaim read-only at `/var/lib/buzz-git-mirror` exclusively on `agent` (UID `10001`, never `tools`) and sets `BUZZ_GIT_MIRROR_DIR=/var/lib/buzz-git-mirror` for local bare-mirror prefetch in `job-git.py`.
+`tool_isolation` runs tools in a separate `tools` container (UID `10002`, primary GID `10002`, pod `fsGroup: 10001`, `fsGroupChangePolicy: OnRootMismatch`) behind `/run/buzz-tools/tools.sock` (mounted read-only on `agent`), using the shared layout constants in `buzz_sdk::isolation` (`crates/buzz-sdk/src/isolation.rs`). See [the tool-isolation runtime guide](../voltage/paseo-credential-isolation-runtime.md).
 `enable_subagents` requires `service_account`, so that the token is never minted for the namespace's `default` ServiceAccount.
 The absolute deadline includes startup and active work, independently of the harness inactivity timer.
 
@@ -1847,85 +1851,88 @@ have ended (30-day tombstone retention).
 
 #### Managed job journal
 
-Job reporting is opt-in. A trusted manager can attach one already provisioned
-claim to an isolated developer thread. It must verify the full launch against
-the controller's issuance record, including the repository and attempt, before
-setting any job fields. The request cannot supply the pin. Ordinary launches,
-direct kubeconfig launches and deny-only sessions get no new storage.
+Job reporting is opt-in. A trusted manager can bind a scoped job attempt to an
+isolated developer thread, using either direct HTTP telemetry ingest or a signed
+NIP-JE controller grant. The request cannot supply the pin.
+Ordinary launches, direct kubeconfig launches, and deny-only sessions get no
+job journal mount.
 
-The manager sets `BUZZ_JOB_EVENT_JOURNAL` in its own target environment to
-`<derived name>@<PVC UID>`. The provider consumes the pin and checks the live
-bound claim in the developer namespace. It needs permission to get that PVC.
-It also requires a pinned agent image, tool isolation, the matching single-project
-grant, scope and controller key, and the socket
-`/run/buzz-job/private/events.sock`. Sub-agents and account PVCs are excluded.
-The manager must retain the original pin across retries and explicit recovery.
+The manager sets `BUZZ_JOB_EVENT_JOURNAL` in its own target environment to the
+deterministic binding pin (`job-<48hex>`). The provider consumes the pin and
+mounts a Pod-local in-memory `emptyDir` (`medium: Memory`, `sizeLimit: 4Mi`)
+at `/run/buzz-job` exclusively on the `agent` container (UID `10001`), never on
+`tools` (UID `10002`). It requires a pinned agent image, `tool_isolation: true`,
+`enable_subagents: false`, `/run/buzz-job/private/events.sock`, a valid
+`BUZZ_JOB_EVENT_SCOPE`, and either:
 
-Use a worker image that supports a separate job controller key
-(`BUZZ_JOB_EVENT_OWNER`, added in [#26](https://github.com/voltagecloud/ghost-kitchen/pull/26)).
-The controller signs the grant. The chat owner remains the agent's conversation
-identity. Older workers expect the chat owner to sign the grant and refuse
-this launch. Verify the pinned worker can open and replay the journal with
-distinct keys before enabling reporting.
+- **Direct HTTP ingest:** `BUZZ_JOB_EVENT_INGEST_URL` (valid `http://` or
+  `https://` URL without credentials or fragment),
+  `BUZZ_JOB_EVENT_INGEST_TOKEN_FILE=/run/buzz-job-ingest/token`, and manager-only
+  `BUZZ_JOB_EVENT_INGEST_TOKEN_DATA` (stripped before `envFrom`). The provider
+  creates an immutable, Sandbox-owner-referenced Secret
+  `buzz-job-ingest-<generation>` (key `token`) and mounts it read-only with mode
+  `0400` at `/run/buzz-job-ingest/token` exclusively on `agent` (UID `10001`),
+  never on `tools` (UID `10002`). Managed launches reject inline
+  `BUZZ_JOB_EVENT_INGEST_TOKEN`.
+- **Nostr relay fallback (NIP-JE):** a matching single-project
+  `BUZZ_JOB_EVENT_GRANT` and controller key (`BUZZ_JOB_EVENT_OWNER`, added in
+  [#26](https://github.com/voltagecloud/ghost-kitchen/pull/26)). The controller
+  signs the grant while the chat owner remains the agent's conversation identity.
+  If a deployment runs `buzz-job-receiver`, its `GrantStore` accepts Kubernetes
+  `fsGroup` setgid (`02700`) directories.
 
-Provision one dedicated filesystem per attempt. Use compact JSON arrays and
-lowercase SHA-256 hex for these derivations.
+The binding pin uses compact JSON arrays and lowercase SHA-256 hex:
 
-1. Hash `[controller, producer, scope]` using the SDK public key and `ScopeIds`
-   serialization. This is the journal file stem.
+1. Compute the journal file stem:
+   - NIP-JE grant mode: hash `[controller, producer, scope]`.
+   - Direct HTTP-only mode: hash `["http-ingest-v1", producer, scope, ingest_url]`.
 2. Hash `[namespace, chat_owner, relay_url, channel_id, thread_root, stem]`.
-   Prefix the first 48 hex digits with `job-` to get the claim name.
-3. At initial provisioning only, create a regular `.claim-<PVC UID>` marker
-   at the root, a `private` directory owned by 10001:10001 with mode 0700,
-   and a regular `private/<stem>.json` owned by the same user and group
-   containing `{"next_seq":0,"pending":[]}`. Never reinitialize an existing
-   attempt. A missing file requires recovery from trusted storage.
+   Prefix the first 48 hex digits with `job-` to get the binding pin.
+3. The create intent records `job-journal-v2:<pin>` plus `:isolated-v1` when
+   `BUZZ_JOB_EVENT_ISOLATED=1` and `:http-ingest-v1` when direct HTTP ingest is
+   active.
 
-Qualify the storage driver before enablement. The volume root must already
-satisfy group 10001 and the kubelet's setgid and group access requirements.
-The pod uses `OnRootMismatch`. Verify that remounts preserve the private
-directory and that advisory locks, atomic rename and directory sync work.
-Enforce exclusive attachment and restrict claim creation, replacement and pod
-mounts through cluster policy. A read-only init container checks storage before
-the agent starts. Only the agent gets a writable mount, outside the workspace
-and checkpoint. Tools have no journal or direct job socket access.
-
-Retain the volume through explicit session recovery and receipt replay. The
-original pod UID rule still applies. Delete only after the controller confirms
-the attempt is terminal, all observations are acknowledged, every writer has
-stopped and retention has elapsed. Check the original claim UID at deletion.
-Quarantine missing, mismatched or corrupt state for operator recovery.
+On first start inside the Pod, `buzz-acp` creates `/run/buzz-job/private`
+(`0700`, clearing any `fsGroup` setgid bit) and initializes its `Outbox`
+(`0600` temp files even under `umask 002`) cleanly without any pre-seeded PVC,
+throwaway `seed-job-*` Pod, `check-job-journal` initContainer, or
+`BUZZ_JOB_JOURNAL_ZONES`. Only `agent` gets `/run/buzz-job`, outside the
+workspace and checkpoint. `tools` has no journal, ingest token, or direct job
+socket access.
 
 #### Isolated build observations
 
 For a dedicated build thread, the manager may also set
 `BUZZ_JOB_EVENT_ISOLATED=1` alongside its journal pin. Both settings are
 consumed by the provider. The mode is part of the launch identity and must
-stay fixed on recovery. If the manager loses the original claim, UID or
-isolation setting, recovery refuses to replace the ended Sandbox. Restore
-the original settings before retrying, even after an interrupted recovery.
-This mode requires a matching image with the controller
-pin, bridge filtering and wrapper protocol. Leave it unset for ordinary
-tools that use the relay CLI. In this mode the bridge withholds the relay
-signing key, owner attestation and extra environment variables from tools.
-The harness still handles chat and owner receipts.
+stay fixed on recovery. If the manager loses the original pin, isolation, or
+HTTP-ingest setting, recovery refuses to replace the ended Sandbox. Restore the
+original settings before retrying, even after an interrupted recovery.
+In this mode the `tools` container moves to `initContainers` with
+`restartPolicy: Always` (Kubernetes native sidecar) so it exits when `agent`
+stops, and the bridge withholds the relay signing key, owner attestation, and
+extra environment variables from `tools`.
+The harness still handles chat, observations, and receipts.
 
-The Pod adds a 1 MiB in-memory volume at `/run/buzz-observations` in the
-agent and `/run/buzz-tools-observations` in tools. Only the agent can
-write it. The tools wrapper connects to `submit.sock` after
-releasing the gate slot. Both sides check Unix peer credentials. Each
+The Pod adds a 1 MiB in-memory volume at `/run/buzz-observations` (RW) in
+`agent` and `/run/buzz-tools-observations` (RO) in `tools`. Only `agent` can
+write it. The tools wrapper connects to `submit.sock` after releasing the gate
+slot. Both sides check Unix peer credentials (`UID 10002` for `tools`). Each
 connection has a fresh challenge and accepts one frame of at most 512 bytes
-within 250 ms. The wrapper reports a named runner, outcome, elapsed time
-and optional gate admission. The agent derives the split and persists all
-observations in one outbox update before replying. An unconfirmed submission
-warns without retrying or changing the build exit status. The owner still
-acknowledges each encrypted observation separately.
+within 250 ms (bounded to 16 concurrent accepts). The wrapper reports a named
+runner, outcome, elapsed time, and optional gate admission. The agent derives
+the split and persists all observations in one outbox update before replying.
+`buzz-acp` delivers queued observations with exponential backoff (`1s` to `30s`)
+and drains pending outbox entries on shutdown—either as direct JSON batches to
+`BUZZ_JOB_EVENT_INGEST_URL` (Order Up `POST /api/v1/job-events`) or, when unset,
+as signed NIP-JE events over the Nostr relay. An unconfirmed submission warns
+without retrying or changing the build exit status.
 
 A replacement Pod gets a fresh socket volume and replays only its private
 journal. Reusing a frame fails even on a new connection to the same Pod.
 Any process running as the tools user can invent a new observation. Treat
 these timings and results as untrusted reports. Never use them to authorize
-verification, landing or release.
+verification, landing, or release.
 
 ### Sandbox error codes
 
@@ -2264,7 +2271,33 @@ omits both when disabled, because older managers refuse unknown fields.
 | `--private-key-file <path>` | `BUZZ_PRIVATE_KEY_FILE` | unset: the key (nsec or hex) is read from `BUZZ_PRIVATE_KEY` |
 | `--auth-tag <json>` | `BUZZ_AUTH_TAG` | unset |
 | `--sandbox-provider-config <json>` | `BUZZ_SANDBOX_PROVIDER_CONFIG` | unset: each request's own fields stand |
+| `--mention-launch` | `BUZZ_SANDBOX_MENTION_LAUNCH` | `false` |
 | `--github-api-url <url>` | `BUZZ_GITHUB_API_URL` | `https://api.github.com`; `http://` only to a loopback host |
+| `--jobs-listen <addr>` | `BUZZ_SANDBOX_JOBS_LISTEN` | unset: direct jobs HTTP API disabled |
+| `--jobs-token-file <path>` | `BUZZ_SANDBOX_JOBS_TOKEN_FILE` | required when `--jobs-listen` is set (mode `0400`/`0440`/`0600`) |
+
+**Direct jobs HTTP API.** When `--jobs-listen` and `--jobs-token-file` are set,
+`buzz-sandbox-reaper serve` exposes an internal HTTP listener alongside its
+relay loop for controllers such as Order Up. Startup fails closed if the token
+file is missing, empty, larger than 4 KiB, or outside mode `0400`, `0440`, or
+`0600` (same-directory kubelet Secret symlinks are allowed). Every request is
+capped at 64 KiB and requires `Authorization: Bearer <token>`, re-read from disk
+and checked via constant-time SHA-256 digest and length comparison:
+
+- `POST /v1/jobs/start` starts a job-scoped, tool-isolated Sandbox in one atomic
+  call, bypassing `<!-- order-up-bind -->`, `Op::JobBind`, `job-bind-*` Secrets,
+  and mention-launch. It enforces `pod_options.tool_isolation=true` and
+  `pod_options.enable_subagents=false`, strips `BUZZ_JOB_EVENT_*`,
+  `BUZZ_DENY_ONLY`, `BUZZ_ACP_NO_PRESENCE`, `BUZZ_ACP_REPLAY_FLOOR*`,
+  `BUZZ_DEVELOPER_*`, and `BUZZ_CHECKPOINT_*` from caller `env`, requires
+  `job_events` with `(ingest_url, ingest_token)` or `(owner, grant)` (or both),
+  and returns `{"ok": true, "sandbox_name", "namespace", "pod_uid"}`.
+- `POST /v1/jobs/stop` stops a Sandbox in the configured `developer` namespace
+  by `sandbox_name` or `(channel_id, thread_root)` (plus optional `agent_pubkey`)
+  and returns `{"ok": true, "sandbox_name", "namespace", "state"}`.
+
+See [Ghost Kitchen with Order Up](order-up.md) for the end-to-end direct flow
+diagram and UID `10001`/`10002` isolation matrix.
 
 `BUZZ_SANDBOX_PROVIDER_CONFIG` is a JSON object of Kubernetes
 `provider_config` fields that the manager sets on every request, replacing

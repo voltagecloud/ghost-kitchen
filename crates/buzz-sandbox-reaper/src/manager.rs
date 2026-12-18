@@ -48,8 +48,6 @@ pub struct ManagerConfig {
     developers: HashMap<PublicKey, Developer>,
     /// Job controller pubkey to its developer's owner pubkey.
     job_controllers: HashMap<PublicKey, PublicKey>,
-    /// Optional StorageClass name for managed per-attempt job journal PVCs.
-    job_journal_storage_class: Option<String>,
     private_workers: BTreeMap<String, crate::private_workers::PrivateWorker>,
     /// The bucket every developer's checkpoints go to, under `<id>/`.
     checkpoint_bucket: String,
@@ -83,7 +81,7 @@ pub struct Developer {
     /// start (`voltage/paseo-public-workspaces.md`, Decision 4 step 1).
     pub deny_only: Option<crate::deny_only::Sandbox>,
     /// Optional trusted job controller pubkey (distinct from `owner`) allowed
-    /// to bind scoped NIP-JE grants and private journal PVCs via `Op::JobBind`.
+    /// to bind scoped NIP-JE grants via `Op::JobBind`.
     pub job_controller: Option<PublicKey>,
 }
 
@@ -116,7 +114,10 @@ struct ConfigFile {
     claude_subscription_routing: Option<bool>,
     #[serde(default)]
     claude_runner: Option<ClaudeRunnerEntry>,
+    /// Deprecated and ignored; managed job journals use Pod-local memory emptyDir.
+    /// Accepted on parse so existing ConfigMaps do not fail startup.
     #[serde(default)]
+    #[allow(dead_code)]
     job_journal_storage_class: Option<String>,
 }
 
@@ -299,13 +300,6 @@ impl ManagerConfig {
         if !is_bucket_name(&file.checkpoint_bucket) {
             return Err(ManagerConfigError::InvalidCheckpointBucket);
         }
-        if let Some(sc) = &file.job_journal_storage_class {
-            if !is_dns_label(sc) {
-                return Err(ManagerConfigError::Malformed(
-                    "job_journal_storage_class is invalid".into(),
-                ));
-            }
-        }
         let mut developers = HashMap::new();
         let mut job_controllers = HashMap::new();
         let mut routed_profiles = BTreeMap::new();
@@ -397,7 +391,6 @@ impl ManagerConfig {
         Ok(Self {
             developers,
             job_controllers,
-            job_journal_storage_class: file.job_journal_storage_class,
             private_workers: file.private_workers,
             checkpoint_bucket: file.checkpoint_bucket,
             shared_tasks: file.shared_tasks,
@@ -450,6 +443,11 @@ impl ManagerConfig {
     /// The developer whose owner key is `owner`.
     pub fn developer(&self, owner: &PublicKey) -> Option<&Developer> {
         self.developers.get(owner)
+    }
+
+    /// The developer whose configured developer ID is `id`.
+    pub fn developer_by_id(&self, id: &str) -> Option<&Developer> {
+        self.developers.values().find(|dev| dev.id == id)
     }
 
     /// The developer whose configured trusted job controller key is `controller`.
@@ -1090,8 +1088,6 @@ pub struct Manager {
     gateways: crate::gateway_index::GatewayIndex,
     /// Reads an owner's live gateway delegations.
     delegations: Box<dyn crate::gateway_delegation::Delegations>,
-    /// Whether `Op::JobBind` runs the rootless seed Pod (disabled in fake-API tests).
-    seed_job_journal: bool,
 }
 
 #[derive(Default)]
@@ -1445,7 +1441,6 @@ impl Manager {
             // Without hosted daemons there is no gateway to find.
             gateways: crate::gateway_index::GatewayIndex::new(!enrollment_hosts_daemons),
             delegations: Box::new(crate::gateway_delegation::RelayDelegations),
-            seed_job_journal: true,
         }
     }
 
@@ -1453,16 +1448,16 @@ impl Manager {
         &self.client
     }
 
-    pub(crate) fn sandbox_defaults(&self) -> &serde_json::Map<String, serde_json::Value> {
+    pub(crate) fn config(&self) -> &ManagerConfig {
+        &self.config
+    }
+
+    pub(crate) fn defaults(&self) -> &serde_json::Map<String, serde_json::Value> {
         &self.defaults
     }
 
-    pub(crate) fn job_journal_storage_class(&self) -> Option<&str> {
-        self.config.job_journal_storage_class.as_deref()
-    }
-
-    pub(crate) fn should_seed_job_journal(&self) -> bool {
-        self.seed_job_journal
+    pub(crate) fn default_relay_url(&self) -> Option<&str> {
+        self.list_relay.as_ref().map(|relay| relay.url.as_str())
     }
 
     pub(crate) fn has_job_controllers(&self) -> bool {
@@ -1481,12 +1476,6 @@ impl Manager {
         for namespace in namespaces {
             crate::job_binding::prune_expired(self.client(), &namespace, now_unix).await;
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn without_job_journal_seed(mut self) -> Self {
-        self.seed_job_journal = false;
-        self
     }
 
     /// Set the `provider_config` fields the manager decides for every
@@ -1933,7 +1922,7 @@ impl Manager {
         })
     }
 
-    fn shared_env(&self, developer: &Developer) -> BTreeMap<String, String> {
+    pub(crate) fn shared_env(&self, developer: &Developer) -> BTreeMap<String, String> {
         let mut env = self.config.launch_env(developer);
         if self.config.shared_tasks {
             env.insert(

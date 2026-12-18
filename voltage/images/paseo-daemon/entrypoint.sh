@@ -130,7 +130,7 @@ if (!gitToken && parse("GITHUB_READ_TOKEN_REPOSITORIES").length > 0) {
 // Built-in providers and the providers of bundled plugins start disabled.
 // Only the supported personal assistants and Buzz remote providers are enabled.
 // Keep antigravity reserved and disabled until its ACP permission policy is verified.
-const reserved = ["claude", "codex", "copilot", "cursor", "opencode", "pi", "omp", "antigravity", "hoplite", "muse"];
+const reserved = ["acp", "claude", "codex", "copilot", "cursor", "opencode", "pi", "omp", "antigravity", "hoplite", "muse"];
 const providers = Object.fromEntries(reserved.map((id) => [id, { enabled: false }]));
 
 // The same builder, shared with paseo-agents-watch, validates the manager's

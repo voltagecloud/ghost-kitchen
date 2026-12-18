@@ -33,7 +33,6 @@ setup_helper() (
 if [[ -n "${BUZZ_TOOLS_SOCKET:-}" ]]; then
     umask 002
 fi
-setup_helper python3 /usr/local/bin/buzz-agent-tool-isolation
 
 # Select the hosted guide unless the launch supplied its own base prompt policy.
 if [[ -z "${BUZZ_ACP_BASE_PROMPT_FILE:-}" && -z "${BUZZ_ACP_NO_BASE_PROMPT:-}" ]]; then
@@ -46,10 +45,13 @@ if [[ -z "${BUZZ_ACP_BASE_PROMPT_FILE:-}" && -z "${BUZZ_ACP_NO_BASE_PROMPT:-}" ]
     done
 fi
 
-if [[ -n "${BUZZ_DEVELOPER_PROFILE_ARN+x}" || -n "${BUZZ_DEVELOPER_ID+x}" ]]; then
+if [[ -n "${BUZZ_DEVELOPER_PROFILE_ARN+x}" || -n "${BUZZ_DEVELOPER_ID+x}" || -n "${BUZZ_DEVELOPER_PROFILE_FILE+x}" ]]; then
+    # profile.py applies tool_isolation in-process after stripping BUZZ_JOB_EVENT_*,
+    # avoiding a redundant Python interpreter startup on profile-backed Sandboxes.
     exec /usr/local/bin/buzz-agent-profile run -- "$@"
 fi
 
+setup_helper python3 /usr/local/bin/buzz-agent-tool-isolation
 setup_helper /usr/local/bin/buzz-agent-account init
 
 # Restore an explicitly requested checkpoint once, before the harness starts.

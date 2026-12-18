@@ -1,0 +1,439 @@
+name: Staging CI service images
+
+# Builds and offline-contract-tests native linux/arm64 staging CI infrastructure
+# images (order-up-ci namespace) on pull requests (read-only, no cloud credentials).
+#
+# Publishing is strictly opt-in: manual workflow_dispatch on refs/heads/main
+# with inputs.publish=true and repository variable GHOST_KITCHEN_STAGING_PUBLISH=true.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ci-services-images.yml
+      - voltage/images/ci-services/**
+      - voltage/images/ci-base/builder/**
+      - voltage/images/paseo-daemon/order-up-source.env
+      - scripts/with-sccache.sh
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish selected images from main to private staging ECR (requires GHOST_KITCHEN_STAGING_PUBLISH=true)"
+        type: boolean
+        default: false
+      ci_controller:
+        description: "Build ci-controller (shared order-up-server)"
+        type: boolean
+        default: true
+      ci_git_mirror:
+        description: "Build ci-git-mirror (dual-port TLS Git mirror)"
+        type: boolean
+        default: true
+      ci_sccache_proxy:
+        description: "Build ci-sccache-proxy (split RO/RW L1+S3 cache)"
+        type: boolean
+        default: true
+      ci_artifact_proxy:
+        description: "Build ci-artifact-proxy (HMAC Stage A->B archive proxy)"
+        type: boolean
+        default: true
+      ci_dep_proxy:
+        description: "Build ci-dep-proxy (allowlisted dependency pull-through proxy)"
+        type: boolean
+        default: true
+      ci_seed_sync:
+        description: "Build ci-seed-sync (NVMe warm seed sync DaemonSet)"
+        type: boolean
+        default: true
+      ci_kubectl_scaler:
+        description: "Build ci-kubectl-scaler (active-hours placeholder scaler)"
+        type: boolean
+        default: true
+      ci_builder:
+        description: "Build ci-builder (Phase 2 rootless buildctl + hadolint image)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ghost-kitchen-ci-services-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+  PLATFORM: linux/arm64
+  SCCACHE_WEBDAV_RW_MODE: ${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}
+  IMAGE_BUILD_ARGS: |
+    CARGO_BUILD_JOBS=4
+
+jobs:
+  changes:
+    name: Select CI service images
+    if: github.repository == 'voltagecloud/ghost-kitchen'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      any: ${{ steps.select.outputs.any }}
+      build: ${{ steps.select.outputs.build }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          token: ${{ github.token }}
+          filters: |
+            workflow:
+              - '.github/workflows/ci-services-images.yml'
+            ci_controller:
+              - 'voltage/images/ci-services/controller/**'
+              - 'voltage/images/paseo-daemon/order-up-source.env'
+              - 'scripts/with-sccache.sh'
+            ci_git_mirror:
+              - 'voltage/images/ci-services/git-mirror/**'
+            ci_sccache_proxy:
+              - 'voltage/images/ci-services/sccache-proxy/**'
+            ci_artifact_proxy:
+              - 'voltage/images/ci-services/artifact-proxy/**'
+            ci_dep_proxy:
+              - 'voltage/images/ci-services/dep-proxy/**'
+            ci_seed_sync:
+              - 'voltage/images/ci-services/seed-sync/**'
+            ci_kubectl_scaler:
+              - 'voltage/images/ci-services/kubectl-scaler/**'
+            ci_builder:
+              - 'voltage/images/ci-base/builder/**'
+              - 'voltage/images/ci-base/build-order-up-verifier.sh'
+              - 'voltage/images/paseo-daemon/order-up-source.env'
+              - 'scripts/with-sccache.sh'
+      - name: Build image matrix
+        id: select
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+          WORKFLOW_CHANGED: ${{ steps.filter.outputs.workflow }}
+          CTRL_CHANGED: ${{ steps.filter.outputs.ci_controller }}
+          MIRROR_CHANGED: ${{ steps.filter.outputs.ci_git_mirror }}
+          SCCACHE_CHANGED: ${{ steps.filter.outputs.ci_sccache_proxy }}
+          ARTIFACT_CHANGED: ${{ steps.filter.outputs.ci_artifact_proxy }}
+          DEP_CHANGED: ${{ steps.filter.outputs.ci_dep_proxy }}
+          SEED_CHANGED: ${{ steps.filter.outputs.ci_seed_sync }}
+          SCALER_CHANGED: ${{ steps.filter.outputs.ci_kubectl_scaler }}
+          BUILDER_CHANGED: ${{ steps.filter.outputs.ci_builder }}
+          IN_CTRL: ${{ inputs.ci_controller }}
+          IN_MIRROR: ${{ inputs.ci_git_mirror }}
+          IN_SCCACHE: ${{ inputs.ci_sccache_proxy }}
+          IN_ARTIFACT: ${{ inputs.ci_artifact_proxy }}
+          IN_DEP: ${{ inputs.ci_dep_proxy }}
+          IN_SEED: ${{ inputs.ci_seed_sync }}
+          IN_SCALER: ${{ inputs.ci_kubectl_scaler }}
+          IN_BUILDER: ${{ inputs.ci_builder }}
+        run: |
+          set -euo pipefail
+          selected=()
+          if [ "$IS_PR" = true ]; then
+            if [ "$WORKFLOW_CHANGED" = true ]; then
+              selected=(ci-controller ci-git-mirror ci-sccache-proxy ci-artifact-proxy ci-dep-proxy ci-seed-sync ci-kubectl-scaler ci-builder)
+            else
+              if [ "$CTRL_CHANGED" = true ]; then selected+=(ci-controller); fi
+              if [ "$MIRROR_CHANGED" = true ]; then selected+=(ci-git-mirror); fi
+              if [ "$SCCACHE_CHANGED" = true ]; then selected+=(ci-sccache-proxy); fi
+              if [ "$ARTIFACT_CHANGED" = true ]; then selected+=(ci-artifact-proxy); fi
+              if [ "$DEP_CHANGED" = true ]; then selected+=(ci-dep-proxy); fi
+              if [ "$SEED_CHANGED" = true ]; then selected+=(ci-seed-sync); fi
+              if [ "$SCALER_CHANGED" = true ]; then selected+=(ci-kubectl-scaler); fi
+              if [ "$BUILDER_CHANGED" = true ]; then selected+=(ci-builder); fi
+            fi
+          else
+            if [ "$IN_CTRL" = true ]; then selected+=(ci-controller); fi
+            if [ "$IN_MIRROR" = true ]; then selected+=(ci-git-mirror); fi
+            if [ "$IN_SCCACHE" = true ]; then selected+=(ci-sccache-proxy); fi
+            if [ "$IN_ARTIFACT" = true ]; then selected+=(ci-artifact-proxy); fi
+            if [ "$IN_DEP" = true ]; then selected+=(ci-dep-proxy); fi
+            if [ "$IN_SEED" = true ]; then selected+=(ci-seed-sync); fi
+            if [ "$IN_SCALER" = true ]; then selected+=(ci-kubectl-scaler); fi
+            if [ "$IN_BUILDER" = true ]; then selected+=(ci-builder); fi
+            if [ "${#selected[@]}" -eq 0 ]; then
+              echo "::error::Select at least one image"
+              exit 1
+            fi
+          fi
+          images=$(jq -cn '{
+            "ci-controller":     {"dir": "voltage/images/ci-services/controller"},
+            "ci-git-mirror":     {"dir": "voltage/images/ci-services/git-mirror"},
+            "ci-sccache-proxy":  {"dir": "voltage/images/ci-services/sccache-proxy"},
+            "ci-artifact-proxy": {"dir": "voltage/images/ci-services/artifact-proxy"},
+            "ci-dep-proxy":      {"dir": "voltage/images/ci-services/dep-proxy"},
+            "ci-seed-sync":      {"dir": "voltage/images/ci-services/seed-sync"},
+            "ci-kubectl-scaler": {"dir": "voltage/images/ci-services/kubectl-scaler"},
+            "ci-builder":        {"dir": "voltage/images/ci-base/builder"}
+          }')
+          build=$(jq -cn --argjson images "$images" \
+            '{include: [$ARGS.positional[] as $image | {image: $image} + $images[$image]]}' \
+            --args "${selected[@]}")
+          {
+            echo "any=$([ "${#selected[@]}" -gt 0 ] && echo true || echo false)"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+          echo "Selected CI service images: ${selected[*]:-none}"
+
+  lint:
+    name: Lint CI service Dockerfiles
+    needs: changes
+    if: needs.changes.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Hadolint ci-controller
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/ci-services/controller/Dockerfile
+          failure-threshold: error
+      - name: Hadolint ci-git-mirror
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/ci-services/git-mirror/Dockerfile
+          failure-threshold: error
+      - name: Hadolint ci-sccache-proxy
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/ci-services/sccache-proxy/Dockerfile
+          failure-threshold: error
+      - name: Hadolint ci-artifact-proxy
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/ci-services/artifact-proxy/Dockerfile
+          failure-threshold: error
+      - name: Hadolint ci-dep-proxy
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/ci-services/dep-proxy/Dockerfile
+          failure-threshold: error
+      - name: Hadolint ci-seed-sync
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/ci-services/seed-sync/Dockerfile
+          failure-threshold: error
+      - name: Hadolint ci-kubectl-scaler
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/ci-services/kubectl-scaler/Dockerfile
+          failure-threshold: error
+      - name: Hadolint ci-builder
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: voltage/images/ci-base/builder/Dockerfile
+          failure-threshold: error
+      - name: BuildKit checks
+        run: |
+          set -euo pipefail
+          for file in voltage/images/ci-services/*/Dockerfile voltage/images/ci-base/builder/Dockerfile; do
+            echo "==> $file"
+            docker buildx build --check -f "$file" .
+          done
+
+  build:
+    name: Build ${{ matrix.image }}
+    needs: [changes, lint]
+    if: >-
+      needs.changes.outputs.any == 'true' && (
+        github.event_name == 'pull_request' ||
+        github.ref != 'refs/heads/main' ||
+        !inputs.publish ||
+        vars.GHOST_KITCHEN_STAGING_PUBLISH != 'true'
+      )
+    runs-on: ${{ vars.GHOST_KITCHEN_IMAGE_RUNNER || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.build) }}
+    env:
+      IMAGE: gk-${{ matrix.image }}:ci
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        with:
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 2
+      - name: Verify native arm64 runner
+        run: test "$(uname -m)" = "aarch64"
+      - &install_sccache
+        name: Install sccache
+        id: install_sccache
+        if: matrix.image == 'ci-controller' || matrix.image == 'ci-builder'
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+          disable_annotations: 'true'
+      - &compiler_cache
+        name: Compiler cache for image builds
+        if: matrix.image == 'ci-controller' || matrix.image == 'ci-builder'
+        env:
+          INSTALLED: ${{ steps.install_sccache.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sccache"
+          : > "$RUNNER_TEMP/sccache.env"
+          if [ "$INSTALLED" = true ] && [ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" ]; then
+            install -m 0755 "$(command -v sccache)" "$RUNNER_TEMP/sccache/sccache"
+            env | grep '^SCCACHE_' > "$RUNNER_TEMP/sccache.env"
+          fi
+      - name: Build
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: .
+          file: ${{ matrix.dir }}/Dockerfile
+          platforms: ${{ env.PLATFORM }}
+          build-args: ${{ env.IMAGE_BUILD_ARGS }}
+          build-contexts: ${{ (matrix.image == 'ci-controller' || matrix.image == 'ci-builder') && format('sccache={0}/sccache', runner.temp) || '' }}
+          secret-files: ${{ (matrix.image == 'ci-controller' || matrix.image == 'ci-builder') && format('sccache_env={0}/sccache.env', runner.temp) || '' }}
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}
+      - &verify_arch
+        name: Verify linux/arm64 architecture
+        run: test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/arm64"
+      - &contract_test
+        name: Offline contract test
+        run: bash "${{ matrix.dir }}/test-image.sh" "$IMAGE"
+
+  publish:
+    name: Publish ${{ matrix.image }}
+    needs: [changes, lint]
+    if: >-
+      needs.changes.outputs.any == 'true' &&
+      github.repository == 'voltagecloud/ghost-kitchen' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish &&
+      vars.GHOST_KITCHEN_STAGING_PUBLISH == 'true'
+    runs-on: ${{ vars.GHOST_KITCHEN_IMAGE_RUNNER || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.build) }}
+    env:
+      IMAGE: gk-${{ matrix.image }}:ci
+      TAG: gk-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        with:
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 2
+      - name: Verify native arm64 runner and target repository secret
+        env:
+          MATRIX_IMAGE: ${{ matrix.image }}
+          REPO_CONTROLLER: ${{ secrets.GHOST_KITCHEN_CI_CONTROLLER_REPO }}
+          REPO_GIT_MIRROR: ${{ secrets.GHOST_KITCHEN_CI_GIT_MIRROR_REPO }}
+          REPO_SCCACHE_PROXY: ${{ secrets.GHOST_KITCHEN_CI_SCCACHE_PROXY_REPO }}
+          REPO_ARTIFACT_PROXY: ${{ secrets.GHOST_KITCHEN_CI_ARTIFACT_PROXY_REPO }}
+          REPO_DEP_PROXY: ${{ secrets.GHOST_KITCHEN_CI_DEP_PROXY_REPO }}
+          REPO_SEED_SYNC: ${{ secrets.GHOST_KITCHEN_CI_SEED_SYNC_REPO }}
+          REPO_KUBECTL_SCALER: ${{ secrets.GHOST_KITCHEN_CI_KUBECTL_SCALER_REPO }}
+          REPO_BUILDER: ${{ secrets.GHOST_KITCHEN_CI_BUILDER_REPO }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "aarch64"
+          case "$MATRIX_IMAGE" in
+            ci-controller) test -n "$REPO_CONTROLLER" ;;
+            ci-git-mirror) test -n "$REPO_GIT_MIRROR" ;;
+            ci-sccache-proxy) test -n "$REPO_SCCACHE_PROXY" ;;
+            ci-artifact-proxy) test -n "$REPO_ARTIFACT_PROXY" ;;
+            ci-dep-proxy) test -n "$REPO_DEP_PROXY" ;;
+            ci-seed-sync) test -n "$REPO_SEED_SYNC" ;;
+            ci-kubectl-scaler) test -n "$REPO_KUBECTL_SCALER" ;;
+            ci-builder) test -n "$REPO_BUILDER" ;;
+            *) echo "::error::Unknown image $MATRIX_IMAGE"; exit 1 ;;
+          esac
+      - *install_sccache
+      - *compiler_cache
+      - name: Build
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: .
+          file: ${{ matrix.dir }}/Dockerfile
+          platforms: ${{ env.PLATFORM }}
+          build-args: ${{ env.IMAGE_BUILD_ARGS }}
+          build-contexts: ${{ (matrix.image == 'ci-controller' || matrix.image == 'ci-builder') && format('sccache={0}/sccache', runner.temp) || '' }}
+          secret-files: ${{ (matrix.image == 'ci-controller' || matrix.image == 'ci-builder') && format('sccache_env={0}/sccache.env', runner.temp) || '' }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}
+      - *verify_arch
+      - *contract_test
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.GHOST_KITCHEN_PUBLISH_ROLE }}
+          aws-region: ${{ secrets.GHOST_KITCHEN_AWS_REGION }}
+          mask-aws-account-id: true
+      - uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+        id: login
+      - name: Publish tested image under immutable commit tag
+        id: publish_image
+        env:
+          REGISTRY: ${{ steps.login.outputs.registry }}
+          MATRIX_IMAGE: ${{ matrix.image }}
+          REPO_CONTROLLER: ${{ secrets.GHOST_KITCHEN_CI_CONTROLLER_REPO }}
+          REPO_GIT_MIRROR: ${{ secrets.GHOST_KITCHEN_CI_GIT_MIRROR_REPO }}
+          REPO_SCCACHE_PROXY: ${{ secrets.GHOST_KITCHEN_CI_SCCACHE_PROXY_REPO }}
+          REPO_ARTIFACT_PROXY: ${{ secrets.GHOST_KITCHEN_CI_ARTIFACT_PROXY_REPO }}
+          REPO_DEP_PROXY: ${{ secrets.GHOST_KITCHEN_CI_DEP_PROXY_REPO }}
+          REPO_SEED_SYNC: ${{ secrets.GHOST_KITCHEN_CI_SEED_SYNC_REPO }}
+          REPO_KUBECTL_SCALER: ${{ secrets.GHOST_KITCHEN_CI_KUBECTL_SCALER_REPO }}
+          REPO_BUILDER: ${{ secrets.GHOST_KITCHEN_CI_BUILDER_REPO }}
+        run: |
+          set -euo pipefail
+          case "$MATRIX_IMAGE" in
+            ci-controller) REPO="$REPO_CONTROLLER" ;;
+            ci-git-mirror) REPO="$REPO_GIT_MIRROR" ;;
+            ci-sccache-proxy) REPO="$REPO_SCCACHE_PROXY" ;;
+            ci-artifact-proxy) REPO="$REPO_ARTIFACT_PROXY" ;;
+            ci-dep-proxy) REPO="$REPO_DEP_PROXY" ;;
+            ci-seed-sync) REPO="$REPO_SEED_SYNC" ;;
+            ci-kubectl-scaler) REPO="$REPO_KUBECTL_SCALER" ;;
+            ci-builder) REPO="$REPO_BUILDER" ;;
+            *) echo "::error::Unknown image $MATRIX_IMAGE"; exit 1 ;;
+          esac
+          test -n "$REPO"
+          if digest=$(aws ecr describe-images --repository-name "$REPO" \
+              --image-ids imageTag="$TAG" --query 'imageDetails[0].imageDigest' \
+              --output text 2>/tmp/describe-error); then
+            echo "::warning::Tag $TAG already exists ($digest); not replaced"
+            result="Tag already existed; kept the existing image"
+          elif grep -q ImageNotFoundException /tmp/describe-error; then
+            target="$REGISTRY/$REPO:$TAG"
+            docker tag "$IMAGE" "$target"
+            docker push "$target"
+            digest=$(aws ecr describe-images --repository-name "$REPO" \
+              --image-ids imageTag="$TAG" --query 'imageDetails[0].imageDigest' \
+              --output text)
+            result="Published"
+          else
+            cat /tmp/describe-error >&2
+            exit 1
+          fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "### ${{ matrix.image }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "$result: \`$TAG@$digest\`" >> "$GITHUB_STEP_SUMMARY"

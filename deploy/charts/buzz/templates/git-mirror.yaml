@@ -1,0 +1,153 @@
+{{- include "buzz.validate" . -}}
+{{- if .Values.gitMirror.enabled }}
+{{- $claimName := default (printf "%s-git-mirror" (include "buzz.fullname" .)) .Values.gitMirror.persistence.existingClaim }}
+{{- if not .Values.gitMirror.persistence.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $claimName }}
+  labels:
+    {{- include "buzz.labels" . | nindent 4 }}
+    app.kubernetes.io/component: git-mirror
+  {{- with .Values.gitMirror.persistence.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  accessModes:
+    - {{ .Values.gitMirror.persistence.accessMode }}
+  resources:
+    requests:
+      storage: {{ .Values.gitMirror.persistence.size }}
+  {{- if .Values.gitMirror.persistence.storageClass }}
+  storageClassName: {{ .Values.gitMirror.persistence.storageClass | quote }}
+  {{- end }}
+---
+{{- end }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "buzz.cronJobName" (dict "root" . "suffix" "git-mirror") }}
+  labels:
+    {{- include "buzz.labels" . | nindent 4 }}
+    app.kubernetes.io/component: git-mirror
+spec:
+  schedule: {{ .Values.gitMirror.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.gitMirror.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.gitMirror.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: {{ .Values.gitMirror.activeDeadlineSeconds }}
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            {{- include "buzz.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: git-mirror
+            {{- with .Values.gitMirror.podLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.gitMirror.podAnnotations }}
+          annotations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          {{- if .Values.gitMirror.serviceAccountName }}
+          serviceAccountName: {{ .Values.gitMirror.serviceAccountName | quote }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          {{- with .Values.image.pullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.gitMirror.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.gitMirror.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: git-mirror-sync
+              image: {{ .Values.gitMirror.image | quote }}
+              imagePullPolicy: {{ .Values.gitMirror.imagePullPolicy }}
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 10001
+                runAsGroup: 10001
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              command:
+                - /bin/sh
+                - -eu
+                - -c
+                - |
+                  export GIT_CONFIG_NOSYSTEM=1
+                  export GIT_CONFIG_GLOBAL=/dev/null
+                  export GIT_TERMINAL_PROMPT=0
+                  if [ -n "${GITHUB_TOKEN:-}" ]; then
+                    AUTH="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+                    export GIT_CONFIG_COUNT=1
+                    export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+                    export GIT_CONFIG_VALUE_0="Authorization: Basic ${AUTH}"
+                  fi
+                  for repo in $BUZZ_GIT_MIRROR_REPOS; do
+                    case "$repo" in
+                      *..*|/*|*/) echo "refusing unsafe repo $repo" >&2; exit 1 ;;
+                    esac
+                    owner="${repo%%/*}"
+                    name="${repo#*/}"
+                    target="${BUZZ_GIT_MIRROR_DIR}/${owner}/${name}.git"
+                    mkdir -p "${BUZZ_GIT_MIRROR_DIR}/${owner}"
+                    if [ -d "${target}/objects" ]; then
+                      git -C "$target" remote update --prune
+                    else
+                      tmp="${target}.tmp.$$"
+                      rm -rf "$tmp"
+                      git clone --bare --quiet "https://github.com/${repo}.git" "$tmp"
+                      mv "$tmp" "$target"
+                    fi
+                  done
+              env:
+                - name: HOME
+                  value: /tmp
+                - name: BUZZ_GIT_MIRROR_DIR
+                  value: {{ .Values.gitMirror.mountPath | quote }}
+                - name: BUZZ_GIT_MIRROR_REPOS
+                  value: {{ join " " .Values.gitMirror.repositories | quote }}
+                {{- if .Values.gitMirror.authSecretName }}
+                - name: GITHUB_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.gitMirror.authSecretName | quote }}
+                      key: {{ .Values.gitMirror.authSecretKey | quote }}
+                      optional: false
+                {{- end }}
+              resources:
+                {{- toYaml .Values.gitMirror.resources | nindent 16 }}
+              volumeMounts:
+                - name: git-mirror
+                  mountPath: {{ .Values.gitMirror.mountPath | quote }}
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: git-mirror
+              persistentVolumeClaim:
+                claimName: {{ $claimName | quote }}
+            - name: tmp
+              emptyDir:
+                sizeLimit: 128Mi
+{{- end }}

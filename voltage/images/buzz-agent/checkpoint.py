@@ -816,7 +816,11 @@ def place(repo, files, path):
         shutil.rmtree(target)
     saved = files / path
     if saved.is_symlink():
-        target.symlink_to(os.readlink(saved))
+        link_target = os.readlink(saved)
+        resolved = (target.parent / link_target).resolve(strict=False)
+        if not resolved.is_relative_to(repo.resolve(strict=False)):
+            raise ValueError('Checkpoint symlink escapes repository')
+        target.symlink_to(link_target)
     elif saved.is_file():
         shutil.copy2(saved, target, follow_symlinks=False)
     else:
@@ -1000,6 +1004,26 @@ def recover(key, destination):
         return restore(artifact, destination, scanned=scanned)
 
 
+def _grant_workspace_group_access(root):
+    """Under tool isolation (fsGroup=10001), restored workspace files/dirs must
+    remain group-readable and group-writable for the tools UID (10002)."""
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in dirnames:
+            p = Path(dirpath) / name
+            if not p.is_symlink():
+                mode = p.lstat().st_mode & 0o777
+                os.chmod(p, mode | 0o070)
+        for name in filenames:
+            p = Path(dirpath) / name
+            if not p.is_symlink():
+                mode = p.lstat().st_mode & 0o777
+                add = 0o070 if (mode & 0o100) else 0o060
+                os.chmod(p, mode | add)
+    if not root.is_symlink() and root.is_dir():
+        mode = root.lstat().st_mode & 0o777
+        os.chmod(root, mode | 0o070)
+
+
 def restore_once(key, workspace):
     """Recover the launch checkpoint into the live workspace once.
 
@@ -1009,6 +1033,7 @@ def restore_once(key, workspace):
     if not key:
         return {'version': 1, 'restored': None}
     workspace = workspace.resolve(strict=True)
+    isolated = bool(os.environ.get('BUZZ_TOOLS_SOCKET'))
     private = workspace / '.config/buzz-agent'
     marker = private / 'checkpoint-restored.json'
     if marker.exists() or marker.is_symlink():
@@ -1023,6 +1048,7 @@ def restore_once(key, workspace):
     # restore() requires a new destination; stage beside the workspace on the
     # same filesystem and move whole top-level entries without overwriting.
     staging = workspace / ('.checkpoint-restore-' + uuid.uuid4().hex)
+    previous_umask = os.umask(0o002 if isolated else 0o022)
     try:
         manifest = recover(key, staging)
         # Harness state joins whatever the workspace already holds under its
@@ -1039,9 +1065,13 @@ def restore_once(key, workspace):
         harness_state_targets(staging, manifest, workspace)
         place_harness_state(staging, manifest, workspace)
         for entry in entries:
+            if isolated:
+                _grant_workspace_group_access(entry)
             entry.rename(workspace / entry.name)
     finally:
+        os.umask(previous_umask)
         shutil.rmtree(staging, ignore_errors=True)
+    os.umask(0o077)
     private.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as stream:

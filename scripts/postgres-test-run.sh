@@ -76,7 +76,16 @@ if [[ "$#" -eq 0 ]]; then
   nextest_args=("${package_args[@]}" --lib --tests)
 fi
 
-cargo nextest run \
+if command -v cargo >/dev/null 2>&1; then
+  nextest_cmd=(cargo nextest run)
+elif command -v cargo-nextest >/dev/null 2>&1; then
+  nextest_cmd=(cargo-nextest nextest run)
+else
+  echo "neither cargo nor cargo-nextest is available on PATH" >&2
+  exit 1
+fi
+
+"${nextest_cmd[@]}" \
   --profile postgres-ci \
   --run-ignored ignored-only \
   "${nextest_args[@]}"

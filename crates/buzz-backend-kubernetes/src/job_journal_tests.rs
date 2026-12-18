@@ -5,12 +5,13 @@ use crate::{
 };
 use nostr::{nips::nip19::ToBech32, Keys};
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 struct Launch {
     state: sandbox_fake::Shared,
     target: Target,
     request: Value,
-    claim: String,
+    pin: String,
 }
 
 impl Launch {
@@ -50,15 +51,10 @@ impl Launch {
         let key = serde_json::to_string(&(controller.public_key(), agent, &ids)).unwrap();
         let file = hex::encode(Sha256::digest(key));
         let binding = json!([namespace, owner, relay, channel, root, file]);
-        let claim = format!(
+        let pin = format!(
             "job-{}",
             &hex::encode(Sha256::digest(binding.to_string()))[..48]
         );
-        let uid = Uuid::new_v4();
-        state.lock().unwrap().claims.insert(claim.clone(), json!({
-            "apiVersion":"v1", "kind":"PersistentVolumeClaim",
-            "metadata":{"name":claim,"namespace":namespace,"uid":uid}, "status":{"phase":"Bound"}
-        }));
         let request = json!({
             "op":"deploy", "agent": {
                 "relay_url":relay, "private_key_nsec":producer.secret_key().to_bech32().unwrap(),
@@ -93,14 +89,14 @@ impl Launch {
                     serde_json::to_string(&ids).unwrap(),
                 ),
                 ("BUZZ_JOB_EVENT_SOCKET".into(), SOCKET.into()),
-                (PIN.into(), format!("{claim}@{uid}")),
+                (PIN.into(), pin.clone()),
             ]),
         };
         Self {
             state,
             target,
             request,
-            claim,
+            pin,
         }
     }
 
@@ -131,7 +127,7 @@ impl Launch {
 }
 
 #[tokio::test]
-async fn only_the_bound_provider_and_read_only_guard_mount_the_claim() {
+async fn only_the_bound_provider_mounts_the_memory_emptydir_journal() {
     let launch = Launch::new();
     for _ in 0..2 {
         if let Response::Error(error) = launch.deploy().await {
@@ -140,6 +136,7 @@ async fn only_the_bound_provider_and_read_only_guard_mount_the_claim() {
     }
     {
         let mut state = launch.state.lock().unwrap();
+        assert!(state.claims.is_empty(), "must never depend on a job PVC");
         let secret = state.secrets.values().next().unwrap();
         assert!(secret["data"].get(PIN).is_none());
         let sandbox = state.sandboxes.values_mut().next().unwrap();
@@ -148,18 +145,26 @@ async fn only_the_bound_provider_and_read_only_guard_mount_the_claim() {
             spec["securityContext"]["fsGroupChangePolicy"],
             "OnRootMismatch"
         );
-        let guard = &spec["initContainers"][0];
-        assert!(guard.get("envFrom").is_none() && guard.get("env").is_none());
-        assert_eq!(guard["volumeMounts"][0]["readOnly"], true);
-        assert_eq!(guard["volumeMounts"].as_array().unwrap().len(), 1);
-        assert!(spec["volumes"].as_array().unwrap().iter().any(
-            |v| v["name"] == VOLUME && v["persistentVolumeClaim"]["claimName"] == launch.claim
-        ));
+        // No check-job-journal initContainer; non-isolated has no initContainers at all.
+        assert!(spec.get("initContainers").is_none());
+        assert!(spec["volumes"].as_array().unwrap().iter().any(|v| {
+            v["name"] == VOLUME
+                && v["emptyDir"]["medium"] == "Memory"
+                && v["emptyDir"]["sizeLimit"] == JOURNAL_SIZE_LIMIT
+                && v.get("persistentVolumeClaim").is_none()
+        }));
         assert!(spec["volumes"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|v| v["name"] != REPORTS));
+            .all(|v| v["name"] != REPORTS && v.get("persistentVolumeClaim").is_none()));
+        let agent_mounts = spec["containers"][0]["volumeMounts"].as_array().unwrap();
+        assert!(agent_mounts.iter().any(|m| {
+            m["name"] == VOLUME && m["mountPath"] == buzz_sdk::isolation::JOB_JOURNAL_DIR
+        }));
+        assert!(agent_mounts.iter().any(|m| {
+            m["mountPath"] == buzz_sdk::isolation::TOOLS_SOCKET_DIR && m["readOnly"] == true
+        }));
         let tools = &mut spec["containers"][1]["volumeMounts"];
         assert!(tools
             .as_array()
@@ -172,32 +177,6 @@ async fn only_the_bound_provider_and_read_only_guard_mount_the_claim() {
             .push(json!({"name":VOLUME,"mountPath":"/exposed"}));
     }
     assert!(matches!(launch.deploy().await, Response::Error(_)));
-}
-
-#[tokio::test]
-async fn a_recreated_claim_cannot_resume_an_existing_launch_even_with_a_new_pin() {
-    let mut launch = Launch::new();
-    assert!(matches!(launch.deploy().await, Response::Deploy(_)));
-    let uid = Uuid::new_v4();
-    launch
-        .state
-        .lock()
-        .unwrap()
-        .claims
-        .get_mut(&launch.claim)
-        .unwrap()["metadata"]["uid"] = json!(uid);
-    assert!(matches!(launch.deploy().await, Response::Error(_)));
-    let pin = format!("{}@{uid}", launch.claim);
-    launch.env().insert(PIN.into(), pin);
-    assert!(matches!(launch.deploy().await, Response::Error(_)));
-
-    launch.end(crate::lifecycle::CHECKPOINT_UNCONFIGURED);
-    launch.request["provider_config"]["sandbox"]["recovery"] = json!({"mode":"fresh"});
-    let Response::Error(error) = launch.deploy().await else {
-        panic!("recreated claim accepted")
-    };
-    assert_eq!(error.error, REFUSED);
-    assert_eq!(launch.state.lock().unwrap().sandboxes.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -213,14 +192,14 @@ async fn isolated_recovery_requires_the_original_journal_even_after_interruption
     };
     let mut launch = attempt("first");
     let mut other = attempt("second");
-    assert_ne!(launch.claim, other.claim);
+    assert_ne!(launch.pin, other.pin);
     assert!(matches!(launch.deploy().await, Response::Deploy(_)));
     launch.end("dev/original/checkpoint.tar.gz");
     launch.request["provider_config"]["sandbox"]["recovery"] = json!({"mode":"checkpoint"});
     let original = launch.env().clone();
     let mut missing = original.clone();
     missing.retain(|key, _| !key.starts_with(crate::sandbox::JOB_EVENT_PREFIX));
-    let changed_claim = other.env().clone();
+    let changed_pin = other.env().clone();
     let mut ordinary = original.clone();
     ordinary.remove(ISOLATED);
 
@@ -237,7 +216,7 @@ async fn isolated_recovery_requires_the_original_journal_even_after_interruption
             assert_eq!(current.secrets.is_empty(), !interrupted);
             (current.sandboxes.clone(), current.secrets.clone())
         };
-        for settings in [&missing, &ordinary, &changed_claim] {
+        for settings in [&missing, &ordinary, &changed_pin] {
             launch.env().clone_from(settings);
             let Response::Error(error) = launch.deploy().await else {
                 panic!("recovered an isolated workspace with changed job settings")
@@ -288,13 +267,14 @@ async fn request_cannot_opt_in_even_with_a_valid_pin() {
     assert!(matches!(launch.deploy().await, Response::Deploy(_)));
     let state = launch.state.lock().unwrap();
     let spec = &state.sandboxes.values().next().unwrap()["spec"]["podTemplate"]["spec"];
-    assert!(spec["securityContext"].get("fsGroupChangePolicy").is_none());
+    assert_eq!(
+        spec["securityContext"]["fsGroupChangePolicy"],
+        "OnRootMismatch"
+    );
     assert!(spec.get("initContainers").is_none());
-    assert!(spec["volumes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|v| v.get("persistentVolumeClaim").is_none()));
+    assert!(spec["volumes"].as_array().unwrap().iter().all(|v| {
+        v.get("persistentVolumeClaim").is_none() && v["name"] != VOLUME && v["name"] != REPORTS
+    }));
 }
 
 #[tokio::test]
@@ -326,8 +306,9 @@ async fn pod_round_trip_may_omit_an_empty_value_but_not_the_variable() {
 }
 
 #[tokio::test]
-async fn pod_mutations_cannot_hide_the_journal_or_bypass_the_guard() {
-    let launch = Launch::new();
+async fn pod_mutations_cannot_hide_the_journal_or_weaken_isolation() {
+    let mut launch = Launch::new();
+    launch.env().insert(ISOLATED.into(), "1".into());
     assert!(matches!(launch.deploy().await, Response::Deploy(_)));
     let original = launch
         .state
@@ -340,8 +321,8 @@ async fn pod_mutations_cannot_hide_the_journal_or_bypass_the_guard() {
         .clone();
     for change in [
         "shadow",
-        "sidecar",
-        "environment",
+        "sidecar_policy",
+        "tools_env",
         "Always",
         "OnFailure",
         "deadline",
@@ -350,13 +331,13 @@ async fn pod_mutations_cannot_hide_the_journal_or_bypass_the_guard() {
         "hostNetwork",
     ] {
         let mut spec = original.clone();
-        let guard = &mut spec["initContainers"][0];
+        let tools = &mut spec["initContainers"][0];
         match change {
             "Always" | "OnFailure" => spec["restartPolicy"] = json!(change),
             "deadline" => spec["activeDeadlineSeconds"] = Value::Null,
             "hostPID" | "hostIPC" | "hostNetwork" => spec[change] = json!(true),
-            "sidecar" => guard["restartPolicy"] = json!("Always"),
-            "environment" => guard["env"] = json!([{"name":"PATH","value":"/tmp"}]),
+            "sidecar_policy" => tools["restartPolicy"] = Value::Null,
+            "tools_env" => tools["env"] = json!([{"name":"PATH","value":"/tmp"}]),
             _ => spec["containers"][0]["volumeMounts"]
                 .as_array_mut()
                 .unwrap()
@@ -377,76 +358,6 @@ async fn pod_mutations_cannot_hide_the_journal_or_bypass_the_guard() {
     }
 }
 
-// Exercise the rendered shell guard with Linux stat, including its exit
-// status. Substitute only the mount root and the test runner's UID/GID.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn init_guard_requires_the_original_marker_and_seeded_file() {
-    use std::fs;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::process::Command;
-
-    let launch = Launch::new();
-    assert!(matches!(launch.deploy().await, Response::Deploy(_)));
-    let guard: Container = {
-        let state = launch.state.lock().unwrap();
-        let sandbox = state.sandboxes.values().next().unwrap();
-        serde_json::from_value(sandbox["spec"]["podTemplate"]["spec"]["initContainers"][0].clone())
-            .unwrap()
-    };
-    let root = tempfile::tempdir().unwrap();
-    let private = root.path().join("private");
-    fs::create_dir(&private).unwrap();
-    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
-    let meta = private.metadata().unwrap();
-    let owner = format!("{}:{}", meta.uid(), meta.gid());
-    let command = guard.command.unwrap();
-    let args = guard.args.unwrap();
-    let script = command[2]
-        .replace("/run/buzz-job", ".")
-        .replace("10001:10001", &owner);
-    let accepted = || {
-        Command::new(&command[0])
-            .current_dir(root.path())
-            .arg(&command[1])
-            .arg(&script)
-            .args(&args)
-            .status()
-            .unwrap()
-            .success()
-    };
-
-    let marker = root.path().join(format!(".claim-{}", args[1]));
-    let file = private.join(format!("{}.json", args[2]));
-    fs::write(&marker, "").unwrap();
-    assert!(!accepted(), "missing journal");
-    assert!(!file.exists());
-    fs::write(&file, r#"{"next_seq":0,"pending":[]}"#).unwrap();
-    assert!(accepted());
-    fs::rename(
-        &marker,
-        root.path().join(format!(".claim-{}", Uuid::new_v4())),
-    )
-    .unwrap();
-    assert!(!accepted(), "another claim's marker");
-}
-
-#[tokio::test]
-async fn a_missing_or_unbound_claim_never_starts_a_sandbox() {
-    let launch = Launch::new();
-    launch
-        .state
-        .lock()
-        .unwrap()
-        .claims
-        .get_mut(&launch.claim)
-        .unwrap()["status"]["phase"] = json!("Pending");
-    assert!(matches!(launch.deploy().await, Response::Error(_)));
-    launch.state.lock().unwrap().claims.clear();
-    assert!(matches!(launch.deploy().await, Response::Error(_)));
-    assert!(launch.state.lock().unwrap().sandboxes.is_empty());
-}
-
 #[tokio::test]
 async fn isolated_observations_need_a_manager_pin_and_read_only_tools_mount() {
     let mut launch = Launch::new();
@@ -464,15 +375,23 @@ async fn isolated_observations_need_a_manager_pin_and_read_only_tools_mount() {
             .unwrap()
             .iter()
             .any(|v| v["name"] == REPORTS && v["emptyDir"]["sizeLimit"] == "1Mi"));
+        assert!(spec["volumes"].as_array().unwrap().iter().any(|v| {
+            v["name"] == VOLUME
+                && v["emptyDir"]["medium"] == "Memory"
+                && v["emptyDir"]["sizeLimit"] == JOURNAL_SIZE_LIMIT
+        }));
         assert_eq!(spec["containers"].as_array().unwrap().len(), 1);
-        assert_eq!(spec["initContainers"][0]["name"], "check-job-journal");
-        assert_eq!(spec["initContainers"][1]["name"], "tools");
-        assert_eq!(spec["initContainers"][1]["restartPolicy"], "Always");
-        assert!(spec["initContainers"][1].get("envFrom").is_none());
+        let init_containers = spec["initContainers"].as_array().unwrap();
+        assert_eq!(init_containers.len(), 1);
+        assert_eq!(init_containers[0]["name"], "tools");
+        assert_eq!(init_containers[0]["restartPolicy"], "Always");
+        assert!(init_containers[0].get("envFrom").is_none());
         for (index, key) in ["containers", "initContainers"].into_iter().enumerate() {
-            let mounts = spec[key][index]["volumeMounts"].as_array_mut().unwrap();
+            let mounts = spec[key][0]["volumeMounts"].as_array_mut().unwrap();
             if index == 1 {
                 assert!(mounts.iter().all(|m| m["name"] != VOLUME));
+            } else {
+                assert!(mounts.iter().any(|m| m["name"] == VOLUME));
             }
             let mount = mounts.iter_mut().find(|m| m["name"] == REPORTS).unwrap();
             assert_eq!(
@@ -516,8 +435,11 @@ async fn all_routed_subscriptions_work_uniformly_with_job_journal_and_isolated_o
             spec["securityContext"]["fsGroupChangePolicy"],
             "OnRootMismatch"
         );
-        // Tools container never sees the job journal, account PVC, or provider login dirs.
-        let tools_mounts = spec["initContainers"][1]["volumeMounts"]
+        // Tools native sidecar is initContainers[0] (no check-job-journal initContainer)
+        // and never sees the job journal, account PVC, or provider login dirs.
+        assert_eq!(spec["initContainers"].as_array().unwrap().len(), 1);
+        assert_eq!(spec["initContainers"][0]["name"], "tools");
+        let tools_mounts = spec["initContainers"][0]["volumeMounts"]
             .as_array()
             .unwrap();
         assert!(tools_mounts.iter().all(|m| m["name"] != VOLUME));
@@ -527,4 +449,196 @@ async fn all_routed_subscriptions_work_uniformly_with_job_journal_and_isolated_o
             .unwrap_or_default()
             .starts_with("provider-")));
     }
+}
+
+#[tokio::test]
+async fn direct_http_ingest_mounts_0400_sandbox_owned_secret_only_on_agent() {
+    for with_grant in [true, false] {
+        let mut launch = Launch::new();
+        let ingest_url =
+            "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events";
+        let ingest_token = "scoped-observer-bearer-token-secret";
+        launch.env().insert(ISOLATED.into(), "1".into());
+        launch.env().insert(INGEST_URL.into(), ingest_url.into());
+        launch.env().insert(
+            INGEST_TOKEN_FILE.into(),
+            buzz_sdk::isolation::JOB_INGEST_TOKEN_PATH.into(),
+        );
+        launch
+            .env()
+            .insert(INGEST_TOKEN_DATA.into(), ingest_token.into());
+
+        if !with_grant {
+            // Recompute pin for direct HTTP-only mode without Nostr grant.
+            let ids: ScopeIds =
+                serde_json::from_str(launch.env().get("BUZZ_JOB_EVENT_SCOPE").unwrap()).unwrap();
+            let Target::Managed {
+                agent,
+                owner,
+                namespace,
+                ..
+            } = &launch.target
+            else {
+                unreachable!()
+            };
+            let relay = launch.request["agent"]["relay_url"].as_str().unwrap();
+            let channel = launch.request["provider_config"]["sandbox"]["channel_id"]
+                .as_str()
+                .unwrap();
+            let root = launch.request["provider_config"]["sandbox"]["thread_root"]
+                .as_str()
+                .unwrap();
+            let key = serde_json::to_vec(&("http-ingest-v1", agent, &ids, ingest_url)).unwrap();
+            let file = hex::encode(Sha256::digest(key));
+            let binding =
+                serde_json::to_vec(&(namespace, owner, relay, channel, root, &file)).unwrap();
+            let direct_pin = format!("job-{}", &hex::encode(Sha256::digest(binding))[..48]);
+            launch.env().remove("BUZZ_JOB_EVENT_GRANT");
+            launch.env().remove("BUZZ_JOB_EVENT_OWNER");
+            launch.env().insert(PIN.into(), direct_pin);
+        }
+
+        // First deploy + idempotent redeploy both succeed.
+        for _ in 0..2 {
+            let resp = launch.deploy().await;
+            assert!(
+                matches!(resp, Response::Deploy(_)),
+                "with_grant={with_grant}: {resp:?}"
+            );
+        }
+
+        {
+            let mut state = launch.state.lock().unwrap();
+            let sandbox = state.sandboxes.values_mut().next().unwrap();
+            let sandbox_uid = sandbox["metadata"]["uid"].as_str().unwrap().to_owned();
+            let generation = sandbox["metadata"]["annotations"]["sandbox.voltage.cloud/generation"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let ingest_secret_name = Journal::ingest_secret_name(&generation);
+
+            let spec = &mut sandbox["spec"]["podTemplate"]["spec"];
+            // Volume must reference the per-Sandbox Secret with mode 0400.
+            let vol = spec["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == INGEST_VOLUME)
+                .expect("missing job-ingest-token volume");
+            assert_eq!(vol["secret"]["secretName"], ingest_secret_name);
+            assert_eq!(vol["secret"]["defaultMode"], 0o400);
+            assert_eq!(vol["secret"]["optional"], false);
+            assert_eq!(
+                vol["secret"]["items"][0]["key"],
+                buzz_sdk::isolation::JOB_INGEST_TOKEN_KEY
+            );
+            assert_eq!(vol["secret"]["items"][0]["mode"], 0o400);
+
+            // Mounted read-only ONLY on `agent`, NEVER on `tools`!
+            let agent_mounts = spec["containers"][0]["volumeMounts"].as_array().unwrap();
+            assert!(agent_mounts.iter().any(|m| {
+                m["name"] == INGEST_VOLUME
+                    && m["mountPath"] == buzz_sdk::isolation::JOB_INGEST_DIR
+                    && m["readOnly"] == true
+            }));
+            let tools_mounts = spec["initContainers"][0]["volumeMounts"]
+                .as_array()
+                .unwrap();
+            assert!(tools_mounts.iter().all(|m| {
+                m["name"] != INGEST_VOLUME
+                    && m["name"] != VOLUME
+                    && m["mountPath"] != buzz_sdk::isolation::JOB_INGEST_DIR
+            }));
+
+            // Verify the Secret itself: immutable, Sandbox-owned, contains only `token`.
+            let ingest_secret = state
+                .secrets
+                .get(&ingest_secret_name)
+                .expect("missing ingest token Secret");
+            assert_eq!(ingest_secret["immutable"], true);
+            let owners = ingest_secret["metadata"]["ownerReferences"]
+                .as_array()
+                .unwrap();
+            assert!(owners.iter().any(|r| {
+                r["apiVersion"] == "agents.x-k8s.io/v1beta1"
+                    && r["kind"] == "Sandbox"
+                    && r["uid"] == sandbox_uid
+            }));
+            let decoded = base64_decode_secret_field(&ingest_secret["data"]["token"]);
+            assert_eq!(decoded, ingest_token);
+
+            // Launch envFrom Secret must NEVER carry raw token material!
+            let launch_secret = state
+                .secrets
+                .iter()
+                .find(|(k, _)| k.as_str() != ingest_secret_name)
+                .map(|(_, v)| v)
+                .expect("missing launch envFrom Secret");
+            assert!(launch_secret["data"].get(INGEST_TOKEN_DATA).is_none());
+            assert!(launch_secret["data"].get(INGEST_TOKEN).is_none());
+            assert_eq!(
+                base64_decode_secret_field(&launch_secret["data"][INGEST_URL]),
+                ingest_url
+            );
+            assert_eq!(
+                base64_decode_secret_field(&launch_secret["data"][INGEST_TOKEN_FILE]),
+                buzz_sdk::isolation::JOB_INGEST_TOKEN_PATH
+            );
+
+            // Tampering to expose `job-ingest-token` on `tools` must be refused by verify().
+            let sandbox = state.sandboxes.values_mut().next().unwrap();
+            sandbox["spec"]["podTemplate"]["spec"]["initContainers"][0]["volumeMounts"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": INGEST_VOLUME, "mountPath": "/exposed-ingest", "readOnly": true}));
+        }
+        assert!(matches!(launch.deploy().await, Response::Error(_)));
+    }
+}
+
+fn base64_decode_secret_field(value: &Value) -> String {
+    let encoded = value.as_str().expect("base64 string");
+    let raw: k8s_openapi::ByteString = serde_json::from_value(json!(encoded)).unwrap();
+    String::from_utf8(raw.0).unwrap()
+}
+
+#[tokio::test]
+async fn direct_http_ingest_fails_closed_on_missing_token_or_bad_url() {
+    let mut bad_url = Launch::new();
+    bad_url
+        .env()
+        .insert(INGEST_URL.into(), "ftp://bad.invalid".into());
+    bad_url.env().insert(
+        INGEST_TOKEN_FILE.into(),
+        buzz_sdk::isolation::JOB_INGEST_TOKEN_PATH.into(),
+    );
+    bad_url.env().insert(INGEST_TOKEN_DATA.into(), "tok".into());
+    assert!(matches!(bad_url.deploy().await, Response::Error(_)));
+    assert!(bad_url.state.lock().unwrap().sandboxes.is_empty());
+
+    let mut missing_token = Launch::new();
+    missing_token.env().insert(
+        INGEST_URL.into(),
+        "http://order-up.svc.cluster.local:8741/api/v1/job-events".into(),
+    );
+    missing_token.env().insert(
+        INGEST_TOKEN_FILE.into(),
+        buzz_sdk::isolation::JOB_INGEST_TOKEN_PATH.into(),
+    );
+    assert!(matches!(missing_token.deploy().await, Response::Error(_)));
+    assert!(missing_token.state.lock().unwrap().sandboxes.is_empty());
+
+    let mut wrong_path = Launch::new();
+    wrong_path.env().insert(
+        INGEST_URL.into(),
+        "http://order-up.svc.cluster.local:8741/api/v1/job-events".into(),
+    );
+    wrong_path
+        .env()
+        .insert(INGEST_TOKEN_FILE.into(), "/home/agent/token".into());
+    wrong_path
+        .env()
+        .insert(INGEST_TOKEN_DATA.into(), "tok".into());
+    assert!(matches!(wrong_path.deploy().await, Response::Error(_)));
+    assert!(wrong_path.state.lock().unwrap().sandboxes.is_empty());
 }

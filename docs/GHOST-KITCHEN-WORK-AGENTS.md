@@ -13,16 +13,23 @@ Report missing access to the operator without sending credentials.
 
 Ask the operator to confirm the settings for each service in use.
 
-- **Controller reads.** The [GitHub App grant and
+- **Controller reads and worker writes.** The [GitHub App grant and
   `GITHUB_READ_TOKEN_REPOSITORIES`](../voltage/images/paseo-daemon/order-up.md)
-  both include `voltagecloud/ghost-kitchen`. Keep the reader read-only.
-  Use the enrolled builder for verification status writes.
+  both include `voltagecloud/ghost-kitchen`. Keep the controller reader read-only
+  (`GITHUB_READ_TOKEN_FILE`). Remote Ghost Kitchen Sandboxes perform signed pushes,
+  draft PR creation, and controller-authorized open-PR revisions
+  (`BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION`). Use the enrolled builder for verification
+  status writes.
+- **Direct job control and telemetry.** Order Up can call `buzz-sandbox-reaper serve`
+  directly (`POST /v1/jobs/start` and `POST /v1/jobs/stop`) and receive telemetry on
+  `POST /api/v1/job-events` without `buzz-job-receiver` or `Op::JobBind`. See
+  [Ghost Kitchen with Order Up](order-up.md) for the direct flow and Nostr fallback.
 - **Fleet visibility.** The source's `target_repositories` maps
   `ghost-kitchen` to `voltagecloud/ghost-kitchen`, and the caller's
   `allowed_repos` includes that repository. This controls which records
   the caller sees. It grants no Git access.
-- **Signed dispatch.** If already enabled, the controller's
-  [`ORDER_UP_DISPATCH_SCOPE`](https://github.com/tee8z/order-up/blob/b2c8c4651c3a6f163cb5e1049c95ff3033a85ede/docs/operations.md)
+- **Signed dispatch (relay fallback).** If legacy relay dispatch is enabled, the
+  controller's [`ORDER_UP_DISPATCH_SCOPE`](https://github.com/tee8z/order-up/blob/b2c8c4651c3a6f163cb5e1049c95ff3033a85ede/docs/operations.md)
   must match the relay enrollment for this target and repository. Leave
   dispatch off where it is disabled.
 
@@ -79,8 +86,11 @@ report the local `just ci` outcome separately.
 ## Operator rollout
 
 Merging a PR does not publish images or deploy a cluster. Choose a reviewed
-revision, check its dependency scan and follow [remote agent setup](../voltage/remote-agents.md)
-to [build and pin images](../voltage/images/README.md). The
-[Helm chart](../deploy/charts/buzz/README.md) covers the relay. Verify a
-private thread using the [onboarding guide](../voltage/onboarding.md)
-before switching installed agents.
+revision, check its dependency scan, and validate restricted-PSA handoffs locally
+with [deploy/local/k3d-e2e](../deploy/local/k3d-e2e/README.md). Follow
+[remote agent setup](../voltage/remote-agents.md) to
+[build and pin images](../voltage/images/README.md). The
+[Helm chart](../deploy/charts/buzz/README.md) covers the relay, optional warm
+Sandbox pools (`.Values.warmPool`), and optional cluster bare Git mirrors
+(`.Values.gitMirror`). Verify a private thread using the
+[onboarding guide](../voltage/onboarding.md) before switching installed agents.

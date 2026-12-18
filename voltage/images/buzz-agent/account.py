@@ -7,8 +7,13 @@ from pathlib import Path
 import subprocess
 import sys
 
-WORKSPACE_HOME = Path('/home/agent')
-PROVIDER_HOME = Path('/home/agent-provider')
+for _dir in ('/usr/local/bin', str(Path(__file__).resolve().parent)):
+    if _dir not in sys.path:
+        sys.path.insert(0, _dir)
+import buzz_env
+
+WORKSPACE_HOME = buzz_env.WORKSPACE_HOME
+PROVIDER_HOME = buzz_env.PROVIDER_HOME
 DIRECTORY = WORKSPACE_HOME / '.config/buzz-agent'
 
 
@@ -28,19 +33,20 @@ def initialize():
         raise ValueError('developer Git identity is incomplete')
     # With isolated tools, Git writes in the provider-only home. Never
     # change permissions on the tools workspace or an arbitrary override.
-    home = PROVIDER_HOME if os.environ.get('BUZZ_TOOLS_SOCKET') else WORKSPACE_HOME
+    home = buzz_env.provider_home()
     config = home / '.gitconfig'
     if (os.environ.get('HOME') != str(home)
             or os.environ.get('GIT_CONFIG_GLOBAL', str(config)) != str(config)
             or config.is_symlink()):
         raise ValueError('unexpected Git configuration path')
-    for option, key in fields.items():
-        run('git', 'config', '--global', option, os.environ[key])
-    # Every commit and tag is signed with the developer's agent-only SSH key file.
-    for option, value in {'commit.gpgsign': 'true', 'tag.gpgsign': 'true', 'gpg.format': 'ssh',
-                          'credential.https://github.com.helper': '!gh auth git-credential'}.items():
-        run('git', 'config', '--global', option, value)
-    os.chmod(config, 0o600, follow_symlinks=False)
+    with buzz_env.private_umask():
+        for option, key in fields.items():
+            run('git', 'config', '--global', option, os.environ[key])
+        # Every commit and tag is signed with the developer's agent-only SSH key file.
+        for option, value in {'commit.gpgsign': 'true', 'tag.gpgsign': 'true', 'gpg.format': 'ssh',
+                              'credential.https://github.com.helper': '!gh auth git-credential'}.items():
+            run('git', 'config', '--global', option, value)
+        os.chmod(config, 0o600, follow_symlinks=False)
 
 
 def main():
@@ -50,12 +56,13 @@ def main():
     if args.action == 'init':
         initialize()
     else:
+        cred_dir = buzz_env.credential_dir()
         print(json.dumps({'git_identity': run('git', 'config', '--global', 'user.email'),
                           'signing_required': run('git', 'config', '--global', 'commit.gpgsign') == 'true',
-                          'signing_key': (DIRECTORY / 'ssh-signing-key').is_file(),
-                          'github_configured': (DIRECTORY / 'github-token').is_file(),
-                          'depot_configured': all((DIRECTORY / name).is_file() for name in ['depot-token', 'depot.json']),
-                          'via_configured': all((DIRECTORY / name).is_file() for name in ['op-token', 'via.toml'])}))
+                          'signing_key': (cred_dir / 'ssh-signing-key').is_file(),
+                          'github_configured': (cred_dir / 'github-token').is_file(),
+                          'depot_configured': all((cred_dir / name).is_file() for name in ['depot-token', 'depot.json']),
+                          'via_configured': all((cred_dir / name).is_file() for name in ['op-token', 'via.toml'])}))
 
 
 if __name__ == '__main__':

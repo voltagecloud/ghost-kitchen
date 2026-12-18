@@ -732,6 +732,8 @@ fn thread_filter(channels: &[Uuid], since: u64, typing: bool) -> serde_json::Val
 }
 
 const ORDER_UP_JOB_BIND_URL_ENV: &str = "ORDER_UP_JOB_BIND_URL";
+const ORDER_UP_JOB_BIND_TOKEN_ENV: &str = "ORDER_UP_JOB_BIND_TOKEN";
+const ORDER_UP_JOB_BIND_TOKEN_FILE_ENV: &str = "ORDER_UP_JOB_BIND_TOKEN_FILE";
 const ORDER_UP_BIND_MARKER_PREFIX: &str = "<!-- order-up-bind:";
 const ORDER_UP_BIND_MARKER_SUFFIX: &str = " -->";
 // Allow the receiver to wait for a worker node, its storage driver and a journal.
@@ -802,10 +804,31 @@ async fn notify_order_up_job_bind(
         "channel_id": channel.to_string(),
         "thread_root": thread_root,
     });
-    let resp = client
+    let mut req = client
         .post(parsed)
         .header("x-order-up-local", "1")
-        .json(&body)
+        .json(&body);
+    let bind_token = if let Ok(path) = std::env::var(ORDER_UP_JOB_BIND_TOKEN_FILE_ENV) {
+        let trimmed_path = path.trim();
+        if trimmed_path.is_empty() {
+            None
+        } else {
+            let raw = std::fs::read_to_string(trimmed_path).map_err(|err| {
+                CliError::Other(format!("reading {ORDER_UP_JOB_BIND_TOKEN_FILE_ENV}: {err}"))
+            })?;
+            let token = raw.trim().to_owned();
+            (!token.is_empty()).then_some(token)
+        }
+    } else {
+        std::env::var(ORDER_UP_JOB_BIND_TOKEN_ENV)
+            .ok()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+    };
+    if let Some(token) = bind_token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|err| CliError::Other(format!("calling Order Up job-bind callback: {err}")))?;

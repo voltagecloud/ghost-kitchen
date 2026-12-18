@@ -1,5 +1,6 @@
 //! Relay subscription loop for kind-24211 NIP-JE job observations.
 
+use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -9,7 +10,7 @@ use buzz_sdk::job_events::{
     KIND,
 };
 use buzz_ws_client::{NostrWsConnection, RelayMessage};
-use nostr::{Event, Keys, Timestamp};
+use nostr::{Event, EventId, Keys, Timestamp};
 use serde_json::json;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -133,6 +134,31 @@ pub async fn handle_event(
     }
 }
 
+const MAX_SEEN_ACKED_EVENTS: usize = 4096;
+
+#[derive(Default)]
+struct SeenAcked {
+    set: HashSet<EventId>,
+    order: VecDeque<EventId>,
+}
+
+impl SeenAcked {
+    fn contains(&self, id: &EventId) -> bool {
+        self.set.contains(id)
+    }
+
+    fn insert(&mut self, id: EventId) {
+        if self.set.insert(id) {
+            self.order.push_back(id);
+            while self.order.len() > MAX_SEEN_ACKED_EVENTS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.set.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
 /// Run the reconnecting kind-24211 receiver loop until `shutdown` signals `true`.
 pub async fn serve(
     controller_keys: Keys,
@@ -142,6 +168,7 @@ pub async fn serve(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut backoff = INITIAL_BACKOFF;
+    let mut seen = SeenAcked::default();
     loop {
         if *shutdown.borrow() {
             info!("job receiver shutting down");
@@ -155,6 +182,7 @@ pub async fn serve(
             &relay,
             &mut shutdown,
             &mut healthy,
+            &mut seen,
         )
         .await
         {
@@ -226,6 +254,7 @@ async fn run_session(
     relay: &RelayConfig,
     shutdown: &mut watch::Receiver<bool>,
     healthy: &mut bool,
+    seen: &mut SeenAcked,
 ) -> Result<()> {
     let Some(mut conn) = connect_relay(controller_keys, relay, shutdown).await? else {
         return Ok(());
@@ -268,6 +297,10 @@ async fn run_session(
                 subscription_id,
                 event,
             } if subscription_id == SUBSCRIPTION_ID => {
+                if seen.contains(&event.id) {
+                    debug!(event_id = %event.id, "skipping already-acknowledged replayed event");
+                    continue;
+                }
                 let now = Timestamp::now().as_secs();
                 match handle_event(controller_keys, store, order_up, &event, now).await {
                     HandleOutcome::Ack { ack, seq, status } => {
@@ -278,6 +311,7 @@ async fn run_session(
                         if !ok.accepted {
                             warn!(seq, reason = %ok.message, "relay refused NIP-JE acknowledgement");
                         } else {
+                            seen.insert(event.id);
                             info!(seq, ?status, "committed job observation and sent receipt");
                         }
                     }

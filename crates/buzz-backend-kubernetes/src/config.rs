@@ -38,23 +38,35 @@ impl Default for Resources {
 pub const DEFAULT_INACTIVITY_SECONDS: u64 = 7200;
 
 /// Fixed nonzero UID/GID for the agent container (§Pod shape hardening).
-pub const RUN_AS_UID: i64 = 10001;
-pub const RUN_AS_GID: i64 = 10001;
+pub const RUN_AS_UID: i64 = buzz_sdk::isolation::PROVIDER_UID as i64;
+pub const RUN_AS_GID: i64 = buzz_sdk::isolation::PROVIDER_GID as i64;
 
 /// Writable workspace root; also `HOME` and the harness's cwd
 /// (§Working directory).
-pub const WORKSPACE_PATH: &str = "/home/agent";
+pub const WORKSPACE_PATH: &str = buzz_sdk::isolation::WORKSPACE_PATH;
 
 /// Where a Claude subscription runner mounts its account's volume, and the
 /// `CLAUDE_CONFIG_DIR` it runs with. Outside [`WORKSPACE_PATH`], so no
 /// checkpoint or quarantine copy ever includes it.
 /// UID of the tools container when `pod_options.tool_isolation` is on. Distinct
 /// from [`RUN_AS_UID`]; both share `RUN_AS_GID` through the pod `fsGroup`.
-pub const TOOLS_RUN_AS_UID: i64 = 10002;
+pub const TOOLS_RUN_AS_UID: i64 = buzz_sdk::isolation::TOOLS_UID as i64;
 /// Directory (an emptyDir shared by the two containers) holding the bridge socket.
-pub const TOOLS_SOCKET_DIR: &str = "/run/buzz-tools";
+pub const TOOLS_SOCKET_DIR: &str = buzz_sdk::isolation::TOOLS_SOCKET_DIR;
 /// The bridge socket the provider container's connector and shell shim use.
-pub const TOOLS_SOCKET_PATH: &str = "/run/buzz-tools/tools.sock";
+pub const TOOLS_SOCKET_PATH: &str = buzz_sdk::isolation::TOOLS_SOCKET_PATH;
+
+/// Provider-only mount directory for a projected developer profile Secret.
+pub const PROFILE_MOUNT_PATH: &str = buzz_sdk::isolation::PROFILE_MOUNT_PATH;
+/// Provider-only path to the projected developer profile JSON file.
+pub const PROFILE_FILE_PATH: &str = buzz_sdk::isolation::PROFILE_FILE_PATH;
+/// Provider-only env variable selecting the projected developer profile file.
+pub const PROFILE_FILE_ENV: &str = buzz_sdk::isolation::PROFILE_FILE_ENV;
+
+/// Provider-only read-only mount directory for a cluster-local bare Git mirror PVC.
+pub const GIT_MIRROR_MOUNT_PATH: &str = buzz_sdk::isolation::GIT_MIRROR_MOUNT_PATH;
+/// Provider-only env variable selecting the bare Git mirror root directory.
+pub const GIT_MIRROR_DIR_ENV: &str = buzz_sdk::isolation::GIT_MIRROR_DIR_ENV;
 
 pub const CLAUDE_ACCOUNT_PATH: &str = "/var/lib/buzz/claude-account";
 /// The PVC name prefix of a Claude account volume. The suffix is the
@@ -144,6 +156,16 @@ pub struct PodOptions {
     /// Optional priority class (a DNS subdomain name), also usable by
     /// namespace-scoped resource quotas.
     pub priority_class_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional Kubernetes Secret name projecting `profile.json` read-only
+    /// (mode `0400`) exclusively into the `agent` container at
+    /// [`PROFILE_MOUNT_PATH`], avoiding a runtime AWS CLI subprocess fork.
+    pub profile_secret_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional PersistentVolumeClaim name holding a cluster-local bare Git
+    /// mirror, mounted read-only exclusively into the `agent` container at
+    /// [`GIT_MIRROR_MOUNT_PATH`].
+    pub git_mirror_claim: Option<String>,
 }
 
 impl PodOptions {
@@ -347,6 +369,26 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
         if !valid_dns_subdomain(name) {
             return Err(
                 "provider_config.pod_options.priority_class_name must be a PriorityClass name \
+                 (DNS subdomain: lowercase letters, digits, '-' and '.')"
+                    .into(),
+            );
+        }
+    }
+    if let Some(name) = pod_options.profile_secret_name.as_mut() {
+        *name = name.trim().to_string();
+        if !valid_dns_subdomain(name) {
+            return Err(
+                "provider_config.pod_options.profile_secret_name must be a Secret name \
+                 (DNS subdomain: lowercase letters, digits, '-' and '.')"
+                    .into(),
+            );
+        }
+    }
+    if let Some(name) = pod_options.git_mirror_claim.as_mut() {
+        *name = name.trim().to_string();
+        if !valid_dns_subdomain(name) {
+            return Err(
+                "provider_config.pod_options.git_mirror_claim must be a PersistentVolumeClaim name \
                  (DNS subdomain: lowercase letters, digits, '-' and '.')"
                     .into(),
             );
@@ -778,6 +820,12 @@ mod tests {
             serde_json::json!({"priority_class_name": "-agent"}),
             serde_json::json!({"priority_class_name": "a".repeat(254)}),
             serde_json::json!({"priority_class_name": 5}),
+            serde_json::json!({"profile_secret_name": ""}),
+            serde_json::json!({"profile_secret_name": "Bad_Secret"}),
+            serde_json::json!({"profile_secret_name": "-leading"}),
+            serde_json::json!({"git_mirror_claim": ""}),
+            serde_json::json!({"git_mirror_claim": "Bad_Claim"}),
+            serde_json::json!({"git_mirror_claim": "a".repeat(254)}),
             // No service account: the token would belong to `default`.
             serde_json::json!({"enable_subagents": true}),
         ] {

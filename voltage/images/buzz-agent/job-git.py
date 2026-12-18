@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -20,6 +21,7 @@ MAX_PATCH = 16 * 1024 * 1024
 MAX_HEADER = 80 * 1024
 MAX_PACK = 1024 * 1024 * 1024
 BRANCH = r'order-up/[a-zA-Z0-9][a-zA-Z0-9_-]{0,150}'
+REPO = r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+'
 OID = r'[a-f0-9]{40}'
 
 
@@ -32,9 +34,9 @@ def check(condition, reason='request refused'):
         raise Refused(reason)
 
 
-def execute(args, env, cwd, data=b'', output=subprocess.PIPE):
+def execute(args, env, cwd, data=b'', output=subprocess.PIPE, timeout=180):
     result = subprocess.run(args, env=env, cwd=cwd, input=data, stdout=output,
-                            stderr=subprocess.DEVNULL, timeout=180)
+                            stderr=subprocess.DEVNULL, timeout=timeout)
     check(result.returncode == 0, 'Git operation failed')
     return result.stdout
 
@@ -53,6 +55,19 @@ class Forge:
         self.base = settings['base']
         self.branch = settings['branch']
         self.token = settings['token']
+        allow_open = settings.get('allow_open_revision', False)
+        check(type(allow_open) is bool, 'invalid allow_open_revision setting')
+        self.allow_open_revision = allow_open
+        mirror_dir = settings.get('mirror_dir')
+        if mirror_dir is not None:
+            check(isinstance(mirror_dir, str) and bool(mirror_dir) and '\0' not in mirror_dir,
+                  'invalid mirror_dir setting')
+            mirror_path = Path(mirror_dir)
+            check(mirror_path.is_absolute() and '..' not in mirror_path.parts,
+                  'invalid mirror_dir setting')
+            self.mirror_dir = mirror_path
+        else:
+            self.mirror_dir = None
         self.url = 'https://github.com/' + self.repo + '.git'
         key = root / 'key'
         key.write_text(settings['identity']['ssh_signing_key'].rstrip() + '\n')
@@ -71,13 +86,13 @@ class Forge:
     def live(self):
         check(time.time() < self.expires, 'job grant expired')
 
-    def git(self, *args, data=b'', output=subprocess.PIPE, remote=False):
+    def git(self, *args, data=b'', output=subprocess.PIPE, remote=False, timeout=180):
         self.live()
         env = self.env
         if remote:
             env = dict(env, GH_TOKEN=self.token, GH_PROMPT_DISABLED='1')
             args = ('-c', 'credential.helper=!/usr/bin/gh auth git-credential', *args)
-        return execute(['git', *args], env, self.root, data, output)
+        return execute(['git', *args], env, self.root, data, output, timeout=timeout)
 
     def api(self, path, body=None):
         self.live()
@@ -94,14 +109,67 @@ class Forge:
     def pull(self, number):
         check(type(number) is int and 0 < number < 10**10)
         pr = self.api(f'repos/{self.repo}/pulls/{number}')
-        check(pr['state'] == 'open' and pr['draft'] is True and pr['number'] == number
+        draft = pr['draft']
+        draft_ok = draft is True or (self.allow_open_revision and draft is False)
+        branch_ok = (re.fullmatch(BRANCH, pr['head']['ref'])
+                     and (draft is True or pr['head']['ref'] == self.branch))
+        check(pr['state'] == 'open' and draft_ok and pr['number'] == number
               and pr['base']['ref'] == self.base and pr['head']['repo']['full_name'] == self.repo
-              and re.fullmatch(BRANCH, pr['head']['ref']) and re.fullmatch(OID, pr['head']['sha'])
+              and branch_ok and re.fullmatch(OID, pr['head']['sha'])
               and pr['user']['id'] == self.api('user')['id'],
-              'expected your open Order Up draft in the assigned repository')
+              'expected your open Order Up PR in the assigned repository'
+              if self.allow_open_revision
+              else 'expected your open Order Up draft in the assigned repository')
         return pr['head']['ref'], pr['head']['sha']
 
+    def _mirror_repo(self):
+        if self.mirror_dir is None:
+            return None
+        if not (isinstance(self.repo, str) and '..' not in self.repo
+                and re.fullmatch(REPO, self.repo, re.ASCII)):
+            return None
+        owner, repo = self.repo.split('/', 1)
+        if owner in ('.', '..') or repo in ('.', '..'):
+            return None
+        owner_dir = self.mirror_dir / owner
+        candidate = owner_dir / (repo + '.git')
+        try:
+            for directory in (self.mirror_dir, owner_dir, candidate):
+                info = directory.lstat()
+                if not stat.S_ISDIR(info.st_mode):
+                    return None
+            head_info = (candidate / 'HEAD').lstat()
+            obj_info = (candidate / 'objects').lstat()
+            if not (stat.S_ISREG(head_info.st_mode) and stat.S_ISDIR(obj_info.st_mode)):
+                return None
+            resolved_root = self.mirror_dir.resolve(strict=True)
+            resolved_candidate = candidate.resolve(strict=True)
+            if not resolved_candidate.is_relative_to(resolved_root) or resolved_candidate == resolved_root:
+                return None
+        except OSError:
+            return None
+        return candidate
+
+    def _prefetch_mirror(self, branch):
+        mirror = self._mirror_repo()
+        if mirror is None:
+            return False
+        refs = [branch] if branch == self.base else [branch, self.base]
+        for ref in refs:
+            self.live()
+            try:
+                self.git('-c', 'protocol.file.allow=always',
+                         '-c', 'safe.directory=' + str(mirror),
+                         'fetch', '--quiet', '--depth=1', '--no-tags',
+                         mirror.as_uri(), f'+refs/heads/{ref}:refs/mirror/{ref}',
+                         timeout=30)
+                return True
+            except (Refused, subprocess.TimeoutExpired, OSError):
+                continue
+        return False
+
     def fetch(self, branch):
+        self._prefetch_mirror(branch)
         self.git('fetch', '--quiet', '--depth=1', '--no-tags', self.url, 'refs/heads/' + branch, remote=True)
         return self.git('rev-parse', '--verify', 'FETCH_HEAD^{commit}').decode().strip()
 
@@ -139,8 +207,19 @@ class Forge:
                 number = created['number']
             except Exception:
                 raise Refused('signed branch pushed, draft creation failed') from None
-        check(self.pull(number) == (branch, signed), 'draft head did not match push')
+        self.confirm_push(number, branch, parent, signed)
         return dict(info, status='done', head=signed, pr_url=f'https://github.com/{self.repo}/pull/{number}')
+
+    def confirm_push(self, number, branch, parent, signed):
+        # GitHub can still serve the previous draft head just after a push.
+        # Recheck only that exact state. Never repeat the push or draft creation.
+        current = self.pull(number)
+        for delay in (0.5, 1, 2):
+            if current != (branch, parent):
+                break
+            time.sleep(delay)
+            current = self.pull(number)
+        check(current == (branch, signed), 'draft head did not match push')
 
     def commit(self, head, req, patch):
         message = req['message']

@@ -1,0 +1,251 @@
+name: Ghost Kitchen Setup release
+
+# Builds the personal-host Setup bundle: the Paseo plugin, a CLI from the same
+# revision, and (for a non-sample manifest) the approved Codex sign-in helper.
+# In this public repository it builds only the checked-in sample, which keeps
+# ChatGPT sign-in disabled. An operator's private release repository calls it
+# as a reusable workflow with its approved manifest, so the manifest, logs,
+# artifacts, caches and releases stay private. See
+# voltage/paseo-setup/README.md#release-a-bundle.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/setup-release.yml
+      - scripts/fetch-codex-login.py
+      - scripts/package-paseo-setup.py
+      - scripts/paseo-setup-manifest.sample.json
+      - scripts/test_package_paseo_setup.py
+      - voltage/paseo-setup/**
+      - crates/buzz-cli/**
+      - Cargo.lock
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      revision:
+        description: Full voltagecloud/ghost-kitchen commit to build
+        type: string
+        required: true
+      publish:
+        description: Publish an immutable Setup prerelease in the calling repository
+        type: boolean
+        default: false
+    secrets:
+      manifest:
+        description: The approved release manifest (JSON)
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  # paseo-plugin.json accepts Paseo >=0.19.0 <0.22.0. Test the hosted image's
+  # 0.19.1, plus 0.20.3 and 0.21.3. Update this list by hand.
+  BUZZ_SETUP_PASEO_VERSIONS: 0.19.1 0.20.3 0.21.3
+
+concurrency:
+  group: setup-release-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Setup bundle ${{ matrix.asset }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            platform: darwin
+            arch: arm64
+          - asset: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            platform: linux
+            arch: x64
+          - asset: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            platform: linux
+            arch: arm64
+    env:
+      TARGET: ${{ matrix.target }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: voltagecloud/ghost-kitchen
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - name: Install musl compiler
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      - name: Fetch Hermit tools
+        run: scripts/ci-hermit-retry.sh ./bin/cargo --version
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          key: setup-release-${{ matrix.target }}
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Select release manifest
+        env:
+          # Empty except when a private release repository calls this workflow.
+          OPERATOR_MANIFEST: ${{ secrets.manifest }}
+          PRIVATE_CALLER: ${{ github.repository != 'voltagecloud/ghost-kitchen' && github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ -n "$OPERATOR_MANIFEST" ]; then
+            [ "$PRIVATE_CALLER" = true ] || { echo 'Run operator manifests only from a private release repository' >&2; exit 1; }
+            printf '%s\n' "$OPERATOR_MANIFEST" > dist/manifest.json
+          else
+            cp scripts/paseo-setup-manifest.sample.json dist/manifest.json
+          fi
+          status="$(jq -ers 'select(length == 1) | .[0].status | select(. == "sample" or . == "approved")' dist/manifest.json)" || {
+            echo 'Setup CI accepts only sample or approved manifests. Review proposed bundles offline.' >&2
+            exit 1
+          }
+          echo "MANIFEST_STATUS=$status" >> "$GITHUB_ENV"
+          echo "Release manifest status: $status"
+      - name: Test packaging offline
+        run: python3 -I scripts/test_package_paseo_setup.py
+      - name: Test Setup installer
+        run: ${{ matrix.platform == 'darwin' && '/bin/bash' || 'bash' }} voltage/paseo-setup/test-install.sh
+      - name: Test Setup on stock Paseo
+        if: matrix.asset == 'linux-x86_64'
+        run: |
+          set -euo pipefail
+          for paseo in $BUZZ_SETUP_PASEO_VERSIONS; do
+            echo "::group::Paseo $paseo"
+            test_prefix="$(mktemp -d)"
+            npm install --prefix "$test_prefix" --ignore-scripts "@getpaseo/cli@$paseo" "@getpaseo/client@$paseo" react@19.3.1 react-test-renderer@19.3.1
+            PASEO_TEST_PREFIX="$test_prefix" node --test voltage/paseo-setup/test-*.mjs
+            echo "::endgroup::"
+          done
+      - name: Test CLI
+        run: |
+          rustup target add "$TARGET"
+          cargo test --locked -p buzz-cli --target "$TARGET"
+      - name: Build CLI for the manifest target
+        run: |
+          set -euo pipefail
+          GHOST_KITCHEN_CHATGPT_TARGET="$(python3 -I scripts/package-paseo-setup.py target --manifest dist/manifest.json)"
+          export GHOST_KITCHEN_CHATGPT_TARGET
+          cargo build --locked --release -p buzz-cli --target "$TARGET"
+      - name: Verify native binary
+        run: |
+          set -euo pipefail
+          binary="target/$TARGET/release/buzz"
+          if [ "${{ matrix.platform }}" = darwin ]; then
+            lipo "$binary" -verify_arch arm64
+            # Keep the native ad-hoc signature valid; no Developer ID is claimed.
+            codesign --force --sign - "$binary"
+            codesign --verify --strict "$binary"
+            otool -L "$binary" | tail -n +2 | awk '{print $1}' > /tmp/buzz-libraries
+            if grep -Ev '^(/usr/lib/|/System/Library/)' /tmp/buzz-libraries; then
+              echo 'CLI has a non-system dynamic dependency' >&2
+              exit 1
+            fi
+          else
+            readelf --program-headers "$binary" > /tmp/buzz-program-headers
+            readelf --dynamic "$binary" > /tmp/buzz-dynamic
+            if grep -E 'INTERP' /tmp/buzz-program-headers || grep -E '\(NEEDED\)' /tmp/buzz-dynamic; then
+              echo 'Linux CLI must have no dynamic loader or shared-library dependencies' >&2
+              exit 1
+            fi
+          fi
+          "$binary" --help
+          "$binary" paseo setup --help
+      - name: Package and verify
+        shell: /bin/bash {0}
+        env:
+          SOURCE_SHA: ${{ inputs.revision || github.sha }}
+          ASSET: buzz-setup-${{ matrix.asset }}.tar.gz
+        run: |
+          set -euo pipefail
+          # macOS Bash 3.2 treats empty arrays as unbound under set -u.
+          package_args=(--manifest dist/manifest.json --binary "target/$TARGET/release/buzz")
+          if [ "$MANIFEST_STATUS" != sample ]; then
+            archive="$(python3 -I scripts/fetch-codex-login.py --manifest dist/manifest.json \
+              --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --output-dir dist/helper)"
+            package_args+=(--codex-archive "$archive" --codex-notices dist/helper)
+          fi
+          python3 -I scripts/package-paseo-setup.py package "${package_args[@]}" \
+            --revision "$SOURCE_SHA" --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} \
+            --output "dist/$ASSET"
+          python3 -I scripts/package-paseo-setup.py verify --manifest dist/manifest.json \
+            --archive "dist/$ASSET" --revision "$SOURCE_SHA" --platform ${{ matrix.platform }} --arch ${{ matrix.arch }}
+          if [ "$MANIFEST_STATUS" != sample ]; then
+            # Run the packaged helper exactly as the plugin stages it.
+            work="$(mktemp -d)"
+            tar -xzf "dist/$ASSET" -C "$work"
+            "$work/buzz-setup/bin/codex" login --help >/dev/null
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: buzz-setup-${{ matrix.asset }}
+          path: |
+            dist/buzz-setup-*.tar.gz
+            dist/buzz-setup-*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish Setup prerelease
+    needs: build
+    if: inputs.publish && github.repository != 'voltagecloud/ghost-kitchen'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: voltagecloud/ghost-kitchen
+          ref: ${{ inputs.revision }}
+          path: source
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: buzz-setup-*
+          merge-multiple: true
+          path: dist
+      - name: Verify every bundle against the approved manifest
+        env:
+          OPERATOR_MANIFEST: ${{ secrets.manifest }}
+          PRIVATE_CALLER: ${{ github.event.repository.private }}
+          SOURCE_SHA: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          [ "$PRIVATE_CALLER" = true ] || { echo 'Publish only to a private repository' >&2; exit 1; }
+          printf '%s\n' "$OPERATOR_MANIFEST" > "$RUNNER_TEMP/manifest.json"
+          for bundle in macos-arm64:darwin:arm64 linux-x86_64:linux:x64 linux-aarch64:linux:arm64; do
+            IFS=: read -r asset platform arch <<< "$bundle"
+            archive="$(python3 -I source/scripts/fetch-codex-login.py --manifest "$RUNNER_TEMP/manifest.json" \
+              --platform "$platform" --arch "$arch" --output-dir "$RUNNER_TEMP/$asset")"
+            python3 -I source/scripts/package-paseo-setup.py verify --require-approved --codex-archive "$archive" \
+              --manifest "$RUNNER_TEMP/manifest.json" --archive "dist/buzz-setup-$asset.tar.gz" \
+              --revision "$SOURCE_SHA" --platform "$platform" --arch "$arch"
+          done
+      - name: Publish immutable assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          tag="buzz-cli-${SOURCE_SHA:0:12}"
+          # The source commit is not in this repository, so the tag points at
+          # its default branch. Never overwrite an existing asset or tag.
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" \
+            --title "Ghost Kitchen Setup ${SOURCE_SHA:0:12}" --prerelease --latest=false \
+            --notes "Ghost Kitchen Setup built from voltagecloud/ghost-kitchen@$SOURCE_SHA for Apple Silicon macOS and Linux x86_64/aarch64. Each bundle carries its source revision; each has a .sha256 file." \
+            dist/buzz-setup-{macos-arm64,linux-x86_64,linux-aarch64}.tar.gz{,.sha256}

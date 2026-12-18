@@ -84,6 +84,7 @@ voltage/
 !voltage/images/buzz-agent/package.json
 !voltage/images/buzz-agent/package-lock.json
 !voltage/images/buzz-agent/entrypoint.sh
+!voltage/images/buzz-agent/buzz_env.py
 !voltage/images/buzz-agent/account.py
 !voltage/images/buzz-agent/profile.py
 !voltage/images/buzz-agent/job-git.py
@@ -92,6 +93,7 @@ voltage/
 !voltage/images/buzz-agent/claude-signin.py
 !voltage/images/buzz-agent/claude-managed-settings.json
 !voltage/images/buzz-agent/cache.py
+!voltage/images/buzz-agent/seed_cargo.py
 !voltage/images/buzz-agent/checkpoint.py
 !voltage/images/buzz-agent/review.py
 !voltage/images/buzz-agent/checkpoint-gitleaks.toml
