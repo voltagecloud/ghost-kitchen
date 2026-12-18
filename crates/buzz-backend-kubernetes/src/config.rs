@@ -166,6 +166,9 @@ pub struct PodOptions {
     /// mirror, mounted read-only exclusively into the `agent` container at
     /// [`GIT_MIRROR_MOUNT_PATH`].
     pub git_mirror_claim: Option<String>,
+    /// Explicit EKS web identity for the agent, keyed by namespace/service account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eks_irsa: Option<crate::irsa::Config>,
 }
 
 impl PodOptions {
@@ -551,6 +554,13 @@ pub fn config_schema() -> serde_json::Value {
                 "description": "Optional structured provider configuration; omit to preserve the original Pod shape.",
                 "additionalProperties": false,
                 "properties": {
+                    "eks_irsa": {
+                        "type":"object", "additionalProperties":false, "required":["region","roles"],
+                        "properties":{
+                            "region":{"type":"string","minLength":1},
+                            "roles":{"type":"object","additionalProperties":{"type":"string","minLength":1}}
+                        }
+                    },
                     "node_selector": {"type": "object", "additionalProperties": {"type": "string"}},
                     "tolerations": {"type": "array", "items": {
                         "type": "object",

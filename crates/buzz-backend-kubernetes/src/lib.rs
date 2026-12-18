@@ -27,6 +27,7 @@ mod gc;
 mod identity;
 mod image;
 mod intent;
+mod irsa;
 mod job_journal;
 mod naming;
 mod observe;

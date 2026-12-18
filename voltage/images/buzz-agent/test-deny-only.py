@@ -35,6 +35,24 @@ ENV = {'BUZZ_DENY_ONLY': '1', 'BUZZ_DEVELOPER_ID': 'alice', 'BUZZ_DEVELOPER_PROF
 
 
 class DenyOnlyTests(unittest.TestCase):
+    def test_read_restricts_the_profile_arn_before_invoking_aws(self):
+        result = {'ARN': ARN, 'SecretString': json.dumps(DENY_ONLY), 'VersionId': 'v1'}
+        with patch.dict(os.environ, ENV, clear=True), patch.object(profile, 'command', return_value=json.dumps(result)) as call:
+            self.assertEqual(profile.verified_profile(), (DENY_ONLY, 'v1'))
+            call.assert_called_once()
+            self.assertIn(ARN, call.call_args.args)
+            call.reset_mock()
+            for arn in (ARN.replace('/alice/', '/bob/'), ARN.replace('deny-only-', ''),
+                        ARN.replace('deny-only-', 'routed-')):
+                with self.subTest(arn=arn), self.assertRaises(profile.Refused):
+                    os.environ['BUZZ_DEVELOPER_PROFILE_ARN'] = arn
+                    profile.verified_profile()
+            call.assert_not_called()
+            self.assertRaises(profile.Refused, profile.secret_region, ARN, 'alice', True)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertRaises(profile.Refused, profile.secret_region, ARN, 'alice')
+            self.assertRaises(profile.Refused, profile.secret_region, ARN, 'alice', True)
+
     def boot(self, stored):
         written = []
         with patch.dict(os.environ, ENV, clear=True), \

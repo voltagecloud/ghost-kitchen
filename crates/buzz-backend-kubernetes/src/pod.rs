@@ -167,6 +167,7 @@ fn subagent_token_volume() -> Volume {
     Volume {
         name: SUBAGENT_TOKEN_VOLUME.to_string(),
         projected: Some(ProjectedVolumeSource {
+            default_mode: Some(0o644),
             sources: Some(vec![
                 VolumeProjection {
                     service_account_token: Some(ServiceAccountTokenProjection {
@@ -193,8 +194,8 @@ fn subagent_token_volume() -> Volume {
                         items: Some(vec![DownwardAPIVolumeFile {
                             path: "namespace".to_string(),
                             field_ref: Some(ObjectFieldSelector {
+                                api_version: Some("v1".to_string()),
                                 field_path: "metadata.namespace".to_string(),
-                                ..Default::default()
                             }),
                             ..Default::default()
                         }]),
@@ -202,7 +203,6 @@ fn subagent_token_volume() -> Volume {
                     ..Default::default()
                 },
             ]),
-            ..Default::default()
         }),
         ..Default::default()
     }
@@ -521,7 +521,8 @@ pub fn build_pod(
                         name: CLAUDE_ACCOUNT_VOLUME.to_string(),
                         persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
                             claim_name: format!("{CLAUDE_ACCOUNT_CLAIM_PREFIX}{key}"),
-                            read_only: Some(false),
+                            // The API omits the default false on read-back.
+                            read_only: None,
                         }),
                         ..Default::default()
                     });

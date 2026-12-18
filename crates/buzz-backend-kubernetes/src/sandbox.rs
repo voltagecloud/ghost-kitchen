@@ -250,6 +250,9 @@ fn session_pod(
             }),
             ..Default::default()
         });
+    if let Some(irsa) = &cfg.pod_options.eks_irsa {
+        irsa.project(&mut child, &cfg.namespace)?;
+    }
     Ok(child)
 }
 

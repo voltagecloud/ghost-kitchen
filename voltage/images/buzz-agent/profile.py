@@ -243,8 +243,13 @@ def secret_region(arn, developer, routed=False):
     # A Claude or Codex account runner reads only the owner's routed profile, which the
     # manager writes without model credentials; its role is denied the others.
     agents = r'agents/' + re.escape(developer)
-    name = (agents + r'/routed-profile' if routed
-            else r'(?:' + agents + r'/profile|silverbullet/agent/[0-9a-f]{64})')
+    if deny_only():
+        require(not routed, 'A subscription runner cannot use a shared profile')
+        name = agents + r'/deny-only-profile'
+    elif routed:
+        name = agents + r'/routed-profile'
+    else:
+        name = r'(?:' + agents + r'/profile|silverbullet/agent/[0-9a-f]{64})'
     match = re.fullmatch(r'arn:aws:secretsmanager:([a-z0-9-]+):[0-9]{12}:secret:voltage/staging/'
                          + name + r'-[a-zA-Z0-9]{6}', arn)
     require(match, 'Profile ARN does not belong to this developer')

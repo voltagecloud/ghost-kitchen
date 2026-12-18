@@ -169,6 +169,13 @@ impl Target {
             .ok_or("provider_config must be an object")?;
         // Only the manager's routing selects a Claude account volume, per
         // launch, through `defaults`. A request never names one.
+        // A request cannot opt itself into a projected web identity.
+        if let Some(options) = config
+            .get_mut("pod_options")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            options.remove("eks_irsa");
+        }
         config.remove("claude_account");
         config.remove("gemini_account");
         config.remove("codex_account");
@@ -710,12 +717,16 @@ mod tests {
         let mut request: wire::DeployRequest = serde_json::from_value(serde_json::json!({
             "agent": {"relay_url": "wss://r", "private_key_nsec": "nsec1x"},
             "provider_config": {"image": "attacker.invalid/x@sha256:00",
+                "pod_options":{"eks_irsa":{"region":"other","roles":{}}},
                 "sandbox": {"channel_id": uuid::Uuid::new_v4().to_string(),
                     "thread_root": "a".repeat(64)}}
         }))
         .unwrap();
         target.confine(&mut request).unwrap();
         assert_eq!(request.provider_config["image"], image);
+        assert!(request.provider_config["pod_options"]
+            .get("eks_irsa")
+            .is_none());
         for field in MANAGED_FIELDS {
             let mut bad = defaults.clone();
             bad.insert(field.to_string(), serde_json::json!("x"));
