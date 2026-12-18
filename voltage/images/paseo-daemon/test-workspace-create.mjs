@@ -172,3 +172,19 @@ test("an approval request carries exactly the chosen agents, and an empty choice
   assert.deepEqual(requestArgs(owner, undefined), ["paseo", "workspace-request", "send", "--owner=" + owner],
     "a client from before agent choice keeps the older request");
 });
+
+test("discovery deduplicates owned and invited channels and rejects failed reads", async () => {
+  const { discover } = await import("./channels/server/discovery.mjs");
+  const channel = "11111111-1111-4111-8111-111111111111";
+  const owned = { channel, name: "Studio", directory: "studio" };
+  const invite = { channel, name: "Studio", directory: "@" + channel, can_post: true };
+  const read = data => discover(async args => {
+    assert.ok(args.includes("--owner=" + owner));
+    return { code: 0, stdout: JSON.stringify(data) };
+  }, owner, "/test");
+  assert.deepEqual(await read({ workspaces: [owned], shared: [invite, invite] }),
+    [{ ...owned, guest: false, directory: "/test/workspaces/studio" }]);
+  await assert.rejects(read({ workspaces: [] }));
+  await assert.rejects(read({ workspaces: [], shared: [{ ...invite, directory: ".." }] }));
+  await assert.rejects(discover(async () => ({ code: 1 }), owner, "/test"));
+});

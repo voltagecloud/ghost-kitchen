@@ -1,3 +1,4 @@
+import { WorkspaceScreen } from "./client/discovery";
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { openExternalUrl } from "@getpaseo/plugin/client";
@@ -61,10 +62,13 @@ export function registerClient(client: PluginClientContext, useRead?: Parameters
     for (const listener of listeners) listener();
   });
   const cleanups = [
+    client.addScreen({ id: "team-workspaces", title: "Workspaces", Component: WorkspaceScreen }),
+    client.addSidebarHeaderItem({ id: "team-workspaces", title: "Workspaces", Component: ({ openScreen, currentScreen }) =>
+      <SidebarRow icon="FolderPlus" label="Workspaces" active={currentScreen?.screenId === "team-workspaces"} onPress={() => openScreen({ screenId: "team-workspaces" })} /> }),
     contributeInbox(client, useActivity),
     contributeRecentSidebar(client),
     ...(typeof client.addNewWorkspaceItem === "function"
-      ? [client.addNewWorkspaceItem({ id: "buzz-workspace-request", Component: WorkspaceRequestForm })]
+      ? [client.addNewWorkspaceItem({ id: "buzz-workspace-request", Component: () => <WorkspaceRequestForm /> })]
       : []),
     client.addSidebarHeaderItem({ id: "buzz-mentions", title: "Decisions needed", Component: DecisionSidebar }),
     // The id stays, so a row item someone hid in the sidebar's Show menu stays hidden.

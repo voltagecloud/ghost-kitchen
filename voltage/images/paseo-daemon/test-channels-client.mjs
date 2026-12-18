@@ -130,8 +130,8 @@ test("the sidebar shows only decisions, never ordinary unread mentions", async (
   const opened = [];
   const props = { theme, currentScreen: null, openScreen: (destination) => opened.push(destination) };
   const Mentions = app.sidebar.get("buzz-mentions").Component;
-  assert.deepEqual([...app.sidebar.keys()], ["buzz-mentions"]);
-  assert.deepEqual([...app.screens.keys()], ["inbox"]);
+  assert.deepEqual([...app.sidebar.keys()], ["team-workspaces", "buzz-mentions"]);
+  assert.deepEqual([...app.screens.keys()], ["team-workspaces", "inbox"]);
   assert.deepEqual([...app.badges.keys()], ["buzz-channel-activity"]);
   assert.deepEqual([...app.views.keys()], ["recent-workspaces"]);
   // No work board panel: OrderUp owns it. The only panel is People.
@@ -926,4 +926,54 @@ test("a verified child opens in Paseo even before the bridge records its thread"
   await ready;
   lifetime.abort();
   await assert.rejects(stalled, /plugin is stopping/);
+});
+
+for (const compact of [true, false]) test("Workspaces checks access before Open, " + (compact ? "phone" : "desktop"), async t => {
+  const app = fixture();
+  const opened = [];
+  const entry = { channel: id(1), name: "Studio", directory: "/home/fixture/workspaces/studio", guest: true };
+  let rows = null, role = "guest";
+  globalThis.paseoHost = { workspaces: {
+    other: { directory: entry.directory, hostId: "elsewhere", id: "other" },
+    here: { directory: entry.directory, hostId: "host", id: "here" },
+  } };
+  globalThis.workspaceRequestRpc = async (method, input) => {
+    if (method === "channel.role") {
+      assert.equal(input.channel, entry.channel);
+      return { role };
+    }
+    assert.equal(method, "channels.workspace.discover");
+    if (!rows) throw new Error("offline");
+    return rows;
+  };
+  let screen;
+  t.after(async () => {
+    await act(() => screen.unmount());
+    app.cleanup();
+    delete globalThis.workspaceRequestRpc;
+    delete globalThis.paseoHost;
+  });
+  await act(() => { screen = create(React.createElement(app.screens.get("team-workspaces").Component, {
+    host: { id: "host" }, layout: { compact }, navigation: { openWorkspace: input => opened.push(input) },
+  })); });
+  const action = name => screen.root.findAllByType("SettingsAction").find(node => node.props.actionLabel === name);
+  const press = name => act(() => action(name).props.onPress());
+  assert.ok(!action("Skip for now"));
+  rows = [];
+  await press("Retry");
+  await press("Skip for now");
+  rows = [entry];
+  await press("Check again");
+  assert.match(action("Open").props.hint, /read only/);
+  await press("Open");
+  assert.deepEqual(opened, [{ workspaceId: "here", serverId: "host" }]);
+  role = null;
+  await press("Open");
+  assert.ok(action("Retry"));
+  assert.equal(opened.length, 1);
+  await press("Retry");
+  rows = [];
+  await press("Open");
+  assert.ok(action("Retry"));
+  assert.equal(opened.length, 1);
 });

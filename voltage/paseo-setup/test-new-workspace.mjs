@@ -526,17 +526,19 @@ test("the form says who can see what where the owner types, and reviews before a
   assert.match(shown.text, /Enter a channel name\./);
   shown.input("Channel name").props.onChangeText("Payments");
   shown = render(h);
-  assert.equal(shown.toggle("Share the agents you add").props.value, true);
-  assert.match(shown.toggle("Share the agents you add").props.hint, /members can invoke it and its configured tools/);
-  assert.deepEqual(shown.select("Ada").props.options.map(({ value }) => value), ["absent", "shared"]);
+  assert.equal(shown.toggle("Share the agents you add").props.value, false);
+  assert.match(shown.toggle("Share the agents you add").props.hint, /^Private: only you can invoke it/);
+  assert.deepEqual(shown.select("Ada").props.options.map(({ value }) => value), ["absent", "private"]);
   render(h).select("Who can see the channel").props.onValueChange("open");
   assert.match(render(h).select("Who can see the channel").props.hint, /Everyone in this Ghost Kitchen community can find #Payments in the channel list/);
   h.controller.edit({ workspaceName: "Payments Review", sourceText: "https://github.com/o/pay" });
   shown = render(h);
-  assert.equal(shown.toggle("Share the agents you add").props.value, true);
-  assert.deepEqual(shown.select("Ada").props.options.map(({ value }) => value), ["absent", "shared"]);
+  assert.equal(shown.toggle("Share the agents you add").props.value, false);
+  assert.deepEqual(shown.select("Ada").props.options.map(({ value }) => value), ["absent", "private"]);
   assert.match(shown.select("Bea").props.hint, /Not registered with your Sandbox manager/);
-  render(h).select("Ada").props.onValueChange("shared");
+  assert.deepEqual(view.formPlan(h.state().form, snapshot()).agents, [{ agent: ADA, state: "private" }, { agent: BEA, state: "private" }]);
+  shown.select("Bea").props.onValueChange("absent");
+  shown.toggle("Share the agents you add").props.onValueChange(true);
   render(h).action("Review").props.onPress();
   await flush();
   assert.equal(h.count("apply"), 0);
@@ -628,6 +630,7 @@ test("a check refusal keeps the form, and an existing channel offers only additi
   assert.match(shown.select("Ada").props.hint, /Now: In channel, private/);
   // Choosing the current state changes nothing, so it is not sent.
   h.controller.chooseAgent(ADA, "private");
+  h.controller.edit({ share: true });
   h.controller.chooseAgent(BEA, "shared");
   void h.controller.review([]);
   await flush();
@@ -746,18 +749,18 @@ test("a completed plan names what was created, and a target change fences late r
   assert.equal(h.state().completed, null, "the old target's late read is dropped");
 });
 
-test("existing channels share newly added agents and preserve explicit private choices", async () => {
+test("existing channels default to private agents and preserve explicit private choices", async () => {
   const solo = snapshot({ channels: [{ channel_id: TEAM, name: "team", type: "stream", private: true, solo: true }] });
   const h = harness();
   await h.loaded(null, solo);
   render(h).action("New workspace…").props.onPress();
   h.controller.edit({ channel: TEAM, workspaceName: "Team Review" });
   let shown = render(h);
-  assert.equal(shown.toggle("Share the agents you add").props.value, true);
+  assert.equal(shown.toggle("Share the agents you add").props.value, false);
   // Ada is already private there: her own choice stays explicit.
   assert.deepEqual(shown.select("Ada").props.options.map(({ value }) => value), ["private", "shared"]);
-  assert.deepEqual(shown.select("Bea").props.options.map(({ value }) => value), ["absent", "shared"]);
-  shown.select("Bea").props.onValueChange("shared");
+  assert.deepEqual(shown.select("Bea").props.options.map(({ value }) => value), ["absent", "private"]);
+  shown.toggle("Share the agents you add").props.onValueChange(true);
   assert.deepEqual(view.formPlan(h.state().form, solo).agents, [{ agent: BEA, state: "shared" }]);
   // Turning sharing off adds Bea private instead, without choosing her again.
   render(h).toggle("Share the agents you add").props.onValueChange(false);
@@ -782,14 +785,14 @@ test("existing channels share newly added agents and preserve explicit private c
     render(other).action("New workspace…").props.onPress();
     other.controller.edit({ channel: TEAM });
     shown = render(other);
-    assert.equal(shown.toggle("Share the agents you add").props.value, true);
-    assert.match(shown.toggle("Share the agents you add").props.hint, /members can invoke it and its configured tools/);
-    shown.select("Bea").props.onValueChange("shared");
+    assert.equal(shown.toggle("Share the agents you add").props.value, false);
+    assert.match(shown.toggle("Share the agents you add").props.hint, /^Private: only you can invoke it/);
+    shown.toggle("Share the agents you add").props.onValueChange(true);
     assert.deepEqual(view.formPlan(other.state().form, data).agents, [{ agent: BEA, state: "shared" }]);
   }
 });
 
-test("the team channel step opens a fresh form with its channel chosen, sharing enabled", async () => {
+test("the team channel step opens a fresh form with its channel chosen, private team selected", async () => {
   const team = snapshot({ channels: [{ channel_id: TEAM, name: "team", type: "stream", private: true, solo: false }] });
   const h = harness();
   await h.loaded(null, team);
@@ -798,9 +801,9 @@ test("the team channel step opens a fresh form with its channel chosen, sharing 
   assert.equal(h.state().view, "editing");
   assert.equal(shown.select("Channel for the new workspace").props.value, TEAM);
   assert.equal(shown.input("Workspace name").props.initialValue, "team");
-  assert.equal(shown.toggle("Share the agents you add").props.value, true);
-  assert.match(shown.toggle("Share the agents you add").props.hint, /members can invoke it and its configured tools/);
-  assert.deepEqual(shown.select("Bea").props.options.map(({ value }) => value), ["absent", "shared"]);
+  assert.equal(shown.toggle("Share the agents you add").props.value, false);
+  assert.match(shown.toggle("Share the agents you add").props.hint, /^Private: only you can invoke it/);
+  assert.deepEqual(shown.select("Bea").props.options.map(({ value }) => value), ["absent", "private"]);
   // An unfinished new workspace is never replaced: finish or discard it first.
   const unfinished = harness();
   const pending = { channel_id: TEAM, plan: { channel: { mode: "existing", channel_id: TEAM }, workspace: { name: "x", sources: [] }, agents: [] },
@@ -812,7 +815,7 @@ test("the team channel step opens a fresh form with its channel chosen, sharing 
   assert.match(unfinished.state().notice.message, /Finish or discard the unfinished new workspace first/);
 });
 
-test("a just-created open channel not yet re-read still defaults to sharing", async () => {
+test("a just-created open channel not yet re-read defaults to private", async () => {
   const created = "55555555-5555-4555-8555-555555555555";
   const plan = { channel: { mode: "new", name: "Lobby", visibility: "open", description: "" }, workspace: { name: "lobby", sources: [] }, agents: [] };
   const pending = { channel_id: created, plan, steps: { channel: "done", workspace: "failed", agents: "pending" }, channel_sent: true,
@@ -821,7 +824,7 @@ test("a just-created open channel not yet re-read still defaults to sharing", as
   await h.loaded(pending, snapshot());
   render(h).action("Edit…").props.onPress();
   const hint = render(h).toggle("Share the agents you add").props.hint;
-  assert.match(hint, /members can invoke it and its configured tools/);
+  assert.match(hint, /^Private: only you can invoke it/);
 });
 
 test("the step's request opens the form once per serial, never replays an old one, and never replaces open work", async () => {
@@ -1196,4 +1199,19 @@ test("the completion names approved agents the roster does not list, and says wh
   await g.settle();
   assert.equal(g.state.job.phase, "done", g.state.job.message);
   assert.match(g.state.job.message, /could not read whether the approved agent/);
+});
+
+test("retry leaves a subsequently removed successful agent out", async () => {
+  const relay = fakeRelay();
+  const p = plugin(relay, join(root, "plans-removed"));
+  relay.fail.agents = BEA;
+  await p.rpc("apply", { plan: newPlan() });
+  await p.settle();
+  const { pending } = await p.rpc("read");
+  assert.equal(relay.pairs[0].agent, ADA);
+  relay.pairs = [];
+  await p.rpc("apply", { plan: pending.plan });
+  await p.settle();
+  assert.equal(p.state.job.phase, "done", p.state.job.message);
+  assert.deepEqual(relay.pairs.map(pair => pair.agent), [BEA]);
 });

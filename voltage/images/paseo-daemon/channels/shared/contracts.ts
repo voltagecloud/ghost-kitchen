@@ -414,3 +414,12 @@ export const workerChat = z.object({
   title: z.string().trim().min(1).max(120).regex(/^(?!.*(?:buzz:\/\/|[a-f0-9]{64}|[a-f0-9-]{36})).+$/i),
 });
 export const WORKER_CHAT = "buzz-worker-chat";
+
+/** Current signed-in owner's routing roots, including shared channels. */
+export const discoverWorkspaces = defineRpc({
+  name: "channels.workspace.discover",
+  input: z.object({}),
+  output: z.array(z.object({
+    channel: z.string().uuid(), name: z.string(), directory: z.string(), guest: z.boolean(),
+  })).max(64),
+});

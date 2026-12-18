@@ -146,7 +146,7 @@ const targetChannel = (form: NewWorkspaceForm, pending: PendingWorkspace | null)
 /** Agent changes the form asks for. Against a channel that exists, only those that change something. */
 export function chosenAgents(form: NewWorkspaceForm, snapshot: ChannelAgentsSnapshot | null, pending: PendingWorkspace | null = null): NewWorkspacePlan["agents"] {
   const channel = targetChannel(form, pending);
-  const added = (form.share ?? true) ? "shared" : "private";
+  const added = (form.share ?? false) ? "shared" : "private";
   return Object.entries(form.agents)
     .filter((entry): entry is [string, "private" | "shared"] => entry[1] !== "absent")
     .map(([agent, state]): [string, "private" | "shared"] => {
@@ -283,6 +283,18 @@ export function createNewWorkspaceController(rpc: NewWorkspaceRpc) {
     }
   };
 
+  // Only fresh, explicit creates and joins propose a team. Never reconstruct
+  // a saved choice from the current roster, even when the choice was empty.
+  function teamDefaults(channel: string) {
+    const data = state.agents;
+    const agents: Record<string, ChannelAgentState> = {};
+    for (const { pubkey } of data?.agents ?? []) {
+      const pair = data && channel !== newChannel ? pairView(data, channel, pubkey) : null;
+      if (!pair || (pair.state === "absent" && pair.listed === false && pair.shared === false)) agents[pubkey] = "private";
+    }
+    return { agents, share: false };
+  }
+
   /** Open a fresh form with an existing channel chosen, as the team channel step asks. */
   const startWith = (channel: string, workspaceName = "") => {
     if (state.pending || state.failed)
@@ -292,7 +304,7 @@ export function createNewWorkspaceController(rpc: NewWorkspaceRpc) {
     if (!idle()) return set({ notice: { message: "Wait for the current Ghost Kitchen request to finish, then set up the team channel again.", error: true } });
     set({
       view: "editing",
-      form: { ...emptyForm(), channel, workspaceName },
+      form: { ...emptyForm(), ...teamDefaults(channel), channel, workspaceName },
       formKey: state.formKey + 1,
       reviewed: null,
       completed: null,
@@ -359,7 +371,7 @@ export function createNewWorkspaceController(rpc: NewWorkspaceRpc) {
       const channel = pending && targetChannel(formFromPlan(pending.plan), pending);
       set({
         view: "editing",
-        form: pending ? formFromPlan(pending.plan, state.agents, channel ?? "") : emptyForm(),
+        form: pending ? formFromPlan(pending.plan, state.agents, channel ?? "") : { ...emptyForm(), ...teamDefaults(newChannel) },
         formKey: state.formKey + 1,
         reviewed: null,
         completed: null,
@@ -371,7 +383,7 @@ export function createNewWorkspaceController(rpc: NewWorkspaceRpc) {
       if (state.view !== "editing" || state.working) return;
       // A saved plan keeps its channel choice.
       if (patch.channel !== undefined && state.pending) return;
-      set({ form: { ...state.form, ...patch, ...(patch.channel !== undefined ? { agents: {}, share: null } : {}) } });
+      set({ form: { ...state.form, ...patch, ...(patch.channel !== undefined && patch.channel !== state.form.channel ? teamDefaults(patch.channel) : {}) } });
     },
     chooseAgent(agent: string, desired: ChannelAgentState) {
       if (state.view !== "editing" || state.working || !state.agents?.agents.some(({ pubkey }) => pubkey === agent)) return;
@@ -539,7 +551,7 @@ export function NewWorkspaceView({
   const typed = !!(form.name.trim() || form.workspaceName.trim() || form.sourceText.trim() || pending);
   const groups = data ? agentGroups(data) : { registered: [], unregistered: [] };
   const channel = targetChannel(form, pending);
-  const share = form.share ?? true;
+  const share = form.share ?? false;
   return (
     <SettingsSection title="New workspace">
       <SettingsCard>
@@ -667,7 +679,7 @@ export function NewWorkspaceView({
           {data && data.agents.length > 0 && (
             <SettingsCard>
               <SettingsRow
-                label="Agents in the new workspace's channel"
+                label={`Agents joining (${chosenAgents(form, data, pending).length})`}
                 hint={`${privateMeaning} ${sharedMeaning} Change these later in Agents in channels.`}
               />
               <SettingsSwitch

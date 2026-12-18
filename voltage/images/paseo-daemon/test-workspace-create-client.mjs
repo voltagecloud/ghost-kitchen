@@ -87,11 +87,12 @@ test("two people: one of two profile agents and one teammate join, exactly as re
     return { accepted: true, directory: "launch", joined: input.agents, teammates: input.teammates.map((pubkey) => ({ pubkey, ok: true, message: null })) };
   });
   await ui.open();
-  // Every eligible agent is loaded for selection; none is chosen silently.
-  assert.deepEqual(ui.switches().map(({ label, value }) => [label, value]), [["Frigg", false], ["Tyr", false]]);
+  if (ui.action("Advanced")) await ui.press("Advanced");
+  // Every eligible agent is loaded for selection; all join by default.
+  assert.deepEqual(ui.switches().map(({ label, value }) => [label, value]), [["Frigg", true], ["Tyr", true]]);
   assert.equal(ui.action("Review").disabled, true, "a name comes first");
   await ui.name(" Launch ");
-  await ui.turn("Frigg", true);
+  await ui.turn("Tyr", false);
   await ui.addTeammate(graham);
   assert.deepEqual(ui.switches().map(({ label, value }) => [label, value]), [["Frigg", true], ["Tyr", false], ["Graham", true]]);
   assert.equal(ui.creates.length, 0, "choosing never creates anything");
@@ -112,7 +113,8 @@ test("two people: one of two profile agents and one teammate join, exactly as re
   // After success, a new form starts empty with a new request.
   await ui.close();
   await ui.open();
-  assert.deepEqual(ui.switches().map(({ value }) => value), [false, false]);
+  if (ui.action("Advanced")) await ui.press("Advanced");
+  assert.deepEqual(ui.switches().map(({ value }) => value), [true, true]);
 });
 
 test("solo: without Manage channel members, no teammate is offered and the owner step is named", async (t) => {
@@ -122,9 +124,11 @@ test("solo: without Manage channel members, no teammate is offered and the owner
     return { accepted: true, directory: "solo", joined: [], teammates: [] };
   });
   await ui.open();
+  if (ui.action("Advanced")) await ui.press("Advanced");
   assert.match(ui.row("Teammates").hint, /does not include Manage channel members.*People in channels/);
   assert.equal(ui.switches().length, 2, "only agents; nobody to add");
   await ui.name("Solo");
+  await ui.press("Exclude all");
   await ui.press("Review");
   assert.equal(ui.row("Who joins (2)").hint, "You, as the channel owner\nThis hosted daemon, as a member");
   assert.equal(ui.row("Not joining").hint, "Frigg, Tyr");
@@ -145,8 +149,9 @@ test("retries resend the same request and choices, even after closing, and surfa
     ] };
   });
   await ui.open();
+  if (ui.action("Advanced")) await ui.press("Advanced");
   await ui.name("Launch");
-  await ui.turn("Tyr", true);
+  await ui.turn("Frigg", false);
   await ui.addTeammate(graham);
   await ui.press("Review");
   await ui.press("Create workspace");
@@ -156,6 +161,7 @@ test("retries resend the same request and choices, even after closing, and surfa
   // Closing keeps the unconfirmed create; reopening offers only its retry.
   await ui.close();
   await ui.open();
+  if (ui.action("Advanced")) await ui.press("Advanced");
   assert.ok(ui.row("Who joins (4)"));
   assert.match(ui.action("Retry").label, /same request/);
   await ui.press("Retry");
@@ -185,8 +191,9 @@ test("a definite refusal unlocks the choices; nothing was created", async (t) =>
     return { accepted: true, directory: "launch", joined: input.agents, teammates: [] };
   });
   await ui.open();
+  if (ui.action("Advanced")) await ui.press("Advanced");
   await ui.name("Launch");
-  await ui.turn("Frigg", true);
+  await ui.turn("Tyr", false);
   await ui.press("Review");
   await ui.press("Create workspace");
   assert.match(ui.row("Nothing was created").error, /no longer one of your agents/);
@@ -208,6 +215,7 @@ test("a refusal after an unconfirmed send keeps the request: the workspace may e
     return { accepted: false, refused: "Your owner's grant to this daemon is not active. Run setup on your personal host to renew it." };
   });
   await ui.open();
+  if (ui.action("Advanced")) await ui.press("Advanced");
   await ui.name("Launch");
   await ui.press("Review");
   await ui.press("Create workspace");
@@ -225,8 +233,9 @@ test("an unreadable roster is unknown, and a failed agent read is an error", asy
     return { accepted: true, directory: "x", joined: null, teammates: [] };
   });
   await ui.open();
+  if (ui.action("Advanced")) await ui.press("Advanced");
   await ui.name("Unknown");
-  await ui.turn("Frigg", true);
+  await ui.turn("Tyr", false);
   await ui.press("Review");
   await ui.press("Create workspace");
   assert.match(ui.row("Agents not confirmed").error, /not known whether Frigg joined/);
@@ -256,12 +265,13 @@ test("without channel-create, the request carries the chosen agents and confirms
     throw new Error(`unexpected ${method}`);
   });
   await ui.open();
-  // The same picker: every agent loaded, none chosen.
-  assert.deepEqual(ui.switches().map(({ label, value }) => [label, value]), [["Frigg", false], ["Tyr", false]]);
+  if (ui.action("Advanced")) await ui.press("Advanced");
+  // The same picker: every agent loaded, all chosen.
+  assert.deepEqual(ui.switches().map(({ label, value }) => [label, value]), [["Frigg", true], ["Tyr", true]]);
   assert.match(ui.row("Teammate").hint, /owner chooses a teammate when approving/);
   assert.equal(ui.action("Request approval"), undefined, "nothing is sent before Review");
   await ui.name(" Launch ");
-  await ui.turn("Frigg", true);
+  await ui.turn("Tyr", false);
   await ui.press("Review");
   assert.equal(ui.row("Who joins after approval (3)").hint,
     "You, as the channel owner\nThis hosted daemon, as a member\nFrigg, your agent\nA teammate, if your owner chooses one");
@@ -291,7 +301,9 @@ test("a solo request sends an explicit empty agent list", async (t) => {
     return { accepted: true };
   });
   await ui.open();
+  if (ui.action("Advanced")) await ui.press("Advanced");
   await ui.name("Solo");
+  await ui.press("Exclude all");
   await ui.press("Review");
   assert.equal(ui.row("Who joins after approval (2)").hint.split("\n").length, 3, "you, the daemon, and an optional teammate");
   await ui.press("Request approval");
@@ -299,19 +311,50 @@ test("a solo request sends an explicit empty agent list", async (t) => {
   assert.ok(ui.row("Request sent."));
 });
 
-test("a failed grant read still loads the agents and lets the request be sent", async (t) => {
+test("a failed grant read requires a successful retry before requesting approval", async (t) => {
   const sent = [];
   const ui = await mount(t, (method, input) => {
-    if (method === "channels.workspace.access") throw new Error("relay unavailable");
+    if (method === "channels.workspace.access") {
+      if (!available) throw new Error("relay unavailable");
+      return { create: false, members: false };
+    }
     if (method === "channels.workspace.team") return team({ people: null });
     sent.push(input);
     return { accepted: true };
   });
+  let available = false;
   await ui.open();
+  assert.equal(ui.action("Review"), undefined);
+  available = true;
+  await ui.press("Retry");
+  await ui.press("Advanced");
   assert.deepEqual(ui.switches().map(({ label }) => label), ["Frigg", "Tyr"]);
   await ui.name("Fallback");
-  await ui.turn("Tyr", true);
+  await ui.turn("Frigg", false);
   await ui.press("Review");
   await ui.press("Request approval");
   assert.deepEqual(sent, [{ name: "Fallback", agents: [tyr] }]);
+});
+
+for (const count of [0, 3, 65]) test("default private team of " + count + " with one invite", async t => {
+  const roster = Array.from({ length: count }, (_, i) => ({ pubkey: hex(100 + i), name: "Agent " + i }));
+  const ui = await mount(t, (method, input) => {
+    if (method === "channels.workspace.access") return { create: true, members: true };
+    if (method === "channels.workspace.team") return team({ agents: roster });
+    return { accepted: true, directory: "studio", joined: input.agents, teammates: [{ pubkey: graham, ok: true, message: null }] };
+  });
+  await ui.open();
+  await ui.name("Studio");
+  await ui.addTeammate(graham);
+  assert.equal(ui.action("Advanced").label, "Agents joining (" + count + ")");
+  if (count > 64) {
+    assert.equal(ui.action("Review").disabled, true);
+    await ui.press("Advanced");
+    await ui.turn("Agent 64", false);
+  }
+  assert.equal(ui.action("Review").disabled, false);
+  await ui.press("Review");
+  await ui.press("Create workspace");
+  assert.deepEqual(ui.creates[0].agents, roster.slice(0, 64).map(agent => agent.pubkey));
+  assert.deepEqual(ui.creates[0].teammates, [graham]);
 });

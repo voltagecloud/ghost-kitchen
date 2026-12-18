@@ -1,5 +1,54 @@
 # Developer onboarding
 
+## Hosted Paseo
+
+Sign in with the identity that received the invitation. Confirm the host
+and any trust or approval prompts privately. On phone or desktop, open the
+sidebar and choose **Workspaces**. Choose **Open** beside your workspace.
+A guest can read only. Opening again does not change the roster.
+
+- **Retry** means access could not be confirmed. If hosted sync is still
+  registering the workspace, choose **Check again** after it finishes.
+- If the list is empty, choose **Create workspace**, **Check again** after
+  an invitation, or **Skip for now**. If you expected access, check which
+  identity and host you chose before creating anything.
+
+### First conversation
+
+In the workspace, start a new conversation and choose your agent in the
+agent picker. Send “What can you help me with here?” Reopen the conversation
+and check for the reply. Choosing the threads provider alone starts a
+channel thread without addressing an agent.
+
+### Another account
+
+Open **Ghost Kitchen Setup → Accounts** on the hosted daemon. When accounts
+are enabled, **Add account** stays above the list after the first account.
+Use a distinct name. Finish sign-in privately and check **Ready for workers**
+before changing routing. Never put a code, key, sign-in link or token in chat.
+With routing enabled, use **Agent accounts → Agent** to select the worker,
+review its account order and choose **Save account list**. Changes apply to
+new threads. Check the subscription before authorizing worker use.
+
+### Shared workspace
+
+From **Create workspace**, enter a name, choose **Add a teammate**, choose
+**Review**, then **Create workspace**. Check the short key before inviting.
+**Agents joining** counts your team. Under **Advanced**, turn off individual
+agents or choose **Exclude all**. Up to 64 agents can join in one hosted
+create. Membership does not share tools. If you see **Request approval**,
+the owner reviews **Workspace requests** on the personal host and can choose
+a teammate there.
+
+For an existing workspace, use **People → Add a person** if authorized.
+The invited person can open the workspace immediately after access syncs.
+To bring their team, they use **Agents in channels** on their own personal
+host, select the channel and choose **Review team**. Set any exclusions to
+**Not in channel** before **Apply changes**. Only missing private additions
+are proposed. The inviter cannot approve someone else’s team.
+
+## Personal host setup and recovery
+
 Ask your operator for the trusted relay address, manager public key and a
 compatible Paseo installation. If the operator has not provisioned these,
 start with the [local relay](../README.md#try-the-relay-locally).

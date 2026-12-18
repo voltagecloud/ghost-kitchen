@@ -73,10 +73,14 @@ export async function readTeam({ cli, owner, members }) {
   const team = { agents: [], agentsError: null, people: null, peopleError: null };
   const agents = agentsRead.code === 0 ? parse(agentsRead.stdout)?.agents : undefined;
   if (Array.isArray(agents)) {
-    team.agents = agents.filter((agent) => HEX.test(agent?.pubkey)).slice(0, 128)
+    team.agents = [...new Map(agents.filter(agent => HEX.test(agent?.pubkey)).map(agent => [agent.pubkey, agent])).values()]
       .map((agent) => ({ pubkey: agent.pubkey, name: label(agent) })).sort(byName);
   } else {
     team.agentsError = "Your agents could not be loaded. Close the form and open it again to retry.";
+  }
+  if (team.agents.length > 128) {
+    team.agents = [];
+    team.agentsError = "More than 128 agents. Use the personal host to manage this team.";
   }
   if (peopleRead) {
     const snapshot = peopleRead.code === 0 ? parse(peopleRead.stdout) : undefined;

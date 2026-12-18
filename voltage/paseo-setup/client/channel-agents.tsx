@@ -323,6 +323,21 @@ export function createChannelAgentsController(rpc: ChannelAgentsRpc) {
       readQueued = true;
       drain();
     },
+    /** An explicit owner action stages only confirmed absent, unshared agents. */
+    joinTeam(channel: string) {
+      if (!editable() || channel !== state.channel || Object.keys(state.desired).length) return;
+      const desired: Record<string, ChannelAgentState> = {};
+      for (const { pubkey } of state.data!.agents) {
+        const pair = pairView(state.data!, channel, pubkey);
+        if (pair.state === "absent" && pair.listed === false && pair.shared === false)
+          desired[key(channel, pubkey)] = "private";
+      }
+      if (Object.keys(desired).length > maxChannelAgentChanges) {
+        set({ notice: { message: "Too many agents for one update. Use smaller groups below.", error: true } });
+        return;
+      }
+      set({ desired, confirming: false, notice: null });
+    },
     /** Queue sharing private agents for review in the selected or a solo channel. */
     shareAll(channel: string) {
       if (!editable()) return;
@@ -473,6 +488,10 @@ export function ChannelAgentsView({
       </SettingsCard>
       {data && channel && data.agents.length > 0 && (
         <SettingsCard>
+          {!!(addable.length + addableElsewhere.length) && !pending.length &&
+            <SettingsAction label={`Agents joining (${addable.length + addableElsewhere.length})`}
+              hint="Review private additions for this channel. Choose Not in channel to exclude an agent before Apply changes."
+              actionLabel="Review team" disabled={locked || confirming} onPress={() => controller.joinTeam(channel)} />}
           {inChannel.length === 0 && <SettingsRow label={`None of your agents is in ${channelLabel(data, channel)}.`} />}
           {inChannel.map(({ pubkey }) => {
             const view = pairView(data, channel, pubkey);
