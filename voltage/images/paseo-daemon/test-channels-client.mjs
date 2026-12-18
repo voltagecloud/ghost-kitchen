@@ -941,7 +941,7 @@ for (const compact of [true, false]) test("Workspaces checks access before Open,
     here: { directory: entry.directory, hostId: "host", id: "here" },
   } };
   globalThis.workspaceRequestRpc = async (method, input) => {
-    if (method === "channel.role") {
+    if (method === "channels.workspace.viewer-role") {
       assert.equal(input.channel, entry.channel);
       return { role };
     }

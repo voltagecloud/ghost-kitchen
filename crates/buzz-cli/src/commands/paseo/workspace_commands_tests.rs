@@ -67,6 +67,7 @@ async fn query(State(state): State<Arc<Mutex<Relay>>>, Json(filters): Json<Value
         true
     });
     if f["kinds"][0] == 39002 && f["authors"].is_array() && f["#d"].is_array() {
+        assert_eq!(f["consistency"], "strong");
         values = state
             .rosters
             .iter()
@@ -945,5 +946,41 @@ async fn list_with_shared_adds_a_shared_array_and_plain_list_is_unchanged() {
     // A failed read fails the whole command.
     state.lock().unwrap().rosters.push(json!({"kind":39002}));
     assert!(execute(list(true), &client).await.is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn viewer_role_requires_current_signed_membership_with_an_explicit_role() {
+    let (client, state, server) = fixture().await;
+    let owner = client.keys().public_key();
+    let read = || {
+        execute(
+            WorkspaceCmd::ViewerRole {
+                owner,
+                channel: Uuid::nil(),
+            },
+            &client,
+        )
+    };
+    assert_eq!(read().await.unwrap()["role"], "member");
+    let other = Keys::generate().public_key();
+    let role = execute(
+        WorkspaceCmd::ViewerRole {
+            owner: other,
+            channel: Uuid::nil(),
+        },
+        &client,
+    )
+    .await
+    .unwrap();
+    assert!(role["role"].is_null());
+    for tag in [
+        json!(["p", owner.to_hex()]),
+        json!(["p", owner.to_hex(), "", "bogus"]),
+        json!(["p", other.to_hex(), "", "member"]),
+    ] {
+        state.lock().unwrap().rosters[0]["tags"][1] = tag;
+        assert!(read().await.unwrap()["role"].is_null());
+    }
     server.abort();
 }

@@ -255,6 +255,12 @@ export const requestWorkspace = defineRpc({
 });
 
 /** Current signed-in owner's routing roots, including shared channels. */
+export const workspaceViewerRole = defineRpc({
+  name: "channels.workspace.viewer-role",
+  input: z.object({ channel: uuid }),
+  output: z.object({ role: z.enum(["owner", "admin", "member", "guest", "bot"]).nullable() }),
+});
+
 export const discoverWorkspaces = defineRpc({
   name: "channels.workspace.discover",
   input: z.object({}),

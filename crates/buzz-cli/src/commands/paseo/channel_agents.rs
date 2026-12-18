@@ -1163,7 +1163,8 @@ async fn join_private(client: &BuzzClient, input: &str) -> Result<Value, CliErro
     let owner = client.keys().public_key();
     // Until a submission starts, a failed read leaves the entire unattempted
     // suffix retryable. Never replay an accepted or ambiguous submission.
-    let mut retry: Vec<_> = changes.iter().map(|(_, agent, _)| *agent).collect();
+    let requested: Vec<_> = changes.iter().map(|(_, agent, _)| *agent).collect();
+    let mut retry = requested.clone();
     let Ok(before) = load(client).await else {
         return Ok(json!({"retry": retry, "confirmed": 0}));
     };
@@ -1213,26 +1214,40 @@ async fn join_private(client: &BuzzClient, input: &str) -> Result<Value, CliErro
         )
         .map_err(|error| CliError::Other(error.to_string()))?;
         let event = client.sign_event(super::super::unique_write(builder)?)?;
-        let rejected = client
-            .submit_event(event)
-            .await
-            .is_ok_and(|raw| explicitly_rejected(&raw));
+        let rejected = match client.submit_event(event).await {
+            Ok(raw) => explicitly_rejected(&raw),
+            Err(CliError::Relay {
+                status: 400 | 401 | 403 | 404 | 422 | 429,
+                ..
+            }) => true,
+            Err(CliError::Network(error)) => error.is_connect(),
+            // A timeout, lost acknowledgement or server error may follow a committed add.
+            Err(_) => false,
+        };
         if !rejected {
             retry.retain(|key| *key != agent);
         }
     }
-    let Ok(after) = load(client).await else {
-        return Ok(json!({"retry": retry, "confirmed": 0}));
-    };
-    retry.retain(|agent| {
-        let pair = after.pair(channel, *agent);
-        pair.state().is_none() || missing_private(pair)
-    });
-    let confirmed = attempted
+    let after = load(client).await;
+    if let Ok(snapshot) = &after {
+        retry.retain(|agent| {
+            let pair = snapshot.pair(channel, *agent);
+            pair.state().is_none() || missing_private(pair)
+        });
+    }
+    let unconfirmed: Vec<_> = requested
         .iter()
-        .filter(|agent| after.pair(channel, **agent).state() == Some(State::Private))
-        .count();
-    Ok(json!({"retry": retry, "confirmed": confirmed}))
+        .filter(|agent| {
+            let confirmed = attempted.contains(agent)
+                && after.as_ref().is_ok_and(|snapshot| {
+                    snapshot.pair(channel, **agent).state() == Some(State::Private)
+                });
+            !retry.contains(agent) && !confirmed
+        })
+        .copied()
+        .collect();
+    let confirmed = requested.len() - retry.len() - unconfirmed.len();
+    Ok(json!({"retry": retry, "confirmed": confirmed, "unconfirmed": unconfirmed}))
 }
 
 pub(super) async fn set(client: &BuzzClient, input: &str) -> Result<Value, CliError> {

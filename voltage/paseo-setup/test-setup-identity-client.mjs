@@ -707,3 +707,24 @@ test("personal sidebar inbox offers the full private team without opening setup"
     assert.deepEqual(approvals.map(input => input.agents), [agents.map(agent => agent.pubkey)]);
   } finally { await view.unmount(); }
 });
+
+test("unconfirmed invitations stay visible while Retry sends only the refused membership", async () => {
+  const unknown = "a".repeat(64);
+  const safe = { name: "Scout", pubkey: "e".repeat(64) };
+  const writes = [];
+  const view = await mount((name, input) => {
+    if (name === "setup.status") return status({ identity: { source: "saved", pubkey: OWNER }, admission: "admitted" });
+    if (name === "setup.invited-teams") return [{ channel: "11111111-1111-4111-8111-111111111111",
+      name: "Studio", revision: "mixed", retry: true, uncertain: true, unconfirmed: [unknown], agents: [safe] }];
+    if (name === "setup.approve-team") {
+      writes.push(input.agents);
+      return { confirmed: 1, remaining: 0, uncertain: true };
+    }
+    return {};
+  });
+  try {
+    assert.ok(view.nodes().some(n => n.props.hint === unknown));
+    await act(() => view.action("Retry").props.onPress());
+    assert.deepEqual(writes, [[safe.pubkey]]);
+  } finally { await view.unmount(); }
+});

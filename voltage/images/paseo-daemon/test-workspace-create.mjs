@@ -184,7 +184,23 @@ test("discovery deduplicates owned and invited channels and rejects failed reads
   }, owner, "/test");
   assert.deepEqual(await read({ workspaces: [owned], shared: [invite, invite] }),
     [{ ...owned, guest: false, directory: "/test/workspaces/studio" }]);
+  const second = { ...owned, directory: "studio-two" };
+  const both = await read({ workspaces: [owned, second, owned], shared: [invite] });
+  assert.deepEqual(both.map(row => row.directory), ["/test/workspaces/studio", "/test/workspaces/studio-two"]);
   await assert.rejects(read({ workspaces: [] }));
   await assert.rejects(read({ workspaces: [], shared: [{ ...invite, directory: ".." }] }));
   await assert.rejects(discover(async () => ({ code: 1 }), owner, "/test"));
+});
+
+test("opening checks the configured owner's current role and refuses a missing or malformed role", async () => {
+  const { viewerRole } = await import("./channels/server/discovery.mjs");
+  const channel = "11111111-1111-4111-8111-111111111111";
+  const read = (role, code = 0) => viewerRole(async args => {
+    assert.deepEqual(args, ["--format", "json", "paseo", "workspace", "viewer-role",
+      "--owner=" + owner, "--channel=" + channel]);
+    return { code, stdout: JSON.stringify({ role }) };
+  }, owner, channel);
+  assert.deepEqual(await read("guest"), { role: "guest" });
+  for (const role of [null, undefined, "obsolete"]) assert.deepEqual(await read(role), { role: null });
+  await assert.rejects(read("member", 1));
 });

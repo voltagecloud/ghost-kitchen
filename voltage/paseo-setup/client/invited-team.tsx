@@ -16,10 +16,10 @@ function Team({ proposal, targetRevision, disabled, refresh }: Props & { proposa
     sending.current = false;
     setMessage("");
   }, [proposal]);
-  const locked = disabled || !!message;
+  const locked = disabled || !!message || (proposal.uncertain && !proposal.agents.length);
   const over = chosen.length > maxChannelAgentChanges;
   async function submit() {
-    if (sending.current || locked || over || proposal.uncertain) return;
+    if (sending.current || locked || over) return;
     sending.current = true;
     setMessage("Checking membership…");
     try {
@@ -33,9 +33,10 @@ function Team({ proposal, targetRevision, disabled, refresh }: Props & { proposa
   }
   return <SettingsCard>
     <SettingsRow label={proposal.name} hint={`Channel ${proposal.channel} · You can open this workspace while approval is pending.`} />
-    {proposal.uncertain ? <SettingsRow label="Check membership in Agents in channels. An earlier change could not be confirmed and will not be repeated." />
-      : message ? <SettingsAction label={message} actionLabel="Check again" disabled={disabled || message === "Checking membership…"} onPress={refresh} />
-      : <>
+    {proposal.uncertain && <SettingsRow label="Check membership in Agents in channels. Unconfirmed additions will not be repeated."
+      hint={proposal.unconfirmed.join("\n")} />}
+    {message ? <SettingsAction label={message} actionLabel="Check again" disabled={disabled || message === "Checking membership…"} onPress={refresh} />
+      : (!proposal.uncertain || proposal.agents.length > 0) && <>
         <SettingsAction label={`Agents joining (${chosen.length})`} hint="Private membership only. No sharing or grant changes."
           actionLabel={advanced ? "Hide advanced" : "Advanced"} disabled={locked} onPress={() => expand(!advanced)} />
         {over && <SettingsRow label="Up to 128 additions per approval. Exclude agents under Advanced before continuing." />}

@@ -305,6 +305,8 @@ struct Relay {
     events: Vec<Event>,
     writes: Vec<Event>,
     refuse_remove: bool,
+    refuse_add: Option<String>,
+    lost_ack: Option<String>,
     /// Answer membership writes as an already-stored event, without applying them.
     duplicate: bool,
     reads: usize,
@@ -368,7 +370,11 @@ async fn query(Axum(state): Axum<Arc<Mutex<Relay>>>, Json(filters): Json<Value>)
     Json(json!(values))
 }
 
-async fn publish(Axum(state): Axum<Arc<Mutex<Relay>>>, Json(event): Json<Event>) -> Json<Value> {
+async fn publish(
+    Axum(state): Axum<Arc<Mutex<Relay>>>,
+    Json(event): Json<Event>,
+) -> axum::response::Response {
+    use axum::{http::StatusCode, response::IntoResponse};
     event.verify().unwrap();
     let mut state = state.lock().unwrap();
     let tag = |key: &str| {
@@ -382,6 +388,19 @@ async fn publish(Axum(state): Axum<Arc<Mutex<Relay>>>, Json(event): Json<Event>)
         9000 | 9001 => {
             let channel = Uuid::parse_str(&tag("h").unwrap()).unwrap();
             let key = tag("p").unwrap();
+            if state.refuse_add.as_ref() == Some(&key) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"add refused"})),
+                )
+                    .into_response();
+            }
+            if state.lost_ack.as_ref() == Some(&key) {
+                let lost = futures_util::stream::once(async {
+                    Err::<Vec<u8>, _>(std::io::Error::other("lost response body"))
+                });
+                return axum::response::Response::new(axum::body::Body::from_stream(lost));
+            }
             if event.kind.as_u16() == 9001 && state.refuse_remove {
                 message = "invalid: actor not authorized".into();
             } else if state.duplicate {
@@ -420,7 +439,7 @@ async fn publish(Axum(state): Axum<Arc<Mutex<Relay>>>, Json(event): Json<Event>)
     let accepted = message.is_empty() || message.starts_with("duplicate");
     let id = event.id;
     state.writes.push(event);
-    Json(json!({"accepted": accepted, "event_id": id, "message": message}))
+    Json(json!({"accepted": accepted, "event_id": id, "message": message})).into_response()
 }
 
 struct Fixture {
@@ -1720,4 +1739,26 @@ fn retry_requires_an_explicit_refusal() {
         assert!(!explicitly_rejected(raw));
     }
     assert!(explicitly_rejected(r#"{"accepted":false}"#));
+}
+
+#[tokio::test]
+async fn joining_separates_relay_refusal_from_success_and_unknown_delivery() {
+    let f = Fixture::new().await;
+    let team = f.channel("team", "stream", false, "member");
+    let agents = ["Added", "Refused", "Unknown"].map(|name| {
+        let key = Keys::generate();
+        f.agent(&key, name, Some(&f.owner));
+        key.public_key()
+    });
+    {
+        let mut relay = f.relay.lock().unwrap();
+        relay.refuse_add = Some(agents[1].to_hex());
+        relay.lost_ack = Some(agents[2].to_hex());
+    }
+    let input = json!({"changes":agents.map(|agent|json!({"channel_id":team,"agent":agent,"state":"private"}))});
+    let report = join_private(&f.client, &input.to_string()).await.unwrap();
+    assert_eq!(
+        report,
+        json!({"confirmed":1,"retry":[agents[1]],"unconfirmed":[agents[2]]})
+    );
 }

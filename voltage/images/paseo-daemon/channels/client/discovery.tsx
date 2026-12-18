@@ -2,7 +2,7 @@ import { useRpc, useWorkspaces, type PluginScreenProps } from "@getpaseo/plugin/
 import { SettingsCard, SettingsAction, SettingsRow } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import { ScrollView } from "react-native";
-import { discoverWorkspaces, channelViewerRole } from "../shared/contracts";
+import { discoverWorkspaces, workspaceViewerRole } from "../shared/contracts";
 import { WorkspaceRequestForm } from "./workspace-request";
 
 type Entry = { channel: string; name: string; directory: string; guest: boolean };
@@ -22,7 +22,7 @@ function Destination({ entry, host, navigation, open }: Pick<PluginScreenProps, 
 /** Discovery and returning opens never submit a membership change. */
 export function WorkspaceScreen({ host, navigation }: PluginScreenProps) {
   const list = useRpc(discoverWorkspaces);
-  const role = useRpc(channelViewerRole);
+  const role = useRpc(workspaceViewerRole);
   const generation = useRef(0);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [status, setStatus] = useState<"busy" | "ready" | "failed" | "skipped">("busy");
@@ -54,7 +54,7 @@ export function WorkspaceScreen({ host, navigation }: PluginScreenProps) {
       {status === "busy" && <SettingsRow label="Checking workspace access…" />}
       {status === "failed" && <SettingsRow label="Workspace access could not be confirmed." />}
       {status === "ready" && !entries.length && <SettingsRow label="No workspaces yet" hint="Ask a teammate to invite you from People or create a workspace." />}
-      {status === "ready" && entries.map(entry => <Destination key={entry.channel} {...{ entry, host, navigation }} open={refresh} />)}
+      {status === "ready" && entries.map(entry => <Destination key={entry.directory} {...{ entry, host, navigation }} open={refresh} />)}
       <SettingsAction label="Refresh workspace access" disabled={status === "busy"}
         actionLabel={status === "failed" ? "Retry" : "Check again"} onPress={() => void refresh()} />
       {status === "ready" && !entries.length && <SettingsAction label="Continue without a workspace" actionLabel="Skip for now" onPress={() => setStatus("skipped")} />}

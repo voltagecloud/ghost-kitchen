@@ -98,6 +98,13 @@ pub(crate) enum WorkspaceCmd {
         #[arg(long)]
         owner: PublicKey,
     },
+    /// Read the configured owner's current role from the signed channel roster.
+    ViewerRole {
+        #[arg(long)]
+        owner: PublicKey,
+        #[arg(long)]
+        channel: Uuid,
+    },
     /// Print validated workspaces and directory names as JSON.
     List {
         /// Workspace signer, required when reading through a daemon gateway.
@@ -183,6 +190,10 @@ pub(super) async fn dispatch(command: WorkspaceCmd, client: &BuzzClient) -> Resu
 }
 
 async fn execute(command: WorkspaceCmd, client: &BuzzClient) -> Result<Value, CliError> {
+    if let WorkspaceCmd::ViewerRole { owner, channel } = command {
+        let role = super::workspace_membership::roster_role(client, channel, owner).await?;
+        return Ok(json!({"role":role.map(|r| r.as_str())}));
+    }
     if let WorkspaceCmd::List {
         owner,
         with_archived,
@@ -535,7 +546,8 @@ async fn execute(command: WorkspaceCmd, client: &BuzzClient) -> Result<Value, Cl
                 "agents": report,
             }))
         }
-        WorkspaceCmd::List { .. }
+        WorkspaceCmd::ViewerRole { .. }
+        | WorkspaceCmd::List { .. }
         | WorkspaceCmd::Activity { .. }
         | WorkspaceCmd::OwnerAgents { .. } => {
             Err(CliError::Other("read already dispatched".into()))

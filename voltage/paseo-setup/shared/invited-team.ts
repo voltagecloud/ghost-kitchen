@@ -9,6 +9,7 @@ const proposal = z.object({
   revision: z.string(),
   retry: z.boolean(),
   uncertain: z.boolean(),
+  unconfirmed: z.array(publicKey).max(maxChannelAgentChanges).default([]),
   agents: z.array(z.object({ pubkey: publicKey, name: z.string() })).max(2000),
 });
 export type Proposal = z.infer<typeof proposal>;

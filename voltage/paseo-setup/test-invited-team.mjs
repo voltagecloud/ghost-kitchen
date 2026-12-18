@@ -15,7 +15,7 @@ await load("esbuild").build({ entryPoints: [fileURLToPath(new URL("./server/invi
   outfile, bundle: true, platform: "node", nodePaths: [join(prefix, "node_modules")] });
 const { registerInvitedTeams } = load(outfile);
 
-for (const count of [0, 2, 128, 129]) test("confirmed invitation with " + count + " agents", async () => {
+for (const count of [0, 2, 3, 128, 129]) test("confirmed invitation with " + count + " agents", async () => {
   const channel = "11111111-1111-4111-8111-111111111111";
   const agents = Array.from({ length: count }, (_, i) => ({ pubkey: i.toString(16).padStart(64, "0"), name: "A" + i, channels: 0 }));
   const snapshot = { owner: "f".repeat(64), channels: [{ channel_id: channel, name: "Studio", type: "stream", private: true }],
@@ -34,6 +34,9 @@ for (const count of [0, 2, 128, 129]) test("confirmed invitation with " + count 
       assert.equal(args[2], "join-private");
       const ids = JSON.parse(input).changes.map(change => change.agent);
       writes.push(ids);
+      if (count === 3) return reply(writes.length === 1
+        ? { confirmed: 1, unconfirmed: [ids[0]], retry: [ids[1]] }
+        : { confirmed: 1, unconfirmed: [], retry: [] });
       return reply({ confirmed: ids.length - 1, retry: ids.slice(-1) });
     },
   }, () => "fixture", folder);
@@ -53,6 +56,21 @@ for (const count of [0, 2, 128, 129]) test("confirmed invitation with " + count 
   await approve(proposal, selected);
   install();
   await assert.rejects(approve(proposal, selected));
+  if (count === 3) {
+    const [retry] = await read();
+    assert.equal(retry.uncertain, true);
+    assert.deepEqual(retry.unconfirmed, [keys[0]]);
+    assert.deepEqual(retry.agents.map(a => a.pubkey), [keys[1]]);
+    await assert.rejects(approve(retry, [keys[0]]));
+    await approve(retry, [keys[1]]);
+    install();
+    const [pending] = await read();
+    assert.deepEqual(pending.unconfirmed, [keys[0]]);
+    assert.deepEqual(pending.agents, []);
+    await assert.rejects(approve(pending, []));
+    assert.deepEqual(writes, [selected, [keys[1]]]);
+    return;
+  }
   if (count) {
     const [retry] = await read();
     assert.deepEqual(retry.agents.map(a => a.pubkey), selected.slice(-1));

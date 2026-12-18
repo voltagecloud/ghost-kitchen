@@ -11,7 +11,8 @@ import type { ChannelAgentsHost } from "./channel-agents";
 import { privateConfigDirectory } from "./shared-workspaces";
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const journal = z.object({ remaining: z.array(publicKey).max(128), uncertain: z.boolean() });
+const keys = z.array(publicKey).max(128);
+const journal = z.object({ remaining: keys, uncertain: z.boolean(), unconfirmed: keys.default([]) });
 const listing = z.object({
   shared: z.array(z.object({ channel: channelId, can_post: z.boolean() })).max(32),
   workspaces: z.array(z.object({ channel: channelId })),
@@ -50,13 +51,14 @@ export function registerInvitedTeams(server: PluginServerContext, host: ChannelA
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
       if (saved && !saved.remaining.length && !saved.uncertain) continue;
       const remaining = saved && new Set(saved.remaining);
+      const unconfirmed = saved?.unconfirmed ?? [];
       const agents = snapshot.agents.filter(({ pubkey }) => {
-        if (remaining && !remaining.has(pubkey)) return false;
+        if (remaining && (!remaining.has(pubkey) || unconfirmed.includes(pubkey))) return false;
         const pair = pairView(snapshot, channel, pubkey);
         return pair.state === "absent" && pair.listed === false && pair.shared === false;
       }).map(({ pubkey, name }) => ({ pubkey, name }));
       const revision = digest([file, name, saved, agents]);
-      entries.push({ file, proposal: { channel, name, agents, revision, retry: !!saved, uncertain: !!saved?.uncertain } });
+      entries.push({ file, proposal: { channel, name, agents, revision, retry: !!saved, uncertain: !!saved?.uncertain, unconfirmed } });
     }
     return entries;
   }
@@ -68,27 +70,30 @@ export function registerInvitedTeams(server: PluginServerContext, host: ChannelA
     const entry = (await proposals()).find(({ proposal }) =>
       proposal.channel === input.channel && proposal.revision === input.revision);
     const selected = new Set(input.agents);
-    if (!entry || entry.proposal.uncertain || selected.size !== input.agents.length ||
+    if (!entry || (entry.proposal.uncertain && !entry.proposal.agents.length) || selected.size !== input.agents.length ||
         entry.proposal.agents.filter(agent => selected.has(agent.pubkey)).length !== selected.size)
       throw new Error("Team changed");
-    const save = async (remaining: string[], uncertain: boolean) => {
+    const previous = entry.proposal.unconfirmed;
+    const save = async (remaining: string[], unconfirmed: string[]) => {
       await privateConfigDirectory(directory);
       const temp = entry.file + "." + randomUUID();
       try {
-        await writeFile(temp, JSON.stringify({ remaining, uncertain }), { flag: "wx", mode: 0o600, flush: true });
+        await writeFile(temp, JSON.stringify({ remaining, uncertain: unconfirmed.length > 0, unconfirmed }), { flag: "wx", mode: 0o600, flush: true });
         await rename(temp, entry.file);
       } finally { await rm(temp, { force: true }); }
     };
     // Never replay an ambiguous write. A successful add followed by removal
     // is indistinguishable from a lost response after a daemon restart.
-    await save([], !!selected.size);
-    if (!selected.size) return { confirmed: 0, remaining: 0, uncertain: false };
+    await save([], [...previous, ...input.agents]);
+    if (!selected.size) return { confirmed: 0, remaining: 0, uncertain: previous.length > 0 };
     const changes = input.agents.map(agent => ({ channel_id: input.channel, agent, state: "private" }));
-    const report = z.object({ retry: z.array(publicKey), confirmed: z.number().int().nonnegative() })
+    const report = z.object({ retry: keys, unconfirmed: keys.default([]), confirmed: z.number().int().nonnegative() })
       .parse(await run(["channel-agents", "join-private"], JSON.stringify({ changes })));
-    if (report.retry.some(key => !selected.has(key))) throw new Error("Invalid result");
-    const uncertain = report.retry.length + report.confirmed !== selected.size;
-    await save(report.retry, uncertain && !report.retry.length);
-    return { confirmed: report.confirmed, remaining: report.retry.length, uncertain };
+    const pending = [...report.retry, ...report.unconfirmed];
+    if (new Set(pending).size !== pending.length || pending.some(key => !selected.has(key)) ||
+        pending.length + report.confirmed !== selected.size) throw new Error("Invalid result");
+    const unconfirmed = [...previous, ...report.unconfirmed];
+    await save(report.retry, unconfirmed);
+    return { confirmed: report.confirmed, remaining: report.retry.length, uncertain: unconfirmed.length > 0 };
   }));
 }
