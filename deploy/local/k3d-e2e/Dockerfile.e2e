@@ -1,0 +1,118 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage local E2E builder for disposable k3d validation on x86_64/arm64.
+# Compiles static musl binaries from the current working tree (enabling
+# rustls-tls-native-roots in the E2E build stage only so ephemeral cluster CA
+# certs verify cleanly without altering the repository Cargo.lock).
+
+ARG AGENT_BASE_IMAGE=buzz-agent:lab279-UZhNjy36
+ARG PASEO_BASE_IMAGE=paseo-daemon:lab259-388cc066
+
+FROM scratch AS e2e-ca
+
+FROM rust:1.98.1-alpine3.22@sha256:a1796ca6fa216d6727b5f61c69e4c665b120b1a4dcb969639e2f25f1ed309456 AS binaries
+RUN apk add --no-cache musl-dev openssl-dev openssl-libs-static pkgconf perl make curl git ca-certificates
+WORKDIR /build
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
+COPY examples ./examples
+COPY migrations ./migrations
+COPY scripts ./scripts
+COPY test-fixtures ./test-fixtures
+COPY voltage/images/paseo-daemon/build-order-up.sh ./build-order-up.sh
+COPY voltage/images/paseo-daemon/order-up-source.env ./order-up-source.env
+COPY deploy/local/k3d-e2e/publish-listing.rs ./crates/buzz-ws-client/examples/e2e_publish_listing.rs
+
+# Enable rustls-tls-native-roots only in this E2E build copy so SSL_CERT_FILE
+# trusts the disposable k3d CA alongside WebPKI roots.
+RUN sed -i 's/features = \["rustls-tls-webpki-roots"\]/features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"]/' Cargo.toml
+
+ENV CARGO_INCREMENTAL=0 \
+    OPENSSL_STATIC=1 \
+    OPENSSL_LIB_DIR=/usr/lib \
+    OPENSSL_INCLUDE_DIR=/usr/include
+
+RUN --mount=type=cache,id=gk-e2e-cargo-reg,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=gk-e2e-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=gk-e2e-target,target=/build/target \
+    cargo build --release \
+      -p buzz-relay --bin buzz-relay \
+      -p buzz-sandbox-reaper --bin buzz-sandbox-reaper \
+      -p buzz-job-receiver --bin buzz-job-receiver \
+      -p sprig --bin sprig \
+      -p buzz-sdk --example compute_auth_tag \
+      -p buzz-ws-client --example e2e_publish_listing \
+    && mkdir -p /out/bin \
+    && install -m 0755 -s target/release/buzz-relay /out/bin/buzz-relay \
+    && install -m 0755 -s target/release/buzz-sandbox-reaper /out/bin/buzz-sandbox-reaper \
+    && install -m 0755 -s target/release/buzz-job-receiver /out/bin/buzz-job-receiver \
+    && install -m 0755 -s target/release/sprig /out/bin/sprig \
+    && install -m 0755 -s target/release/examples/compute_auth_tag /out/bin/compute_auth_tag \
+    && install -m 0755 -s target/release/examples/e2e_publish_listing /out/bin/e2e-publish-listing
+
+# Build pinned order-up-server + Paseo plugin from order-up-source.env.
+RUN --mount=type=cache,id=gk-e2e-cargo-reg,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=gk-e2e-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=gk-e2e-ou-target,target=/tmp/ou-build/target \
+    mkdir -p /tmp/ou-src /tmp/ou-build /out/order-up \
+    && printf '#!/bin/sh\nexec "$@"\n' > /tmp/plain.sh \
+    && . ./order-up-source.env \
+    && export ORDER_UP_REQUIRED ORDER_UP_TARBALL_URL ORDER_UP_TARBALL_SHA256 \
+    && (cd /tmp/ou-build && sh /build/build-order-up.sh /tmp/ou-src /out/order-up /tmp/plain.sh)
+
+# ── Image 1: buzz-relay + buzz-sandbox-reaper + TLS terminator ────────────────
+FROM alpine:3.22 AS gk-relay
+RUN apk add --no-cache ca-certificates python3 curl \
+    && adduser -D -u 10001 -g 10001 buzz
+COPY --from=binaries /out/bin/buzz-relay /usr/local/bin/buzz-relay
+COPY --from=binaries /out/bin/buzz-sandbox-reaper /usr/local/bin/buzz-sandbox-reaper
+COPY --from=binaries /out/bin/sprig /usr/local/bin/sprig
+COPY --from=binaries /out/bin/compute_auth_tag /usr/local/bin/compute_auth_tag
+COPY --from=binaries /out/bin/e2e-publish-listing /usr/local/bin/e2e-publish-listing
+RUN ln -s /usr/local/bin/sprig /usr/local/bin/buzz \
+    && ln -s /usr/local/bin/sprig /usr/local/bin/ghost-kitchen
+COPY --chmod=0755 deploy/local/k3d-e2e/tls-proxy.py /usr/local/bin/tls-proxy.py
+USER 10001:10001
+
+# ── Image 2: buzz-agent with freshly built sprig + working-tree scripts ───────
+FROM ${AGENT_BASE_IMAGE} AS gk-agent
+USER root
+COPY --from=binaries /out/bin/sprig /usr/local/bin/sprig
+COPY --from=binaries /out/bin/compute_auth_tag /usr/local/bin/compute_auth_tag
+COPY --chmod=0644 voltage/images/buzz-agent/buzz_env.py /usr/local/bin/buzz_env.py
+COPY --chmod=0755 voltage/images/buzz-agent/account.py /usr/local/bin/buzz-agent-account
+COPY --chmod=0755 voltage/images/buzz-agent/job-git.py /usr/local/bin/buzz-job-git
+COPY --chmod=0755 voltage/images/buzz-agent/profile.py /usr/local/bin/buzz-agent-profile
+COPY --chmod=0755 voltage/images/buzz-agent/tool-isolation.py /usr/local/bin/buzz-agent-tool-isolation
+COPY --chmod=0755 voltage/images/buzz-agent/cache.py /usr/local/bin/buzz-agent-cache
+COPY --chmod=0755 voltage/images/buzz-agent/checkpoint.py /usr/local/bin/buzz-agent-checkpoint
+COPY --chmod=0755 voltage/images/buzz-agent/heavy.py /usr/local/bin/buzz-heavy
+COPY --chmod=0755 voltage/images/buzz-agent/heavy-bin/ /opt/buzz-heavy/bin/
+COPY --chmod=0755 voltage/images/buzz-agent/gh.sh /usr/local/bin/gh
+COPY --chmod=0755 voltage/images/buzz-agent/via.sh /usr/local/bin/via
+COPY --chmod=0755 voltage/images/buzz-agent/op.sh /usr/local/bin/op
+COPY --chmod=0755 voltage/images/buzz-agent/entrypoint.sh /usr/local/bin/sprig-entrypoint
+COPY --chmod=0755 deploy/local/k3d-e2e/fixture-acp-adapter.py /usr/local/bin/fixture-acp-adapter
+COPY --from=e2e-ca / /tmp/e2e-ca/
+RUN if [ -s /tmp/e2e-ca/ca.crt ]; then \
+      cat /tmp/e2e-ca/ca.crt >> /etc/ssl/certs/ca-certificates.crt; \
+    fi \
+    && rm -rf /tmp/e2e-ca
+USER 10001:10001
+
+# ── Image 3: paseo-daemon + pinned order-up-server + buzz-job-receiver ────────
+FROM ${PASEO_BASE_IMAGE} AS gk-paseo
+USER root
+COPY --from=binaries /out/bin/sprig /usr/local/bin/sprig
+COPY --from=binaries /out/bin/compute_auth_tag /usr/local/bin/compute_auth_tag
+RUN rm -f /usr/local/bin/buzz /usr/local/bin/ghost-kitchen \
+    && ln -s /usr/local/bin/sprig /usr/local/bin/buzz \
+    && ln -s /usr/local/bin/sprig /usr/local/bin/ghost-kitchen
+COPY --from=binaries /out/bin/buzz-job-receiver /usr/local/bin/buzz-job-receiver
+COPY --from=binaries /out/order-up/bin/order-up-server /usr/local/bin/order-up-server
+RUN rm -rf /opt/paseo-buzz/order-up \
+    && mkdir -p /opt/paseo-buzz/order-up
+COPY --from=binaries /out/order-up/plugin/ /opt/paseo-buzz/order-up/
+COPY --chmod=0755 voltage/images/paseo-daemon/entrypoint.sh /usr/local/bin/paseo-entrypoint
+COPY --chmod=0644 voltage/images/paseo-daemon/providers.mjs /usr/local/lib/paseo-buzz/providers.mjs
+COPY --chmod=0755 deploy/local/k3d-e2e/verify.py /usr/local/bin/k3d-e2e-verify.py
+USER 1000:1000
