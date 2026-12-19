@@ -36,3 +36,10 @@ Use `buzz workflows runs --workflow <uuid>` to inspect the run. For `waiting_app
 After the approver's explicit decision, use `buzz_write` operation `workflow_decide` with `--approval-ref <hex>` and `--approved true` or `false`.
 A denied or expired gate ends the run. For failure, show `error_code`, origin, and run ID.
 For `approval_resume_interrupted`, inspect possible effects before proposing another run.
+
+## Routing-layer swarms
+
+Use a single worker by default. When parallel slices or duplicate personas are needed, call `buzz_write` with `operation: "swarm_create"` and inline JSON in `text`:
+`{"channel_id":"<uuid>","parent_thread_root":"<64-hex>","title":"<short title>","max_concurrency":4,"notify_mode":"all","workers":[{"persona":"Brokkr","brief":"<slice 1>"},{"persona":"Brokkr","brief":"<slice 2>"}]}`.
+To fire off more workers into an active swarm as new tasks arrive, call `buzz_write` with `operation: "swarm_add"` and `{"swarm_id":"<uuid>","workers":[{"persona":"Brokkr","brief":"<slice 3>"}]}`.
+To inspect or cancel, use `buzz_read` (`swarm_status`, `swarm_list`) or `buzz_write` (`swarm_cancel` with `--swarm-id <uuid>` and optional `--worker <roster>`). Multiple swarms may run in parallel from the same conversation.

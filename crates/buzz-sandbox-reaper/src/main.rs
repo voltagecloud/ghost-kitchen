@@ -44,6 +44,7 @@ mod serve;
 mod server;
 mod shared_budget;
 mod shared_tasks;
+mod swarm;
 mod work_accounts;
 
 use std::collections::BTreeMap;

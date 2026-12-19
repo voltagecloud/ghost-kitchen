@@ -596,6 +596,35 @@ impl Start {
         })
     }
 
+    /// A routing-layer swarm worker launch (`Op::Swarm`), attaching swarm
+    /// annotations to the thread-scoped Sandbox while reusing registration
+    /// verification and work-account routing.
+    pub(crate) fn swarm(
+        owner: PublicKey,
+        agent: PublicKey,
+        relay: &str,
+        channel_id: &str,
+        thread_root: &str,
+        replay_floor: u64,
+        meta: buzz_backend_kubernetes::provider::SwarmMeta,
+    ) -> Result<Self, Value> {
+        let scope = json!({
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "swarm": meta,
+        });
+        provider::check_sandbox_scope(&json!({"sandbox": scope})).map_err(|_| invalid())?;
+        Ok(Self {
+            owner,
+            agent,
+            relay: relay_endpoint(relay)?,
+            scope,
+            replay_floor,
+            requester: crate::routing::Requester::Owner,
+            replay_max_age: None,
+        })
+    }
+
     /// The addressed agent, used to confine the managed provider target.
     pub fn agent(&self) -> PublicKey {
         self.agent

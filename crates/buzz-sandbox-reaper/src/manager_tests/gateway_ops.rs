@@ -1078,3 +1078,83 @@ async fn the_delegation_is_read_on_the_managers_relay() {
         Err(Unknown::NoIdentity)
     ));
 }
+
+#[tokio::test]
+async fn hosted_gateway_can_create_and_expand_swarms_until_revoked() {
+    use buzz_session_control::swarm::SWARM_TAG;
+    use nostr::{EventBuilder, Kind, Tag};
+
+    let hosted = hosted().await;
+    let channel = uuid::Uuid::new_v4().to_string();
+    let swarm_id = uuid::Uuid::new_v4().to_string();
+    let make_trigger = |roster: &str, text: &str| {
+        EventBuilder::new(Kind::Custom(9), text)
+            .tag(Tag::parse(["h", &channel]).unwrap())
+            .tag(Tag::public_key(agent().public_key()))
+            .tag(Tag::parse([SWARM_TAG, &swarm_id, roster]).unwrap())
+            .sign_with_keys(&hosted.gateway)
+            .unwrap()
+    };
+
+    // Live delegated Paseo gateway creates a swarm with two duplicates of the same persona.
+    let created = hosted
+        .send(
+            &hosted.gateway,
+            Op::Swarm,
+            json!({
+                "action": "create",
+                "swarm_id": swarm_id,
+                "relay_url": RELAY,
+                "channel_id": channel,
+                "title": "PA gateway swarm",
+                "max_concurrency": 4,
+                "notify_mode": "none",
+                "workers": [
+                    {
+                        "roster_name": "brokkr-1",
+                        "agent_pubkey": agent().public_key().to_hex(),
+                        "trigger": make_trigger("brokkr-1", "task 1"),
+                    },
+                    {
+                        "roster_name": "brokkr-2",
+                        "agent_pubkey": agent().public_key().to_hex(),
+                        "trigger": make_trigger("brokkr-2", "task 2"),
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["swarm"]["workers"].as_array().unwrap().len(), 2);
+
+    // Same PA gateway dynamically appends a 3rd duplicate worker.
+    let added = hosted
+        .send(
+            &hosted.gateway,
+            Op::Swarm,
+            json!({
+                "action": "add_workers",
+                "swarm_id": swarm_id,
+                "workers": [{
+                    "roster_name": "brokkr-3",
+                    "agent_pubkey": agent().public_key().to_hex(),
+                    "trigger": make_trigger("brokkr-3", "task 3"),
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(added["ok"], true, "{added}");
+    assert_eq!(added["swarm"]["workers"].as_array().unwrap().len(), 3);
+
+    // Revoking delegation immediately blocks further swarm operations from the gateway.
+    *hosted.delegation.lock().unwrap() = Ok(false);
+    let refused = hosted
+        .send(
+            &hosted.gateway,
+            Op::Swarm,
+            json!({"action": "status", "swarm_id": swarm_id}),
+        )
+        .await;
+    assert_eq!(refused["ok"], false);
+    assert_eq!(refused["code"], "unauthorized_owner");
+}

@@ -251,6 +251,7 @@ pub(crate) async fn run_services(
     };
     let gateways = crate::gateway_index::run(Arc::clone(&manager), stop.clone());
     let work_accounts = manager.deliver_work_accounts(stop.clone());
+    let swarms = crate::swarm::run(Arc::clone(&manager), stop.clone());
     let job_bindings = async {
         if !manager.has_job_controllers() {
             return;
@@ -273,6 +274,7 @@ pub(crate) async fn run_services(
         continuation,
         gateways,
         work_accounts,
+        swarms,
         job_bindings,
         signal
     );

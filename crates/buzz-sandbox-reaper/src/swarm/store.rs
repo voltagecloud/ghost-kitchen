@@ -1,0 +1,438 @@
+//! CAS-protected durable swarm records stored as namespaced Kubernetes Secrets.
+//!
+//! Each swarm lives in `buzz-swarm-<swarm_id>` inside the owning developer's
+//! namespace, using the existing Secret RBAC verbs (`get/list/create/update/delete`).
+
+use std::collections::BTreeMap;
+
+use buzz_session_control::swarm::NotifyMode;
+use k8s_openapi::api::core::v1::Secret;
+use kube::{
+    api::{DeleteParams, ListParams, PostParams},
+    Api,
+};
+use nostr::{Event, PublicKey, Timestamp};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub(crate) const LABEL_SWARM: &str = "buzz.voltage.cloud/swarm";
+pub(crate) const LABEL_SWARM_OWNER: &str = "buzz.voltage.cloud/swarm-owner";
+pub(crate) const LABEL_SWARM_STATE: &str = "buzz.voltage.cloud/swarm-state";
+pub(crate) const LABEL_VALUE_V1: &str = "v1";
+pub(crate) const DATA_KEY: &str = "swarm.json";
+const MAX_SECRET_BYTES: usize = 512 * 1024;
+const TERMINAL_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
+const MAX_CAS_RETRIES: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SwarmState {
+    Active,
+    Completed,
+    PartialFailed,
+    Cancelled,
+}
+
+impl SwarmState {
+    pub(crate) fn is_terminal(self) -> bool {
+        !matches!(self, Self::Active)
+    }
+
+    pub(crate) fn label_value(self) -> &'static str {
+        if self.is_terminal() {
+            "terminal"
+        } else {
+            "active"
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkerState {
+    Queued,
+    Launching,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl WorkerState {
+    pub(crate) fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    pub(crate) fn is_in_flight(self) -> bool {
+        matches!(self, Self::Launching | Self::Running)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SwarmRecord {
+    pub version: u32,
+    pub swarm_id: String,
+    pub owner: PublicKey,
+    pub requester: PublicKey,
+    pub relay_url: String,
+    pub channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_root: Option<String>,
+    pub title: String,
+    pub max_concurrency: u8,
+    pub notify_mode: NotifyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_inactivity_seconds: Option<u64>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub state: SwarmState,
+    pub workers: Vec<WorkerRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_summary_event_id: Option<String>,
+    #[serde(default)]
+    pub parent_summary_attempts: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WorkerRecord {
+    pub roster_name: String,
+    pub agent_pubkey: PublicKey,
+    pub thread_root: String,
+    pub trigger: Event,
+    pub state: WorkerState,
+    #[serde(default)]
+    pub attempts: u8,
+    #[serde(default)]
+    pub retry_after: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    #[serde(default)]
+    pub each_notified: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum StoreError {
+    AlreadyExists,
+    NotFound,
+    Conflict,
+    TooLarge,
+    Corrupt,
+    Api,
+}
+
+impl SwarmRecord {
+    pub(crate) fn secret_name(swarm_id: &str) -> String {
+        format!("buzz-swarm-{swarm_id}")
+    }
+
+    pub(crate) fn owner_label(owner: PublicKey) -> String {
+        owner.to_hex()[..32].to_owned()
+    }
+
+    /// Recompute [`Self::state`] from the current worker states.
+    pub(crate) fn refresh_state(&mut self, now: u64) {
+        if self.workers.iter().any(|w| !w.state.is_terminal()) {
+            self.state = SwarmState::Active;
+        } else if self
+            .workers
+            .iter()
+            .all(|w| w.state == WorkerState::Cancelled)
+        {
+            self.state = SwarmState::Cancelled;
+        } else if self
+            .workers
+            .iter()
+            .any(|w| matches!(w.state, WorkerState::Failed | WorkerState::Cancelled))
+        {
+            self.state = SwarmState::PartialFailed;
+        } else {
+            self.state = SwarmState::Completed;
+        }
+        self.updated_at = now;
+    }
+
+    /// Public JSON view returned by `Create`, `AddWorkers`, `Status`, `Cancel`.
+    pub(crate) fn to_detail_json(&self) -> Value {
+        let workers: Vec<Value> = self
+            .workers
+            .iter()
+            .map(|w| {
+                json!({
+                    "roster_name": w.roster_name,
+                    "agent_pubkey": w.agent_pubkey.to_hex(),
+                    "thread_root": w.thread_root,
+                    "link": format!("buzz://message?channel={}&id={}", self.channel_id, w.thread_root),
+                    "state": w.state,
+                    "attempts": w.attempts,
+                    "sandbox_name": w.sandbox_name,
+                    "pod_uid": w.pod_uid,
+                    "last_error_code": w.last_error_code,
+                    "completion_event_id": w.completion_event_id,
+                    "summary_excerpt": w.summary_excerpt,
+                    "started_at": w.started_at,
+                    "finished_at": w.finished_at,
+                })
+            })
+            .collect();
+        json!({
+            "swarm_id": self.swarm_id,
+            "channel_id": self.channel_id,
+            "parent_thread_root": self.parent_thread_root,
+            "title": self.title,
+            "state": self.state,
+            "max_concurrency": self.max_concurrency,
+            "notify_mode": self.notify_mode,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "parent_summary_event_id": self.parent_summary_event_id,
+            "workers": workers,
+        })
+    }
+
+    /// Compact JSON summary returned by `List`.
+    pub(crate) fn to_list_json(&self) -> Value {
+        let mut counts = BTreeMap::<&'static str, usize>::new();
+        for worker in &self.workers {
+            let key = match worker.state {
+                WorkerState::Queued => "queued",
+                WorkerState::Launching => "launching",
+                WorkerState::Running => "running",
+                WorkerState::Completed => "completed",
+                WorkerState::Failed => "failed",
+                WorkerState::Cancelled => "cancelled",
+            };
+            *counts.entry(key).or_default() += 1;
+        }
+        json!({
+            "swarm_id": self.swarm_id,
+            "channel_id": self.channel_id,
+            "parent_thread_root": self.parent_thread_root,
+            "title": self.title,
+            "state": self.state,
+            "worker_count": self.workers.len(),
+            "counts": counts,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        })
+    }
+}
+
+pub(crate) struct StoredSwarm {
+    pub record: SwarmRecord,
+    pub secret: Secret,
+}
+
+fn parse_secret(secret: Secret) -> Result<StoredSwarm, StoreError> {
+    let valid_label = secret
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get(LABEL_SWARM))
+        .map(String::as_str)
+        == Some(LABEL_VALUE_V1);
+    if !valid_label {
+        return Err(StoreError::Corrupt);
+    }
+    let bytes = &secret
+        .data
+        .as_ref()
+        .and_then(|d| d.get(DATA_KEY))
+        .ok_or(StoreError::Corrupt)?
+        .0;
+    if bytes.len() > MAX_SECRET_BYTES {
+        return Err(StoreError::TooLarge);
+    }
+    let record: SwarmRecord = serde_json::from_slice(bytes).map_err(|_| StoreError::Corrupt)?;
+    if record.version != 1 {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(StoredSwarm { record, secret })
+}
+
+fn serialize_into(secret: &mut Secret, record: &SwarmRecord) -> Result<(), StoreError> {
+    let json = serde_json::to_string(record).map_err(|_| StoreError::Corrupt)?;
+    if json.len() > MAX_SECRET_BYTES {
+        return Err(StoreError::TooLarge);
+    }
+    let labels = secret.metadata.labels.get_or_insert_with(BTreeMap::new);
+    labels.insert(LABEL_SWARM.into(), LABEL_VALUE_V1.into());
+    labels.insert(
+        LABEL_SWARM_OWNER.into(),
+        SwarmRecord::owner_label(record.owner),
+    );
+    labels.insert(LABEL_SWARM_STATE.into(), record.state.label_value().into());
+    secret.data = None;
+    secret.string_data = Some(BTreeMap::from([(DATA_KEY.into(), json)]));
+    Ok(())
+}
+
+fn is_reason(err: &kube::Error, reason: &str) -> bool {
+    matches!(err, kube::Error::Api(status) if status.reason == reason)
+}
+
+pub(crate) async fn get(
+    client: &kube::Client,
+    namespace: &str,
+    swarm_id: &str,
+) -> Result<Option<StoredSwarm>, StoreError> {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let name = SwarmRecord::secret_name(swarm_id);
+    match api.get_opt(&name).await {
+        Ok(Some(secret)) => parse_secret(secret).map(Some),
+        Ok(None) => Ok(None),
+        Err(_) => Err(StoreError::Api),
+    }
+}
+
+pub(crate) async fn create(
+    client: &kube::Client,
+    namespace: &str,
+    record: &SwarmRecord,
+) -> Result<StoredSwarm, StoreError> {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let mut secret = Secret {
+        type_: Some("Opaque".into()),
+        ..Default::default()
+    };
+    secret.metadata.name = Some(SwarmRecord::secret_name(&record.swarm_id));
+    secret.metadata.namespace = Some(namespace.to_owned());
+    serialize_into(&mut secret, record)?;
+    match api.create(&PostParams::default(), &secret).await {
+        Ok(created) => Ok(StoredSwarm {
+            record: record.clone(),
+            secret: created,
+        }),
+        Err(err) if is_reason(&err, "AlreadyExists") => Err(StoreError::AlreadyExists),
+        Err(_) => Err(StoreError::Api),
+    }
+}
+
+pub(crate) async fn replace(
+    client: &kube::Client,
+    namespace: &str,
+    mut stored: StoredSwarm,
+) -> Result<StoredSwarm, StoreError> {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let name = SwarmRecord::secret_name(&stored.record.swarm_id);
+    serialize_into(&mut stored.secret, &stored.record)?;
+    match api
+        .replace(&name, &PostParams::default(), &stored.secret)
+        .await
+    {
+        Ok(updated) => Ok(StoredSwarm {
+            record: stored.record,
+            secret: updated,
+        }),
+        Err(err) if is_reason(&err, "Conflict") => Err(StoreError::Conflict),
+        Err(err) if is_reason(&err, "NotFound") => Err(StoreError::NotFound),
+        Err(_) => Err(StoreError::Api),
+    }
+}
+
+/// CAS update loop: loads the current record, applies `mutate`, and persists
+/// with `resourceVersion` fencing. Returns `Ok(None)` when `mutate` requests
+/// no write.
+pub(crate) async fn update_cas<F>(
+    client: &kube::Client,
+    namespace: &str,
+    swarm_id: &str,
+    mut mutate: F,
+) -> Result<SwarmRecord, StoreError>
+where
+    F: FnMut(&mut SwarmRecord) -> Result<bool, StoreError>,
+{
+    for _ in 0..MAX_CAS_RETRIES {
+        let mut stored = get(client, namespace, swarm_id)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let changed = mutate(&mut stored.record)?;
+        if !changed {
+            return Ok(stored.record);
+        }
+        match replace(client, namespace, stored).await {
+            Ok(updated) => return Ok(updated.record),
+            Err(StoreError::Conflict) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(StoreError::Conflict)
+}
+
+pub(crate) async fn list(
+    client: &kube::Client,
+    namespace: &str,
+    owner: Option<PublicKey>,
+    active_only: bool,
+) -> Result<Vec<StoredSwarm>, StoreError> {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let mut parts = vec![format!("{LABEL_SWARM}={LABEL_VALUE_V1}")];
+    if let Some(owner) = owner {
+        parts.push(format!(
+            "{LABEL_SWARM_OWNER}={}",
+            SwarmRecord::owner_label(owner)
+        ));
+    }
+    if active_only {
+        parts.push(format!("{LABEL_SWARM_STATE}=active"));
+    }
+    let selector = parts.join(",");
+    let secrets = api
+        .list(&ListParams::default().labels(&selector))
+        .await
+        .map_err(|_| StoreError::Api)?;
+    let mut out = Vec::new();
+    for secret in secrets.items {
+        match parse_secret(secret) {
+            Ok(stored) => {
+                if owner.is_none_or(|o| stored.record.owner == o) {
+                    out.push(stored);
+                }
+            }
+            Err(_) => {
+                tracing::warn!(namespace, "skipping unreadable swarm secret");
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        b.record
+            .created_at
+            .cmp(&a.record.created_at)
+            .then_with(|| a.record.swarm_id.cmp(&b.record.swarm_id))
+    });
+    Ok(out)
+}
+
+/// Prune terminal swarm Secrets older than [`TERMINAL_RETENTION_SECS`].
+pub(crate) async fn prune_expired(client: &kube::Client, namespace: &str) {
+    let now = Timestamp::now().as_secs();
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let selector = format!("{LABEL_SWARM}={LABEL_VALUE_V1},{LABEL_SWARM_STATE}=terminal");
+    let Ok(secrets) = api.list(&ListParams::default().labels(&selector)).await else {
+        return;
+    };
+    for secret in secrets.items {
+        let name = secret.metadata.name.clone();
+        let Ok(stored) = parse_secret(secret) else {
+            continue;
+        };
+        if stored.record.state.is_terminal()
+            && now.saturating_sub(stored.record.updated_at) > TERMINAL_RETENTION_SECS
+        {
+            if let Some(name) = name {
+                let _ = api.delete(&name, &DeleteParams::default()).await;
+            }
+        }
+    }
+}

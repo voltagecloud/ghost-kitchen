@@ -216,7 +216,7 @@ COPY --chmod=0755 voltage/images/paseo-daemon/workspaces.mjs /usr/local/bin/pase
 COPY --chmod=0644 voltage/images/paseo-daemon/native-profiles.mjs voltage/images/paseo-daemon/managed-config.mjs /usr/local/lib/paseo-buzz/
 RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-native-profiles.mjs,target=/tmp/patch-native-profiles.mjs \
     node /tmp/patch-native-profiles.mjs
-COPY --chmod=0644 voltage/images/paseo-daemon/providers.mjs voltage/images/paseo-daemon/agents-watch.mjs voltage/images/paseo-daemon/restore.mjs voltage/images/paseo-daemon/tools.mjs voltage/images/paseo-daemon/order-up.mjs voltage/images/paseo-daemon/assistant-providers.mjs voltage/images/paseo-daemon/work-account-launch.mjs voltage/images/paseo-daemon/shared-login.mjs /usr/local/lib/paseo-buzz/
+COPY --chmod=0644 voltage/images/paseo-daemon/providers.mjs voltage/images/paseo-daemon/agents-watch.mjs voltage/images/paseo-daemon/restore.mjs voltage/images/paseo-daemon/tools.mjs voltage/images/paseo-daemon/swarm-tools.mjs voltage/images/paseo-daemon/order-up.mjs voltage/images/paseo-daemon/assistant-providers.mjs voltage/images/paseo-daemon/work-account-launch.mjs voltage/images/paseo-daemon/shared-login.mjs /usr/local/lib/paseo-buzz/
 # The work accounts parser lives in the usage plugin, which cannot import
 # outside its directory; the helpers above import this copy. No --chmod, so
 # the new parent directories stay traversable.

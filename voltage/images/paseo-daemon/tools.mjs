@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { approvedIntake, createLificIntake, hostedConfig, hostedReader, intakeConfig } from "./channels/server/lific-intake.mjs";
+import { buildSwarmInvocation, SWARM_READ_OPS, SWARM_WRITE_OPS } from "./swarm-tools.mjs";
 
 const require = createRequire("/usr/local/lib/node_modules/@getpaseo/server/package.json");
 const { Server } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/server")));
@@ -70,10 +71,11 @@ const writes = {
   workflow_trigger: [["workflows", "trigger"], ["--workflow", "--inputs"]],
   workflow_decide: [["workflows", "approve"], ["--approval-ref", "--approved", "--note"]],
 };
-const readOperations = [...Object.keys(reads), "workspaces", "memory_list", "memory_get", "memory_hash", "code_clone", "code_fetch", "code_diff", "code_show"];
-const writeOperations = [...Object.keys(writes), "memory_set", "memory_patch", "memory_remove"];
+const readOperations = [...Object.keys(reads), ...SWARM_READ_OPS, "workspaces", "memory_list", "memory_get", "memory_hash", "code_clone", "code_fetch", "code_diff", "code_show"];
+const writeOperations = [...Object.keys(writes), ...SWARM_WRITE_OPS, "memory_set", "memory_patch", "memory_remove"];
 const environment = Object.fromEntries(["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "USER",
   "BUZZ_RELAY_URL", "BUZZ_PRIVATE_KEY", "BUZZ_PASEO_OWNER", "BUZZ_AUTH_TAG",
+  "BUZZ_SANDBOX_MANAGER_PUBKEY",
   "GITHUB_READ_TOKEN", "GITHUB_READ_TOKEN_REPOSITORIES"].filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]));
 const lificConfig = process.env.BUZZ_LIFIC_HOSTED ? hostedConfig() : intakeConfig();
 const readRun = lificConfig?.hosted && hostedReader();
@@ -147,6 +149,9 @@ function invocation(name, input) {
   const options = name === "buzz_read" ? readOperations : name === "buzz_write" ? writeOperations : [];
   if (!options.includes(operation) || !Array.isArray(args) || args.length > 24 || args.some((a) => typeof a !== "string" || a.length > 2048 || a.includes("\0"))) throw new Error("unsupported operation arguments");
   if (text !== undefined && (typeof text !== "string" || Buffer.byteLength(text) > 65536)) throw new Error("text exceeds bound");
+  if (operation.startsWith("swarm_")) {
+    return buildSwarmInvocation(operation, args, text, owner);
+  }
   const needsText = ["message", "workflow_create", "workflow_update", "memory_set", "memory_patch"].includes(operation);
   if (needsText !== (text !== undefined)) throw new Error("provide inline text only for message, workflow definition, or memory writes");
   if (operation === "workspaces") {
@@ -464,9 +469,9 @@ async function boundedText(response, limit) {
 }
 
 const toolDefs = [
-  { name: "buzz_read", description: "Read Buzz channels, threads, workspaces, workflows, owner-scoped memory, or code. Flags match the corresponding buzz command. Memory get/hash takes [slug]; code operations take [owner/repository, optional revisions].",
+  { name: "buzz_read", description: "Read Buzz channels, threads, workspaces, workflows, routing-layer swarms (swarm_status, swarm_list), owner-scoped memory, or code. Flags match the corresponding buzz command. Memory get/hash takes [slug]; code operations take [owner/repository, optional revisions].",
     annotations: { readOnlyHint: true }, operations: readOperations },
-  { name: "buzz_write", description: "Send a message, modify a workflow, or write owner-scoped relay memory. Supply exact message/YAML/memory text inline. Memory patch arguments are [slug, base_hash]; other memory writes take [slug]. Text is literal; file input is unsupported.",
+  { name: "buzz_write", description: "Send a message, launch/expand/cancel routing-layer swarms (swarm_create, swarm_add with JSON manifest in text; swarm_cancel), modify a workflow, or write owner-scoped relay memory. Supply exact message/YAML/JSON/memory text inline. Memory patch arguments are [slug, base_hash]; other memory writes take [slug]. Text is literal; file input is unsupported.",
     annotations: { readOnlyHint: false }, operations: writeOperations },
   ...(orderUpBaseUrl ? [
     { name: "order_up_read", description: "Read local OrderUp delivery status (summary, digest, cluster, board, orders, land_queue, test_health) and, when Fleet is enabled on the sibling order-up-server, company-wide authorized-repo rollups (fleet_digest [hours], active_work [--repo], company_usage [--window 24h|7d|30d|90d] [--repo] [--dev], fleet_test_health [--repo] [--status], fleet_land_queue [--repo] [--active-only true|false]).",

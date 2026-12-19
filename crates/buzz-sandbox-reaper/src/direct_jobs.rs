@@ -842,6 +842,7 @@ async fn resolve_stop_target(
                 channel_id: channel_id.to_string(),
                 thread_root: root.to_hex(),
                 recovery: None,
+                swarm: None,
             })
         }
         (None, None) => None,

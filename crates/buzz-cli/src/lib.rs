@@ -275,6 +275,9 @@ enum Cmd {
     /// Pair with your Paseo daemon and share your channels with its gateway
     #[command(subcommand)]
     Paseo(commands::paseo::PaseoCmd),
+    /// Dispatch, expand, inspect, and cancel routing-layer multi-worker swarms
+    #[command(subcommand)]
+    Swarm(commands::swarm::SwarmCmd),
     /// Draft owner-reviewed agent creation and updates
     #[command(subcommand)]
     Agents(AgentsCmd),
@@ -2566,6 +2569,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
 
     match cli.command {
         Cmd::Paseo(sub) => commands::paseo::dispatch(sub, &client).await,
+        Cmd::Swarm(sub) => commands::swarm::dispatch(sub, &client).await,
         Cmd::Agents(sub) => commands::agents::dispatch(sub, &client).await,
         Cmd::Gateway(sub) => commands::gateway::dispatch(sub, &client).await,
         Cmd::Messages(sub) => commands::messages::dispatch(sub, &client, &cli.format).await,
@@ -2799,6 +2803,7 @@ mod tests {
             "reactions",
             "repos",
             "social",
+            "swarm",
             "upload",
             "users",
             "workflows",
@@ -2952,6 +2957,10 @@ mod tests {
             ]
         );
         assert_eq!(names(&cmd, "feed"), vec!["get"]);
+        assert_eq!(
+            names(&cmd, "swarm"),
+            vec!["add", "cancel", "list", "run", "status"]
+        );
         assert_eq!(
             names(&cmd, "social"),
             vec![

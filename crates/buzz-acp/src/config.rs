@@ -594,6 +594,18 @@ pub struct CliArgs {
     #[arg(long, env = "BUZZ_ACP_BOUND_SESSION", value_parser = parse_bound_session)]
     pub bound_session: Option<BoundSession>,
 
+    /// Routing-layer swarm UUID when launched as a swarm worker.
+    #[arg(long, env = "BUZZ_SWARM_ID")]
+    pub swarm_id: Option<String>,
+
+    /// Roster handle (e.g. `brokkr-1`) when launched as a swarm worker.
+    #[arg(long, env = "BUZZ_SWARM_WORKER")]
+    pub swarm_worker: Option<String>,
+
+    /// Optional parent thread root for swarm fan-in attribution.
+    #[arg(long, env = "BUZZ_SWARM_PARENT_THREAD")]
+    pub swarm_parent_thread: Option<String>,
+
     /// Session manager that authorizes shared channel turns. Requires a bound thread.
     #[arg(long, env = "BUZZ_ACP_SHARING_MANAGER")]
     pub sharing_manager: Option<PublicKey>,
@@ -822,6 +834,55 @@ pub struct Config {
     /// `from_args()`. `None` when using the compiled-in default or when
     /// `--no-base-prompt` is set.
     pub base_prompt_content: Option<String>,
+    /// Validated routing-layer swarm identity when launched as a swarm worker.
+    pub swarm_context: Option<SwarmContext>,
+}
+
+/// Validated swarm worker lineage injected from Sandbox annotations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmContext {
+    pub swarm_id: String,
+    pub worker: String,
+    pub parent_thread_root: Option<String>,
+}
+
+impl SwarmContext {
+    pub fn from_raw(
+        swarm_id: Option<&str>,
+        worker: Option<&str>,
+        parent_thread_root: Option<&str>,
+    ) -> Option<Self> {
+        let swarm_id = swarm_id.map(str::trim).filter(|s| !s.is_empty())?;
+        let worker = worker.map(str::trim).filter(|s| !s.is_empty())?;
+        let valid_uuid = Uuid::parse_str(swarm_id)
+            .map(|id| id.to_string())
+            .ok()
+            .as_deref()
+            == Some(swarm_id);
+        let bytes = worker.as_bytes();
+        let valid_worker = (1..=32).contains(&bytes.len())
+            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+        if !valid_uuid || !valid_worker {
+            tracing::warn!("ignoring malformed BUZZ_SWARM_ID / BUZZ_SWARM_WORKER");
+            return None;
+        }
+        let parent_thread_root = parent_thread_root
+            .map(str::trim)
+            .filter(|s| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .map(str::to_owned);
+        Some(Self {
+            swarm_id: swarm_id.to_owned(),
+            worker: worker.to_owned(),
+            parent_thread_root,
+        })
+    }
 }
 
 /// Maximum length, in characters, of a session title sent to the adapter.
@@ -1485,6 +1546,11 @@ impl Config {
             agent_owner: args.agent_owner.map(|s| s.trim().to_ascii_lowercase()),
             no_base_prompt: args.no_base_prompt,
             base_prompt_content,
+            swarm_context: SwarmContext::from_raw(
+                args.swarm_id.as_deref(),
+                args.swarm_worker.as_deref(),
+                args.swarm_parent_thread.as_deref(),
+            ),
         };
 
         Ok(config)
@@ -2141,6 +2207,7 @@ mod tests {
             agent_owner: None,
             no_base_prompt: false,
             base_prompt_content: None,
+            swarm_context: None,
         }
     }
 

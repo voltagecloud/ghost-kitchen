@@ -5,7 +5,9 @@
 use crate::wire::{self, Request, Response};
 use crate::{client, cluster, config, env, identity, naming, reconcile, sandbox};
 
-pub use crate::sandbox::{stop_named, Options as SandboxOptions, StopState, RECOVERY_BUDGET_SECS};
+pub use crate::sandbox::{
+    stop_named, Options as SandboxOptions, StopState, SwarmMeta, RECOVERY_BUDGET_SECS,
+};
 
 /// The provider a shared-compute agent resolves to. Refused here as the
 /// spec's backstop: a mesh agent runs on the relay's compute, so deploying it

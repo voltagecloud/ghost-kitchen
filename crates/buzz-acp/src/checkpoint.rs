@@ -150,6 +150,14 @@ const TERMINATION_LOG: &str = "/dev/termination-log";
 /// A hosted Claude subscription runner that stopped on a usage limit adds
 /// `account_limit` (see [`record_account_limit`]), with or without a
 /// checkpoint. Field order is the declaration order, so the bytes are stable.
+/// Bounded completion metadata written by swarm workers to the termination log.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SwarmSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reply_event_id: Option<String>,
+    pub excerpt: String,
+}
+
 #[derive(serde::Serialize)]
 struct TerminationReceipt<'a> {
     version: u32,
@@ -159,12 +167,37 @@ struct TerminationReceipt<'a> {
     checkpoint_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     account_limit: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swarm_summary: Option<&'a SwarmSummary>,
 }
 
 /// The account-limit stop record of this process, set once when a runner
 /// stops on a usage limit. Every later termination message carries it, so
 /// the Sandbox manager sees it whether or not the final save succeeds.
 static ACCOUNT_LIMIT: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+/// Optional bounded swarm completion summary recorded during a swarm worker run.
+static SWARM_SUMMARY: std::sync::Mutex<Option<SwarmSummary>> = std::sync::Mutex::new(None);
+
+/// Record the latest published reply metadata for a swarm worker so the
+/// Swarm Coordinator can read it from `/dev/termination-log` on exit.
+#[allow(dead_code)]
+pub(crate) fn record_swarm_summary(last_reply_event_id: Option<String>, excerpt: &str) {
+    let trimmed: String = excerpt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(240)
+        .collect();
+    if let Ok(mut guard) = SWARM_SUMMARY.lock() {
+        *guard = Some(SwarmSummary {
+            last_reply_event_id,
+            excerpt: trimmed,
+        });
+    }
+}
 
 /// Record why a hosted Claude subscription runner stopped, for the Sandbox
 /// manager's usage-limit continuation. Written to the termination message at
@@ -178,12 +211,22 @@ pub(crate) fn record_account_limit(record: serde_json::Value) {
 
 /// The termination message for `checkpoint` and the account-limit record.
 /// `None` when there is nothing to report: the message is left empty.
+#[cfg(test)]
 fn termination_record(
     checkpoint: Option<&str>,
     checkpoint_bytes: Option<u64>,
     account_limit: Option<&serde_json::Value>,
 ) -> serde_json::Result<Option<String>> {
-    if checkpoint.is_none() && account_limit.is_none() {
+    termination_record_full(checkpoint, checkpoint_bytes, account_limit, None)
+}
+
+fn termination_record_full(
+    checkpoint: Option<&str>,
+    checkpoint_bytes: Option<u64>,
+    account_limit: Option<&serde_json::Value>,
+    swarm_summary: Option<&SwarmSummary>,
+) -> serde_json::Result<Option<String>> {
+    if checkpoint.is_none() && account_limit.is_none() && swarm_summary.is_none() {
         return Ok(None);
     }
     serde_json::to_string(&TerminationReceipt {
@@ -191,6 +234,7 @@ fn termination_record(
         checkpoint,
         checkpoint_bytes: checkpoint.and(checkpoint_bytes),
         account_limit,
+        swarm_summary,
     })
     .map(Some)
 }
@@ -451,8 +495,10 @@ fn write_termination(
     key: Option<&str>,
     checkpoint_bytes: Option<u64>,
 ) -> std::io::Result<()> {
+    let swarm = SWARM_SUMMARY.lock().ok().and_then(|guard| guard.clone());
     let receipt =
-        termination_record(key, checkpoint_bytes, ACCOUNT_LIMIT.get())?.unwrap_or_default();
+        termination_record_full(key, checkpoint_bytes, ACCOUNT_LIMIT.get(), swarm.as_ref())?
+            .unwrap_or_default();
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .truncate(true)

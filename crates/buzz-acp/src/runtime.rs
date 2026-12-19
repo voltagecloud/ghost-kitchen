@@ -121,10 +121,24 @@ fn make_prompt_context(
         dedup_mode: config.dedup_mode,
         system_prompt: config.system_prompt.clone(),
         session_title: config.session_title.clone(),
-        team_instructions: if sharing.is_some() {
-            Some(format!("{}\n\nTo delegate to another shared agent, use `buzz agents handoff <agent-pubkey> --from <incoming-event-id> --message '<task>'`. Use the current incoming task's event ID. Delegate specific work or reviews; avoid acknowledgement loops. When you finish work another agent handed you, report the result with `buzz agents return --from <incoming-event-id> --message '<result>'`, which wakes that agent; a plain @mention of an agent does not. Each handoff returns once. Sharing preserves the original requester and does not confer owner lifecycle rights.",config.team_instructions.as_deref().unwrap_or("")))
-        } else {
-            config.team_instructions.clone()
+        team_instructions: {
+            let mut team = if sharing.is_some() {
+                Some(format!("{}\n\nTo delegate to another shared agent, use `buzz agents handoff <agent-pubkey> --from <incoming-event-id> --message '<task>'`. Use the current incoming task's event ID. Delegate specific work or reviews; avoid acknowledgement loops. When you finish work another agent handed you, report the result with `buzz agents return --from <incoming-event-id> --message '<result>'`, which wakes that agent; a plain @mention of an agent does not. Each handoff returns once. Sharing preserves the original requester and does not confer owner lifecycle rights.",config.team_instructions.as_deref().unwrap_or("")))
+            } else {
+                config.team_instructions.clone()
+            };
+            if config.no_base_prompt {
+                if let Some(swarm) = &config.swarm_context {
+                    let section = render_swarm_worker_section(swarm);
+                    team = Some(match team {
+                        Some(existing) if !existing.trim().is_empty() => {
+                            format!("{existing}\n\n{section}")
+                        }
+                        _ => section,
+                    });
+                }
+            }
+            team
         },
         base_prompt: if config.no_base_prompt {
             None
@@ -145,11 +159,16 @@ fn make_prompt_context(
                  Preserve legitimate human co-authors.",
                 config.keys.public_key().to_hex()
             );
-            Some(if matches!(mode, SessionMode::Task) {
+            let mut assembled = if matches!(mode, SessionMode::Task) {
                 format!("{base}\n\n{}", include_str!("session_model_task.md"))
             } else {
                 config.session_policy.append_session_model(&base)
-            })
+            };
+            if let Some(swarm) = &config.swarm_context {
+                assembled.push_str("\n\n");
+                assembled.push_str(&render_swarm_worker_section(swarm));
+            }
+            Some(assembled)
         },
         heartbeat_prompt: config.heartbeat_prompt.clone(),
         cwd,
@@ -172,4 +191,55 @@ fn make_prompt_context(
         harness_name: crate::config::normalize_agent_command_identity(&config.agent_command),
         relay_url: config.relay_url.clone(),
     })
+}
+
+pub(crate) fn render_swarm_worker_section(swarm: &crate::config::SwarmContext) -> String {
+    let mut attrs: Vec<(&str, &str)> = vec![
+        ("id", swarm.swarm_id.as_str()),
+        ("worker", swarm.worker.as_str()),
+    ];
+    if let Some(parent) = swarm.parent_thread_root.as_deref() {
+        attrs.push(("parent_thread", parent));
+    }
+    let body = format!(
+        "You are running as worker `{worker}` in a coordinated Ghost Kitchen swarm.\n\
+         Focus strictly on the task slice assigned in this thread.\n\
+         Prefix your final result message with `[{worker}]` and include your concrete deliverable (PR link, branch, findings, or blocker).\n\
+         Do not wake unrelated personas or modify files outside your assigned slice.",
+        worker = swarm.worker
+    );
+    crate::prompt_framing::semantic_section_with_attributes("swarm-worker", &attrs, &body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SwarmContext;
+
+    #[test]
+    fn swarm_worker_section_renders_bounded_roster_context() {
+        let ctx = SwarmContext::from_raw(
+            Some("11111111-2222-4333-8444-555555555555"),
+            Some("brokkr-2"),
+            Some(&"a".repeat(64)),
+        )
+        .unwrap();
+        let rendered = render_swarm_worker_section(&ctx);
+        assert!(rendered.starts_with(
+            "<swarm-worker id=\"11111111-2222-4333-8444-555555555555\" worker=\"brokkr-2\" parent_thread=\""
+        ));
+        assert!(rendered.contains("Prefix your final result message with `[brokkr-2]`"));
+        assert!(rendered.ends_with("</swarm-worker>"));
+    }
+
+    #[test]
+    fn swarm_context_rejects_malformed_env_values() {
+        assert!(SwarmContext::from_raw(Some("bad-uuid"), Some("brokkr-1"), None).is_none());
+        assert!(SwarmContext::from_raw(
+            Some("11111111-2222-4333-8444-555555555555"),
+            Some("Brokkr"),
+            None,
+        )
+        .is_none());
+    }
 }
