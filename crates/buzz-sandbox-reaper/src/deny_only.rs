@@ -431,7 +431,7 @@ pub(crate) async fn enforce<'a>(
     // An agent-signed Op::Deploy (key present inside a deny-only Sandbox) must
     // never escape deny-only by targeting a DM / non-thread scope that omits
     // BUZZ_ACP_SHARING_MANAGER or channel_id.
-    if !has_sharing_manager || channel.is_none() {
+    let Some(channel) = channel.filter(|_| has_sharing_manager) else {
         if caller == StartCaller::AgentDeploy {
             let guard = manager.deny_list_lock().await;
             let already_deny_only =
@@ -452,8 +452,7 @@ pub(crate) async fn enforce<'a>(
             hold: None,
             allow_registration_save: true,
         });
-    }
-    let channel = channel.expect("checked Some above");
+    };
     let relay = manager.deny_relay();
     let keys = Keys::parse(&deploy.agent.private_key_nsec).ok();
     let auth = deploy

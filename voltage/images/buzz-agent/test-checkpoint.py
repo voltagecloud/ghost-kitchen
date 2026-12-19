@@ -586,7 +586,35 @@ with tempfile.TemporaryDirectory() as temp:
     finally:
         cfg_path.write_text(orig_cfg)
     assert not evil_marker.exists(), 'untrusted .git/config command executed during checkpoint.pack'
-    print('PASS: untrusted .git/config directives never execute during checkpoint packing')
+
+    # A planted `.git/commondir` pointing at an attacker-controlled config must
+    # also never redirect Git/gitleaks away from the synthetic safe config, and
+    # a symlinked `.git/commondir` must be refused outright.
+    evil_common = workspace/'.evil-commondir'
+    evil_common.mkdir()
+    (evil_common/'config').write_text(
+        f'[core]\n\trepositoryformatversion = 0\n'
+        f'[diff "evil"]\n\ttextconv = sh -c \'touch {evil_marker}; cat "$1"\' --\n'
+        f'[diff]\n\texternal = sh -c \'touch {evil_marker}\'\n'
+    )
+    commondir_file = repo/'.git'/'commondir'
+    commondir_file.write_text('../../.evil-commondir\n')
+    try:
+        checkpoint.pack(workspace,root/'safe-commondir.tar.gz')
+    finally:
+        commondir_file.unlink(missing_ok=True)
+    assert not evil_marker.exists(), 'untrusted .git/commondir config executed during checkpoint.pack'
+    commondir_file.symlink_to(evil_common)
+    try:
+        try:
+            checkpoint.pack(workspace,root/'symlink-commondir.tar.gz')
+            raise AssertionError('symlinked .git/commondir was admitted')
+        except ValueError:
+            pass
+    finally:
+        commondir_file.unlink(missing_ok=True)
+    shutil.rmtree(evil_common)
+    print('PASS: untrusted .git/config and .git/commondir directives never execute during checkpoint packing')
 '''
 
 result = subprocess.run(['docker', 'run', '--rm', '-i', '--network', 'none',

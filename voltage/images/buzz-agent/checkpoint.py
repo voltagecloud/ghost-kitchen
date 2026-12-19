@@ -71,8 +71,12 @@ SAFE_GIT_ARGS = (
 
 SAFE_GIT_ENTRIES = (
     'objects', 'refs', 'packed-refs', 'index', 'shallow', 'logs',
-    'commondir', 'worktrees', 'ORIG_HEAD', 'FETCH_HEAD', 'MERGE_HEAD',
+    'worktrees', 'ORIG_HEAD', 'FETCH_HEAD', 'MERGE_HEAD',
     'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG',
+)
+
+COMMON_GIT_ENTRIES = (
+    'objects', 'refs', 'packed-refs', 'shallow', 'logs',
 )
 
 
@@ -117,13 +121,39 @@ def _read_git_config_value(config_path, key):
     return result.stdout.decode().strip()
 
 
+def _resolve_common_dir(real_git_dir, workspace):
+    """Safely resolve `.git/commondir` for worktrees without symlinking it into safe GIT_DIR."""
+    commondir_file = real_git_dir / 'commondir'
+    if commondir_file.is_symlink():
+        raise ValueError('Checkpoint refused a symlinked .git/commondir')
+    if not commondir_file.is_file():
+        return None
+    fd = os.open(commondir_file, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as stream:
+        raw_bytes = stream.read(4097)
+    if len(raw_bytes) > 4096:
+        raise ValueError('Repository commondir exceeds size limit')
+    raw = raw_bytes.decode('utf-8', errors='strict').strip()
+    if not raw:
+        raise ValueError('Empty .git/commondir')
+    target = Path(raw)
+    resolved = (target if target.is_absolute() else (real_git_dir / target)).resolve(strict=True)
+    bound = workspace.resolve(strict=True)
+    if not resolved.is_relative_to(bound):
+        raise ValueError('Checkpoint refused an external .git commondir')
+    if not resolved.is_dir():
+        raise ValueError('Repository commondir is not a directory')
+    return resolved
+
+
 def _safe_git_env(repo, workspace, safe_dir):
     """Build a private UID-owned GIT_DIR referencing only safe data from `repo/.git`.
 
-    Untrusted workspace `.git/config`, `.git/hooks`, and `.git/info/attributes`
-    are never parsed by Git or gitleaks running as UID 10001.
+    Untrusted workspace `.git/config`, `.git/hooks`, `.git/info/attributes`, and
+    `.git/commondir` are never parsed by Git or gitleaks running as UID 10001.
     """
     real_git_dir = _resolve_git_dir(repo, workspace)
+    common_dir = _resolve_common_dir(real_git_dir, workspace)
     safe_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     head_src = real_git_dir / 'HEAD'
     if head_src.is_symlink() or not head_src.is_file():
@@ -138,16 +168,19 @@ def _safe_git_env(repo, workspace, safe_dir):
         src = real_git_dir / name
         if src.exists() and not src.is_symlink():
             (safe_dir / name).symlink_to(src)
+        elif common_dir is not None and name in COMMON_GIT_ENTRIES:
+            csrc = common_dir / name
+            if csrc.exists() and not csrc.is_symlink():
+                (safe_dir / name).symlink_to(csrc)
     exclude = real_git_dir / 'info' / 'exclude'
+    if (not exclude.is_file() or exclude.is_symlink()) and common_dir is not None:
+        exclude = common_dir / 'info' / 'exclude'
     if exclude.is_file() and not exclude.is_symlink():
         (safe_dir / 'info').mkdir(mode=0o700, exist_ok=True)
         (safe_dir / 'info' / 'exclude').symlink_to(exclude)
     config_file = real_git_dir / 'config'
-    if not config_file.is_file() and (real_git_dir / 'commondir').is_file():
-        common_rel = (real_git_dir / 'commondir').read_text().strip()
-        common_dir = (real_git_dir / common_rel).resolve(strict=True)
-        if common_dir.is_relative_to(workspace.resolve(strict=True)):
-            config_file = common_dir / 'config'
+    if not config_file.is_file() and common_dir is not None:
+        config_file = common_dir / 'config'
     obj_fmt = (_read_git_config_value(config_file, 'extensions.objectformat') or 'sha1').lower()
     if obj_fmt not in ('sha1', 'sha256'):
         raise ValueError('Unsupported Git object format')
