@@ -54,54 +54,104 @@ pub(super) async fn second(f: &Fixture) -> String {
     account.as_str().unwrap().into()
 }
 
-/// An old client can save a mixed list. Correcting it must recover the
-/// original thread even if the incompatible account was first in line.
+/// A list entry of another provider switches the worker's harness to the
+/// account's own: a Codex worker runs Claude Code on a Claude entry, and a
+/// Claude worker runs codex-acp on a Codex entry. A harness that no
+/// delivery can replace pins nothing, so correcting the list recovers the
+/// thread.
 #[tokio::test]
-async fn incompatible_first_choice_leaves_the_thread_unpinned() {
+async fn a_list_entry_of_another_provider_switches_the_harness() {
     for codex in [true, false] {
-        let (f, provider, account, wrong, other) = if codex {
-            (worker().await, "codex", codex_id(), "claude", claude_id())
-        } else {
+        let (f, provider, other, compatible) = if codex {
             (
-                fixture(json!([])).await,
-                "claude",
-                claude_id(),
+                worker().await,
                 "codex",
-                codex_id(),
+                "claude",
+                json!(["codex", "claude", "gemini"]),
             )
+        } else {
+            let f = fixture(json!([])).await;
+            // A Claude worker with its own Claude model settings.
+            let mut payload = launch_payload();
+            payload["launch"]["env"]["BUZZ_ACP_MODEL"] = json!("claude-opus-4-1");
+            payload["launch"]["env"]["ANTHROPIC_MODEL"] = json!("claude-opus-4-1");
+            Registration::new(owner().public_key(), agent().public_key(), payload)
+                .unwrap()
+                .save(f.manager.client.clone(), NAMESPACE)
+                .await
+                .unwrap();
+            (f, "claude", "codex", json!(["claude", "codex", "gemini"]))
         };
         let show = accounts(
             &f,
             json!({"action":"read","agent":agent().public_key(),"relay":RELAY}),
         )
         .await;
-        assert_eq!(show["compatible_providers"], json!([provider, "gemini"]));
-        f.assign(json!([{"provider":wrong,"account":other}])).await;
-        let root = mention(&owner());
-        let failed = f.mention(&root, None).await;
-        assert_eq!(failed["code"], "work_account_provider_mismatch", "{failed}");
-        f.no_sandbox();
-        assert!(crate::routing::list_pins(
-            &f.manager.client,
-            NAMESPACE,
-            owner().public_key(),
-            agent().public_key(),
-            RELAY
-        )
-        .await
-        .unwrap()
-        .is_empty());
-        f.assign(json!([{"provider":provider,"account":account}]))
+        assert_eq!(show["compatible_providers"], compatible, "{provider}");
+        let account = if codex { claude_id() } else { codex_id() };
+        f.assign(json!([{"provider":other,"account":account}]))
             .await;
-        let retry = f.mention(&root, None).await;
-        assert_eq!(retry["ok"], true, "{retry}");
+        let launched = f.mention(&mention(&owner()), None).await;
+        assert_eq!(launched["ok"], true, "{launched}");
+        let sandbox = f.sandbox();
+        let env = f.launch_env(&sandbox);
+        if codex {
+            assert_runner(&f, &sandbox);
+            assert_eq!(env["BUZZ_ACP_AGENT_COMMAND"], "claude-agent-acp");
+            assert!(
+                !env.contains_key("BUZZ_ACP_MODEL"),
+                "a Codex model reached Claude"
+            );
+        } else {
+            assert_eq!(env["BUZZ_ACP_AGENT_COMMAND"], "codex-acp");
+            assert_eq!(env[CODEX_LAUNCH_TOKEN], "at-synthetic-worker");
+            assert_eq!(
+                sandbox["spec"]["podTemplate"]["metadata"]["labels"][CODEX_ACCOUNT_LABEL],
+                CODEX_KEY
+            );
+            // Mutation: keep the worker's model on a switched harness →
+            // the Claude model reaches codex-acp.
+            for key in ["BUZZ_ACP_MODEL", "ANTHROPIC_MODEL"] {
+                assert!(
+                    !env.contains_key(key),
+                    "a Claude model reached Codex: {key}"
+                );
+            }
+        }
     }
+
+    // A worker whose harness runs no subscription can use only Gemini.
+    let f = fixture(json!([])).await;
+    let mut payload = launch_payload();
+    payload["launch"]["command"] = json!("buzz-agent");
+    Registration::new(owner().public_key(), agent().public_key(), payload)
+        .unwrap()
+        .save(f.manager.client.clone(), NAMESPACE)
+        .await
+        .unwrap();
+    f.assign(json!([{"provider":"claude","account":claude_id()}]))
+        .await;
+    let failed = f.mention(&mention(&owner()), None).await;
+    assert_eq!(failed["code"], "work_account_provider_mismatch", "{failed}");
+    f.no_sandbox();
+    assert!(crate::routing::list_pins(
+        &f.manager.client,
+        NAMESPACE,
+        owner().public_key(),
+        agent().public_key(),
+        RELAY
+    )
+    .await
+    .unwrap()
+    .is_empty());
 }
 
 #[tokio::test]
 async fn automatic_and_custom_codex_launch_use_only_the_authorized_account() {
     let f = worker().await;
     let b = second(&f).await;
+    // The owner prefers the first Codex workspace, then the second.
+    super::auto::set_pool(&f, json!([[codex_id()], [b]])).await;
     let preview = accounts(&f, json!({"action":"routing","relay":RELAY})).await;
     assert_eq!(preview["workers"][0]["accounts"], json!([codex_id(), b]));
     let launched = f.mention(&mention(&owner()), None).await;

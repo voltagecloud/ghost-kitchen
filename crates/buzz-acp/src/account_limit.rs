@@ -78,7 +78,11 @@ impl AccountLimit {
             Some("account_on_hold") => return Some(Self::AccountOnHold),
             _ => {}
         }
-        Self::from_text(message.strip_prefix("Internal error: ")?)
+        // The provider's own text, wherever the adapter put it: in
+        // `data.message` without a structured code, or after the prefix.
+        data_str("message")
+            .and_then(Self::from_text)
+            .or_else(|| Self::from_text(message.strip_prefix("Internal error: ")?))
     }
 
     /// Match the provider's own wording, for adapters without structured data.
@@ -322,6 +326,47 @@ mod tests {
             AccountLimit::of(&unknown),
             Some(AccountLimit::UsageLimit { reset: None })
         );
+    }
+
+    /// The exact error a hosted Codex worker reported in staging when its
+    /// ChatGPT workspace ran out of credits, in every shape an adapter can
+    /// send it, and the Claude equivalents. Each is `out_of_credits`, which
+    /// the manager reads from the stop record to mark the account and
+    /// select another one for the next launch.
+    /// Mutation: drop the `data.message` fallback → the unstructured
+    /// `data` shape is retried instead of stopping.
+    #[test]
+    fn the_staging_out_of_credits_text_is_classified_in_every_wire_shape() {
+        const TEXT: &str = "Your workspace is out of credits. Add credits to continue.";
+        for (message, data) in [
+            (
+                "Internal error".to_owned(),
+                Some(json!({"message": TEXT, "codexErrorInfo": "usageLimitExceeded"})),
+            ),
+            ("Internal error".to_owned(), Some(json!({"message": TEXT}))),
+            (
+                "Internal error".to_owned(),
+                Some(json!({"message": TEXT, "codexErrorInfo": "other"})),
+            ),
+            (format!("Internal error: {TEXT}"), None),
+            (
+                "Internal error: Credit balance is too low".to_owned(),
+                Some(json!({"errorKind": "billing_error"})),
+            ),
+            ("Internal error: You're out of extra usage".to_owned(), None),
+            (
+                "Internal error: Your org is out of usage credits".to_owned(),
+                None,
+            ),
+        ] {
+            let limit = AccountLimit::of(&error(&message, data.clone()));
+            assert_eq!(
+                limit,
+                Some(AccountLimit::OutOfCredits),
+                "{message} {data:?}"
+            );
+            assert_eq!(limit.unwrap().label(), "out_of_credits");
+        }
     }
 
     #[test]

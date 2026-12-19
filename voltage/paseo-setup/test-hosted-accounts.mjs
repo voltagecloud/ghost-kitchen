@@ -559,10 +559,13 @@ test("automatic routing shows the default, what each agent uses, and why", async
     row(),
     row({ agent: HELPER, name: "Helper", revision: "3", uses: "developer", provider: undefined, accounts: [], reason: "cleared_list", review: true }),
     row({ agent: SHARED, name: "Greeter", revision: "4", setting: "custom", uses: "custom", provider: undefined, accounts: [id("c")] }),
+    row({ agent: "d4".repeat(32), name: "Brokkr", revision: "5", provider: undefined }),
   ]));
   assert.equal(view.action("Save default"), undefined);
   const text = view.text();
   assert.match(text, /Scout: all ready Claude Code accounts: Voltage B, Voltage C/);
+  // A cross-provider row from a newer manager names no provider.
+  assert.match(text, /Brokkr: your ready accounts, any provider: Voltage B, Voltage C/);
   assert.match(text, /Helper: developer profile \(review\)/);
   assert.match(text, /earlier Ghost Kitchen Setup cleared this agent's custom list/);
   assert.match(text, /Greeter: custom order: Voltage C/);

@@ -2,7 +2,7 @@
 
 Ghost Kitchen Setup can add named subscription logins to a personal Paseo host. Each route selects a native CLI profile when a new session starts. The profile belongs to the workstation user. The plugin sends only its directory and display label to Paseo configuration.
 
-A hosted Buzz worker uses all of its owner's ready subscriptions of its provider once the owner connects one ([Automatic routing](#automatic-routing)). An owner can instead assign a custom account list, or keep the developer's model profile for a worker. The owner's hosted Paseo assistant offers the same hosted accounts in its provider picker ([Hosted Paseo assistant](#hosted-paseo-assistant)). This document specifies the hosted routing work.
+A hosted Buzz worker selects from all of its owner's ready subscriptions, of any provider, once the owner connects one ([Automatic routing](#automatic-routing)). The worker is not bound to one subscription: its harness follows the provider of the selected account. An owner can instead assign a custom account list, or keep the developer's model profile for a worker. The owner's hosted Paseo assistant offers the same hosted accounts in its provider picker ([Hosted Paseo assistant](#hosted-paseo-assistant)). This document specifies the hosted routing work.
 
 ## Personal Paseo hosts
 
@@ -82,7 +82,7 @@ The Buzz owner connects the accounts they are authorized to use and chooses an o
 
 The owner's store also holds a pool: up to 4 priority tiers of account IDs, highest priority first. Each tier has at least one account. An account is in the pool at most once. Providers can mix in a tier.
 
-- Selection spreads new threads across the accounts of a tier. It moves to the next tier only when every account of the tier is exhausted. (Phase 3.)
+- Selection skips revoked, on-hold, and not-enrolled pool accounts, accounts that a usage-limit mark covers, and accounts of a provider the launch cannot start. It spreads new threads across the remaining accounts of a tier: a hash of the thread picks one, so the same thread gets the same account. It moves to the next tier only when no matching account of the tier has capacity: each is exhausted or a busy Claude runner. A busy tier is passed as a busy list entry is passed. Selection refuses as busy, and the launch retries, only when no later tier or fallback has a free account.
 - Only a direct owner-signed `pool` request sets the tiers. It names the store revision. Every pooled account must be the owner's and not revoked.
 - Revoking an account leaves it in the pool. Selection skips it. The pool never adds the developer's default profile or API billing.
 - The `pool` field is absent while the pool is empty, so a store without a pool is unchanged on disk. A manager older than this schema refuses a store with a pool (`work_accounts_unavailable`), so it fails closed.
@@ -98,7 +98,8 @@ The owner's store also holds a pool: up to 4 priority tiers of account IDs, high
   - `fallback`: `none` refuses a launch when every entry is exhausted and shows the earliest reset. `pool` then selects from the owner's pool. There is no fallback to the developer's default profile or API billing, and the schema has no value for one.
   - `review_independence`: `off` has no preference. `soft` prefers a provider other than the delegating author's for a delegated review. If no such account has quota, the review runs on the same provider and the thread gets one notice. `strict` requires another provider or refuses. Use `strict` for a security reviewer role.
 - An `assign` without `policy` keeps the stored policy, so an editor that does not know policies cannot reset one. Clearing the list clears the policy. A policy without a list is refused.
-- This phase stores and checks selectors and policies. Phase 3 applies them. Until then, a launch whose walk reaches a selector fails with `work_account_selector_unsupported`, and an exhausted list fails whatever its `fallback`.
+- A launch whose walk reaches a selector selects from the pool ([Pool](#pool)). A selector with a model sets that model on the selected account. When no ready pool account matches the selector or the fallback, and no other entry is left, the launch fails with `work_accounts_pool_unavailable`. After an exhausted list, `fallback: pool` selects from the whole pool. A revoked, on-hold, or not-enrolled account entry still fails the launch before any fallback.
+- `review_independence` is stored and checked, but not applied yet: a launch does not carry the delegating author's provider. A worker with `soft` or `strict` launches as with `off`.
 - A worker without a list stays `version: 1`. It routes automatically or keeps the developer's existing model profile ([Automatic routing](#automatic-routing)).
 - A `version: 2` registration is stored under the label `buzz.voltage.cloud/mobile-launch: v2`. A `version: 1` registration keeps `v1`. Managers older than routing list, start, and save only `v1` registrations, so they cannot start a routed worker with the default profile or overwrite its list. Current managers read both labels and require the label to match the stored version. Clearing a worker's list writes `version: 1` and the `v1` label again.
 - An older manager's agent-signed thread deploy does not read the registration. Before you roll the manager back past routing, clear every worker's list.
@@ -107,11 +108,15 @@ The owner's store also holds a pool: up to 4 priority tiers of account IDs, high
 
 ### Automatic routing
 
-Routing is on by default for each owner (decision by Taylor, 2026-12-14). A worker without a custom list uses every ready account of its own provider once its owner has connected one. The owner takes no enable step. The manager computes the list at each launch from the owner's account store, so the list follows accounts as they become ready, are added, go on hold, or are revoked. No UI needs to be open and no background job runs.
+Routing is on by default for each owner (decision by Taylor, 2026-12-14). A worker without a custom list selects from its owner's ready accounts, of any provider, once its owner has connected one. The owner takes no enable step. The manager computes the list at each launch from the owner's account store, so the list follows accounts as they become ready, are added, go on hold, are revoked, or are exhausted. No UI needs to be open and no background job runs.
+
+The automatic list is one selector over the owner's pool ([Pool](#pool)). An owner without a pool has an implicit pool of one tier: every ready account in connection order. So new threads spread across all ready accounts, and an exhausted account is skipped until its mark ends. An owner who prefers some accounts sets a pool. The harness follows the selected account's provider: a Claude account runs `claude-agent-acp`, a Codex account `codex-acp`, and a Gemini account `agy`. A worker set to Claude Code can run on Codex, and the reverse. A worker's harness must be one of these three; any other harness keeps the developer profile (row 5).
+
+This replaced automatic routing over the worker's own provider only (2026-12-19). That change let a Codex worker of an owner who connected only Claude accounts keep the developer profile, and it never rerouted a worker whose developer profile workspace was out of credits.
 
 #### Settings
 
-- **Bound setting.** A worker that may route automatically stores its setting in its registration body: `"automatic": "auto"` or `"automatic": "default"` (follow the owner's default), as `version: 2` under the `v2` label. The manager binds a worker with `default` at its first automatic launch, and when the owner chooses `auto` or `default`. Older managers, including the deployed `446c61c5`, refuse unknown body fields and refuse any agent-signed deploy while a `v2` registration in the namespace is unreadable. So after a rollback they refuse a bound worker instead of launching it on the developer profile. They also cannot assign or clear its list, so an older clear can never leave a stale setting behind.
+- **Bound setting.** A worker that may route automatically stores its setting in its registration body: `"automatic": "auto"` or `"automatic": "default"` (follow the owner's default), with `"cross_provider": true`, as `version: 2` under the `v2` label. The manager binds a worker with `default` at its first automatic launch, and when the owner chooses `auto` or `default`. A binding that a manager with own-provider routing wrote has no `cross_provider`; the next automatic launch rewrites it with the marker before it pins. Older managers, including the deployed `446c61c5` and every manager with own-provider routing, refuse unknown body fields and refuse any agent-signed deploy while a `v2` registration in the namespace is unreadable. So after a rollback they refuse a bound worker instead of launching it on the developer profile. They also cannot assign or clear its list, so an older clear can never leave a stale setting behind.
 - **`off`.** The annotation `buzz.voltage.cloud/work-routing: off` on a `version: 1` registration. `off` means what an older manager's clear means: the developer profile. So older managers may read and keep it.
 - **No setting.** A worker never configured. It follows the owner's default, and only such a worker is checked for an older clear (row 10).
 - **Owner default.** The manager-only Secret `buzz-work-routing-<hash>` (label `buzz.voltage.cloud/work-routing-default: v1`) holds `auto` or `off`. Without it, the default is `auto`. It is a separate Secret, so no older manager rewrites or drops it.
@@ -131,15 +136,25 @@ The manager decides each launch in this order. The first match wins.
 | 6 | The worker may answer someone other than its owner: `respond_to` or `BUZZ_ACP_RESPOND_TO` is `allowlist`, `anyone`, or an unknown value, or the worker has an allowlist. | The developer profile |
 | 7 | Another relay spelling of the worker has the setting `off`. A registration's name binds its relay spelling, so a worker can have one per spelling. | The developer profile |
 | 8 | The worker's setting is not `auto`, and the owner's default is `off`. | The developer profile |
-| 9 | The worker's setting is not `auto`, and the owner never connected an account of the harness's provider: none is `ready`, `on_hold`, or `revoked`. A pending account never signed in. A revoked Codex row counts only after worker enrollment. | The developer profile |
+| 9 | The worker's setting is not `auto`, no account of any provider is `ready` or `on_hold`, and neither an account of the worker's own harness provider nor (for a worker already bound with `cross_provider`) an account of any provider is `revoked`. A pending account never signed in. A revoked Codex row counts only after worker enrollment. A revoked account of another provider leaves an unbound worker that never routed on the developer profile, as before cross-provider routing. | The developer profile |
 | 10 | The worker has no setting at all, and it has a thread pin without the `buzz.voltage.cloud/work-pin-source: auto` label. An older manager routed it with a custom list and then cleared the list. | The developer profile, flagged for review |
-| 11 | Otherwise | Every `ready` account of the provider, in connection order. The list is empty when no account is ready. While the operator switch is off, the launch is refused with `work_account_routing_disabled`. |
+| 11 | Otherwise | A selector over the owner's pool, or over one tier of every `ready` account in connection order, of any provider. The list is empty when no account is ready. While the operator switch is off, the launch is refused with `work_account_routing_disabled`. |
 
-An automatic list behaves like a custom list from there on: pins, busy runners, usage-limit marks, continuation, and the owner-only rule work the same way. A Gemini entry carries the worker's `BUZZ_ACP_MODEL`, because Gemini delivery replaces the harness's model setting with the entry's. A Claude worker keeps its own model. Codex uses the entry’s model override, then the worker’s saved model, then the provider default.
+An automatic list behaves like a custom list from there on: pins, busy runners, usage-limit marks, continuation, and the owner-only rule work the same way.
+
+Every routed launch picks its model the same way: the entry's or selector's model, then the worker's own model when the selected account's provider runs the worker's own harness, else the provider's default. A worker that moves to another provider's harness loses its model settings (`BUZZ_ACP_MODEL`, `ANTHROPIC_MODEL`, `BUZZ_AGENT_MODEL`) and its harness arguments, so a model name of one provider never reaches another. A Claude delivery from a Codex harness also drops the `CODEX_` and `OPENAI_` variables from the launch, policy, deploy, and manager environments, the same four the Codex delivery scrubs.
+
+| Worker harness | Selected account | Command | Model |
+| --- | --- | --- | --- |
+| `codex-acp` | Codex | `codex-acp` | Entry model, else the worker's |
+| `codex-acp` | Claude | `claude-agent-acp` | Entry model, else Claude's default |
+| `claude-agent-acp` | Codex | `codex-acp` | Entry model, else Codex's default |
+| `claude-agent-acp` | Claude | `claude-agent-acp` | Entry model, else the worker's |
+| any of the three | Gemini | `agy` | Entry model, else the worker's for `agy`, else Gemini's default |
 
 Once an owner has connected an account, billing never changes silently:
 
-- When the list is empty, a new thread fails with `work_accounts_auto_unavailable`. This happens when every connected account is on hold, when the owner revoked every account, or when a worker set to `auto` has no ready account. When every account is at its usage limit, it fails with `work_accounts_exhausted` and the earliest reset. None of these falls back to the developer profile or API billing.
+- When the list is empty, a new thread fails with `work_accounts_auto_unavailable`. This happens when every connected account is on hold, when the owner revoked every account and either one of them is of the worker's own harness provider or the worker is already bound for cross-provider routing, when the owner's pool holds no ready account, or when a worker set to `auto` has no ready account. When every account is at its usage limit, it fails with `work_accounts_exhausted` and the earliest reset. None of these falls back to the developer profile or API billing.
 - The operator kill switch refuses every bound worker, as it refuses custom lists. A worker that never routed keeps the developer profile.
 - An owner who never connected an account keeps the developer profile, as does a worker or default the owner set to `off`.
 
@@ -160,7 +175,8 @@ Other rules:
 
 | Refusal | What the owner does |
 | --- | --- |
-| `work_accounts_auto_unavailable` | Connect or reconnect an account of the provider in Ghost Kitchen Setup, or set the agent to **Developer profile**. |
+| `work_accounts_auto_unavailable` | Connect or reconnect an account in Ghost Kitchen Setup, add a ready account to the pool, or set the agent to **Developer profile**. |
+| `work_accounts_pool_unavailable` | Add a ready account that matches the selector to the pool, or change the agent's list. |
 | `work_account_revoked`, `work_account_on_hold` on a pinned thread | Reconnect the account, or start a new thread after setting the agent to **Developer profile**. |
 | `work_account_routing_disabled` | Ask the operator to turn routing back on, or set the agent to **Developer profile**. While the switch is off, the manager still allows `routing` and `set_mode` with `off`, so Setup can do this. |
 | A failed first deploy left a bound registration | The deploy's snapshot stays registered and listed. Deploy again to replace it, set the agent to **Developer profile**, or remove the agent. |
@@ -169,7 +185,7 @@ Other rules:
 
 These `workaccounts` actions are open to the owner key and the owner's enrolled hosted gateway. A manager without automatic routing refuses them as unknown actions.
 
-- `routing {relay}` returns the owner's `default` and `default_revision`, and one row for each worker on the relay: `setting` (`default`, `auto`, `off`, or `custom`), `uses` (`auto`, `custom`, or `developer`), the `accounts` the launch uses in order, `provider`, `reason` (a fixed code from the table above, or `no_ready_account`), `review`, and the registration `revision`. It is the preview of every agent; nothing changes.
+- `routing {relay}` returns the owner's `default` and `default_revision`, and one row for each worker on the relay: `setting` (`default`, `auto`, `off`, or `custom`), `uses` (`auto`, `custom`, or `developer`), the `accounts` the launch can use in pool order, `reason` (a fixed code from the table above, or `no_ready_account`), `review`, and the registration `revision`. An automatic row names no `provider`, because its launches select across providers; a manager with own-provider routing named the worker's provider there. It is the preview of every agent; nothing changes.
 - `set_default {revision, default}` sets the owner's default. The empty revision creates it.
 - `set_mode {agent, relay, revision, mode}` sets one worker to `auto`, `off`, or `default`, in one resourceVersion-checked write. Each value clears a custom list. `auto` and `default` bind the worker; `off` releases it. The write reads nothing but the registration, so a failed store read never blocks it. The reply carries the worker's row. If the write succeeded but the row cannot be read, the row has `uses: unknown` and `reason: preview_unavailable`.
 - While the operator switch is off, only `routing` and `set_mode` with `off` are allowed. Rows of routed or bound workers then carry `reason: routing_disabled`.
@@ -181,6 +197,9 @@ Each write names the revision it read. A stale revision fails with `work_account
 | Combination | Behavior |
 | --- | --- |
 | Older manager (`446c61c5` or earlier routing release), bound worker | The manager cannot read the `v2` body. A launch or `start` of the worker is refused, and while the registration is in the namespace, every agent-signed deploy there is refused (`work_account_store_failed`). It never launches the worker on the developer profile. |
+| Manager with own-provider automatic routing, worker bound with `cross_provider` | The same as the row above: the manager refuses the unknown field. Workers that this manager bound before the upgrade and that never launched since keep no marker; that manager reads them and routes them on their own provider again. |
+| Manager with own-provider automatic routing, thread pinned to another provider than the worker's harness | A pinned thread cannot start the saved command, so its launch fails with `work_account_provider_mismatch`. |
+| Older manager, custom list with a selector, `fallback: pool`, or an entry of another provider | Refused at launch (`work_account_selector_unsupported`, `work_accounts_exhausted`, or `work_account_provider_mismatch`). |
 | Older manager, worker set to `off` or never configured | The manager reads the `v1` body, ignores and keeps the annotation, and launches with the developer profile, as these workers do on the newer manager. |
 | Older manager, newer Setup | The manager refuses `routing`. Setup shows that this manager cannot route agents automatically. |
 | Newer manager, older Setup | The `list`, `read`, and `assign` replies keep their shape. A clear from an older Setup stores `off`. Older Setup does not show automatic routes. |
@@ -188,7 +207,7 @@ Each write names the revision it read. A stale revision fails with `work_account
 
 Managers older than work account routing (before `v2`) never read `v2` registrations. They refuse an owner `start` of a bound worker as unregistered, but an agent-signed deploy would launch it on the developer profile and overwrite the registration. No such manager serves a developer namespace on staging. Do not roll back past `446c61c5`.
 
-**Rollback.** A rollback to `446c61c5` changes no billing silently. Bound workers fail clearly, and agent-signed deploys in their namespaces fail until every bound worker is released. Before a rollback, either:
+**Rollback.** A rollback to `446c61c5`, or to a manager with own-provider automatic routing, changes no billing silently. Bound workers fail clearly, and agent-signed deploys in their namespaces fail until every bound worker is released. Before a rollback, either:
 
 1. Accept the refusals until the newer manager returns. Nothing needs to change, and roll-forward restores every worker.
 2. Or, for each worker that should keep working on the older manager, have its owner choose **Developer profile** (`set_mode off`). That releases the worker to a `v1` body, an intentional billing change. Run `buzz paseo work-accounts routing` per owner to find bound workers: every row whose `setting` is `auto` or `default`, and whose `uses` is not `custom`.
@@ -266,8 +285,8 @@ A later assistant update cannot change the worker token. A replacement worker to
 Revocation clears both credentials. A credential-free marker records the previous enrollment and prevents fallback after the last revocation.
 The manager checks token format. The provider checks token validity when the adapter starts.
 
-An eligible Codex worker uses ready accounts in connection order, or its custom list.
-The worker list response includes `compatible_providers` so Setup can filter choices by the saved launch command.
+An eligible worker selects from the owner's ready accounts ([Automatic routing](#automatic-routing)), or uses its custom list.
+The worker list response includes `compatible_providers` so Setup can filter choices by the saved launch command. A `codex-acp`, `claude-agent-acp`, or `agy` worker can use Codex, Claude, and Gemini accounts; any other command only Gemini.
 The manager checks the actual command before it creates a first pin. If an older client saved an incompatible order, correcting the order allows a retry in that thread.
 The manager uses the existing runner service account and model-free routed profile. It mounts no Claude volume.
 That role cannot read the developer profile or the account store.
@@ -421,7 +440,7 @@ Build in separate pull requests:
 
 1. This design, the account store, worker lists, manager resolution, and Ghost Kitchen Setup editors, behind the disabled `work_account_routing` flag.
 2. [Codex enrollment and delivery](#codex-subscription), the routed `profile.py` launch and the existing runner IAM permissions.
-3. Usage-aware selection, pool selectors and tiers, `fallback: pool`, `review_independence`, and usage-limit continuation.
+3. Usage-aware selection, pool selectors and tiers, `fallback: pool`, `review_independence`, and usage-limit continuation. Delivered: continuation, pool selectors and tiers, `fallback: pool`, and cross-provider automatic routing. Not yet: usage reports before selection, and `review_independence`.
 4. The hosted Claude Code runner, behind `claude_subscription_routing`. Codex reuses its routed profile and service account.
 
 Review routing defaults with the operator before enabling account selection.
@@ -439,7 +458,7 @@ A worker continues when one subscription reaches its usage limit. The manager se
 - After the last entry, `fallback: pool` selects from the whole pool in the same way. `fallback: none` refuses the launch.
 - For a delegated review, `review_independence` first removes the delegating author's provider from each entry and the fallback. With `soft`, if nothing is left with headroom, selection runs again without the restriction and posts one notice. With `strict`, it refuses the launch.
 - Permit more than one account for each provider. Permit a mix of Codex and Claude Code accounts.
-- Never add the developer's default model profile or API billing to a list, explicitly or automatically. An [automatic list](#automatic-routing) holds only the owner's own ready subscriptions of the worker's provider.
+- Never add the developer's default model profile or API billing to a list, explicitly or automatically. An [automatic list](#automatic-routing) holds only the owner's own ready subscriptions.
 
 ### Usage signal
 
@@ -485,7 +504,7 @@ Only quota moves selection to the next entry. A revoked, on-hold, or not enrolle
 | `limit` | Provider errors | Effect | Mark ends |
 | --- | --- | --- | --- |
 | `usage_limit` | Codex `usageLimitExceeded`. A Claude or Codex error with the text "You've hit your … limit". Claude subscription caps arrive as `rate_limit` with this text. | Selection moves to the next entry. | At the `resetsAt` of the window without headroom. If no reset time is known, when a fresh usage report shows headroom. |
-| `out_of_credits` | Codex "workspace is out of credits". Claude `billing_error`. | Selection moves to the next entry. | When a fresh usage report shows headroom and, for Codex, a credit balance above 0. |
+| `out_of_credits` | Codex "Your workspace is out of credits. Add credits to continue.", in `data.message` with or without `codexErrorInfo`, or after the `Internal error: ` prefix. Claude `billing_error`, and its spend-cap and extra-usage texts. | Selection moves to the next entry. | When a fresh usage report shows headroom and, for Codex, a credit balance above 0. Today: the 15-minute default mark. |
 | `account_on_hold` | Claude `account_on_hold` | No mark. The route fails like a revoked account until the owner reconnects it. Selection does not move. | Not applicable. |
 
 Other errors are transient, including a Claude `rate_limit` without the limit text and overloads. `buzz-acp` retries them in the same session. If a cap is retried this way, the usage check of the next selection skips the account.
@@ -528,10 +547,11 @@ Each phase adds tests for the rows it delivers. Phase 1 covers the rows that nee
 | 12 | Run mixed versions: an older manager with a routed registration, a newer manager with legacy workers, and older Ghost Kitchen Setup with a newer manager. | The older manager does not list, start, or save routed (`v2`-labelled) workers. Legacy `version: 1` workers launch unchanged. Older clients keep working. | 1 |
 | 13 | Stop a session with `limit: "account_on_hold"`. | The thread fails with the reason and does not continue. A new thread of the same worker fails the same way. | 3 |
 | 14 | Exhaust a Codex workspace's credits. Give a second workspace that buys no credits a balance of 0 and window headroom. | The first is skipped until a report shows credits. The second is selected. | 3 |
-| 15 | Assign a selector entry, a pool, and each `fallback` and `review_independence` value. Send an assign without `policy`. Assign a policy with an empty list, an unknown fallback, or a pool with a duplicate or revoked account. | Valid values are stored and read back. An assign without `policy` keeps the stored one. Invalid input is refused. A launch that reaches a selector fails with `work_account_selector_unsupported`. | 1 (schema), 3 (selection) |
+| 15 | Assign a selector entry, a pool, and each `fallback` and `review_independence` value. Send an assign without `policy`. Assign a policy with an empty list, an unknown fallback, or a pool with a duplicate or revoked account. | Valid values are stored and read back. An assign without `policy` keeps the stored one. Invalid input is refused. A launch that reaches a selector selects from the pool; one that matches no ready pool account fails with `work_accounts_pool_unavailable`. | 1 (schema), 3 (selection) |
 | 19 | Connect a ready Claude account. Start a new worker and an existing unrouted worker. Then put the account on hold, add a second account, revoke both, and set the owner's default and a worker's setting. | Both workers route with no enable step and pin with the automatic label. New threads follow each account change. All on hold, and all revoked, refuse with `work_accounts_auto_unavailable`. A thread pinned to a revoked account refuses with `work_account_revoked`. `off` and custom lists are kept. | Automatic |
 | 20 | Route a worker that answers anyone, a Codex worker with only assistant tokens, a pilot worker, a shared requester, a list cleared by an older manager, and another owner's accounts. | Each keeps the developer profile with its reason, the cleared list is flagged for review, and no worker uses another owner's account. | Automatic |
 | 21 | Route a worker, then roll the manager back to `446c61c5`, turn the kill switch on, and choose **Developer profile** for it. Also redeploy a live thread after choosing **Developer profile**. | The older manager refuses the bound worker. The kill switch refuses it until the owner chooses **Developer profile**, which Setup still allows. A live session keeps its route until it ends. No step switches billing silently. | Automatic |
-| 16 | Give a worker a pool of two tiers and `fallback: pool`. Exhaust the first tier. Delegate a review with `soft` and with `strict` when only the author's provider has headroom. | New threads spread within tier 1, then move to tier 2. `soft` runs on the same provider with one notice. `strict` refuses. | 3 |
+| 16 | Give a worker a pool of two tiers and `fallback: pool`. Exhaust the first tier. Delegate a review with `soft` and with `strict` when only the author's provider has headroom. | New threads spread within tier 1, then move to tier 2. `soft` runs on the same provider with one notice. `strict` refuses. | 3 (tiers and fallback); review independence later |
+| 22 | Give a Codex worker an owner with only a ready Claude account. Then mark the Codex account out of credits for a worker pooled on Codex first. | The worker runs `claude-agent-acp` on the Claude account without its Codex model, and its registration carries `cross_provider`. The out-of-credits thread continues on Claude, and the next thread skips the marked account. | Automatic |
 
 Check provider requirements before enrolling production credentials. [Codex workspace access tokens](https://learn.chatgpt.com/docs/enterprise/access-tokens) · [Claude Code authentication and credential use](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)

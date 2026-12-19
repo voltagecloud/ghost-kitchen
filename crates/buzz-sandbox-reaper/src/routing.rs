@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use buzz_backend_kubernetes::{lifecycle, provider::Target, wire};
-use buzz_session_control::work_accounts::{Entry, Route, Status};
+use buzz_session_control::work_accounts::{Entry, Fallback, Pool, Route, Selector, Status};
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::{
     api::{ListParams, PostParams},
@@ -214,8 +214,9 @@ pub(crate) enum Refusal {
     /// An agent-signed deploy names another relay spelling than the
     /// worker's routed registration.
     RelayMismatch,
-    /// The walk reached a pool selector, which phase 3 resolves.
-    SelectorPending,
+    /// The list selects from the owner's pool, and no ready pool account
+    /// matches it.
+    PoolUnavailable,
     /// A Claude subscription account serves only its owner's requests, and
     /// no other entry could serve this one.
     OwnerOnly,
@@ -225,7 +226,7 @@ pub(crate) enum Refusal {
     Busy,
     ContinuationChanged,
     /// The worker routes automatically, and none of the owner's connected
-    /// accounts of its provider is ready.
+    /// accounts is ready.
     AutoUnavailable,
     Store,
 }
@@ -243,7 +244,7 @@ impl Refusal {
         Self::Exhausted(None),
         Self::Undeliverable,
         Self::RelayMismatch,
-        Self::SelectorPending,
+        Self::PoolUnavailable,
         Self::OwnerOnly,
         Self::ClaudeDisabled,
         Self::Busy,
@@ -303,8 +304,8 @@ impl Refusal {
                 "This Sandbox manager cannot start this provider's work account yet."),
             Self::RelayMismatch => ("work_account_relay_mismatch",
                 "This worker uses work accounts on another relay address. Deploy it with its registered relay address."),
-            Self::SelectorPending => ("work_account_selector_unsupported",
-                "This worker's list selects from the work account pool, which this Sandbox manager cannot do yet. Name an account in Ghost Kitchen Setup."),
+            Self::PoolUnavailable => ("work_accounts_pool_unavailable",
+                "This worker selects from your work account pool, and no ready account in the pool matches. Add or reconnect an account, or change the pool, in Ghost Kitchen Setup."),
             Self::OwnerOnly => ("work_account_owner_only",
                 "This worker's subscription serves only its owner's own requests, and no other work account in its list can take this one."),
             Self::ClaudeDisabled => ("work_account_claude_disabled",
@@ -314,7 +315,7 @@ impl Refusal {
             Self::ContinuationChanged => ("work_account_continuation_changed",
                 "Work account routing changed while the thread was waiting. Mention the worker again to start it."),
             Self::AutoUnavailable => ("work_accounts_auto_unavailable",
-                "This worker uses your work accounts automatically, and none of them is ready for its provider. Connect or reconnect an account in Ghost Kitchen Setup, or set this worker to its developer profile there."),
+                "This worker uses your work accounts automatically, and none of them is ready. Connect or reconnect an account in Ghost Kitchen Setup, or set this worker to its developer profile there."),
             Self::Store => ("work_account_store_failed",
                 "Work account routing could not be read or updated; retry."),
         }
@@ -336,15 +337,137 @@ fn check(route: &Route, store: &Store) -> Result<(), Refusal> {
     }
 }
 
+/// What a selection reads besides the worker's list: the owner's pool for
+/// selector entries and `fallback: pool`, the providers this launch can run,
+/// and the thread's spread key.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Pooling<'a> {
+    /// The owner's tiers, highest priority first. An automatic list passes
+    /// the pool it computed ([`crate::auto_routing::auto_pool`]).
+    pub(crate) pool: &'a Pool,
+    /// What follows an exhausted list.
+    pub(crate) fallback: Fallback,
+    /// Providers this launch can start ([`compatible_providers`]). A pool
+    /// account of any other provider is skipped.
+    pub(crate) compatible: &'a [&'a str],
+    /// Spreads new threads across the free accounts of a tier: the same
+    /// thread always gets the same account of the same free set.
+    pub(crate) spread: u64,
+}
+
+/// The spread key of a thread ([`Pooling::spread`]).
+pub(crate) fn spread(channel: &str, root: &str) -> u64 {
+    let hash = Sha256::digest(format!("work-spread\n{channel}\n{root}").as_bytes());
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&hash[..8]);
+    u64::from_be_bytes(bytes)
+}
+
+/// What a walk has seen so far, for its refusal when nothing is selected.
+#[derive(Debug, Default)]
+struct Walk {
+    earliest: Option<u64>,
+    /// An entry or pool account that the requester may not use.
+    skipped: bool,
+    /// An entry or pool account that the requester may use.
+    considered: bool,
+    busy: bool,
+}
+
+impl Walk {
+    fn exhausted(&mut self, reset: Option<u64>) {
+        self.earliest = match (self.earliest, reset) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+
+    /// Nothing was selected. Every considered account was exhausted or
+    /// busy; with none considered, no ready pool account matched.
+    fn refusal(self) -> Refusal {
+        if self.skipped && !self.considered {
+            Refusal::OwnerOnly
+        } else if self.busy {
+            Refusal::Busy
+        } else if self.considered {
+            Refusal::Exhausted(self.earliest)
+        } else {
+            Refusal::PoolUnavailable
+        }
+    }
+}
+
+/// Select from the owner's pool for `selector`: the first tier with a ready,
+/// matching account that is neither exhausted nor busy, and within it the
+/// free account the thread's spread key picks. Revoked, on-hold, and
+/// not-enrolled pool accounts are skipped: a pool is a preference, not a
+/// list of named accounts. A tier is passed when none of its matching
+/// accounts has capacity: each is exhausted, or a busy Claude runner, as a
+/// busy list entry is passed. The walk records a busy runner, so selection
+/// refuses with the retryable `Busy` only when no later tier, entry, or
+/// fallback has a free account.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "select's inputs, shared by every entry of one walk"
+)]
+fn from_pool(
+    selector: &Selector,
+    store: &Store,
+    pooling: &Pooling<'_>,
+    requester: Requester,
+    credential_isolation: bool,
+    exhausted: &impl Fn(&str) -> Option<Option<u64>>,
+    busy: &impl Fn(&Route) -> bool,
+    walk: &mut Walk,
+) -> Option<Route> {
+    for tier in &pooling.pool.tiers {
+        let mut free = Vec::new();
+        for id in tier {
+            let Some(account) = store.get(id) else {
+                continue;
+            };
+            if account.status != Status::Ready
+                || selector
+                    .provider
+                    .as_deref()
+                    .is_some_and(|provider| provider != account.provider)
+                || !pooling.compatible.contains(&account.provider.as_str())
+            {
+                continue;
+            }
+            if !serves(requester, &account.provider, credential_isolation) {
+                walk.skipped = true;
+                continue;
+            }
+            walk.considered = true;
+            let route = Route {
+                provider: account.provider.clone(),
+                account: account.id.clone(),
+                model: selector.model.clone(),
+            };
+            match exhausted(&route.account) {
+                Some(reset) => walk.exhausted(reset),
+                None if busy(&route) => walk.busy = true,
+                None => free.push(route),
+            }
+        }
+        if !free.is_empty() {
+            let len = u64::try_from(free.len()).unwrap_or(u64::MAX);
+            let index = usize::try_from(pooling.spread % len).unwrap_or_default();
+            return Some(free.swap_remove(index));
+        }
+    }
+    None
+}
+
 /// Select the first entry with quota. `exhausted` returns `Some(reset)` for
 /// an account marked exhausted; `busy` is true for a Claude account whose
 /// runner serves another thread. Only quota and a busy runner move selection
-/// on: any other failing entry fails the launch, so a revoked first entry
-/// never falls through to the second. A pool selector, and the `pool`
-/// fallback after an exhausted list, are phase 3: a selector the walk
-/// reaches refuses the launch, and an exhausted list refuses whatever its
-/// fallback. When a busy entry was skipped and no other entry is left, the
-/// launch is the retryable `Busy`.
+/// on: any other failing account entry fails the launch, so a revoked first
+/// entry never falls through to the second. A selector entry selects from
+/// the owner's pool ([`from_pool`]). After the last entry, `fallback: pool`
+/// selects from the whole pool the same way. When a busy entry was skipped
+/// and no other entry is left, the launch is the retryable `Busy`.
 ///
 /// A shared requester skips every entry [`serves`] refuses: Gemini always,
 /// Claude and Codex unless `credential_isolation`. If no other entry is
@@ -352,43 +475,60 @@ fn check(route: &Route, store: &Store) -> Result<(), Refusal> {
 pub(crate) fn select(
     routes: &[Entry],
     store: &Store,
+    pooling: &Pooling<'_>,
     requester: Requester,
     credential_isolation: bool,
     exhausted: impl Fn(&str) -> Option<Option<u64>>,
     busy: impl Fn(&Route) -> bool,
 ) -> Result<Route, (Refusal, Option<usize>)> {
-    let mut earliest: Option<u64> = None;
-    let mut skipped = false;
-    let mut considered = false;
-    let mut any_busy = false;
+    let mut walk = Walk::default();
     for (index, entry) in routes.iter().enumerate() {
-        let route = entry
-            .account()
-            .ok_or((Refusal::SelectorPending, Some(index + 1)))?;
-        if !serves(requester, &route.provider, credential_isolation) {
-            skipped = true;
-            continue;
-        }
-        considered = true;
-        check(route, store).map_err(|refusal| (refusal, Some(index + 1)))?;
-        match exhausted(&route.account) {
-            Some(reset) => {
-                earliest = match (earliest, reset) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
+        let route = match entry {
+            Entry::Account(route) => route,
+            Entry::Select(entry) => {
+                let selected = from_pool(
+                    &entry.select,
+                    store,
+                    pooling,
+                    requester,
+                    credential_isolation,
+                    &exhausted,
+                    &busy,
+                    &mut walk,
+                );
+                match selected {
+                    Some(route) => return Ok(route),
+                    None => continue,
                 }
             }
-            None if busy(route) => any_busy = true,
+        };
+        if !serves(requester, &route.provider, credential_isolation) {
+            walk.skipped = true;
+            continue;
+        }
+        walk.considered = true;
+        check(route, store).map_err(|refusal| (refusal, Some(index + 1)))?;
+        match exhausted(&route.account) {
+            Some(reset) => walk.exhausted(reset),
+            None if busy(route) => walk.busy = true,
             None => return Ok(route.clone()),
         }
     }
-    if skipped && !considered {
-        return Err((Refusal::OwnerOnly, None));
+    if pooling.fallback == Fallback::Pool {
+        if let Some(route) = from_pool(
+            &Selector::default(),
+            store,
+            pooling,
+            requester,
+            credential_isolation,
+            &exhausted,
+            &busy,
+            &mut walk,
+        ) {
+            return Ok(route);
+        }
     }
-    if any_busy {
-        return Err((Refusal::Busy, None));
-    }
-    Err((Refusal::Exhausted(earliest), None))
+    Err((walk.refusal(), None))
 }
 
 /// A thread's pinned account. Deliberately holds no credential.
@@ -516,7 +656,7 @@ pub(crate) async fn resolve_binding(
     if saved.routes.is_empty() && thread.is_none() && saved.mode != Some(Setting::Auto) {
         return Ok(None);
     }
-    let (routes, loaded) = if saved.routes.is_empty() {
+    let (routes, loaded, auto_pool) = if saved.routes.is_empty() {
         let effective = crate::auto_routing::effective(client, namespace, policy, saved).await?;
         let unrouted = |store, live_only| {
             unrouted(
@@ -524,14 +664,18 @@ pub(crate) async fn resolve_binding(
             )
         };
         match effective {
-            Effective::Auto { routes, store } => (routes, Some(store)),
+            Effective::Auto {
+                routes,
+                pool,
+                store,
+            } => (routes, Some(store), Some(pool)),
             _ if expected.is_some() => return Err(Refusal::ContinuationChanged.reply(None)),
             Effective::Disconnected(store) => return unrouted(Some(store), false).await,
             Effective::Off => return unrouted(None, true).await,
             Effective::Developer => return Ok(None),
         }
     } else {
-        (saved.routes.clone(), None)
+        (saved.routes.clone(), None, None)
     };
     let auto = loaded.is_some();
     if !policy.enabled {
@@ -548,6 +692,20 @@ pub(crate) async fn resolve_binding(
         None => Store::load(client.clone(), namespace, saved.owner)
             .await
             .map_err(|_| Refusal::Store.reply(None))?,
+    };
+    // A custom list selects from the owner's pool and follows its own
+    // fallback; an automatic list is one selector over the pool computed for
+    // it, with nothing after it.
+    let pool = auto_pool.unwrap_or_else(|| store.pool.clone());
+    let pooling = Pooling {
+        pool: &pool,
+        fallback: if auto {
+            Fallback::None
+        } else {
+            saved.policy.fallback
+        },
+        compatible: compatible_providers(saved),
+        spread: spread(channel, root),
     };
     let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
     let name = pin_name(saved.owner, saved.agent, &saved.relay, channel, root);
@@ -618,10 +776,11 @@ pub(crate) async fn resolve_binding(
             return pinned(pin, &store, requester, policy.credential_isolation);
         }
         check(&pin.route(), &store).map_err(|refusal| refusal.reply(None))?;
-        let busy = busy_accounts(client, namespace, policy, &store, &routes, own).await?;
+        let busy = busy_accounts(client, namespace, policy, &store, &routes, &pooling, own).await?;
         let route = select(
             &routes,
             &store,
+            &pooling,
             requester,
             policy.credential_isolation,
             exhausted,
@@ -652,10 +811,11 @@ pub(crate) async fn resolve_binding(
         // (`auto_routing::fence`).
         *bound = crate::auto_routing::fence(client, namespace, saved).await?;
     }
-    let busy = busy_accounts(client, namespace, policy, &store, &routes, own).await?;
+    let busy = busy_accounts(client, namespace, policy, &store, &routes, &pooling, own).await?;
     let route = select(
         &routes,
         &store,
+        &pooling,
         requester,
         policy.credential_isolation,
         exhausted,
@@ -1024,36 +1184,60 @@ const RUNNER_STRIPPED: &[&str] = &[
     buzz_backend_kubernetes::CLAUDE_RUNNER,
 ];
 
-/// The saved command can run Claude directly or switch from Gemini.
-fn claude_command(command: Option<&str>) -> Result<bool, Value> {
+/// The subscription provider whose harness a launch command runs, if any.
+/// A routed launch of any of these harnesses can run on an account of any of
+/// these providers: delivery replaces the harness with the account's own
+/// ([`Delivery::apply`]), so a worker is never bound to one subscription.
+pub(crate) fn harness_provider(command: Option<&str>) -> Option<&'static str> {
     match command.and_then(|cmd| cmd.rsplit('/').next()) {
-        Some("claude-agent-acp") => Ok(false),
-        Some("agy") => Ok(true),
-        _ => Err(Refusal::ProviderMismatch.reply(None)),
+        Some("claude-agent-acp") => Some(CLAUDE),
+        Some("codex-acp" | "codex") => Some(CODEX),
+        Some("agy") => Some(GEMINI),
+        _ => None,
     }
 }
 
-fn codex_command(command: Option<&str>) -> Result<(), Value> {
-    match command.and_then(|cmd| cmd.rsplit('/').next()) {
-        Some("codex-acp" | "codex") => Ok(()),
-        _ => Err(Refusal::ProviderMismatch.reply(None)),
-    }
+/// The harness provider of a command that a Claude or Codex delivery can
+/// replace, or the provider-mismatch refusal.
+fn switchable(command: Option<&str>) -> Result<&'static str, Value> {
+    harness_provider(command).ok_or_else(|| Refusal::ProviderMismatch.reply(None))
 }
 
 /// Which account types this launch can use, independent of enrollment or quota.
 /// The order editor and first pin must agree with the checks in [`deliver`].
+/// The worker's own provider comes first.
 pub(crate) fn compatible_providers(saved: &Registration) -> &'static [&'static str] {
     let launch = &saved.payload["launch"];
-    let command = launch["command"].as_str();
-    if codex_command(command).is_ok() {
-        &[CODEX, GEMINI]
-    } else if claude_command(command).is_ok() {
-        &[CLAUDE, GEMINI]
-    } else if launch.is_object() {
-        &[GEMINI]
-    } else {
-        &[]
+    match harness_provider(launch["command"].as_str()) {
+        Some(CODEX) => &[CODEX, CLAUDE, GEMINI],
+        Some(CLAUDE) => &[CLAUDE, CODEX, GEMINI],
+        Some(_) => &[GEMINI, CLAUDE, CODEX],
+        None if launch.is_object() => &[GEMINI],
+        None => &[],
     }
+}
+
+/// Environment variables that set a harness's model. A model saved for one
+/// provider never reaches another provider's harness.
+const MODEL_KEYS: &[&str] = &["BUZZ_ACP_MODEL", "ANTHROPIC_MODEL", "BUZZ_AGENT_MODEL"];
+
+/// The model a routed launch runs: the entry's model, then the worker's own
+/// model when the account's provider runs the worker's own harness, else
+/// the provider's default. Returns the model to set, if it is the entry's;
+/// every other model setting is then removed from `maps`. A worker moved to
+/// another provider's harness loses its model settings, so a model name of
+/// one provider never reaches another.
+fn route_model(
+    entry: Option<&String>,
+    own_harness: bool,
+    maps: &mut [&mut BTreeMap<String, String>],
+) -> Option<String> {
+    if entry.is_some() || !own_harness {
+        for map in maps.iter_mut() {
+            map.retain(|name, _| !MODEL_KEYS.iter().any(|key| name.eq_ignore_ascii_case(key)));
+        }
+    }
+    entry.cloned()
 }
 
 // Reconstruct the provider and its owner-only policy at the managed boundary.
@@ -1138,24 +1322,24 @@ impl Delivery {
                 .launch
                 .as_mut()
                 .ok_or_else(|| Refusal::ProviderMismatch.reply(None))?;
-            codex_command(launch.command.as_deref())?;
+            let harness = switchable(launch.command.as_deref())?;
             launch.command = Some("codex-acp".into());
             launch.args.clear();
             deploy.agent.respond_to = Some("owner-only".into());
             deploy.agent.respond_to_allowlist = None;
-            for map in [
+            let mut maps = [
                 &mut launch.env,
                 &mut launch.policy_env,
                 &mut deploy.agent.env_vars,
                 &mut *env,
-            ] {
+            ];
+            for map in maps.iter_mut() {
                 strip_codex_overrides(map);
-                if admission.route.model.is_some() {
-                    map.remove("BUZZ_ACP_MODEL");
-                }
             }
-            if let Some(model) = &admission.route.model {
-                env.insert("BUZZ_ACP_MODEL".into(), model.clone());
+            if let Some(model) =
+                route_model(admission.route.model.as_ref(), harness == CODEX, &mut maps)
+            {
+                env.insert("BUZZ_ACP_MODEL".into(), model);
             }
             defaults.insert("service_account".into(), service_account.clone().into());
             defaults.insert("codex_account".into(), key.clone().into());
@@ -1183,6 +1367,7 @@ impl Delivery {
                 .launch
                 .as_mut()
                 .ok_or_else(|| Refusal::Undeliverable.reply(None))?;
+            let harness = harness_provider(launch.command.as_deref());
             launch.command = Some("/usr/local/bin/agy".into());
             launch.args = vec!["acp".into(), "--disable-telemetry".into()];
             deploy.agent.respond_to = Some("owner-only".into());
@@ -1195,7 +1380,6 @@ impl Delivery {
                         && !matches!(
                             name.as_str(),
                             "BUZZ_ACP_SHARING_MANAGER"
-                                | "BUZZ_ACP_MODEL"
                                 | "BUZZ_ACP_AGENT_ARGS"
                                 | "BUZZ_ACP_AGENT_COMMAND"
                                 | "DBUS_SESSION_BUS_ADDRESS"
@@ -1206,8 +1390,16 @@ impl Delivery {
             strip(&mut launch.policy_env);
             strip(&mut deploy.agent.env_vars);
             env.remove("BUZZ_ACP_SHARING_MANAGER");
-            if let Some(model) = model {
-                env.insert("BUZZ_ACP_MODEL".into(), model.clone());
+            // Gemini delivery always replaces the command, so only a model
+            // saved for agy itself stays without an entry model.
+            let mut maps = [
+                &mut launch.env,
+                &mut launch.policy_env,
+                &mut deploy.agent.env_vars,
+                &mut *env,
+            ];
+            if let Some(model) = route_model(model.as_ref(), harness == Some(GEMINI), &mut maps) {
+                env.insert("BUZZ_ACP_MODEL".into(), model);
             }
             env.insert(
                 buzz_backend_kubernetes::GEMINI_LAUNCH_LOGIN.into(),
@@ -1229,7 +1421,7 @@ impl Delivery {
             profile,
             isolated,
             token,
-            ..
+            admission,
         } = self
         else {
             unreachable!("Gemini delivery handled above");
@@ -1239,11 +1431,31 @@ impl Delivery {
             .launch
             .as_mut()
             .ok_or_else(|| Refusal::ProviderMismatch.reply(None))?;
-        if claude_command(launch.command.as_deref())? {
+        let harness = switchable(launch.command.as_deref())?;
+        if harness != CLAUDE {
             launch.command = Some("claude-agent-acp".into());
             launch.args.clear();
-            launch.env.remove("BUZZ_ACP_MODEL");
-            launch.policy_env.remove("BUZZ_ACP_MODEL");
+        }
+        let mut maps = [
+            &mut launch.env,
+            &mut launch.policy_env,
+            &mut deploy.agent.env_vars,
+            &mut *env,
+        ];
+        if harness == CODEX {
+            // The Codex harness's own settings stay off a Claude runner, at
+            // every tier the Codex delivery scrubs.
+            for map in maps.iter_mut() {
+                map.retain(|name, _| {
+                    let name = name.to_ascii_uppercase();
+                    !name.starts_with("CODEX_") && !name.starts_with("OPENAI_")
+                });
+            }
+        }
+        if let Some(model) =
+            route_model(admission.route.model.as_ref(), harness == CLAUDE, &mut maps)
+        {
+            env.insert("BUZZ_ACP_MODEL".into(), model);
         }
         let strip = |map: &mut BTreeMap<String, String>| {
             map.retain(|name, _| {
@@ -1487,29 +1699,42 @@ pub(crate) async fn runner_busy(
         .any(|pod| held_key(pod, own).as_deref() == Some(key)))
 }
 
-/// The legacy PVC-backed Claude accounts of `routes` whose runner serves
-/// another thread, by account ID. Token-shared Claude accounts (`claude_token`
-/// present) never mount a 1-pod PVC and are never busy. Lists Pods only when
-/// the list has a legacy PVC Claude entry and the Claude route is on.
+/// The legacy PVC-backed Claude accounts that a selection of `routes` can
+/// reach and whose runner serves another thread, by account ID: its account
+/// entries, and the pool's accounts when it has a selector or falls back to
+/// the pool. Token-shared Claude accounts (`claude_token` present) never
+/// mount a 1-pod PVC and are never busy. Lists Pods only when one of them is
+/// a legacy PVC Claude account and the Claude route is on.
 async fn busy_accounts(
     client: &kube::Client,
     namespace: &str,
     policy: &Policy,
     store: &Store,
     routes: &[Entry],
+    pooling: &Pooling<'_>,
     own: (PublicKey, &str, &str),
 ) -> Result<std::collections::BTreeSet<String>, Value> {
+    let pooled =
+        pooling.fallback == Fallback::Pool || routes.iter().any(|entry| entry.account().is_none());
     let claude: Vec<(&str, &str)> = routes
         .iter()
         .filter_map(Entry::account)
-        .filter(|route| route.provider == CLAUDE)
-        .filter(|route| {
-            store
-                .get(&route.account)
-                .and_then(|a| a.claude_token())
-                .is_none()
+        .map(|route| route.account.as_str())
+        .chain(
+            pooling
+                .pool
+                .tiers
+                .iter()
+                .flatten()
+                .filter(|_| pooled)
+                .map(String::as_str),
+        )
+        .filter(|id| {
+            store.get(id).is_some_and(|account| {
+                account.provider == CLAUDE && account.claude_token().is_none()
+            })
         })
-        .filter_map(|route| Some((route.account.as_str(), claude_key(&route.account)?)))
+        .filter_map(|id| Some((id, claude_key(id)?)))
         .collect();
     if claude.is_empty() || policy.claude.is_none() {
         return Ok(Default::default());
@@ -1565,7 +1790,7 @@ pub(crate) async fn deliver(
         });
     }
     if pinned.route.provider == CODEX {
-        codex_command(saved.payload["launch"]["command"].as_str())?;
+        switchable(saved.payload["launch"]["command"].as_str())?;
         let store = Store::load(client.clone(), namespace, saved.owner).await?;
         check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
         let token = store
@@ -1609,7 +1834,7 @@ pub(crate) async fn deliver(
         .profiles
         .get(&saved.owner)
         .ok_or_else(|| Refusal::ClaudeDisabled.reply(None))?;
-    claude_command(saved.payload["launch"]["command"].as_str())?;
+    switchable(saved.payload["launch"]["command"].as_str())?;
     let store = Store::load(client.clone(), namespace, saved.owner).await?;
     check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
     let key = claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
@@ -1921,6 +2146,7 @@ pub(crate) async fn plan_provider_deploy(
                 routes: Vec::new(),
                 policy: Default::default(),
                 automatic: bound,
+                cross_provider: bound.is_some(),
                 mode,
             };
             let delivery = route_launch(

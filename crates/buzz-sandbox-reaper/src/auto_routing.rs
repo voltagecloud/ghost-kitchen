@@ -1,11 +1,14 @@
 //! Automatic work account routing (`docs/work-account-routing.md`
 //! §Automatic routing).
 //!
-//! A worker without a custom list uses every ready account of its own
-//! provider once its owner has connected one. The list is computed at each
-//! launch from the owner's store, so it follows accounts as they become
-//! ready, are added, put on hold, or revoked, with no UI open and no stored
-//! copy to go stale. A custom list always wins.
+//! A worker without a custom list selects from its owner's ready accounts,
+//! of any provider, once its owner has connected one: the owner's pool, or
+//! without one a single tier of every ready account. The worker's harness
+//! follows the selected account's provider ([`crate::routing::Delivery`]),
+//! so a worker is never bound to one subscription. The pool is computed at
+//! each launch from the owner's store, so it follows accounts as they become
+//! ready, are added, put on hold, revoked, or exhausted, with no UI open and
+//! no stored copy to go stale. A custom list always wins.
 //!
 //! A worker that may route automatically is bound: its `auto` or `default`
 //! setting is a `v2` body field, which older managers refuse, so they never
@@ -15,7 +18,7 @@
 //! no older manager rewrites or drops it.
 use std::collections::{BTreeMap, BTreeSet};
 
-use buzz_session_control::work_accounts::{is_model, Entry, Route, Status};
+use buzz_session_control::work_accounts::{Entry, Pool, PoolEntry, Status};
 use k8s_openapi::api::core::v1::Secret;
 use kube::{
     api::{ListParams, PostParams},
@@ -48,7 +51,7 @@ const AUTO_PROVIDERS: &[&str] = &[CLAUDE, CODEX, GEMINI];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Mode {
-    /// Use every ready account of the worker's provider.
+    /// Select from the owner's ready accounts.
     Auto,
     /// Keep the developer profile.
     Off,
@@ -134,7 +137,7 @@ pub(crate) enum Why {
     NoHarness,
     /// The worker's provider has no hosted delivery on this manager yet.
     Unsupported,
-    /// The owner has connected no account for the worker's provider.
+    /// The owner has connected no account.
     NoAccounts,
 }
 
@@ -161,12 +164,10 @@ pub(crate) enum Plan {
     Custom,
     /// The developer profile, as before routing.
     Developer(Why),
-    /// Every ready account of `provider`, in connection order. Empty when
-    /// every connected account is on hold: the launch then fails.
-    Auto {
-        provider: &'static str,
-        routes: Vec<Entry>,
-    },
+    /// The owner's ready accounts that the worker's harness can switch to,
+    /// by pool tier ([`auto_pool`]). Empty when no connected account is
+    /// ready: the launch then fails.
+    Auto { pool: Pool },
 }
 
 /// A launch variable as the worker's harness sees it.
@@ -179,15 +180,8 @@ fn setting<'a>(saved: &'a Registration, name: &str) -> Option<&'a str> {
 
 /// The subscription provider of the worker's harness, or why it has none.
 fn harness(saved: &Registration) -> Result<&'static str, Why> {
-    match saved.payload["launch"]["command"]
-        .as_str()
-        .and_then(|command| command.rsplit('/').next())
-    {
-        Some("claude-agent-acp") => Ok(CLAUDE),
-        Some("agy") => Ok(GEMINI),
-        Some("codex-acp" | "codex") => Ok(CODEX),
-        _ => Err(Why::NoHarness),
-    }
+    crate::routing::harness_provider(saved.payload["launch"]["command"].as_str())
+        .ok_or(Why::NoHarness)
 }
 
 /// Whether the worker may answer someone other than its owner. Any value
@@ -232,46 +226,72 @@ fn candidate(saved: &Registration, policy: &Policy) -> Result<&'static str, Plan
     Ok(provider)
 }
 
-/// Whether the owner revoked an account of `provider`: the owner connected
-/// one once, so automatic routing was configured.
-fn revoked(store: &Store, provider: &str) -> bool {
+/// Whether the owner revoked an account that closes automatic routing for
+/// this worker: any provider in [`AUTO_PROVIDERS`] when the worker is
+/// already bound for cross-provider routing (`cross_provider`), or
+/// otherwise only `provider`, the worker's own harness provider. A revoked
+/// account of another provider leaves an unbound worker that never routed
+/// on its developer profile. A Codex account counts only after worker
+/// enrollment.
+fn revoked(store: &Store, provider: &str, cross_provider: bool) -> bool {
     store.accounts.iter().any(|account| {
-        account.provider == provider
+        let matches_provider = if cross_provider {
+            AUTO_PROVIDERS.contains(&account.provider.as_str())
+        } else {
+            account.provider == provider
+        };
+        matches_provider
             && account.status == Status::Revoked
-            && (provider != CODEX || account.codex_worker.is_some())
+            && (account.provider != CODEX || account.codex_worker.is_some())
     })
 }
 
-/// Whether the owner has connected an account of `provider`: one that is
-/// ready or on hold. A pending account has never signed in; a revoked one
-/// was disconnected.
-fn connected(store: &Store, provider: &str) -> bool {
+/// Whether the owner has connected an account of a provider hosted workers
+/// can use: one that is ready or on hold. A pending account has never
+/// signed in; a revoked one was disconnected.
+fn connected(store: &Store) -> bool {
     store.accounts.iter().any(|account| {
-        account.provider == provider && matches!(account.status, Status::Ready | Status::OnHold)
+        AUTO_PROVIDERS.contains(&account.provider.as_str())
+            && matches!(account.status, Status::Ready | Status::OnHold)
     })
 }
 
-/// Every ready account of `provider`, in connection order. A Gemini entry
-/// carries the worker's model, because Gemini delivery replaces the
-/// harness's model setting with the entry's; a Claude worker keeps its own.
-fn routes(store: &Store, provider: &str, saved: &Registration) -> Vec<Entry> {
-    let model = (provider == GEMINI)
-        .then(|| setting(saved, "BUZZ_ACP_MODEL"))
-        .flatten()
-        .filter(|model| is_model(model))
-        .map(str::to_owned);
-    store
-        .accounts
-        .iter()
-        .filter(|account| account.provider == provider && account.status == Status::Ready)
-        .map(|account| {
-            Entry::from(Route {
-                provider: provider.into(),
-                account: account.id.clone(),
-                model: model.clone(),
-            })
+/// The pool an automatic list selects from: the owner's pool tiers, or
+/// without a pool one tier of every account in connection order, keeping
+/// only ready accounts whose provider `compatible` names. Empty tiers are
+/// dropped. Selection still skips exhausted and busy accounts at launch.
+pub(crate) fn auto_pool(store: &Store, compatible: &[&str]) -> Pool {
+    let usable = |id: &String| {
+        store.get(id).is_some_and(|account| {
+            account.status == Status::Ready && compatible.contains(&account.provider.as_str())
         })
-        .collect()
+    };
+    let tiers: Vec<Vec<String>> = if store.pool.is_empty() {
+        vec![store
+            .accounts
+            .iter()
+            .map(|account| account.id.clone())
+            .collect()]
+    } else {
+        store.pool.tiers.clone()
+    };
+    Pool {
+        tiers: tiers
+            .into_iter()
+            .map(|tier| tier.into_iter().filter(usable).collect::<Vec<_>>())
+            .filter(|tier| !tier.is_empty())
+            .collect(),
+    }
+}
+
+/// The one entry of an automatic list: a selector over its pool, or none
+/// when the pool is empty.
+pub(crate) fn auto_routes(pool: &Pool) -> Vec<Entry> {
+    if pool.is_empty() {
+        Vec::new()
+    } else {
+        vec![Entry::Select(PoolEntry::default())]
+    }
 }
 
 /// The owner's default and the workers set to `off`, each read once per
@@ -364,16 +384,15 @@ pub(crate) async fn plan(
         return Ok(Plan::Developer(why));
     }
     let explicit = saved.mode == Some(Setting::Auto);
-    if !connected(store, provider) {
-        // Only an owner who never connected an account of the provider
-        // keeps the developer profile. An explicit `auto`, and every worker
-        // of an owner who revoked every account (including each worker that
-        // routed), fail until an account is ready: their billing never
-        // changes silently.
-        if explicit || revoked(store, provider) {
+    if !connected(store) {
+        // Only an owner who never connected an account keeps the developer
+        // profile. An explicit `auto`, a worker already bound for
+        // cross-provider routing after any account is revoked, and an
+        // unbound worker whose own harness provider was revoked fail until
+        // an account is ready: their billing never changes silently.
+        if explicit || revoked(store, provider, saved.cross_provider) {
             return Ok(Plan::Auto {
-                provider,
-                routes: Vec::new(),
+                pool: Pool::default(),
             });
         }
         return Ok(Plan::Developer(Why::NoAccounts));
@@ -382,8 +401,7 @@ pub(crate) async fn plan(
         return Ok(Plan::Developer(Why::Cleared));
     }
     Ok(Plan::Auto {
-        provider,
-        routes: routes(store, provider, saved),
+        pool: auto_pool(store, crate::routing::compatible_providers(saved)),
     })
 }
 
@@ -407,9 +425,14 @@ async fn off(
 
 /// How a launch of a worker without a custom list routes.
 pub(crate) enum Effective {
-    /// The automatic list, with the store it was read from.
-    Auto { routes: Vec<Entry>, store: Store },
-    /// The owner never connected an account of the worker's provider. A
+    /// The automatic list, the pool it selects from, and the store both
+    /// were read from.
+    Auto {
+        routes: Vec<Entry>,
+        pool: Pool,
+        store: Store,
+    },
+    /// The owner never connected an account. A
     /// new thread keeps the developer profile; a thread with an automatic
     /// pin still fails on it ([`crate::routing::resolve`]).
     Disconnected(Store),
@@ -449,7 +472,11 @@ pub(crate) async fn effective(
         .map_err(|_| Refusal::Store.reply(None))?;
     Ok(
         match plan(client, namespace, policy, saved, &store, &mut defaults).await? {
-            Plan::Auto { routes, .. } => Effective::Auto { routes, store },
+            Plan::Auto { pool } => Effective::Auto {
+                routes: auto_routes(&pool),
+                pool,
+                store,
+            },
             Plan::Developer(Why::NoAccounts) => Effective::Disconnected(store),
             Plan::Developer(Why::WorkerOff | Why::OwnerOff) => Effective::Off,
             Plan::Custom | Plan::Developer(_) => Effective::Developer,
@@ -458,7 +485,8 @@ pub(crate) async fn effective(
 }
 
 /// Bind `planned`, a worker about to route automatically: store `default`
-/// in its registration body unless it already has a setting. From then on
+/// in its registration body unless it already has a setting, with the
+/// cross-provider marker ([`Registration::cross_provider`]). From then on
 /// an older manager refuses the worker instead of launching it on the
 /// developer profile, and the kill switch or a revoked last account refuses
 /// it too. A worker without a registration (a first agent-signed deploy) is
@@ -498,15 +526,22 @@ pub(crate) async fn fence(
         if !saved.routes.is_empty() {
             return Err(store_failed());
         }
-        match (planned.mode, saved.mode) {
+        let setting = match (planned.mode, saved.mode) {
             (_, Some(Setting::Off)) => return Err(store_failed()),
-            (planned, Some(stored)) if planned == Some(stored) => return Ok(None),
+            (planned, Some(stored)) if planned == Some(stored) => stored,
             // A concurrent launch bound it first.
-            (None, Some(Setting::Default)) => return Ok(None),
-            (None, None) => {}
+            (None, Some(Setting::Default)) => Setting::Default,
+            (None, None) => Setting::Default,
             _ => return Err(store_failed()),
+        };
+        // A binding written by a manager that routed only the worker's own
+        // provider lacks the cross-provider marker, so that manager would
+        // read it after a rollback and could launch on the developer
+        // profile. Rewrite it with the marker before any automatic pin.
+        if saved.automatic.is_some() && saved.cross_provider {
+            return Ok(None);
         }
-        saved.set_setting(Some(Setting::Default));
+        saved.set_setting(Some(setting));
         let text = serde_json::to_vec(&saved).map_err(|_| store_failed())?;
         secret
             .data
@@ -760,16 +795,14 @@ pub(crate) fn row(saved: &Registration, revision: Option<&str>, plan: &Plan) -> 
                 row["review"] = true.into();
             }
         }
-        Plan::Auto { provider, routes } => {
-            let accounts: Vec<&str> = routes
-                .iter()
-                .filter_map(Entry::account)
-                .map(|route| route.account.as_str())
-                .collect();
+        // An automatic row names no provider: its launches select across
+        // providers, in pool order. A manager that routed only the
+        // worker's own provider named it.
+        Plan::Auto { pool } => {
+            let accounts: Vec<&String> = pool.tiers.iter().flatten().collect();
             row["uses"] = "auto".into();
-            row["provider"] = (*provider).into();
             row["accounts"] = json!(accounts);
-            if routes.is_empty() {
+            if accounts.is_empty() {
                 row["reason"] = "no_ready_account".into();
             }
         }

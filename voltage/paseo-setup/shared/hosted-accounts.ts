@@ -131,8 +131,9 @@ export const hostedSigninCancel = defineRpc({ name: "setup.work-accounts.signin-
 
 /**
  * Automatic routing (`docs/work-account-routing.md` §Automatic routing). A
- * worker without a custom list uses every ready account of its own provider
- * once its owner has connected one. `setting` is what the owner chose for
+ * worker without a custom list selects from its owner's ready accounts, of
+ * any provider, once its owner has connected one; such a row names no
+ * `provider`. A manager that routes only the worker's own provider names it. `setting` is what the owner chose for
  * the worker; `uses` is what its next owner launch uses; `reason` explains
  * a worker that keeps its developer profile; `review` flags a list an
  * older manager cleared.

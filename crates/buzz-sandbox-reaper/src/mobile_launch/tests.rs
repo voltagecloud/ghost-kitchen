@@ -522,3 +522,50 @@ async fn a_start_keeps_the_paseo_registration_unchanged() {
         assert_eq!(state.lock().unwrap().secrets[&name], before);
     }
 }
+
+/// Every automatic setting this manager writes carries the cross-provider
+/// marker, and nothing else may: a version 1 body or a custom list with it
+/// is unreadable. A binding without it, from a manager that routed only the
+/// worker's own provider, still reads.
+/// Mutation: stop setting the marker in `sync_version` → the setting body
+/// has no `cross_provider`.
+#[test]
+fn every_automatic_setting_carries_the_cross_provider_marker() {
+    use crate::auto_routing::Setting;
+    let mut saved =
+        Registration::new(owner().public_key(), agent().public_key(), launch()).unwrap();
+    assert!(saved.supported());
+    saved.set_setting(Some(Setting::Default));
+    let body = serde_json::to_value(&saved).unwrap();
+    assert_eq!(
+        (body["version"].clone(), body["cross_provider"].clone()),
+        (json!(2), json!(true))
+    );
+    assert!(saved.supported());
+    // An older binding, without the marker, is still readable.
+    saved.cross_provider = false;
+    assert!(saved.supported());
+    // `off` and a cleared setting drop it with the version.
+    saved.set_setting(Some(Setting::Off));
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap().get("cross_provider"),
+        None
+    );
+    saved.cross_provider = true;
+    assert!(!saved.supported(), "a version 1 body with the marker");
+    saved.set_routes(
+        vec![buzz_session_control::work_accounts::Route {
+            provider: "claude".into(),
+            account: format!("wa_{}", "c".repeat(26)),
+            model: None,
+        }
+        .into()],
+        Default::default(),
+    );
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap().get("cross_provider"),
+        None
+    );
+    saved.cross_provider = true;
+    assert!(!saved.supported(), "a custom list with the marker");
+}
