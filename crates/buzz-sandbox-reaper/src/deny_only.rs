@@ -2,13 +2,18 @@
 //!
 //! See `voltage/paseo-public-workspaces.md`, Decision 4 step 1.
 //!
-//! - **Start profile.** Every thread start reads the owner's `30180` grant for
-//!   the session's channel. An enabled grant, or a failed read, starts the
-//!   session deny-only: it runs as the developer's deny-only ServiceAccount
-//!   with the deny-only profile (no GitHub token, no via or 1Password
-//!   credentials, no SSH signing key), its own checkpoint prefix
-//!   (`<developer>/deny-only/`), `BUZZ_DENY_ONLY=1` and no sub-agents.
+//! - **Start profile.** The owner's own start (a signed mention or start, a
+//!   live delegated gateway, or a continuation of a full session) runs with
+//!   the owner's full profile in every channel, unless a session of the agent
+//!   in that thread ran deny-only (live or ended). Every other thread start reads
+//!   the owner's `30180` grant for the session's channel. An enabled grant, or
+//!   a failed read, starts the session deny-only: it runs as the developer's
+//!   deny-only ServiceAccount with the deny-only profile (no GitHub token, no
+//!   via or 1Password credentials, no SSH signing key), its own checkpoint
+//!   prefix (`<developer>/deny-only/`), `BUZZ_DENY_ONLY=1` and no sub-agents.
 //!   A developer without a configured deny-only Sandbox cannot start one.
+//!   Non-owners still cannot steer an owner-started session: admission
+//!   refuses their tasks for a thread whose live session runs full.
 //! - **The list.** Before a deny-only start, the manager adds the agent to its
 //!   signed `deny-only:<owner>` list and confirms the write with a strong read.
 //!   If that fails, nothing starts. A full start removes the agent once no
@@ -16,8 +21,8 @@
 //! - **Admission.** A shared task whose signer is a deny-only agent (listed,
 //!   or shared by its owner's grant in the task's channel) is refused, whatever
 //!   origin it cites. A return still passes, but only one that the admission
-//!   journal classifies as a return. A non-owner task for a session
-//!   that did not start deny-only is refused until the owner restarts it.
+//!   journal classifies as a return. A non-owner task for a thread whose
+//!   live session runs full is refused; the non-owner starts a new thread.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -155,7 +160,8 @@ pub(crate) async fn shared_in(
     Ok(grant.enabled)
 }
 
-/// The start profile: an enabled grant or a failed read starts deny-only.
+/// The grant's start profile: an enabled grant or a failed read starts
+/// deny-only. [`enforce`] skips it for the owner's own start.
 pub(crate) async fn start_profile(
     relay: &dyn Relay,
     reader: Option<&Signer<'_>>,
@@ -257,11 +263,13 @@ pub(crate) async fn listed_anywhere(
     }))
 }
 
-/// The live (not ended) thread sessions of `agent` in `namespace`.
-async fn live_sessions(
+/// The thread sessions of `agent` in `namespace`, with or without the
+/// ended tombstones.
+async fn sessions(
     client: &kube::Client,
     namespace: &str,
     agent: PublicKey,
+    include_ended: bool,
 ) -> Result<Vec<DynamicObject>, ()> {
     let hex = agent.to_hex();
     let api: Api<DynamicObject> =
@@ -278,13 +286,46 @@ async fn live_sessions(
         .into_iter()
         .filter(|sandbox| {
             lifecycle::annotation(sandbox, lifecycle::ANNOTATION_PUBKEY_FULL) == Some(hex.as_str())
-                && Lifecycle::of(sandbox) != Lifecycle::Ended
+                && (include_ended || Lifecycle::of(sandbox) != Lifecycle::Ended)
         })
         .collect())
 }
 
+/// The live (not ended) thread sessions of `agent` in `namespace`.
+async fn live_sessions(
+    client: &kube::Client,
+    namespace: &str,
+    agent: PublicKey,
+) -> Result<Vec<DynamicObject>, ()> {
+    sessions(client, namespace, agent, false).await
+}
+
 fn service_account(sandbox: &DynamicObject) -> Option<&str> {
     sandbox.data["spec"]["podTemplate"]["spec"]["serviceAccountName"].as_str()
+}
+
+/// For each session of `agent` in `channel`/`root`, whether it runs as the
+/// developer's deny-only ServiceAccount.
+async fn thread_profiles(
+    client: &kube::Client,
+    developer: &Developer,
+    agent: PublicKey,
+    (channel, root): (&str, &str),
+    include_ended: bool,
+) -> Result<Vec<bool>, ()> {
+    let deny_only = developer
+        .deny_only
+        .as_ref()
+        .map(|sandbox| sandbox.service_account.as_str());
+    let sessions = sessions(client, &developer.namespace, agent, include_ended).await?;
+    Ok(sessions
+        .iter()
+        .filter(|sandbox| {
+            lifecycle::annotation(sandbox, lifecycle::CHANNEL) == Some(channel)
+                && lifecycle::annotation(sandbox, lifecycle::THREAD) == Some(root)
+        })
+        .map(|sandbox| deny_only.is_some() && service_account(sandbox) == deny_only)
+        .collect())
 }
 
 /// Whether `agent` has a live session in `channel`/`root` that did not start
@@ -297,16 +338,23 @@ pub(crate) async fn runs_full(
     channel: &str,
     root: &str,
 ) -> Result<bool, ()> {
-    let sessions = live_sessions(client, &developer.namespace, agent).await?;
-    let deny_only = developer
-        .deny_only
-        .as_ref()
-        .map(|sandbox| sandbox.service_account.as_str());
-    Ok(sessions.iter().any(|sandbox| {
-        lifecycle::annotation(sandbox, lifecycle::CHANNEL) == Some(channel)
-            && lifecycle::annotation(sandbox, lifecycle::THREAD) == Some(root)
-            && (deny_only.is_none() || service_account(sandbox) != deny_only)
-    }))
+    let profiles = thread_profiles(client, developer, agent, (channel, root), false).await?;
+    Ok(profiles.iter().any(|deny_only| !deny_only))
+}
+
+/// Whether a session of `agent` in `channel`/`root` ran deny-only, live or
+/// ended. An ended one counts: the thread still holds non-owner input, and
+/// its tombstone's checkpoint restores only under the deny-only prefix.
+async fn thread_ran_deny_only(
+    client: &kube::Client,
+    developer: &Developer,
+    agent: PublicKey,
+    channel: Uuid,
+    root: &str,
+) -> Result<bool, ()> {
+    let channel = channel.to_string();
+    let profiles = thread_profiles(client, developer, agent, (&channel, root), true).await?;
+    Ok(profiles.into_iter().any(|deny_only| deny_only))
 }
 
 /// Whether any live session of `agent` runs deny-only. A failed read counts.
@@ -345,14 +393,31 @@ fn refusal(code: &str, message: &str) -> Value {
 }
 
 /// Who initiated a Sandbox deploy:
-/// - `OwnerOrManager`: signed directly by the developer owner (`Op::Start`) or
-///   started by the manager's mention listener from a trusted registration.
+/// - `Owner`: the verified owner's own start: an owner-signed `Op::Start` or
+///   mention, a live delegated gateway acting for the owner, or the manager's
+///   continuation of a session that ran full. Runs full in a shared channel.
+/// - `Manager`: any other start by the manager from a trusted registration,
+///   such as a shared requester's task, a controller job or a swarm worker.
+///   The channel's grant decides.
 /// - `AgentDeploy`: signed by the agent key itself (`Op::Deploy` + NIP-OA auth tag),
 ///   which is also present inside any running deny-only Sandbox for that agent.
+///   The grant decides, and it never escalates a deny-only agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StartCaller {
-    OwnerOrManager,
+    Owner,
+    Manager,
     AgentDeploy,
+}
+
+impl StartCaller {
+    /// The caller of a checked owner or manager launch.
+    pub(crate) fn of(launch: &crate::mobile_launch::Launch) -> Self {
+        if launch.owner_started {
+            Self::Owner
+        } else {
+            Self::Manager
+        }
+    }
 }
 
 /// Held from a deny-only list write until the Sandbox exists, so that a
@@ -474,7 +539,25 @@ pub(crate) async fn enforce<'a>(
         }),
         _ => None,
     };
-    let profile = start_profile(relay, reader.as_ref(), *owner, *agent, channel).await;
+    let root = deploy.provider_config["sandbox"]["thread_root"].as_str();
+    // The owner's own start keeps the owner's profile in a shared channel.
+    // A thread whose session, live or ended, ran deny-only stays deny-only:
+    // a non-owner started it, so it holds non-owner input, and its
+    // checkpoint restores only under the deny-only prefix. A failed read
+    // falls back to the grant.
+    let owner_full = caller == StartCaller::Owner
+        && match root {
+            Some(root) => {
+                thread_ran_deny_only(&manager.kube(), developer, *agent, channel, root).await
+                    == Ok(false)
+            }
+            None => true,
+        };
+    let profile = if owner_full {
+        Profile::Full
+    } else {
+        start_profile(relay, reader.as_ref(), *owner, *agent, channel).await
+    };
     let guard = manager.deny_list_lock().await;
     let list_signer = manager.list_signer();
     let already_deny_only = if caller == StartCaller::AgentDeploy {
@@ -589,11 +672,11 @@ pub(crate) async fn check_sender(
     }
 }
 
-/// The text a non-owner sees for a session that started with full credentials.
+/// The text a non-owner sees for a session that runs with full credentials.
 pub(crate) fn shared_after_start(owner: &PublicKey) -> String {
     format!(
-        "Shared after this session started: {} must restart it to share it. \
-         Owner: end the session (!shutdown) and mention the agent again; the new session starts deny-only.",
+        "This thread's session runs with {}'s credentials, so it takes only its owner's requests. \
+         Mention the agent in a new thread to start a shared session.",
         owner.to_hex()
     )
 }

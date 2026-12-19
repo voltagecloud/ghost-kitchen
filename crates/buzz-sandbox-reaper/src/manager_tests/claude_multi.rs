@@ -184,6 +184,7 @@ fn stopped(runner: &Runner, account: String, root: &Event, resets_at: Option<i64
         limit: "usage_limit".into(),
         resets_at,
         floor: root.created_at.as_secs(),
+        service_account: None,
     }
 }
 

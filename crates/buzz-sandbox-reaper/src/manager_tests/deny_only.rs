@@ -322,9 +322,11 @@ fn owner_mention() -> Event {
         .unwrap()
 }
 
-/// The mention path and the owner start path bind the profile too.
+/// The owner's own mention or start keeps the owner's full profile in a
+/// channel where the agent is shared: the grant lets others wake it, not
+/// take the owner's credentials away from the owner.
 #[tokio::test]
-async fn mention_and_owner_starts_are_deny_only_when_shared() {
+async fn owner_mention_and_start_run_full_when_shared() {
     let f = fixture(true);
     register(&f).await;
     f.relay.grant(true);
@@ -339,12 +341,15 @@ async fn mention_and_owner_starts_are_deny_only_when_shared() {
         )
         .await;
     assert_eq!(response["ok"], true, "{response}");
-    assert_eq!(f.service_accounts(), vec![Some(DENY_SA.to_owned())]);
+    assert_eq!(f.service_accounts().len(), 1);
+    assert_ne!(f.service_accounts(), vec![Some(DENY_SA.to_owned())]);
+    assert_eq!(f.launch_env()["BUZZ_CHECKPOINT_PREFIX"], "dev/");
+    assert!(!f.launch_env().contains_key(deny::ENV));
+    assert_eq!(f.relay.list(), None, "a full start writes no list");
 
     let f = fixture(true);
     register(&f).await;
     f.relay.grant(true);
-    *f.relay.fail_publish.lock().unwrap() = true;
     let start = Sent {
         signer: owner(),
         op: Op::Start,
@@ -357,8 +362,193 @@ async fn mention_and_owner_starts_are_deny_only_when_shared() {
     let Admission::Start { job, .. } = f.manager.admit(&start.event(), now()) else {
         panic!("owner start refused at admission")
     };
-    assert_eq!(job.work.run(&f.manager).await["code"], "deny_only_list");
-    assert!(f.state.lock().unwrap().sandboxes.is_empty());
+    let response = job.work.run(&f.manager).await;
+    assert_eq!(response["ok"], true, "{response}");
+    assert_ne!(f.service_accounts(), vec![Some(DENY_SA.to_owned())]);
+}
+
+/// The owner's start needs no grant read, so an unreadable grant does not
+/// strip the owner's credentials. Agent-signed deploys still fail closed
+/// (`a_failed_grant_read_starts_deny_only`).
+#[tokio::test]
+async fn an_owner_start_runs_full_when_the_grant_is_unreadable() {
+    let f = fixture(true);
+    register(&f).await;
+    f.relay
+        .fail_kinds
+        .lock()
+        .unwrap()
+        .insert(buzz_sdk::kind::KIND_AGENT_CHANNEL_GRANT as u16);
+    let response = f
+        .manager
+        .start_mention(
+            owner().public_key(),
+            agent().public_key(),
+            "wss://relay.example.invalid",
+            &owner_mention(),
+            None,
+        )
+        .await;
+    assert_eq!(response["ok"], true, "{response}");
+    assert_ne!(f.service_accounts(), vec![Some(DENY_SA.to_owned())]);
+}
+
+/// A thread whose live session a non-owner started deny-only stays
+/// deny-only when the owner mentions the agent there: its context holds
+/// non-owner input. Mutation: drop the thread check → the owner's start
+/// takes the full path and syncs no restricted profile.
+#[tokio::test]
+async fn an_owner_mention_in_a_live_deny_only_thread_stays_deny_only() {
+    let f = fixture(true);
+    register(&f).await;
+    f.relay.grant(true);
+    let mention = owner_mention();
+    let mut live = session(DENY_SA);
+    live["metadata"]["annotations"]["sandbox.voltage.cloud/thread-root"] =
+        mention.id.to_hex().into();
+    f.state.lock().unwrap().sandboxes.insert("s".into(), live);
+    f.manager
+        .start_mention(
+            owner().public_key(),
+            agent().public_key(),
+            "wss://relay.example.invalid",
+            &mention,
+            None,
+        )
+        .await;
+    // Only the deny-only path syncs the restricted profile and lists the agent.
+    assert!(f.store.0.lock().unwrap().contains_key(&deny_arn()));
+    assert_eq!(f.relay.list(), Some(vec![agent().public_key()]));
+}
+
+/// An owner reply in a thread whose deny-only session has ended recovers it
+/// deny-only, from its deny-only checkpoint. Mutation: let the thread check
+/// skip ended Sandboxes → the recovery starts full under `dev/` with the
+/// `dev/deny-only/` checkpoint, which the image refuses to restore.
+#[tokio::test]
+async fn an_owner_reply_in_an_ended_deny_only_thread_recovers_deny_only() {
+    use buzz_backend_kubernetes::lifecycle::{
+        CHECKPOINT, ENDED_AT, ENDED_REASON, GENERATION, LIFECYCLE, LIFECYCLE_ENDED,
+    };
+    let f = fixture(true);
+    register(&f).await;
+    f.relay.grant(true);
+    let root = "c".repeat(64);
+    let now_secs = now().as_secs();
+    let start = crate::mobile_launch::Start::continuation(
+        owner().public_key(),
+        agent().public_key(),
+        "wss://relay.example.invalid",
+        (CHANNEL, &root),
+        now_secs,
+        false,
+    )
+    .unwrap();
+    let launch = start
+        .request(f.manager.kube(), NAMESPACE, f.manager.routing())
+        .await;
+    let developer = f.manager.config.developer(&owner().public_key()).unwrap();
+    let started = f
+        .manager
+        .run_launch(
+            developer,
+            owner().public_key(),
+            agent().public_key(),
+            launch,
+        )
+        .await;
+    assert_eq!(started["ok"], true, "{started}");
+    assert_eq!(f.service_accounts(), vec![Some(DENY_SA.to_owned())]);
+    let key = {
+        let mut state = f.state.lock().unwrap();
+        let sandbox = state.sandboxes.values_mut().next().unwrap();
+        let generation = sandbox["metadata"]["annotations"][GENERATION]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let key = format!("dev/deny-only/{generation}/6f9619ff-8b86-d011-b42d-00cf4fc964ff.tar.gz");
+        sandbox["spec"]["operatingMode"] = json!("Suspended");
+        let annotations = &mut sandbox["metadata"]["annotations"];
+        annotations[LIFECYCLE] = json!(LIFECYCLE_ENDED);
+        annotations[ENDED_REASON] = json!("completed");
+        // Ended well before the owner's reply, which is signed at the wall clock.
+        let ended = Timestamp::now().as_secs() as i64 - 600;
+        annotations[ENDED_AT] = json!(chrono::DateTime::from_timestamp(ended, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        annotations[CHECKPOINT] = json!(key);
+        state.pods.clear();
+        key
+    };
+    let reply = EventBuilder::new(Kind::Custom(9), "@agent follow up")
+        .tags([
+            Tag::parse(["h", CHANNEL]).unwrap(),
+            Tag::public_key(agent().public_key()),
+            Tag::parse(["e", &root, "", "root"]).unwrap(),
+        ])
+        .sign_with_keys(&owner())
+        .unwrap();
+    let recovered = f
+        .manager
+        .start_mention(
+            owner().public_key(),
+            agent().public_key(),
+            "wss://relay.example.invalid",
+            &reply,
+            None,
+        )
+        .await;
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(f.service_accounts(), vec![Some(DENY_SA.to_owned())]);
+    let env = f.launch_env();
+    assert_eq!(env["BUZZ_CHECKPOINT_PREFIX"], "dev/deny-only/");
+    assert_eq!(env.get(deny::ENV).map(String::as_str), Some("1"));
+    let state = f.state.lock().unwrap();
+    let sandbox = state.sandboxes.values().next().unwrap();
+    assert_eq!(
+        sandbox["metadata"]["annotations"]["sandbox.voltage.cloud/restore-checkpoint"],
+        key.as_str()
+    );
+}
+
+/// A launch that is not the owner's own start (here a manager launch such
+/// as a shared requester's task or a controller job) still follows the
+/// grant. A continuation keeps the profile its stopped session ran with.
+#[tokio::test]
+async fn manager_launches_follow_the_grant_and_continuations_keep_their_profile() {
+    for (owner_started, deny_only) in [(false, true), (true, false)] {
+        let f = fixture(true);
+        register(&f).await;
+        f.relay.grant(true);
+        let start = crate::mobile_launch::Start::continuation(
+            owner().public_key(),
+            agent().public_key(),
+            "wss://relay.example.invalid",
+            (CHANNEL, &"c".repeat(64)),
+            now().as_secs(),
+            owner_started,
+        )
+        .unwrap();
+        let launch = start
+            .request(f.manager.kube(), NAMESPACE, f.manager.routing())
+            .await;
+        let developer = f.manager.config.developer(&owner().public_key()).unwrap();
+        let response = f
+            .manager
+            .run_launch(
+                developer,
+                owner().public_key(),
+                agent().public_key(),
+                launch,
+            )
+            .await;
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(
+            f.service_accounts() == vec![Some(DENY_SA.to_owned())],
+            deny_only,
+            "owner_started={owner_started}"
+        );
+    }
 }
 
 #[tokio::test]
