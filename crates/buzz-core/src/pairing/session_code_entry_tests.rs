@@ -194,3 +194,30 @@ fn readiness_delay_and_late_scan_share_the_original_deadline() {
         Err(PairingError::SessionExpired)
     ));
 }
+
+#[test]
+fn oversized_request_id_is_rejected_without_bypassing_code_lockout() {
+    let (mut source, target, code) = setup();
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    let oversized = target
+        .build_event(&PairingMessage::CodeSubmit {
+            code: wrong.into(),
+            request_id: "x".repeat(65_000),
+        })
+        .expect("build oversized submit");
+    assert!(
+        source.handle_target_code(&oversized).is_err(),
+        "oversized request_id must be rejected before echoing into CodeRejected"
+    );
+    // 5 normal wrong guesses still abort the session permanently.
+    for i in 1..=5 {
+        let (_, accepted) = source
+            .handle_target_code(&submission(&target, wrong, i))
+            .expect("normal rejection");
+        assert!(!accepted);
+    }
+    assert_eq!(source.state, SessionState::Aborted);
+    assert!(source
+        .handle_target_code(&submission(&target, &code, 6))
+        .is_err());
+}

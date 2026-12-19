@@ -1347,9 +1347,17 @@ pub async fn receive_pack(
     body: Body,
 ) -> Result<Response, Response> {
     let repo_name = validate_repo_id(&params.owner, &params.repo)?;
+    let _permit = acquire_git_permit(&state, "receive_pack")?;
+    authorize_git_read(
+        &state.db,
+        auth.tenant.community(),
+        &auth.pubkey,
+        &params.owner,
+        repo_name,
+    )
+    .await?;
     let body = decode_git_request_body(&headers, body, state.config.git_max_pack_bytes);
     let pusher_hex = hex::encode(auth.pubkey.to_bytes());
-    let _permit = acquire_git_permit(&state, "receive_pack")?;
 
     // **No per-repo advisory lock — by design.** Writer serialization is
     // the pointer CAS at `cas_publish` step 7 (`Inv_NoFork` proves this
@@ -1623,16 +1631,22 @@ async fn run_git_at(
     })?;
 
     let report_rejected = service == "receive-pack" && receive_pack_report_rejected(&stdout);
+    let report_accepted = service != "receive-pack" || receive_pack_report_accepted(&stdout);
     if report_rejected {
         warn!(
             service = %service,
             "git receive-pack report-status contains a rejected (ng) ref update"
         );
+    } else if !report_accepted {
+        warn!(
+            service = %service,
+            "git receive-pack did not emit an accepted report-status (flush-only or omitted report-status)"
+        );
     }
 
     Ok(PackOutput {
         stdout,
-        ok: status.success() && !report_rejected,
+        ok: status.success() && !report_rejected && report_accepted,
     })
 }
 
@@ -1696,6 +1710,48 @@ fn receive_pack_report_rejected(stdout: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Returns true iff `git receive-pack` emitted a complete report-status with
+/// `unpack ok`, at least one accepted `ok <ref>` update, and zero `ng ` or
+/// failed `unpack ` lines. Flush-only (`0000`) or omitted `report-status`
+/// responses return `false` so `finalize_push` never advances S3 state.
+fn receive_pack_report_accepted(stdout: &[u8]) -> bool {
+    let mut saw_unpack_ok = false;
+    let mut saw_ref_ok = false;
+
+    let mut check_status_line = |line: &[u8]| -> bool {
+        if line == b"unpack ok\n" || line == b"unpack ok" {
+            saw_unpack_ok = true;
+            true
+        } else if line.starts_with(b"unpack ") || line.starts_with(b"ng ") {
+            false
+        } else if line.starts_with(b"ok ") {
+            saw_ref_ok = true;
+            true
+        } else {
+            true
+        }
+    };
+
+    for payload in PktLineIter::new(stdout) {
+        match payload.first() {
+            Some(1) => {
+                for line in PktLineIter::new(&payload[1..]) {
+                    if !check_status_line(line) {
+                        return false;
+                    }
+                }
+            }
+            Some(2 | 3) => {}
+            _ => {
+                if !check_status_line(payload) {
+                    return false;
+                }
+            }
+        }
+    }
+    saw_unpack_ok && saw_ref_ok
 }
 
 /// Iterator over the payloads of a pkt-line stream.
@@ -3169,6 +3225,16 @@ mod track_c_tests {
         out.extend_from_slice(b"0000");
 
         assert!(!receive_pack_report_rejected(&out));
+        assert!(receive_pack_report_accepted(&out));
+        // Flush-only / empty output (omitted report-status) must NOT be accepted.
+        assert!(!receive_pack_report_accepted(b""));
+        assert!(!receive_pack_report_accepted(b"0000"));
+        let mut rejected = sideband_data(&[
+            b"unpack ok\n",
+            b"ng refs/heads/main pre-receive hook declined\n",
+        ]);
+        rejected.extend_from_slice(b"0000");
+        assert!(!receive_pack_report_accepted(&rejected));
     }
 
     #[test]

@@ -702,7 +702,11 @@ pub(crate) fn extract_channel_id(event: &Event) -> Option<Uuid> {
         if tag.kind().to_string() == "h" {
             if let Some(val) = tag.content() {
                 if let Ok(id) = val.parse::<Uuid>() {
-                    return Some(id);
+                    // Require canonical lowercase hyphenated UUID so stored channel_id
+                    // always matches canonical #h subscription filters (NIP-AR Sync).
+                    if val == id.to_string() {
+                        return Some(id);
+                    }
                 }
             }
         }

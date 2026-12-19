@@ -822,8 +822,8 @@ async fn set_reports_relay_refusals_with_matching_reasons() {
         Some("policy:nobody"),
     );
 
-    // An agent that is a channel's only owner: the relay accepts a removal
-    // but keeps it, so `set` refuses before writing.
+    // An agent that is a channel's only owner: an admin cannot remove an owner
+    // (refused by the relay), and `set` also refuses before writing with last_owner.
     let founder = owned_agent(&owner, "Founder", true).await;
     let founded = create_channel(&founder, "open").await;
     put_member(&founder, &founded, &owner.public_key(), "admin").await;
@@ -833,15 +833,19 @@ async fn set_reports_relay_refusals_with_matching_reasons() {
             .tag(Tag::parse(["nonce", &nonce()]).unwrap())
             .sign_with_keys(&owner)
             .unwrap();
-    assert_eq!(
-        submit(&removal).await,
-        (true, String::new()),
-        "the relay accepts it"
+    let (removal_accepted, err_body) = submit(&removal).await;
+    assert!(
+        !removal_accepted,
+        "an admin must not be allowed to remove an owner"
+    );
+    assert!(
+        err_body.contains("actor not authorized"),
+        "expected actor not authorized, got: {err_body}"
     );
     assert_eq!(
         relay_pair(&owner, &founded, &founder.public_key()).await,
         (Some("owner".into()), false),
-        "but keeps its only owner"
+        "keeps its only owner"
     );
     let result = set_one(&owner, &founded, &founder.public_key(), "absent").await;
     assert_refused(&result, "last_owner", None);
