@@ -175,6 +175,9 @@ pub async fn fetch_own_note(client: &BuzzClient, slug: &str) -> Result<Option<Ev
     });
     let raw = client.query(&filter).await?;
     let mut events = parse_events(&raw)?;
+    for event in &events {
+        BuzzClient::verify_fetched_event(event, &me, Kind::Custom(KIND_LONG_FORM), Some(slug))?;
+    }
     // Defensive: a parameterized-replaceable coordinate has at most one live
     // event, but if the relay returns multiple we take the newest.
     events.sort_by_key(|e| std::cmp::Reverse(e.created_at));

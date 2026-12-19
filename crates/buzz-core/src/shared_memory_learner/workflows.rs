@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::shared_memory::{is_lower_hex_64, MemoryScope};
+use crate::shared_memory::MemoryScope;
 
 use super::LearnerError;
 
@@ -145,24 +145,10 @@ impl LearnerWorkflowSpec {
             ));
         }
 
-        if self.include_transcripts {
-            if self.mode != LearnerWorkflowMode::Learn {
-                return Err(LearnerError::InvalidWorkflowConfig(
-                    "include_transcripts is only valid for learn mode".into(),
-                ));
-            }
-            if self.transcript_agents.is_empty() {
-                return Err(LearnerError::InvalidWorkflowConfig(
-                    "include_transcripts requires at least one transcript_agent pubkey".into(),
-                ));
-            }
-        }
-        for pk in &self.transcript_agents {
-            if !is_lower_hex_64(pk) {
-                return Err(LearnerError::InvalidWorkflowConfig(format!(
-                    "transcript_agent must be a 64-char lowercase hex pubkey: {pk:?}"
-                )));
-            }
+        if self.include_transcripts || !self.transcript_agents.is_empty() {
+            return Err(LearnerError::InvalidWorkflowConfig(
+                "include_transcripts is disabled: private NIP-AT transcripts cannot be automatically distilled into plaintext shared memory".into(),
+            ));
         }
 
         Ok(())

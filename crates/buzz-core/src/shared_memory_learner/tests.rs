@@ -1053,7 +1053,9 @@ fn workflow_yaml_builder_rejects_template_injection_invalid_cron_and_noop_transc
         );
     }
 
-    // `--include-transcripts` without `--transcript-agent` fails closed (never emits a no-op flag).
+    // `--include-transcripts` is disabled fail-closed even with a valid agent pubkey,
+    // because private NIP-AT transcripts cannot be automatically distilled into
+    // plaintext NIP-SM shared memory.
     let mut tx_spec = LearnerWorkflowSpec::with_defaults(
         LearnerWorkflowMode::Learn,
         MemoryScope::Workspace,
@@ -1062,12 +1064,9 @@ fn workflow_yaml_builder_rejects_template_injection_invalid_cron_and_noop_transc
     tx_spec.include_transcripts = true;
     assert!(build_scheduled_workflow_yaml(&tx_spec).is_err());
 
-    // Valid transcript agent pubkey emits both flags cleanly.
     let pk = hex64('a');
-    tx_spec.transcript_agents = vec![pk.clone()];
-    let rendered = build_scheduled_workflow_yaml(&tx_spec).unwrap();
-    assert!(rendered.contains(&format!("--include-transcripts --transcript-agent {pk}")));
-    assert!(!rendered.contains("{{"));
+    tx_spec.transcript_agents = vec![pk];
+    assert!(build_scheduled_workflow_yaml(&tx_spec).is_err());
 }
 
 // ── 6. Adversarial security, coexistence, polarity & crash-safety tests ──────

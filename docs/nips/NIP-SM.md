@@ -77,6 +77,17 @@ A **public workspace channel** is a channel in the same community with
 - MUST NOT carry an `h` tag (`channel_id = NULL` on the relay).
 - Readable by any authenticated member of the relay community. Relays MUST NOT
   serve `kind:30182` events to unauthenticated clients.
+- **Write ACL**: relays resolve the effective writer principal (for a live
+  posting gateway or an owned/NIP-OA-delegated agent, its delegating human
+  owner; otherwise `event.pubkey`). When the community requires membership or
+  has an `admin`/`owner` steward:
+  - Workspace `skill/*` requires community `admin`/`owner` (or an owned agent
+    or live gateway of one), because workspace skills are injected into every
+    channel in the workspace.
+  - Workspace `profile/<pubkey>` and `person-skill/<pubkey>/*` require the
+    subject `<pubkey>` (or their owned agent/gateway) or a community
+    `admin`/`owner` (or their owned agent/gateway), preventing arbitrary peers
+    from injecting third-party requester prompts for another participant.
 - **Provenance boundary**: workspace-scoped memory MUST ONLY cite live
   (non-deleted) workspace-visible sources — global public events or events in a
   public workspace channel. It MUST NEVER cite missing/unverifiable events,
@@ -95,7 +106,11 @@ A **public workspace channel** is a channel in the same community with
 - Target channel MUST NOT be a DM channel (`channel_type == "dm"`).
 - **Ingest gate**: relays enforce existing channel membership, posting-role,
   unarchived-channel, and scoped-token checks on the authoring pubkey before
-  accepting the event.
+  accepting the event. Channel-scoped `skill/*` is writable by any active
+  channel member with posting rights; channel-scoped `profile/<pubkey>` and
+  `person-skill/<pubkey>/*` require the subject `<pubkey>`, a channel
+  `admin`/`owner`, or a community `admin`/`owner` (resolving owned agents and
+  live gateways to their owner).
 - **Deletion gate**: NIP-09 `kind:5` deletions targeting a channel-scoped
   `kind:30182` record — whether by `e` tag OR by `a` tag
   (`30182:<pubkey>:ch:<channel-uuid>:<slug>`) — MUST enforce the same author /
@@ -230,9 +245,11 @@ Readers MUST treat a tombstoned head as absent.
 - `entry.applies_to`: optional non-empty context/team scope string (≤ 128
   bytes). Two entries with distinct `applies_to` values coexist rather than
   overwriting each other via last-write-wins.
-- `entry.repeat_count`: non-negative integer (`u32`) tracking repeated
-  corrections/reinforcements.
-- `entry.updated_at`: Unix timestamp in seconds (`u64`).
+- `entry.repeat_count`: non-negative integer (`u32`, `<= 10_000`) tracking
+  repeated corrections/reinforcements.
+- `entry.updated_at`: Unix timestamp in seconds (`u64`), bounded to at most
+  `event.created_at + 60` seconds so future-dated entries cannot pin precedence
+  ahead of newer updates.
 
 ## Explicitness Precedence
 

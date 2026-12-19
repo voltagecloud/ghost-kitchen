@@ -225,16 +225,20 @@ fn decode_data_url(src: &str) -> Result<Vec<u8>, String> {
 }
 
 /// True when `target` is a relay-hosted Blossom media URL: an http(s) URL
-/// whose path is under `/media/` and whose authority (host + effective port)
-/// matches the configured relay URL. The relay URL may use ws/wss schemes —
-/// the url crate's known default ports (ws=80/wss=443) make those compare
-/// equal to their http/https counterparts.
+/// whose path is under `/media/`, whose authority (host + effective port)
+/// matches the configured relay URL, AND whose transport security matches the
+/// relay scheme (`wss`/`https` -> `https` only; `ws`/`http` -> `http` only).
 ///
 /// Safety contract: this is the *only* gate that decides whether we attach a
-/// signed auth header. It must never match arbitrary third-party origins,
-/// where the bearer token would leak.
+/// signed auth header. It must never match arbitrary third-party origins or
+/// downgrade a TLS relay's credentials onto cleartext HTTP.
 fn is_relay_media_url(target: &reqwest::Url, relay: &reqwest::Url) -> bool {
-    if !matches!(target.scheme(), "http" | "https") {
+    let scheme_matches = match relay.scheme() {
+        "wss" | "https" => target.scheme() == "https",
+        "ws" | "http" => target.scheme() == "http",
+        _ => false,
+    };
+    if !scheme_matches {
         return false;
     }
     if !target.path().starts_with("/media/") {
@@ -330,6 +334,9 @@ async fn fetch_url(url: &str) -> Result<Vec<u8>, ErrorData> {
         // Authorization cross-host, but `x-auth-tag` is not on reqwest's
         // sensitive-header list.
         client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
+        if parsed.scheme() == "https" {
+            client_builder = client_builder.https_only(true);
+        }
     }
     let client = client_builder
         .build()
@@ -1098,10 +1105,22 @@ mod tests {
             &u("http://localhost:3000/media/abc.png"),
             &u("ws://localhost:3000")
         ));
-        // http media against a wss (443) relay must NOT match.
+        // http media against a wss (443 or custom port) relay must NEVER match.
         assert!(!is_relay_media_url(
             &u("http://relay.example.com/media/abc.png"),
             &u("wss://relay.example.com")
+        ));
+        assert!(!is_relay_media_url(
+            &u("http://relay.example.com:443/media/abc.png"),
+            &u("wss://relay.example.com")
+        ));
+        assert!(!is_relay_media_url(
+            &u("http://relay.example.com:8443/media/abc.png"),
+            &u("wss://relay.example.com:8443")
+        ));
+        assert!(!is_relay_media_url(
+            &u("http://relay.example.com:443/media/abc.png"),
+            &u("https://relay.example.com")
         ));
     }
 

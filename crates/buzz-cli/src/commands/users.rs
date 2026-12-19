@@ -464,29 +464,35 @@ pub async fn cmd_set_profile(
 async fn fetch_current_profile(
     client: &BuzzClient,
 ) -> Result<(serde_json::Map<String, serde_json::Value>, Option<String>), CliError> {
-    let my_pk = client.keys().public_key().to_hex();
+    let me = client.keys().public_key();
     let filter = serde_json::json!({
         "kinds": [0],
-        "authors": [my_pk],
+        "authors": [me.to_hex()],
         "limit": 1
     });
     let raw = client.query(&filter).await?;
-    let events: serde_json::Value = serde_json::from_str(&raw)
+    let events: Vec<nostr::Event> = serde_json::from_str(&raw)
         .map_err(|e| CliError::Other(format!("failed to parse profile query: {e}")))?;
 
-    let Some(arr) = events.as_array() else {
+    let Some(event) = events.first() else {
         return Ok((serde_json::Map::new(), None));
     };
-    let Some(event) = arr.first() else {
-        return Ok((serde_json::Map::new(), None));
+    BuzzClient::verify_fetched_event(event, &me, nostr::Kind::Metadata, None)?;
+    let gateway = {
+        let tags: Vec<&[String]> = event
+            .tags
+            .iter()
+            .map(|tag| tag.as_slice())
+            .filter(|tag| {
+                tag.first().map(String::as_str) == Some(buzz_sdk::gateway::GATEWAY_PROFILE_TAG)
+            })
+            .collect();
+        match tags.as_slice() {
+            [tag] if tag.len() == 2 => Some(tag[1].clone()),
+            _ => None,
+        }
     };
-    let gateway = gateway_tag(event);
-    // kind:0 content is a JSON string containing the profile fields
-    let content_str = event
-        .get("content")
-        .and_then(|c| c.as_str())
-        .unwrap_or("{}");
-    let content: serde_json::Value = serde_json::from_str(content_str).unwrap_or_default();
+    let content: serde_json::Value = serde_json::from_str(&event.content).unwrap_or_default();
     Ok((content.as_object().cloned().unwrap_or_default(), gateway))
 }
 

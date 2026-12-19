@@ -525,6 +525,7 @@ impl BuzzClient {
         auth_tag_json: Option<String>,
     ) -> Result<Self, CliError> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(env_duration_secs("BUZZ_TIMEOUT_SECS", 30))
             .connect_timeout(env_duration_secs("BUZZ_CONNECT_TIMEOUT_SECS", 15))
             .build()
@@ -541,6 +542,57 @@ impl BuzzClient {
     /// Get the keypair.
     pub fn keys(&self) -> &Keys {
         &self.keys
+    }
+
+    /// Cryptographically verify a fetched event before read-modify-write
+    /// carry-forward and re-signing: checks Schnorr signature, expected author,
+    /// expected kind, and (for NIP-33 replaceable events) exact `d` tag value.
+    pub fn verify_fetched_event(
+        event: &nostr::Event,
+        expected_pubkey: &nostr::PublicKey,
+        expected_kind: nostr::Kind,
+        expected_d: Option<&str>,
+    ) -> Result<(), CliError> {
+        event.verify().map_err(|e| {
+            CliError::Other(format!(
+                "refusing unverified relay event {}: signature check failed ({e})",
+                event.id
+            ))
+        })?;
+        if event.pubkey != *expected_pubkey {
+            return Err(CliError::Other(format!(
+                "refusing relay event {}: author {} does not match expected {}",
+                event.id,
+                event.pubkey.to_hex(),
+                expected_pubkey.to_hex()
+            )));
+        }
+        if event.kind != expected_kind {
+            return Err(CliError::Other(format!(
+                "refusing relay event {}: kind {} does not match expected {}",
+                event.id,
+                event.kind.as_u16(),
+                expected_kind.as_u16()
+            )));
+        }
+        if let Some(d_expected) = expected_d {
+            let mut d_tags = event.tags.iter().filter_map(|tag| {
+                let s = tag.as_slice();
+                (s.first().map(String::as_str) == Some("d"))
+                    .then(|| s.get(1).map(String::as_str))
+                    .flatten()
+            });
+            match (d_tags.next(), d_tags.next()) {
+                (Some(actual), None) if actual == d_expected => {}
+                _ => {
+                    return Err(CliError::Other(format!(
+                        "refusing relay event {}: d tag does not match expected {d_expected:?}",
+                        event.id
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Get the relay base URL.
@@ -1058,9 +1110,9 @@ impl BuzzClient {
                             event.kind.as_u16()
                         )));
                     }
-                    if matches!(status, 502..=504) {
-                        // Proxy-level error: the relay may have received and executed
-                        // the command before the proxy failed.
+                    if matches!(status, 300..=399 | 502..=504) {
+                        // Proxy redirect or gateway error: never follow redirects
+                        // with auth headers, and treat delivery as unknown.
                         return Err(CliError::DeliveryUnknown(format!(
                             "moderation command (kind {}) outcome unknown: HTTP {status}",
                             event.kind.as_u16()
@@ -2606,5 +2658,110 @@ mod tests {
             built.headers().get("x-auth-tag").is_none(),
             "x-auth-tag header must not be present when no auth tag is configured"
         );
+    }
+
+    #[tokio::test]
+    async fn buzz_client_refuses_http_redirects_without_leaking_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let target_hit_clone = target_hit.clone();
+        let target_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target_listener.accept().await {
+                target_hit_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+                    .await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let keys = Keys::generate();
+        let client = BuzzClient::new(
+            format!("http://{redirect_addr}"),
+            keys,
+            None,
+            Some("[\"auth\",\"a\",\"\",\"b\"]".into()),
+        )
+        .unwrap();
+        let err = client
+            .query(&serde_json::json!({"kinds": [0]}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::CliError::Relay { status: 307, .. }),
+            "expected 307 refusal without following redirect, got {err:?}"
+        );
+        assert!(
+            !target_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "redirect target must never be contacted"
+        );
+        redirect_task.abort();
+        target_task.abort();
+    }
+
+    #[test]
+    fn verify_fetched_event_rejects_wrong_author_kind_d_tag_and_bad_sig() {
+        let me = Keys::generate();
+        let other = Keys::generate();
+        let good = EventBuilder::new(nostr::Kind::Custom(30023), "body")
+            .tags([Tag::parse(["d", "slug-1"]).unwrap()])
+            .sign_with_keys(&me)
+            .unwrap();
+        assert!(BuzzClient::verify_fetched_event(
+            &good,
+            &me.public_key(),
+            nostr::Kind::Custom(30023),
+            Some("slug-1"),
+        )
+        .is_ok());
+        assert!(BuzzClient::verify_fetched_event(
+            &good,
+            &other.public_key(),
+            nostr::Kind::Custom(30023),
+            Some("slug-1"),
+        )
+        .is_err());
+        assert!(BuzzClient::verify_fetched_event(
+            &good,
+            &me.public_key(),
+            nostr::Kind::Custom(30617),
+            Some("slug-1"),
+        )
+        .is_err());
+        assert!(BuzzClient::verify_fetched_event(
+            &good,
+            &me.public_key(),
+            nostr::Kind::Custom(30023),
+            Some("slug-2"),
+        )
+        .is_err());
+
+        let mut tampered_json: serde_json::Value =
+            serde_json::to_value(&good).expect("serialize event");
+        tampered_json["content"] = serde_json::json!("tampered");
+        let tampered: nostr::Event = serde_json::from_value(tampered_json).unwrap();
+        assert!(BuzzClient::verify_fetched_event(
+            &tampered,
+            &me.public_key(),
+            nostr::Kind::Custom(30023),
+            Some("slug-1"),
+        )
+        .is_err());
     }
 }

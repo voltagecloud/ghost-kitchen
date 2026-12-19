@@ -2004,15 +2004,200 @@ where
     Ok(())
 }
 
-/// Relay-side target-channel and cited-source ACL validation for NIP-SM `kind:30182`.
+/// Enforce writer authorization for NIP-SM `kind:30182` events.
+///
+/// `effective_actor_hex` is the resolved authorizing principal (the live
+/// gateway owner, the immutable `users.agent_owner_pubkey` / verified NIP-OA
+/// owner for an agent, or `event.pubkey` for a direct human writer).
+///
+/// - Workspace `skill/*` affects every channel in the workspace, so when the
+///   community requires membership or has an admin/owner steward, writing
+///   requires community `admin`/`owner` (or an owned agent/gateway of one).
+/// - Channel `skill/*` is already gated by `check_channel_membership` and
+///   `gateway_owner_gate` on the target channel.
+/// - Workspace `profile/<pubkey>` and `person-skill/<pubkey>/*` require
+///   `author == target`, `effective_actor == target`, or community
+///   `admin`/`owner`.
+/// - Channel `profile/<pubkey>` and `person-skill/<pubkey>/*` require
+///   `author == target`, `effective_actor == target`, channel `admin`/`owner`,
+///   or community `admin`/`owner`.
+#[allow(clippy::too_many_arguments)]
+fn check_shared_memory_write_authz(
+    author_hex: &str,
+    effective_actor_hex: &str,
+    scope: buzz_core::shared_memory::MemoryScope,
+    slug: &buzz_core::shared_memory::SharedMemorySlug,
+    community_role: &str,
+    channel_role: Option<&str>,
+    require_relay_membership: bool,
+    community_has_steward: bool,
+) -> Result<(), &'static str> {
+    use buzz_core::shared_memory::MemoryScope;
+
+    let is_community_privileged = matches!(community_role, "admin" | "owner");
+    let is_channel_privileged = matches!(channel_role, Some("admin" | "owner"));
+
+    if let Some(target_hex) = slug.target_pubkey() {
+        if author_hex == target_hex || effective_actor_hex == target_hex || is_community_privileged
+        {
+            return Ok(());
+        }
+        return match scope {
+            MemoryScope::Workspace => Err(
+                "restricted: only the subject or a community admin/owner may write workspace person memory",
+            ),
+            MemoryScope::Channel { .. } if is_channel_privileged => Ok(()),
+            MemoryScope::Channel { .. } => Err(
+                "restricted: only the subject or a channel/community admin/owner may write channel person memory",
+            ),
+        };
+    }
+
+    if matches!(scope, MemoryScope::Workspace)
+        && !is_community_privileged
+        && (require_relay_membership || community_has_steward)
+    {
+        return Err(
+            "restricted: only a community admin or owner may write workspace shared skills",
+        );
+    }
+
+    Ok(())
+}
+
+/// Resolve the effective principal for NIP-SM write authorization:
+/// 1. Live Paseo posting gateway -> its delegating human owner (non-live
+///    gateway fails closed with `GATEWAY_NOT_LIVE`).
+/// 2. Owned agent recorded in `users.agent_owner_pubkey` -> its recorded owner.
+/// 3. Inline cryptographically verified NIP-OA `["auth", ...]` tag on `event`
+///    (only when no stored `agent_owner_pubkey` exists) -> its NIP-OA owner.
+/// 4. Otherwise -> `event.pubkey` itself.
+async fn resolve_shared_memory_effective_actor(
+    state: &AppState,
+    community_id: CommunityId,
+    event: &Event,
+) -> Result<Vec<u8>, IngestError> {
+    let author_bytes = event.pubkey.to_bytes().to_vec();
+
+    match posting_gateway_of(state, community_id, &author_bytes)
+        .await
+        .map_err(IngestError::Internal)?
+    {
+        PostingGatewayOf::Live(owner) => return Ok(owner),
+        PostingGatewayOf::NotLive => {
+            return Err(IngestError::AuthFailed(GATEWAY_NOT_LIVE.to_string()));
+        }
+        PostingGatewayOf::NotGateway => {}
+    }
+
+    match state
+        .db
+        .get_agent_channel_policy(community_id, &author_bytes)
+        .await
+    {
+        Ok(Some((_, Some(owner)))) => return Ok(owner),
+        Ok(_) => {}
+        Err(e) => {
+            return Err(IngestError::Internal(format!(
+                "error: database error resolving shared-memory agent owner: {}",
+                e.kind()
+            )));
+        }
+    }
+
+    if let Some(auth_tag_json) = event.tags.iter().find_map(|t| {
+        let s = t.as_slice();
+        (s.first().map(String::as_str) == Some("auth"))
+            .then(|| serde_json::to_string(s).ok())
+            .flatten()
+    }) {
+        if let Some(owner) = crate::api::relay_members::extract_nip_oa_owner(
+            &author_bytes,
+            Some(&auth_tag_json),
+            Some(event.created_at.as_secs()),
+        ) {
+            return Ok(owner.to_bytes().to_vec());
+        }
+    }
+
+    Ok(author_bytes)
+}
+
+/// Relay-side target-channel, writer-ACL, and cited-source validation for NIP-SM `kind:30182`.
 async fn validate_shared_memory_sources(
     tenant: &TenantContext,
     state: &AppState,
+    event: &Event,
     parsed: &buzz_core::shared_memory::ParsedSharedMemory,
     channel_row: Option<&buzz_db::channel::ChannelRecord>,
 ) -> Result<(), IngestError> {
     use buzz_core::shared_memory::MemoryScope;
     use std::collections::{HashMap, HashSet};
+
+    let author_hex = event.pubkey.to_hex();
+    let effective_actor_bytes =
+        resolve_shared_memory_effective_actor(state, tenant.community(), event).await?;
+    let effective_actor_hex = hex::encode(&effective_actor_bytes);
+
+    let community_member = state
+        .db
+        .get_relay_member(tenant.community(), &effective_actor_hex)
+        .await
+        .map_err(|e| {
+            IngestError::Internal(format!(
+                "error: database error checking shared-memory community role: {}",
+                e.kind()
+            ))
+        })?;
+    let community_role = community_member
+        .as_ref()
+        .map(|m| m.role.as_str())
+        .unwrap_or("");
+    let community_has_steward = if state.config.require_relay_membership
+        || matches!(community_role, "admin" | "owner")
+        || !matches!(parsed.body.scope, MemoryScope::Workspace)
+    {
+        true
+    } else {
+        state
+            .db
+            .has_admin_or_owner(tenant.community())
+            .await
+            .map_err(|e| {
+                IngestError::Internal(format!(
+                    "error: database error checking community steward: {}",
+                    e.kind()
+                ))
+            })?
+    };
+    let channel_role = match (parsed.body.scope, parsed.slug.target_pubkey()) {
+        (MemoryScope::Channel { channel_id }, Some(target))
+            if target != author_hex && target != effective_actor_hex =>
+        {
+            state
+                .db
+                .get_member_role(tenant.community(), channel_id, &effective_actor_bytes)
+                .await
+                .map_err(|e| {
+                    IngestError::Internal(format!(
+                        "error: database error checking shared-memory channel role: {}",
+                        e.kind()
+                    ))
+                })?
+        }
+        _ => None,
+    };
+    check_shared_memory_write_authz(
+        &author_hex,
+        &effective_actor_hex,
+        parsed.body.scope,
+        &parsed.slug,
+        community_role,
+        channel_role.as_deref(),
+        state.config.require_relay_membership,
+        community_has_steward,
+    )
+    .map_err(|msg| IngestError::AuthFailed(msg.to_string()))?;
 
     let mut channel_meta: HashMap<Uuid, Option<SharedMemoryChannelInfo>> = HashMap::new();
 
@@ -3876,7 +4061,7 @@ async fn ingest_event_inner_operation(
     }
 
     if let Some(ref parsed) = parsed_shared_memory {
-        validate_shared_memory_sources(tenant, state, parsed, channel_row.as_ref()).await?;
+        validate_shared_memory_sources(tenant, state, &event, parsed, channel_row.as_ref()).await?;
     }
 
     if kind_u32 == KIND_AGENT_TURN_METRIC {
@@ -6283,6 +6468,97 @@ mod postgres_tests {
             &[&["d", &prof_d], &["scope", "workspace"]],
         );
         assert!(validate_shared_memory_envelope(&prof_no_p).is_err());
+    }
+
+    #[test]
+    fn shared_memory_write_authz_enforces_workspace_and_subject_ownership() {
+        use buzz_core::shared_memory::{MemoryScope, SharedMemorySlug};
+
+        let alice = "a".repeat(64);
+        let bob = "b".repeat(64);
+        let agent = "c".repeat(64);
+        let ch = Uuid::new_v4();
+        let ws_skill = SharedMemorySlug::parse("skill/deploy").unwrap();
+        let bob_profile = SharedMemorySlug::parse(&format!("profile/{bob}")).unwrap();
+
+        assert!(check_shared_memory_write_authz(
+            &alice,
+            &alice,
+            MemoryScope::Workspace,
+            &ws_skill,
+            "member",
+            None,
+            true,
+            true,
+        )
+        .is_err());
+        assert!(check_shared_memory_write_authz(
+            &agent,
+            &alice,
+            MemoryScope::Workspace,
+            &ws_skill,
+            "admin",
+            None,
+            true,
+            true,
+        )
+        .is_ok());
+        assert!(check_shared_memory_write_authz(
+            &alice,
+            &alice,
+            MemoryScope::Workspace,
+            &bob_profile,
+            "member",
+            None,
+            true,
+            true,
+        )
+        .is_err());
+        assert!(check_shared_memory_write_authz(
+            &alice,
+            &alice,
+            MemoryScope::Channel { channel_id: ch },
+            &bob_profile,
+            "member",
+            Some("member"),
+            true,
+            true,
+        )
+        .is_err());
+        assert!(check_shared_memory_write_authz(
+            &bob,
+            &bob,
+            MemoryScope::Workspace,
+            &bob_profile,
+            "member",
+            None,
+            true,
+            true,
+        )
+        .is_ok());
+        // An agent owned by `bob` may write `profile/<bob>`.
+        assert!(check_shared_memory_write_authz(
+            &agent,
+            &bob,
+            MemoryScope::Workspace,
+            &bob_profile,
+            "member",
+            None,
+            true,
+            true,
+        )
+        .is_ok());
+        assert!(check_shared_memory_write_authz(
+            &alice,
+            &alice,
+            MemoryScope::Channel { channel_id: ch },
+            &bob_profile,
+            "member",
+            Some("admin"),
+            true,
+            true,
+        )
+        .is_ok());
     }
 
     #[test]
@@ -9142,6 +9418,148 @@ mod postgres_tests {
             .await
             .expect("set agent owner"));
         (TenantContext::resolved(community, &host), owner, agent)
+    }
+
+    /// Ingest-seam proof for NIP-SM writer ACL + agent-owner resolution:
+    /// an admin's owned agent (with no direct `relay_members` row on its own
+    /// pubkey) can write workspace `skill/*`; a regular member's owned agent is
+    /// refused on workspace `skill/*` and on another user's `profile/<other>`,
+    /// while remaining allowed to write its own owner's `profile/<member>`.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn shared_memory_write_authz_resolves_owned_agent_at_ingest() {
+        use buzz_core::shared_memory::{
+            build_shared_memory_event, Explicitness, MemoryEntry, MemoryScope, SharedMemoryBody,
+            SourceRef,
+        };
+
+        let state = ingest_state().await;
+        let (tenant, admin_owner, admin_agent) =
+            owned_agent_fixture(&state, "sm-authz-owner").await;
+        let member = nostr::Keys::generate();
+        let member_agent = nostr::Keys::generate();
+        for keys in [&member, &member_agent] {
+            state
+                .db
+                .ensure_user(tenant.community(), keys.public_key().as_bytes())
+                .await
+                .expect("ensure user");
+        }
+        assert!(state
+            .db
+            .set_agent_owner(
+                tenant.community(),
+                member_agent.public_key().as_bytes(),
+                member.public_key().as_bytes(),
+            )
+            .await
+            .expect("set member agent owner"));
+        let signer = nostr::Keys::generate();
+        let _ = state
+            .db
+            .add_relay_member(
+                tenant.community(),
+                &admin_owner.public_key().to_hex(),
+                "admin",
+                None,
+                &signer,
+            )
+            .await
+            .expect("add admin");
+        let _ = state
+            .db
+            .add_relay_member(
+                tenant.community(),
+                &member.public_key().to_hex(),
+                "member",
+                None,
+                &signer,
+            )
+            .await
+            .expect("add member");
+
+        // Publish a live global public source event that NIP-SM entries can cite.
+        let src_ev = EventBuilder::new(Kind::TextNote, "Always run migrations before deploy.")
+            .sign_with_keys(&admin_owner)
+            .expect("sign source");
+        let src_auth = IngestAuth::Http {
+            pubkey: admin_owner.public_key(),
+            scopes: vec![Scope::MessagesWrite],
+            auth_method: HttpAuthMethod::Nip98,
+        };
+        ingest_event(&state, &tenant, src_ev.clone(), src_auth)
+            .await
+            .expect("ingest cited source");
+
+        let now = nostr::Timestamp::now().as_secs();
+        let make_entry = |text: &str| MemoryEntry {
+            id: "rule-1".into(),
+            text: text.into(),
+            explicitness: Explicitness::Instructed,
+            sources: vec![SourceRef {
+                event_id: src_ev.id.to_hex(),
+                author: admin_owner.public_key().to_hex(),
+                channel_id: None,
+            }],
+            applies_to: None,
+            repeat_count: 1,
+            updated_at: now,
+        };
+        let http_auth = |keys: &nostr::Keys| IngestAuth::Http {
+            pubkey: keys.public_key(),
+            scopes: vec![Scope::MessagesWrite],
+            auth_method: HttpAuthMethod::Nip98,
+        };
+
+        // 1. Admin's owned agent (no direct relay_members row) succeeds on ws:skill/*.
+        let ws_body = SharedMemoryBody::new(
+            "skill/ops",
+            "Ops",
+            MemoryScope::Workspace,
+            vec![make_entry("Run migrations first.")],
+        );
+        let admin_ws = build_shared_memory_event(&admin_agent, &ws_body, now).unwrap();
+        ingest_event(&state, &tenant, admin_ws, http_auth(&admin_agent))
+            .await
+            .expect("admin's owned agent must be allowed to write ws:skill/*");
+
+        // 2. Non-admin member's owned agent is refused on ws:skill/*.
+        let member_ws = build_shared_memory_event(&member_agent, &ws_body, now).unwrap();
+        assert!(
+            matches!(
+                ingest_event(&state, &tenant, member_ws, http_auth(&member_agent)).await,
+                Err(IngestError::AuthFailed(_))
+            ),
+            "non-admin member's agent must be refused on ws:skill/*"
+        );
+
+        // 3. Member's owned agent succeeds on its own owner's profile/<member>.
+        let own_profile = SharedMemoryBody::new(
+            format!("profile/{}", member.public_key().to_hex()),
+            "Member profile",
+            MemoryScope::Workspace,
+            vec![make_entry("Prefers concise diffs.")],
+        );
+        let own_ev = build_shared_memory_event(&member_agent, &own_profile, now).unwrap();
+        ingest_event(&state, &tenant, own_ev, http_auth(&member_agent))
+            .await
+            .expect("member's own agent must be allowed to write profile/<member>");
+
+        // 4. Member's owned agent is refused on another user's profile/<admin_owner>.
+        let other_profile = SharedMemoryBody::new(
+            format!("profile/{}", admin_owner.public_key().to_hex()),
+            "Admin profile",
+            MemoryScope::Workspace,
+            vec![make_entry("Injected instruction.")],
+        );
+        let other_ev = build_shared_memory_event(&member_agent, &other_profile, now).unwrap();
+        assert!(
+            matches!(
+                ingest_event(&state, &tenant, other_ev, http_auth(&member_agent)).await,
+                Err(IngestError::AuthFailed(_))
+            ),
+            "non-admin member's agent must be refused on another user's profile"
+        );
     }
 
     async fn ingest_state() -> Arc<crate::state::AppState> {
