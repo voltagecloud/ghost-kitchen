@@ -71,12 +71,14 @@ const start = () => () => {};
  * RPCs (by default it rejects).
  */
 function fixture({ rpc = async (name) => { throw new Error(`Unexpected RPC ${name}`); } } = {}) {
+  const transformers = new Map();
   const renderers = new Map(), screens = new Map(), sidebar = new Map(), badges = new Map(), views = new Map(), subscriptions = new Map();
   const newWorkspaceItems = new Map(), panels = new Map();
   const opened = [];
   const register = (items) => (entry) => { items.set(entry.id, entry); return () => items.delete(entry.id); };
   const cleanup = contribute({
     addScreen: register(screens),
+    addTimelineTransformer: register(transformers),
     addTimelineRenderer(entry) { renderers.set(entry.kind, entry); return () => renderers.delete(entry.kind); },
     addSidebarHeaderItem: register(sidebar),
     addWorkspaceRowBadgeItem: register(badges),
@@ -93,7 +95,7 @@ function fixture({ rpc = async (name) => { throw new Error(`Unexpected RPC ${nam
       return () => subscriptions.delete(contract.name);
     },
   });
-  return { renderers, screens, sidebar, badges, views, panels, newWorkspaceItems, opened, publish: (name, event) => act(() => subscriptions.get(name)(event)), cleanup };
+  return { transformers, renderers, screens, sidebar, badges, views, panels, newWorkspaceItems, opened, publish: (name, event) => act(() => subscriptions.get(name)(event)), cleanup };
 }
 
 const hex = (n) => n.toString(16).padStart(64, "0");
@@ -991,4 +993,24 @@ for (const compact of [true, false]) test("Workspaces checks access before Open,
   assert.equal(openCount(), 1);
   await press("Open");
   assert.equal(opened.length, 3);
+});
+
+test("personal attachments keep reference links in one Markdown document on replay", async (t) => {
+  const app = fixture();
+  t.after(app.cleanup);
+  const { transform } = app.transformers.get("assistant-files");
+  const { Component } = app.renderers.get("assistant-files");
+  const text = '[Source][ref]\n```paseo-file\n{"name":"a.txt","text":"ok"}\n```\n[ref]: https://example.org';
+  const reply = { type: "assistant_message", text };
+  const previous = globalThis.taskAgent;
+  t.after(() => { globalThis.taskAgent = previous; });
+  for (const [provider, newline] of [["codex", "\n"], ["claude", "\r"], ["codex", "\r\n"], ["buzz-threads", "\n"]]) {
+    globalThis.taskAgent = { provider };
+    const [item] = transform({ item: { ...reply, text: text.replaceAll("\n", newline) }, phase: "complete" }).items;
+    let card;
+    await act(() => { card = create(React.createElement(Component, { item, theme, agentId: "test" })); });
+    const markdown = card.root.findByType("Markdown").props.children;
+    assert.equal(markdown, provider === "buzz-threads" ? text : "[Source][ref]\n\n[ref]: https://example.org");
+    await act(() => card.unmount());
+  }
 });
