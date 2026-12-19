@@ -68,7 +68,7 @@ cleanup() {
       done
     done
   fi
-  if [[ "${KEEP_CLUSTER}" == "1" ]]; then
+  if [[ "${KEEP_CLUSTER}" == "1" && "$REG_CREATED" == 1 ]]; then
     log "KEEP_CLUSTER=1: cluster=$CLUSTER registry=$REG_NAME KUBECONFIG=$KUBECONFIG images=$PUSH_HOST"
   else
     if [[ "$CLUSTER_CREATED" == 1 ]]; then
