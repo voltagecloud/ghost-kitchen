@@ -50,6 +50,16 @@ fn entry(c: char, provider: &str) -> Entry {
 fn policy() -> Policy {
     Policy::on()
 }
+/// No pool, no fallback, and every provider compatible: a plain list.
+fn no_pool() -> Pooling<'static> {
+    static EMPTY: Pool = Pool { tiers: Vec::new() };
+    Pooling {
+        pool: &EMPTY,
+        fallback: Fallback::None,
+        compatible: &[CLAUDE, CODEX, GEMINI],
+        spread: 0,
+    }
+}
 fn store(accounts: Vec<Stored>) -> Store {
     Store {
         accounts,
@@ -133,6 +143,82 @@ fn gemini_fixture_login() -> String {
     )
 }
 
+/// A Claude delivery to a Codex harness drops the Codex and OpenAI settings
+/// from the launch, policy, deploy, and manager environments, the same four
+/// the Codex delivery scrubs, and keeps every other variable.
+/// Mutation: scrub only the launch and policy environments → the deploy and
+/// manager assertions fail.
+#[tokio::test]
+async fn a_claude_delivery_scrubs_codex_settings_from_every_environment() {
+    let mut agent_launch = launch();
+    agent_launch["launch"]["env"] = json!({"CODEX_HOME": "/codex", "KEEP_LAUNCH": "1"});
+    agent_launch["launch"]["policy_env"]["OPENAI_BASE_URL"] = json!("https://example.invalid");
+    let mut request = buzz_backend_kubernetes::provider::parse(json!({"op": "deploy",
+        "agent": agent_launch,
+        "provider_config": {"sandbox": {"channel_id": CHANNEL, "thread_root": "1".repeat(64)}}}))
+    .unwrap();
+    let wire::Request::Deploy(deploy) = &mut request else {
+        unreachable!()
+    };
+    deploy.agent.env_vars.extend([
+        ("codex_profile".to_owned(), "work".to_owned()),
+        ("OPENAI_ORGANIZATION".to_owned(), "org-synthetic".to_owned()),
+        ("KEEP_DEPLOY".to_owned(), "1".to_owned()),
+    ]);
+    let state: sandbox_fake::Shared = Arc::new(Mutex::new(Default::default()));
+    let mut target = Target::Managed {
+        client: sandbox_fake::client(&state),
+        namespace: NS.into(),
+        agent: agent().public_key(),
+        owner: owner().public_key(),
+        defaults: serde_json::Map::new(),
+        env: BTreeMap::from([
+            ("CODEX_CONFIG".to_owned(), "synthetic".to_owned()),
+            ("OpenAI_Project".to_owned(), "synthetic".to_owned()),
+            ("KEEP_MANAGER".to_owned(), "1".to_owned()),
+        ]),
+        gate: None,
+    };
+    let delivery = Delivery::Claude {
+        key: "a".repeat(26),
+        service_account: "claude-runner".into(),
+        profile: "arn:aws:iam::000000000000:role/synthetic".into(),
+        isolated: false,
+        token: None,
+        admission: Admission {
+            owner: owner().public_key(),
+            route: route('a', CLAUDE),
+            login: None,
+            codex: None,
+            claude_token: None,
+        },
+    };
+    delivery.apply(&mut request, &mut target).unwrap();
+    let Target::Managed { env, .. } = target else {
+        unreachable!()
+    };
+    let wire::Request::Deploy(deploy) = request else {
+        unreachable!()
+    };
+    let launch = deploy.agent.launch.unwrap();
+    assert_eq!(launch.command.as_deref(), Some("claude-agent-acp"));
+    for (map, kept) in [
+        (&launch.env, "KEEP_LAUNCH"),
+        (&launch.policy_env, "BUZZ_ACP_SESSION_POLICY"),
+        (&deploy.agent.env_vars, "KEEP_DEPLOY"),
+        (&env, "KEEP_MANAGER"),
+    ] {
+        assert!(map.contains_key(kept), "{kept}: {map:?}");
+        assert!(
+            !map.keys().any(|name| {
+                let name = name.to_ascii_uppercase();
+                name.starts_with("CODEX_") || name.starts_with("OPENAI_")
+            }),
+            "a Codex setting reached Claude: {map:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn gemini_selection_binds_the_named_login_and_skips_exhausted_accounts() {
     let login = gemini_fixture_login();
@@ -190,6 +276,7 @@ async fn gemini_selection_binds_the_named_login_and_skips_exhausted_accounts() {
         select(
             &entries,
             &store(accounts.clone()),
+            &no_pool(),
             Requester::Owner,
             false,
             |account| (account == id('a')).then_some(None),
@@ -203,6 +290,7 @@ async fn gemini_selection_binds_the_named_login_and_skips_exhausted_accounts() {
         select(
             &entries,
             &store(accounts),
+            &no_pool(),
             Requester::Shared,
             false,
             |_| None,
@@ -238,6 +326,7 @@ fn only_quota_moves_selection_to_the_next_entry() {
         select(
             &routes,
             &store(vec![ready_a.clone(), ready_b.clone()]),
+            &no_pool(),
             Requester::Owner,
             false,
             none,
@@ -252,6 +341,7 @@ fn only_quota_moves_selection_to_the_next_entry() {
         select(
             &routes,
             &store(vec![ready_a.clone(), ready_b.clone()]),
+            &no_pool(),
             Requester::Owner,
             false,
             first_out,
@@ -266,6 +356,7 @@ fn only_quota_moves_selection_to_the_next_entry() {
         select(
             &routes,
             &store(vec![ready_a.clone(), ready_b.clone()]),
+            &no_pool(),
             Requester::Owner,
             false,
             all_out,
@@ -301,6 +392,7 @@ fn only_quota_moves_selection_to_the_next_entry() {
             select(
                 &routes,
                 &store(vec![first, ready_b.clone()]),
+                &no_pool(),
                 Requester::Owner,
                 false,
                 none,
@@ -317,6 +409,7 @@ fn only_quota_moves_selection_to_the_next_entry() {
             select(
                 &routes,
                 &store(vec![ready, ready_b.clone()]),
+                &no_pool(),
                 Requester::Owner,
                 false,
                 none,
@@ -339,16 +432,41 @@ fn a_busy_runner_moves_selection_but_never_past_a_failing_entry() {
     let none = |_: &str| None;
     let a_busy = |route: &Route| route.account == id('a');
     assert_eq!(
-        select(&routes, &accounts, Requester::Owner, false, none, a_busy).unwrap(),
+        select(
+            &routes,
+            &accounts,
+            &no_pool(),
+            Requester::Owner,
+            false,
+            none,
+            a_busy
+        )
+        .unwrap(),
         route('b', "claude")
     );
     assert_eq!(
-        select(&routes, &accounts, Requester::Owner, false, none, |_| true),
+        select(
+            &routes,
+            &accounts,
+            &no_pool(),
+            Requester::Owner,
+            false,
+            none,
+            |_| true
+        ),
         Err((Refusal::Busy, None))
     );
     let b_out = |account: &str| (account == id('b')).then_some(Some(70));
     assert_eq!(
-        select(&routes, &accounts, Requester::Owner, false, b_out, a_busy),
+        select(
+            &routes,
+            &accounts,
+            &no_pool(),
+            Requester::Owner,
+            false,
+            b_out,
+            a_busy
+        ),
         Err((Refusal::Busy, None))
     );
     // A exhausted, B revoked: the walk stops at B.
@@ -358,7 +476,15 @@ fn a_busy_runner_moves_selection_but_never_past_a_failing_entry() {
         account('b', "claude", Status::Revoked, None),
     ]);
     assert_eq!(
-        select(&routes, &revoked, Requester::Owner, false, a_out, |_| false),
+        select(
+            &routes,
+            &revoked,
+            &no_pool(),
+            Requester::Owner,
+            false,
+            a_out,
+            |_| false
+        ),
         Err((Refusal::Revoked, Some(2)))
     );
     // A busy, B on hold: the walk stops at B.
@@ -367,61 +493,250 @@ fn a_busy_runner_moves_selection_but_never_past_a_failing_entry() {
         account('b', "claude", Status::OnHold, None),
     ]);
     assert_eq!(
-        select(&routes, &on_hold, Requester::Owner, false, none, a_busy),
+        select(
+            &routes,
+            &on_hold,
+            &no_pool(),
+            Requester::Owner,
+            false,
+            none,
+            a_busy
+        ),
         Err((Refusal::OnHold, Some(2)))
     );
 }
 
+/// A pool of two tiers: `a` (Claude) and `b` (Codex) are tier 1 with a
+/// revoked `d`; tier 2 has `c` (Claude) and an on-hold `e`.
+fn tiered() -> (Store, Pool) {
+    let mut accounts = store(vec![
+        account('a', CLAUDE, Status::Ready, None),
+        account('b', CODEX, Status::Ready, None),
+        account('c', CLAUDE, Status::Ready, None),
+        account('d', CLAUDE, Status::Revoked, None),
+        account('e', CODEX, Status::OnHold, None),
+    ]);
+    let pool = Pool {
+        tiers: vec![vec![id('a'), id('b'), id('d')], vec![id('c'), id('e')]],
+    };
+    accounts.pool = pool.clone();
+    (accounts, pool)
+}
+
+fn any_account() -> Entry {
+    Entry::Select(PoolEntry::default())
+}
+
+/// A selector spreads new threads across the free accounts of the first
+/// tier, of any provider, skips revoked and on-hold pool accounts, and moves
+/// to the next tier only when no account of a tier has capacity.
+/// Mutation: drop the tier loop's `free` spread (always index 0) → the
+/// spread assertion fails.
 #[test]
-fn a_pool_selector_is_refused_until_phase_three() {
-    let ready_a = account('a', "codex", Status::Ready, None);
-    let none = |_: &str| None;
-    let selector = Entry::Select(PoolEntry {
-        select: Selector {
-            provider: Some("claude".into()),
-            model: None,
-        },
-    });
-    // A selector the walk reaches refuses the launch with a fixed reason.
-    assert_eq!(
+fn a_selector_spreads_within_a_tier_and_moves_tiers_only_when_exhausted() {
+    let (accounts, pool) = tiered();
+    let pooling = |spread| Pooling {
+        pool: &pool,
+        fallback: Fallback::None,
+        compatible: &[CLAUDE, CODEX, GEMINI],
+        spread,
+    };
+    let pick = |selector: Entry,
+                spread,
+                exhausted: &dyn Fn(&str) -> Option<Option<u64>>,
+                busy: &dyn Fn(&Route) -> bool| {
         select(
-            std::slice::from_ref(&selector),
-            &store(vec![ready_a.clone()]),
-            Requester::Owner,
-            false,
-            none,
-            |_| false
-        ),
-        Err((Refusal::SelectorPending, Some(1)))
-    );
-    let exhausted = |_: &str| Some(None);
-    assert_eq!(
-        select(
-            &[entry('a', "codex"), selector.clone()],
-            &store(vec![ready_a.clone()]),
+            &[selector],
+            &accounts,
+            &pooling(spread),
             Requester::Owner,
             false,
             exhausted,
-            |_| false
-        ),
-        Err((Refusal::SelectorPending, Some(2)))
-    );
-    // An account entry before it still routes.
+            busy,
+        )
+    };
+    let none = |_: &str| None;
+    let idle = |_: &Route| false;
+    assert_eq!(pick(any_account(), 0, &none, &idle), Ok(route('a', CLAUDE)));
+    assert_eq!(pick(any_account(), 1, &none, &idle), Ok(route('b', CODEX)));
+    // Threads spread over both free accounts of the tier.
+    let chosen: std::collections::BTreeSet<String> = (0..32)
+        .map(|n| {
+            let key = spread(CHANNEL, &format!("{n:064}"));
+            pick(any_account(), key, &none, &idle).unwrap().account
+        })
+        .collect();
+    assert_eq!(chosen, [id('a'), id('b')].into_iter().collect());
+    // A provider narrows the pool; the selector's model goes with the route.
+    let opus = Entry::Select(PoolEntry {
+        select: Selector {
+            provider: Some(CODEX.into()),
+            model: Some("gpt-5.5".into()),
+        },
+    });
+    let mut expected = route('b', CODEX);
+    expected.model = Some("gpt-5.5".into());
+    assert_eq!(pick(opus, 0, &none, &idle), Ok(expected));
+    // `a` exhausted: tier 1 still has `b`.
+    let a_out = |id: &str| (id == self::id('a')).then_some(Some(90));
+    assert_eq!(pick(any_account(), 0, &a_out, &idle), Ok(route('b', CODEX)));
+    // Tier 1 exhausted: tier 2's ready account, never the revoked `d` or
+    // the on-hold `e`.
+    let tier_out = |id: &str| {
+        [self::id('a'), self::id('b')]
+            .contains(&id.to_owned())
+            .then_some(Some(90))
+    };
+    for spread in 0..4 {
+        assert_eq!(
+            pick(any_account(), spread, &tier_out, &idle),
+            Ok(route('c', CLAUDE))
+        );
+    }
+    // Everything exhausted: the earliest reset.
+    let all_out = |id: &str| Some((id == self::id('c')).then_some(40));
     assert_eq!(
+        pick(any_account(), 0, &all_out, &idle),
+        Err((Refusal::Exhausted(Some(40)), None))
+    );
+    // Tier 1 busy or exhausted: tier 2's free account.
+    let a_busy = |route: &Route| route.account == id('a');
+    let b_out = |id: &str| (id == self::id('b')).then_some(Some(90));
+    assert_eq!(
+        pick(any_account(), 0, &b_out, &a_busy),
+        Ok(route('c', CLAUDE))
+    );
+}
+
+/// A tier whose only free account is a busy Claude runner falls through to
+/// the next tier, as a busy list entry does; `Busy` is the refusal only when
+/// no later tier or fallback has a free account, and it outranks an
+/// exhausted account so the launch retries.
+/// Mutation: end the selector at a busy tier → the Codex assertion fails.
+#[test]
+fn a_busy_tier_falls_through_to_the_next_tier() {
+    let mut accounts = store(vec![
+        account('a', CLAUDE, Status::Ready, None),
+        account('b', CODEX, Status::Ready, None),
+    ]);
+    let pool = Pool {
+        tiers: vec![vec![id('a')], vec![id('b')]],
+    };
+    accounts.pool = pool.clone();
+    let none = |_: &str| None;
+    let a_busy = |route: &Route| route.account == id('a');
+    for (routes, fallback) in [
+        (vec![any_account()], Fallback::None),
+        (vec![entry('a', CLAUDE)], Fallback::Pool),
+    ] {
+        let pooling = Pooling {
+            pool: &pool,
+            fallback,
+            compatible: &[CLAUDE, CODEX, GEMINI],
+            spread: 0,
+        };
+        let pick = |exhausted: &dyn Fn(&str) -> Option<Option<u64>>,
+                    busy: &dyn Fn(&Route) -> bool| {
+            select(
+                &routes,
+                &accounts,
+                &pooling,
+                Requester::Owner,
+                false,
+                exhausted,
+                busy,
+            )
+        };
+        assert_eq!(pick(&none, &a_busy), Ok(route('b', CODEX)));
+        assert_eq!(pick(&none, &|_| true), Err((Refusal::Busy, None)));
+        let b_out = |id: &str| (id == self::id('b')).then_some(Some(90));
+        assert_eq!(pick(&b_out, &a_busy), Err((Refusal::Busy, None)));
+    }
+}
+
+/// A selector that matches no ready pool account refuses with its own
+/// reason, as does a pool of providers the launch cannot start; a shared
+/// requester never selects the owner's subscriptions.
+#[test]
+fn a_selector_without_a_usable_pool_account_is_refused() {
+    let (accounts, pool) = tiered();
+    let gemini = Entry::Select(PoolEntry {
+        select: Selector {
+            provider: Some(GEMINI.into()),
+            model: None,
+        },
+    });
+    let mut pooling = Pooling {
+        pool: &pool,
+        fallback: Fallback::None,
+        compatible: &[CLAUDE, CODEX, GEMINI],
+        spread: 0,
+    };
+    let refused = |entry: Entry, pooling: &Pooling<'_>, requester| {
         select(
-            &[entry('a', "codex"), selector],
-            &store(vec![ready_a]),
+            &[entry],
+            &accounts,
+            pooling,
+            requester,
+            false,
+            |_| None,
+            |_| false,
+        )
+    };
+    assert_eq!(
+        refused(gemini, &pooling, Requester::Owner),
+        Err((Refusal::PoolUnavailable, None))
+    );
+    assert_eq!(
+        refused(any_account(), &pooling, Requester::Shared),
+        Err((Refusal::OwnerOnly, None))
+    );
+    pooling.compatible = &[GEMINI];
+    assert_eq!(
+        refused(any_account(), &pooling, Requester::Owner),
+        Err((Refusal::PoolUnavailable, None))
+    );
+    let reply = Refusal::PoolUnavailable.reply(None);
+    assert_eq!(reply["code"], "work_accounts_pool_unavailable");
+    assert_eq!(reply["retryable"], false);
+}
+
+/// `fallback: pool` selects from the whole pool after every list entry is
+/// exhausted; `none` refuses with the earliest reset. A revoked entry still
+/// fails the launch before any fallback.
+/// Mutation: ignore `fallback` in `select` → the pool assertion fails.
+#[test]
+fn fallback_pool_follows_an_exhausted_list() {
+    let (accounts, pool) = tiered();
+    let list = [entry('c', CLAUDE)];
+    let c_out = |id: &str| (id == self::id('c')).then_some(Some(77));
+    let walk = |fallback, accounts: &Store| {
+        select(
+            &list,
+            accounts,
+            &Pooling {
+                pool: &pool,
+                fallback,
+                compatible: &[CLAUDE, CODEX, GEMINI],
+                spread: 1,
+            },
             Requester::Owner,
             false,
-            none,
-            |_| false
+            c_out,
+            |_| false,
         )
-        .unwrap(),
-        route('a', "codex")
+    };
+    assert_eq!(
+        walk(Fallback::None, &accounts),
+        Err((Refusal::Exhausted(Some(77)), None))
     );
-    let reply = Refusal::SelectorPending.reply(Some(1));
-    assert_eq!(reply["code"], "work_account_selector_unsupported");
-    assert_eq!(reply["retryable"], false);
+    assert_eq!(walk(Fallback::Pool, &accounts), Ok(route('b', CODEX)));
+    let mut revoked = accounts.clone();
+    revoked.accounts[2].status = Status::Revoked;
+    assert_eq!(
+        walk(Fallback::Pool, &revoked),
+        Err((Refusal::Revoked, Some(1)))
+    );
 }
 
 #[tokio::test]
@@ -787,8 +1102,10 @@ async fn only_the_owner_moves_a_pin_off_an_exhausted_claude_account() {
         (id('a').as_str(), "first_launch")
     );
 
+    // The owner's move reaches the Codex entry, which this manager cannot
+    // deliver without a runner: the pin stays.
     let owner = resolve_as(&state, routes, &event, Requester::Owner).await;
-    assert_eq!(owner.unwrap_err()["code"], "work_account_provider_mismatch");
+    assert_eq!(owner.unwrap_err()["code"], "work_account_unsupported");
     assert_eq!(pins(&state)[0].account, id('a'));
 }
 
@@ -932,6 +1249,7 @@ fn shared_requesters_use_claude_and_codex_only_with_credential_isolation() {
         select(
             &entries,
             &store(accounts.clone()),
+            &no_pool(),
             requester,
             isolation,
             |_| None,
@@ -952,6 +1270,7 @@ fn shared_requesters_use_claude_and_codex_only_with_credential_isolation() {
     let next = select(
         &entries,
         &store(accounts),
+        &no_pool(),
         Requester::Shared,
         true,
         exhausted,
@@ -1036,10 +1355,7 @@ async fn continuation_applies_to_a_shared_requester_on_an_isolated_runner() {
     )
     .await;
     // The move reached the owner's next entry (Codex, undeliverable here).
-    assert_eq!(
-        shared.unwrap_err()["code"],
-        "work_account_provider_mismatch"
-    );
+    assert_eq!(shared.unwrap_err()["code"], "work_account_unsupported");
     let closed = resolve_with(&state, routes, &event, Requester::Shared, &policy()).await;
     assert_eq!(closed.unwrap_err()["code"], "work_account_owner_only");
     assert_eq!(pins(&state)[0].account, id('a'));

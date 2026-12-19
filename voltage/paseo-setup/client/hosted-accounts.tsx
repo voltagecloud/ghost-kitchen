@@ -343,7 +343,7 @@ export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, t
     if (!active.current) return;
     setStore(result);
     onAccountsChanged?.();
-    setNotice({ message: `${account.alias} is revoked. Its running sessions ended, and their uncheckpointed work is lost. Threads pinned to it stop at their next launch. Agents that use all ready accounts move to your other ready accounts of its provider. When none is left, their new threads stop until you connect an account or choose Developer profile for them.`, error: false });
+    setNotice({ message: `${account.alias} is revoked. Its running sessions ended, and their uncheckpointed work is lost. Threads pinned to it stop at their next launch. Agents that use all ready accounts move to your other ready accounts. When none is left, their new threads stop until you connect an account or choose Developer profile for them.`, error: false });
   }, error => {
     setNotice({ message: message(error, "Could not revoke the account."), error: true });
     // The revoke may have been stored before its cleanup failed: read

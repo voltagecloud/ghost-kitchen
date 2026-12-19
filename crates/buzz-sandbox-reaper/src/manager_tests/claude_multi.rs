@@ -221,6 +221,7 @@ async fn two_claude_accounts_run_two_threads_in_parallel() {
 async fn codex_limit_continues_on_the_second_enrolled_workspace() {
     let f = codex::worker().await;
     let second = codex::second(&f).await;
+    super::auto::set_pool(&f, json!([[codex_id()], [second.clone()]])).await;
     let root = mention(&owner());
     assert_eq!(f.mention(&root, None).await["ok"], true);
     let pod = f.end_session();
@@ -241,6 +242,67 @@ async fn codex_limit_continues_on_the_second_enrolled_workspace() {
         "at-second"
     );
     assert_eq!(f.continue_thread(&stop).await.0, Outcome::Duplicate);
+}
+
+/// The exact Codex error staging reported ("Your workspace is out of
+/// credits. Add credits to continue.") stops the runner with an
+/// `out_of_credits` record (`buzz-acp` `account_limit`). The manager marks
+/// the Codex workspace for every worker of the owner and continues the
+/// automatic thread on the owner's Claude account, switching the harness.
+/// The next new thread of the same persona skips the marked workspace too.
+/// Mutation: drop `out_of_credits` from `Stopped::of` → nothing continues.
+#[tokio::test]
+async fn an_out_of_credits_codex_workspace_continues_on_the_owners_claude_account() {
+    use buzz_backend_kubernetes::lifecycle;
+    let f = codex::worker().await;
+    super::auto::set_pool(&f, json!([[codex_id()], [claude_id()]])).await;
+    let root = mention(&owner());
+    assert_eq!(f.mention(&root, None).await["ok"], true);
+    assert_eq!(f.pins().await[&root.id.to_hex()].account, codex_id());
+    let runner = f.end_session();
+    // The stop record `buzz-acp` writes for that error, on the runner Pod
+    // the manager labelled with the Codex account.
+    let record = json!({"version": 1, "account_limit": {"limit": "out_of_credits",
+        "resets_at": null, "floor": root.created_at.as_secs()}});
+    let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(json!({
+        "metadata": {"name": runner.name, "uid": runner.uid,
+            "labels": {buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL: CODEX_KEY},
+            "annotations": {lifecycle::ANNOTATION_PUBKEY_FULL: agent().public_key().to_hex(),
+                lifecycle::CHANNEL: CHANNEL, lifecycle::THREAD: root.id.to_hex()}},
+        "status": {"containerStatuses": [{"name": "agent", "image": "agent", "imageID": "",
+            "ready": false, "restartCount": 0,
+            "state": {"terminated": {"exitCode": 0, "message": record.to_string()}}}]}}))
+    .unwrap();
+    let stop = Stopped::of(&pod).expect("an out-of-credits stop continues");
+    assert_eq!(stop.limit, "out_of_credits");
+    assert_eq!(stop.account, codex_id());
+    let (outcome, posted) = f.continue_thread(&stop).await;
+    assert_eq!(outcome, Outcome::Continued, "{posted:?}");
+    assert_eq!(posted.len(), 1);
+    assert!(
+        posted[0].starts_with("Codex (codex) is out of credits"),
+        "{posted:?}"
+    );
+    assert!(
+        posted[0].contains("Continuing on Claude (claude)"),
+        "{posted:?}"
+    );
+    let pin = &f.pins().await[&root.id.to_hex()];
+    assert_eq!(
+        (pin.account.as_str(), pin.reason.as_str()),
+        (claude_id().as_str(), "usage_limit")
+    );
+    let sandbox = f.sandbox();
+    assert_runner(&f, &sandbox);
+    assert_eq!(
+        f.launch_env(&sandbox)["BUZZ_ACP_AGENT_COMMAND"],
+        "claude-agent-acp"
+    );
+    // A new thread of the same persona skips the marked workspace.
+    f.clear_sandboxes();
+    let next = mention(&owner());
+    assert_eq!(f.mention(&next, None).await["ok"], true);
+    assert_eq!(f.pins().await[&next.id.to_hex()].account, claude_id());
 }
 
 /// A runner that stops on its usage limit continues once on the next
@@ -415,15 +477,18 @@ async fn only_the_authorized_gemini_generation_receives_its_account_login() {
     );
 }
 
+/// A worker whose harness no Claude delivery can replace keeps its pin
+/// when its Gemini account is exhausted: the continuation never strands
+/// the thread on an account it cannot start.
 #[tokio::test]
-async fn gemini_limit_keeps_the_pin_when_a_codex_worker_cannot_deliver_to_claude() {
+async fn gemini_limit_keeps_the_pin_when_the_worker_cannot_run_claude() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let f = fixture(json!([])).await;
     let client = &f.manager.client;
     let owner_key = owner().public_key();
     let gemini = format!("wa_{}", "g".repeat(26));
     let mut payload = launch_payload();
-    payload["launch"]["command"] = json!("codex-acp");
+    payload["launch"]["command"] = json!("buzz-agent");
     Registration::new(owner_key, agent().public_key(), payload)
         .unwrap()
         .save(client.clone(), NAMESPACE)

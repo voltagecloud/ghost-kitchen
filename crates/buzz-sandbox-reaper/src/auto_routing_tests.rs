@@ -133,6 +133,13 @@ async fn launch_in(
     resolve(&client, NS, policy, &saved, &scope, requester, None).await
 }
 
+/// The account of one tier of `ids` that a new thread `root` selects: the
+/// production spread key ([`crate::routing::spread`]) picks among them.
+fn spread_pick(root: &str, ids: &[char]) -> char {
+    let len = u64::try_from(ids.len()).unwrap();
+    ids[usize::try_from(crate::routing::spread(CHANNEL, root) % len).unwrap()]
+}
+
 fn account_of(result: Result<Option<Pinned>, Value>) -> String {
     result.unwrap().expect("a routed launch").route.account
 }
@@ -223,28 +230,26 @@ async fn plan_of(state: &sandbox_fake::Shared, policy: &Policy, saved: &Registra
     .unwrap()
 }
 
-fn auto(provider: &'static str, ids: &[char], model: Option<&str>) -> Plan {
+/// An automatic plan over one tier of `ids`, or none.
+fn auto(ids: &[char]) -> Plan {
     Plan::Auto {
-        provider,
-        routes: ids
-            .iter()
-            .map(|c| {
-                Entry::from(Route {
-                    provider: provider.into(),
-                    account: id(*c),
-                    model: model.map(str::to_owned),
-                })
-            })
-            .collect(),
+        pool: Pool {
+            tiers: (!ids.is_empty())
+                .then(|| ids.iter().map(|c| id(*c)).collect())
+                .into_iter()
+                .collect(),
+        },
     }
 }
 
-/// Each worker shape and account set routes as the contract says: only the
-/// worker's own provider, only ready accounts in connection order, and the
-/// developer profile with a reason for every worker that cannot route.
-/// Mutation: drop any one guard of `candidate` → its row routes instead.
+/// Each worker shape and account set routes as the contract says: every
+/// ready account of any provider, in connection order, whatever the
+/// worker's own harness, and the developer profile with a reason for every
+/// worker that cannot route.
+/// Mutation: drop any one guard of `candidate` → its row routes instead;
+/// filter the pool by the harness provider → the codex and gemini rows fail.
 #[tokio::test]
-async fn each_worker_routes_only_to_its_own_ready_provider_or_explains_why_not() {
+async fn each_worker_routes_across_ready_providers_or_explains_why_not() {
     let state = fake();
     let mixed = vec![
         account('a', "codex", Status::Ready),
@@ -271,7 +276,7 @@ async fn each_worker_routes_only_to_its_own_ready_provider_or_explains_why_not()
     allowlist.payload["respond_to_allowlist"] = json!(["ab"]);
     let mut custom = saved("claude-agent-acp");
     custom.set_routes(
-        vec![Entry::from(Route {
+        vec![Entry::from(buzz_session_control::work_accounts::Route {
             provider: CLAUDE.into(),
             account: id('g'),
             model: None,
@@ -288,16 +293,16 @@ async fn each_worker_routes_only_to_its_own_ready_provider_or_explains_why_not()
             "claude worker",
             saved("claude-agent-acp"),
             &on,
-            auto(CLAUDE, &['c', 'g'], None),
+            auto(&['a', 'c', 'd', 'g']),
         ),
         (
-            "gemini worker keeps its model",
+            "gemini worker",
             with(
                 "/usr/local/bin/agy",
                 json!({"BUZZ_ACP_MODEL": "gemini-3-pro"}),
             ),
             &on,
-            auto(GEMINI, &['d'], Some("gemini-3-pro")),
+            auto(&['a', 'c', 'd', 'g']),
         ),
         ("custom list", custom, &on, Plan::Custom),
         ("worker off", off, &on, Plan::Developer(Why::WorkerOff)),
@@ -313,7 +318,12 @@ async fn each_worker_routes_only_to_its_own_ready_provider_or_explains_why_not()
             &private,
             Plan::Developer(Why::Private),
         ),
-        ("codex", saved("codex-acp"), &on, auto(CODEX, &['a'], None)),
+        (
+            "codex",
+            saved("codex-acp"),
+            &on,
+            auto(&['a', 'c', 'd', 'g']),
+        ),
         (
             "buzz agent",
             saved("buzz-agent"),
@@ -344,7 +354,7 @@ async fn each_worker_routes_only_to_its_own_ready_provider_or_explains_why_not()
                 json!({"BUZZ_ACP_RESPOND_TO": "owner-only"}),
             ),
             &on,
-            auto(CLAUDE, &['c', 'g'], None),
+            auto(&['a', 'c', 'd', 'g']),
         ),
     ];
     for (label, saved, policy, expected) in cases {
@@ -356,20 +366,25 @@ async fn each_worker_routes_only_to_its_own_ready_provider_or_explains_why_not()
 /// that never signed in) keeps the developer profile. An owner who revoked
 /// every account configured routing once, and accounts that are all on
 /// hold, give an empty list, which a launch refuses rather than switching
-/// its billing. Mutation: treat revoked accounts as never connected → the
-/// revoked rows plan the developer profile.
+/// its billing. For an unbound worker, only a revoked account of the
+/// worker's own harness provider counts: a Codex worker that never routed
+/// keeps the developer profile when the owner's only account is a revoked
+/// Claude account. Once bound for cross-provider routing (`cross_provider`),
+/// revoking that last Claude account refuses the Codex worker rather than
+/// falling back to the developer profile.
+/// Mutation: treat revoked accounts as never connected → the revoked rows
+/// plan the developer profile; count a revoked account of any provider for
+/// unbound workers → the unbound Codex row plans an empty list; ignore
+/// `cross_provider` → the bound Codex row plans the developer profile.
 #[tokio::test]
 async fn connection_decides_between_the_developer_profile_and_a_clear_refusal() {
     let worker = saved("claude-agent-acp");
     for (statuses, expected) in [
         (vec![], Plan::Developer(Why::NoAccounts)),
         (vec![Status::Pending], Plan::Developer(Why::NoAccounts)),
-        (vec![Status::Revoked], auto(CLAUDE, &[], None)),
-        (
-            vec![Status::Pending, Status::Revoked],
-            auto(CLAUDE, &[], None),
-        ),
-        (vec![Status::OnHold], auto(CLAUDE, &[], None)),
+        (vec![Status::Revoked], auto(&[])),
+        (vec![Status::Pending, Status::Revoked], auto(&[])),
+        (vec![Status::OnHold], auto(&[])),
     ] {
         let state = fake();
         let accounts = statuses
@@ -384,6 +399,24 @@ async fn connection_decides_between_the_developer_profile_and_a_clear_refusal() 
             "{statuses:?}"
         );
     }
+    let state = fake();
+    write_store(
+        &state,
+        &owner(),
+        vec![account('a', CLAUDE, Status::Revoked)],
+    )
+    .await;
+    assert_eq!(
+        plan_of(&state, &Policy::on(), &saved("codex-acp")).await,
+        Plan::Developer(Why::NoAccounts)
+    );
+    let mut bound_codex = saved("codex-acp");
+    bound_codex.set_setting(Some(Setting::Default));
+    assert!(bound_codex.cross_provider);
+    assert_eq!(
+        plan_of(&state, &Policy::on(), &bound_codex).await,
+        auto(&[])
+    );
 }
 
 /// A new agent of an owner with a ready account routes on its first launch
@@ -738,9 +771,10 @@ async fn custom_lists_and_clears_keep_their_meaning() {
         .annotations
         .unwrap_or_default()
         .contains_key(MODE_ANNOTATION));
+    let root = "e".repeat(64);
     assert_eq!(
-        account_of(launch_in(&state, &policy, &"e".repeat(64), Requester::Owner).await),
-        id('a')
+        account_of(launch_in(&state, &policy, &root, Requester::Owner).await),
+        id(spread_pick(&root, &['a', 'b']))
     );
     // A stale revision conflicts unless the stored state already matches.
     let stale = op(
@@ -843,7 +877,8 @@ async fn the_preview_shows_every_worker() {
     assert_eq!(row["agent"], agent().public_key().to_hex());
     assert_eq!(row["setting"], "default");
     assert_eq!(row["uses"], "auto");
-    assert_eq!(row["provider"], CLAUDE);
+    // Automatic launches select across providers, so the row names none.
+    assert!(row.get("provider").is_none(), "{row}");
     assert_eq!(row["accounts"], json!([id('a'), id('b')]));
     assert_eq!(row["revision"], revision(&state));
     let off = op(
@@ -1007,9 +1042,10 @@ async fn untouched_agents_route_without_opt_in_and_explicit_settings_override() 
     )
     .await;
     assert_eq!(setting(&state), None);
+    let root = "2".repeat(64);
     assert_eq!(
-        account_of(launch_in(&state, &policy, &"2".repeat(64), Requester::Owner).await),
-        id('a')
+        account_of(launch_in(&state, &policy, &root, Requester::Owner).await),
+        id(spread_pick(&root, &['a', 'b']))
     );
     // A new agent registered after (a redeploy is the same write) routes too.
     register(&state, launch("claude-agent-acp")).await;
@@ -1091,9 +1127,10 @@ async fn following_the_default_after_a_custom_list_is_not_an_older_clear() {
     )
     .await;
     assert_eq!(reply["worker"]["uses"], "auto", "{reply}");
+    let root = "5".repeat(64);
     assert_eq!(
-        account_of(launch_in(&state, &policy, &"5".repeat(64), Requester::Owner).await),
-        id('a')
+        account_of(launch_in(&state, &policy, &root, Requester::Owner).await),
+        id(spread_pick(&root, &['a', 'b']))
     );
 }
 
@@ -1647,12 +1684,14 @@ async fn a_new_developer_session_never_reapplies_an_old_pin() {
     .await;
     let policy = Policy::on();
     let root = "6".repeat(64);
+    let pinned = spread_pick(&root, &['a', 'b']);
+    let other = if pinned == 'a' { 'b' } else { 'a' };
     launch_in(&state, &policy, &root, Requester::Owner)
         .await
         .unwrap()
         .unwrap();
     set_mode_to(&state, &policy, "off").await;
-    for live in [None, Some('b')] {
+    for live in [None, Some(other)] {
         session_on(&state, &root, false, live);
         assert!(
             launch_in(&state, &policy, &root, Requester::Owner)
@@ -1673,7 +1712,7 @@ async fn a_new_developer_session_never_reapplies_an_old_pin() {
     session(&state, &root, true);
     assert_eq!(
         account_of(launch_in(&state, &policy, &root, Requester::Owner).await),
-        id('a')
+        id(pinned)
     );
 }
 
@@ -2127,8 +2166,5 @@ async fn legacy_codex_rows_do_not_change_billing_but_revoked_worker_enrollment_s
     );
     revoked.codex_worker = Some(crate::work_accounts::CodexWorker::Revoked);
     write_store(&state, &owner(), vec![pending, revoked]).await;
-    assert_eq!(
-        plan_of(&state, &Policy::on(), &worker).await,
-        auto(CODEX, &[], None)
-    );
+    assert_eq!(plan_of(&state, &Policy::on(), &worker).await, auto(&[]));
 }

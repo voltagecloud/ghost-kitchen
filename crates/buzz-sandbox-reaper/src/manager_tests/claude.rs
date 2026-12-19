@@ -685,12 +685,39 @@ async fn the_claude_route_is_off_without_its_flag_or_a_routed_profile() {
     assert!(f.state.lock().unwrap().sandboxes.is_empty());
 }
 
-/// A Claude route runs only the Claude Code harness.
+/// A Claude route runs the Claude Code harness: it replaces a Codex
+/// worker's harness and drops the worker's Codex model, so a model name of
+/// one provider never reaches another. A harness it cannot replace is
+/// refused before any Sandbox.
+/// Mutation: keep the worker's model in `routing::route_model` for another
+/// provider → `BUZZ_ACP_MODEL` reaches the Claude runner.
 #[tokio::test]
-async fn a_claude_route_refuses_another_harness() {
+async fn a_claude_route_switches_a_codex_harness_and_refuses_one_it_cannot_replace() {
     let f = fixture(json!([{"provider": "claude", "account": claude_id()}])).await;
     let mut payload = launch_payload();
     payload["launch"]["command"] = json!("codex-acp");
+    payload["launch"]["args"] = json!(["-c", "model=gpt-5.5"]);
+    payload["launch"]["policy_env"] = json!({"BUZZ_ACP_MODEL": "gpt-5.5",
+        "CODEX_HOME": "/home/agent/.codex", "BUZZ_ACP_SESSION_POLICY": "thread"});
+    Registration::new(owner().public_key(), agent().public_key(), payload.clone())
+        .unwrap()
+        .save(f.manager.client.clone(), NAMESPACE)
+        .await
+        .unwrap();
+    let response = f.mention(&mention(&owner()), None).await;
+    assert_eq!(response["ok"], true, "{response}");
+    let sandbox = f.sandbox();
+    assert_runner(&f, &sandbox);
+    let env = f.launch_env(&sandbox);
+    assert_eq!(env["BUZZ_ACP_AGENT_COMMAND"], "claude-agent-acp");
+    assert_eq!(env["BUZZ_ACP_SESSION_POLICY"], "thread");
+    for key in ["BUZZ_ACP_MODEL", "BUZZ_ACP_AGENT_ARGS", "CODEX_HOME"] {
+        assert!(!env.contains_key(key), "{key} reached the Claude runner");
+    }
+    assert!(!sandbox.to_string().contains("gpt-5.5"));
+    f.clear_sandboxes();
+
+    payload["launch"]["command"] = json!("buzz-agent");
     Registration::new(owner().public_key(), agent().public_key(), payload)
         .unwrap()
         .save(f.manager.client.clone(), NAMESPACE)

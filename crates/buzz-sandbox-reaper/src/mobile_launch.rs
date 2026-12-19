@@ -124,6 +124,15 @@ pub(crate) struct Registration {
     /// a stale setting (`docs/work-account-routing.md` §Mixed versions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) automatic: Option<crate::auto_routing::Setting>,
+    /// Written with every automatic setting by managers that route
+    /// automatically across providers. A manager that routes only the
+    /// worker's own provider refuses this unknown field, so after a
+    /// rollback it refuses the worker instead of launching it on the
+    /// developer profile. A binding without it, from such a manager, is
+    /// rewritten before the worker's next automatic pin
+    /// ([`crate::auto_routing::fence`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) cross_provider: bool,
     /// The worker's setting: [`Self::automatic`], or `off` from the
     /// registration Secret's annotation
     /// ([`crate::auto_routing::MODE_ANNOTATION`]). `off` means what an older
@@ -154,6 +163,7 @@ impl Registration {
             routes: Vec::new(),
             policy: ListPolicy::default(),
             automatic: None,
+            cross_provider: false,
             mode: None,
         })
     }
@@ -164,20 +174,24 @@ impl Registration {
         use crate::auto_routing::Setting;
         let unrouted = self.routes.is_empty() && self.policy.is_default();
         match (self.version, self.automatic) {
-            (1, None) => unrouted,
-            (2, None) => !self.routes.is_empty() && routes_valid(&self.routes),
+            (1, None) => unrouted && !self.cross_provider,
+            (2, None) => {
+                !self.routes.is_empty() && routes_valid(&self.routes) && !self.cross_provider
+            }
             (2, Some(Setting::Auto | Setting::Default)) => unrouted,
             _ => false,
         }
     }
 
-    /// The version a list and automatic setting are stored as.
-    fn sync_version(&mut self) {
+    /// The version a list and automatic setting are stored as, and the
+    /// cross-provider marker every automatic setting carries.
+    pub(crate) fn sync_version(&mut self) {
         self.version = if self.routes.is_empty() && self.automatic.is_none() {
             1
         } else {
             2
         };
+        self.cross_provider = self.automatic.is_some();
     }
 
     /// Replace the owner's account list and its policy. An empty list drops
@@ -255,6 +269,7 @@ impl Registration {
                 routes: Vec::new(),
                 policy: ListPolicy::default(),
                 automatic: None,
+                cross_provider: false,
                 mode: None,
             };
             saved.set_routes(routes, policy);

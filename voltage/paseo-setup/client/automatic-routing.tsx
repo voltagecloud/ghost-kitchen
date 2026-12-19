@@ -19,8 +19,8 @@ const reasons: Record<string, string> = {
   private_worker: "It is a pilot worker that the operator manages.",
   no_subscription_harness: "Its harness uses no subscription that hosted agents can route.",
   provider_unsupported: "Hosted agents cannot run on this provider's subscription yet.",
-  no_connected_account: "You have no connected account for its provider.",
-  no_ready_account: "None of your accounts for its provider is ready, so its launches stop until one is. Connect or reconnect an account, or choose the developer profile.",
+  no_connected_account: "You have no connected account it can use.",
+  no_ready_account: "None of your accounts it can use is ready, so its launches stop until one is. Connect or reconnect an account, or choose the developer profile.",
 };
 const explain = (reason: string | undefined) => reason ? reasons[reason] ?? `Reason: ${reason}.` : undefined;
 
@@ -34,7 +34,11 @@ function summary(row: RoutingRow, accounts: HostedAccounts | null) {
   if (row.uses === "unknown") return "assignment unavailable · refresh routing";
   if (row.uses === "custom") return `custom order: ${named.join(", ")}`;
   if (row.uses === "developer") return "developer profile";
-  const provider = row.provider ? providerLabel(row.provider) : "its provider";
+  // A manager that routes across providers names no provider: the agent's
+  // harness follows each selected account. An older one routes only the
+  // agent's own provider and names it.
+  if (!row.provider) return named.length ? `your ready accounts, any provider: ${named.join(", ")}` : "your ready accounts (none ready)";
+  const provider = providerLabel(row.provider);
   return named.length ? `all ready ${provider} accounts: ${named.join(", ")}` : `all ready ${provider} accounts (none ready)`;
 }
 
