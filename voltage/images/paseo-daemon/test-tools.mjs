@@ -85,7 +85,7 @@ try {
   assert.ok(!(await call("buzz_write", "proactivity_configure", ["--tz", "America/New_York", "--start", "9", "--end", "17", "--days", "1,2,3,4,5"])).isError);
   assert.deepEqual((await records()).at(-1).args, ["mem", "proactivity", "configure", "--tz", "America/New_York", "--start", "9", "--end", "17", "--days", "1,2,3,4,5", "--owner", owner]);
   assert.ok(!(await call("buzz_write", "proactivity_record", ["--topic", "weekly-review", "--summary", "Offer weekly review summary"])).isError);
-  assert.deepEqual((await records()).at(-1).args, ["mem", "proactivity", "record", "--topic", "weekly-review", "--summary", "Offer weekly review summary", "--owner", owner, "--json"]);
+  assert.deepEqual((await records()).at(-1).args, ["mem", "proactivity", "record", "--topic", "weekly-review", "--summary=Offer weekly review summary", "--owner", owner, "--json"]);
   assert.ok(!(await call("buzz_write", "proactivity_resolve", ["--topic", "weekly-review", "--status", "declined"])).isError);
   assert.deepEqual((await records()).at(-1).args, ["mem", "proactivity", "resolve", "--topic", "weekly-review", "--status", "declined", "--owner", owner]);
   assert.ok(!(await call("buzz_write", "proactivity_reopen", ["--topic", "weekly-review"])).isError);

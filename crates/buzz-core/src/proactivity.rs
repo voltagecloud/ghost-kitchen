@@ -12,8 +12,8 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Datelike, Timelike, Utc};
-use chrono_tz::Tz;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Canonical NIP-AE slug storing the JSON proactivity state document.
@@ -181,10 +181,17 @@ impl WorkingHours {
     }
 
     /// Validate IANA timezone, hour bounds, and weekday list fail-closed.
-    pub fn validate(&self) -> Result<Tz, ProactivityError> {
-        let tz: Tz = self.tz.parse().map_err(|_| {
+    pub fn validate(&self) -> Result<TimeZone, ProactivityError> {
+        let tz = TimeZone::get(&self.tz).map_err(|_| {
             ProactivityError::InvalidWorkingHours(format!("invalid IANA timezone {:?}", self.tz))
         })?;
+        // Require canonical IANA casing/name so typos or loose aliases fail closed.
+        if tz.iana_name() != Some(self.tz.as_str()) {
+            return Err(ProactivityError::InvalidWorkingHours(format!(
+                "invalid IANA timezone {:?}",
+                self.tz
+            )));
+        }
         if self.start_hour > 23 {
             return Err(ProactivityError::InvalidWorkingHours(format!(
                 "start_hour {} must be in 0..=23",
@@ -219,13 +226,11 @@ impl WorkingHours {
         let now_i64 = i64::try_from(now_unix).map_err(|_| {
             ProactivityError::InvalidWorkingHours("timestamp exceeds i64 range".into())
         })?;
-        let Some(utc) = DateTime::<Utc>::from_timestamp(now_i64, 0) else {
-            return Err(ProactivityError::InvalidWorkingHours(
-                "timestamp out of UTC range".into(),
-            ));
-        };
-        let local = utc.with_timezone(&tz);
-        let weekday = local.weekday().number_from_monday() as u8;
+        let ts = Timestamp::from_second(now_i64).map_err(|_| {
+            ProactivityError::InvalidWorkingHours("timestamp out of UTC range".into())
+        })?;
+        let local = ts.to_zoned(tz);
+        let weekday = local.weekday().to_monday_one_offset() as u8;
         let hour = local.hour() as u8;
         Ok(self.days.contains(&weekday) && hour >= self.start_hour && hour < self.end_hour)
     }
@@ -672,7 +677,9 @@ mod tests {
     use super::*;
 
     fn unix(rfc3339: &str) -> u64 {
-        DateTime::parse_from_rfc3339(rfc3339).unwrap().timestamp() as u64
+        chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .timestamp() as u64
     }
 
     fn configured_ny_state() -> ProactivityState {

@@ -310,6 +310,11 @@ pub async fn cmd_playbook_workflow(
     }
 
     let target_channel = match (workflow_channel, scope) {
+        (Some(wf_ch), MemoryScope::Channel { channel_id }) if wf_ch != channel_id => {
+            return Err(CliError::Usage(format!(
+                "--workflow-channel ({wf_ch}) must match --channel ({channel_id}) for channel-scoped playbooks"
+            )));
+        }
         (Some(wf_ch), _) => wf_ch,
         (None, MemoryScope::Channel { channel_id }) => channel_id,
         (None, MemoryScope::Workspace) => {
@@ -493,6 +498,25 @@ mod tests {
             None,
             None,
             None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CliError::Usage(_)));
+        assert!(stored.lock().unwrap().is_empty());
+
+        // Channel-scoped install rejects mismatched --workflow-channel (trust-scope isolation)
+        let other_ch = Uuid::new_v4();
+        let err = cmd_playbook_workflow(
+            &client,
+            "skill/morning-brief",
+            false,
+            Some(target_ch),
+            "Assistant",
+            Some("0 14 * * 1-5"),
+            None,
+            None,
+            Some(other_ch),
             true,
         )
         .await

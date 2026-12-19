@@ -139,12 +139,16 @@ struct RecordReport {
     created_at: u64,
 }
 
+const PROACTIVITY_CAS_RETRIES: usize = 3;
+
 enum LoadedProactivity {
     Missing {
+        prior_head_id: Option<nostr::EventId>,
         prior_created_at: Option<u64>,
     },
     Valid {
         state: ProactivityState,
+        prior_head_id: nostr::EventId,
         prior_created_at: u64,
     },
     Corrupt {
@@ -170,12 +174,18 @@ async fn load_proactivity_state(
 ) -> Result<LoadedProactivity, CliError> {
     let agent = client.keys().public_key();
     let (head, body) = fetch_head(client, &agent, owner, PROACTIVITY_SLUG).await?;
-    let prior_created_at = head.map(|e| e.created_at.as_secs());
-    match (prior_created_at, body) {
-        (None, _) | (_, None) | (_, Some(Body::Memory { value: None, .. })) => {
-            Ok(LoadedProactivity::Missing { prior_created_at })
-        }
+    let prior_head_id = head.as_ref().map(|e| e.id);
+    let prior_created_at = head.as_ref().map(|e| e.created_at.as_secs());
+    match (prior_head_id, prior_created_at, body) {
+        (None, _, _)
+        | (_, None, _)
+        | (_, _, None)
+        | (_, _, Some(Body::Memory { value: None, .. })) => Ok(LoadedProactivity::Missing {
+            prior_head_id,
+            prior_created_at,
+        }),
         (
+            Some(head_id),
             Some(ts),
             Some(Body::Memory {
                 value: Some(raw), ..
@@ -183,13 +193,14 @@ async fn load_proactivity_state(
         ) => match ProactivityState::from_json(&raw) {
             Ok(state) => Ok(LoadedProactivity::Valid {
                 state,
+                prior_head_id: head_id,
                 prior_created_at: ts,
             }),
             Err(e) => Ok(LoadedProactivity::Corrupt {
                 detail: e.to_string(),
             }),
         },
-        (_, Some(Body::Core { .. })) => Ok(LoadedProactivity::Corrupt {
+        (_, _, Some(Body::Core { .. })) => Ok(LoadedProactivity::Corrupt {
             detail: "unexpected core body stored at mem/proactivity".into(),
         }),
     }
@@ -199,6 +210,7 @@ async fn save_proactivity_state(
     client: &BuzzClient,
     owner: &nostr::PublicKey,
     state: &ProactivityState,
+    prior_head_id: Option<&nostr::EventId>,
     prior_created_at: Option<u64>,
     now_unix: u64,
 ) -> Result<(String, u64), CliError> {
@@ -208,8 +220,14 @@ async fn save_proactivity_state(
         value: Some(payload),
     };
     let created_at = engram::monotonic_created_at(now_unix, prior_created_at);
-    let event = engram::build_event(client.keys(), owner, &body, created_at)
-        .map_err(|e| CliError::Other(format!("build event failed: {e}")))?;
+    let event = engram::build_event_with_expected_revision(
+        client.keys(),
+        owner,
+        &body,
+        created_at,
+        Some(prior_head_id),
+    )
+    .map_err(|e| CliError::Other(format!("build event failed: {e}")))?;
     let event_id = event.id.to_hex();
     submit_engram(client, event).await?;
     Ok((event_id, created_at))
@@ -384,29 +402,56 @@ async fn cmd_configure_at(
     let working_hours = WorkingHours::new(tz, start, end, days).map_err(map_proactivity_err)?;
 
     let owner = resolve_owner(client, owner_flag)?;
-    let (mut state, prior_created_at) = match load_proactivity_state(client, &owner).await? {
-        LoadedProactivity::Missing { prior_created_at } => {
-            (ProactivityState::new(), prior_created_at)
-        }
-        LoadedProactivity::Valid {
-            state,
+    for attempt in 0..=PROACTIVITY_CAS_RETRIES {
+        let (mut state, prior_head_id, prior_created_at) =
+            match load_proactivity_state(client, &owner).await? {
+                LoadedProactivity::Missing {
+                    prior_head_id,
+                    prior_created_at,
+                } => (ProactivityState::new(), prior_head_id, prior_created_at),
+                LoadedProactivity::Valid {
+                    state,
+                    prior_head_id,
+                    prior_created_at,
+                } => (state, Some(prior_head_id), Some(prior_created_at)),
+                LoadedProactivity::Corrupt { detail } => {
+                    return Err(CliError::Other(format!(
+                        "refusing to overwrite corrupt `{PROACTIVITY_SLUG}` state: {detail}"
+                    )));
+                }
+            };
+
+        state
+            .configure(
+                working_hours.clone(),
+                min_interval_hours,
+                unanswered_cooldown_days,
+            )
+            .map_err(map_proactivity_err)?;
+
+        match save_proactivity_state(
+            client,
+            &owner,
+            &state,
+            prior_head_id.as_ref(),
             prior_created_at,
-        } => (state, Some(prior_created_at)),
-        LoadedProactivity::Corrupt { detail } => {
-            return Err(CliError::Other(format!(
-                "refusing to overwrite corrupt `{PROACTIVITY_SLUG}` state: {detail}"
-            )));
+            now_unix,
+        )
+        .await
+        {
+            Ok((event_id, created_at)) => {
+                eprintln!(
+                    "configured {PROACTIVITY_SLUG} (event {event_id}, created_at {created_at})"
+                );
+                return Ok(());
+            }
+            Err(CliError::Conflict(_)) if attempt < PROACTIVITY_CAS_RETRIES => continue,
+            Err(err) => return Err(err),
         }
-    };
-
-    state
-        .configure(working_hours, min_interval_hours, unanswered_cooldown_days)
-        .map_err(map_proactivity_err)?;
-
-    let (event_id, created_at) =
-        save_proactivity_state(client, &owner, &state, prior_created_at, now_unix).await?;
-    eprintln!("configured {PROACTIVITY_SLUG} (event {event_id}, created_at {created_at})");
-    Ok(())
+    }
+    Err(CliError::Conflict(format!(
+        "failed to configure `{PROACTIVITY_SLUG}` after {PROACTIVITY_CAS_RETRIES} conflict retries"
+    )))
 }
 
 /// `buzz mem proactivity record`
@@ -432,42 +477,44 @@ async fn cmd_record_at(
     let clean_summary = validate_summary(summary).map_err(map_proactivity_err)?;
     let owner = resolve_owner(client, owner_flag)?;
 
-    let (mut state, prior_created_at) = match load_proactivity_state(client, &owner).await? {
-        LoadedProactivity::Missing { .. } => {
-            let decision = OfferDecision::deny(
-                topic,
-                DenyReason::NotConfigured,
-                format!("`{PROACTIVITY_SLUG}` is missing; refusing to record proactive offer"),
-                None,
-            );
-            if json {
-                println!("{}", serde_json::to_string(&decision).unwrap_or_default());
+    let (mut state, prior_head_id, prior_created_at) =
+        match load_proactivity_state(client, &owner).await? {
+            LoadedProactivity::Missing { .. } => {
+                let decision = OfferDecision::deny(
+                    topic,
+                    DenyReason::NotConfigured,
+                    format!("`{PROACTIVITY_SLUG}` is missing; refusing to record proactive offer"),
+                    None,
+                );
+                if json {
+                    println!("{}", serde_json::to_string(&decision).unwrap_or_default());
+                }
+                return Err(CliError::Other(format!(
+                    "proactive offer denied (not_configured): {}",
+                    decision.message
+                )));
             }
-            return Err(CliError::Other(format!(
-                "proactive offer denied (not_configured): {}",
-                decision.message
-            )));
-        }
-        LoadedProactivity::Corrupt { detail } => {
-            let decision = OfferDecision::deny(
-                topic,
-                DenyReason::CorruptState,
-                format!("`{PROACTIVITY_SLUG}` is corrupt: {detail}"),
-                None,
-            );
-            if json {
-                println!("{}", serde_json::to_string(&decision).unwrap_or_default());
+            LoadedProactivity::Corrupt { detail } => {
+                let decision = OfferDecision::deny(
+                    topic,
+                    DenyReason::CorruptState,
+                    format!("`{PROACTIVITY_SLUG}` is corrupt: {detail}"),
+                    None,
+                );
+                if json {
+                    println!("{}", serde_json::to_string(&decision).unwrap_or_default());
+                }
+                return Err(CliError::Other(format!(
+                    "proactive offer denied (corrupt_state): {}",
+                    decision.message
+                )));
             }
-            return Err(CliError::Other(format!(
-                "proactive offer denied (corrupt_state): {}",
-                decision.message
-            )));
-        }
-        LoadedProactivity::Valid {
-            state,
-            prior_created_at,
-        } => (state, Some(prior_created_at)),
-    };
+            LoadedProactivity::Valid {
+                state,
+                prior_head_id,
+                prior_created_at,
+            } => (state, prior_head_id, Some(prior_created_at)),
+        };
 
     let decision = state.can_offer(topic, now_unix);
     if !decision.allowed {
@@ -488,10 +535,17 @@ async fn cmd_record_at(
         .record_offer(topic, &clean_summary, now_unix)
         .map_err(map_proactivity_err)?;
 
-    // Fail-closed: persist via CAS BEFORE reporting success to caller so the
-    // caller never sends an offer unless the ledger update is committed.
-    let (event_id, created_at) =
-        save_proactivity_state(client, &owner, &state, prior_created_at, now_unix).await?;
+    // Fail-closed: persist via relay-enforced CAS BEFORE reporting success to
+    // caller so a concurrent writer causes an abort instead of duplicate offers.
+    let (event_id, created_at) = save_proactivity_state(
+        client,
+        &owner,
+        &state,
+        Some(&prior_head_id),
+        prior_created_at,
+        now_unix,
+    )
+    .await?;
 
     if json {
         let report = RecordReport {
@@ -528,33 +582,54 @@ async fn cmd_resolve_at(
 ) -> Result<(), CliError> {
     validate_topic(topic).map_err(map_proactivity_err)?;
     let owner = resolve_owner(client, owner_flag)?;
-    let (mut state, prior_created_at) = match load_proactivity_state(client, &owner).await? {
-        LoadedProactivity::Missing { prior_created_at } => {
-            (ProactivityState::new(), prior_created_at)
-        }
-        LoadedProactivity::Valid {
-            state,
-            prior_created_at,
-        } => (state, Some(prior_created_at)),
-        LoadedProactivity::Corrupt { detail } => {
-            return Err(CliError::Other(format!(
-                "refusing to update corrupt `{PROACTIVITY_SLUG}` state: {detail}"
-            )));
-        }
-    };
-
     let resolution: OfferResolution = status.into();
-    let updated = state
-        .resolve_topic(topic, resolution, now_unix)
-        .map_err(map_proactivity_err)?;
+    for attempt in 0..=PROACTIVITY_CAS_RETRIES {
+        let (mut state, prior_head_id, prior_created_at) =
+            match load_proactivity_state(client, &owner).await? {
+                LoadedProactivity::Missing {
+                    prior_head_id,
+                    prior_created_at,
+                } => (ProactivityState::new(), prior_head_id, prior_created_at),
+                LoadedProactivity::Valid {
+                    state,
+                    prior_head_id,
+                    prior_created_at,
+                } => (state, Some(prior_head_id), Some(prior_created_at)),
+                LoadedProactivity::Corrupt { detail } => {
+                    return Err(CliError::Other(format!(
+                        "refusing to update corrupt `{PROACTIVITY_SLUG}` state: {detail}"
+                    )));
+                }
+            };
 
-    let (event_id, created_at) =
-        save_proactivity_state(client, &owner, &state, prior_created_at, now_unix).await?;
-    eprintln!(
-        "resolved `{topic}` as {:?} ({updated} pending offer(s) updated, event {event_id}, created_at {created_at})",
-        resolution
-    );
-    Ok(())
+        let updated = state
+            .resolve_topic(topic, resolution, now_unix)
+            .map_err(map_proactivity_err)?;
+
+        match save_proactivity_state(
+            client,
+            &owner,
+            &state,
+            prior_head_id.as_ref(),
+            prior_created_at,
+            now_unix,
+        )
+        .await
+        {
+            Ok((event_id, created_at)) => {
+                eprintln!(
+                    "resolved `{topic}` as {:?} ({updated} pending offer(s) updated, event {event_id}, created_at {created_at})",
+                    resolution
+                );
+                return Ok(());
+            }
+            Err(CliError::Conflict(_)) if attempt < PROACTIVITY_CAS_RETRIES => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(CliError::Conflict(format!(
+        "failed to resolve `{topic}` in `{PROACTIVITY_SLUG}` after {PROACTIVITY_CAS_RETRIES} conflict retries"
+    )))
 }
 
 /// `buzz mem proactivity reopen`
@@ -574,30 +649,50 @@ async fn cmd_reopen_at(
 ) -> Result<(), CliError> {
     validate_topic(topic).map_err(map_proactivity_err)?;
     let owner = resolve_owner(client, owner_flag)?;
-    let (mut state, prior_created_at) = match load_proactivity_state(client, &owner).await? {
-        LoadedProactivity::Missing { .. } => {
-            return Err(CliError::NotFound(format!(
-                "`{PROACTIVITY_SLUG}` is not configured"
-            )));
-        }
-        LoadedProactivity::Valid {
-            state,
-            prior_created_at,
-        } => (state, Some(prior_created_at)),
-        LoadedProactivity::Corrupt { detail } => {
-            return Err(CliError::Other(format!(
-                "refusing to update corrupt `{PROACTIVITY_SLUG}` state: {detail}"
-            )));
-        }
-    };
+    for attempt in 0..=PROACTIVITY_CAS_RETRIES {
+        let (mut state, prior_head_id, prior_created_at) =
+            match load_proactivity_state(client, &owner).await? {
+                LoadedProactivity::Missing { .. } => {
+                    return Err(CliError::NotFound(format!(
+                        "`{PROACTIVITY_SLUG}` is not configured"
+                    )));
+                }
+                LoadedProactivity::Valid {
+                    state,
+                    prior_head_id,
+                    prior_created_at,
+                } => (state, prior_head_id, Some(prior_created_at)),
+                LoadedProactivity::Corrupt { detail } => {
+                    return Err(CliError::Other(format!(
+                        "refusing to update corrupt `{PROACTIVITY_SLUG}` state: {detail}"
+                    )));
+                }
+            };
 
-    let was_declined = state.reopen_topic(topic).map_err(map_proactivity_err)?;
-    let (event_id, created_at) =
-        save_proactivity_state(client, &owner, &state, prior_created_at, now_unix).await?;
-    eprintln!(
-        "reopened `{topic}` (was_declined={was_declined}, event {event_id}, created_at {created_at})"
-    );
-    Ok(())
+        let was_declined = state.reopen_topic(topic).map_err(map_proactivity_err)?;
+        match save_proactivity_state(
+            client,
+            &owner,
+            &state,
+            Some(&prior_head_id),
+            prior_created_at,
+            now_unix,
+        )
+        .await
+        {
+            Ok((event_id, created_at)) => {
+                eprintln!(
+                    "reopened `{topic}` (was_declined={was_declined}, event {event_id}, created_at {created_at})"
+                );
+                return Ok(());
+            }
+            Err(CliError::Conflict(_)) if attempt < PROACTIVITY_CAS_RETRIES => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(CliError::Conflict(format!(
+        "failed to reopen `{topic}` in `{PROACTIVITY_SLUG}` after {PROACTIVITY_CAS_RETRIES} conflict retries"
+    )))
 }
 
 pub async fn dispatch(cmd: ProactivityCmd, client: &BuzzClient) -> Result<(), CliError> {

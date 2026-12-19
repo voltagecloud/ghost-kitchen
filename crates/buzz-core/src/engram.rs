@@ -438,6 +438,22 @@ pub fn build_event(
     body: &Body,
     created_at: u64,
 ) -> Result<Event, EngramError> {
+    build_event_with_expected_revision(agent_keys, owner_pubkey, body, created_at, None)
+}
+
+/// Build and sign a NIP-AE (`kind:30174`) engram event with an optional
+/// relay-enforced optimistic-concurrency precondition (`["expected-revision", "none" | "<64-hex>"]`).
+///
+/// - `expected_revision = None` — unconditional NIP-33 LWW replace (legacy default).
+/// - `expected_revision = Some(None)` — require no existing head (`"none"` / create-only).
+/// - `expected_revision = Some(Some(head_id))` — require live head event ID to equal `head_id`.
+pub fn build_event_with_expected_revision(
+    agent_keys: &Keys,
+    owner_pubkey: &PublicKey,
+    body: &Body,
+    created_at: u64,
+    expected_revision: Option<Option<&nostr::EventId>>,
+) -> Result<Event, EngramError> {
     let plaintext = body.to_json_bytes();
     if plaintext.len() > NIP44_PLAINTEXT_MAX {
         return Err(EngramError::BodyTooLarge(plaintext.len()));
@@ -459,11 +475,21 @@ pub fn build_event(
     .map_err(|e| EngramError::Encrypt(e.to_string()))?;
 
     let d = d_tag(&k_c, body.slug());
-    let tags = vec![
+    let mut tags = vec![
         Tag::parse(["d", &d]).map_err(|e| EngramError::Encrypt(e.to_string()))?,
         Tag::parse(["p", &owner_pubkey.to_hex()])
             .map_err(|e| EngramError::Encrypt(e.to_string()))?,
     ];
+    if let Some(expected) = expected_revision {
+        let rev_val = match expected {
+            None => "none".to_string(),
+            Some(id) => id.to_hex(),
+        };
+        tags.push(
+            Tag::parse(["expected-revision", &rev_val])
+                .map_err(|e| EngramError::Encrypt(e.to_string()))?,
+        );
+    }
 
     EventBuilder::new(Kind::Custom(KIND_AGENT_ENGRAM as u16), ciphertext)
         .tags(tags)

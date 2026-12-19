@@ -217,9 +217,12 @@ export function buildMemoryInvocation(operation, args = [], text, owner) {
       if (!summary.length || rawSummary.length > 280 || summary.length > 280) {
         throw new Error("proactivity_record --summary must be 1..=280 characters");
       }
+      if (summary.startsWith("-")) {
+        throw new Error("proactivity_record --summary must not start with '-'");
+      }
       return [
         "/usr/local/bin/buzz",
-        ["mem", "proactivity", "record", "--topic", topic, "--summary", summary, "--owner", boundOwner, "--json"],
+        ["mem", "proactivity", "record", "--topic", topic, `--summary=${summary}`, "--owner", boundOwner, "--json"],
         undefined,
       ];
     }
@@ -257,6 +260,13 @@ export function buildMemoryInvocation(operation, args = [], text, owner) {
     const count = action === "list" ? 0 : action === "patch" ? 2 : 1;
     if (args.length !== count || (count && !ENG_SLUG.test(args[0])) || (action === "patch" && !HEX64.test(args[1]))) {
       throw new Error("invalid memory slug or base hash");
+    }
+    const isWriteAction = ["set", "append", "patch", "remove"].includes(action);
+    if (isWriteAction) {
+      const normalizedTarget = args[0].toLowerCase();
+      if (normalizedTarget === "mem/proactivity" || normalizedTarget === "proactivity") {
+        throw new Error(`${operation} cannot modify mem/proactivity; use proactivity_* operations`);
+      }
     }
     if (action === "append") {
       if (args[0].toLowerCase() === "core") {

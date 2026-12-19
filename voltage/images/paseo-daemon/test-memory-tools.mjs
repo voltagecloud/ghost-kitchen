@@ -94,6 +94,14 @@ test("memory_append rejects core, empty text, missing text, bad slugs, and missi
   assert.throws(() => buildMemoryInvocation("memory_append", ["mem/buffer", "extra"], "note", OWNER), /invalid memory slug/);
   assert.throws(() => buildMemoryInvocation("memory_append", ["mem/buffer"], "note", ""), /configured owner/);
   assert.throws(() => buildMemoryInvocation("memory_append", ["mem/buffer"], "note", "not-hex"), /configured owner/);
+
+  // All direct memory write ops must reject mem/proactivity (and shorthand proactivity).
+  for (const slugTarget of ["mem/proactivity", "MEM/PROACTIVITY", "proactivity", "Proactivity"]) {
+    assert.throws(() => buildMemoryInvocation("memory_set", [slugTarget], "{}", OWNER), /proactivity_\*/);
+    assert.throws(() => buildMemoryInvocation("memory_append", [slugTarget], "note", OWNER), /proactivity_\*/);
+    assert.throws(() => buildMemoryInvocation("memory_patch", [slugTarget, HASH], "@@ -1 +1 @@\n-a\n+b\n", OWNER), /proactivity_\*/);
+    assert.throws(() => buildMemoryInvocation("memory_remove", [slugTarget], undefined, OWNER), /proactivity_\*/);
+  }
 });
 
 test("shared_memory_list and shared_memory_get strictly validate NIP-SM slugs and scope flags", () => {
@@ -189,7 +197,7 @@ test("proactivity read and write operations emit exact CLI commands and fail clo
   );
   assert.deepEqual(
     buildMemoryInvocation("proactivity_record", ["--topic", "goal_1", "--summary", "  Check milestone status  "], undefined, OWNER),
-    ["/usr/local/bin/buzz", ["mem", "proactivity", "record", "--topic", "goal_1", "--summary", "Check milestone status", "--owner", OWNER, "--json"], undefined],
+    ["/usr/local/bin/buzz", ["mem", "proactivity", "record", "--topic", "goal_1", "--summary=Check milestone status", "--owner", OWNER, "--json"], undefined],
   );
   assert.deepEqual(
     buildMemoryInvocation("proactivity_resolve", ["--topic", "goal_1", "--status", "accepted"], undefined, OWNER),
@@ -245,6 +253,7 @@ test("proactivity read and write operations emit exact CLI commands and fail clo
     ["proactivity_record", ["--topic", "a", "--summary", "hello\nworld"]],
     ["proactivity_record", ["--topic", "a", "--summary", "hello\x00world"]],
     ["proactivity_record", ["--topic", "a", "--summary", "--injected"]],
+    ["proactivity_record", ["--topic", "a", "--summary", " --help"]],
     ["proactivity_resolve", ["--topic", "a"]],
     ["proactivity_resolve", ["--topic", "a", "--status", "pending"]],
     ["proactivity_resolve", ["--topic", "a", "--status", "ACCEPTED"]],

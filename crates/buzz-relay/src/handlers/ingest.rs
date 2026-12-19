@@ -4542,10 +4542,16 @@ async fn ingest_event_inner_operation(
         });
     }
 
-    // Parse a canvas `expected-revision` precondition once, ahead of the write
-    // dispatch. Malformed or duplicate tags reject here (never reaching the DB);
-    // an absent tag yields `None`, routing canvas writes to the generic append.
+    // Parse a canvas or engram `expected-revision` precondition once, ahead of
+    // the write dispatch. Malformed or duplicate tags reject here (never
+    // reaching the DB); an absent tag yields `None`, preserving unconditional
+    // behavior.
     let canvas_revision_spec = if kind_u32 == KIND_CANVAS {
+        parse_canvas_expected_revision(&event)?
+    } else {
+        None
+    };
+    let engram_revision_spec = if kind_u32 == KIND_AGENT_ENGRAM {
         parse_canvas_expected_revision(&event)?
     } else {
         None
@@ -4833,11 +4839,58 @@ async fn ingest_event_inner_operation(
                 buzz_db::event::D_TAG_MAX_LEN,
             )));
         }
-        state
-            .db
-            .replace_parameterized_event(tenant.community(), &event, &d_tag, channel_id)
-            .await
-            .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+        if let Some(spec) = engram_revision_spec.as_ref() {
+            use buzz_db::replaceable::{
+                ParameterizedReplacePrecondition, ParameterizedReplaceStatus,
+            };
+            let precondition = match spec {
+                CanvasRevisionSpec::NoHead => ParameterizedReplacePrecondition::CreateOnly,
+                CanvasRevisionSpec::Head(id) => {
+                    ParameterizedReplacePrecondition::ExpectedRevision(id.as_slice())
+                }
+            };
+            let result = state
+                .db
+                .replace_parameterized_event_with_precondition(
+                    tenant.community(),
+                    &event,
+                    &d_tag,
+                    channel_id,
+                    precondition,
+                )
+                .await
+                .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?;
+            match result.status {
+                ParameterizedReplaceStatus::RevisionMissing => {
+                    return Err(IngestError::CanvasConflict(
+                        "conflict: engram revision does not exist".into(),
+                    ));
+                }
+                ParameterizedReplaceStatus::RevisionMismatch => {
+                    return Err(IngestError::CanvasConflict(
+                        "conflict: engram changed since it was loaded".into(),
+                    ));
+                }
+                ParameterizedReplaceStatus::Superseded => {
+                    return Err(IngestError::CanvasConflict(
+                        "conflict: engram write does not supersede the current head".into(),
+                    ));
+                }
+                ParameterizedReplaceStatus::ReplayOnlyMiss => {
+                    return Err(IngestError::CanvasConflict(
+                        "conflict: engram replay precondition did not match current head".into(),
+                    ));
+                }
+                ParameterizedReplaceStatus::Inserted => (result.event, true),
+                ParameterizedReplaceStatus::Duplicate => (result.event, false),
+            }
+        } else {
+            state
+                .db
+                .replace_parameterized_event(tenant.community(), &event, &d_tag, channel_id)
+                .await
+                .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+        }
     } else if let Some(spec) = canvas_revision_spec.as_ref() {
         // Canvas write carrying an optimistic-concurrency precondition. Plain
         // canvas writes (no `expected-revision` tag) fall through to the generic
@@ -8948,6 +9001,154 @@ mod postgres_tests {
         ingest_event_inner(&state, &tracer, &tenant, untagged, make_auth(&author))
             .await
             .expect("untagged canvas write must append unconditionally");
+    }
+
+    /// Engram (`kind:30174`) `expected-revision` CAS rejects RevisionMissing,
+    /// RevisionMismatch, and Superseded with `CanvasConflict` (409), while
+    /// accepting CreateOnly (`none`), matching head advances, and exact replay.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn engram_expected_revision_cas_rejects_missing_mismatch_and_superseded() {
+        use buzz_core::engram::{build_event_with_expected_revision, Body};
+        use nostr::{EventId, Keys};
+
+        let db_url = std::env::var("BUZZ_TEST_DATABASE_URL")
+            .or_else(|_| std::env::var("DATABASE_URL"))
+            .unwrap_or_else(|_| "postgres://buzz:buzz_dev@localhost:5432/buzz".to_string()); // sadscan:disable np.postgres.1
+        let pool = sqlx::PgPool::connect(&db_url)
+            .await
+            .expect("connect test Postgres");
+        let state = build_canvas_ingest_state(&db_url, &pool).await;
+
+        let host = format!("engram-cas-wiring-{}.test", Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(&host)
+            .await
+            .expect("ensure community")
+            .id;
+        let tenant = TenantContext::resolved(community, &host);
+        let tracer: Arc<dyn buzz_conformance::Tracer> = Arc::new(VecTracer::default());
+
+        let agent = Keys::generate();
+        let owner = Keys::generate();
+        let make_auth = || IngestAuth::Http {
+            pubkey: agent.public_key(),
+            scopes: vec![Scope::UsersWrite],
+            auth_method: HttpAuthMethod::Nip98,
+        };
+        let now = chrono::Utc::now().timestamp() as u64;
+        let body = |val: &str| Body::Memory {
+            slug: "mem/buffer".to_string(),
+            value: Some(val.to_string()),
+        };
+
+        // 1. RevisionMissing: ExpectedRevision on vacant coordinate → CanvasConflict (409)
+        let phantom_id = EventId::from_byte_array([0xab; 32]);
+        let missing_rev = build_event_with_expected_revision(
+            &agent,
+            &owner.public_key(),
+            &body("missing"),
+            now,
+            Some(Some(&phantom_id)),
+        )
+        .unwrap();
+        let err = match ingest_event_inner(&state, &tracer, &tenant, missing_rev, make_auth()).await
+        {
+            Ok(_) => panic!("ExpectedRevision on vacant coordinate must fail with conflict"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, IngestError::CanvasConflict(msg) if msg.contains("does not exist")),
+            "expected RevisionMissing conflict, got {err:?}"
+        );
+
+        // 2. CreateOnly (`none`) on vacant coordinate → Inserted
+        let first = build_event_with_expected_revision(
+            &agent,
+            &owner.public_key(),
+            &body("v1"),
+            now + 10,
+            Some(None),
+        )
+        .unwrap();
+        let first_id = first.id;
+        ingest_event_inner(&state, &tracer, &tenant, first.clone(), make_auth())
+            .await
+            .expect("CreateOnly on vacant coordinate must succeed");
+
+        // 3. Exact replay of live head → Duplicate (Ok, idempotent)
+        ingest_event_inner(&state, &tracer, &tenant, first, make_auth())
+            .await
+            .expect("exact replay of live head must succeed idempotently");
+
+        // 4. CreateOnly (`none`) on occupied coordinate → RevisionMismatch (409)
+        let dup_create = build_event_with_expected_revision(
+            &agent,
+            &owner.public_key(),
+            &body("v1-race"),
+            now + 11,
+            Some(None),
+        )
+        .unwrap();
+        let err = match ingest_event_inner(&state, &tracer, &tenant, dup_create, make_auth()).await
+        {
+            Ok(_) => panic!("CreateOnly on occupied coordinate must fail with conflict"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, IngestError::CanvasConflict(msg) if msg.starts_with("conflict:")),
+            "expected RevisionMismatch conflict, got {err:?}"
+        );
+
+        // 5. Superseded: matching expected-revision but older created_at → CanvasConflict (409)
+        let older_ts = build_event_with_expected_revision(
+            &agent,
+            &owner.public_key(),
+            &body("stale-clock"),
+            now + 5,
+            Some(Some(&first_id)),
+        )
+        .unwrap();
+        let err = match ingest_event_inner(&state, &tracer, &tenant, older_ts, make_auth()).await {
+            Ok(_) => panic!("Superseded write with older created_at must fail with conflict"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, IngestError::CanvasConflict(msg) if msg.contains("does not supersede")),
+            "expected Superseded conflict, got {err:?}"
+        );
+
+        // 6. Valid advance with matching expected-revision and newer created_at → Inserted
+        let second = build_event_with_expected_revision(
+            &agent,
+            &owner.public_key(),
+            &body("v2"),
+            now + 12,
+            Some(Some(&first_id)),
+        )
+        .unwrap();
+        ingest_event_inner(&state, &tracer, &tenant, second, make_auth())
+            .await
+            .expect("matching expected-revision with newer created_at must succeed");
+
+        // 7. Stale competitor referencing first_id after second landed → RevisionMismatch (409)
+        let stale = build_event_with_expected_revision(
+            &agent,
+            &owner.public_key(),
+            &body("v2-race"),
+            now + 13,
+            Some(Some(&first_id)),
+        )
+        .unwrap();
+        let err = match ingest_event_inner(&state, &tracer, &tenant, stale, make_auth()).await {
+            Ok(_) => panic!("stale expected-revision must fail with conflict"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, IngestError::CanvasConflict(msg) if msg.contains("changed since it was loaded")),
+            "expected RevisionMismatch conflict, got {err:?}"
+        );
     }
 
     /// A channel-scoped token gets the same kind 5 rejection for a target it

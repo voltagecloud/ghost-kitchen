@@ -101,7 +101,15 @@ pub(crate) async fn submit_engram(
     client: &BuzzClient,
     event: nostr::Event,
 ) -> Result<(), CliError> {
-    let raw = client.submit_event(event).await?;
+    let raw = match client.submit_event(event).await {
+        Ok(raw) => raw,
+        Err(CliError::Relay { status: 409, body }) => {
+            return Err(CliError::Conflict(format!(
+                "relay reported engram revision conflict: {body}"
+            )));
+        }
+        Err(other) => return Err(other),
+    };
     let parsed: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| CliError::Other(format!("relay response is not JSON: {e} ({raw})")))?;
     let accepted = parsed
@@ -110,6 +118,9 @@ pub(crate) async fn submit_engram(
         .unwrap_or(false);
     let message = parsed.get("message").and_then(|v| v.as_str()).unwrap_or("");
     if !accepted {
+        if message.starts_with("conflict:") {
+            return Err(CliError::Conflict(message.to_string()));
+        }
         return Err(CliError::Other(format!("relay rejected event: {message}")));
     }
     if message.starts_with("duplicate:") || message == "duplicate" {
@@ -162,6 +173,7 @@ pub(crate) async fn fetch_head(
         "authors": [agent.to_hex()],
         "#d": [d],
         "#p": [owner.to_hex()],
+        "consistency": "strong",
         "limit": 16,
     });
     let raw = client.query(&filter).await?;
@@ -699,8 +711,14 @@ pub async fn cmd_patch(
     let created_at = engram::monotonic_created_at(now_secs(), prior_created_at);
 
     let agent = client.keys();
-    let event = engram::build_event(agent, &owner, &body, created_at)
-        .map_err(|e| CliError::Other(format!("build event failed: {e}")))?;
+    let event = engram::build_event_with_expected_revision(
+        agent,
+        &owner,
+        &body,
+        created_at,
+        Some(Some(&head.id)),
+    )
+    .map_err(|e| CliError::Other(format!("build event failed: {e}")))?;
     let id = event.id.to_hex();
     submit_engram(client, event).await?;
     eprintln!("wrote {slug} (event {id}, created_at {created_at}, sha256 {new_hash})");
@@ -801,6 +819,12 @@ pub async fn cmd_append(
             "cannot append to `core`; use `buzz mem patch core --base-hash <hex>` instead".into(),
         ));
     }
+    if slug == buzz_core::proactivity::PROACTIVITY_SLUG {
+        return Err(CliError::Usage(
+            "cannot append to `mem/proactivity`; use `buzz mem proactivity` subcommands instead"
+                .into(),
+        ));
+    }
     let addition = read_value_or_stdin(raw_value, allow_empty)?;
     let owner = resolve_owner(client, owner_flag)?;
     let agent_pubkey = client.keys().public_key();
@@ -833,17 +857,24 @@ pub async fn cmd_append(
             slug: slug.clone(),
             value: Some(combined),
         };
-        let prior_created_at = head.map(|e| e.created_at.as_secs());
+        let prior_created_at = head.as_ref().map(|e| e.created_at.as_secs());
+        let expected_head = head.as_ref().map(|e| &e.id);
         let created_at = engram::monotonic_created_at(now_secs(), prior_created_at);
 
-        let event =
-            engram::build_event(client.keys(), &owner, &body, created_at).map_err(|e| match e {
-                EngramError::BodyTooLarge(n) => CliError::Usage(format!(
-                    "serialized engram body exceeds {}-byte NIP-44 plaintext limit ({n} bytes)",
-                    engram::NIP44_PLAINTEXT_MAX
-                )),
-                other => CliError::Other(format!("build event failed: {other}")),
-            })?;
+        let event = engram::build_event_with_expected_revision(
+            client.keys(),
+            &owner,
+            &body,
+            created_at,
+            Some(expected_head),
+        )
+        .map_err(|e| match e {
+            EngramError::BodyTooLarge(n) => CliError::Usage(format!(
+                "serialized engram body exceeds {}-byte NIP-44 plaintext limit ({n} bytes)",
+                engram::NIP44_PLAINTEXT_MAX
+            )),
+            other => CliError::Other(format!("build event failed: {other}")),
+        })?;
         let id = event.id.to_hex();
 
         match submit_engram(client, event).await {
