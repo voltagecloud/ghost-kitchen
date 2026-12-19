@@ -1706,7 +1706,8 @@ pub(crate) fn format_event_block(
     };
 
     let handoff_hint = if matches!(kind, 9 | 40002)
-        && buzz_sdk::sharing::task::origin(&be.event).is_ok_and(|origin| origin.is_some())
+        && matches!(buzz_sdk::sharing::task::origin(&be.event), Ok(Some(_)))
+        && matches!(buzz_sdk::sharing::task::completion(&be.event), Ok(None))
     {
         format!("Shared task reply: If this event delegates work to you, send the outcome once using `buzz agents return --from {event_id} --message -` with the result on stdin. An ordinary message or @mention cannot return the result. If this event is a result you requested, use it and continue your work.
 ")
@@ -5527,15 +5528,13 @@ mod tests {
     #[test]
     fn shared_task_reply_names_the_current_handoff_event() {
         let channel = Uuid::new_v4();
-        let human = Keys::generate();
-        let coordinator = Keys::generate();
-        let worker = Keys::generate();
+        let (coordinator, worker) = (Keys::generate(), Keys::generate());
         let request = EventBuilder::new(Kind::Custom(9), "Delegate a read-only task")
             .tags([
                 nostr::Tag::parse(["h", &channel.to_string()]).unwrap(),
                 nostr::Tag::public_key(coordinator.public_key()),
             ])
-            .sign_with_keys(&human)
+            .sign_with_keys(&Keys::generate())
             .unwrap();
         let handoff = buzz_sdk::sharing::task::handoff(
             &request,
@@ -5547,27 +5546,23 @@ mod tests {
         .unwrap()
         .sign_with_keys(&coordinator)
         .unwrap();
-        let handoff_id = handoff.id;
-        let batch = FlushBatch {
-            channel_id: channel,
-            scope: conv(channel),
-            events: [request, handoff]
-                .into_iter()
-                .map(|event| BatchEvent {
-                    edit: None,
-                    event,
-                    prompt_tag: "@mention".into(),
-                    received_at: Instant::now(),
-                })
-                .collect(),
-            cancelled_events: vec![],
-            cancel_reason: None,
-        };
-        let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
-        assert_eq!(prompt.matches("buzz agents return --from ").count(), 1);
-        assert!(prompt.contains(&format!(
-            "buzz agents return --from {handoff_id} --message -"
-        )));
+        let result = buzz_sdk::sharing::task::IncomingHandoff::parse(
+            &handoff,
+            worker.public_key(),
+            Timestamp::now().as_secs(),
+        )
+        .unwrap()
+        .complete("done", buzz_sdk::sharing::task::Completion::Reported, false)
+        .unwrap()
+        .sign_with_keys(&worker)
+        .unwrap();
+        let args = FormatPromptArgs::default();
+        let prompt = |event| format_prompt(&description_batch(channel, event), &args).join("\n");
+        let command = "buzz agents return --from ";
+        let expected = format!("{command}{} --message -", handoff.id);
+        assert!(!prompt(request).contains(command));
+        assert!(prompt(handoff).contains(&expected));
+        assert!(!prompt(result).contains(command));
     }
 
     #[test]

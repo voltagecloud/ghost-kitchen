@@ -12,13 +12,140 @@ mod workflow_live;
 
 mod gateway_hint;
 
-#[tokio::test]
-#[ignore = "requires isolated local relay and built buzz-acp/buzz binaries"]
-async fn shared_mentions_wake_offline_owners_agents_and_handoff_in_the_original_thread() {
+const RESTRICTED_ACCOUNT: &str = "agent-deny-only";
+
+fn shared_config(owner: &Keys, peer: &Keys) -> ManagerConfig {
+    let store = Arc::new(crate::enroll::test_store::MapStore::default());
+    let developer = |id: &str, keys: &Keys| {
+        let base = format!(
+            "arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/{id}"
+        );
+        let full = format!("{base}/profile-AbCdEf");
+        let profile = crate::profile::tests::valid(id, &keys.public_key().to_hex());
+        store
+            .0
+            .lock()
+            .unwrap()
+            .insert(full.clone(), profile.to_string());
+        json!({
+            "owner_pubkey": keys.public_key(),
+            "namespace": format!("buzz-agent-staging-{id}"),
+            "profile_secret_arn": full,
+            "deny_only": {
+                "service_account": RESTRICTED_ACCOUNT,
+                "profile_secret_arn": format!("{base}/deny-only-profile-AbCdEf"),
+            }
+        })
+    };
+    ManagerConfig::parse(
+        &json!({
+            "version": 1,
+            "shared_tasks": true,
+            "checkpoint_bucket": "fixture-checkpoints",
+            "developers": {"dev": developer("dev", owner), "peer": developer("peer", peer)}
+        })
+        .to_string(),
+    )
+    .unwrap()
+    .with_profile_store(store)
+}
+
+fn start_shared_manager(
+    relay: &str,
+    owner: &Keys,
+    config: ManagerConfig,
+    cluster: &sandbox_fake::Shared,
+    enrollment: crate::enroll::Enrollment,
+) -> (CancellationToken, tokio::task::JoinHandle<()>) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("buzz_sandbox_reaper=info,buzz_sandbox_reaper::mentions=debug")
         .with_test_writer()
         .try_init();
+    let manager = keys("11");
+    let auth = buzz_sdk::nip_oa::compute_auth_tag(owner, &manager.public_key(), "").unwrap();
+    let tag = buzz_sdk::nip_oa::parse_auth_tag(&auth).unwrap();
+    let defaults = json!({
+        "image": format!("example.invalid/agent@sha256:{}", "a".repeat(64)),
+        "pod_options": {"active_deadline_seconds": 3600}
+    });
+    let manager = Arc::new(
+        Manager::new(manager, config, sandbox_fake::client(cluster), enrollment)
+            .with_sandbox_defaults(defaults.as_object().unwrap().clone())
+            .with_list_relay(relay, Some(tag.clone())),
+    );
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let relay = relay.to_owned();
+    let server = tokio::spawn(async move {
+        crate::serve::run_services(manager, &relay, Some(tag), true, stop.cancelled()).await;
+    });
+    (cancel, server)
+}
+
+enum Action {
+    Reply,
+    Delegate(nostr::PublicKey),
+    Return,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HarnessProfile {
+    Private,
+    DenyOnly,
+}
+
+fn launch_profile(
+    cluster: &sandbox_fake::Shared,
+    agent: &Keys,
+    expected: HarnessProfile,
+) -> HarnessProfile {
+    let state = cluster.lock().unwrap();
+    assert!(!state.sandboxes.is_empty());
+    for sandbox in state.sandboxes.values() {
+        let spec = &sandbox["spec"]["podTemplate"]["spec"];
+
+        let secret = spec["containers"][0]["envFrom"][0]["secretRef"]["name"]
+            .as_str()
+            .unwrap();
+        let launch: k8s_openapi::api::core::v1::Secret =
+            serde_json::from_value(state.secrets[secret].clone()).unwrap();
+        let env = launch.data.unwrap();
+        if env["BUZZ_PRIVATE_KEY"].0 != agent.secret_key().to_bech32().unwrap().as_bytes() {
+            continue;
+        }
+        let profile = if let Some(flag) = env.get(crate::deny_only::ENV) {
+            assert_eq!(flag.0, b"1");
+            assert_eq!(spec["serviceAccountName"], RESTRICTED_ACCOUNT);
+            HarnessProfile::DenyOnly
+        } else {
+            assert_ne!(spec["serviceAccountName"], RESTRICTED_ACCOUNT);
+            HarnessProfile::Private
+        };
+        assert_eq!(profile, expected);
+        return profile;
+    }
+    panic!("no Sandbox for {}", agent.public_key())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated local relay and built buzz-acp/buzz binaries"]
+async fn shared_mentions_wake_offline_owners_agents_and_handoff_in_the_original_thread() {
+    run_route(Route::CrossOwner).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated local relay and built buzz-acp/buzz binaries"]
+async fn sibling_handoff_returns_once_to_the_coordinators_model() {
+    run_route(Route::Siblings).await;
+}
+
+#[derive(Clone, Copy)]
+enum Route {
+    CrossOwner,
+    Siblings,
+}
+
+async fn run_route(route: Route) {
     let relay = std::env::var("BUZZ_MENTION_TEST_RELAY").unwrap();
     let url = url::Url::parse(&relay).unwrap();
     assert_eq!(url.scheme(), "ws");
@@ -26,9 +153,12 @@ async fn shared_mentions_wake_offline_owners_agents_and_handoff_in_the_original_
     let acp = PathBuf::from(std::env::var("BUZZ_SHARING_TEST_ACP").unwrap());
     let cli = PathBuf::from(std::env::var("BUZZ_SHARING_TEST_CLI").unwrap());
     assert!(acp.is_file() && cli.is_file());
-    tokio::time::timeout(Duration::from_secs(100), exercise(&relay, &acp, &cli))
-        .await
-        .expect("shared-agent workflow timed out");
+    tokio::time::timeout(
+        Duration::from_secs(100),
+        exercise(&relay, &acp, &cli, route),
+    )
+    .await
+    .expect("shared-agent workflow timed out");
 }
 
 async fn publish(socket: &mut NostrWsConnection, builder: EventBuilder, signer: &Keys) -> Event {
@@ -89,13 +219,33 @@ async fn wait_message(
     .unwrap_or_else(|_| panic!("no {text} from {author}"))
 }
 
+/// Check delivery at the ACP boundary. A relay write alone does not prove
+/// that a running agent actually received the event.
+fn model_event_text(directory: &Path, event: &Event) -> String {
+    let captured = std::fs::read_to_string(directory.join("model-prompts.jsonl")).unwrap();
+    let id = format!("Event ID: {}", event.id);
+    let mut delivered = None;
+    for line in captured.lines() {
+        let prompt: Value = serde_json::from_str(line).unwrap();
+        let blocks = prompt["params"]["prompt"].as_array().unwrap();
+        for text in blocks.iter().filter_map(|block| block["text"].as_str()) {
+            for _ in text.lines().filter(|line| *line == id) {
+                assert!(delivered.is_none(), "duplicate delivery of {id}");
+                delivered = Some(text.to_owned());
+            }
+        }
+    }
+    delivered.unwrap_or_else(|| panic!("missing delivery of {id}"))
+}
+
 fn harness(
     binaries: (&Path, &Path),
     directory: &Path,
     relay: &str,
     identity: (&Keys, &Keys),
     root: &Event,
-    target: Option<nostr::PublicKey>,
+    action: Action,
+    profile: HarnessProfile,
 ) -> Child {
     let (acp, cli) = binaries;
     let (owner, agent) = identity;
@@ -152,8 +302,18 @@ fn harness(
         .env("RUST_LOG", "warn")
         .stdout(std::process::Stdio::null())
         .stderr(log);
-    if let Some(target) = target {
-        command.env("SHARED_FIXTURE_TARGET", target.to_hex());
+    if matches!(profile, HarnessProfile::DenyOnly) {
+        // Match the Sandbox entrypoint in voltage/images/buzz-agent/profile.py.
+        command.env(crate::deny_only::ENV, "1").arg("--deny-only");
+    }
+    match action {
+        Action::Reply => {}
+        Action::Delegate(target) => {
+            command.env("SHARED_FIXTURE_TARGET", target.to_hex());
+        }
+        Action::Return => {
+            command.env("SHARED_FIXTURE_RETURN", "1");
+        }
     }
     command.spawn().unwrap()
 }
@@ -176,7 +336,7 @@ async fn stop(mut child: Child) {
     }
 }
 
-async fn exercise(relay: &str, acp: &Path, cli: &Path) {
+async fn exercise(relay: &str, acp: &Path, cli: &Path, route: Route) {
     let (a, b, agent_a, agent_b) = (keys("33"), keys("44"), keys("22"), keys("55"));
     let channel = uuid::Uuid::new_v4();
     let mut phone = NostrWsConnection::connect_authenticated(relay, &a, None)
@@ -217,10 +377,19 @@ async fn exercise(relay: &str, acp: &Path, cli: &Path) {
         &a,
     )
     .await;
+    let (coordinator_owner, coordinator_ns) = match route {
+        Route::CrossOwner => (&b, "buzz-agent-staging-peer"),
+        Route::Siblings => {
+            second = NostrWsConnection::connect_authenticated(relay, &a, None)
+                .await
+                .unwrap();
+            (&a, NS)
+        }
+    };
     let cluster = sandbox_fake::Shared::default();
     for (owner, agent, socket, namespace) in [
         (&a, &agent_a, &mut phone, NS),
-        (&b, &agent_b, &mut second, "buzz-agent-staging-peer"),
+        (coordinator_owner, &agent_b, &mut second, coordinator_ns),
     ] {
         let auth = buzz_sdk::nip_oa::compute_auth_tag(owner, &agent.public_key(), "").unwrap();
         let tag = buzz_sdk::nip_oa::parse_auth_tag(&auth).unwrap();
@@ -244,12 +413,16 @@ async fn exercise(relay: &str, acp: &Path, cli: &Path) {
             owner,
         )
         .await;
-        publish(
-            socket,
-            buzz_sdk::sharing::Grant::builder(agent.public_key(), channel, true).unwrap(),
-            owner,
-        )
-        .await;
+        // Only the worker is shared. A deny-only agent may return work
+        // but cannot initiate a new delegation.
+        if agent.public_key() == agent_a.public_key() {
+            publish(
+                socket,
+                buzz_sdk::sharing::Grant::builder(agent.public_key(), channel, true).unwrap(),
+                owner,
+            )
+            .await;
+        }
         publish(
             socket,
             EventBuilder::new(Kind::Custom(30177), "{}").tags([
@@ -264,21 +437,13 @@ async fn exercise(relay: &str, acp: &Path, cli: &Path) {
             "launch":{"command":"codex-acp","args":[],"env":{},"policy_env":{"BUZZ_ACP_SESSION_POLICY":"thread"},"owner_pubkey":owner.public_key()}}))
             .unwrap().save(sandbox_fake::client(&cluster),namespace).await.unwrap();
     }
-    drop(second); // No owner's desktop is available to start the other agent.
-    let config=ManagerConfig::parse(&json!({"version":1,"shared_tasks":true,"checkpoint_bucket":"fixture-checkpoints","developers":{
-        "dev":{"owner_pubkey":a.public_key(),"namespace":NS,"profile_secret_arn":"arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/dev/profile-AbCdEf"},
-        "peer":{"owner_pubkey":b.public_key(),"namespace":"buzz-agent-staging-peer","profile_secret_arn":"arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/peer/profile-AbCdEf"}}}).to_string()).unwrap();
-    let manager=Arc::new(Manager::new(keys("11"),config,sandbox_fake::client(&cluster),crate::enroll::tests::offline(Default::default()))
-        .with_sandbox_defaults(json!({"image":format!("example.invalid/agent@sha256:{}","a".repeat(64)),"pod_options":{"active_deadline_seconds":3600}}).as_object().unwrap().clone()));
-    let cancel = CancellationToken::new();
-    let server = {
-        let manager = manager.clone();
-        let cancel = cancel.clone();
-        let relay = relay.to_owned();
-        tokio::spawn(async move {
-            crate::serve::run_services(manager, &relay, None, true, cancel.cancelled()).await;
-        })
-    };
+    let (cancel, server) = start_shared_manager(
+        relay,
+        &a,
+        shared_config(&a, &b),
+        &cluster,
+        crate::enroll::tests::offline(Default::default()),
+    );
     wait_for(|| {
         cluster
             .lock()
@@ -293,14 +458,15 @@ async fn exercise(relay: &str, acp: &Path, cli: &Path) {
     // Discovery's activation floor is seconds, so a current message is included
     // by both first history and the overlapping live subscription.
     let first = publish(
-        &mut phone,
+        &mut second,
         EventBuilder::new(Kind::Custom(9), "shared fixture task").tags([
             Tag::parse(["h", &channel.to_string()]).unwrap(),
             Tag::public_key(agent_b.public_key()),
         ]),
-        &a,
+        coordinator_owner,
     )
     .await;
+    drop(second);
     wait_for(|| cluster.lock().unwrap().sandboxes.len() == 1).await;
     let b_dir = tempfile::Builder::new()
         .prefix("buzz-shared-b-")
@@ -317,9 +483,10 @@ async fn exercise(relay: &str, acp: &Path, cli: &Path) {
         (acp, cli),
         &b_dir,
         relay,
-        (&b, &agent_b),
+        (coordinator_owner, &agent_b),
         &first,
-        Some(agent_a.public_key()),
+        Action::Delegate(agent_a.public_key()),
+        launch_profile(&cluster, &agent_b, HarnessProfile::Private),
     );
     let handoff = wait_message(
         &mut phone,
@@ -329,7 +496,15 @@ async fn exercise(relay: &str, acp: &Path, cli: &Path) {
     )
     .await;
     wait_for(|| cluster.lock().unwrap().sandboxes.len() == 2).await;
-    let a_process = harness((acp, cli), &a_dir, relay, (&a, &agent_a), &first, None);
+    let a_process = harness(
+        (acp, cli),
+        &a_dir,
+        relay,
+        (&a, &agent_a),
+        &first,
+        Action::Return,
+        launch_profile(&cluster, &agent_a, HarnessProfile::DenyOnly),
+    );
     let reply = wait_message(
         &mut phone,
         channel,
@@ -337,19 +512,28 @@ async fn exercise(relay: &str, acp: &Path, cli: &Path) {
         "shared fixture completed",
     )
     .await;
-    let thread_tags: Vec<_> = reply
+    let scope =
+        buzz_sdk::sharing::task::scope(&reply, agent_b.public_key(), Timestamp::now().as_secs())
+            .unwrap();
+    assert_eq!(
+        scope,
+        buzz_sdk::sharing::task::Scope {
+            channel,
+            root: first.id
+        }
+    );
+    let origin = buzz_sdk::sharing::task::origin(&reply).unwrap().unwrap();
+    assert_eq!(origin.request, first.id);
+    assert_eq!(origin.parent, handoff.id);
+    assert_eq!(origin.agent, agent_b.public_key());
+    assert_eq!(
+        buzz_sdk::sharing::task::completion(&reply).unwrap(),
+        Some((buzz_sdk::sharing::task::Completion::Reported, false)),
+    );
+    assert!(reply
         .tags
         .iter()
-        .map(Tag::as_slice)
-        .filter(|t| {
-            t.first().map(String::as_str) == Some("e")
-                && matches!(t.get(3).map(String::as_str), Some("root" | "reply"))
-        })
-        .collect();
-    assert!(!thread_tags.is_empty());
-    assert!(thread_tags
-        .iter()
-        .all(|t| t.get(1) == Some(&first.id.to_hex())));
+        .any(|tag| tag.as_slice() == ["e", &handoff.id.to_hex(), "", "reply"]));
     assert_eq!(
         buzz_sdk::sharing::task::origin(&handoff)
             .unwrap()
@@ -361,39 +545,72 @@ async fn exercise(relay: &str, acp: &Path, cli: &Path) {
         std::fs::read_to_string(a_dir.join("model-turns")).unwrap(),
         "1"
     );
-    publish(
-        &mut phone,
-        buzz_sdk::sharing::Grant::builder(agent_a.public_key(), channel, false)
-            .unwrap()
-            .custom_created_at(Timestamp::from(Timestamp::now().as_secs() + 1)),
-        &a,
-    )
-    .await;
-    let auth = buzz_sdk::nip_oa::compute_auth_tag(&b, &agent_b.public_key(), "").unwrap();
-    let tag = buzz_sdk::nip_oa::parse_auth_tag(&auth).unwrap();
-    let mut sender = NostrWsConnection::connect_authenticated(relay, &agent_b, Some(&tag))
-        .await
-        .unwrap();
-    publish(
-        &mut sender,
-        buzz_sdk::sharing::task::handoff(
-            &first,
-            agent_b.public_key(),
-            agent_a.public_key(),
-            "denied after revoke",
-            Timestamp::now().as_secs(),
-        )
-        .unwrap(),
-        &agent_b,
-    )
-    .await;
-    wait_message(&mut phone, channel, agent_a.public_key(), "refused").await;
-    assert_eq!(cluster.lock().unwrap().sandboxes.len(), 2);
-    assert_eq!(
-        std::fs::read_to_string(a_dir.join("model-turns")).unwrap(),
-        "1",
-        "revocation must stop model access"
-    );
+    match route {
+        Route::Siblings => {
+            wait_for(|| {
+                std::fs::read_to_string(b_dir.join("model-turns")).is_ok_and(|count| count == "2")
+            })
+            .await;
+            let result = model_event_text(&b_dir, &reply);
+            assert!(result
+                .lines()
+                .any(|line| line == "Content: shared fixture completed"));
+            assert!(!result.contains(&format!("buzz agents return --from {}", reply.id)));
+        }
+        Route::CrossOwner => {
+            // A signed result alone cannot wake another owner's private agent.
+            wait_message(
+                &mut phone,
+                channel,
+                agent_b.public_key(),
+                "agent is private in this channel",
+            )
+            .await;
+            assert_eq!(
+                std::fs::read_to_string(b_dir.join("model-turns")).unwrap(),
+                "1"
+            );
+            publish(
+                &mut phone,
+                buzz_sdk::sharing::Grant::builder(agent_a.public_key(), channel, false)
+                    .unwrap()
+                    .custom_created_at(Timestamp::from(Timestamp::now().as_secs() + 1)),
+                &a,
+            )
+            .await;
+            let auth = buzz_sdk::nip_oa::compute_auth_tag(&b, &agent_b.public_key(), "").unwrap();
+            let tag = buzz_sdk::nip_oa::parse_auth_tag(&auth).unwrap();
+            let mut sender = NostrWsConnection::connect_authenticated(relay, &agent_b, Some(&tag))
+                .await
+                .unwrap();
+            publish(
+                &mut sender,
+                buzz_sdk::sharing::task::handoff(
+                    &first,
+                    agent_b.public_key(),
+                    agent_a.public_key(),
+                    "denied after revoke",
+                    Timestamp::now().as_secs(),
+                )
+                .unwrap(),
+                &agent_b,
+            )
+            .await;
+            wait_message(
+                &mut phone,
+                channel,
+                agent_a.public_key(),
+                "sharing grant is revoked",
+            )
+            .await;
+            assert_eq!(cluster.lock().unwrap().sandboxes.len(), 2);
+            assert_eq!(
+                std::fs::read_to_string(a_dir.join("model-turns")).unwrap(),
+                "1",
+                "revocation must stop model access"
+            );
+        }
+    }
     stop(a_process).await;
     stop(b_process).await;
     std::fs::remove_dir_all(a_dir).unwrap();

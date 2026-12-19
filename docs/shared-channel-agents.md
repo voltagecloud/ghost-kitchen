@@ -69,8 +69,10 @@ When the target finishes, it reports back to the agent that handed it the work:
 buzz agents return --from <incoming-handoff-event-id> --message 'Merged the price feed in #123'
 ```
 
-A return wakes the delegating agent with the result, so a coordinator can fan
-work out and collect every result without a human. A plain @mention of an agent
+A return wakes the delegating agent when admission succeeds. Across owners,
+the coordinator needs a current grant covering the original requester too.
+The relay can store a signed result even when a private coordinator refuses
+the wake. A plain @mention of an agent
 does not wake it: it is refused as an agent request without task ancestry.
 Each handoff returns once, and a return cannot itself be returned. Returns do not
 count against the four-handoff or two-admission limits, and there can never be
@@ -204,9 +206,14 @@ cargo test -p buzz-sandbox-reaper shared_mentions_wake -- --ignored --nocapture
 ```
 
 This runs real relay admission, wake listeners, harness processes, and CLI
-commands for two owners and two agents, followed by revocation. A deterministic
+commands for two owners and two agents. It checks that a private coordinator
+refuses a cross-owner result and that revoking the worker's grant blocks new
+work. On a fresh relay with the same settings, run
+`cargo test -p buzz-sandbox-reaper sibling_handoff_returns -- --ignored --nocapture`
+to check that the result reaches a same-owner coordinator's ACP prompt once.
+The worker takes the handoff ID from its prompt in both tests. A deterministic
 ACP adapter replaces the model and a simulated Kubernetes API replaces the
-cluster. It does not validate a real image pull, cloud Pod, or external model.
+cluster. The tests do not validate a real image pull, cloud Pod, or external model.
 
 With the same environment variables, run
 `cargo test -p buzz-sandbox-reaper scheduled_workflow_wakes -- --ignored --nocapture`
@@ -225,8 +232,9 @@ BUZZ_SHARING_TEST_CLI="$PWD/target/debug/buzz" \
 cargo test -p buzz-sandbox-reaper two_gateways_deliver -- --ignored --nocapture
 ```
 
-The teammate publishes its signed hint while the deterministic model's first
-turn is busy. The test checks the actual ACP prompt, original event ID and
+The owner's gateway opens the thread without mentioning the agent. The
+teammate's gateway mentions the agent to start a restricted session, then
+publishes a signed hint during the first turn. The test checks the actual ACP prompt, original event ID and
 signer, agent-signed reply, and thread binding. Both gateways reconnect and read
 the hint and reply through WebSocket history and the production CLI. The same local
 harness process remains active. The observed fake Sandbox count does not prove

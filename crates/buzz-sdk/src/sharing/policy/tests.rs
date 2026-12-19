@@ -744,3 +744,60 @@ fn a_teammate_reply_in_a_running_thread_is_admitted_and_rechecked_for_role_grant
         Err(Error::Denied(_))
     ));
 }
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+    #[test]
+    fn one_return_wins_across_retries_and_journal_reopens(
+        actions in proptest::collection::vec(0u8..4, 1..32),
+        urgent in proptest::bool::ANY,
+    ) {
+        use crate::sharing::budget::{Budget, Error as BudgetError};
+        let mut f = Fixture::new();
+        let coordinator = f.agent.public_key();
+        let worker = f.peer.public_key();
+        let event = task::handoff(&f.request, coordinator, worker, "review", 103).unwrap()
+            .custom_created_at(Timestamp::from(102))
+            .sign_with_keys(&f.agent).unwrap();
+        f.events.push(event.clone());
+        let work = f.check(&event, f.other.public_key(), worker).unwrap();
+        let incoming = task::IncomingHandoff::parse(&event, worker, 103).unwrap();
+        let replies = [task::Completion::Reported, task::Completion::Failed].map(|outcome| {
+            let result = incoming.complete("outcome", outcome, urgent).unwrap()
+                .custom_created_at(Timestamp::from(103))
+                .sign_with_keys(&f.peer).unwrap();
+            assert!(task::IncomingHandoff::parse(&result, coordinator, 103).is_err());
+            assert_eq!(task::completion(&result).unwrap(), Some((outcome, urgent)));
+            f.events.push(result.clone());
+            f.check(&result, f.owner.public_key(), coordinator).unwrap()
+        });
+        let mut budget = Budget::new(&work, 103).unwrap();
+        let mut admitted = false;
+        let mut winner = None;
+        for action in actions.into_iter().chain([0, 1, 3, 2, 1]) {
+            match action {
+                0 => {
+                    proptest::prop_assert_eq!(budget.admit(&work, 103), Ok(!admitted));
+                    admitted = true;
+                }
+                1 | 2 => {
+                    let reply = &replies[usize::from(action - 1)];
+                    let expected = match winner {
+                        _ if !admitted => Err(BudgetError::Parent),
+                        Some(id) if id == reply.trigger => Ok(false),
+                        Some(_) => Err(BudgetError::Returned),
+                        None => {
+                            winner = Some(reply.trigger);
+                            Ok(true)
+                        }
+                    };
+                    proptest::prop_assert_eq!(budget.admit(reply, 103), expected);
+                }
+                _ => budget = serde_json::from_slice(&serde_json::to_vec(&budget).unwrap()).unwrap(),
+            }
+            for reply in &replies {
+                proptest::prop_assert_eq!(budget.is_return(reply), winner == Some(reply.trigger));
+            }
+        }
+    }
+}

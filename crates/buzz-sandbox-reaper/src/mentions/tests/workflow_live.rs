@@ -239,7 +239,8 @@ async fn exercise(relay: &str, acp: &Path, cli: &Path, gateway: bool) {
         relay,
         (&owner, &agent),
         &prompt,
-        None,
+        Action::Reply,
+        HarnessProfile::Private,
     );
     let reply = wait_message(
         &mut observer_socket,

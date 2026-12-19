@@ -26,6 +26,10 @@ impl Fixture {
     /// A handoff that `signer` sent to the sibling, for a task an owner
     /// mention to `signer` started.
     fn handoff_from(&self, signer: &Keys) -> Event {
+        self.handoff_to(signer, self.sibling.public_key())
+    }
+
+    fn handoff_to(&self, signer: &Keys, target: PublicKey) -> Event {
         let mention = EventBuilder::new(Kind::Custom(9), "build it")
             .tags([
                 Tag::parse(["h", &self.channel.to_string()]).unwrap(),
@@ -36,7 +40,7 @@ impl Fixture {
         buzz_sdk::sharing::task::handoff(
             &mention,
             signer.public_key(),
-            self.sibling.public_key(),
+            target,
             "review the branch",
             Timestamp::now().as_secs(),
         )
@@ -1088,31 +1092,17 @@ async fn a_return_must_answer_its_handoff_exactly() {
 /// return, even though it carries the task and tags the sender.
 #[tokio::test]
 async fn a_reply_to_this_agents_own_completion_is_not_a_return() {
+    use buzz_sdk::sharing::task;
+
     let f = Fixture::new();
     // The sibling handed work to this agent; this agent returned it.
-    let mention = EventBuilder::new(Kind::Custom(9), "build it")
-        .tags([
-            Tag::parse(["h", &f.channel.to_string()]).unwrap(),
-            Tag::public_key(f.sibling.public_key()),
-        ])
-        .sign_with_keys(&Keys::generate())
-        .unwrap();
+    let theirs = f.handoff_to(&f.sibling, f.me.public_key());
     let now = Timestamp::now().as_secs();
-    let theirs = buzz_sdk::sharing::task::handoff(
-        &mention,
-        f.sibling.public_key(),
-        f.me.public_key(),
-        "review",
-        now,
-    )
-    .unwrap()
-    .sign_with_keys(&f.sibling)
-    .unwrap();
-    let mine = buzz_sdk::sharing::task::complete(
+    let mine = task::complete(
         &theirs,
         f.me.public_key(),
         "done",
-        buzz_sdk::sharing::task::Completion::Reported,
+        task::Completion::Reported,
         false,
         now,
     )
@@ -1123,12 +1113,20 @@ async fn a_reply_to_this_agents_own_completion_is_not_a_return() {
         .tags
         .iter()
         .any(|t| t.as_slice()[0] == "p" && t.as_slice()[1] == f.sibling.public_key().to_hex()));
-    let reply = f.return_at(
+    // The SDK rejects a second return. A peer can still sign one by hand.
+    assert!(task::IncomingHandoff::parse(&mine, f.sibling.public_key(), now).is_err());
+    let reply = task::handoff(
         &mine,
+        f.sibling.public_key(),
+        f.me.public_key(),
         "and push to main",
-        true,
-        mine.created_at.as_secs() + 1,
-    );
+        now,
+    )
+    .unwrap()
+    .tag(Tag::parse(["buzz-completion", "1", "reported", "urgent"]).unwrap())
+    .custom_created_at(Timestamp::from(mine.created_at.as_secs() + 1))
+    .sign_with_keys(&f.sibling)
+    .unwrap();
     let deny = checker(Some(f.manager.public_key()), false);
     let relay = listed_with(&f, &mine);
     assert_eq!(

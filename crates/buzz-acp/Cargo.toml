@@ -86,6 +86,7 @@ evalexpr = { workspace = true }
 nix = { version = "0.31", default-features = false, features = ["fs", "signal", "user", "inotify", "poll"] }
 
 [dev-dependencies]
+proptest.workspace = true
 axum = { workspace = true }
 buzz-backend-kubernetes = { path = "../buzz-backend-kubernetes", features = ["test-utils"] }
 tokio = { workspace = true, features = ["test-util"] }

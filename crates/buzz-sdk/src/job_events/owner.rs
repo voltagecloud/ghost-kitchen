@@ -3,7 +3,7 @@
 
 use nostr::{Event, Keys, PublicKey, Timestamp};
 
-use super::{build_ack, open_message, Body, JobEventError, ScopeGrant, ScopeIds};
+use super::{build_ack, open_message, Body, JobEventError, JobMessage, ScopeGrant, ScopeIds};
 
 /// Stable storage key across retransmissions and grant renewals.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -59,28 +59,101 @@ pub async fn receive<E>(
     now: u64,
     persist: impl AsyncFnOnce(&Observation) -> Result<Observation, E>,
 ) -> Result<Event, ReceiveError<E>> {
-    let (validated, message) = open_message(owner, event, now)?;
-    if &validated.grant != issued {
-        return Err(JobEventError::NotBound.into());
+    let opened = OpenedDelivery::open(owner, event, now)?;
+    let committed = opened
+        .commit(issued, async |observation: &Observation| {
+            persist(observation).await.map(|record| (record, ()))
+        })
+        .await?;
+    let (ack, ()) = committed.acknowledge()?;
+    Ok(ack)
+}
+
+/// An authenticated transmission awaiting the controller's grant and storage receipt.
+/// Its scope can be used to look up the independently issued grant.
+///
+/// ```compile_fail
+/// use buzz_sdk::job_events::owner::OpenedDelivery;
+/// fn premature(delivery: OpenedDelivery<'_>) { delivery.acknowledge(); }
+/// ```
+pub struct OpenedDelivery<'a> {
+    owner: &'a Keys,
+    event: &'a Event,
+    now: u64,
+    grant: ScopeGrant,
+    message: JobMessage,
+}
+
+impl<'a> OpenedDelivery<'a> {
+    /// Authenticate and decrypt once, retaining the exact transmission for the reply.
+    pub fn open(owner: &'a Keys, event: &'a Event, now: u64) -> Result<Self, JobEventError> {
+        let (validated, message) = open_message(owner, event, now)?;
+        Ok(Self {
+            owner,
+            event,
+            now,
+            grant: validated.grant,
+            message,
+        })
     }
-    let observation = Observation {
-        id: ObservationId {
-            owner: issued.owner,
-            producer: issued.producer,
-            scope: message.scope.clone(),
-            seq: message.seq,
-        },
-        body: message.body.clone(),
-    };
-    let committed = persist(&observation).await.map_err(ReceiveError::Storage)?;
-    if committed != observation {
-        return Err(ReceiveError::Conflict);
+
+    /// Scope to use when recovering the active grant from the owner's store.
+    pub fn scope(&self) -> &ScopeIds {
+        &self.message.scope
     }
-    Ok(build_ack(
-        owner,
-        issued,
-        event,
-        &message,
-        Timestamp::from(now),
-    )?)
+
+    /// Producer sequence number, also used for diagnostics when storage fails.
+    pub fn seq(&self) -> u64 {
+        self.message.seq
+    }
+
+    /// Match the active grant before calling storage. As in [`receive`], return
+    /// the durable row, accompanied by any storage metadata needed by the caller.
+    pub async fn commit<T, E>(
+        self,
+        issued: &ScopeGrant,
+        persist: impl AsyncFnOnce(&Observation) -> Result<(Observation, T), E>,
+    ) -> Result<CommittedDelivery<'a, T>, ReceiveError<E>> {
+        if &self.grant != issued {
+            return Err(JobEventError::NotBound.into());
+        }
+        let observation = Observation {
+            id: ObservationId {
+                owner: issued.owner,
+                producer: issued.producer,
+                scope: self.message.scope.clone(),
+                seq: self.message.seq,
+            },
+            body: self.message.body.clone(),
+        };
+        let (record, receipt) = persist(&observation).await.map_err(ReceiveError::Storage)?;
+        if record != observation {
+            return Err(ReceiveError::Conflict);
+        }
+        Ok(CommittedDelivery {
+            delivery: self,
+            receipt,
+        })
+    }
+}
+
+/// A matching, durable observation with its storage result.
+pub struct CommittedDelivery<'a, T> {
+    delivery: OpenedDelivery<'a>,
+    receipt: T,
+}
+
+impl<T> CommittedDelivery<'_, T> {
+    /// Sign a fresh acknowledgement for this transmission and return its storage result.
+    pub fn acknowledge(self) -> Result<(Event, T), JobEventError> {
+        let d = self.delivery;
+        let ack = build_ack(
+            d.owner,
+            &d.grant,
+            d.event,
+            &d.message,
+            Timestamp::from(d.now),
+        )?;
+        Ok((ack, self.receipt))
+    }
 }

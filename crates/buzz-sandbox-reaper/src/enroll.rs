@@ -992,3 +992,7 @@ fn paseo_write_refusal(paseo::Failed(label): paseo::Failed) -> Value {
 #[cfg(test)]
 #[path = "enroll_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "enroll_test_store.rs"]
+pub(crate) mod test_store;

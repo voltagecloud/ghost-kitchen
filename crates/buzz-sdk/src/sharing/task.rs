@@ -124,26 +124,50 @@ pub fn handoff(
     now: u64,
 ) -> Result<EventBuilder, SdkError> {
     let scope = scope(source, sender, now)?;
-    if sender == target || text.trim().is_empty() || text.len() > 60_000 {
+    if sender == target {
         return Err(invalid());
     }
-    let prior = origin(source)?;
-    let origin = prior.unwrap_or(Origin {
+    let origin = origin(source)?.unwrap_or(Origin {
         request: source.id,
         agent: sender,
         parent: source.id,
     });
+    build(
+        scope,
+        Origin {
+            parent: source.id,
+            ..origin
+        },
+        target,
+        text,
+    )
+}
+
+fn build(
+    scope: Scope,
+    origin: Origin,
+    target: PublicKey,
+    text: &str,
+) -> Result<EventBuilder, SdkError> {
+    if text.trim().is_empty() || text.len() > 60_000 {
+        return Err(invalid());
+    }
     let tags = [
         vec!["h".into(), scope.channel.to_string()],
         vec!["p".into(), target.to_hex()],
         vec!["e".into(), scope.root.to_hex(), "".into(), "root".into()],
-        vec!["e".into(), source.id.to_hex(), "".into(), "reply".into()],
+        vec![
+            "e".into(),
+            origin.parent.to_hex(),
+            "".into(),
+            "reply".into(),
+        ],
         vec![
             "buzz-task".into(),
             origin.request.to_hex(),
             origin.agent.to_hex(),
         ],
-        vec!["buzz-parent".into(), source.id.to_hex()],
+        vec!["buzz-parent".into(), origin.parent.to_hex()],
     ]
     .into_iter()
     .map(Tag::parse)
@@ -183,6 +207,62 @@ pub fn completion(event: &Event) -> Result<Option<(Completion, bool)>, SdkError>
     Ok(Some((outcome, urgent)))
 }
 
+/// An addressed, signed delegation with no explicit completion marker.
+/// The manager still verifies ancestry, admission and the one-return budget.
+/// Keep only the routing evidence, never the incoming message body.
+#[derive(Debug, Clone)]
+pub struct IncomingHandoff {
+    scope: Scope,
+    delegator: PublicKey,
+    reply: Origin,
+}
+
+impl IncomingHandoff {
+    /// Human mentions and explicit results cannot produce another return.
+    /// Untagged legacy results still require the manager's receipt check.
+    pub fn parse(source: &Event, worker: PublicKey, now: u64) -> Result<Self, SdkError> {
+        let scope = scope(source, worker, now)?;
+        let origin = origin(source)?.ok_or_else(invalid)?;
+        if completion(source)?.is_some() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            scope,
+            delegator: source.pubkey,
+            reply: Origin {
+                parent: source.id,
+                ..origin
+            },
+        })
+    }
+
+    /// Signed channel and canonical thread of the incoming delegation.
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    /// The event this return answers, including on a retry.
+    pub fn trigger(&self) -> EventId {
+        self.reply.parent
+    }
+
+    /// Build a result addressed only to the delegator in the original thread.
+    pub fn complete(
+        &self,
+        text: &str,
+        outcome: Completion,
+        urgent: bool,
+    ) -> Result<EventBuilder, SdkError> {
+        let outcome = match outcome {
+            Completion::Reported => "reported",
+            Completion::Failed => "failed",
+        };
+        let urgency = if urgent { "urgent" } else { "routine" };
+        let tag = Tag::parse(["buzz-completion", "1", outcome, urgency]).map_err(|_| invalid())?;
+        Ok(build(self.scope, self.reply, self.delegator, text)?.tag(tag))
+    }
+}
+
 /// Construct a result for the peer whose signed delegation addressed this
 /// agent. A receiving manager still verifies the ancestry and return budget.
 pub fn complete(
@@ -193,12 +273,8 @@ pub fn complete(
     urgent: bool,
     now: u64,
 ) -> Result<EventBuilder, SdkError> {
-    origin(source)?.ok_or_else(invalid)?;
-    let outcome = match outcome {
-        Completion::Reported => "reported",
-        Completion::Failed => "failed",
-    };
-    let urgency = if urgent { "urgent" } else { "routine" };
-    let tag = Tag::parse(["buzz-completion", "1", outcome, urgency]).map_err(|_| invalid())?;
-    Ok(handoff(source, sender, source.pubkey, text, now)?.tag(tag))
+    IncomingHandoff::parse(source, sender, now)?.complete(text, outcome, urgent)
 }
+
+#[cfg(test)]
+mod tests;

@@ -2,10 +2,43 @@
 use super::*;
 use nostr::{EventBuilder, Keys, Kind};
 
+/// A signed exchange. The result can serve as the parent of another delegation.
+pub(super) fn exchange(root: &Event, sender: &Keys, worker: &Keys, now: u64) -> (Event, Event) {
+    let handoff = task::handoff(
+        root,
+        sender.public_key(),
+        worker.public_key(),
+        "private-task",
+        now,
+    )
+    .unwrap()
+    .sign_with_keys(sender)
+    .unwrap();
+    let result = task::complete(
+        &handoff,
+        worker.public_key(),
+        "done",
+        task::Completion::Reported,
+        false,
+        now,
+    )
+    .unwrap()
+    .sign_with_keys(worker)
+    .unwrap();
+    (handoff, result)
+}
+
 pub(crate) struct Handoff {
     pub batch: crate::queue::FlushBatch,
     pub tasks: TaskTracker,
     client: Arc<Client>,
+    lookup_server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        self.lookup_server.abort();
+    }
 }
 
 impl Handoff {
@@ -31,6 +64,15 @@ impl Handoff {
         .unwrap()
         .sign_with_keys(&sender)
         .unwrap();
+        // Keep the return status unknown without making the queue tests wait
+        // through the HTTP transport's jittered connection retries.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/query",
+            axum::routing::post(|| async { axum::http::StatusCode::NOT_FOUND }),
+        );
+        let lookup_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = Arc::new(Client {
             keys: worker.clone(),
             auth: String::new(),
@@ -42,7 +84,7 @@ impl Handoff {
             },
             rest: crate::relay::RestClient {
                 http: reqwest::Client::new(),
-                base_url: "http://127.0.0.1:1".into(),
+                base_url: format!("http://{address}"),
                 keys: worker,
                 auth_tag_json: None,
             },
@@ -76,6 +118,7 @@ impl Handoff {
             batch,
             tasks,
             client,
+            lookup_server,
         }
     }
 
@@ -109,13 +152,15 @@ impl Handoff {
         tokio::time::timeout(std::time::Duration::from_secs(5), self.tasks.wait())
             .await
             .unwrap();
-        let next = self.client.outbox.lock().await.next(u64::MAX).unwrap();
+        let mut outbox = self.client.outbox.lock().await;
+        let next = outbox.next(u64::MAX).unwrap();
         assert_eq!(
             next.is_some(),
             terminal,
             "only terminal batches release their live journal owner"
         );
-        if let Some((_, record)) = next {
+        if let Some(due) = next {
+            let record = due.record();
             assert!(record.phase == super::super::notices::Phase::Ready);
             assert_eq!(record.trigger, self.batch.events[0].event.id);
             assert_eq!(

@@ -153,7 +153,7 @@ async fn share_and_unshare_publish_signed_scoped_heads_after_owner_verification(
 }
 
 #[tokio::test]
-async fn return_answers_the_delegating_agent_and_refuses_a_human_mention() {
+async fn return_answers_only_the_delegation_and_never_a_result_or_human_mention() {
     let owner = Keys::generate();
     let (coordinator, worker, human) = (Keys::generate(), Keys::generate(), Keys::generate());
     let channel = uuid::Uuid::new_v4();
@@ -178,7 +178,28 @@ async fn return_answers_the_delegating_agent_and_refuses_a_human_mention() {
         .tag(nostr::Tag::public_key(worker.public_key()))
         .sign_with_keys(&human)
         .unwrap();
-    let known = vec![handoff.clone(), mention.clone()];
+    let delegated = buzz_sdk::sharing::task::handoff(
+        &mention,
+        worker.public_key(),
+        coordinator.public_key(),
+        "check",
+        now,
+    )
+    .unwrap()
+    .sign_with_keys(&worker)
+    .unwrap();
+    let completed = buzz_sdk::sharing::task::complete(
+        &delegated,
+        coordinator.public_key(),
+        "checked",
+        buzz_sdk::sharing::task::Completion::Reported,
+        true,
+        now,
+    )
+    .unwrap()
+    .sign_with_keys(&coordinator)
+    .unwrap();
+    let known = vec![handoff.clone(), mention.clone(), completed.clone()];
     let writes = Arc::new(Mutex::new(Vec::<Event>::new()));
     let app = Router::new()
         .route("/query", post(move |Json(filters): Json<Vec<serde_json::Value>>| {
@@ -213,8 +234,9 @@ async fn return_answers_the_delegating_agent_and_refuses_a_human_mention() {
     };
     dispatch(back(&handoff), &client).await.unwrap();
     assert!(dispatch(back(&mention), &client).await.is_err());
+    assert!(dispatch(back(&completed), &client).await.is_err());
     let events = writes.lock().unwrap();
-    assert_eq!(events.len(), 1, "the human mention was not returned");
+    assert_eq!(events.len(), 1, "only the incoming handoff gets a return");
     let result = &events[0];
     assert_eq!(result.pubkey, worker.public_key());
     // Addressed to the coordinator, as the reply to its handoff.

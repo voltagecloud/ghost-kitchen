@@ -1,0 +1,31 @@
+# Run with a nightly toolchain and cargo fuzz run job_receipt.
+[package]
+name = "ghost-kitchen-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+buzz-sdk = { path = "../crates/buzz-sdk" }
+futures-util = "0.3"
+libfuzzer-sys = "0.4"
+nostr = "0.44"
+
+[[bin]]
+name = "job_receipt"
+path = "fuzz_targets/job_receipt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "task_handoff"
+path = "fuzz_targets/task_handoff.rs"
+test = false
+doc = false
+bench = false

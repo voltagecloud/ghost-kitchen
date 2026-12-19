@@ -209,7 +209,11 @@ async fn encrypted_admission_uses_fresh_ids_and_request_scoped_reply_filters() {
         "a verified manager response supplies the workflow's authorizing human"
     );
     rest_server.abort();
-    server.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("expected four admissions and one refusal publication")
+        .unwrap();
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     let ids = requests.lock().unwrap();
     assert_eq!(ids.len(), 4);
     assert_ne!(
@@ -268,11 +272,12 @@ async fn failed_refusal_delivery_is_durable_and_does_not_generate_agent_mentions
         .refuse(&event, "authorization unavailable; mention me again")
         .await
         .unwrap();
-    let outbox = notices::Outbox::new(directory.path().into());
-    let (_, notice) = outbox
+    let mut outbox = notices::Outbox::new(directory.path().into());
+    let due = outbox
         .next(Timestamp::now().as_secs() + 60)
         .unwrap()
         .unwrap();
+    let notice = due.record();
     assert_eq!(notice.trigger, event.id);
     assert_eq!(notice.attempts, 1);
     assert!(notice.event.verify().is_ok());
@@ -293,36 +298,7 @@ async fn failed_refusal_delivery_is_durable_and_does_not_generate_agent_mentions
     assert!(client.refuse(&outside, "no").await.is_err());
 }
 
-#[test]
-fn outbox_replays_exact_signatures_and_bounds_storage() {
-    let directory = tempfile::tempdir().unwrap();
-    let owner = Keys::generate();
-    let event = EventBuilder::new(Kind::Custom(9), "refusal")
-        .sign_with_keys(&owner)
-        .unwrap();
-    let outbox = notices::Outbox::new(directory.path().into());
-    outbox.reserve(event.id, event.clone()).unwrap();
-    let (path, mut notice) = outbox.next(0).unwrap().unwrap();
-    outbox.attempt(&path, &mut notice, 0).unwrap();
-    let recovered = notices::Outbox::new(directory.path().into());
-    assert!(recovered.next(9).unwrap().is_none());
-    let (_, retry) = recovered.next(10).unwrap().unwrap();
-    assert_eq!(retry.event, event);
-    recovered.complete(&path).unwrap();
-    assert!(recovered.next(10).unwrap().is_none());
-    let huge = EventBuilder::new(Kind::Custom(9), "x".repeat(5000))
-        .sign_with_keys(&owner)
-        .unwrap();
-    assert!(outbox.reserve(huge.id, huge).is_err());
-    for i in 0..32 {
-        outbox
-            .reserve(nostr::EventId::from_byte_array([i; 32]), event.clone())
-            .unwrap();
-    }
-    assert!(outbox
-        .reserve(nostr::EventId::from_byte_array([33; 32]), event)
-        .is_err());
-}
+mod notice_delivery;
 
 #[tokio::test]
 async fn queued_shared_task_is_rechecked_before_context_or_acp_session_creation() {
@@ -539,11 +515,11 @@ fn wake_batch(client: &Client, events: Vec<Event>) -> crate::queue::FlushBatch {
 }
 
 fn refusals(directory: &std::path::Path) -> Vec<String> {
-    let outbox = notices::Outbox::new(directory.join("outbox"));
+    let mut outbox = notices::Outbox::new(directory.join("outbox"));
     let mut found = Vec::new();
-    while let Some((path, notice)) = outbox.next(Timestamp::now().as_secs() + 3600).unwrap() {
-        found.push(notice.event.content);
-        std::fs::remove_file(path).unwrap();
+    while let Some(due) = outbox.next(Timestamp::now().as_secs() + 3600).unwrap() {
+        found.push(due.record().event.content.clone());
+        due.retire().unwrap();
     }
     found
 }
