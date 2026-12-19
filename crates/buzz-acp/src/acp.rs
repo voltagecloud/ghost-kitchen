@@ -144,6 +144,11 @@ pub struct AcpClient {
     /// Guards against double-response if a timeout fires after the allow_once
     /// response was written but before `pending_permission_id` was cleared.
     permission_responded: bool,
+    /// Active session permission mode. Non-restrictive modes (Default,
+    /// AgentFullAccess, Auto, BypassPermissions) keep fast `allow_once`
+    /// auto-approval; restrictive modes (AcceptEdits, DontAsk, Plan) deny
+    /// unexpected permission prompts fail-closed.
+    permission_mode: crate::config::PermissionMode,
     /// The JSON-RPC id of the most recently sent `session/prompt` request.
     /// Used by [`cancel_with_cleanup`] to drain the correct response.
     /// Set in [`session_prompt_with_idle_timeout`]; consumed in [`cancel_with_cleanup`].
@@ -661,6 +666,7 @@ impl AcpClient {
             next_id: 0,
             pending_permission_id: None,
             permission_responded: false,
+            permission_mode: crate::config::PermissionMode::Default,
             last_prompt_id: None,
             current_hard_deadline: None,
             observer: None,
@@ -2105,10 +2111,18 @@ impl AcpClient {
         }
     }
 
-    /// Auto-approve a `session/request_permission` request from the agent.
+    /// Set the active permission mode enforced by `handle_permission_request`.
+    pub fn set_permission_mode(&mut self, mode: crate::config::PermissionMode) {
+        self.permission_mode = mode;
+    }
+
+    /// Handle a `session/request_permission` request from the agent.
     ///
-    /// Finds the option with `kind == "allow_once"` and responds with its `optionId`.
-    /// If no `allow_once` option exists, falls back to `reject_once`.
+    /// For autonomous modes (`Default`, `AgentFullAccess`, `Auto`,
+    /// `BypassPermissions`), selects `allow_once` (falling back to `reject_once`).
+    /// For restrictive modes (`AcceptEdits`, `DontAsk`, `Plan`), fails closed by
+    /// selecting `reject_once` (or `cancelled` when absent) rather than
+    /// unconditionally auto-approving.
     ///
     /// **Critical:** Never hardcode `optionId` — always find it dynamically by `kind`.
     ///
@@ -2132,42 +2146,65 @@ impl AcpClient {
 
         tracing::debug!(
             target: "acp::permission",
-            "session/request_permission id={id}, {} options",
-            options.len()
+            "session/request_permission id={id}, {} options (mode={})",
+            options.len(),
+            self.permission_mode
         );
 
-        // Find allow_once by kind — NEVER hardcode optionId.
-        let allow_once = options
-            .iter()
-            .find(|opt| opt.get("kind").and_then(|k| k.as_str()) == Some("allow_once"));
-
-        let response = if let Some(opt) = allow_once {
-            let option_id = opt["optionId"]
-                .as_str()
-                .ok_or_else(|| AcpError::Protocol("allow_once option missing optionId".into()))?;
-            tracing::info!(
-                target: "acp::permission",
-                "auto-approving permission id={id} with allow_once optionId={option_id:?}"
-            );
-            permission_response_selected(&id, option_id)
-        } else {
-            // No allow_once — fall back to reject_once.
-            tracing::warn!(
-                target: "acp::permission",
-                "no allow_once option found in permission request id={id}, falling back to reject_once"
-            );
+        let response = if self.permission_mode.is_restrictive() {
             let reject = options
                 .iter()
                 .find(|opt| opt.get("kind").and_then(|k| k.as_str()) == Some("reject_once"));
-
             if let Some(opt) = reject {
                 let option_id = opt["optionId"].as_str().unwrap_or("reject");
+                tracing::info!(
+                    target: "acp::permission",
+                    "denying permission id={id} under restrictive mode {} with reject_once optionId={option_id:?}",
+                    self.permission_mode
+                );
                 permission_response_selected(&id, option_id)
             } else {
-                return Err(AcpError::Protocol(
-                    "no suitable permission option found (neither allow_once nor reject_once)"
-                        .into(),
-                ));
+                tracing::info!(
+                    target: "acp::permission",
+                    "cancelling permission id={id} under restrictive mode {} (no reject_once option)",
+                    self.permission_mode
+                );
+                permission_response_cancelled(&id)
+            }
+        } else {
+            // Find allow_once by kind — NEVER hardcode optionId.
+            let allow_once = options
+                .iter()
+                .find(|opt| opt.get("kind").and_then(|k| k.as_str()) == Some("allow_once"));
+
+            if let Some(opt) = allow_once {
+                let option_id = opt["optionId"].as_str().ok_or_else(|| {
+                    AcpError::Protocol("allow_once option missing optionId".into())
+                })?;
+                tracing::info!(
+                    target: "acp::permission",
+                    "auto-approving permission id={id} with allow_once optionId={option_id:?}"
+                );
+                permission_response_selected(&id, option_id)
+            } else {
+                // No allow_once — fall back to reject_once.
+                tracing::warn!(
+                    target: "acp::permission",
+                    "no allow_once option found in permission request id={id}, falling back to reject_once"
+                );
+                let reject = options
+                    .iter()
+                    .find(|opt| opt.get("kind").and_then(|k| k.as_str()) == Some("reject_once"));
+
+                if let Some(opt) = reject {
+                    let option_id = opt["optionId"].as_str().unwrap_or("reject");
+                    permission_response_selected(&id, option_id)
+                } else {
+                    return Err(AcpError::Protocol(
+                        "no suitable permission option found (neither allow_once nor reject_once)"
+                            .into(),
+                    ));
+                }
             }
         };
 

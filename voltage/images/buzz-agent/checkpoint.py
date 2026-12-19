@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -Es
 """Save and explicitly restore private development workspaces."""
 import argparse
 import base64
@@ -61,13 +61,136 @@ def run(*args, cwd=None, timeout=60, env=None, input=None):
     return result.stdout
 
 
+SAFE_GIT_ARGS = (
+    '-c', 'core.hooksPath=/dev/null',
+    '-c', 'core.fsmonitor=false',
+    '-c', 'core.attributesFile=/dev/null',
+    '-c', 'diff.external=',
+    '-c', 'protocol.ext.allow=never',
+)
+
+SAFE_GIT_ENTRIES = (
+    'objects', 'refs', 'packed-refs', 'index', 'shallow', 'logs',
+    'commondir', 'worktrees', 'ORIG_HEAD', 'FETCH_HEAD', 'MERGE_HEAD',
+    'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG',
+)
+
+
 def git(repo, *args, **kwargs):
-    return run('git', '-c', 'core.hooksPath=/dev/null', '-C', str(repo), *args, **kwargs)
+    return run('git', *SAFE_GIT_ARGS, '-C', str(repo), *args, **kwargs)
 
 
-def shallow_commits(repo):
+def _resolve_git_dir(repo, workspace=None):
+    """Resolve `repo/.git` without executing Git against untrusted repo config."""
+    dot_git = repo / '.git'
+    if dot_git.is_symlink():
+        raise ValueError('Checkpoint refused a symlinked .git entry')
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        raw = dot_git.read_bytes()[:4096].decode('utf-8', errors='strict').strip()
+        if not raw.startswith('gitdir:'):
+            raise ValueError('Invalid .git file')
+        target = Path(raw.split(':', 1)[1].strip())
+        resolved = (target if target.is_absolute() else (repo / target)).resolve(strict=True)
+        bound = (workspace or repo).resolve(strict=True)
+        if not resolved.is_relative_to(bound):
+            raise ValueError('Checkpoint refused an external .git gitdir')
+        return resolved
+    raise ValueError('Repository has no .git directory')
+
+
+def _read_git_config_value(config_path, key):
+    """Read one key from a specific config file without includes or repo execution."""
+    if not config_path.is_file() or config_path.is_symlink():
+        return None
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith('GIT_CONFIG_') and k not in ('GIT_DIR', 'GIT_WORK_TREE')}
+    env['GIT_CONFIG_NOSYSTEM'] = '1'
+    env['GIT_CONFIG_GLOBAL'] = '/dev/null'
+    result = subprocess.run(
+        ['git', 'config', '--no-includes', '--file', str(config_path), '--get', key],
+        cwd='/', env=env, capture_output=True, timeout=15,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.decode().strip()
+
+
+def _safe_git_env(repo, workspace, safe_dir):
+    """Build a private UID-owned GIT_DIR referencing only safe data from `repo/.git`.
+
+    Untrusted workspace `.git/config`, `.git/hooks`, and `.git/info/attributes`
+    are never parsed by Git or gitleaks running as UID 10001.
+    """
+    real_git_dir = _resolve_git_dir(repo, workspace)
+    safe_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    head_src = real_git_dir / 'HEAD'
+    if head_src.is_symlink() or not head_src.is_file():
+        raise ValueError('Repository HEAD is missing or invalid')
+    fd = os.open(head_src, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as stream:
+        head_bytes = stream.read(4097)
+    if len(head_bytes) > 4096:
+        raise ValueError('Repository HEAD exceeds size limit')
+    (safe_dir / 'HEAD').write_bytes(head_bytes)
+    for name in SAFE_GIT_ENTRIES:
+        src = real_git_dir / name
+        if src.exists() and not src.is_symlink():
+            (safe_dir / name).symlink_to(src)
+    exclude = real_git_dir / 'info' / 'exclude'
+    if exclude.is_file() and not exclude.is_symlink():
+        (safe_dir / 'info').mkdir(mode=0o700, exist_ok=True)
+        (safe_dir / 'info' / 'exclude').symlink_to(exclude)
+    config_file = real_git_dir / 'config'
+    if not config_file.is_file() and (real_git_dir / 'commondir').is_file():
+        common_rel = (real_git_dir / 'commondir').read_text().strip()
+        common_dir = (real_git_dir / common_rel).resolve(strict=True)
+        if common_dir.is_relative_to(workspace.resolve(strict=True)):
+            config_file = common_dir / 'config'
+    obj_fmt = (_read_git_config_value(config_file, 'extensions.objectformat') or 'sha1').lower()
+    if obj_fmt not in ('sha1', 'sha256'):
+        raise ValueError('Unsupported Git object format')
+    if obj_fmt == 'sha256':
+        cfg_text = (
+            '[core]\n'
+            '\trepositoryformatversion = 1\n'
+            '\tfilemode = true\n'
+            '\tbare = false\n'
+            '\thooksPath = /dev/null\n'
+            '\tfsmonitor = false\n'
+            '\tattributesFile = /dev/null\n'
+            '[diff]\n'
+            '\texternal =\n'
+            '[extensions]\n'
+            '\tobjectformat = sha256\n'
+        )
+    else:
+        cfg_text = (
+            '[core]\n'
+            '\trepositoryformatversion = 0\n'
+            '\tfilemode = true\n'
+            '\tbare = false\n'
+            '\thooksPath = /dev/null\n'
+            '\tfsmonitor = false\n'
+            '\tattributesFile = /dev/null\n'
+            '[diff]\n'
+            '\texternal =\n'
+        )
+    (safe_dir / 'config').write_text(cfg_text)
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith('GIT_CONFIG_') and k not in ('GIT_EXTERNAL_DIFF', 'GIT_COMMON_DIR')}
+    env['GIT_DIR'] = str(safe_dir)
+    env['GIT_WORK_TREE'] = str(repo)
+    env['GIT_CONFIG_NOSYSTEM'] = '1'
+    env['GIT_CONFIG_GLOBAL'] = '/dev/null'
+    env['GIT_ATTR_NOSYSTEM'] = '1'
+    return env
+
+
+def shallow_commits(repo, *, env=None):
     """Keep the boundaries Git bundles omit from shallow repositories."""
-    path = Path(os.fsdecode(git(repo, 'rev-parse', '--git-path', 'shallow')).strip())
+    path = Path(os.fsdecode(git(repo, 'rev-parse', '--git-path', 'shallow', env=env)).strip())
     if not path.is_absolute():
         path = repo / path
     if not path.exists():
@@ -188,7 +311,14 @@ def repositories(workspace):
 
 
 def public_origin(repo):
-    value = git(repo, 'config', '--get', 'remote.origin.url').decode().strip()
+    real_git_dir = _resolve_git_dir(repo)
+    config_file = real_git_dir / 'config'
+    if not config_file.is_file() and (real_git_dir / 'commondir').is_file():
+        common_rel = (real_git_dir / 'commondir').read_text().strip()
+        config_file = (real_git_dir / common_rel).resolve(strict=True) / 'config'
+    value = _read_git_config_value(config_file, 'remote.origin.url')
+    if not value:
+        raise ValueError('Checkpoint requires an HTTPS or SSH repository origin')
     if value.startswith('git@github.com:'):
         value = 'https://github.com/' + value.split(':', 1)[1]
     parsed = urlsplit(value)
@@ -202,7 +332,7 @@ def public_origin(repo):
     return urlunsplit((parsed.scheme, host, parsed.path, '', ''))
 
 
-def scan(directory, *, history=False, revisions=()):
+def scan(directory, *, history=False, revisions=(), env_override=None):
     """Refuse a credential the agent added: commits not on a remote, or files.
 
     History and files already on a remote are on the forge, where the agent's
@@ -213,7 +343,8 @@ def scan(directory, *, history=False, revisions=()):
     # the scan. Scanner output can contain secrets even on errors, so suppress it.
     previous = STEP[0]
     step('scanning for secrets')
-    env = {k: v for k, v in os.environ.items() if not k.startswith('GITLEAKS_')}
+    base_env = env_override if env_override is not None else os.environ
+    env = {k: v for k, v in base_env.items() if not k.startswith('GITLEAKS_')}
     command = ['gitleaks', 'git' if history else 'dir', str(directory),
                '--config', '/opt/agent-tools/checkpoint-gitleaks.toml',
                '--gitleaks-ignore-path', '/dev/null', '--ignore-gitleaks-allow',
@@ -225,7 +356,7 @@ def scan(directory, *, history=False, revisions=()):
     step(previous)
 
 
-def review_changes(repo, review):
+def review_changes(repo, review, *, env=None):
     """Write what the working tree adds to HEAD into review, for the secret scan.
 
     Untracked files are copied whole. A tracked file contributes only its added
@@ -235,16 +366,16 @@ def review_changes(repo, review):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
 
-    for raw in git(repo, 'ls-files', '-z', '--others', '--exclude-standard').split(b'\0'):
+    for raw in git(repo, 'ls-files', '-z', '--others', '--exclude-standard', env=env).split(b'\0'):
         path = safe_path(os.fsdecode(raw)) if raw else None
         if path and not excluded(path) and (repo / path).is_file() and not (repo / path).is_symlink():
             write(path, (repo / path).read_bytes())
-    for raw in git(repo, 'diff', '--name-only', '--no-renames', '-z', 'HEAD').split(b'\0'):
+    for raw in git(repo, 'diff', '--name-only', '--no-renames', '-z', 'HEAD', env=env).split(b'\0'):
         path = safe_path(os.fsdecode(raw)) if raw else None
         if not path or excluded(path):
             continue
-        patch = git(repo, 'diff', '--no-ext-diff', '--no-color', '--no-renames', '-U0',
-                    'HEAD', '--', str(path))
+        patch = git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '-U0',
+                    'HEAD', '--', str(path), env=env)
         hunks = patch.split(b'\n@@', 1)[1] if b'\n@@' in patch else b''
         added = [line[1:] for line in hunks.split(b'\n') if line.startswith(b'+')]
         if added:
@@ -288,7 +419,7 @@ def origin_listings(origins):
         return list(pool.map(ask, origins))
 
 
-def origin_base(repo, listing):
+def origin_base(repo, listing, *, env=None):
     """What a clone of origin would give this repository.
 
     Returns `^<commit>` rev-list lines for origin's branch tips that this clone
@@ -306,13 +437,13 @@ def origin_base(repo, listing):
             refs.add((ref, name))
     heads = sorted({value for ref, value in refs if ref.startswith('refs/heads/')})
     found = git(repo, 'cat-file', '--batch-check=%(objectname) %(objecttype)',
-                input=''.join(head + '\n' for head in heads).encode())
+                input=''.join(head + '\n' for head in heads).encode(), env=env)
     tips = b''.join(b'^' + line.split(b' ', 1)[0] + b'\n'
                     for line in found.splitlines() if line.endswith(b' commit'))
     return tips, refs
 
 
-def local_refs(repo, origin_refs):
+def local_refs(repo, origin_refs, *, env=None):
     """Branches, and tags origin lacks, for the bundle and for restore to
     recreate exactly.
 
@@ -320,21 +451,21 @@ def local_refs(repo, origin_refs):
     origin already has, and a tag object is not on origin."""
     refs, tags = [], {}
     listing = git(repo, 'for-each-ref', '--format=%(objectname) %(objecttype) %(refname)',
-                  'refs/heads/', 'refs/tags/')
+                  'refs/heads/', 'refs/tags/', env=env)
     for line in listing.decode().splitlines():
         value, kind, ref = line.split(' ', 2)
         if ref.startswith('refs/tags/') and (ref, value) in origin_refs:
             continue
         refs.append([ref, value])
         if kind == 'tag':
-            tags[value] = base64.b64encode(git(repo, 'cat-file', 'tag', value)).decode()
+            tags[value] = base64.b64encode(git(repo, 'cat-file', 'tag', value, env=env)).decode()
     return refs, tags
 
 
-def has_commit(repo):
-    return subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-C', str(repo),
+def has_commit(repo, *, env=None):
+    return subprocess.run(['git', *SAFE_GIT_ARGS, '-C', str(repo),
                            'rev-parse', '--verify', '--quiet', 'HEAD'],
-                          capture_output=True, timeout=60).returncode == 0
+                          env=env, capture_output=True, timeout=60).returncode == 0
 
 
 def quarantine_origin(repo):
@@ -453,10 +584,12 @@ def pack(workspace, output, *, scanned=True):
     total = 0
     count = 0
     with tempfile.TemporaryDirectory(prefix='agent-checkpoint-') as temp, \
-            tempfile.TemporaryDirectory(prefix='agent-checkpoint-review-') as review_temp:
+            tempfile.TemporaryDirectory(prefix='agent-checkpoint-review-') as review_temp, \
+            tempfile.TemporaryDirectory(prefix='agent-checkpoint-git-') as git_temp:
         stage = Path(temp)
         # What the agent added to each repository, for the secret scan.
         review = Path(review_temp)
+        git_stage = Path(git_temp)
         repos = repositories(workspace)
         if any(repo == workspace for repo in repos):
             raise ValueError('Use a workspace directory containing repositories')
@@ -464,21 +597,24 @@ def pack(workspace, output, *, scanned=True):
         listings = origin_listings(origins)
         for index, (repo, origin, listing) in enumerate(zip(repos, origins, listings)):
             relative = repo.relative_to(workspace).as_posix()
-            tips, origin_refs = origin_base(repo, listing)
+            # Never let UID 10001 parse workspace `.git/config`, hooks, or
+            # attributes (which tools UID 10002 can write).
+            safe_env = _safe_git_env(repo, workspace, git_stage / str(index))
+            tips, origin_refs = origin_base(repo, listing, env=safe_env)
             # A verified save refuses an unborn HEAD at rev-parse below.
-            unborn = not scanned and not has_commit(repo)
+            unborn = not scanned and not has_commit(repo, env=safe_env)
             base = 'unborn' if unborn else 'origin' if tips else 'bundle'
             record = {'path': relative, 'origin': origin, 'base': base,
-                      'head': None if unborn else git(repo, 'rev-parse', 'HEAD').decode().strip(),
-                      'branch': git(repo, 'branch', '--show-current').decode().strip(),
-                      'shallow': shallow_commits(repo),
+                      'head': None if unborn else git(repo, 'rev-parse', 'HEAD', env=safe_env).decode().strip(),
+                      'branch': git(repo, 'branch', '--show-current', env=safe_env).decode().strip(),
+                      'shallow': shallow_commits(repo, env=safe_env),
                       'excluded': [], 'files': [], 'deleted': []}
             if unborn:
-                record['object_format'] = git(repo, 'rev-parse', '--show-object-format').decode().strip()
+                record['object_format'] = git(repo, 'rev-parse', '--show-object-format', env=safe_env).decode().strip()
             if base == 'origin':
                 # Older images refuse version 2, so it marks only what needs it.
                 manifest['version'] = 2
-                record['refs'], record['tags'] = local_refs(repo, origin_refs)
+                record['refs'], record['tags'] = local_refs(repo, origin_refs, env=safe_env)
                 total += sum(len(content) for content in record['tags'].values())
             destination = stage / 'repositories' / str(index)
             (destination / 'files').mkdir(parents=True)
@@ -489,40 +625,40 @@ def pack(workspace, output, *, scanned=True):
                 # sit on branches origin may delete before the restore. A ref at
                 # or behind an origin tip adds no commit.
                 owned = ['HEAD'] + [ref for ref, _ in record['refs']]
-                if git(repo, 'for-each-ref', '--format=%(refname)', 'refs/stash').strip():
+                if git(repo, 'for-each-ref', '--format=%(refname)', 'refs/stash', env=safe_env).strip():
                     owned.append('refs/stash')
                 beyond = [name for name in owned if git(
-                    repo, 'rev-list', '--max-count=1', '--stdin', input=(name + '\n').encode() + tips).strip()]
+                    repo, 'rev-list', '--max-count=1', '--stdin', input=(name + '\n').encode() + tips, env=safe_env).strip()]
                 revisions = ''.join(name + '\n' for name in beyond).encode() + tips
                 if beyond and scanned:
                     # The same commits as the bundle, bounded by their boundary
                     # rather than by every origin tip, which can exceed one
                     # argument's size limit.
                     boundary = [line[1:] for line in git(repo, 'rev-list', '--boundary', '--stdin',
-                                                         input=revisions).decode().splitlines()
+                                                         input=revisions, env=safe_env).decode().splitlines()
                                 if line.startswith('-')]
-                    scan(repo, history=True, revisions=beyond + ['^' + value for value in boundary])
+                    scan(repo, history=True, revisions=beyond + ['^' + value for value in boundary], env_override=safe_env)
             elif scanned:
-                scan(repo, history=True)
+                scan(repo, history=True, env_override=safe_env)
             if scanned:
-                review_changes(repo, review / str(index))
+                review_changes(repo, review / str(index), env=safe_env)
             bundle = destination / 'history.bundle'
             if base == 'bundle':
                 # The whole history, and every file: restore needs nothing else.
-                git(repo, 'bundle', 'create', str(bundle), '--all', 'HEAD')
-                names = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard')
+                git(repo, 'bundle', 'create', str(bundle), '--all', 'HEAD', env=safe_env)
+                names = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', env=safe_env)
             elif base == 'unborn':
                 # Branches other than the unborn HEAD, if any, and every file.
-                if git(repo, 'for-each-ref', '--count=1', '--format=%(refname)').strip():
-                    git(repo, 'bundle', 'create', str(bundle), '--all')
-                names = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard')
+                if git(repo, 'for-each-ref', '--count=1', '--format=%(refname)', env=safe_env).strip():
+                    git(repo, 'bundle', 'create', str(bundle), '--all', env=safe_env)
+                names = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', env=safe_env)
             else:
                 # Only commits origin lacks, and only files that differ from HEAD.
                 # git refuses an empty bundle, so a fully pushed repository has none.
                 if beyond:
-                    git(repo, 'bundle', 'create', str(bundle), '--stdin', input=revisions)
-                names = (git(repo, 'ls-files', '-z', '--others', '--exclude-standard') + b'\0'
-                         + git(repo, 'diff', '--name-only', '--no-renames', '-z', 'HEAD'))
+                    git(repo, 'bundle', 'create', str(bundle), '--stdin', input=revisions, env=safe_env)
+                names = (git(repo, 'ls-files', '-z', '--others', '--exclude-standard', env=safe_env) + b'\0'
+                         + git(repo, 'diff', '--name-only', '--no-renames', '-z', 'HEAD', env=safe_env))
             if bundle.exists():
                 total += bundle.stat().st_size
             if total > MAX_BYTES:

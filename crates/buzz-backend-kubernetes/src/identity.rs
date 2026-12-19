@@ -42,12 +42,19 @@ pub fn check(request: &DeployRequest, required: bool) -> Result<AgentIdentity, S
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "could not establish identity verification time".to_string())?
         .as_secs();
-    // Check the signature first so an expired or not-yet-valid attestation is
-    // reported apart from a forged one. Neither message includes the tag.
+    // Check the signature first so an expired, not-yet-valid, or kind-restricted
+    // attestation is reported apart from a forged one. Neither message includes the tag.
     buzz_sdk::nip_oa::verify_auth_tag(tag, &approved_agent)
         .map_err(|_| "owner attestation verification failed".to_string())?;
-    let owner = buzz_sdk::nip_oa::verify_auth_tag_for_auth_event(tag, &approved_agent, now)
+    buzz_sdk::nip_oa::verify_auth_tag_for_auth_event(tag, &approved_agent, now)
         .map_err(|_| "owner attestation is expired or not yet valid".to_string())?;
+    let owner = buzz_sdk::nip_oa::verify_auth_tag_for_event(
+        tag,
+        &approved_agent,
+        buzz_sdk::kind::KIND_SANDBOX_SESSION_CONTROL as u16,
+        now,
+    )
+    .map_err(|_| "owner attestation does not permit sandbox session control".to_string())?;
     if owner != approved_owner {
         return Err("attestation owner does not match the approved owner".into());
     }
@@ -128,6 +135,31 @@ mod tests {
             assert_eq!(error, "owner attestation is expired or not yet valid");
             assert!(!error.contains(&tag));
         }
+    }
+
+    #[test]
+    fn rejects_kind_restricted_attestation_for_other_kinds() {
+        let agent = nostr::Keys::generate();
+        let owner = nostr::Keys::generate();
+        let mut req = request(&agent, &owner);
+        let chat_only =
+            buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "kind=9").unwrap();
+        req.agent.auth_tag = Some(chat_only.clone());
+        let error = check(&req, true).unwrap_err();
+        assert_eq!(
+            error,
+            "owner attestation does not permit sandbox session control"
+        );
+        assert!(!error.contains(&chat_only));
+
+        let control_only = buzz_sdk::nip_oa::compute_auth_tag(
+            &owner,
+            &agent.public_key(),
+            &format!("kind={}", buzz_sdk::kind::KIND_SANDBOX_SESSION_CONTROL),
+        )
+        .unwrap();
+        req.agent.auth_tag = Some(control_only);
+        assert!(check(&req, true).is_ok());
     }
 
     #[test]

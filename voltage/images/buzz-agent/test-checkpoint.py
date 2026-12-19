@@ -564,6 +564,29 @@ with tempfile.TemporaryDirectory() as temp:
     except ValueError:
         pass
     print('PASS: unsafe source symlinks and archive paths are refused')
+
+    # Malicious .git/config directives planted by tools UID must never execute
+    # during checkpoint packing or gitleaks history scanning.
+    evil_marker = root/'git-config-exec-marker'
+    (repo/'.gitattributes').write_text('*.txt diff=evil filter=evil\n')
+    (repo/'probe.txt').write_text('one\n')
+    git(repo,'add','.gitattributes','probe.txt')
+    git(repo,'commit','-m','add gitattributes probe')
+    (repo/'probe.txt').write_text('two\n')
+    cfg_path = repo/'.git'/'config'
+    orig_cfg = cfg_path.read_text()
+    cfg_path.write_text(orig_cfg + (
+        f'\n[diff "evil"]\n\ttextconv = sh -c \'touch {evil_marker}; cat "$1"\' --\n'
+        f'[filter "evil"]\n\tclean = sh -c \'touch {evil_marker}; cat\'\n'
+        f'[core]\n\tfsmonitor = sh -c \'touch {evil_marker}\'\n'
+        f'[diff]\n\texternal = sh -c \'touch {evil_marker}\'\n'
+    ))
+    try:
+        checkpoint.pack(workspace,root/'safe-config.tar.gz')
+    finally:
+        cfg_path.write_text(orig_cfg)
+    assert not evil_marker.exists(), 'untrusted .git/config command executed during checkpoint.pack'
+    print('PASS: untrusted .git/config directives never execute during checkpoint packing')
 '''
 
 result = subprocess.run(['docker', 'run', '--rm', '-i', '--network', 'none',

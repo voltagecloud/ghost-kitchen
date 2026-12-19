@@ -246,6 +246,18 @@ impl PermissionMode {
     pub fn is_default(&self) -> bool {
         matches!(self, Self::Default)
     }
+
+    /// Returns `true` for restrictive permission modes that must fail closed
+    /// rather than auto-approving tool calls if an adapter cannot enforce them.
+    pub fn is_restrictive(&self) -> bool {
+        matches!(self, Self::AcceptEdits | Self::DontAsk | Self::Plan)
+    }
+
+    /// Returns `true` when session creation must verify adapter advertisement
+    /// and confirmation of the mode rather than falling back silently.
+    pub fn requires_confirmation(&self) -> bool {
+        matches!(self, Self::AgentFullAccess) || self.is_restrictive()
+    }
 }
 
 impl std::fmt::Display for PermissionMode {
@@ -1510,9 +1522,14 @@ impl Config {
             max_turns_per_session: args.max_turns_per_session,
             presence_enabled: !args.no_presence,
             typing_enabled: !args.no_typing,
-            // A later sharing grant must never expose personal core memory
-            // already injected into an owner-started channel session.
-            memory_enabled: args.memory && !args.no_memory && args.sharing_manager.is_none(),
+            // A later sharing grant, deny-only mode, or non-owner respond-to gate
+            // must never expose owner-private core memory to non-owners.
+            // Private owner Paseo sessions keep core memory enabled with zero friction.
+            memory_enabled: args.memory
+                && !args.no_memory
+                && args.sharing_manager.is_none()
+                && !args.deny_only
+                && !matches!(args.respond_to, RespondTo::Anyone | RespondTo::Allowlist),
             // Shared-capable channel sessions inject bounded NIP-SM shared
             // skills and requester profiles instead of private NIP-AE core.
             shared_memory_enabled: args.memory && !args.no_memory && args.sharing_manager.is_some(),
@@ -2003,6 +2020,30 @@ mod tests {
         let mut private = args();
         private.memory = true;
         assert!(Config::from_args(private).unwrap().memory_enabled);
+        let mut deny_only = args();
+        deny_only.memory = true;
+        deny_only.deny_only = true;
+        assert!(
+            !Config::from_args(deny_only).unwrap().memory_enabled,
+            "deny-only session must disable owner-private core memory"
+        );
+        let mut anyone = args();
+        anyone.memory = true;
+        anyone.bound_session = None;
+        anyone.respond_to = RespondTo::Anyone;
+        assert!(
+            !Config::from_args(anyone).unwrap().memory_enabled,
+            "respond-to=anyone must disable owner-private core memory"
+        );
+        let mut allowlist = args();
+        allowlist.memory = true;
+        allowlist.bound_session = None;
+        allowlist.respond_to = RespondTo::Allowlist;
+        allowlist.respond_to_allowlist = Some(vec![Keys::generate().public_key().to_hex()]);
+        assert!(
+            !Config::from_args(allowlist).unwrap().memory_enabled,
+            "respond-to=allowlist must disable owner-private core memory"
+        );
         let mut shared = args();
         shared.sharing_manager = Some(Keys::generate().public_key());
         let error = Config::from_args(shared).err().unwrap().to_string();

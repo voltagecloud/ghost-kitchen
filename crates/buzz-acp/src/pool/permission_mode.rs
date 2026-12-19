@@ -52,7 +52,7 @@ pub(super) async fn apply_permission_mode(
 
     match result {
         Ok(Ok(result)) => {
-            if *mode == PermissionMode::AgentFullAccess
+            if mode.requires_confirmation()
                 && !result
                     .get("configOptions")
                     .and_then(|v| v.as_array())
@@ -67,9 +67,9 @@ pub(super) async fn apply_permission_mode(
                         })
                     })
             {
-                return Err(AcpError::PermissionModeUnavailable(
-                    "the adapter did not confirm agent-full-access".into(),
-                ));
+                return Err(AcpError::PermissionModeUnavailable(format!(
+                    "the adapter did not confirm {wire}"
+                )));
             }
             tracing::info!(
                 target: "pool::permission",
@@ -89,11 +89,12 @@ pub(super) async fn apply_permission_mode(
             );
             return Err(e);
         }
-        // Application-level errors — agent is fine, just uses default permission mode.
+        // Application-level errors — strict/restrictive modes fail closed;
+        // permissive fallback modes (BypassPermissions, Auto) use per-tool approval.
         Ok(Err(e)) => {
-            if *mode == PermissionMode::AgentFullAccess {
+            if mode.requires_confirmation() {
                 return Err(AcpError::PermissionModeUnavailable(format!(
-                    "the adapter rejected agent-full-access: {e}"
+                    "the adapter rejected {wire}: {e}"
                 )));
             }
             tracing::warn!(
@@ -189,12 +190,85 @@ mod tests {
                 "{reply}"
             );
         }
-        // Other modes keep the per-tool auto-approval fallback.
+        // Permissive fallback modes keep per-tool auto-approval.
         assert!(apply_with_reply(
             PermissionMode::BypassPermissions,
             r#""error":{"code":-32602,"message":"unsupported mode"}"#
         )
         .await
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn restrictive_modes_require_confirmation_and_never_auto_approve() {
+        for mode in [
+            PermissionMode::Plan,
+            PermissionMode::DontAsk,
+            PermissionMode::AcceptEdits,
+        ] {
+            let wire = mode.as_wire_str();
+            let confirmed = format!(
+                r#""result":{{"configOptions":[{{"id":"mode","currentValue":"{wire}"}}]}}"#
+            );
+            assert!(
+                apply_with_reply(mode, &confirmed).await.is_ok(),
+                "{wire} should succeed when confirmed"
+            );
+            for unconfirmed in [
+                r#""result":{}"#,
+                r#""result":{"configOptions":[{"id":"mode","currentValue":"default"}]}"#,
+                r#""error":{"code":-32602,"message":"unsupported mode"}"#,
+            ] {
+                assert!(
+                    matches!(
+                        apply_with_reply(mode, unconfirmed).await,
+                        Err(AcpError::PermissionModeUnavailable(_))
+                    ),
+                    "{wire} must fail closed on {unconfirmed}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_permission_request_denies_under_restrictive_mode() {
+        let script = r#"
+read -r req
+printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"options":[{"optionId":"opt-allow","kind":"allow_once"},{"optionId":"opt-deny","kind":"reject_once"}]}}\n'
+read -r perm_resp
+printf '%s\n' "$perm_resp" > "$PERM_CAPTURE"
+printf '{"jsonrpc":"2.0","id":0,"result":{"stopReason":"end_turn"}}\n'
+sleep 2
+"#;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let capture = tmp.path().to_string_lossy().to_string();
+
+        let mut acp = AcpClient::spawn(
+            "bash",
+            &["-c".to_string(), script.to_string()],
+            &[("PERM_CAPTURE".to_string(), capture.clone())],
+            false,
+        )
+        .await
+        .expect("spawn ACP script");
+        acp.set_permission_mode(PermissionMode::Plan);
+        let stop = acp
+            .session_prompt_with_idle_timeout(
+                "sess-1",
+                "test",
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .expect("prompt completes");
+        assert_eq!(stop, crate::acp::StopReason::EndTurn);
+        acp.shutdown().await;
+
+        let captured: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&capture).unwrap()).unwrap();
+        assert_eq!(
+            captured["result"]["outcome"]["optionId"], "opt-deny",
+            "restrictive mode must select reject_once, never allow_once: {captured}"
+        );
     }
 }

@@ -1150,3 +1150,34 @@ fn notices_are_once_per_sender_and_thread() {
     assert!(deny.first_notice(&sender, "root-a", &unknown));
     assert!(!deny.first_notice(&sender, "root-a", &unknown));
 }
+
+#[tokio::test]
+async fn duplicate_or_malformed_h_tags_fail_closed() {
+    let f = Fixture::new();
+    let other_channel = Uuid::new_v4();
+    let deny = checker(None, true);
+    let relay = Relay::new(vec![], vec![]);
+
+    let duplicate_h = EventBuilder::new(Kind::Custom(9), "hello")
+        .tags([
+            Tag::parse(["h", &f.channel.to_string()]).unwrap(),
+            Tag::parse(["h", &other_channel.to_string()]).unwrap(),
+        ])
+        .sign_with_keys(&f.sibling)
+        .unwrap();
+    assert_eq!(
+        run(&f, &deny, &relay, &duplicate_h).await,
+        Outcome::Refuse(Refusal::Unchecked),
+        "duplicate h tags must fail closed instead of skipping grant lookup"
+    );
+
+    let malformed_h = EventBuilder::new(Kind::Custom(9), "hello")
+        .tags([Tag::parse(["h", "not-a-uuid"]).unwrap()])
+        .sign_with_keys(&f.sibling)
+        .unwrap();
+    assert_eq!(
+        run(&f, &deny, &relay, &malformed_h).await,
+        Outcome::Refuse(Refusal::Unchecked),
+        "malformed h tag must fail closed"
+    );
+}

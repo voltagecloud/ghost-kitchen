@@ -403,13 +403,75 @@ async fn a_shared_agent_without_a_deny_only_sandbox_does_not_start() {
 #[tokio::test]
 async fn a_full_start_keeps_the_owner_profile_and_unlists_the_agent() {
     let f = fixture(true);
+    register(&f).await;
     f.relay.grant(false);
     f.relay
         .seed_list(&[agent().public_key(), other_agent().public_key()]);
-    assert_eq!(f.deploy().await["ok"], true);
+    let start = Sent {
+        signer: owner(),
+        op: Op::Start,
+        request_id: "s-unlist".into(),
+        payload: json!({"agent_pubkey": agent().public_key(),
+            "relay_url": "wss://relay.example.invalid", "trigger": owner_mention()}),
+        auth: None,
+        created_at: now(),
+    };
+    let Admission::Start { job, .. } = f.manager.admit(&start.event(), now()) else {
+        panic!("owner start refused at admission")
+    };
+    let response = job.work.run(&f.manager).await;
+    assert_eq!(response["ok"], true, "{response}");
     assert_ne!(f.service_accounts(), vec![Some(DENY_SA.to_owned())]);
     assert_eq!(f.relay.list(), Some(vec![other_agent().public_key()]));
     assert_eq!(f.launch_env()["BUZZ_CHECKPOINT_PREFIX"], "dev/");
+}
+
+#[tokio::test]
+async fn deny_only_agent_cannot_escalate_via_agent_signed_op_deploy() {
+    const OTHER_CHANNEL: &str = "7d1e2f3a-4b5c-4d6e-8f70-81a2b3c4d5e6";
+    let f = fixture(true);
+    f.relay.seed_list(&[agent().public_key()]);
+
+    // 1. Agent-signed Op::Deploy targeting an unshared channel must be refused.
+    let mut unshared = Sent::deploy();
+    unshared.request_id = "esc-unshared".into();
+    unshared.payload["provider_config"]["sandbox"] =
+        json!({"channel_id": OTHER_CHANNEL, "thread_root": "c".repeat(64)});
+    let Admission::Start { job, .. } = f.manager.admit(&unshared.event(), now()) else {
+        panic!("deploy refused at admission")
+    };
+    let resp = job.work.run(&f.manager).await;
+    assert_eq!(resp["code"], "deny_only_escalation", "{resp}");
+    assert!(f.state.lock().unwrap().sandboxes.is_empty());
+    assert_eq!(f.relay.list(), Some(vec![agent().public_key()]));
+
+    // 2. Agent-signed Op::Deploy targeting a DM (no thread_root) must also be refused.
+    let mut dm = Sent::deploy();
+    dm.request_id = "esc-dm".into();
+    dm.payload["provider_config"]["sandbox"] = json!({"channel_id": OTHER_CHANNEL});
+    let Admission::Start { job, .. } = f.manager.admit(&dm.event(), now()) else {
+        panic!("dm deploy refused at admission")
+    };
+    let resp = job.work.run(&f.manager).await;
+    assert_eq!(resp["code"], "deny_only_escalation", "{resp}");
+    assert!(f.state.lock().unwrap().sandboxes.is_empty());
+}
+
+#[tokio::test]
+async fn kind_restricted_nip_oa_tag_is_refused_for_session_control() {
+    let f = fixture(true);
+    let mut restricted = Sent::deploy();
+    restricted.request_id = "kind9-only".into();
+    restricted.auth = Some(tag(&owner(), &agent(), "kind=9"));
+    match f.manager.admit(&restricted.event(), now()) {
+        Admission::Done { response, .. } => {
+            assert_eq!(response["ok"], false, "{response}");
+            assert_eq!(response["code"], "unauthorized_owner", "{response}");
+        }
+        _ => {
+            panic!("kind=9 NIP-OA attestation must be refused for kind:24210 session control")
+        }
+    }
 }
 
 fn handoff_task(requester: PublicKey) -> buzz_sdk::sharing::policy::Task {
@@ -537,14 +599,27 @@ async fn a_session_started_full_refuses_non_owner_tasks_until_restarted() {
 async fn a_full_start_during_a_deny_only_start_keeps_the_agent_listed() {
     const OTHER_CHANNEL: &str = "7d1e2f3a-4b5c-4d6e-8f70-81a2b3c4d5e6";
     let f = fixture(true);
+    register(&f).await;
     f.relay.grant(true);
     let (release, hold) = tokio::sync::oneshot::channel();
     f.state.lock().unwrap().hold_next_sandbox_create = Some(hold);
-    let mut full = Sent::deploy();
-    full.request_id = "r-2".into();
-    full.payload["provider_config"]["sandbox"] =
-        json!({"channel_id": OTHER_CHANNEL, "thread_root": "c".repeat(64)});
-    let full = full.event();
+    let other_mention = EventBuilder::new(Kind::Custom(9), "@agent private task")
+        .tags([
+            Tag::parse(["h", OTHER_CHANNEL]).unwrap(),
+            Tag::public_key(agent().public_key()),
+        ])
+        .sign_with_keys(&owner())
+        .unwrap();
+    let full = Sent {
+        signer: owner(),
+        op: Op::Start,
+        request_id: "r-2".into(),
+        payload: json!({"agent_pubkey": agent().public_key(),
+            "relay_url": "wss://relay.example.invalid", "trigger": other_mention}),
+        auth: None,
+        created_at: now(),
+    }
+    .event();
     let listed = || {
         f.relay
             .list()

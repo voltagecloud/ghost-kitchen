@@ -344,11 +344,47 @@ fn refusal(code: &str, message: &str) -> Value {
     json!({"ok":false,"code":code,"error":message})
 }
 
-/// Held from a deny-only list write until the Sandbox exists, so that a
-/// concurrent full start cannot unlist the agent in between.
-pub(crate) type ListHold<'a> = Option<tokio::sync::MutexGuard<'a, ()>>;
+/// Who initiated a Sandbox deploy:
+/// - `OwnerOrManager`: signed directly by the developer owner (`Op::Start`) or
+///   started by the manager's mention listener from a trusted registration.
+/// - `AgentDeploy`: signed by the agent key itself (`Op::Deploy` + NIP-OA auth tag),
+///   which is also present inside any running deny-only Sandbox for that agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartCaller {
+    OwnerOrManager,
+    AgentDeploy,
+}
 
-/// Choose the start profile of a thread deploy and bind it to the launch.
+/// Held from a deny-only list write until the Sandbox exists, so that a
+/// concurrent full start cannot unlist the agent in between, together with
+/// whether `Work::Provider` may overwrite the durable launch registration.
+pub(crate) struct EnforceOutcome<'a> {
+    pub(crate) hold: Option<tokio::sync::MutexGuard<'a, ()>>,
+    pub(crate) allow_registration_save: bool,
+}
+
+/// Whether `agent` is already known to be deny-only (either currently listed on
+/// `owner`'s deny-only list, or running a live deny-only Sandbox). A failed
+/// list read fails closed (`true`) so an agent-signed `Op::Deploy` cannot
+/// bypass escalation checks during a relay blip.
+async fn is_agent_already_deny_only(
+    manager: &Manager,
+    developer: &Developer,
+    owner: PublicKey,
+    agent: PublicKey,
+) -> bool {
+    if any_deny_only(&manager.kube(), developer, agent).await {
+        return true;
+    }
+    let Some(signer) = manager.list_signer() else {
+        return false;
+    };
+    listed_anywhere(manager.deny_relay(), &signer, &[owner], agent)
+        .await
+        .unwrap_or(true)
+}
+
+/// Choose the start profile of a deploy and bind it to the launch.
 /// Runs on every start path, after any account delivery and before the
 /// provider: the list is written before a deny-only session starts.
 ///
@@ -361,7 +397,8 @@ pub(crate) async fn enforce<'a>(
     developer: &Developer,
     request: &mut Request,
     target: &mut Target,
-) -> Result<ListHold<'a>, Value> {
+    caller: StartCaller,
+) -> Result<EnforceOutcome<'a>, Value> {
     let (
         Request::Deploy(deploy),
         Target::Managed {
@@ -373,22 +410,50 @@ pub(crate) async fn enforce<'a>(
         },
     ) = (request, target)
     else {
-        return Ok(None);
+        return Ok(EnforceOutcome {
+            hold: None,
+            allow_registration_save: true,
+        });
     };
-    // Only a session that asks the manager to admit shared tasks can be
-    // woken by non-owners (`--respond-to owner` otherwise).
-    if !manager.shared_tasks_enabled()
-        || manager.private_worker(*agent).is_some()
-        || !env.contains_key("BUZZ_ACP_SHARING_MANAGER")
-    {
-        return Ok(None);
+    // Private workers or managers with shared tasks disabled do not run
+    // deny-only Sandboxes.
+    if !manager.shared_tasks_enabled() || manager.private_worker(*agent).is_some() {
+        return Ok(EnforceOutcome {
+            hold: None,
+            allow_registration_save: true,
+        });
     }
-    let Some(channel) = deploy.provider_config["sandbox"]["channel_id"]
+    let has_sharing_manager = env.contains_key("BUZZ_ACP_SHARING_MANAGER");
+    let channel = deploy.provider_config["sandbox"]["channel_id"]
         .as_str()
-        .and_then(|channel| Uuid::parse_str(channel).ok())
-    else {
-        return Ok(None);
-    };
+        .and_then(|channel| Uuid::parse_str(channel).ok());
+
+    // An agent-signed Op::Deploy (key present inside a deny-only Sandbox) must
+    // never escape deny-only by targeting a DM / non-thread scope that omits
+    // BUZZ_ACP_SHARING_MANAGER or channel_id.
+    if !has_sharing_manager || channel.is_none() {
+        if caller == StartCaller::AgentDeploy {
+            let guard = manager.deny_list_lock().await;
+            let already_deny_only =
+                is_agent_already_deny_only(manager, developer, *owner, *agent).await;
+            drop(guard);
+            if already_deny_only {
+                tracing::warn!(
+                    %agent,
+                    "refused agent-signed Op::Deploy escaping deny-only via non-thread scope"
+                );
+                return Err(refusal(
+                    "deny_only_escalation",
+                    "a deny-only agent cannot deploy a full-credential session; the owner must start it directly",
+                ));
+            }
+        }
+        return Ok(EnforceOutcome {
+            hold: None,
+            allow_registration_save: true,
+        });
+    }
+    let channel = channel.expect("checked Some above");
     let relay = manager.deny_relay();
     let keys = Keys::parse(&deploy.agent.private_key_nsec).ok();
     let auth = deploy
@@ -396,8 +461,13 @@ pub(crate) async fn enforce<'a>(
         .auth_tag
         .as_deref()
         .and_then(|tag| buzz_sdk::nip_oa::parse_auth_tag(tag).ok());
-    let endpoint = crate::mobile_launch::relay_endpoint(&deploy.agent.relay_url).ok();
-    let reader = match (&keys, &endpoint) {
+    // Never let an untrusted agent-signed Op::Deploy redirect kind:30180 grant
+    // reads to an attacker-chosen relay when the manager has a configured relay.
+    let trusted_relay = manager
+        .default_relay_url()
+        .map(str::to_owned)
+        .or_else(|| crate::mobile_launch::relay_endpoint(&deploy.agent.relay_url).ok());
+    let reader = match (&keys, &trusted_relay) {
         (Some(keys), Some(endpoint)) => Some(Signer {
             relay: endpoint,
             keys,
@@ -408,7 +478,23 @@ pub(crate) async fn enforce<'a>(
     let profile = start_profile(relay, reader.as_ref(), *owner, *agent, channel).await;
     let guard = manager.deny_list_lock().await;
     let list_signer = manager.list_signer();
+    let already_deny_only = if caller == StartCaller::AgentDeploy {
+        is_agent_already_deny_only(manager, developer, *owner, *agent).await
+    } else {
+        false
+    };
     if profile == Profile::Full {
+        if caller == StartCaller::AgentDeploy && already_deny_only {
+            tracing::warn!(
+                %agent,
+                %channel,
+                "refused agent-signed Op::Deploy escalating a deny-only agent to full credentials"
+            );
+            return Err(refusal(
+                "deny_only_escalation",
+                "a deny-only agent cannot deploy a full-credential session; the owner must start it directly",
+            ));
+        }
         // Remove only when no deny-only session of the agent remains.
         if let Some(signer) = list_signer.as_ref() {
             if !any_deny_only(&manager.kube(), developer, *agent).await
@@ -419,7 +505,10 @@ pub(crate) async fn enforce<'a>(
                 tracing::warn!(%agent, "deny-only list removal failed; the agent stays listed");
             }
         }
-        return Ok(None);
+        return Ok(EnforceOutcome {
+            hold: None,
+            allow_registration_save: true,
+        });
     }
     let sandbox = developer
         .deny_only
@@ -464,7 +553,10 @@ pub(crate) async fn enforce<'a>(
     );
     env.insert(ENV.into(), "1".into());
     tracing::info!(%agent, %channel, "starting deny-only session");
-    Ok(Some(guard))
+    Ok(EnforceOutcome {
+        hold: Some(guard),
+        allow_registration_save: !already_deny_only,
+    })
 }
 
 /// Refuse a shared task whose signer is a deny-only agent. The caller skips

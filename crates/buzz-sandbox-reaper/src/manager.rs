@@ -735,22 +735,27 @@ impl Work {
                         return error;
                     }
                 }
-                let list_hold =
-                    match crate::deny_only::enforce(manager, &developer, &mut request, &mut target)
-                        .await
-                    {
-                        Ok(hold) => hold,
-                        Err(error) => return error,
-                    };
+                let enforce_outcome = match crate::deny_only::enforce(
+                    manager,
+                    &developer,
+                    &mut request,
+                    &mut target,
+                    crate::deny_only::StartCaller::AgentDeploy,
+                )
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => return error,
+                };
                 if let Err(error) =
                     crate::job_binding::apply(&developer, &request, &mut target).await
                 {
-                    drop(list_hold);
+                    drop(enforce_outcome.hold);
                     return error;
                 }
                 let mut response = response_value(&provider::run(request, &target).await);
-                drop(list_hold);
-                if response["ok"] == true {
+                drop(enforce_outcome.hold);
+                if response["ok"] == true && enforce_outcome.allow_registration_save {
                     if let (
                         Some(registration),
                         Target::Managed {
@@ -805,10 +810,11 @@ impl Work {
                     &developer,
                     &mut launch.request,
                     &mut target,
+                    crate::deny_only::StartCaller::OwnerOrManager,
                 )
                 .await
                 {
-                    Ok(hold) => hold,
+                    Ok(outcome) => outcome.hold,
                     Err(error) => return error,
                 };
                 if let Err(error) =
@@ -1457,10 +1463,11 @@ impl Manager {
             developer,
             &mut launch.request,
             &mut target,
+            crate::deny_only::StartCaller::OwnerOrManager,
         )
         .await
         {
-            Ok(hold) => hold,
+            Ok(outcome) => outcome.hold,
             Err(error) => return (error, None),
         };
         if let Err(error) = crate::job_binding::apply(developer, &launch.request, &mut target).await
@@ -2022,9 +2029,10 @@ impl Manager {
             ErrorCode::UnauthorizedOwner,
             "the request carries no owner attestation",
         ))?;
-        buzz_sdk::nip_oa::verify_auth_tag_for_auth_event(
+        buzz_sdk::nip_oa::verify_auth_tag_for_event(
             tag,
             &opened.signer,
+            buzz_session_control::KIND,
             opened.created_at.as_secs(),
         )
         .map_err(|_| {

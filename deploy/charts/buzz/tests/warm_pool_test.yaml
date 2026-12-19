@@ -104,6 +104,16 @@ tests:
             name: BUZZ_GIT_MIRROR_DIR
             value: /var/lib/buzz-git-mirror
         documentIndex: 0
+      - contains:
+          path: spec.podTemplate.spec.containers[0].env
+          content:
+            name: GIT_CONFIG_COUNT
+            value: "13"
+        documentIndex: 0
+      - equal:
+          path: spec.podTemplate.metadata.annotations["eks.amazonaws.com/skip-containers"]
+          value: agent,tools
+        documentIndex: 0
       - equal:
           path: spec.podTemplate.spec.containers[1].name
           value: tools
