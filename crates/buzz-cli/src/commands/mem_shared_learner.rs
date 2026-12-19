@@ -5,12 +5,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use buzz_core::kind::{
-    KIND_AGENT_SESSION_TRANSCRIPT, KIND_DELETION, KIND_FORUM_COMMENT, KIND_FORUM_POST,
-    KIND_JOB_ERROR, KIND_JOB_REQUEST, KIND_JOB_RESULT, KIND_NIP29_GROUP_METADATA,
-    KIND_SHARED_MEMORY, KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_EDIT, KIND_STREAM_MESSAGE_V2,
-    KIND_WORKFLOW_DEF,
+    KIND_DELETION, KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_JOB_ERROR, KIND_JOB_REQUEST,
+    KIND_JOB_RESULT, KIND_NIP29_GROUP_METADATA, KIND_SHARED_MEMORY, KIND_STREAM_MESSAGE,
+    KIND_STREAM_MESSAGE_EDIT, KIND_STREAM_MESSAGE_V2, KIND_WORKFLOW_DEF,
 };
-use buzz_core::nip10::parse_thread_markers;
 use buzz_core::shared_memory::{
     build_shared_memory_event, monotonic_created_at, parse_and_validate_event, select_head,
     MemoryScope, ParsedSharedMemory, SharedMemoryBody, SourceRef,
@@ -22,11 +20,10 @@ use buzz_core::shared_memory_learner::{
     input_channel_allowed_for_learner_scope, is_citable_source_kind,
     plan_cascading_withdrawals_with_sources, source_allowed_for_scope, validate_learner_scope,
     ChannelMetadata, ConsolidationConfig, ConsolidationSourcePolicy, DistillConfig, LearnerError,
-    LearnerInput, LearnerInputKind, LearnerWorkflowMode, LearnerWorkflowSpec, MergedSlugRecord,
-    PlannedWrite, RepeatCorrectionConfig, RetiredEntryRecord, SignalApplication, SplitSlugRecord,
+    LearnerInput, LearnerWorkflowMode, LearnerWorkflowSpec, MergedSlugRecord, PlannedWrite,
+    RepeatCorrectionConfig, RetiredEntryRecord, SignalApplication, SplitSlugRecord,
     VerifiedSourceInfo, WithdrawnEntryRecord,
 };
-use buzz_sdk::transcript::open_agent_session_transcript;
 use clap::ValueEnum;
 use nostr::{Event, PublicKey};
 use serde::Serialize;
@@ -44,7 +41,6 @@ const MAX_WORKSPACE_CHANNELS: usize = 64;
 const MAX_CHANNELS_QUERY: u32 = 2000;
 const MAX_CHANNEL_EVENTS_CAP: u32 = 2000;
 const MAX_SHARED_MEMORY_FETCH: u32 = 2000;
-const MAX_TRANSCRIPT_PARTS_PER_CHANNEL: u32 = 256;
 const SOURCE_LIVENESS_CHUNK: usize = 100;
 
 /// Channel conversation, handoff, and job kinds scanned during `buzz mem shared learn`.
@@ -370,15 +366,6 @@ fn select_author_heads_in_scope(
 
 type LatestEditMap = HashMap<String, (u64, String, String)>;
 
-struct PendingTranscriptTurn {
-    created_at: u64,
-    thread_root: String,
-    source: SourceRef,
-    stop_reason: String,
-    repos: Vec<String>,
-    snippets: Vec<String>,
-}
-
 struct CitedSourceInspection {
     invalidated_ids: HashSet<String>,
     latest_edits: LatestEditMap,
@@ -527,117 +514,6 @@ async fn inspect_cited_source_status(
     })
 }
 
-/// Fetch and decrypt `NIP-AT` transcripts (`kind:44201`) for `transcript_agents`
-/// inside `channel_id`, anchoring every extracted summary strictly to a live
-/// citable `kind:9` event in the same thread and channel (never citing `kind:44201`).
-async fn fetch_anchored_transcript_inputs(
-    client: &BuzzClient,
-    channel_id: Uuid,
-    since: u64,
-    transcript_agents: &[PublicKey],
-    citable_thread_anchors: &HashMap<String, SourceRef>,
-) -> Result<Vec<LearnerInput>, CliError> {
-    if transcript_agents.is_empty() || citable_thread_anchors.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let agent_map: HashMap<String, PublicKey> = transcript_agents
-        .iter()
-        .map(|pk| (pk.to_hex(), *pk))
-        .collect();
-    let authors: Vec<String> = agent_map.keys().cloned().collect();
-    let reader_hex = client.keys().public_key().to_hex();
-
-    let filter = serde_json::json!({
-        "kinds": [KIND_AGENT_SESSION_TRANSCRIPT],
-        "authors": authors,
-        "#p": [reader_hex],
-        "#h": [channel_id.to_string()],
-        "since": since,
-        "consistency": "strong",
-    });
-    let parts = decode_value_events(
-        client
-            .query_paginated(filter, MAX_TRANSCRIPT_PARTS_PER_CHANNEL)
-            .await?,
-    );
-
-    // Group decrypted parts by `(agent_hex, turn_id)`.
-    let mut turns: HashMap<(String, String), PendingTranscriptTurn> = HashMap::new();
-    for part in &parts {
-        let agent_hex = part.pubkey.to_hex();
-        let Some(agent_pk) = agent_map.get(&agent_hex) else {
-            continue;
-        };
-        let Ok((envelope, payload)) = open_agent_session_transcript(client.keys(), agent_pk, part)
-        else {
-            continue;
-        };
-        if envelope.channel != channel_id {
-            continue;
-        }
-        let thread_root = envelope.thread_root.to_hex();
-        // Fail closed: skip any transcript whose thread has no live citable channel event.
-        let Some(anchor_source) = citable_thread_anchors.get(&thread_root) else {
-            continue;
-        };
-
-        let entry = turns
-            .entry((agent_hex, payload.turn_id.clone()))
-            .or_insert_with(|| PendingTranscriptTurn {
-                created_at: part.created_at.as_secs(),
-                thread_root: thread_root.clone(),
-                source: anchor_source.clone(),
-                stop_reason: payload.stop_reason.clone(),
-                repos: payload.workspace.iter().map(|w| w.repo.clone()).collect(),
-                snippets: Vec::new(),
-            });
-        entry.created_at = entry.created_at.max(part.created_at.as_secs());
-        for upd in &payload.updates {
-            if entry.snippets.len() >= 8 {
-                break;
-            }
-            if let Some(excerpt) = extract_transcript_update_summary(upd) {
-                entry.snippets.push(excerpt);
-            }
-        }
-    }
-
-    let mut out = Vec::new();
-    for ((agent_hex, turn_id), pending) in turns {
-        let text = if pending.snippets.is_empty() {
-            format!(
-                "Agent turn {turn_id} ended with stop_reason={}.",
-                pending.stop_reason
-            )
-        } else {
-            pending.snippets.join(" ")
-        };
-        out.push(LearnerInput {
-            source: pending.source,
-            created_at: pending.created_at,
-            text,
-            kind: LearnerInputKind::TranscriptSummary {
-                turn_id,
-                agent_pubkey: agent_hex,
-                thread_root: pending.thread_root,
-                stop_reason: pending.stop_reason,
-                repos: pending.repos,
-            },
-            is_workflow_dispatch: false,
-            target_pubkey: None,
-        });
-    }
-    Ok(out)
-}
-
-fn extract_transcript_update_summary(_upd: &serde_json::Value) -> Option<String> {
-    // Defense in depth: never extract raw tool outputs (`tool_call_update.rawOutput`)
-    // or unposted `agent_message_chunk` text from owner/gateway-private NIP-AT
-    // transcripts into plaintext NIP-SM shared memory.
-    None
-}
-
 async fn publish_planned_writes(
     client: &BuzzClient,
     writes: &[PlannedWrite],
@@ -677,11 +553,6 @@ pub async fn cmd_learn(
         ));
     }
     let per_channel_limit = limit.clamp(1, MAX_CHANNEL_EVENTS_CAP);
-
-    let mut transcript_agents = Vec::with_capacity(transcript_agent_flags.len());
-    for raw in transcript_agent_flags {
-        transcript_agents.push(parse_pubkey_flag("--transcript-agent", raw)?);
-    }
 
     let mut channels = fetch_verified_channels(client, scope).await?;
     let mut allowed_channels = validate_learner_scope(scope, &channels).map_err(map_learner_err)?;
@@ -728,7 +599,7 @@ pub async fn cmd_learn(
     }
 
     // 2. Collect verified inputs ONLY from `allowed_channels` in this trust scope.
-    let agent_hexes: HashSet<String> = transcript_agents.iter().map(PublicKey::to_hex).collect();
+    let agent_hexes: HashSet<String> = HashSet::new();
     let mut inputs: Vec<LearnerInput> = Vec::new();
 
     for &cid in &allowed_channels {
@@ -778,8 +649,6 @@ pub async fn cmd_learn(
         let mut deleted_ids = extract_authorized_deleted_event_ids(&del_events, &msg_authors);
         deleted_ids.extend(inspection.invalidated_ids.iter().cloned());
 
-        // Track one verified live citable channel message per thread root for NIP-AT anchoring.
-        let mut thread_anchors: HashMap<String, SourceRef> = HashMap::new();
         for ev in &msg_events {
             if let Some(input) =
                 classify_channel_event(ev, &agent_hexes, &latest_edits, &deleted_ids)
@@ -794,27 +663,8 @@ pub async fn cmd_learn(
                 {
                     continue;
                 }
-                let root = parse_thread_markers(&ev.tags)
-                    .resolve()
-                    .map(|(r, _)| r)
-                    .unwrap_or_else(|| ev.id.to_hex());
-                thread_anchors
-                    .entry(root)
-                    .or_insert_with(|| input.source.clone());
                 inputs.push(input);
             }
-        }
-
-        if include_transcripts && !transcript_agents.is_empty() {
-            let transcript_inputs = fetch_anchored_transcript_inputs(
-                client,
-                cid,
-                since,
-                &transcript_agents,
-                &thread_anchors,
-            )
-            .await?;
-            inputs.extend(transcript_inputs);
         }
     }
 

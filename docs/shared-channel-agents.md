@@ -162,10 +162,15 @@ non-DM channel sessions load bounded multiplayer shared memory (`NIP-SM`,
   `workspace`. Delegated Paseo gateway/daemon keys resolve to their authorizing
   human owner pubkey when present in admission metadata.
 - **Fail-closed isolation**: every record must verify its NIP-01 signature and
-  pass `parse_and_validate_event`, channel-scoped records from other channels
-  are strictly rejected, untrusted text is escaped inside semantic section
-  boundaries, and transport/timeout/validation failures log a warning and omit
-  the section without blocking session startup.
+  pass `parse_and_validate_event` (including `repeat_count <= 10_000` and
+  `entry.updated_at <= event.created_at + 60s`), channel-scoped records from
+  other channels are strictly rejected, untrusted text is single-line sanitized
+  and escaped inside semantic section boundaries, relay ingest restricts
+  workspace `skill/*` to community admins/owners (or their owned
+  agents/gateways) and `profile/<pubkey>` / `person-skill/<pubkey>/*` to the
+  subject or a community/channel admin/owner (or their owned agents/gateways),
+  and transport/timeout/validation failures log a warning and omit the section
+  without blocking session startup.
 - **Scheduled Learner & nightly consolidation**: run one trust-scope Learner
   per boundary (`buzz mem shared learn --workspace` for open, listed public
   channels vs. `buzz mem shared learn --channel <uuid>` strictly isolated to
