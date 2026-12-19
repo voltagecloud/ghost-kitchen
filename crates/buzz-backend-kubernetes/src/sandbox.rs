@@ -577,6 +577,7 @@ pub async fn deploy(
         Admission::default(),
     )
     .await
+    .map(|deployed| deployed.name)
 }
 
 #[derive(Default)]
@@ -586,8 +587,16 @@ pub(crate) struct Admission<'a> {
     pub journal: Option<Journal>,
 }
 
+/// Identity of the bound Sandbox generation returned directly by [`deploy_gated`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployedSandbox {
+    pub name: String,
+    pub generation: String,
+    pub pod_uid: String,
+}
+
 /// [`deploy`], running `gate` at the credential admission of the generation
-/// it binds.
+/// it binds and returning the exact bound Sandbox generation and Pod UID.
 pub(crate) async fn deploy_gated(
     client: Client,
     identity: &naming::AgentIdentity,
@@ -600,7 +609,7 @@ pub(crate) async fn deploy_gated(
         observer,
         journal,
     }: Admission<'_>,
-) -> Result<String, ProviderError> {
+) -> Result<DeployedSandbox, ProviderError> {
     if cfg.pod_options.active_deadline_seconds.is_none() {
         return Err("Sandbox requires pod_options.active_deadline_seconds".into());
     }
@@ -1094,7 +1103,7 @@ async fn bind(
     mut sandbox: DynamicObject,
     env: BTreeMap<String, String>,
     gate: Option<&crate::provider::CredentialGate>,
-) -> Result<String, ProviderError> {
+) -> Result<DeployedSandbox, ProviderError> {
     let identity = session.identity;
     let name = &session.name;
     let generation = annotation(&sandbox, GENERATION)
@@ -1212,7 +1221,13 @@ async fn bind(
                     })?;
                 Journal::check_ingest_secret(&ingest_secret, identity, sandbox_uid, token)?;
             }
-            return wait_for_start(&session.pods, &sandbox, name, uid).await;
+            return wait_for_start(&session.pods, &sandbox, name, uid)
+                .await
+                .map(|name| DeployedSandbox {
+                    name,
+                    generation: generation.clone(),
+                    pod_uid: uid.to_owned(),
+                });
         }
         if container_started(&child) {
             return Err(ProviderError::refused(

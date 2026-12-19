@@ -101,6 +101,10 @@ pub(crate) struct InitialCreateSpec {
     pub workers: Vec<InitialWorkerSpec>,
 }
 
+fn default_admitted() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SwarmRecord {
     pub version: u32,
@@ -121,6 +125,10 @@ pub(crate) struct SwarmRecord {
     pub created_at: u64,
     pub updated_at: u64,
     pub state: SwarmState,
+    /// `false` between `store::create` and `store::commit_owner_slot`; the
+    /// scheduler NEVER dispatches workers until `admitted == true`.
+    #[serde(default = "default_admitted")]
+    pub admitted: bool,
     #[serde(default)]
     pub cancel_requested: bool,
     pub workers: Vec<WorkerRecord>,
@@ -171,11 +179,24 @@ pub(crate) struct WorkerRecord {
     pub pending_each_event: Option<Event>,
 }
 
+/// Pending per-owner capacity reservation returned by [`reserve_owner_slot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlotReservation {
+    pub token: String,
+    pub reserved_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OwnerSlotEntry {
     swarm_id: String,
     #[serde(default)]
     reserved_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    /// `false` while pending `store::create`; transitions to `true` ONLY via
+    /// [`commit_owner_slot`] (a `resourceVersion`-checked CAS write).
+    #[serde(default = "default_admitted")]
+    admitted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +217,8 @@ impl OwnerSlotIndex {
                 self.entries.push(OwnerSlotEntry {
                     swarm_id: legacy_id,
                     reserved_at: fallback_ts,
+                    token: None,
+                    admitted: true,
                 });
             }
         }
@@ -479,20 +502,43 @@ where
     Err(StoreError::Conflict)
 }
 
-/// Atomically reserve one active-swarm slot for `owner` via CAS on the
+/// Atomically reserve one pending active-swarm slot for `owner` via CAS on the
 /// per-owner index Secret `buzz-swarm-owner-<owner_prefix>`.
 ///
-/// Pending reservations (entries whose swarm Secret has not yet been written)
-/// carry a `reserved_at` timestamp and are protected for
-/// [`SLOT_RESERVATION_LEASE_SECS`] so a concurrent caller cannot evict a live
-/// reservation between the index CAS and `store::create`.
+/// The slot starts in `admitted = false` with a unique `token` and must be
+/// promoted to `admitted = true` via [`commit_owner_slot`] (a second CAS write)
+/// after `store::create` writes the unpublished (`admitted = false`) swarm
+/// Secret. Because both eviction and admission mutate the same owner-index
+/// Secret under `resourceVersion` CAS, strictly one competing creator can win
+/// the last available slot even across arbitrary pauses past lease expiry.
 pub(crate) async fn reserve_owner_slot(
     client: &kube::Client,
     namespace: &str,
     owner: PublicKey,
     swarm_id: &str,
     max_active: usize,
-) -> Result<u64, StoreError> {
+) -> Result<SlotReservation, StoreError> {
+    reserve_owner_slot_with_hook(client, namespace, owner, swarm_id, max_active, || {
+        Box::pin(async {})
+    })
+    .await
+}
+
+/// Test-hookable implementation of [`reserve_owner_slot`]; `before_write` runs
+/// strictly between reading/pruning expired entries and executing the CAS
+/// `replace`/`create` on the owner-index Secret so tests can deterministically
+/// interleave an eviction with a creator's commit.
+pub(crate) async fn reserve_owner_slot_with_hook<F>(
+    client: &kube::Client,
+    namespace: &str,
+    owner: PublicKey,
+    swarm_id: &str,
+    max_active: usize,
+    mut before_write: F,
+) -> Result<SlotReservation, StoreError>
+where
+    F: FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+{
     let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
     let name = SwarmRecord::owner_index_secret_name(owner);
     for _ in 0..MAX_CAS_RETRIES {
@@ -515,13 +561,16 @@ pub(crate) async fn reserve_owner_slot(
                 (idx, secret, false)
             }
             None => {
-                // Seed from any pre-existing active swarms (e.g. upgrade path).
+                // Seed from any pre-existing admitted active swarms (upgrade path).
                 let entries: Vec<OwnerSlotEntry> = list(client, namespace, Some(owner), true)
                     .await?
                     .into_iter()
+                    .filter(|s| s.record.admitted)
                     .map(|s| OwnerSlotEntry {
                         swarm_id: s.record.swarm_id,
                         reserved_at: s.record.created_at,
+                        token: None,
+                        admitted: true,
                     })
                     .collect();
                 let mut secret = Secret {
@@ -544,26 +593,38 @@ pub(crate) async fn reserve_owner_slot(
         };
 
         if let Some(existing_entry) = index.entries.iter().find(|e| e.swarm_id == swarm_id) {
-            return Ok(existing_entry.reserved_at);
+            if let Some(token) = existing_entry.token.clone() {
+                return Ok(SlotReservation {
+                    token,
+                    reserved_at: existing_entry.reserved_at,
+                });
+            }
+            // Already admitted without a pending token (legacy/replay).
+            return Ok(SlotReservation {
+                token: String::new(),
+                reserved_at: existing_entry.reserved_at,
+            });
         }
 
-        // If at or above capacity, prune only entries whose swarm Secret is
-        // confirmed terminal (with no pending stops) OR absent with an EXPIRED
-        // reservation lease. Live pending reservations are NEVER evicted.
+        // If at or above capacity, prune only:
+        // - admitted entries whose swarm Secret is confirmed terminal (no pending stops) or deleted;
+        // - pending (unadmitted) entries whose reservation lease has expired.
+        // Live pending reservations are NEVER evicted.
         if index.entries.len() >= max_active {
             let mut still_active = Vec::with_capacity(index.entries.len());
             for entry in &index.entries {
-                match get(client, namespace, &entry.swarm_id).await? {
-                    Some(stored) => {
-                        if !stored.record.state.is_terminal() || stored.record.has_pending_stops() {
+                if entry.admitted {
+                    match get(client, namespace, &entry.swarm_id).await? {
+                        Some(stored)
+                            if !stored.record.state.is_terminal()
+                                || stored.record.has_pending_stops() =>
+                        {
                             still_active.push(entry.clone());
                         }
+                        _ => {}
                     }
-                    None => {
-                        if now.saturating_sub(entry.reserved_at) < SLOT_RESERVATION_LEASE_SECS {
-                            still_active.push(entry.clone());
-                        }
-                    }
+                } else if now.saturating_sub(entry.reserved_at) < SLOT_RESERVATION_LEASE_SECS {
+                    still_active.push(entry.clone());
                 }
             }
             index.entries = still_active;
@@ -573,9 +634,12 @@ pub(crate) async fn reserve_owner_slot(
             return Err(StoreError::CapacityExceeded);
         }
 
+        let token = uuid::Uuid::new_v4().to_string();
         index.entries.push(OwnerSlotEntry {
             swarm_id: swarm_id.to_owned(),
             reserved_at: now,
+            token: Some(token.clone()),
+            admitted: false,
         });
         let json = serde_json::to_string(&index).map_err(|_| StoreError::Corrupt)?;
         let labels = secret.metadata.labels.get_or_insert_with(BTreeMap::new);
@@ -584,13 +648,20 @@ pub(crate) async fn reserve_owner_slot(
         secret.data = None;
         secret.string_data = Some(BTreeMap::from([(OWNER_INDEX_DATA_KEY.into(), json)]));
 
+        before_write().await;
+
         let result = if is_new {
             api.create(&PostParams::default(), &secret).await
         } else {
             api.replace(&name, &PostParams::default(), &secret).await
         };
         match result {
-            Ok(_) => return Ok(now),
+            Ok(_) => {
+                return Ok(SlotReservation {
+                    token,
+                    reserved_at: now,
+                });
+            }
             Err(err) if is_reason(&err, "AlreadyExists") || is_reason(&err, "Conflict") => continue,
             Err(_) => return Err(StoreError::Api),
         }
@@ -598,7 +669,88 @@ pub(crate) async fn reserve_owner_slot(
     Err(StoreError::Conflict)
 }
 
-/// Check whether `swarm_id` still holds a slot in `owner`'s capacity index.
+/// Linearizable phase-2 publication write: promotes `(swarm_id, token)` from
+/// `admitted = false` to `admitted = true` via `resourceVersion`-checked CAS
+/// on the owner-index Secret.
+///
+/// Returns `Ok(true)` iff this reservation won the CAS write (advancing the
+/// index `resourceVersion` so any concurrent reader attempting eviction fails
+/// with `409 Conflict`). Returns `Ok(false)` if the pending reservation was
+/// already evicted after lease expiry.
+pub(crate) async fn commit_owner_slot(
+    client: &kube::Client,
+    namespace: &str,
+    owner: PublicKey,
+    swarm_id: &str,
+    token: &str,
+) -> Result<bool, StoreError> {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let name = SwarmRecord::owner_index_secret_name(owner);
+    for _ in 0..MAX_CAS_RETRIES {
+        let Some(mut secret) = api.get_opt(&name).await.map_err(|_| StoreError::Api)? else {
+            return Ok(false);
+        };
+        let bytes = &secret
+            .data
+            .as_ref()
+            .and_then(|d| d.get(OWNER_INDEX_DATA_KEY))
+            .ok_or(StoreError::Corrupt)?
+            .0;
+        let mut index: OwnerSlotIndex =
+            serde_json::from_slice(bytes).map_err(|_| StoreError::Corrupt)?;
+        index.normalized_entries(0);
+        let Some(entry) = index
+            .entries
+            .iter_mut()
+            .find(|e| e.swarm_id == swarm_id && (e.admitted || e.token.as_deref() == Some(token)))
+        else {
+            return Ok(false);
+        };
+        if entry.admitted {
+            return Ok(true);
+        }
+        entry.admitted = true;
+        let json = serde_json::to_string(&index).map_err(|_| StoreError::Corrupt)?;
+        secret.data = None;
+        secret.string_data = Some(BTreeMap::from([(OWNER_INDEX_DATA_KEY.into(), json)]));
+        match api.replace(&name, &PostParams::default(), &secret).await {
+            Ok(_) => return Ok(true),
+            Err(err) if is_reason(&err, "Conflict") => continue,
+            Err(_) => return Err(StoreError::Api),
+        }
+    }
+    Err(StoreError::Conflict)
+}
+
+/// Check whether `swarm_id` holds an **admitted** slot in `owner`'s capacity index.
+pub(crate) async fn is_owner_slot_admitted(
+    client: &kube::Client,
+    namespace: &str,
+    owner: PublicKey,
+    swarm_id: &str,
+) -> Result<bool, StoreError> {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let name = SwarmRecord::owner_index_secret_name(owner);
+    let Some(secret) = api.get_opt(&name).await.map_err(|_| StoreError::Api)? else {
+        return Ok(false);
+    };
+    let bytes = &secret
+        .data
+        .as_ref()
+        .and_then(|d| d.get(OWNER_INDEX_DATA_KEY))
+        .ok_or(StoreError::Corrupt)?
+        .0;
+    let mut index: OwnerSlotIndex =
+        serde_json::from_slice(bytes).map_err(|_| StoreError::Corrupt)?;
+    index.normalized_entries(0);
+    Ok(index
+        .entries
+        .iter()
+        .any(|e| e.swarm_id == swarm_id && e.admitted))
+}
+
+/// Check whether `swarm_id` currently appears (pending or admitted) in `owner`'s index.
+#[cfg(test)]
 pub(crate) async fn is_owner_slot_held(
     client: &kube::Client,
     namespace: &str,

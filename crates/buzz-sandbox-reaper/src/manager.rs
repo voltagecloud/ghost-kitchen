@@ -1396,11 +1396,13 @@ impl Manager {
     ) -> serde_json::Value {
         self.run_managed_launch(developer, owner, agent, launch, None, observer)
             .await
+            .0
     }
 
-    /// Run one swarm worker launch with an optional inactivity timeout override,
-    /// sharing the exact deny-only and controller job-binding policy path with
-    /// ordinary launches.
+    /// Run one swarm worker launch with an optional inactivity timeout override
+    /// and bind observer, sharing the exact deny-only and controller job-binding
+    /// policy path with ordinary launches and returning the bound Sandbox's
+    /// exact generation and Pod UID directly from the provider operation.
     pub(crate) async fn run_swarm_launch(
         &self,
         developer: &Developer,
@@ -1408,9 +1410,17 @@ impl Manager {
         agent: PublicKey,
         launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
         inactivity_seconds: Option<u64>,
-    ) -> serde_json::Value {
-        self.run_managed_launch(developer, owner, agent, launch, inactivity_seconds, None)
-            .await
+        observer: Option<&dyn provider::BindObserver>,
+    ) -> (serde_json::Value, Option<provider::DeployedSandbox>) {
+        self.run_managed_launch(
+            developer,
+            owner,
+            agent,
+            launch,
+            inactivity_seconds,
+            observer,
+        )
+        .await
     }
 
     async fn run_managed_launch(
@@ -1421,7 +1431,7 @@ impl Manager {
         launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
         inactivity_seconds: Option<u64>,
         observer: Option<&dyn provider::BindObserver>,
-    ) -> serde_json::Value {
+    ) -> (serde_json::Value, Option<provider::DeployedSandbox>) {
         let mut defaults = self.defaults.clone();
         if let Some(secs) = inactivity_seconds {
             defaults.insert("inactivity_seconds".into(), secs.into());
@@ -1437,10 +1447,10 @@ impl Manager {
         };
         let mut launch = match launch {
             Ok(launch) => launch,
-            Err(error) => return error,
+            Err(error) => return (error, None),
         };
         if let Err(error) = launch.bind(&mut target) {
-            return error;
+            return (error, None);
         }
         let list_hold = match crate::deny_only::enforce(
             self,
@@ -1451,17 +1461,18 @@ impl Manager {
         .await
         {
             Ok(hold) => hold,
-            Err(error) => return error,
+            Err(error) => return (error, None),
         };
         if let Err(error) = crate::job_binding::apply(developer, &launch.request, &mut target).await
         {
             drop(list_hold);
-            return error;
+            return (error, None);
         }
-        let response =
-            response_value(&provider::run_observed(launch.request, &target, observer).await);
+        let (raw_response, deployed) =
+            provider::run_observed_detailed(launch.request, &target, observer).await;
+        let response = response_value(&raw_response);
         drop(list_hold);
-        self.finish_start(developer, response).await
+        (self.finish_start(developer, response).await, deployed)
     }
 
     /// The manager's routing policy.

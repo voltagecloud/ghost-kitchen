@@ -2,6 +2,9 @@
 
 use std::collections::BTreeSet;
 
+use buzz_backend_kubernetes::lifecycle::{
+    annotation, sandbox_resource, GENERATION, RECOVERED_FROM, SWARM_ID, SWARM_WORKER,
+};
 use buzz_backend_kubernetes::provider::{stop_named_generation, SandboxOptions, StopState};
 use buzz_session_control::swarm::{
     format_list_cursor, parse_list_cursor, AddWorkersRequest, CreateRequest,
@@ -9,7 +12,7 @@ use buzz_session_control::swarm::{
     MAX_LIST_RESPONSE_BYTES,
 };
 use k8s_openapi::api::core::v1::Secret;
-use kube::Api;
+use kube::{core::DynamicObject, Api};
 use nostr::{PublicKey, Timestamp};
 use serde_json::{json, Value};
 
@@ -240,14 +243,48 @@ async fn handle_create(
     // Idempotent replay check before charging active-swarm limits.
     match store::get(&manager.cluster(), &developer.namespace, &create.swarm_id).await {
         Ok(Some(existing)) if existing.record.owner == owner => {
-            if matches_existing_create(&existing.record, &expected_spec) {
+            if !matches_existing_create(&existing.record, &expected_spec) {
+                return err(
+                    "swarm_exists",
+                    "swarm_id already exists with a different specification",
+                );
+            }
+            if existing.record.admitted {
                 manager.swarm_coordinator().wake();
                 return json!({"ok": true, "swarm": existing.record.to_detail_json()});
             }
-            return err(
-                "swarm_exists",
-                "swarm_id already exists with a different specification",
-            );
+            // Existing record is still mid-admission; promote only if the
+            // owner-index CAS already committed it.
+            match store::is_owner_slot_admitted(
+                &manager.cluster(),
+                &developer.namespace,
+                owner,
+                &create.swarm_id,
+            )
+            .await
+            {
+                Ok(true) => {
+                    let promoted = store::update_cas(
+                        &manager.cluster(),
+                        &developer.namespace,
+                        &create.swarm_id,
+                        |rec| {
+                            if rec.admitted {
+                                return Ok(false);
+                            }
+                            rec.admitted = true;
+                            Ok(true)
+                        },
+                    )
+                    .await
+                    .map(|(rec, _)| rec)
+                    .unwrap_or(existing.record);
+                    manager.swarm_coordinator().wake();
+                    return json!({"ok": true, "swarm": promoted.to_detail_json()});
+                }
+                Ok(false) => return err("swarm_conflict", "swarm admission in progress; retry"),
+                Err(error) => return store_err(error),
+            }
         }
         Ok(Some(_)) => return err("unauthorized_owner", "swarm belongs to a different owner"),
         Ok(None) => {}
@@ -267,9 +304,9 @@ async fn handle_create(
         return refused;
     }
 
-    // Atomically reserve one per-owner capacity slot via CAS on the owner index
-    // Secret so concurrent Create requests can never both claim the last slot.
-    let _reserved_at = match store::reserve_owner_slot(
+    // Phase 1: atomically reserve a pending slot (admitted = false) with a
+    // unique token in the owner-index Secret.
+    let reservation = match store::reserve_owner_slot(
         &manager.cluster(),
         &developer.namespace,
         owner,
@@ -278,7 +315,7 @@ async fn handle_create(
     )
     .await
     {
-        Ok(ts) => ts,
+        Ok(res) => res,
         Err(error) => return store_err(error),
     };
 
@@ -299,6 +336,7 @@ async fn handle_create(
         created_at: now,
         updated_at: now,
         state: SwarmState::Active,
+        admitted: false,
         cancel_requested: false,
         workers: build_worker_records(create.workers),
         parent_summary_event_id: None,
@@ -308,22 +346,42 @@ async fn handle_create(
 
     match store::create(&manager.cluster(), &developer.namespace, &record).await {
         Ok(stored) => {
-            // Fence against an extreme pause that caused our reservation lease
-            // to expire and get evicted before publication: if the index no
-            // longer holds our slot, roll back the unpublished Secret cleanly.
-            match store::is_owner_slot_held(
+            // Phase 2: linearizable CAS WRITE promoting `(swarm_id, token)`
+            // from pending to admitted on the owner-index Secret. Advances
+            // `resourceVersion`, fencing out any concurrent reader attempting
+            // to evict this entry.
+            match store::commit_owner_slot(
                 &manager.cluster(),
                 &developer.namespace,
                 owner,
                 &record.swarm_id,
+                &reservation.token,
             )
             .await
             {
                 Ok(true) => {
+                    let admitted = store::update_cas(
+                        &manager.cluster(),
+                        &developer.namespace,
+                        &record.swarm_id,
+                        |rec| {
+                            if rec.admitted {
+                                return Ok(false);
+                            }
+                            rec.admitted = true;
+                            Ok(true)
+                        },
+                    )
+                    .await
+                    .map(|(rec, _)| rec)
+                    .unwrap_or(stored.record);
                     manager.swarm_coordinator().wake();
-                    json!({"ok": true, "swarm": stored.record.to_detail_json()})
+                    json!({"ok": true, "swarm": admitted.to_detail_json()})
                 }
                 Ok(false) => {
+                    // Pending reservation was evicted after lease expiry before
+                    // commit won CAS: delete the unpublished Secret (never
+                    // dispatched by the scheduler) and report capacity exceeded.
                     store::delete_swarm_secret(
                         &manager.cluster(),
                         &developer.namespace,
@@ -338,14 +396,42 @@ async fn handle_create(
         Err(StoreError::AlreadyExists) => {
             match store::get(&manager.cluster(), &developer.namespace, &record.swarm_id).await {
                 Ok(Some(existing)) if existing.record.owner == owner => {
-                    if matches_existing_create(&existing.record, &expected_spec) {
-                        manager.swarm_coordinator().wake();
-                        json!({"ok": true, "swarm": existing.record.to_detail_json()})
-                    } else {
-                        err(
+                    if !matches_existing_create(&existing.record, &expected_spec) {
+                        return err(
                             "swarm_exists",
                             "swarm_id already exists with a different specification",
-                        )
+                        );
+                    }
+                    if existing.record.admitted {
+                        manager.swarm_coordinator().wake();
+                        return json!({"ok": true, "swarm": existing.record.to_detail_json()});
+                    }
+                    match store::is_owner_slot_admitted(
+                        &manager.cluster(),
+                        &developer.namespace,
+                        owner,
+                        &record.swarm_id,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            let promoted = store::update_cas(
+                                &manager.cluster(),
+                                &developer.namespace,
+                                &record.swarm_id,
+                                |rec| {
+                                    rec.admitted = true;
+                                    Ok(true)
+                                },
+                            )
+                            .await
+                            .map(|(rec, _)| rec)
+                            .unwrap_or(existing.record);
+                            manager.swarm_coordinator().wake();
+                            json!({"ok": true, "swarm": promoted.to_detail_json()})
+                        }
+                        Ok(false) => err("swarm_conflict", "swarm admission in progress; retry"),
+                        Err(error) => store_err(error),
                     }
                 }
                 Ok(Some(_)) => err("unauthorized_owner", "swarm belongs to a different owner"),
@@ -569,6 +655,7 @@ async fn handle_list(
     let filtered: Vec<SwarmRecord> = swarms
         .into_iter()
         .map(|s| s.record)
+        .filter(|r| r.admitted)
         .filter(|r| channel_id.is_none_or(|ch| r.channel_id == ch))
         .filter(|r| {
             parent_thread_root.is_none_or(|parent| r.parent_thread_root.as_deref() == Some(parent))
@@ -713,13 +800,52 @@ async fn handle_cancel(
         Err(error) => return store_err(error),
     };
 
-    // 2. Stop every targeted Sandbox with atomic generation fencing. Only clear
-    //    `stop_requested` when the provider confirms `Ended` or `Absent` AND no
-    //    in-flight launch remains active. `StopState::Ending` means the Pod is
-    //    still draining, so keep `stop_requested = true` until reconciliation
-    //    observes `Ended` or absent.
+    // 2. Stop every targeted Sandbox with a STRICT generation fence.
+    //    NEVER call `stop_named_generation(..., None)`:
+    //    - When `generation` is known, pass `Some(gen)`.
+    //    - When `generation` is unknown and a launch is in flight, leave
+    //      `stop_requested = true` so `finalize_worker_launch` (which receives
+    //      the exact generation from the provider) performs the fenced stop.
+    //    - When `generation` is unknown and no launch is in flight, inspect the
+    //      live Sandbox: stop ONLY if it is provably the original un-recovered
+    //      Sandbox for `(swarm_id, roster_name)` and carries a generation.
     let mut confirmed_stopped: BTreeSet<String> = BTreeSet::new();
+    let sandboxes_api: Api<DynamicObject> =
+        Api::namespaced_with(manager.cluster(), &developer.namespace, &sandbox_resource());
     for item in to_stop {
+        let target_generation = match item.generation {
+            Some(gen) => Some(gen),
+            None if item.launch_in_flight => {
+                // Launch in flight with generation not yet observed; hold
+                // stop_requested=true and let finalize_worker_launch fence it.
+                continue;
+            }
+            None => match sandboxes_api.get_opt(&item.sandbox_name).await {
+                Ok(None) => {
+                    confirmed_stopped.insert(item.roster_name);
+                    continue;
+                }
+                Ok(Some(sb)) => {
+                    let attributable = annotation(&sb, SWARM_ID) == Some(record.swarm_id.as_str())
+                        && annotation(&sb, SWARM_WORKER) == Some(item.roster_name.as_str())
+                        && annotation(&sb, RECOVERED_FROM).is_none();
+                    if !attributable {
+                        // A recovered/replacement Sandbox is not attributable
+                        // to this attempt — NEVER suspend it.
+                        confirmed_stopped.insert(item.roster_name);
+                        continue;
+                    }
+                    match annotation(&sb, GENERATION) {
+                        Some(gen) => Some(gen.to_owned()),
+                        None => continue,
+                    }
+                }
+                Err(_) => continue,
+            },
+        };
+        let Some(target_gen) = target_generation else {
+            continue;
+        };
         match stop_named_generation(
             manager.cluster(),
             &developer.namespace,
@@ -727,7 +853,7 @@ async fn handle_cancel(
             &owner.to_hex(),
             Some(&item.agent_hex),
             None,
-            item.generation.as_deref(),
+            Some(target_gen.as_str()),
         )
         .await
         {

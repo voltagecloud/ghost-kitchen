@@ -641,6 +641,7 @@ fn retryable_classification_and_limits_validation() {
         created_at: 100,
         updated_at: 200,
         state: SwarmState::Completed,
+        admitted: true,
         cancel_requested: false,
         workers: vec![store::WorkerRecord {
             roster_name: "brokkr-1".into(),
@@ -917,16 +918,21 @@ async fn cancel_while_launch_is_in_flight_fences_and_stops_sandbox() {
     let launch = start
         .request(manager.cluster(), NAMESPACE, manager.routing())
         .await;
-    let resp = manager
+    let (resp, deployed) = manager
         .run_swarm_launch(
             &dev,
             owner.public_key(),
             brokkr.public_key(),
             launch,
             Some(300),
+            None,
         )
         .await;
     assert_eq!(resp["ok"], true, "{resp}");
+    assert!(
+        deployed.as_ref().is_some_and(|d| !d.generation.is_empty()),
+        "provider must return exact Sandbox generation directly: {deployed:?}"
+    );
     assert!(cluster.lock().unwrap().sandboxes.contains_key(&det_name));
 
     // 4. Late launch completion MUST fence against cancel and suspend the Sandbox.
@@ -942,6 +948,8 @@ async fn cancel_while_launch_is_in_flight_fences_and_stops_sandbox() {
         attempts,
         &det_name,
         resp,
+        deployed,
+        None,
     )
     .await;
 
@@ -1749,7 +1757,7 @@ async fn live_slot_reservation_survives_competing_create_and_replay_survives_def
         let stale = json!({
             "version": 1,
             "owner": owner.public_key().to_hex(),
-            "entries": [{ "swarm_id": swarm_a, "reserved_at": 1 }]
+            "entries": [{ "swarm_id": swarm_a, "reserved_at": 1, "token": "tok-a", "admitted": false }]
         });
         use base64::Engine;
         sec["data"]["slots.json"] =
@@ -1772,4 +1780,325 @@ async fn live_slot_reservation_survives_competing_create_and_replay_survives_def
     );
     let replay_b = send_swarm(&manager_b, &owner, "b-replay-after-defaults", create_b).await;
     assert_eq!(replay_b["ok"], true, "{replay_b}");
+}
+
+#[tokio::test]
+async fn reclamation_vs_creator_commit_is_strictly_linearizable() {
+    let cluster = sandbox_fake::Shared::default();
+    let manager = make_manager_with_config(
+        &cluster,
+        json!({
+            "swarm_limits": {
+                "max_active_swarms_per_owner": 1
+            }
+        }),
+    );
+    let owner = owner_keys();
+    let brokkr = brokkr_keys();
+    register_persona(manager.cluster(), &owner, &brokkr).await;
+
+    // Interleaving 1: A reserves the sole slot, lease expires, B reads A's
+    // expired reservation and pauses RIGHT BEFORE `api.replace`. While B is
+    // paused, A creates its unadmitted Secret AND commits its slot (CAS write
+    // advancing resourceVersion). When B resumes its stale replace, it MUST
+    // conflict, reload, see A admitted, and fail with CapacityExceeded!
+    let swarm_a = uuid::Uuid::new_v4().to_string();
+    let swarm_b = uuid::Uuid::new_v4().to_string();
+    let res_a = store::reserve_owner_slot(
+        &manager.cluster(),
+        NAMESPACE,
+        owner.public_key(),
+        &swarm_a,
+        1,
+    )
+    .await
+    .unwrap();
+    // Expire A's reservation lease without touching its token.
+    {
+        let mut guard = cluster.lock().unwrap();
+        let idx_name = store::SwarmRecord::owner_index_secret_name(owner.public_key());
+        let sec = guard.secrets.get_mut(&idx_name).unwrap();
+        let stale = json!({
+            "version": 1,
+            "owner": owner.public_key().to_hex(),
+            "entries": [{
+                "swarm_id": swarm_a,
+                "reserved_at": 1,
+                "token": res_a.token,
+                "admitted": false
+            }]
+        });
+        use base64::Engine;
+        sec["data"]["slots.json"] =
+            json!(base64::engine::general_purpose::STANDARD.encode(stale.to_string()));
+    }
+
+    let client_for_a = manager.cluster();
+    let swarm_a_clone = swarm_a.clone();
+    let token_a = res_a.token.clone();
+    let owner_pk = owner.public_key();
+    let brokkr_pk = brokkr.public_key();
+    let trigger_a = signed_trigger(&owner, CHANNEL, brokkr_pk, &swarm_a, "brokkr-1", "a");
+    let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_ran_clone = Arc::clone(&hook_ran);
+
+    let b_res = store::reserve_owner_slot_with_hook(
+        &manager.cluster(),
+        NAMESPACE,
+        owner_pk,
+        &swarm_b,
+        1,
+        move || {
+            let ran = hook_ran_clone.swap(true, std::sync::atomic::Ordering::SeqCst);
+            let client = client_for_a.clone();
+            let sid = swarm_a_clone.clone();
+            let tok = token_a.clone();
+            let trig = trigger_a.clone();
+            Box::pin(async move {
+                if ran {
+                    return;
+                }
+                // A resumes while B is paused right before replacing the index!
+                let now = Timestamp::now().as_secs();
+                let rec = store::SwarmRecord {
+                    version: 1,
+                    swarm_id: sid.clone(),
+                    owner: owner_pk,
+                    requester: owner_pk,
+                    relay_url: RELAY.into(),
+                    channel_id: CHANNEL.into(),
+                    parent_thread_root: None,
+                    title: "Swarm A".into(),
+                    max_concurrency: 1,
+                    notify_mode: NotifyMode::None,
+                    worker_inactivity_seconds: Some(300),
+                    initial_spec: None,
+                    created_at: now,
+                    updated_at: now,
+                    state: SwarmState::Active,
+                    admitted: false,
+                    cancel_requested: false,
+                    workers: vec![store::WorkerRecord {
+                        roster_name: "brokkr-1".into(),
+                        agent_pubkey: brokkr_pk,
+                        thread_root: trig.id.to_hex(),
+                        trigger: trig,
+                        state: WorkerState::Queued,
+                        attempts: 0,
+                        retry_after: 0,
+                        claim_id: None,
+                        claim_expires_at: None,
+                        stop_requested: false,
+                        sandbox_name: None,
+                        generation: None,
+                        pod_uid: None,
+                        last_error_code: None,
+                        completion_event_id: None,
+                        summary_excerpt: None,
+                        started_at: None,
+                        finished_at: None,
+                        each_notified: false,
+                        pending_each_event: None,
+                    }],
+                    parent_summary_event_id: None,
+                    pending_summary_event: None,
+                    parent_summary_attempts: 0,
+                };
+                store::create(&client, NAMESPACE, &rec).await.unwrap();
+                let committed = store::commit_owner_slot(&client, NAMESPACE, owner_pk, &sid, &tok)
+                    .await
+                    .unwrap();
+                assert!(committed, "A must win CAS commit while B is paused");
+            })
+        },
+    )
+    .await;
+    assert_eq!(
+        b_res,
+        Err(store::StoreError::CapacityExceeded),
+        "B MUST fail CapacityExceeded after A commits the slot"
+    );
+
+    // Interleaving 2: an unadmitted Secret whose reservation was NOT committed
+    // is NEVER dispatched by the scheduler.
+    let swarm_unadmitted = uuid::Uuid::new_v4().to_string();
+    let now = Timestamp::now().as_secs();
+    let trig_u = signed_trigger(
+        &owner,
+        CHANNEL,
+        brokkr_pk,
+        &swarm_unadmitted,
+        "brokkr-1",
+        "u",
+    );
+    let rec_u = store::SwarmRecord {
+        version: 1,
+        swarm_id: swarm_unadmitted.clone(),
+        owner: owner_pk,
+        requester: owner_pk,
+        relay_url: RELAY.into(),
+        channel_id: CHANNEL.into(),
+        parent_thread_root: None,
+        title: "Unadmitted".into(),
+        max_concurrency: 1,
+        notify_mode: NotifyMode::None,
+        worker_inactivity_seconds: Some(300),
+        initial_spec: None,
+        created_at: now,
+        updated_at: now,
+        state: SwarmState::Active,
+        admitted: false,
+        cancel_requested: false,
+        workers: vec![store::WorkerRecord {
+            roster_name: "brokkr-1".into(),
+            agent_pubkey: brokkr_pk,
+            thread_root: trig_u.id.to_hex(),
+            trigger: trig_u,
+            state: WorkerState::Queued,
+            attempts: 0,
+            retry_after: 0,
+            claim_id: None,
+            claim_expires_at: None,
+            stop_requested: false,
+            sandbox_name: None,
+            generation: None,
+            pod_uid: None,
+            last_error_code: None,
+            completion_event_id: None,
+            summary_excerpt: None,
+            started_at: None,
+            finished_at: None,
+            each_notified: false,
+            pending_each_event: None,
+        }],
+        parent_summary_event_id: None,
+        pending_summary_event: None,
+        parent_summary_attempts: 0,
+    };
+    store::create(&manager.cluster(), NAMESPACE, &rec_u)
+        .await
+        .unwrap();
+    // Trying to commit an evicted/unknown token returns Ok(false).
+    assert!(!store::commit_owner_slot(
+        &manager.cluster(),
+        NAMESPACE,
+        owner_pk,
+        &swarm_unadmitted,
+        "evicted-token"
+    )
+    .await
+    .unwrap());
+    let permits = Arc::new(Semaphore::new(4));
+    run_once(&manager, &permits, false).await;
+    let after_u = store::get(&manager.cluster(), NAMESPACE, &swarm_unadmitted)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_u.record.workers[0].state,
+        WorkerState::Queued,
+        "scheduler must never dispatch workers for an unadmitted swarm"
+    );
+}
+
+#[tokio::test]
+async fn missing_generation_cancel_never_suspends_replacement_sandbox() {
+    let cluster = sandbox_fake::Shared::default();
+    let manager = make_manager(&cluster);
+    let owner = owner_keys();
+    let brokkr = brokkr_keys();
+    register_persona(manager.cluster(), &owner, &brokkr).await;
+
+    let swarm_id = uuid::Uuid::new_v4().to_string();
+    let create = SwarmRequest::Create(CreateRequest {
+        swarm_id: swarm_id.clone(),
+        relay_url: RELAY.into(),
+        channel_id: CHANNEL.into(),
+        parent_thread_root: None,
+        title: "Missing gen fence".into(),
+        max_concurrency: 1,
+        notify_mode: NotifyMode::None,
+        worker_inactivity_seconds: Some(300),
+        workers: vec![WorkerSpec {
+            roster_name: "brokkr-1".into(),
+            agent_pubkey: brokkr.public_key(),
+            trigger: signed_trigger(
+                &owner,
+                CHANNEL,
+                brokkr.public_key(),
+                &swarm_id,
+                "brokkr-1",
+                "task",
+            ),
+        }],
+    });
+    assert_eq!(
+        send_swarm(&manager, &owner, "mg-create", create).await["ok"],
+        true
+    );
+    let permits = Arc::new(Semaphore::new(4));
+    run_once(&manager, &permits, false).await;
+
+    let running = store::get(&manager.cluster(), NAMESPACE, &swarm_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let sb_name = running.record.workers[0].sandbox_name.clone().unwrap();
+    assert!(
+        running.record.workers[0].generation.is_some(),
+        "normal launch must persist generation directly from provider"
+    );
+
+    // Simulate a legacy/unrecorded generation (`generation: None`) followed by
+    // a same-name replacement Sandbox (carrying RECOVERED_FROM from a recovery).
+    store::update_cas(&manager.cluster(), NAMESPACE, &swarm_id, |rec| {
+        rec.workers[0].generation = None;
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    {
+        let mut guard = cluster.lock().unwrap();
+        let sb = guard.sandboxes.get_mut(&sb_name).unwrap();
+        let anns = sb["metadata"]["annotations"].as_object_mut().unwrap();
+        anns.insert(
+            buzz_backend_kubernetes::lifecycle::GENERATION.into(),
+            json!("gen-recovered-replacement"),
+        );
+        anns.insert(
+            buzz_backend_kubernetes::lifecycle::RECOVERED_FROM.into(),
+            json!("gen-original"),
+        );
+        sb["spec"]["operatingMode"] = json!("Running");
+    }
+
+    // Cancel MUST NOT issue an unfenced stop and MUST leave replacement Running!
+    let cancel = send_swarm(
+        &manager,
+        &owner,
+        "mg-cancel",
+        SwarmRequest::Cancel {
+            swarm_id: swarm_id.clone(),
+            worker: None,
+        },
+    )
+    .await;
+    assert_eq!(cancel["ok"], true, "{cancel}");
+    run_once(&manager, &permits, false).await;
+
+    let sb = cluster
+        .lock()
+        .unwrap()
+        .sandboxes
+        .get(&sb_name)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        sb["spec"]["operatingMode"], "Running",
+        "cancel with missing generation must NEVER suspend a replacement Sandbox"
+    );
+    assert_eq!(
+        sb["metadata"]["annotations"][buzz_backend_kubernetes::lifecycle::GENERATION],
+        "gen-recovered-replacement"
+    );
 }
