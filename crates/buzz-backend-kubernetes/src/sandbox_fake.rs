@@ -417,7 +417,9 @@ impl State {
                         None => true,
                     })
                     .collect();
-                ok(&json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":items}))
+                ok(
+                    &json!({"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":self.rv.to_string()},"items":items}),
+                )
             }
             ["api", "v1", "namespaces", _, "pods", name] => {
                 match self
@@ -683,6 +685,12 @@ pub fn client(state: &Shared) -> Client {
         let state = Arc::clone(&state);
         async move {
             let (parts, body) = request.into_parts();
+            // The fake reconciles synchronously. Pending Pods have no further events.
+            if parts.uri.path().ends_with("/pods")
+                && parts.uri.query().is_some_and(|q| q.contains("watch=true"))
+            {
+                return std::future::pending().await;
+            }
             let bytes = http_body_util::BodyExt::collect(body)
                 .await
                 .map(|b| b.to_bytes().to_vec())

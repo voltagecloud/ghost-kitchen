@@ -2310,10 +2310,18 @@ these fields, so the manager needs this setting to serve them.
 
 The manager's ServiceAccount (`sandbox-manager`) needs a Role in each
 developer namespace: `sandboxes.agents.x-k8s.io` get, create, update, patch
-and delete; `pods` get and list; and `secrets` get, create and delete.
+and delete, `pods` get, list and watch, and `secrets` get, create and delete.
 Recovery deletes the thread's recovery journal Secret once a newer
-tombstone or the bound replacement supersedes it. The manager uses no
-watch. Logs are JSON and name only event ids,
+tombstone or the bound replacement supersedes it.
+
+Grant Pod watch access before rolling out the manager. During binding and
+startup it lists the named Pod and watches from the list resource version
+only if still waiting. The agent container must be running in the original
+Pod owned by the Sandbox. A closed watch or expired version triggers a fresh
+snapshot within the same deadline. Allow direct clients time for both
+120-second phases and API overhead. Ready Pods return immediately.
+
+Logs are JSON and name only event ids,
 operations and codes. The `buzz_ws_client` target is capped at `info`,
 because its debug logs quote whole relay frames.
 
