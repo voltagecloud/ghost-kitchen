@@ -5,8 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use buzz_sdk::job_events::{
-    open_message,
-    owner::{receive, Observation, ReceiveError},
+    owner::{Observation, OpenedDelivery, ReceiveError},
     KIND,
 };
 use buzz_ws_client::{NostrWsConnection, RelayMessage};
@@ -63,7 +62,7 @@ pub async fn handle_event(
             reason: "wrong_kind",
         };
     }
-    let (_, message) = match open_message(controller_keys, event, now) {
+    let delivery = match OpenedDelivery::open(controller_keys, event, now) {
         Ok(opened) => opened,
         Err(_) => {
             return HandleOutcome::Ignored {
@@ -75,7 +74,8 @@ pub async fn handle_event(
     let store_clone = store.clone();
     let owner_pk = controller_keys.public_key();
     let producer_pk = event.pubkey;
-    let scope = message.scope.clone();
+    let scope = delivery.scope().clone();
+    let seq = delivery.seq();
     let issued = match tokio::task::spawn_blocking(move || {
         store_clone.recover_for_scope(owner_pk, producer_pk, &scope, now)
     })
@@ -95,42 +95,36 @@ pub async fn handle_event(
         }
     };
 
-    let mut commit_status = CommitStatus::Accepted;
-    let ack = match receive(
-        controller_keys,
-        &issued.grant,
-        event,
-        now,
-        async |obs: &Observation| {
+    let committed = delivery
+        .commit(&issued.grant, async |obs: &Observation| {
             let status = order_up.commit(obs, &issued).await?;
-            commit_status = status;
-            Ok::<Observation, anyhow::Error>(obs.clone())
-        },
-    )
-    .await
-    {
-        Ok(ack) => ack,
-        Err(ReceiveError::Event(_)) => {
-            return HandleOutcome::Ignored {
-                reason: "event_binding_failed",
-            };
-        }
-        Err(ReceiveError::Conflict) => {
-            warn!(seq = message.seq, "conflicting job observation refused");
-            return HandleOutcome::Ignored { reason: "conflict" };
-        }
-        Err(ReceiveError::Storage(err)) => {
-            warn!(seq = message.seq, error = %err, "Order Up storage confirmation failed");
-            return HandleOutcome::Ignored {
-                reason: "storage_unconfirmed",
-            };
-        }
-    };
+            Ok::<_, anyhow::Error>((obs.clone(), status))
+        })
+        .await;
+    let (ack, status) =
+        match committed.and_then(|stored| stored.acknowledge().map_err(ReceiveError::Event)) {
+            Ok(receipt) => receipt,
+            Err(ReceiveError::Event(_)) => {
+                return HandleOutcome::Ignored {
+                    reason: "event_binding_failed",
+                };
+            }
+            Err(ReceiveError::Conflict) => {
+                warn!(seq, "conflicting job observation refused");
+                return HandleOutcome::Ignored { reason: "conflict" };
+            }
+            Err(ReceiveError::Storage(err)) => {
+                warn!(seq, error = %err, "Order Up storage confirmation failed");
+                return HandleOutcome::Ignored {
+                    reason: "storage_unconfirmed",
+                };
+            }
+        };
 
     HandleOutcome::Ack {
         ack: Box::new(ack),
-        seq: message.seq,
-        status: commit_status,
+        seq,
+        status,
     }
 }
 

@@ -21,9 +21,7 @@ async fn journey(relay: &str, acp: &Path, cli: &Path) {
     let (owner, peer, agent) = (keys("33"), keys("44"), keys("22"));
     let channel = uuid::Uuid::new_v4();
     let cluster = sandbox_fake::Shared::default();
-    let config = ManagerConfig::parse(&json!({"version":1,"shared_tasks":true,"checkpoint_bucket":"fixture-checkpoints","developers":{
-        "dev":{"owner_pubkey":owner.public_key(),"namespace":NS,"profile_secret_arn":"arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/dev/profile-AbCdEf"},
-        "peer":{"owner_pubkey":peer.public_key(),"namespace":"buzz-agent-staging-peer","profile_secret_arn":"arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/peer/profile-AbCdEf"}}}).to_string()).unwrap();
+    let config = shared_config(&owner, &peer);
     // Run the production daemon Secret writer against the existing fake API.
     // No real manager enrollment, cloud Pod, device or model service is implied.
     let secrets = crate::paseo::DaemonSecrets::new(
@@ -161,15 +159,13 @@ async fn journey(relay: &str, acp: &Path, cli: &Path) {
     .await;
     Registration::new(owner.public_key(),agent.public_key(),json!({"relay_url":relay,"private_key_nsec":agent.secret_key().to_bech32().unwrap(),"auth_tag":auth,
         "launch":{"command":"codex-acp","args":[],"env":{},"policy_env":{"BUZZ_ACP_SESSION_POLICY":"thread"},"owner_pubkey":owner.public_key()}})).unwrap().save(sandbox_fake::client(&cluster),NS).await.unwrap();
-    let manager = Arc::new(Manager::new(keys("11"),config,sandbox_fake::client(&cluster),crate::enroll::tests::offline(Default::default()).with_paseo(secrets))
-        .with_sandbox_defaults(json!({"image":format!("example.invalid/agent@sha256:{}","a".repeat(64)),"pod_options":{"active_deadline_seconds":3600}}).as_object().unwrap().clone()));
-    let cancel = CancellationToken::new();
-    let server = {
-        let (manager, cancel, relay) = (manager.clone(), cancel.clone(), relay.to_owned());
-        tokio::spawn(async move {
-            crate::serve::run_services(manager, &relay, None, true, cancel.cancelled()).await;
-        })
-    };
+    let (cancel, server) = start_shared_manager(
+        relay,
+        &owner,
+        config,
+        &cluster,
+        crate::enroll::tests::offline(Default::default()).with_paseo(secrets),
+    );
     wait_for(|| {
         cluster
             .lock()
@@ -182,15 +178,27 @@ async fn journey(relay: &str, acp: &Path, cli: &Path) {
     let mut first = NostrWsConnection::connect_authenticated(relay, gateway, None)
         .await
         .unwrap();
+    // An owner gateway's mention would start a full-profile session.
+    // Open the thread first and let the teammate request the shared agent.
     let root = publish(
         &mut first,
-        EventBuilder::new(Kind::Custom(9), "Start existing shared thread").tags([
-            Tag::parse(["h", &channel.to_string()]).unwrap(),
-            Tag::public_key(agent.public_key()),
-        ]),
+        EventBuilder::new(Kind::Custom(9), "Start existing shared thread")
+            .tag(Tag::parse(["h", &channel.to_string()]).unwrap()),
         gateway,
     )
     .await;
+    let mut second = NostrWsConnection::connect_authenticated(relay, teammate, None)
+        .await
+        .unwrap();
+    let mention = |text: &str| {
+        EventBuilder::new(Kind::Custom(9), text.to_owned()).tags([
+            Tag::parse(["h", &channel.to_string()]).unwrap(),
+            Tag::public_key(agent.public_key()),
+            Tag::parse(["e", &root.id.to_hex(), "", "root"]).unwrap(),
+            Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap(),
+        ])
+    };
+    let request = publish(&mut second, mention("Check the shared task"), teammate).await;
     wait_for(|| cluster.lock().unwrap().sandboxes.len() == 1).await;
     let directory = tempfile::Builder::new()
         .prefix("buzz-gateway-hint-")
@@ -199,27 +207,23 @@ async fn journey(relay: &str, acp: &Path, cli: &Path) {
         .keep();
     std::fs::write(directory.join("hold-first-turn"), "").unwrap();
     eprintln!("Harness evidence: {}", directory.display());
-    let mut second = NostrWsConnection::connect_authenticated(relay, teammate, None)
-        .await
-        .unwrap();
-    let mut process = harness((acp, cli), &directory, relay, (&owner, &agent), &root, None);
+    let mut process = harness(
+        (acp, cli),
+        &directory,
+        relay,
+        (&owner, &agent),
+        &root,
+        Action::Reply,
+        launch_profile(&cluster, &agent, HarnessProfile::DenyOnly),
+    );
     wait_for(|| directory.join("model-busy").is_file()).await;
+    assert!(model_event_text(&directory, &request).contains("Content: Check the shared task"));
     assert!(
         process.try_wait().unwrap().is_none(),
         "agent must already be running"
     );
     let marker = format!("SHARED_GATEWAY_HINT:{}", uuid::Uuid::new_v4());
-    let hint = publish(
-        &mut second,
-        EventBuilder::new(Kind::Custom(9), &marker).tags([
-            Tag::parse(["h", &channel.to_string()]).unwrap(),
-            Tag::public_key(agent.public_key()),
-            Tag::parse(["e", &root.id.to_hex(), "", "root"]).unwrap(),
-            Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap(),
-        ]),
-        teammate,
-    )
-    .await;
+    let hint = publish(&mut second, mention(&marker), teammate).await;
     assert!(
         directory.join("model-busy").is_file(),
         "hint must be published during the running model turn"
@@ -232,20 +236,7 @@ async fn journey(relay: &str, acp: &Path, cli: &Path) {
         &format!("shared fixture received {marker}"),
     )
     .await;
-    let captured = std::fs::read_to_string(directory.join("model-prompts.jsonl")).unwrap();
-    let prompts: Vec<Value> = captured
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let hint_prompt = prompts
-        .iter()
-        .flat_map(|prompt| prompt["params"]["prompt"].as_array().unwrap())
-        .filter_map(|block| block["text"].as_str())
-        .find(|text| {
-            text.lines()
-                .any(|line| line == format!("Event ID: {}", hint.id))
-        })
-        .expect("hint must cross the actual ACP model boundary");
+    let hint_prompt = model_event_text(&directory, &hint);
     assert!(hint_prompt
         .lines()
         .any(|line| line == format!("Content: {marker}")));

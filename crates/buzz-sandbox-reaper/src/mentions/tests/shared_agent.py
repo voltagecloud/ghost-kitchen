@@ -49,10 +49,17 @@ for line in sys.stdin:
                             os.environ["SHARED_FIXTURE_FROM"], "--message",
                             "shared fixture handoff"], check=True, timeout=15,
                            stdout=subprocess.DEVNULL)
-        subprocess.run([os.environ["SHARED_FIXTURE_CLI"], "messages", "send",
-                        "--channel", os.environ["SHARED_FIXTURE_CHANNEL"],
-                        "--reply-to", os.environ["SHARED_FIXTURE_FROM"],
-                        "--content", response], check=True,
+        if os.environ.get("SHARED_FIXTURE_RETURN") and count == 0:
+            prompts = [part["text"] for part in message["params"]["prompt"] if "text" in part]
+            handoffs = re.findall(r"buzz agents return --from ([a-f0-9]{64}) --message -",
+                                  "\n".join(prompts))
+            if len(handoffs) != 1:
+                raise ValueError("expected exactly one handoff in the worker prompt")
+            command = ["agents", "return", "--from", handoffs[0], "--message", response]
+        else:
+            command = ["messages", "send", "--channel", os.environ["SHARED_FIXTURE_CHANNEL"],
+                       "--reply-to", os.environ["SHARED_FIXTURE_FROM"], "--content", response]
+        subprocess.run([os.environ["SHARED_FIXTURE_CLI"], *command], check=True,
                        timeout=15, stdout=subprocess.DEVNULL)
         send({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": "shared-fixture", "update": {

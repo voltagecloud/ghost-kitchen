@@ -157,3 +157,29 @@ fn a_misdirected_receipt_or_unconfirmed_commit_cannot_earn_a_reply() {
         Err(ReceiveError::Storage("commit failed"))
     ));
 }
+
+proptest::proptest! {
+    #[test]
+    fn only_matching_receipts_can_be_signed(seq in proptest::num::u64::ANY, change_seq in proptest::bool::ANY, receipt in proptest::num::u16::ANY) {
+        let f = fixture();
+        let event = build_message(&f.producer, &f.grant, "proj-a", seq, body(), NOW.into()).unwrap();
+        let delivery = owner::OpenedDelivery::open(&f.owner, &event, NOW).unwrap();
+        proptest::prop_assert_eq!(delivery.seq(), seq);
+        let stored = ready(delivery.commit(&f.grant, async |obs: &Observation| {
+            let mut row = obs.clone();
+            if change_seq {
+                row.id.seq ^= 1;
+            }
+            Ok::<_, ()>((row, receipt))
+        }));
+        if change_seq {
+            proptest::prop_assert!(matches!(stored, Err(ReceiveError::Conflict)));
+        } else {
+            let (ack, actual) = stored.unwrap().acknowledge().unwrap();
+            proptest::prop_assert_eq!(actual, receipt);
+            let (validated, opened) = open_ack(&f.producer, &f.grant.owner, &ack, NOW).unwrap();
+            proptest::prop_assert_eq!(validated.ack_of, Some(event.id));
+            proptest::prop_assert_eq!(opened.seq, seq);
+        }
+    }
+}

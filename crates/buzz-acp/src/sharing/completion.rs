@@ -36,7 +36,7 @@ impl Slot {
 }
 
 pub(crate) struct State {
-    pending: Mutex<Vec<Event>>,
+    pending: Mutex<Vec<task::IncomingHandoff>>,
     tool_failed: AtomicBool,
     client: Arc<Client>,
     tasks: TaskTracker,
@@ -47,7 +47,7 @@ impl State {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .any(|event| event.id == id)
+            .any(|handoff| handoff.trigger() == id)
     }
 
     pub(crate) fn record(&self, message: &Value) {
@@ -75,11 +75,11 @@ impl State {
         let requeued = requeued.to_vec();
         self.tasks.spawn(async move {
             client.outbox.lock().await.mark_queued(&requeued);
-            for trigger in pending {
-                if requeued.contains(&trigger.id) { continue; }
-                if client.finish_handoff(&trigger, failed).await.is_err() {
+            for handoff in pending {
+                if requeued.contains(&handoff.trigger()) { continue; }
+                if client.finish_handoff(&handoff, failed).await.is_err() {
                     tracing::error!(code = "handoff_completion_journal_failed", category = "storage",
-                        trigger = %trigger.id, "original pending fallback retained for recovery");
+                        trigger = %handoff.trigger(), "original pending fallback retained for recovery");
                 }
             }
             if client.flush_notice().await.is_err() {
@@ -101,16 +101,15 @@ impl Guard {
         tasks: TaskTracker,
     ) -> Option<Self> {
         let client = client?;
+        let now = Timestamp::now().as_secs();
         let pending = batch?
             .events
             .iter()
             .chain(&batch?.cancelled_events)
-            .filter(|item| {
-                client.accepts(&item.event)
-                    && task::origin(&item.event).ok().flatten().is_some()
-                    && task::completion(&item.event).ok().flatten().is_none()
+            .filter_map(|item| {
+                task::IncomingHandoff::parse(&item.event, client.keys.public_key(), now).ok()
             })
-            .map(|item| item.event.clone())
+            .filter(|handoff| handoff.scope() == client.scope)
             .collect::<Vec<_>>();
         if pending.is_empty() {
             return None;
@@ -131,18 +130,18 @@ impl Guard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        for trigger in pending {
+        for handoff in pending {
             let notice = self
                 .state
                 .client
-                .fallback(&trigger, false)
+                .fallback(&handoff, false)
                 .map_err(|_| super::notices::ReservationError::Storage)?;
             self.state
                 .client
                 .outbox
                 .lock()
                 .await
-                .reserve_completion(trigger.id, notice)?;
+                .reserve_completion(handoff.trigger(), notice)?;
         }
         Ok(())
     }
@@ -188,45 +187,47 @@ impl Client {
         }
     }
 
-    fn fallback(&self, trigger: &Event, tool_failed: bool) -> Result<Event, Error> {
+    fn fallback(&self, handoff: &task::IncomingHandoff, tool_failed: bool) -> Result<Event, Error> {
         let (code, category) = if tool_failed {
             ("tool_failed", "tool")
         } else {
             ("handoff_no_return", "turn")
         };
-        let notice = task::complete(trigger, self.keys.public_key(),
+        let notice = handoff.complete(
             &format!("Handoff failed: code={code}; category={category}. The turn ended without a return."),
-            task::Completion::Failed, false, Timestamp::now().as_secs()).map_err(|_| Error)?
+            task::Completion::Failed, false).map_err(|_| Error)?
             .tag(Tag::parse(["buzz-handoff-failure", code, category]).map_err(|_| Error)?)
             .sign_with_keys(&self.keys).map_err(|_| Error)?;
         Ok(notice)
     }
 
-    async fn finish_handoff(&self, trigger: &Event, tool_failed: bool) -> Result<(), Error> {
-        let notice = self.fallback(trigger, tool_failed)?;
+    async fn finish_handoff(
+        &self,
+        handoff: &task::IncomingHandoff,
+        tool_failed: bool,
+    ) -> Result<(), Error> {
+        let notice = self.fallback(handoff, tool_failed)?;
         self.outbox
             .lock()
             .await
-            .release_completion(trigger.id, notice)
+            .release_completion(handoff.trigger(), notice)
     }
 
-    pub(super) fn valid_completion(&self, notice: &Event) -> bool {
-        let targets: Vec<_> = notice
-            .tags
-            .iter()
-            .filter_map(|tag| {
-                let t = tag.as_slice();
-                (t.first().map(String::as_str) == Some("p")).then_some(t)
-            })
-            .collect();
-        if targets.len() != 1 || targets[0].len() != 2 {
+    /// The journal may be restored from disk. Bind the signed fallback to
+    /// the same incoming handoff before any lookup or publication.
+    pub(super) fn valid_completion(&self, trigger: EventId, notice: &Event) -> bool {
+        let Ok(Some(tag)) = task::single_tag(notice, "p", 2) else {
             return false;
-        }
-        let Ok(target) = PublicKey::from_hex(&targets[0][1]) else {
+        };
+        let Ok(target) = PublicKey::from_hex(&tag[1]) else {
             return false;
         };
         task::scope(notice, target, Timestamp::now().as_secs()).ok() == Some(self.scope)
-            && task::origin(notice).ok().flatten().is_some()
+            && matches!(task::origin(notice), Ok(Some(origin)) if origin.parent == trigger)
+            && matches!(
+                task::completion(notice),
+                Ok(Some((task::Completion::Failed, false)))
+            )
     }
 
     async fn events(&self, mut filter: Value) -> Result<Vec<Event>, Error> {
@@ -264,17 +265,24 @@ impl Client {
     pub(super) async fn completion_needed(&self, notice: &Event) -> Result<bool, Error> {
         let expected = task::origin(notice).map_err(|_| Error)?.ok_or(Error)?;
         let source = self.event(expected.parent).await?;
-        if !self.accepts(&source) {
+        if !self.accepts(&source)
+            || !notice
+                .tags
+                .iter()
+                .any(|tag| tag.as_slice() == ["p", &source.pubkey.to_hex()])
+        {
             return Err(Error);
         }
         let origin = task::origin(&source).map_err(|_| Error)?.ok_or(Error)?;
         if expected.request != origin.request || expected.agent != origin.agent {
             return Err(Error);
         }
-        // A result received from a worker must not itself produce another result.
+        // An untagged reply to our delegation is a legacy return. A reply
+        // to our explicit result is new work, even from the same agent.
         let parent = self.event(origin.parent).await?;
         if parent.pubkey == self.keys.public_key()
             && task::origin(&parent).map_err(|_| Error)?.is_some()
+            && task::completion(&parent).map_err(|_| Error)?.is_none()
             && task::scope(&parent, source.pubkey, Timestamp::now().as_secs()).ok()
                 == Some(self.scope)
         {
@@ -310,6 +318,34 @@ mod tests {
     use futures_util::StreamExt;
     use nostr::{EventBuilder, Keys, Kind};
 
+    async fn assert_exhausted_recovery(client: &Client, directory: &std::path::Path) {
+        use super::super::notices::Outbox;
+
+        let mut recovered = Outbox::new(directory.into());
+        let mut now = recovered.next(u64::MAX).unwrap().unwrap().record().next_try;
+        for (attempt, delay) in [10, 20, 40, 60, 60, 60, 60, 60].into_iter().enumerate() {
+            let due = recovered.next(now).unwrap().unwrap();
+            assert_eq!(due.record().attempts as usize, attempt);
+            // Crash after durably recording each send, before the relay's OK.
+            assert!(due.prepare(client).await.unwrap().is_some());
+            recovered = Outbox::new(directory.into());
+            now += delay;
+            assert!(recovered.next(now - 1).unwrap().is_none());
+        }
+        // A late acknowledgement can still be reconciled, but there is no
+        // ninth publication, even across another process restart.
+        let due = recovered.next(now).unwrap().unwrap();
+        assert_eq!(due.record().attempts, 8);
+        assert_eq!(due.record().lookup_failures, 0);
+        assert!(due.prepare(client).await.unwrap().is_none());
+        let mut reopened = Outbox::new(directory.into());
+        assert!(reopened.next(now + 9).unwrap().is_none());
+        let due = reopened.next(now + 10).unwrap().unwrap();
+        assert_eq!(due.record().attempts, 8);
+        assert_eq!(due.record().lookup_failures, 1);
+        assert!(due.prepare(client).await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn turn_completion_returns_safe_failure_or_preserves_existing_outcome() {
         for mode in [
@@ -319,9 +355,14 @@ mod tests {
             "requeued",
             "lookup_failed",
             "incoming_return",
+            "legacy_return",
+            "follow_up_restart",
+            "follow_up_returned",
             "restart",
             "double_crash",
             "lookup_recovers",
+            "attempts_exhausted",
+            "lost_ack",
             "capacity_full",
             "storage_failed",
             "returned_double_crash",
@@ -336,34 +377,34 @@ mod tests {
                 ])
                 .sign_with_keys(&owner)
                 .unwrap();
-            let handoff = task::handoff(
-                &root,
-                sender.public_key(),
-                worker.public_key(),
-                "private-task",
-                now,
-            )
-            .unwrap()
-            .sign_with_keys(&sender)
-            .unwrap();
-            let result = task::complete(
-                &handoff,
-                worker.public_key(),
-                "done",
-                task::Completion::Reported,
-                false,
-                now,
-            )
-            .unwrap()
-            .sign_with_keys(&worker)
-            .unwrap();
+            let mut events = vec![root.clone()];
+            let (handoff, result) = testing::exchange(&root, &sender, &worker, now);
+            let (handoff, result) = if matches!(mode, "follow_up_restart" | "follow_up_returned") {
+                let follow_up = testing::exchange(&result, &sender, &worker, now);
+                events.extend([handoff, result]);
+                follow_up
+            } else {
+                (handoff, result)
+            };
             let (agent, source) = if mode == "incoming_return" {
                 (sender.clone(), result.clone())
+            } else if mode == "legacy_return" {
+                let reply = task::handoff(
+                    &handoff,
+                    worker.public_key(),
+                    sender.public_key(),
+                    "done",
+                    now,
+                )
+                .unwrap()
+                .sign_with_keys(&worker)
+                .unwrap();
+                events.push(reply.clone());
+                (sender.clone(), reply)
             } else {
                 (worker.clone(), handoff.clone())
             };
-            let mut events = vec![
-                root.clone(),
+            events.extend([
                 handoff,
                 EventBuilder::new(Kind::Custom(39000), "")
                     .tags([
@@ -372,20 +413,21 @@ mod tests {
                     ])
                     .sign_with_keys(&owner)
                     .unwrap(),
-            ];
+            ]);
             if matches!(
                 mode,
-                "returned" | "incoming_return" | "returned_double_crash"
+                "returned" | "incoming_return" | "returned_double_crash" | "follow_up_returned"
             ) {
                 events.push(result);
             }
             let fixtures = Arc::new(events);
             let writes = Arc::new(Mutex::new(Vec::<Event>::new()));
             let capture = writes.clone();
+            let committed = writes.clone();
             let query = fixtures.clone();
             let fail = Arc::new(AtomicBool::new(matches!(
                 mode,
-                "lookup_failed" | "lookup_recovers"
+                "lookup_failed" | "lookup_recovers" | "attempts_exhausted"
             )));
             let query_fails = fail.clone();
             let manager = owner.clone();
@@ -393,7 +435,10 @@ mod tests {
                 .route(
                     "/query",
                     post(move |Json(filters): Json<Vec<Value>>| {
-                        let events = query.clone();
+                        let mut events = query.as_ref().clone();
+                        if mode == "lost_ack" {
+                            events.extend(committed.lock().unwrap().iter().cloned());
+                        }
                         let fail = query_fails.clone();
                         async move {
                             if filters[0]["kinds"] == json!([9, 40002]) {
@@ -444,7 +489,12 @@ mod tests {
                                     if is_return {
                                         let event: Event =
                                             serde_json::from_value(frame[1].clone()).unwrap();
+                                        event.verify().unwrap();
                                         capture.lock().unwrap().push(event);
+                                        if mode == "lost_ack" {
+                                            // The relay stored the return, but the worker never sees OK.
+                                            return;
+                                        }
                                     }
                                     let accepted = !(mode == "double_crash"
                                         && is_return
@@ -758,7 +808,15 @@ mod tests {
                     Guard::begin(&mut acp, Some(client.clone()), Some(&batch), tasks.clone())
                         .unwrap();
                 guard.reserve().await.unwrap();
-                if matches!(mode, "restart" | "double_crash" | "returned_double_crash") {
+                if matches!(
+                    mode,
+                    "restart"
+                        | "double_crash"
+                        | "returned_double_crash"
+                        | "follow_up_restart"
+                        | "follow_up_returned"
+                        | "legacy_return"
+                ) {
                     let saved = std::fs::read(outbox_directory.join(format!("{}.json", source.id)))
                         .unwrap();
                     let first: Value = serde_json::from_slice(&saved).unwrap();
@@ -808,27 +866,61 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(15), tasks.wait())
                 .await
                 .unwrap();
-            if mode == "lookup_recovers" {
+            if mode == "lost_ack" {
                 let path = outbox_directory.join(format!("{}.json", source.id));
-                for _ in 0..10 {
-                    let mut record: Value =
-                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                    assert_eq!(record["attempts"], 0);
-                    record["next_try"] = json!(0);
-                    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-                    client.flush_notice().await.unwrap();
+                let mut saved: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(saved["attempts"], 1);
+                assert_eq!(saved["event"]["id"], writes.lock().unwrap()[0].id.to_hex());
+                saved["next_try"] = json!(0);
+                std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+                *client.outbox.lock().await =
+                    super::super::notices::Outbox::new(outbox_directory.clone());
+                // A strong lookup must discover the signed return and retire
+                // the journal entry without emitting another completion.
+                client.flush_notice().await.unwrap();
+                assert!(!path.exists());
+            }
+            if mode == "attempts_exhausted" {
+                // The first failed status lookup must not consume a send.
+                fail.store(false, Ordering::Relaxed);
+                assert_exhausted_recovery(&client, &outbox_directory).await;
+            }
+            if mode == "lookup_recovers" {
+                let mut outbox = client.outbox.lock().await;
+                let mut now = outbox.next(u64::MAX).unwrap().unwrap().record().next_try;
+                for failures in 1..=10 {
+                    let due = outbox.next(now).unwrap().unwrap();
+                    assert_eq!(due.record().attempts, 0);
+                    assert_eq!(due.record().lookup_failures, failures);
+                    assert!(due.prepare(&client).await.unwrap().is_none());
+                    now += match failures {
+                        1 => 20,
+                        2 => 40,
+                        _ => 60,
+                    };
+                    assert!(outbox.next(now - 1).unwrap().is_none());
                 }
                 fail.store(false, Ordering::Relaxed);
-                let mut record: Value =
-                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                record["next_try"] = json!(0);
-                std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-                client.flush_notice().await.unwrap();
+                let due = outbox.next(now).unwrap().unwrap();
+                due.prepare(&client)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .send()
+                    .await
+                    .unwrap();
             }
             let emitted = writes.lock().unwrap().clone();
             let expected = matches!(
                 mode,
-                "tool_failed" | "no_return" | "restart" | "double_crash" | "lookup_recovers"
+                "tool_failed"
+                    | "no_return"
+                    | "restart"
+                    | "follow_up_restart"
+                    | "double_crash"
+                    | "lookup_recovers"
+                    | "lost_ack"
             );
             assert_eq!(
                 emitted.len(),
@@ -867,7 +959,10 @@ mod tests {
                 if mode == "capacity_full" {
                     32
                 } else {
-                    usize::from(matches!(mode, "lookup_failed" | "requeued"))
+                    usize::from(matches!(
+                        mode,
+                        "lookup_failed" | "requeued" | "attempts_exhausted"
+                    ))
                 },
                 "{mode}"
             );

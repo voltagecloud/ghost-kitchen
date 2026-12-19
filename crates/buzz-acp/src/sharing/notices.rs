@@ -1,19 +1,22 @@
 //! Durable, bounded refusal notices. Store before sending, preserve the exact
 //! signed event after a lost acknowledgement, and retain exhausted records.
 
-use super::Error;
+use super::{Client, Error};
+use buzz_ws_client::NostrWsConnection;
 use nostr::{Event, EventId};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use std::{
-    cell::Cell,
-    collections::HashSet,
+    collections::HashMap,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
 };
 
 const MAX_FILES: usize = 32;
+const MAX_ATTEMPTS: u8 = 8;
 const MAX_BYTES: u64 = 4096;
+const STAGING_PREFIX: &str = ".tmp";
 
 #[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -48,20 +51,26 @@ pub(super) struct Notice {
     pub next_try: u64,
 }
 
+// Both owners suppress publication. Only an explicitly requeued handoff
+// can be reclaimed by the queue sweep. Restart drops all live ownership.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Running,
+    Requeued,
+}
+
 pub(super) struct Outbox {
     directory: PathBuf,
-    owned: HashSet<EventId>,
-    queued: HashSet<EventId>,
-    cursor: Cell<usize>,
+    owners: HashMap<EventId, Owner>,
+    cursor: usize,
 }
 
 impl Outbox {
     pub fn new(directory: PathBuf) -> Self {
         Self {
             directory,
-            owned: HashSet::new(),
-            queued: HashSet::new(),
-            cursor: Cell::new(0),
+            owners: HashMap::new(),
+            cursor: 0,
         }
     }
 
@@ -74,18 +83,25 @@ impl Outbox {
             return Ok(Vec::new());
         }
         let mut files = Vec::new();
-        for entry in fs::read_dir(&self.directory)
-            .map_err(|_| Error)?
-            .take(MAX_FILES + 1)
-        {
+        for entry in fs::read_dir(&self.directory).map_err(|_| Error)? {
             let entry = entry.map_err(|_| Error)?;
             if !entry.file_type().map_err(|_| Error)?.is_file() {
                 return Err(Error);
             }
+            // A crash before persist can leave a partial or fully signed
+            // staging file. Only committed records consume outbox capacity.
+            // Do not unlink staging files that another writer may still own.
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(STAGING_PREFIX.as_bytes())
+            {
+                continue;
+            }
+            if files.len() == MAX_FILES {
+                return Err(Error);
+            }
             files.push(entry.path());
-        }
-        if files.len() > MAX_FILES {
-            return Err(Error);
         }
         files.sort();
         Ok(files)
@@ -101,8 +117,8 @@ impl Outbox {
         event: Event,
     ) -> Result<(), ReservationError> {
         let path = self.directory.join(format!("{trigger}.json"));
-        if self.owned.contains(&trigger) {
-            self.queued.remove(&trigger);
+        if let Some(owner) = self.owners.get_mut(&trigger) {
+            *owner = Owner::Running;
             return Ok(());
         }
         if path.try_exists().map_err(|_| ReservationError::Storage)? {
@@ -114,19 +130,17 @@ impl Outbox {
         }
         self.reserve_kind(trigger, event, true)
             .map_err(|_| ReservationError::Storage)?;
-        self.owned.insert(trigger);
+        self.owners.insert(trigger, Owner::Running);
         Ok(())
     }
 
     pub fn release_completion(&mut self, trigger: EventId, event: Event) -> Result<(), Error> {
-        if !self.owned.contains(&trigger) {
+        if self.owners.remove(&trigger).is_none() {
             return Ok(());
         }
         let path = self.directory.join(format!("{trigger}.json"));
         // Remove the live lease even if updating the record fails. The original
         // signed fallback stays recoverable on disk and may be reconciled.
-        self.owned.remove(&trigger);
-        self.queued.remove(&trigger);
         let mut notice = self.load(&path)?;
         notice.phase = Phase::Ready;
         notice.event = event;
@@ -134,16 +148,18 @@ impl Outbox {
     }
 
     pub fn mark_queued(&mut self, ids: &[EventId]) {
-        self.queued
-            .extend(ids.iter().filter(|id| self.owned.contains(id)).copied());
+        for id in ids {
+            if let Some(owner) = self.owners.get_mut(id) {
+                *owner = Owner::Requeued;
+            }
+        }
     }
 
     pub fn recover_abandoned(&mut self, retained: impl Fn(EventId) -> bool) -> Result<(), Error> {
         let abandoned: Vec<_> = self
-            .queued
+            .owners
             .iter()
-            .copied()
-            .filter(|id| !retained(*id))
+            .filter_map(|(&id, &owner)| (owner == Owner::Requeued && !retained(id)).then_some(id))
             .collect();
         for trigger in abandoned {
             let path = self.directory.join(format!("{trigger}.json"));
@@ -182,19 +198,24 @@ impl Outbox {
         self.save(&path, &notice, true)
     }
 
-    pub fn next(&self, now: u64) -> Result<Option<(PathBuf, Notice)>, Error> {
+    pub fn next(&mut self, now: u64) -> Result<Option<DueNotice<'_>>, Error> {
         let files = self.files()?;
         let count = files.len();
         for offset in 0..count {
-            let index = (self.cursor.get() + offset) % count;
+            let index = (self.cursor + offset) % count;
             let path = &files[index];
             let notice = self.load(path)?;
-            if self.owned.contains(&notice.trigger) {
+            if self.owners.contains_key(&notice.trigger) {
                 continue;
             }
-            if (notice.completion || notice.attempts < 8) && notice.next_try <= now {
-                self.cursor.set((index + 1) % count);
-                return Ok(Some((path.clone(), notice)));
+            if (notice.completion || notice.attempts < MAX_ATTEMPTS) && notice.next_try <= now {
+                self.cursor = (index + 1) % count;
+                return Ok(Some(DueNotice {
+                    outbox: self,
+                    path: path.clone(),
+                    notice,
+                    now,
+                }));
             }
         }
         Ok(None)
@@ -217,13 +238,13 @@ impl Outbox {
         Ok(notice)
     }
 
-    pub fn lookup_retry(&self, path: &Path, notice: &mut Notice, now: u64) -> Result<(), Error> {
+    fn lookup_retry(&self, path: &Path, notice: &mut Notice, now: u64) -> Result<(), Error> {
         notice.lookup_failures = notice.lookup_failures.saturating_add(1);
         notice.next_try = now.saturating_add((5u64 << notice.lookup_failures.min(4)).min(60));
         self.save(path, notice, false)
     }
 
-    pub fn attempt(&self, path: &Path, notice: &mut Notice, now: u64) -> Result<(), Error> {
+    fn attempt(&self, path: &Path, notice: &mut Notice, now: u64) -> Result<(), Error> {
         notice.phase = Phase::Ready;
         notice.lookup_failures = 0;
         notice.attempts = notice.attempts.saturating_add(1);
@@ -231,7 +252,7 @@ impl Outbox {
         self.save(path, notice, false)
     }
 
-    pub fn complete(&self, path: &Path) -> Result<(), Error> {
+    fn complete(&self, path: &Path) -> Result<(), Error> {
         fs::remove_file(path).map_err(|_| Error)?;
         #[cfg(unix)]
         fs::File::open(&self.directory)
@@ -246,7 +267,10 @@ impl Outbox {
         if data.len() as u64 > MAX_BYTES {
             return Err(Error);
         }
-        let mut file = tempfile::NamedTempFile::new_in(&self.directory).map_err(|_| Error)?;
+        let mut file = tempfile::Builder::new()
+            .prefix(STAGING_PREFIX)
+            .tempfile_in(&self.directory)
+            .map_err(|_| Error)?;
         file.write_all(&data).map_err(|_| Error)?;
         file.as_file().sync_all().map_err(|_| Error)?;
         if create {
@@ -264,5 +288,183 @@ impl Outbox {
             .sync_all()
             .map_err(|_| Error)?;
         Ok(())
+    }
+}
+
+/// A due record can still require reconciliation with the relay.
+pub(super) struct DueNotice<'a> {
+    outbox: &'a mut Outbox,
+    path: PathBuf,
+    notice: Notice,
+    now: u64,
+}
+
+impl<'a> DueNotice<'a> {
+    #[cfg(test)]
+    pub(super) fn record(&self) -> &Notice {
+        &self.notice
+    }
+
+    pub(super) fn retire(self) -> Result<(), Error> {
+        self.outbox.complete(&self.path)
+    }
+
+    pub(super) async fn prepare(
+        mut self,
+        client: &'a Client,
+    ) -> Result<Option<Publication<'a>>, Error> {
+        let notice = &mut self.notice;
+        if notice.event.pubkey != client.keys.public_key()
+            || notice.event.verify().is_err()
+            || !notice
+                .event
+                .tags
+                .iter()
+                .any(|t| t.as_slice() == ["h", &client.scope.channel.to_string()])
+            || !notice
+                .event
+                .tags
+                .iter()
+                .any(|t| t.as_slice() == ["e", &client.scope.root.to_hex(), "", "root"])
+            || (!notice.completion
+                && notice
+                    .event
+                    .tags
+                    .iter()
+                    .any(|t| t.as_slice().first().map(String::as_str) == Some("p")))
+            || (notice.completion && !client.valid_completion(notice.trigger, &notice.event))
+        {
+            return Err(Error);
+        }
+        if notice.completion {
+            match client.completion_needed(&notice.event).await {
+                Ok(false) => {
+                    self.retire()?;
+                    return Ok(None);
+                }
+                Ok(true) if notice.attempts < MAX_ATTEMPTS => {}
+                result => {
+                    if result.is_err() {
+                        tracing::warn!(
+                            code = "handoff_completion_lookup_retry",
+                            category = "transport",
+                            "handoff completion retained until return status can be established"
+                        );
+                    }
+                    self.outbox.lookup_retry(&self.path, notice, self.now)?;
+                    return Ok(None);
+                }
+            }
+        }
+        self.outbox.attempt(&self.path, notice, self.now)?;
+        Ok(Some(Publication {
+            path: self.path,
+            event: self.notice.event,
+            outbox: self.outbox,
+            client,
+        }))
+    }
+}
+
+/// Only a validated notice with a durably recorded attempt can be sent.
+/// Retain the outbox lock until the relay confirms or the attempt times out.
+pub(super) struct Publication<'a> {
+    path: PathBuf,
+    event: Event,
+    outbox: &'a mut Outbox,
+    client: &'a Client,
+}
+
+impl Publication<'_> {
+    pub(super) async fn send(self) -> Result<(), Error> {
+        let delivered = tokio::time::timeout(Duration::from_secs(10), async {
+            let auth = buzz_sdk::nip_oa::parse_auth_tag(&self.client.auth).map_err(|_| Error)?;
+            let mut connection = NostrWsConnection::connect_authenticated(
+                &self.client.relay,
+                &self.client.keys,
+                Some(&auth),
+            )
+            .await
+            .map_err(|_| Error)?;
+            if connection
+                .send_event(self.event)
+                .await
+                .map_err(|_| Error)?
+                .accepted
+            {
+                Ok(())
+            } else {
+                Err(Error)
+            }
+        })
+        .await;
+        if matches!(delivered, Ok(Ok(()))) {
+            self.outbox.complete(&self.path)?;
+        } else {
+            tracing::warn!("shared task notice retained for bounded delivery retry");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind};
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn handoff_ownership_survives_reordering_and_restart(
+            actions in prop::collection::vec(0u8..6, 1..32)
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut outbox = Outbox::new(dir.path().into());
+            let signed = EventBuilder::new(Kind::Custom(9), "fallback")
+                .sign_with_keys(&Keys::generate()).unwrap();
+            let id = signed.id;
+            outbox.reserve_completion(id, signed.clone()).unwrap();
+            let mut live = true;
+            let mut queued = false;
+            for action in actions {
+                match action {
+                    0 => {
+                        outbox.mark_queued(&[id]);
+                        queued = live;
+                    }
+                    1 => {
+                        let result = outbox.reserve_completion(id, signed.clone());
+                        if live {
+                            prop_assert!(result.is_ok());
+                        } else {
+                            prop_assert!(matches!(result, Err(ReservationError::Recovering)));
+                        }
+                        queued = false;
+                    }
+                    2 | 3 => {
+                        let retained = action == 2;
+                        outbox.recover_abandoned(|_| retained).unwrap();
+                        if queued && !retained {
+                            live = false;
+                        }
+                    }
+                    4 => {
+                        outbox.release_completion(id, signed.clone()).unwrap();
+                        live = false;
+                    }
+                    _ => {
+                        outbox = Outbox::new(dir.path().into());
+                        live = false;
+                    }
+                }
+                let due = outbox.next(0).unwrap();
+                prop_assert_eq!(due.is_none(), live);
+                if let Some(due) = due {
+                    let notice = due.record();
+                    prop_assert_eq!(&notice.event, &signed);
+                    prop_assert_eq!(notice.attempts, 0);
+                }
+            }
+        }
     }
 }

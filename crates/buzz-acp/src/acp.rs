@@ -4485,75 +4485,52 @@ sleep 1"#,
     // ── Cross-harness steer transport tests ───────────────────────────────
     //
     // These cover the `_session/steering` transport added alongside the
-    // goose-native method: capability capture at `initialize`, write-time
-    // transport selection, and outcome decoding. Wire-shape assertions read
-    // the actual serialized request bytes via `capture_steer_request` rather
-    // than inferring the shape from response-id routing.
-
-    /// Spawn a client whose script captures the first line written to its
-    /// stdin into `capture_path`, then emits `response` (already-serialized
-    /// JSON-RPC) and idles.
-    ///
-    /// The steer request is the first thing this read loop writes, so the
-    /// captured line IS the steer request bytes.
-    async fn spawn_steer_capture_script(
-        capture_path: &std::path::Path,
-        response: &str,
-    ) -> AcpClient {
+    // goose-native method: capability capture, transport selection and
+    // outcome decoding. The adapter echoes the actual request on its own
+    // prompt response, so concurrent runs never share capture files.
+    async fn spawn_steer_capture_script(response: &str) -> AcpClient {
         let script = format!(
-            "read -r line; printf '%s' \"$line\" > {capture}; \
-             printf '%s\\n' '{response}'; sleep 10",
-            capture = capture_path.display(),
-            response = response,
+            r#"IFS= read -r line || exit 1
+               printf '%s\n' '{response}'
+               printf '{{"jsonrpc":"2.0","id":999,"result":%s}}\n' "$line""#
         );
         spawn_script(&script).await
     }
 
-    /// Drive one steer through the read loop and return
-    /// `(captured_request_bytes, ack)`.
-    ///
-    /// `capture_path` may be absent afterwards when the arm wrote nothing —
-    /// callers assert on that. The read loop is expected to exit via a
-    /// timeout or EOF; the ack is what these tests care about.
     async fn run_one_steer(
         client: &mut AcpClient,
-        capture_path: &std::path::Path,
-    ) -> (Option<String>, crate::pool::SteerAck) {
-        let (steer_tx, steer_rx) = tokio::sync::mpsc::channel::<crate::pool::SteerRequest>(1);
+    ) -> (Option<serde_json::Value>, crate::pool::SteerAck) {
+        let (steer_tx, steer_rx) = tokio::sync::mpsc::channel(1);
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        steer_tx
+            .try_send(crate::pool::SteerRequest {
+                prompt_blocks: vec!["steer body".into()],
+                ack_tx,
+            })
+            .expect("empty steer channel");
         client.install_steer_rx(steer_rx);
 
-        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<crate::pool::SteerAck>();
-        let send_task = tokio::spawn(async move {
-            steer_tx
-                .send(crate::pool::SteerRequest {
-                    prompt_blocks: vec!["steer body".into()],
-                    ack_tx,
-                })
-                .await
-                .expect("steer_tx send should succeed");
-        });
-
-        let idle = std::time::Duration::from_millis(800);
+        // Only the no-transport case expects silence. Otherwise the adapter
+        // completes the prompt as soon as it acknowledges the request.
         let max_dur = std::time::Duration::from_secs(10);
+        let idle = if client.active_run_id().is_none() && !client.steering_supported() {
+            std::time::Duration::from_millis(800)
+        } else {
+            max_dur
+        };
         let hard_deadline = tokio::time::Instant::now() + max_dur;
-        let _ = client
+        let request = match client
             .read_until_response_with_idle_timeout("sess-test", 999, idle, hard_deadline, max_dur)
-            .await;
-        send_task.await.expect("send_task should complete");
-
-        let ack = ack_rx
             .await
-            .expect("ack oneshot must have received a SteerAck");
-        (std::fs::read_to_string(capture_path).ok(), ack)
-    }
-
-    /// Unique temp path for one test's captured request bytes.
-    fn capture_path(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join("buzz-acp-steer-capture");
-        std::fs::create_dir_all(&dir).expect("create capture dir");
-        let path = dir.join(format!("{name}.json"));
-        let _ = std::fs::remove_file(&path);
-        path
+        {
+            Ok(request) => Some(request),
+            Err(AcpError::IdleTimeout(_)) => None,
+            Err(error) => panic!("failed to capture steer request: {error}"),
+        };
+        (
+            request,
+            ack_rx.await.expect("missing steer acknowledgement"),
+        )
     }
 
     /// Mark a client as having advertised `_meta.steering.supported` without
@@ -4628,9 +4605,7 @@ sleep 1"#,
     /// unknown required fields, and there is no run id to report anyway).
     #[tokio::test]
     async fn acp_steer_request_omits_expected_run_id_and_carries_session_and_prompt() {
-        let capture = capture_path("acp_shape");
         let mut client = spawn_steer_capture_script(
-            &capture,
             r#"{"jsonrpc":"2.0","id":0,"result":{"outcome":"injected"}}"#,
         )
         .await;
@@ -4640,15 +4615,13 @@ sleep 1"#,
             "precondition: no active_run_id"
         );
 
-        let (written, ack) = run_one_steer(&mut client, &capture).await;
+        let (written, ack) = run_one_steer(&mut client).await;
 
-        let written = written.expect("steer request must have been written");
-        let msg: serde_json::Value =
-            serde_json::from_str(&written).expect("written line must be valid JSON");
+        let msg = written.expect("steer request must have been written");
         assert_eq!(
             msg["method"].as_str(),
             Some(ACP_STEER_METHOD),
-            "must use the cross-adapter steer method; wrote: {written}"
+            "must use the cross-adapter steer method; wrote: {msg}"
         );
         assert_eq!(msg["params"]["sessionId"].as_str(), Some("sess-test"));
         assert_eq!(
@@ -4658,7 +4631,7 @@ sleep 1"#,
         );
         assert!(
             msg["params"].get("expectedRunId").is_none(),
-            "_session/steering must not carry expectedRunId; wrote: {written}"
+            "_session/steering must not carry expectedRunId; wrote: {msg}"
         );
         assert!(
             matches!(ack, crate::pool::SteerAck::Success { .. }),
@@ -4671,22 +4644,19 @@ sleep 1"#,
     /// strictly more precise about which run is being steered.
     #[tokio::test]
     async fn goose_transport_wins_when_both_run_id_and_capability_present() {
-        let capture = capture_path("goose_priority");
         let mut client =
-            spawn_steer_capture_script(&capture, r#"{"jsonrpc":"2.0","id":0,"result":{}}"#).await;
+            spawn_steer_capture_script(r#"{"jsonrpc":"2.0","id":0,"result":{}}"#).await;
         set_steering_supported(&mut client);
         let update = session_info_update_msg(Some(serde_json::json!("run-77")));
         let _ = client.handle_session_update(&update);
 
-        let (written, ack) = run_one_steer(&mut client, &capture).await;
+        let (written, ack) = run_one_steer(&mut client).await;
 
-        let written = written.expect("steer request must have been written");
-        let msg: serde_json::Value =
-            serde_json::from_str(&written).expect("written line must be valid JSON");
+        let msg = written.expect("steer request must have been written");
         assert_eq!(
             msg["method"].as_str(),
             Some(GOOSE_STEER_METHOD),
-            "goose method must win when a run id exists; wrote: {written}"
+            "goose method must win when a run id exists; wrote: {msg}"
         );
         assert_eq!(msg["params"]["expectedRunId"].as_str(), Some("run-77"));
         // A bare `{}` result is a success on the goose transport (goose sends
@@ -4703,15 +4673,12 @@ sleep 1"#,
     /// JSON-RPC success — release the event and fall back.
     #[tokio::test]
     async fn acp_steer_failed_outcome_acks_outcome_rejected() {
-        let capture = capture_path("outcome_failed");
-        let mut client = spawn_steer_capture_script(
-            &capture,
-            r#"{"jsonrpc":"2.0","id":0,"result":{"outcome":"failed"}}"#,
-        )
-        .await;
+        let mut client =
+            spawn_steer_capture_script(r#"{"jsonrpc":"2.0","id":0,"result":{"outcome":"failed"}}"#)
+                .await;
         set_steering_supported(&mut client);
 
-        let (_written, ack) = run_one_steer(&mut client, &capture).await;
+        let (_written, ack) = run_one_steer(&mut client).await;
 
         match ack {
             crate::pool::SteerAck::Err(crate::pool::SteerError::OutcomeRejected { outcome }) => {
@@ -4733,12 +4700,11 @@ sleep 1"#,
     /// rejection, which releases the event and fires cancel+merge.
     #[tokio::test]
     async fn acp_steer_missing_outcome_acks_outcome_rejected_and_never_drops_event() {
-        let capture = capture_path("outcome_absent");
         let mut client =
-            spawn_steer_capture_script(&capture, r#"{"jsonrpc":"2.0","id":0,"result":{}}"#).await;
+            spawn_steer_capture_script(r#"{"jsonrpc":"2.0","id":0,"result":{}}"#).await;
         set_steering_supported(&mut client);
 
-        let (_written, ack) = run_one_steer(&mut client, &capture).await;
+        let (_written, ack) = run_one_steer(&mut client).await;
 
         match ack {
             crate::pool::SteerAck::Err(crate::pool::SteerError::OutcomeRejected { outcome }) => {
@@ -4867,16 +4833,15 @@ sleep 1"#,
     /// that never implemented either method.
     #[tokio::test]
     async fn steer_writes_nothing_when_no_run_id_and_capability_absent() {
-        let capture = capture_path("no_transport");
         let mut client =
-            spawn_steer_capture_script(&capture, r#"{"jsonrpc":"2.0","id":0,"result":{}}"#).await;
+            spawn_steer_capture_script(r#"{"jsonrpc":"2.0","id":0,"result":{}}"#).await;
         assert!(!client.steering_supported(), "precondition: not advertised");
         assert!(
             client.active_run_id().is_none(),
             "precondition: no active_run_id"
         );
 
-        let (written, ack) = run_one_steer(&mut client, &capture).await;
+        let (written, ack) = run_one_steer(&mut client).await;
 
         assert!(
             written.is_none(),

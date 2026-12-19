@@ -636,73 +636,12 @@ impl Client {
     }
 
     pub(crate) async fn flush_notice(&self) -> Result<(), Error> {
-        let outbox = self.outbox.lock().await;
-        let now = Timestamp::now().as_secs();
-        let Some((path, mut notice)) = outbox.next(now)? else {
+        let mut outbox = self.outbox.lock().await;
+        let Some(due) = outbox.next(Timestamp::now().as_secs())? else {
             return Ok(());
         };
-        if notice.event.pubkey != self.keys.public_key()
-            || notice.event.verify().is_err()
-            || !notice
-                .event
-                .tags
-                .iter()
-                .any(|t| t.as_slice() == ["h", &self.scope.channel.to_string()])
-            || !notice
-                .event
-                .tags
-                .iter()
-                .any(|t| t.as_slice() == ["e", &self.scope.root.to_hex(), "", "root"])
-            || (!notice.completion
-                && notice
-                    .event
-                    .tags
-                    .iter()
-                    .any(|t| t.as_slice().first().map(String::as_str) == Some("p")))
-            || (notice.completion && !self.valid_completion(&notice.event))
-        {
-            return Err(Error);
-        }
-        if notice.completion {
-            match self.completion_needed(&notice.event).await {
-                Ok(false) => return outbox.complete(&path),
-                Ok(true) => {}
-                Err(_) => {
-                    tracing::warn!(
-                        code = "handoff_completion_lookup_retry",
-                        category = "transport",
-                        "handoff completion retained until return status can be established"
-                    );
-                    return outbox.lookup_retry(&path, &mut notice, now);
-                }
-            }
-            if notice.attempts >= 8 {
-                return outbox.lookup_retry(&path, &mut notice, now);
-            }
-        }
-        outbox.attempt(&path, &mut notice, now)?;
-        let delivered = tokio::time::timeout(Duration::from_secs(10), async {
-            let auth = buzz_sdk::nip_oa::parse_auth_tag(&self.auth).map_err(|_| Error)?;
-            let mut connection =
-                NostrWsConnection::connect_authenticated(&self.relay, &self.keys, Some(&auth))
-                    .await
-                    .map_err(|_| Error)?;
-            if connection
-                .send_event(notice.event)
-                .await
-                .map_err(|_| Error)?
-                .accepted
-            {
-                Ok(())
-            } else {
-                Err(Error)
-            }
-        })
-        .await;
-        if matches!(delivered, Ok(Ok(()))) {
-            outbox.complete(&path)?;
-        } else {
-            tracing::warn!("shared task refusal retained for bounded delivery retry");
+        if let Some(publication) = due.prepare(self).await? {
+            publication.send().await?;
         }
         Ok(())
     }

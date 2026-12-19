@@ -3,7 +3,7 @@
 //! a production path against the fake cluster and an in-memory relay.
 use super::*;
 use crate::deny_only::{self as deny, Relay, Signer};
-use crate::enroll::{ProfileStore, StoreFailed, Stored};
+use crate::enroll::test_store::MapStore;
 use buzz_backend_kubernetes::sandbox_fake;
 use buzz_sdk::sharing::deny_list;
 use std::collections::BTreeSet;
@@ -149,38 +149,6 @@ impl FakeRelay {
             .sign_with_keys(&manager_keys())
             .unwrap();
         self.events.lock().unwrap().push(event);
-    }
-}
-
-/// A profile store keyed by ARN.
-#[derive(Default)]
-struct MapStore(Mutex<BTreeMap<String, String>>);
-
-impl ProfileStore for MapStore {
-    fn get<'a>(
-        &'a self,
-        arn: &'a str,
-        _region: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Stored>, StoreFailed>> + Send + 'a>> {
-        Box::pin(async move {
-            Ok(self.0.lock().unwrap().get(arn).map(|text| Stored {
-                text: zeroize::Zeroizing::new(text.clone()),
-                version_id: "v".into(),
-                created: None,
-            }))
-        })
-    }
-
-    fn put<'a>(
-        &'a self,
-        arn: &'a str,
-        _region: &'a str,
-        profile: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<String, StoreFailed>> + Send + 'a>> {
-        Box::pin(async move {
-            self.0.lock().unwrap().insert(arn.into(), profile.into());
-            Ok("v".into())
-        })
     }
 }
 

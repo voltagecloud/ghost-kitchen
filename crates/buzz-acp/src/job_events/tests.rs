@@ -276,12 +276,16 @@ async fn disconnect_restart_and_renewal_replay_until_owner_ack() {
     tasks.spawn(producer.clone().listen(listener));
     assert_eq!(submit(&f.socket, RESULT.as_bytes()).await, b"OK\n");
     tasks.shutdown().await;
+    // Model a disconnect one retry interval ago so the real delivery loop
+    // starts at the retry boundary. Its ACK window is for the exchange,
+    // not for sleeping through both the journal and delivery-loop backoffs.
     let now = Timestamp::now().as_secs();
+    let first_at = now - 2 * buzz_sdk::job_events::outbox::BACKOFF_BASE_SECS;
     let due = producer
         .outbox
         .lock()
         .unwrap()
-        .due_events(&f.keys, &f.grant, now)
+        .due_events(&f.keys, &f.grant, first_at)
         .unwrap();
     let first = async {
         let (mut peer, event) = receive(&server, f.keys.public_key()).await;
@@ -327,7 +331,7 @@ async fn disconnect_restart_and_renewal_replay_until_owner_ack() {
         let mut journal = producer.outbox.lock().unwrap();
         assert_eq!(journal.pending(), 1);
         assert!(journal
-            .due_events(&f.keys, &renewed, now)
+            .due_events(&f.keys, &renewed, now - 1)
             .unwrap()
             .events
             .is_empty());

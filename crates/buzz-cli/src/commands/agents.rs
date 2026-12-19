@@ -104,29 +104,28 @@ pub async fn dispatch(command: AgentsCmd, client: &BuzzClient) -> Result<(), Cli
             urgent,
         } => {
             let source = incoming_task(client, &from).await?;
-            if buzz_sdk::sharing::task::origin(&source)
-                .map_err(|e| CliError::Usage(e.to_string()))?
-                .is_none()
-            {
-                return Err(CliError::Usage(
-                    "only a handoff from another agent can be returned; reply in the thread instead"
-                        .into(),
-                ));
-            }
+            let handoff = buzz_sdk::sharing::task::IncomingHandoff::parse(
+                &source,
+                client.keys().public_key(),
+                nostr::Timestamp::now().as_secs(),
+            )
+            .map_err(|_| {
+                CliError::Usage(
+                    "only an incoming handoff can be returned; reply in the thread instead".into(),
+                )
+            })?;
             let message = match (message, job) {
                 (_, Some(job)) => job_outcome::read(&job).await?,
                 (Some(message), None) => read_or_stdin(&message)?,
                 (None, None) => return Err(CliError::Usage("provide --message or --job".into())),
             };
-            let builder = buzz_sdk::sharing::task::complete(
-                &source,
-                client.keys().public_key(),
-                &message,
-                buzz_sdk::sharing::task::Completion::Reported,
-                urgent,
-                nostr::Timestamp::now().as_secs(),
-            )
-            .map_err(|error| CliError::Usage(error.to_string()))?;
+            let builder = handoff
+                .complete(
+                    &message,
+                    buzz_sdk::sharing::task::Completion::Reported,
+                    urgent,
+                )
+                .map_err(|error| CliError::Usage(error.to_string()))?;
             println!(
                 "{}",
                 client.submit_event(client.sign_event(builder)?).await?
