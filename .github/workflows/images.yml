@@ -308,20 +308,29 @@ jobs:
             printf '%s\n' "${pin[@]}"
             echo EOF
           } >> "$GITHUB_OUTPUT"
+      # Let BuildKit skip the entire Order Up stage on a hit. Importing only its
+      # final layer can still run cargo while the rest of the image builds.
+      - name: Restore the tested Order Up binary and plugin
+        id: restore_order_up
+        if: github.event_name == 'pull_request' && matrix.image == 'paseo-daemon-order-up'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &order_up_cache
+          path: ${{ runner.temp }}/order-up-dist
+          key: order-up-dist-arm64-v2-${{ hashFiles('voltage/images/paseo-daemon/order-up-source.env', 'voltage/images/paseo-daemon/Dockerfile', 'voltage/images/paseo-daemon/Dockerfile.dockerignore', 'voltage/images/paseo-daemon/build-order-up.sh', 'scripts/with-sccache.sh') }}
       - name: Build
         uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
         with:
           context: .
           file: ${{ matrix.file }}
           platforms: ${{ env.PLATFORM }}
-          # Only PR validation consumes this cache. Releases always build from source.
-          cache-from: ${{ github.event_name == 'pull_request' && matrix.image == 'paseo-daemon-order-up' && 'type=gha,scope=order-up-dist-arm64-v1' || '' }}
           build-args: |
             ${{ env.IMAGE_BUILD_ARGS }}
             ${{ matrix.image == 'paseo-daemon-order-up' && steps.order_up.outputs.args || '' }}
           build-contexts: |
             engineering-skills=${{ runner.temp }}/engineering-skills
             sccache=${{ runner.temp }}/sccache
+            ${{ steps.restore_order_up.outcome == 'success' && steps.restore_order_up.outputs.cache-hit == 'true' && format('order-up-dist={0}/order-up-dist', runner.temp) || '' }}
           secret-files: &cache_secret ${{ matrix.image != 'paseo-daemon-order-up' && matrix.image != 'order-up-fleet' && format('sccache_env={0}/sccache.env', runner.temp) || '' }}
           load: true
           push: false
@@ -346,8 +355,9 @@ jobs:
         env:
           EXPECT_ORDER_UP: ${{ matrix.image == 'paseo-daemon-order-up' && '1' || '0' }}
         run: bash voltage/images/paseo-daemon/test-image.sh "$IMAGE"
-      - &cache_order_up
-        name: Cache the tested Order Up binary and plugin for pull requests
+      - &export_order_up
+        name: Export the tested Order Up binary and plugin
+        id: export_order_up
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && matrix.image == 'paseo-daemon-order-up'
         continue-on-error: true
         uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
@@ -360,8 +370,13 @@ jobs:
             ${{ env.IMAGE_BUILD_ARGS }}
             ${{ steps.order_up.outputs.args }}
           build-contexts: sccache=${{ runner.temp }}/sccache
-          cache-to: type=gha,scope=order-up-dist-arm64-v1,mode=min,ignore-error=true
-          outputs: type=cacheonly
+          outputs: type=local,dest=${{ runner.temp }}/order-up-dist
+      - &cache_order_up
+        name: Cache the tested Order Up binary and plugin for pull requests
+        if: steps.export_order_up.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *order_up_cache
       - &fleet_smoke
         name: Order Up Fleet contract test
         if: matrix.image == 'order-up-fleet'
@@ -576,6 +591,7 @@ jobs:
       - *verify_arch
       - *reaper_smoke
       - *daemon_smoke
+      - *export_order_up
       - *cache_order_up
       - *fleet_smoke
       - *ci_rust_smoke

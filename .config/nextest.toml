@@ -87,6 +87,12 @@ filter = "test(=runtime::postgres_tests::routed_fallback_spends_one_acquire_budg
 threads-required = "num-test-threads"
 
 [[profile.postgres-ci.overrides]]
+# These deletion tests hold locks against short statement timeouts. Avoid
+# unrelated database clones and checkpoints during each lock measurement.
+filter = "test(=store::deletion::postgres_tests::serving_lease_acquire_waits_for_fence_lock_then_refuses) | test(=store::deletion::postgres_tests::deletion_whole_tenant_stages_outlive_the_writer_statement_timeout)"
+threads-required = "num-test-threads"
+
+[[profile.postgres-ci.overrides]]
 # The large sync fixture measures the real endpoint with its production timeout.
 # Reserve the lane's workers so other fixture loads do not compete with it.
 filter = "test(=api::bridge::artifact_postgres_tests::sync_postgres_tests::scale_postgres_tests::sync_downloads_ten_thousand_tasks_with_sixty_thousand_memberships)"
