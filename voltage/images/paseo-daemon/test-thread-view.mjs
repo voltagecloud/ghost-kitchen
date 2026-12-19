@@ -137,6 +137,9 @@ test("Markdown safety: no raw HTML or script links, code stays as written", () =
   assert.ok(!safeMarkdown("[click][x]\n\n[x]: javascript:alert(1)").includes("javascript:"));
   assert.ok(!safeMarkdown("[click](<javascript:alert(1)>)").includes("javascript:"));
   assert.ok(!safeMarkdown("[click](java\tscript:alert(1))").includes("script:"));
+  assert.ok(!safeMarkdown("[x](javascript:0>0||alert(1))").includes("javascript:"));
+  assert.ok(!safeMarkdown("[x](data:text/html,<script>alert(1)</script>)").includes("data:"));
+  assert.equal(safeMarkdown("[warn]: disk full on the build node"), "[warn]: disk full on the build node");
   assert.equal(safeMarkdown("[ref]: https://example.com/ok"), "[ref]: https://example.com/ok");
 });
 

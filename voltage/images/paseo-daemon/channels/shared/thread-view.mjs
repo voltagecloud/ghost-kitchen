@@ -198,13 +198,14 @@ export function safeMarkdown(body) {
       fence = marker[1];
       return line;
     }
-    // Neutralize reference-style link definitions (`[id]: javascript:...`) whose
-    // target scheme is not http, https, mailto, or fragment.
-    const refDef = /^(\s{0,3}\[[^\]]+\]:\s*)(?:\\?<)?([^>\s]+)(>?.*)$/.exec(line);
+    // Neutralize CommonMark reference-style link definitions (`[id]: javascript:...`)
+    // whose target scheme is not http, https, mailto, or fragment, without touching
+    // ordinary prose lines such as `[warn]: disk full on the build node`.
+    const refDef = /^(\s{0,3}\[[^\]]+\]:[ \t]*)(<[^<>]*>|\S+)([ \t]*(?:"[^"]*"|'[^']*'|\([^()]*\))?[ \t]*)$/.exec(line);
     if (refDef) {
-      const target = refDef[2].replace(/[\x00-\x20]/g, "");
+      const target = refDef[2].replace(/[\x00-\x20]/g, "").replace(/^<|>$/g, "");
       if (!/^(https?:|mailto:|#)/i.test(target)) {
-        return `${refDef[1]}#`;
+        return `${refDef[1]}#${refDef[3]}`;
       }
     }
     // Split into code spans (kept) and text (escaped).
@@ -212,8 +213,8 @@ export function safeMarkdown(body) {
       if (index % 2 === 1) return part;
       return part
         .replace(/</g, "\\<")
-        .replace(/\]\(\s*(?:\\<)?([^)>]*?)(?:>)?(?=\s+["'(]|\)|$)/g, (match, url) => {
-          const clean = url.replace(/[\x00-\x20]/g, "");
+        .replace(/\]\(\s*([^)]*?)(?=\s+["'(]|\)|$)/g, (match, url) => {
+          const clean = url.replace(/[\x00-\x20]/g, "").replace(/^(?:\\?<)+/, "").replace(/>+$/, "");
           return /^(https?:|mailto:|#)/i.test(clean) ? match : "](#";
         });
     }).join("");
