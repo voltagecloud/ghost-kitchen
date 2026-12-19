@@ -614,7 +614,24 @@ with tempfile.TemporaryDirectory() as temp:
     finally:
         commondir_file.unlink(missing_ok=True)
     shutil.rmtree(evil_common)
-    print('PASS: untrusted .git/config and .git/commondir directives never execute during checkpoint packing')
+
+    # Linked Git branch worktrees (`.git` file + `commondir` + per-worktree refs/)
+    # must checkpoint cleanly without losing `refs/heads/*` or reading untrusted config.
+    wt = workspace/'linked-wt'
+    git(repo,'worktree','add','-b','feature-wt',str(wt))
+    (wt/'wt-note.txt').write_text('branch worktree change\n')
+    git(wt,'add','wt-note.txt')
+    git(wt,'commit','-m','worktree commit')
+    try:
+        saved_wt = checkpoint.pack(workspace,root/'worktree.tar.gz')
+        wt_rec = [r for r in saved_wt['repositories'] if r['path'] == 'linked-wt']
+        assert len(wt_rec) == 1, saved_wt['repositories']
+        assert wt_rec[0]['branch'] == 'feature-wt', wt_rec[0]
+        assert wt_rec[0]['head'] == git(wt,'rev-parse','HEAD'), wt_rec[0]
+    finally:
+        git(repo,'worktree','remove','--force',str(wt))
+        git(repo,'branch','-D','feature-wt')
+    print('PASS: untrusted .git/config and .git/commondir directives never execute, and linked branch worktrees checkpoint cleanly')
 '''
 
 result = subprocess.run(['docker', 'run', '--rm', '-i', '--network', 'none',

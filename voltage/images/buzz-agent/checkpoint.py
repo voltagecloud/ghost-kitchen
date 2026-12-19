@@ -121,8 +121,8 @@ def _read_git_config_value(config_path, key):
     return result.stdout.decode().strip()
 
 
-def _resolve_common_dir(real_git_dir, workspace):
-    """Safely resolve `.git/commondir` for worktrees without symlinking it into safe GIT_DIR."""
+def _resolve_common_dir(real_git_dir, workspace=None):
+    """Safely resolve `.git/commondir` for worktrees without exposing untrusted config."""
     commondir_file = real_git_dir / 'commondir'
     if commondir_file.is_symlink():
         raise ValueError('Checkpoint refused a symlinked .git/commondir')
@@ -137,8 +137,11 @@ def _resolve_common_dir(real_git_dir, workspace):
     if not raw:
         raise ValueError('Empty .git/commondir')
     target = Path(raw)
-    resolved = (target if target.is_absolute() else (real_git_dir / target)).resolve(strict=True)
-    bound = workspace.resolve(strict=True)
+    try:
+        resolved = (target if target.is_absolute() else (real_git_dir / target)).resolve(strict=True)
+    except OSError as exc:
+        raise ValueError('Invalid .git/commondir target') from exc
+    bound = (workspace or real_git_dir).resolve(strict=True)
     if not resolved.is_relative_to(bound):
         raise ValueError('Checkpoint refused an external .git commondir')
     if not resolved.is_dir():
@@ -150,7 +153,10 @@ def _safe_git_env(repo, workspace, safe_dir):
     """Build a private UID-owned GIT_DIR referencing only safe data from `repo/.git`.
 
     Untrusted workspace `.git/config`, `.git/hooks`, `.git/info/attributes`, and
-    `.git/commondir` are never parsed by Git or gitleaks running as UID 10001.
+    untrusted `.git/commondir` configs are never parsed by Git or gitleaks
+    running as UID 10001. For linked worktrees (`commondir`), a private
+    `safe_common` directory holds only safe shared entries plus our synthetic
+    config so per-worktree refs and shared `refs/heads/*` both resolve cleanly.
     """
     real_git_dir = _resolve_git_dir(repo, workspace)
     common_dir = _resolve_common_dir(real_git_dir, workspace)
@@ -168,13 +174,7 @@ def _safe_git_env(repo, workspace, safe_dir):
         src = real_git_dir / name
         if src.exists() and not src.is_symlink():
             (safe_dir / name).symlink_to(src)
-        elif common_dir is not None and name in COMMON_GIT_ENTRIES:
-            csrc = common_dir / name
-            if csrc.exists() and not csrc.is_symlink():
-                (safe_dir / name).symlink_to(csrc)
     exclude = real_git_dir / 'info' / 'exclude'
-    if (not exclude.is_file() or exclude.is_symlink()) and common_dir is not None:
-        exclude = common_dir / 'info' / 'exclude'
     if exclude.is_file() and not exclude.is_symlink():
         (safe_dir / 'info').mkdir(mode=0o700, exist_ok=True)
         (safe_dir / 'info' / 'exclude').symlink_to(exclude)
@@ -211,6 +211,21 @@ def _safe_git_env(repo, workspace, safe_dir):
             '\texternal =\n'
         )
     (safe_dir / 'config').write_text(cfg_text)
+    if common_dir is not None:
+        safe_common = safe_dir.parent / (safe_dir.name + '-common')
+        safe_common.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name in COMMON_GIT_ENTRIES:
+            csrc = common_dir / name
+            if not (csrc.exists() and not csrc.is_symlink()):
+                csrc = real_git_dir / name
+            if csrc.exists() and not csrc.is_symlink():
+                (safe_common / name).symlink_to(csrc)
+        common_exclude = common_dir / 'info' / 'exclude'
+        if common_exclude.is_file() and not common_exclude.is_symlink():
+            (safe_common / 'info').mkdir(mode=0o700, exist_ok=True)
+            (safe_common / 'info' / 'exclude').symlink_to(common_exclude)
+        (safe_common / 'config').write_text(cfg_text)
+        (safe_dir / 'commondir').write_text(str(safe_common) + '\n')
     env = {k: v for k, v in os.environ.items()
            if not k.startswith('GIT_CONFIG_') and k not in ('GIT_EXTERNAL_DIFF', 'GIT_COMMON_DIR')}
     env['GIT_DIR'] = str(safe_dir)
@@ -343,12 +358,13 @@ def repositories(workspace):
     return sorted(found)
 
 
-def public_origin(repo):
-    real_git_dir = _resolve_git_dir(repo)
+def public_origin(repo, workspace=None):
+    real_git_dir = _resolve_git_dir(repo, workspace)
     config_file = real_git_dir / 'config'
-    if not config_file.is_file() and (real_git_dir / 'commondir').is_file():
-        common_rel = (real_git_dir / 'commondir').read_text().strip()
-        config_file = (real_git_dir / common_rel).resolve(strict=True) / 'config'
+    if not config_file.is_file():
+        common_dir = _resolve_common_dir(real_git_dir, workspace)
+        if common_dir is not None:
+            config_file = common_dir / 'config'
     value = _read_git_config_value(config_file, 'remote.origin.url')
     if not value:
         raise ValueError('Checkpoint requires an HTTPS or SSH repository origin')
@@ -501,13 +517,13 @@ def has_commit(repo, *, env=None):
                           env=env, capture_output=True, timeout=60).returncode == 0
 
 
-def quarantine_origin(repo):
+def quarantine_origin(repo, workspace=None):
     """The repository's origin for a quarantine, or '' where it has none usable.
 
     A verified save refuses such a repository; a quarantine keeps its history
     in a self-contained bundle instead."""
     try:
-        return public_origin(repo)
+        return public_origin(repo, workspace=workspace)
     except ValueError:
         return ''
 
@@ -626,7 +642,7 @@ def pack(workspace, output, *, scanned=True):
         repos = repositories(workspace)
         if any(repo == workspace for repo in repos):
             raise ValueError('Use a workspace directory containing repositories')
-        origins = [public_origin(repo) if scanned else quarantine_origin(repo) for repo in repos]
+        origins = [public_origin(repo, workspace=workspace) if scanned else quarantine_origin(repo, workspace=workspace) for repo in repos]
         listings = origin_listings(origins)
         for index, (repo, origin, listing) in enumerate(zip(repos, origins, listings)):
             relative = repo.relative_to(workspace).as_posix()
