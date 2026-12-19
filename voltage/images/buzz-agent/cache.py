@@ -13,6 +13,7 @@ for _dir in ('/usr/local/bin', str(Path(__file__).resolve().parent)):
         sys.path.insert(0, _dir)
 import buzz_env
 
+CLUSTER_MBX_ENDPOINT = 'https://mbx-cache.order-up-ci.svc:8443'
 CLUSTER_SCCACHE_ENDPOINT = 'http://sccache-ro.order-up-ci.svc:8080'
 CLUSTER_DEP_PROXY_ENDPOINT = 'http://dep-proxy.order-up-ci.svc:8080'
 DEPOT_SCCACHE_ENDPOINT = 'https://cache.depot.dev'
@@ -55,27 +56,56 @@ def _resolve_cluster_endpoint(env, *, override_key, default_url, existing_key=No
 
 
 def _configure_cluster_caches(env, *, probe=_is_tcp_reachable):
-    """Wire in-cluster sccache-ro and dep-proxy ahead of Depot fallback.
+    """Wire in-cluster mbx-cache (when opted in) or sccache-ro + dep-proxy ahead of Depot.
 
-    Returns True when an in-cluster sccache endpoint is active so Depot
-    enrollment does not overwrite SCCACHE_WEBDAV_*.
+    Returns True when an in-cluster Rust compiler cache (mbx or sccache-ro) is
+    active so Depot enrollment does not overwrite Rust compiler cache variables.
     """
-    cluster_sccache = _resolve_cluster_endpoint(
-        env,
-        override_key='BUZZ_CI_SCCACHE_ENDPOINT',
-        default_url=CLUSTER_SCCACHE_ENDPOINT,
-        existing_key='SCCACHE_WEBDAV_ENDPOINT',
-        probe=probe,
-    )
-    if cluster_sccache:
-        env['SCCACHE_WEBDAV_ENDPOINT'] = cluster_sccache
-        env.setdefault('SCCACHE_WEBDAV_RW_MODE', 'READ_ONLY')
-        env.setdefault('SCCACHE_IGNORE_SERVER_IO_ERROR', '1')
-        for key in ('SCCACHE_WEBDAV_USERNAME', 'SCCACHE_WEBDAV_PASSWORD',
-                    'SCCACHE_WEBDAV_TOKEN', 'SCCACHE_GHA_ENABLED'):
-            env.pop(key, None)
-        env.setdefault('RUSTC_WRAPPER', '/usr/local/bin/sccache')
-        env.setdefault('CARGO_INCREMENTAL', '0')
+    using_rust_cluster_cache = False
+
+    mbx_endpoint = None
+    if env.get('BUZZ_CI_CACHE_DISABLE') != '1':
+        mbx_override = env.get('BUZZ_CI_MBX_ENDPOINT', '').strip()
+        if mbx_override:
+            mbx_endpoint = _validate_endpoint(mbx_override)
+        elif env.get('MBX_REMOTE_URL', '').strip():
+            mbx_endpoint = _validate_endpoint(env['MBX_REMOTE_URL'].strip())
+        elif env.get('BUZZ_MBX_ENABLE') == '1' and env.get('KUBERNETES_SERVICE_HOST') and probe(CLUSTER_MBX_ENDPOINT):
+            mbx_endpoint = CLUSTER_MBX_ENDPOINT
+
+    if mbx_endpoint:
+        env['MBX_REMOTE_URL'] = mbx_endpoint
+        env.setdefault('MBX_REMOTE_MODE', 'read-only')
+        env.setdefault('MBX_DISPLAY', 'plain')
+        env.setdefault('MBX_SAVINGS', 'off')
+        env.setdefault('MBX_LINKER', 'path:/usr/bin/mold')
+        env['BUZZ_MBX_ENABLE'] = '1'
+        # mbx disables itself when RUSTC_WRAPPER is set and handles learned
+        # incremental reuse locally without CARGO_INCREMENTAL=0.
+        env.pop('RUSTC_WRAPPER', None)
+        env.pop('CARGO_INCREMENTAL', None)
+        for key in list(env):
+            if key.startswith('SCCACHE_'):
+                env.pop(key, None)
+        using_rust_cluster_cache = True
+    else:
+        cluster_sccache = _resolve_cluster_endpoint(
+            env,
+            override_key='BUZZ_CI_SCCACHE_ENDPOINT',
+            default_url=CLUSTER_SCCACHE_ENDPOINT,
+            existing_key='SCCACHE_WEBDAV_ENDPOINT',
+            probe=probe,
+        )
+        if cluster_sccache:
+            env['SCCACHE_WEBDAV_ENDPOINT'] = cluster_sccache
+            env.setdefault('SCCACHE_WEBDAV_RW_MODE', 'READ_ONLY')
+            env.setdefault('SCCACHE_IGNORE_SERVER_IO_ERROR', '1')
+            for key in ('SCCACHE_WEBDAV_USERNAME', 'SCCACHE_WEBDAV_PASSWORD',
+                        'SCCACHE_WEBDAV_TOKEN', 'SCCACHE_GHA_ENABLED'):
+                env.pop(key, None)
+            env.setdefault('RUSTC_WRAPPER', '/usr/local/bin/sccache')
+            env.setdefault('CARGO_INCREMENTAL', '0')
+            using_rust_cluster_cache = True
 
     dep_proxy = _resolve_cluster_endpoint(
         env,
@@ -91,7 +121,7 @@ def _configure_cluster_caches(env, *, probe=_is_tcp_reachable):
         env.setdefault('npm_config_registry', f'{dep_proxy}/npm/')
         env.setdefault('PIP_INDEX_URL', f'{dep_proxy}/pypi/simple/')
 
-    return bool(cluster_sccache)
+    return using_rust_cluster_cache
 
 
 def environment(base_env=None, *, probe=_is_tcp_reachable, credential_directory=None):

@@ -25,8 +25,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Use mold when available on PATH unless caller explicitly configured a linker.
-if command -v mold >/dev/null 2>&1 && [[ "${BUZZ_DISABLE_MOLD:-0}" != "1" ]]; then
+# Use mold when available on PATH unless caller or mbx explicitly configured a linker.
+if command -v mold >/dev/null 2>&1 && [[ "${BUZZ_DISABLE_MOLD:-0}" != "1" ]] \
+   && [[ -z "${MBX_LINKER:-}" || "${MBX_LINKER:-}" == "system" ]]; then
   if [[ "${RUSTFLAGS:-}" != *fuse-ld=* ]]; then
     if command -v clang >/dev/null 2>&1 && [[ "${RUSTFLAGS:-}" != *"linker="* ]]; then
       export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C linker=clang -C link-arg=-fuse-ld=mold"

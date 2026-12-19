@@ -1,6 +1,10 @@
 #!/bin/sh
 # Hold a node-local heavy-job slot (buzz-heavy) for cargo commands that compile.
 real=/usr/local/bin/cargo
+if [ "${MBX_DISABLE:-0}" != "1" ] && [ -x /usr/local/libexec/mbx/cargo ] \
+   && { [ "${BUZZ_MBX_ENABLE:-0}" = "1" ] || [ -n "${MBX_REMOTE_URL:-}" ]; }; then
+  real=/usr/local/libexec/mbx/cargo
+fi
 sub=""
 skip_next=0
 for arg in "$@"; do

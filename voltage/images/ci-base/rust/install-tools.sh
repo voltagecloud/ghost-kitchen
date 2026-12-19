@@ -10,6 +10,7 @@ case "$arch" in
     deny_sha=0e8c2aa59128612c90d9e09c02204e912f29a5b8d9a64671b94608cbe09e064f
     nextest_sha=a098eed56f2dd88c7fdca1e554a6b99fa1ffbd2a7a1c41b865700112981f6f52
     sccache_sha=45f1447fbe231e3037bde351ef70677dd212216c8d62ae7ca409fecc4d6acc89
+    mbx_sha=882ca1c8a2ffe9000ce98048bd4f38b08299a14b84130fb02b972e1b9abae1f5
     helm_sha=fc307327959aa38ed8f9f7e66d45492bb022a66c3e5da6063958254b9767d179
     helm_unittest_sha=56ab3091e6fa52a7c92ee951def9bed957f295d9ce98483aed404e748d7b3a94
     ct_sha=467561730f25fe09d5e6cd09a3e1f6aa759871c657a57602947c716d9be2c583
@@ -22,6 +23,7 @@ case "$arch" in
     deny_sha=2b3567a60b7491c159d1cef8b7d8479d1ad2a31e29ef49462634ad4552fcc77d
     nextest_sha=2a6d9e1dd07b56b4bbe03b73778615dbff2f623e54c8dd4fa9642901e11494ee
     sccache_sha=2b3284d5da3b46a47dc4229e75bb7b88ac4aa99c8d754fb7d2f84997e5a4354a
+    mbx_sha=4bbe93b9b5692f461a262c4559d3b3a7458593b125e8f15521793983bb4849f6
     helm_sha=d3f8f15b3d9ec8c8678fbf3280c3e5902efabe5912e2f9fcf29107efbc8ead69
     helm_unittest_sha=10a7cad7aab812f26f1478d53c16cc58935870475f449d03aab5e81ee7be3ab4
     ct_sha=732d3187e8d7f9c72ab6775f4ebc374562e384e50f94fc0b2844c002e8bad5e5
@@ -58,6 +60,19 @@ install_tar_bin cargo-nextest "$nextest_sha" \
 
 install_tar_bin sccache "$sccache_sha" \
   "https://github.com/mozilla/sccache/releases/download/v0.18.0/sccache-v0.18.0-${cpu}-unknown-linux-musl.tar.gz"
+
+install_tar_bin mbx "$mbx_sha" \
+  "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-${cpu}-unknown-linux-musl.tar.gz"
+
+# Stable Cargo shim activated by order-up-verifier only when mbx backend is enabled.
+install -d -m 0755 /usr/local/libexec/mbx
+cat <<'EOF' > /usr/local/libexec/mbx/cargo
+#!/bin/sh
+export MBX_CARGO_SHIM_MODE=1
+export MBX_CARGO_SHIM_PATH=/usr/local/libexec/mbx/cargo
+exec /usr/local/bin/mbx "$@"
+EOF
+chmod 0755 /usr/local/libexec/mbx/cargo
 
 # Install helm under /opt/helm/bin and wrap /usr/local/bin/helm so HELM_PLUGINS
 # survives order-up-verifier's sanitized stage environment (env_clear + ephemeral HOME).

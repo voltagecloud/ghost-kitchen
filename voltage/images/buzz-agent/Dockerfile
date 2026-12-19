@@ -77,6 +77,7 @@ RUN case "$TARGETARCH" in \
             gitleaks_sha=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb \
             depot_sha=7a469c767bd3b7e67b3174f91af9c6315fea0ced4871948ee9d41a006fb2347e \
             sccache_sha=45f1447fbe231e3037bde351ef70677dd212216c8d62ae7ca409fecc4d6acc89 \
+            mbx_sha=882ca1c8a2ffe9000ce98048bd4f38b08299a14b84130fb02b972e1b9abae1f5 \
             ghstack_sha=957e822cfa7e435cd84a297cd96c419b58e51e3ac58be249762c24bd9e45099b \
             llvm_cov_sha=e9fc23dbbdc502ee9267544f8c6e8e162c6d7df8fb2e3f62d8289a4c0bd240ce ;; \
         arm64) via=arm64 gitleaks=arm64 sccache=aarch64 llvm_cov=aarch64 \
@@ -86,6 +87,7 @@ RUN case "$TARGETARCH" in \
             gitleaks_sha=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080 \
             depot_sha=042d846f544919e6b5bcb328387b1963af4e298bfa441a41f36bc46663202f2b \
             sccache_sha=2b3284d5da3b46a47dc4229e75bb7b88ac4aa99c8d754fb7d2f84997e5a4354a \
+            mbx_sha=4bbe93b9b5692f461a262c4559d3b3a7458593b125e8f15521793983bb4849f6 \
             ghstack_sha=803ec91eeba9b2ac38827e299a79830fe75ca7284f0c28d60e6a2704bb34ed13 \
             llvm_cov_sha=bc14a4551e633b12ec89bb15469e6099b4ddc998a5d1bcad0fd95320b148a40f ;; \
         *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
@@ -107,6 +109,12 @@ RUN case "$TARGETARCH" in \
     && curl -fsSL --retry 5 --retry-all-errors "https://github.com/mozilla/sccache/releases/download/v0.18.0/sccache-v0.18.0-$sccache-unknown-linux-musl.tar.gz" -o /tmp/sccache.tar.gz \
     && echo "$sccache_sha  /tmp/sccache.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/sccache.tar.gz -C /usr/local/bin --strip-components=1 "sccache-v0.18.0-$sccache-unknown-linux-musl/sccache" \
+    && curl -fsSL --retry 5 --retry-all-errors "https://github.com/jdx/mr-boxington/releases/download/v2.4.0/mbx-$sccache-unknown-linux-musl.tar.gz" -o /tmp/mbx.tar.gz \
+    && echo "$mbx_sha  /tmp/mbx.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/mbx.tar.gz -C /usr/local/bin mbx \
+    && install -d -m 0755 /usr/local/libexec/mbx \
+    && printf '#!/bin/sh\nexport MBX_CARGO_SHIM_MODE=1\nexport MBX_CARGO_SHIM_PATH=/usr/local/libexec/mbx/cargo\nexec /usr/local/bin/mbx "$@"\n' > /usr/local/libexec/mbx/cargo \
+    && chmod 0755 /usr/local/libexec/mbx/cargo \
     && curl -fsSL --retry 5 --retry-all-errors "https://dl.k8s.io/release/v1.35.8/bin/linux/${TARGETARCH}/kubectl" -o /usr/local/bin/kubectl \
     && echo "$kubectl_sha  /usr/local/bin/kubectl" | sha256sum -c - \
     && chmod 0755 /usr/local/bin/kubectl \
@@ -118,7 +126,7 @@ RUN case "$TARGETARCH" in \
     && curl -fsSL --retry 5 --retry-all-errors "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.8.5/cargo-llvm-cov-$llvm_cov-unknown-linux-musl.tar.gz" -o /tmp/cargo-llvm-cov.tar.gz \
     && echo "$llvm_cov_sha  /tmp/cargo-llvm-cov.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/cargo-llvm-cov.tar.gz -C /usr/local/bin cargo-llvm-cov \
-    && rm /tmp/via.tar.gz /tmp/op.zip /tmp/gitleaks.tar.gz /tmp/depot.tar.gz /tmp/sccache.tar.gz /tmp/cargo-llvm-cov.tar.gz
+    && rm /tmp/via.tar.gz /tmp/op.zip /tmp/gitleaks.tar.gz /tmp/depot.tar.gz /tmp/sccache.tar.gz /tmp/mbx.tar.gz /tmp/cargo-llvm-cov.tar.gz
 # Antigravity CLI (agy) for Gemini workers: a pinned Google release, root-owned
 # so its background updater cannot replace it.
 RUN --mount=type=bind,source=voltage/images/buzz-agent/install-agy.sh,target=/tmp/install-agy.sh \

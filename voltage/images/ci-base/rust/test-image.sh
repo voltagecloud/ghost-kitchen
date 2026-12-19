@@ -66,6 +66,8 @@ cargo clippy --version
 cargo-nextest --version
 cargo-deny --version
 sccache --version
+mbx --version
+test -x /usr/local/libexec/mbx/cargo
 mold --version
 clang --version
 node --version

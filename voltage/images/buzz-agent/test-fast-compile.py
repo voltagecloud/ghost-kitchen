@@ -123,6 +123,37 @@ class ClusterCacheTests(unittest.TestCase):
                     credential_directory=self.cred_dir,
                 )
 
+    def test_in_cluster_mbx_disables_sccache_and_keeps_learned_incremental(self):
+        self.enroll_depot()
+        probed = []
+
+        def fake_probe(url):
+            probed.append(url)
+            return True
+
+        env = cache_mod.environment(
+            base_env={
+                'KUBERNETES_SERVICE_HOST': '10.96.0.1',
+                'BUZZ_MBX_ENABLE': '1',
+                'RUSTC_WRAPPER': '/usr/local/bin/sccache',
+                'CARGO_INCREMENTAL': '0',
+                'SCCACHE_WEBDAV_ENDPOINT': 'http://sccache-ro.order-up-ci.svc:8080',
+            },
+            probe=fake_probe,
+            credential_directory=self.cred_dir,
+        )
+        self.assertEqual(env['MBX_REMOTE_URL'], 'https://mbx-cache.order-up-ci.svc:8443')
+        self.assertEqual(env['MBX_REMOTE_MODE'], 'read-only')
+        self.assertEqual(env['MBX_LINKER'], 'path:/usr/bin/mold')
+        self.assertEqual(env['BUZZ_MBX_ENABLE'], '1')
+        self.assertNotIn('RUSTC_WRAPPER', env)
+        self.assertNotIn('CARGO_INCREMENTAL', env)
+        self.assertNotIn('SCCACHE_WEBDAV_ENDPOINT', env)
+        # Depot still configures Turbo & Go caches, but does NOT overwrite Rust cache.
+        self.assertEqual(env['DEPOT_TOKEN'], 'synthetic-depot-token')
+        self.assertIn('https://mbx-cache.order-up-ci.svc:8443', probed)
+        self.assertIn('http://dep-proxy.order-up-ci.svc:8080', probed)
+
     def test_disable_flag_skips_cluster_caches(self):
         self.enroll_depot()
         env = cache_mod.environment(
@@ -293,8 +324,10 @@ class DockerfileContractTests(unittest.TestCase):
         self.assertIn('rustfmt clippy', ci_rust_instructions)
         self.assertIn('HELM_PLUGINS=/opt/helm/plugins', ci_rust_instructions)
         self.assertIn('order-up-source.env', ci_rust_instructions)
-        for tool in ('cargo-deny', 'cargo-nextest', 'sccache', 'helm', 'helm-unittest', 'ct', 'hadolint', 'pgschema'):
+        for tool in ('cargo-deny', 'cargo-nextest', 'sccache', 'mbx', 'helm', 'helm-unittest', 'ct', 'hadolint', 'pgschema'):
             self.assertIn(tool, ci_rust_tools)
+        self.assertIn('ORDER_UP_VERIFIER_MBX_SHIM_DIR=/usr/local/libexec/mbx', ci_rust_instructions)
+        self.assertIn('/usr/local/libexec/mbx/cargo', buzz_agent_df)
         for pkg in ('postgresql-client', 'redis-tools', 'just', 'python3', 'ruby', 'mold'):
             self.assertIn(pkg, ci_rust_instructions)
 
