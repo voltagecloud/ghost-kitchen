@@ -35,6 +35,9 @@ use sha2::{Digest, Sha256};
 use crate::wire::{ErrorCode, ProviderError};
 use crate::{config::ProviderConfig, intent::Fingerprint, naming, pod};
 
+#[path = "sandbox_start.rs"]
+mod startup;
+
 #[path = "sandbox_recovery.rs"]
 mod recovery_journal;
 
@@ -1124,13 +1127,13 @@ async fn bind(
                     "Sandbox lost its original Pod; explicit recovery is required",
                 ));
             }
-            if expired {
-                // The controller records why it could not create the Pod.
-                let current = session.sandboxes.get_opt(name).await.ok().flatten();
-                return Err(pod_not_created(current.as_ref().unwrap_or(&sandbox)).into());
+            if !expired && startup::wait_for_creation(&session.pods, name, deadline).await? {
+                // Re-read before binding so the usual ownership and journal checks apply.
+                continue;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
+            // The controller records why it could not create the Pod.
+            let current = session.sandboxes.get_opt(name).await.ok().flatten();
+            return Err(pod_not_created(current.as_ref().unwrap_or(&sandbox)).into());
         };
         if !owned_pod(&child, &sandbox) {
             return Err(ProviderError::refused(
@@ -1221,7 +1224,7 @@ async fn bind(
                     })?;
                 Journal::check_ingest_secret(&ingest_secret, identity, sandbox_uid, token)?;
             }
-            return wait_for_start(&session.pods, &sandbox, name, uid)
+            return startup::wait_for_start(&session.pods, &sandbox, name, uid)
                 .await
                 .map(|name| DeployedSandbox {
                     name,
@@ -1425,58 +1428,6 @@ fn check_secret(
         return Err(config_differs());
     }
     Ok(())
-}
-
-async fn wait_for_start(
-    pods: &Api<Pod>,
-    sandbox: &DynamicObject,
-    name: &str,
-    uid: &str,
-) -> Result<String, ProviderError> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(DEPLOY_DEADLINE_SECS);
-    loop {
-        let child = pods
-            .get_opt(name)
-            .await
-            .map_err(|e| format!("observe Sandbox startup: {e}"))?
-            .ok_or_else(|| {
-                ProviderError::refused(
-                    ErrorCode::PodLost,
-                    "Sandbox lost its Pod during startup; explicit recovery is required",
-                )
-            })?;
-        if child.metadata.uid.as_deref() != Some(uid)
-            || !owned_pod(&child, sandbox)
-            || child.metadata.deletion_timestamp.is_some()
-        {
-            return Err(ProviderError::refused(
-                ErrorCode::PodReplaced,
-                "Sandbox Pod changed during startup; explicit recovery is required",
-            ));
-        }
-        let state = child
-            .status
-            .as_ref()
-            .and_then(|s| s.container_statuses.as_ref())
-            .and_then(|containers| containers.iter().find(|c| c.name == "agent"))
-            .and_then(|c| c.state.as_ref());
-        if state.is_some_and(|s| s.terminated.is_some()) {
-            return Err(ProviderError::refused(
-                ErrorCode::PodEnded,
-                "Sandbox process ended during startup; inspect its retained logs",
-            ));
-        }
-        if state.is_some_and(|s| s.running.is_some()) {
-            return Ok(name.into());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(
-                "Sandbox startup timed out; inspect scheduling and image status before retrying"
-                    .into(),
-            );
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
 }
 
 /// What `stop` left behind; the `state` of its response.

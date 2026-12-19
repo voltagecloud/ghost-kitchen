@@ -1302,6 +1302,7 @@ version = "0.1.0"
 dependencies = [
  "buzz-sdk",
  "chrono",
+ "futures-util",
  "hex",
  "http 1.4.2",
  "http-body-util",
