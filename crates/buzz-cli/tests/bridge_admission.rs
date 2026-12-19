@@ -10,11 +10,25 @@ use std::{
 #[test]
 fn worker_and_thread_share_the_last_slot_across_processes_and_restarts() {
     let home = tempfile::tempdir().unwrap();
+    // Default capacity is high (uncapped for practical workloads) without creating slot files eagerly.
+    let default_report = Command::new(env!("CARGO_BIN_EXE_buzz"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("TOKIO_WORKER_THREADS", "1")
+        .arg("bridge-capacity")
+        .output()
+        .unwrap();
+    assert!(default_report.status.success());
+    let default_cap: serde_json::Value = serde_json::from_slice(&default_report.stdout).unwrap();
+    assert!(default_cap["limit"].as_u64().unwrap() >= 10_000);
+    assert_eq!(default_cap["free"], default_cap["limit"]);
+
     let command = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_buzz"));
         cmd.env_clear()
             .env("HOME", home.path())
             .env("TOKIO_WORKER_THREADS", "1")
+            .env("BUZZ_MAX_BRIDGES", "40")
             .env("BUZZ_RELAY_URL", "wss://127.0.0.1:9")
             .env("BUZZ_PRIVATE_KEY", "01".repeat(32));
         cmd
@@ -55,6 +69,8 @@ fn worker_and_thread_share_the_last_slot_across_processes_and_restarts() {
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
+                .create(true)
+                .truncate(false)
                 .open(
                     home.path()
                         .join(".buzz-bridge-slots")

@@ -60,7 +60,7 @@ pub struct ManagerConfig {
     paseo_relay_endpoint: String,
     /// Work account routing switch. Off unless
     /// the configuration enables it (`docs/work-account-routing.md`).
-    routing: crate::routing::Policy,
+    pub(crate) routing: crate::routing::Policy,
     /// Where deny-only profiles are written. Unset only in tests.
     deny_only_store: crate::routing::ProfileStore,
 }
@@ -2134,6 +2134,15 @@ impl Manager {
         agent: PublicKey,
     ) -> Option<&crate::private_workers::PrivateWorker> {
         self.config.private_workers.get(&agent.to_hex())
+    }
+
+    /// Refresh the hosted Paseo daemon's work accounts Secret after a store
+    /// change. No-op (`Ok(())`) when hosted Paseo daemons are disabled.
+    pub(crate) async fn notify_work_accounts_changed(
+        &self,
+        developer: &Developer,
+    ) -> Result<(), serde_json::Value> {
+        self.enrollment.work_accounts_changed(developer).await
     }
 
     /// Deliver every configured developer's hosted work accounts to their

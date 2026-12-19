@@ -83,6 +83,7 @@ const MANAGED_FIELDS: &[&str] = &[
     "identity_policy",
     "sandbox",
     "claude_account",
+    "claude_account_volume",
     "gemini_account",
     "codex_account",
 ];
@@ -127,6 +128,8 @@ impl Target {
             crate::GEMINI_LAUNCH_LOGIN,
             crate::CODEX_LAUNCH_TOKEN,
             crate::CODEX_RUNNER,
+            crate::CLAUDE_LAUNCH_TOKEN,
+            crate::CLAUDE_RUNNER,
         ] {
             if let Some(launch) = &mut request.agent.launch {
                 launch.env.remove(name);
@@ -183,6 +186,7 @@ impl Target {
         }
         // Only the manager's routing selects an enrolled account volume.
         config.remove("claude_account");
+        config.remove("claude_account_volume");
         config.remove("gemini_account");
         config.remove("codex_account");
         config.extend(defaults.clone());

@@ -24,7 +24,9 @@ import subprocess
 import sys
 import time
 
-DEFAULT_GATE = 'agent-gate.buzz-agent-gate.svc.cluster.local:7070'
+# Disabled by default so container memory/cgroup limits bound builds instead of
+# a node-local FIFO TCP lock. Set BUZZ_HEAVY_GATE=host:port to opt in.
+DEFAULT_GATE = 'off'
 HELD = 'BUZZ_HEAVY_HELD'
 EVENT_SOCKET = 'BUZZ_JOB_EVENT_SOCKET'
 REPORT_DIRECTORY = '/run/buzz-tools-observations'

@@ -387,6 +387,7 @@ class Jobs(unittest.TestCase):
                 self.storage.reserve(JOB, 'cancel', buzz_job.emit(JOB, 'cancel_requested'))
                 return contextlib.nullcontext()
 
+            env['BUZZ_HEAVY_GATE'] = '127.0.0.1:7070'
             with patch.object(job, 'verify'), patch.object(buzz_job.heavy, 'acquire', grant_after_cancel):
                 with patch.object(worker, 'run_runtime') as run:
                     self.assertEqual(job.run(env, worker.git, run)['state'], 'canceled')
@@ -407,6 +408,8 @@ class Jobs(unittest.TestCase):
                 ))
                 if state == 'unavailable':
                     env['BUZZ_HEAVY_GATE'] = 'off'
+                else:
+                    env['BUZZ_HEAVY_GATE'] = '127.0.0.1:7070'
                 env['BUZZ_JOB_EVENT_SOCKET'] = '/fixture/events.sock'
                 with patch.object(job, 'verify'), patch.object(buzz_job.heavy, 'acquire', side_effect=TimeoutError), \
                         patch.object(buzz_job.heavy, 'enqueue') as enqueue:
@@ -423,7 +426,7 @@ class Jobs(unittest.TestCase):
                                                outcome='errored', duration_ms=0)])
 
     def run_fake(self, mode, command, stale_log=False, runner=worker.run_runtime, checkout=None,
-                 event_socket=None):
+                 event_socket=None, gate=None):
         """Run Job.run and worker.run_runtime with a fake Bubblewrap binary."""
         self.storage.records.clear()
         directory = Path(tempfile.mkdtemp())
@@ -436,6 +439,8 @@ class Jobs(unittest.TestCase):
         env = {item['name']: item['value'] for item in claim['spec']['env']}
         if event_socket:
             env['BUZZ_JOB_EVENT_SOCKET'] = event_socket
+        if gate is not None:
+            env['BUZZ_HEAVY_GATE'] = gate
         job = buzz_job.Job(env, directory / 'work')
         job.path.mkdir(parents=True)
         if checkout:
@@ -455,6 +460,11 @@ class Jobs(unittest.TestCase):
         self.assertEqual(self.storage.read(JOB, 'outcome'), outcome)
         return outcome, job.path.parent / 'job.log'
 
+    def test_worker_runs_ungated_by_default_without_acquiring_heavy_slot(self):
+        with patch.object(buzz_job.heavy, 'acquire', side_effect=AssertionError('should not acquire heavy gate')):
+            outcome, _ = self.run_fake('run', ['sh', '-c', 'exit 0'])
+        self.assertEqual((outcome['state'], outcome['exit_code']), ('passed', 0))
+
     def test_worker_events_exclude_job_details_and_skip_replay(self):
         def runner(command, path, timeout, **options):
             self.assertNotIn('BUZZ_JOB_EVENT_SOCKET', options['env'])
@@ -463,7 +473,7 @@ class Jobs(unittest.TestCase):
         path = '/fixture/events.sock'
         with patch.object(buzz_job.heavy, 'enqueue') as enqueue:
             outcome, _ = self.run_fake('run', ['sh', '-c', 'echo private-output; exit 7', 'private-arg'],
-                                       runner=runner, event_socket=path)
+                                       runner=runner, event_socket=path, gate='127.0.0.1:7070')
         self.assertEqual((outcome['state'], outcome['exit_code']), ('failed', 7))
         self.assertEqual([call.args[0] for call in enqueue.call_args_list], [path] * 3)
         admission, result, split = [call.args[1] for call in enqueue.call_args_list]

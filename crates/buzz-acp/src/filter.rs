@@ -164,13 +164,19 @@ const MAX_EXPR_LEN: usize = 4096;
 /// Maximum wall-clock time allowed for a single evalexpr evaluation.
 const EVAL_TIMEOUT: Duration = Duration::from_millis(100);
 
-/// Maximum concurrent blocking filter evaluations.
+/// Scale concurrent blocking filter evaluations from available CPU parallelism
+/// (minimum 16) rather than a small hardcoded cap.
 ///
 /// The semaphore permit is moved into each `spawn_blocking` closure so it is
 /// held until the blocking thread finishes — not just until the caller's timeout
 /// fires. This truly bounds the number of live blocking evals even under repeated
 /// slow expressions.
-const MAX_CONCURRENT_FILTER_EVALS: usize = 4;
+fn max_concurrent_filter_evals() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .max(16)
+}
 
 /// Semaphore that bounds concurrent `spawn_blocking` filter evaluations.
 ///
@@ -180,7 +186,9 @@ const MAX_CONCURRENT_FILTER_EVALS: usize = 4;
 /// not just until the caller's timeout fires — so the semaphore truly bounds
 /// the number of live blocking threads.
 static FILTER_EVAL_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FILTER_EVALS)));
+    std::sync::LazyLock::new(|| {
+        Arc::new(tokio::sync::Semaphore::new(max_concurrent_filter_evals()))
+    });
 
 /// Evaluate a boolean filter expression against a `FilterContext`.
 ///

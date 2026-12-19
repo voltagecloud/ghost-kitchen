@@ -101,6 +101,10 @@ impl Drop for AccountToken {
 }
 
 impl AccountToken {
+    pub(crate) fn new(value: String) -> Self {
+        Self(value)
+    }
+
     pub(crate) fn value(&self) -> &str {
         &self.0
     }
@@ -152,6 +156,15 @@ impl Stored {
             }
             _ => None,
         }
+    }
+
+    /// The shared subscription setup token (`sk-ant-oat01-...`) for a ready
+    /// Claude account. Unlimited concurrent pods share this token via their
+    /// launch Secret without a 1-pod EBS PVC or `runner_busy` lock.
+    pub(crate) fn claude_token(&self) -> Option<&AccountToken> {
+        (self.provider == crate::routing::CLAUDE && self.status == Status::Ready)
+            .then_some(self.token.as_ref())
+            .flatten()
     }
 
     fn view(&self) -> Account {
@@ -722,6 +735,15 @@ impl Request {
                                 .is_none_or(|token| token.allowed(&a.provider))
                     })
                     .ok_or_else(|| failed("invalid_work_accounts"))?;
+                // A Claude subscription setup token (`sk-ant-oat01-...`) never
+                // refreshes and needs no interactive `claude-signin` Pod or EBS
+                // PVC, so storing one makes a pending Claude account Ready.
+                if entry.provider == crate::routing::CLAUDE
+                    && token.is_some()
+                    && entry.status == Status::Pending
+                {
+                    entry.status = Status::Ready;
+                }
                 entry.token = token;
                 edit(&revision, accounts, pool).await?
             }

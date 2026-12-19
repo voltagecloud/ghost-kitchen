@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import contextlib
 import datetime
 import hashlib
 import json
@@ -578,10 +579,11 @@ class Job:
             address = env.get('BUZZ_HEAVY_GATE', heavy.DEFAULT_GATE)
             if address in ('', 'off'):
                 events.bypass = 'off'
-                raise JobError('build worker gate is unavailable')
-            slot = events.acquire(address, deadline=time.monotonic() + self.remaining())
-            if slot is None:
-                raise JobError('build worker could not reserve a gate slot')
+                slot = contextlib.nullcontext()
+            else:
+                slot = events.acquire(address, deadline=time.monotonic() + self.remaining())
+                if slot is None:
+                    raise JobError('build worker could not reserve a gate slot')
             with slot:
                 if record(self.id, 'cancel') is not None:
                     return self.outcome('canceled', 'The job was canceled before execution.')

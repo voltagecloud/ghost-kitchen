@@ -39,12 +39,19 @@ mod isolated;
 
 const FRAME_LIMIT: u64 = 512;
 const ACK_WINDOW: Duration = Duration::from_secs(10);
-const MAX_CONCURRENT_ACCEPTS: usize = 16;
 const MIN_DELIVERY_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_DELIVERY_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_INGEST_URL_BYTES: usize = 2048;
 const MAX_INGEST_TOKEN_BYTES: u64 = 4096;
 const MAX_HTTP_REPLY_BYTES: usize = 64 * 1024;
+
+fn max_concurrent_accepts() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .saturating_mul(4)
+        .max(64)
+}
 
 pub(super) struct JobEventsHandle {
     producer: Arc<Producer>,
@@ -639,7 +646,7 @@ impl Producer {
     }
 
     async fn listen_from(self: Arc<Self>, listener: UnixListener, tools_uid: Option<u32>) {
-        let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_ACCEPTS));
+        let limit = Arc::new(Semaphore::new(max_concurrent_accepts()));
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {

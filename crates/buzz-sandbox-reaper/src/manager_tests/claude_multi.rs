@@ -1246,3 +1246,57 @@ async fn a_claude_revoke_preserves_a_same_name_replacement_without_the_account()
     );
     assert_eq!(state.pods[&name], "pod-uid-replacement");
 }
+
+#[tokio::test]
+async fn setup_token_claude_account_runs_multiple_concurrent_threads_without_pvc_or_busy() {
+    const SETUP_TOKEN: &str = "sk-ant-oat01-concurrentMultiPodToken_42";
+    let f = fixture(json!([{"provider": "claude", "account": claude_id()}])).await;
+    let listed = accounts(&f, json!({"action": "list"})).await;
+    let saved = accounts(
+        &f,
+        json!({
+            "action": "set_token",
+            "revision": listed["revision"],
+            "account": claude_id(),
+            "token": SETUP_TOKEN
+        }),
+    )
+    .await;
+    assert_eq!(saved["ok"], true, "{saved}");
+
+    let first = mention(&owner());
+    let second = mention(&owner());
+    let third = mention(&owner());
+    for root in [&first, &second, &third] {
+        let reply = f.mention(root, None).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+    assert_eq!(f.state.lock().unwrap().sandboxes.len(), 3);
+    let by_thread = f.accounts_by_thread();
+    for root in [&first, &second, &third] {
+        assert_eq!(by_thread[&root.id.to_hex()], CLAUDE_KEY);
+    }
+    let sandboxes: Vec<_> = f
+        .state
+        .lock()
+        .unwrap()
+        .sandboxes
+        .values()
+        .cloned()
+        .collect();
+    for sandbox in &sandboxes {
+        let pod = &sandbox["spec"]["podTemplate"];
+        assert!(
+            !pod["spec"]["volumes"]
+                .to_string()
+                .contains("claude-account"),
+            "token-shared Claude pod must not mount an EBS PVC"
+        );
+        let env = f.launch_env(sandbox);
+        assert_eq!(env[buzz_backend_kubernetes::CLAUDE_RUNNER], "1");
+        assert_eq!(
+            env[buzz_backend_kubernetes::CLAUDE_LAUNCH_TOKEN],
+            SETUP_TOKEN
+        );
+    }
+}

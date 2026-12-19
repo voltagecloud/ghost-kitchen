@@ -19,10 +19,10 @@ const DATA: &str = "admissions.json";
 /// compare-and-swap write still commits them with the budget while a
 /// manager that only knows `admissions.json` keeps reading its budgets.
 const DELIVERIES: &str = "deliveries.json";
-const MAX_TASKS: usize = 512;
+const MAX_TASKS: usize = 4096;
 /// Pending or delivered attributions kept per journal. Each is bounded by
 /// its budget's lifetime, like the budgets themselves.
-const MAX_DELIVERIES: usize = 1024;
+const MAX_DELIVERIES: usize = 8192;
 /// Schema of `admissions.json`, unchanged from the first release so that a
 /// rollback to that manager keeps every budget. Rolling back drops the
 /// pending deliveries (the older manager ignores and then rewrites the

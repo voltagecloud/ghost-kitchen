@@ -1091,6 +1091,7 @@ async fn codex_admission_rechecks_the_worker_credential_after_sandbox_creation()
         route: route('a', CODEX),
         login: None,
         codex: Some(serde_json::from_value(json!("at-fixture")).unwrap()),
+        claude_token: None,
     };
     admission.admit(&client, NS).await.unwrap();
     let mut store = Store::load(client.clone(), NS, admission.owner)

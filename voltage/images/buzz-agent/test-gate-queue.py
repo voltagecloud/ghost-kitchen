@@ -144,6 +144,15 @@ class GateQueue(unittest.IsolatedAsyncioTestCase):
                                       duration_ms=duration))
         self.assertEqual(split, dict(kind='work_split', observed_ms=0, managed_ms=duration, idle_ms=0))
 
+    async def test_default_gate_is_off_and_executes_without_tcp(self):
+        self.assertEqual(heavy.DEFAULT_GATE, 'off')
+        env = {k: v for k, v in os.environ.items() if k not in ('BUZZ_HEAVY_GATE', 'BUZZ_HEAVY_HELD', 'BUZZ_JOB_EVENT_SOCKET')}
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, heavy.__file__, '--', 'sh', '-c', 'exit 0',
+            env=env, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        _, stderr = await asyncio.wait_for(process.communicate(), 5)
+        self.assertEqual((process.returncode, stderr), (0, b''))
+
     async def test_gate_off_and_unavailable_only_observe_work(self):
         await self.capture()
         for address, warning in [('off', b'gate off'), ('invalid', b'gate unavailable')]:
