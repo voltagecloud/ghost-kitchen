@@ -222,6 +222,25 @@ pub fn classify_remove_other(members: &[MemberRecord], actor: &[u8]) -> RemoveOt
     }
 }
 
+/// Classify `actor`'s authority to remove `target` (NIP-29 kind:9001):
+/// an active `owner` may only be removed by another `owner` (never by an `admin`).
+pub fn classify_remove_target(
+    members: &[MemberRecord],
+    actor: &[u8],
+    target: &[u8],
+) -> RemoveOtherDecision {
+    let target_is_owner = members
+        .iter()
+        .any(|m| m.pubkey == target && m.role == "owner");
+    if target_is_owner {
+        return match members.iter().find(|m| m.pubkey == actor) {
+            Some(m) if m.role == "owner" => RemoveOtherDecision::Allow,
+            _ => RemoveOtherDecision::Deny,
+        };
+    }
+    classify_remove_other(members, actor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,8 +507,7 @@ mod tests {
                 Some(Member),
                 Err(E::LastOwnerDemotion),
             ),
-            // Another owner demoting the sole owner is impossible (they'd be an
-            // owner too), but an admin demoting the sole owner is not.
+            // An admin cannot demote an owner (sole or co-owner) — denied by role-change rule.
             (
                 "open",
                 &[(1, "owner"), (2, "admin")],
@@ -497,7 +515,26 @@ mod tests {
                 Some(Admin),
                 1,
                 Some(Member),
-                Err(E::LastOwnerDemotion),
+                Err(E::RoleChangeDenied),
+            ),
+            // An admin cannot self-promote to owner or promote another member to owner.
+            (
+                "open",
+                &[(1, "owner"), (2, "admin")],
+                2,
+                Some(Admin),
+                2,
+                Some(Owner),
+                Err(E::RoleChangeDenied),
+            ),
+            (
+                "open",
+                &[(1, "owner"), (2, "admin")],
+                2,
+                Some(Admin),
+                3,
+                Some(Owner),
+                Err(E::ElevatedRoleGrantDenied),
             ),
             // With a co-owner present the demotion is allowed.
             (

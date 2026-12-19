@@ -690,7 +690,8 @@ pub async fn validate_admin_event(
                 channel_authz::decide_self_departure(&members, &actor_bytes)?;
                 Ok(())
             } else {
-                match channel_authz::classify_remove_other(&members, &actor_bytes) {
+                match channel_authz::classify_remove_target(&members, &actor_bytes, &target_pubkey)
+                {
                     RemoveOtherDecision::Allow => Ok(()),
                     RemoveOtherDecision::CheckAgentOwner => {
                         if state
@@ -3702,7 +3703,9 @@ fn extract_h_tag_channel(event: &Event) -> Option<Uuid> {
         if tag.kind().to_string() == "h" {
             if let Some(val) = tag.content() {
                 if let Ok(id) = val.parse::<Uuid>() {
-                    return Some(id);
+                    if val == id.to_string() {
+                        return Some(id);
+                    }
                 }
             }
         }

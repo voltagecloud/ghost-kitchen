@@ -25,7 +25,7 @@
 //! - **Freshness** — `created_at` must be within ±120 s of relay wall-clock.
 //! - **Deduplication** — duplicate event IDs are rejected; dedup entries expire after 300 s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,10 +77,12 @@ const MAX_EVENTS_PER_CONN: u32 = 8;
 /// Per-#p delivery budget: enough for one full pairing from each direction.
 const MAX_DELIVERED_PER_P: u32 = 2 * MAX_EVENTS_PER_CONN;
 
-/// Dedup vec rejects new events when still at capacity after TTL eviction (fail closed).
-const DEDUP_CAP: usize = 1024;
+/// Bounded FIFO dedup cache capacity — evicts oldest entries at capacity rather
+/// than failing closed globally.
+const DEDUP_CAP: usize = 65_536;
 
-/// Delivered map rejects new #p keys when still at capacity after TTL eviction (fail closed).
+/// Delivered map capacity — evicts oldest entry at capacity rather than failing
+/// closed globally.
 const DELIVERED_MAP_CAP: usize = 4096;
 
 /// TTL for entries in `seen_ids` and `delivered`. Entries older than this are
@@ -103,13 +105,20 @@ struct Sub {
     writer_tx: mpsc::Sender<OutMsg>,
 }
 
+type DedupState = (
+    HashMap<[u8; 32], tokio::time::Instant>,
+    VecDeque<([u8; 32], tokio::time::Instant)>,
+);
+
 pub struct Relay {
     subs: Mutex<Vec<Sub>>,
     conn_count: AtomicU32,
     next_conn_id: AtomicU64,
-    /// Global dedup vec — entries expire after ENTRY_TTL; rejects at DEDUP_CAP after eviction.
-    seen_ids: Mutex<Vec<([u8; 32], tokio::time::Instant)>>,
-    /// Per-#p delivery counter — entries expire after ENTRY_TTL; rejects at DELIVERED_MAP_CAP after eviction.
+    /// Bounded O(1) FIFO dedup cache — entries expire after ENTRY_TTL and evict
+    /// oldest entries at capacity rather than failing closed globally.
+    seen_ids: Mutex<DedupState>,
+    /// Per-#p delivery counter — entries expire after ENTRY_TTL and evict the
+    /// oldest entry at DELIVERED_MAP_CAP so rotating #p keys cannot globally DoS.
     delivered: Mutex<HashMap<[u8; 32], (u32, tokio::time::Instant)>>,
 }
 
@@ -125,35 +134,51 @@ impl Relay {
             subs: Mutex::new(Vec::new()),
             conn_count: AtomicU32::new(0),
             next_conn_id: AtomicU64::new(0),
-            seen_ids: Mutex::new(Vec::new()),
+            seen_ids: Mutex::new((HashMap::new(), VecDeque::new())),
             delivered: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Atomically check-and-reserve an event ID. Evicts expired entries first.
+    /// Atomically check-and-reserve an event ID. Evicts expired entries first,
+    /// and evicts the oldest entry when at capacity so an unauthenticated flood
+    /// cannot globally lock out unrelated pairing sessions.
     /// Returns `Ok(true)` if duplicate (already seen), `Ok(false)` if new
-    /// (reserved — caller MUST call `unreserve_id` if delivery fails),
-    /// `Err(())` if at capacity after eviction (fail closed).
+    /// (reserved — caller MUST call `unreserve_id` if delivery fails).
     fn reserve_id(&self, id: &[u8; 32]) -> Result<bool, ()> {
-        let mut vec = self.seen_ids.lock();
-        vec.retain(|(_, ts)| ts.elapsed() < ENTRY_TTL);
-        if vec.iter().any(|(eid, _)| eid == id) {
+        let mut guard = self.seen_ids.lock();
+        let (map, queue) = &mut *guard;
+        while let Some((oldest_id, ts)) = queue.front().copied() {
+            if ts.elapsed() >= ENTRY_TTL {
+                queue.pop_front();
+                if map.get(&oldest_id) == Some(&ts) {
+                    map.remove(&oldest_id);
+                }
+            } else {
+                break;
+            }
+        }
+        if map.contains_key(id) {
             return Ok(true); // duplicate
         }
-        if vec.len() >= DEDUP_CAP {
-            return Err(()); // at capacity after eviction — fail closed
+        while queue.len() >= DEDUP_CAP {
+            if let Some((oldest_id, ts)) = queue.pop_front() {
+                if map.get(&oldest_id) == Some(&ts) {
+                    map.remove(&oldest_id);
+                }
+            }
         }
         // Optimistically reserve the slot.
-        vec.push((*id, tokio::time::Instant::now()));
+        let now = tokio::time::Instant::now();
+        map.insert(*id, now);
+        queue.push_back((*id, now));
         Ok(false)
     }
 
-    /// Remove a previously reserved ID (called when delivery fails).
+    /// Remove a previously reserved ID in O(1) (called when delivery fails).
+    /// Any remaining timestamped entry in `queue` is lazily ignored on eviction.
     fn unreserve_id(&self, id: &[u8; 32]) {
-        let mut vec = self.seen_ids.lock();
-        if let Some(pos) = vec.iter().position(|(eid, _)| eid == id) {
-            vec.swap_remove(pos);
-        }
+        let mut guard = self.seen_ids.lock();
+        guard.0.remove(id);
     }
 
     /// Atomically check for exactly one subscriber and deliver.
@@ -183,9 +208,16 @@ impl Relay {
         if count >= MAX_DELIVERED_PER_P {
             return Err("recipient session budget exhausted");
         }
-        // Fail closed if still at capacity after eviction and key is new.
+        // Evict the oldest entry if still at capacity so rotating #p keys
+        // cannot lock out unrelated recipients globally.
         if delivered.len() >= DELIVERED_MAP_CAP && !delivered.contains_key(p_value) {
-            return Err("relay at capacity");
+            if let Some(oldest_key) = delivered
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| *k)
+            {
+                delivered.remove(&oldest_key);
+            }
         }
 
         // Build the EVENT message.
@@ -1023,5 +1055,28 @@ pub async fn run_server(listener: TcpListener, relay: Arc<Relay>) {
                 eprintln!("http error: {e}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reserve_id_evicts_oldest_instead_of_global_dos() {
+        let relay = Relay::new();
+        for i in 0..(DEDUP_CAP + 50) {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            assert_eq!(
+                relay.reserve_id(&id),
+                Ok(false),
+                "new id {i} must succeed via FIFO eviction instead of failing closed globally"
+            );
+        }
+        // Most recent id is still deduplicated.
+        let mut latest = [0u8; 32];
+        latest[..8].copy_from_slice(&((DEDUP_CAP + 49) as u64).to_be_bytes());
+        assert_eq!(relay.reserve_id(&latest), Ok(true));
     }
 }

@@ -11,6 +11,26 @@ const MAX_SUB_ID_LENGTH: usize = 256;
 /// NIP-11 advertised limit: REQ messages with more filters than this are rejected.
 const MAX_FILTERS_PER_REQ: usize = 10;
 
+/// Maximum number of entries in a single filter's `kinds` array to bound
+/// subscription index fan-out (`channel_kind_index` / `global_kind_index`).
+const MAX_KINDS_PER_FILTER: usize = 64;
+
+/// Reject filters whose raw JSON `kinds` array exceeds [`MAX_KINDS_PER_FILTER`]
+/// before deserialization or subscription registration.
+fn enforce_filter_kinds_bound(filters: &[serde_json::Value]) -> Result<()> {
+    for filter in filters {
+        if let Some(kinds) = filter.get("kinds").and_then(Value::as_array) {
+            if kinds.len() > MAX_KINDS_PER_FILTER {
+                return Err(RelayError::InvalidMessage(format!(
+                    "filter contains {} kinds, maximum is {MAX_KINDS_PER_FILTER}",
+                    kinds.len()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A message sent by a NIP-01 client to the relay.
 #[derive(Debug, Clone)]
 pub enum ClientMessage {
@@ -160,6 +180,7 @@ impl ClientMessage {
                         filter_values.len()
                     )));
                 }
+                enforce_filter_kinds_bound(filter_values)?;
                 let filters: Vec<Filter> = filter_values
                     .iter()
                     .map(|v| {
@@ -244,6 +265,7 @@ impl ClientMessage {
                         filter_values.len()
                     )));
                 }
+                enforce_filter_kinds_bound(filter_values)?;
                 let filters: Vec<Filter> = filter_values
                     .iter()
                     .map(|v| {
@@ -687,5 +709,24 @@ mod tests {
             let _ = name;
             check();
         }
+    }
+
+    #[test]
+    fn req_and_count_reject_oversized_kinds_arrays() {
+        let too_many: Vec<u16> = (0..=(MAX_KINDS_PER_FILTER as u16)).collect();
+        let req_msg = serde_json::json!(["REQ", "sub1", {"kinds": too_many}]).to_string();
+        assert!(
+            ClientMessage::parse(&req_msg).is_err(),
+            "REQ with >{MAX_KINDS_PER_FILTER} kinds must be rejected"
+        );
+        let count_msg = serde_json::json!(["COUNT", "c1", {"kinds": too_many}]).to_string();
+        assert!(
+            ClientMessage::parse(&count_msg).is_err(),
+            "COUNT with >{MAX_KINDS_PER_FILTER} kinds must be rejected"
+        );
+
+        let allowed: Vec<u16> = (0..(MAX_KINDS_PER_FILTER as u16)).collect();
+        let ok_req = serde_json::json!(["REQ", "sub1", {"kinds": allowed}]).to_string();
+        assert!(ClientMessage::parse(&ok_req).is_ok());
     }
 }

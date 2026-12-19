@@ -168,9 +168,10 @@ impl SubscriptionRegistry {
         metrics::gauge!("buzz_subscriptions_active").increment(1.0);
 
         if let SubscriptionScope::Channels(channel_ids) = &scope {
+            let extracted_kinds = extract_kinds_from_filters(&filters);
             for ch_id in channel_ids {
                 let ch_id = *ch_id;
-                match extract_kinds_from_filters(&filters) {
+                match &extracted_kinds {
                     None => {
                         // At least one filter has no `kinds` constraint — wildcard,
                         // this sub wants all kinds in this channel.
@@ -186,7 +187,7 @@ impl SubscriptionRegistry {
                         // anywhere; `filters_match` will reject all events at fan-out.
                     }
                     Some(kinds) => {
-                        for kind in kinds {
+                        for &kind in kinds {
                             let key = IndexKey {
                                 channel_id: ch_id,
                                 kind,

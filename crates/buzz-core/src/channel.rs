@@ -322,13 +322,17 @@ pub fn decide_member_put(put: MemberPut<'_>) -> Result<MemberRole, MemberPutDeni
         {
             return Err(MemberPutDenial::SelfJoinAboveJoinRole);
         }
-    } else if put.target_role.is_none()
-        && put.requested.is_some_and(|role| role.is_elevated())
-        && !actor_elevated
-    {
-        // Granting an elevated role to a new member. An active member's role
-        // change is decided by `may_change_role` below.
-        return Err(MemberPutDenial::ElevatedRoleGrant);
+    } else if put.target_role.is_none() && put.requested.is_some_and(|role| role.is_elevated()) {
+        // Granting an elevated role to a new member: only an Owner may grant
+        // Owner, and only an Owner or Admin may grant Admin.
+        let allowed = match put.requested {
+            Some(MemberRole::Owner) => put.actor_role == Some(MemberRole::Owner),
+            Some(MemberRole::Admin) => actor_elevated,
+            _ => false,
+        };
+        if !allowed {
+            return Err(MemberPutDenial::ElevatedRoleGrant);
+        }
     }
     if !put.target_is_actor {
         let may_add = match put.actor_role {
@@ -482,12 +486,11 @@ impl MemberRole {
     /// Whether an actor whose active role is `actor` may change another
     /// active member's role from `current` to `requested`.
     ///
-    /// Owners and admins may make any change (the last-owner rule is checked
-    /// separately). Any other active member who may post may make a guest a
-    /// member: the same authority they have to add a new member. This holds
-    /// for agents too; a later restricted-agent level may limit it. Nobody
-    /// else may change a role; a guest cannot promote anyone, including
-    /// themselves.
+    /// Only an Owner may grant `Owner` or change an existing `Owner`'s role
+    /// (the last-owner rule is checked separately). Admins may change non-owner
+    /// roles to non-owner roles. Any other active member who may post may make
+    /// a guest a member or bot. Nobody else may change a role; a guest cannot
+    /// promote anyone, including themselves.
     pub fn may_change_role(
         actor: Option<MemberRole>,
         current: MemberRole,
@@ -496,6 +499,9 @@ impl MemberRole {
         let Some(actor) = actor else {
             return false;
         };
+        if current == Self::Owner || requested == Self::Owner {
+            return actor == Self::Owner;
+        }
         actor.is_elevated()
             || (actor.can_post()
                 && current == Self::Guest
@@ -776,11 +782,18 @@ mod tests {
     fn only_elevated_roles_change_roles_except_promoting_a_guest() {
         use MemberRole::*;
         const ALL: [MemberRole; 5] = [Owner, Admin, Member, Guest, Bot];
-        for actor in [Owner, Admin] {
-            for current in ALL {
-                for requested in ALL {
-                    assert!(MemberRole::may_change_role(Some(actor), current, requested));
-                }
+        for current in ALL {
+            for requested in ALL {
+                assert!(
+                    MemberRole::may_change_role(Some(Owner), current, requested),
+                    "owner: {current} -> {requested}"
+                );
+                let involves_owner = current == Owner || requested == Owner;
+                assert_eq!(
+                    MemberRole::may_change_role(Some(Admin), current, requested),
+                    !involves_owner,
+                    "admin: {current} -> {requested}"
+                );
             }
         }
         for actor in [Member, Bot] {

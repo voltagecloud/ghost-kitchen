@@ -698,16 +698,42 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
 
 /// Extract a channel UUID from the `"h"` NIP-29 group tag.
 pub(crate) fn extract_channel_id(event: &Event) -> Option<Uuid> {
+    extract_channel_id_strict(event).ok().flatten()
+}
+
+/// Extract a channel UUID from `"h"` NIP-29 group tags, failing closed if any
+/// `"h"` tag is non-canonical (uppercase, braced, `urn:uuid:`, unhyphenated
+/// 32-hex), malformed, empty, or conflicts with another `"h"` tag.
+///
+/// Returning `Err` instead of `Ok(None)` prevents a non-canonical `"h"` tag
+/// from silently falling through to global (channel-less) persistence or
+/// fan-out and bypassing `check_channel_membership`.
+pub(crate) fn extract_channel_id_strict(event: &Event) -> Result<Option<Uuid>, &'static str> {
+    let mut found: Option<Uuid> = None;
     for tag in event.tags.iter() {
-        if tag.kind().to_string() == "h" {
-            if let Some(val) = tag.content() {
-                if let Ok(id) = val.parse::<Uuid>() {
-                    return Some(id);
-                }
+        if tag.kind().to_string() != "h" {
+            continue;
+        }
+        let Some(val) = tag.content() else {
+            return Err("invalid: h tag must carry a canonical lowercase UUID");
+        };
+        let Ok(id) = val.parse::<Uuid>() else {
+            return Err("invalid: h tag must carry a canonical lowercase UUID");
+        };
+        // Require canonical lowercase hyphenated UUID so stored channel_id
+        // always matches canonical #h subscription filters (NIP-AR Sync).
+        if val != id.to_string() {
+            return Err("invalid: h tag must be a canonical lowercase UUID");
+        }
+        if let Some(prev) = found {
+            if prev != id {
+                return Err("invalid: conflicting h tags");
             }
+        } else {
+            found = Some(id);
         }
     }
-    None
+    Ok(found)
 }
 
 /// Result of resolving a reaction's target channel.
@@ -3455,7 +3481,7 @@ async fn ingest_event_inner_operation(
             None
         }
     } else {
-        extract_channel_id(&event)
+        extract_channel_id_strict(&event).map_err(|msg| IngestError::Rejected(msg.into()))?
     };
 
     if is_global_only_kind(kind_u32) {
@@ -6113,6 +6139,52 @@ mod postgres_tests {
             .unwrap()
             .body
             .is_tombstone());
+    }
+
+    #[test]
+    fn extract_channel_id_strict_rejects_non_canonical_h_tags() {
+        let keys = nostr::Keys::generate();
+        let ch_id = Uuid::new_v4();
+        let canonical = ch_id.to_string();
+
+        let no_h = EventBuilder::new(Kind::Custom(45010), "global")
+            .sign_with_keys(&keys)
+            .unwrap();
+        assert_eq!(extract_channel_id_strict(&no_h), Ok(None));
+
+        let good_h = EventBuilder::new(Kind::Custom(45010), "scoped")
+            .tags([nostr::Tag::parse(["h", &canonical]).unwrap()])
+            .sign_with_keys(&keys)
+            .unwrap();
+        assert_eq!(extract_channel_id_strict(&good_h), Ok(Some(ch_id)));
+
+        for bad in [
+            canonical.to_uppercase(),
+            format!("{{{canonical}}}"),
+            format!("urn:uuid:{canonical}"),
+            ch_id.simple().to_string(),
+            "not-a-uuid".to_string(),
+            String::new(),
+        ] {
+            let ev = EventBuilder::new(Kind::Custom(45010), "bad")
+                .tags([nostr::Tag::parse(["h", &bad]).unwrap()])
+                .sign_with_keys(&keys)
+                .unwrap();
+            assert!(
+                extract_channel_id_strict(&ev).is_err(),
+                "non-canonical h tag {bad:?} must be rejected, not treated as global"
+            );
+        }
+
+        let other_id = Uuid::new_v4();
+        let conflicting = EventBuilder::new(Kind::Custom(45010), "conflict")
+            .tags([
+                nostr::Tag::parse(["h", &canonical]).unwrap(),
+                nostr::Tag::parse(["h", &other_id.to_string()]).unwrap(),
+            ])
+            .sign_with_keys(&keys)
+            .unwrap();
+        assert!(extract_channel_id_strict(&conflicting).is_err());
     }
 
     #[test]
