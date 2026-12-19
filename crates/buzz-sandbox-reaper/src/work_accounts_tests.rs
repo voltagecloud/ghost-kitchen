@@ -471,12 +471,12 @@ async fn detailed_list_adds_marks_and_workers_only_when_asked() {
     };
     let owner = owner().public_key();
     assert!(
-        crate::marks::claim(&client, NS, owner, &a, mark(now + 600), "pod-a", now)
+        crate::marks::claim(&client, NS, owner, &a, mark(now + 600), None, "pod-a", now)
             .await
             .unwrap()
     );
     assert!(
-        crate::marks::claim(&client, NS, owner, &b, mark(now - 1), "pod-b", now)
+        crate::marks::claim(&client, NS, owner, &b, mark(now - 1), None, "pod-b", now)
             .await
             .unwrap()
     );
