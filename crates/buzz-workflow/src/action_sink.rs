@@ -198,6 +198,65 @@ mod tests {
     }
 
     #[test]
+    fn one_shot_at_schedule_with_literal_reply_to_earns_scheduled_literal_authority() {
+        let reply_to = "0123456789abcdef".repeat(4);
+        let yaml = format!(
+            "name: Thread Check-in\ntrigger:\n  on: schedule\n  at: '2026-12-20T15:00:00Z'\nsteps:\n  - id: checkin\n    action: send_message\n    text: '@worker follow up on deploy'\n    reply_to: '{reply_to}'\n"
+        );
+        let (def, _) = crate::schema::parse_yaml(&yaml).expect("valid one-shot at workflow");
+        assert!(
+            MessageAuthorship::for_step(&def, "checkin", "@worker follow up on deploy", true)
+                .is_scheduled_literal(),
+            "one-shot `at` schedule with literal text and literal reply_to must earn scheduled_literal"
+        );
+        assert!(
+            !MessageAuthorship::for_step(&def, "checkin", "@worker follow up on deploy", false)
+                .is_scheduled_literal(),
+            "unscheduled context must not earn scheduled_literal"
+        );
+
+        // Invalid `reply_to` or templated text fails scheduled_literal.
+        let bad_reply: crate::WorkflowDef = serde_json::from_value(serde_json::json!({
+            "name": "bad-reply",
+            "trigger": {"on": "schedule", "at": "2026-12-20T15:00:00Z"},
+            "steps": [{
+                "id": "checkin",
+                "action": "send_message",
+                "text": "@worker follow up",
+                "reply_to": "{{trigger.message_id}}"
+            }]
+        }))
+        .unwrap();
+        assert!(
+            !MessageAuthorship::for_step(&bad_reply, "checkin", "@worker follow up", true)
+                .is_scheduled_literal(),
+            "invalid reply_to must not earn scheduled_literal"
+        );
+
+        let templated_text: crate::WorkflowDef = serde_json::from_value(serde_json::json!({
+            "name": "templated",
+            "trigger": {"on": "schedule", "at": "2026-12-20T15:00:00Z"},
+            "steps": [{
+                "id": "checkin",
+                "action": "send_message",
+                "text": "@worker {{trigger.text}}",
+                "reply_to": reply_to
+            }]
+        }))
+        .unwrap();
+        assert!(
+            !MessageAuthorship::for_step(
+                &templated_text,
+                "checkin",
+                "@worker {{trigger.text}}",
+                true
+            )
+            .is_scheduled_literal(),
+            "templated text must not earn scheduled_literal"
+        );
+    }
+
+    #[test]
     fn shared_memory_learner_and_consolidation_workflows_parse_and_earn_scheduled_literal_authority(
     ) {
         use buzz_core::shared_memory::MemoryScope;

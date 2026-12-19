@@ -424,10 +424,12 @@ pub fn resolve_step_templates(
             text,
             channel,
             reply_in_thread,
+            reply_to,
         } => Ok(SendMessage {
             text: t(text)?,
             channel: t_opt(channel)?,
             reply_in_thread: *reply_in_thread,
+            reply_to: reply_to.clone(),
         }),
         SendDm { to, text } => Ok(SendDm {
             to: t(to)?,
@@ -534,6 +536,32 @@ fn resolve_send_message_channel(
     Ok(trigger_channel.trim().to_string())
 }
 
+fn resolve_send_message_reply_to<'a>(
+    reply_in_thread: bool,
+    reply_to: Option<&'a str>,
+    trigger_message_id: &'a str,
+) -> Result<Option<&'a str>, WorkflowError> {
+    if reply_in_thread && reply_to.is_some() {
+        return Err(WorkflowError::InvalidDefinition(
+            "SendMessage: reply_in_thread and reply_to are mutually exclusive".into(),
+        ));
+    }
+    if reply_in_thread {
+        if trigger_message_id.is_empty() {
+            return Err(WorkflowError::InvalidDefinition(
+                "SendMessage: reply_in_thread is set but the trigger has no message_id to reply to"
+                    .into(),
+            ));
+        }
+        Ok(Some(trigger_message_id))
+    } else if let Some(id) = reply_to {
+        crate::schema::validate_reply_to_event_id(id)?;
+        Ok(Some(id))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Dispatch a resolved action and return its output.
 ///
 /// For MVP, most actions log their intent and return a success output.
@@ -598,6 +626,7 @@ async fn dispatch_action_with_claim(
                     text,
                     channel,
                     reply_in_thread,
+                    reply_to,
                 } => {
                     // Look up workflow metadata for destination validation and
                     // attribution, scoped to the run's community — the same run/workflow
@@ -629,26 +658,21 @@ async fn dispatch_action_with_claim(
                     )?;
                     let owner_pubkey_hex = hex::encode(&workflow.owner_pubkey);
 
-                    // Thread the reply onto the triggering message when requested.
-                    // The trigger must carry the event to reply to; schema
-                    // validation already forbids `reply_in_thread` on triggers
-                    // that have no message, so an empty id here is a real fault.
-                    let reply_to = if *reply_in_thread {
-                        if trigger_ctx.message_id.is_empty() {
-                            return Err(WorkflowError::InvalidDefinition(
-                                "SendMessage: reply_in_thread is set but the trigger has no message_id to reply to".into(),
-                            ));
-                        }
-                        Some(trigger_ctx.message_id.as_str())
-                    } else {
-                        None
-                    };
+                    // Thread the reply onto the triggering message when
+                    // `reply_in_thread` is set, or onto a literal `reply_to`
+                    // event ID when provided.
+                    let reply_to_target = resolve_send_message_reply_to(
+                        *reply_in_thread,
+                        reply_to.as_deref(),
+                        &trigger_ctx.message_id,
+                    )?;
 
                     info!(
                         run_id = %run_id,
                         step = step_id,
                         channel = %channel_id,
                         reply_in_thread = *reply_in_thread,
+                        has_reply_to = reply_to_target.is_some(),
                         "SendMessage → {channel_id}: {text}"
                     );
 
@@ -661,9 +685,19 @@ async fn dispatch_action_with_claim(
                             ));
                         }
                     };
-                    let stored_definition: WorkflowDef = serde_json::from_value(workflow.definition)
-                        .map_err(|_| WorkflowError::InvalidDefinition("SendMessage: stored definition is invalid".into()))?;
-                    let authorship = crate::action_sink::MessageAuthorship::for_step(&stored_definition, &step.id, authored_text, trigger_ctx.scheduled).with_continuation(claim);
+                    let stored_definition: WorkflowDef =
+                        serde_json::from_value(workflow.definition).map_err(|_| {
+                            WorkflowError::InvalidDefinition(
+                                "SendMessage: stored definition is invalid".into(),
+                            )
+                        })?;
+                    let authorship = crate::action_sink::MessageAuthorship::for_step(
+                        &stored_definition,
+                        &step.id,
+                        authored_text,
+                        trigger_ctx.scheduled,
+                    )
+                    .with_continuation(claim);
                     let event_id = engine
                         .action_sink()?
                         .send_message(
@@ -672,7 +706,7 @@ async fn dispatch_action_with_claim(
                             text,
                             authorship,
                             &owner_pubkey_hex,
-                            reply_to,
+                            reply_to_target,
                         )
                         .await
                         .map_err(WorkflowError::from)?;
@@ -1688,6 +1722,7 @@ mod tests {
                 text: "hi {{trigger.author}}".to_owned(),
                 channel: None,
                 reply_in_thread: true,
+                reply_to: None,
             },
         };
         let resolved = resolve_step_templates(&step, &ctx, &HashMap::new()).unwrap();
@@ -1695,13 +1730,89 @@ mod tests {
             ActionDef::SendMessage {
                 text,
                 reply_in_thread,
+                reply_to,
                 ..
             } => {
                 assert_eq!(text, "hi abc123def456");
                 assert!(reply_in_thread, "reply_in_thread must survive resolution");
+                assert!(reply_to.is_none());
             }
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolve_step_templates_carries_reply_to_without_substitution() {
+        let ctx = make_trigger();
+        let literal_id = "ab".repeat(32);
+        let step = Step {
+            id: "checkin".to_owned(),
+            name: None,
+            if_expr: None,
+            timeout_secs: None,
+            action: ActionDef::SendMessage {
+                text: "ping {{trigger.author}}".to_owned(),
+                channel: None,
+                reply_in_thread: false,
+                reply_to: Some(literal_id.clone()),
+            },
+        };
+        let resolved = resolve_step_templates(&step, &ctx, &HashMap::new()).unwrap();
+        match resolved {
+            ActionDef::SendMessage {
+                text,
+                reply_in_thread,
+                reply_to,
+                ..
+            } => {
+                assert_eq!(text, "ping abc123def456");
+                assert!(!reply_in_thread);
+                assert_eq!(reply_to.as_deref(), Some(literal_id.as_str()));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Even if an unvalidated in-memory step contained a template marker in
+        // `reply_to`, template resolution must never substitute it.
+        let templated = Step {
+            id: "unvalidated".to_owned(),
+            name: None,
+            if_expr: None,
+            timeout_secs: None,
+            action: ActionDef::SendMessage {
+                text: "hi".to_owned(),
+                channel: None,
+                reply_in_thread: false,
+                reply_to: Some("{{trigger.message_id}}".to_owned()),
+            },
+        };
+        let resolved = resolve_step_templates(&templated, &ctx, &HashMap::new()).unwrap();
+        match resolved {
+            ActionDef::SendMessage { reply_to, .. } => {
+                assert_eq!(reply_to.as_deref(), Some("{{trigger.message_id}}"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_send_message_reply_to_handles_modes_and_rejects_invalid() {
+        let literal_id = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            resolve_send_message_reply_to(false, None, "trigger-msg").unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_send_message_reply_to(true, None, "trigger-msg").unwrap(),
+            Some("trigger-msg")
+        );
+        assert_eq!(
+            resolve_send_message_reply_to(false, Some(&literal_id), "").unwrap(),
+            Some(literal_id.as_str())
+        );
+        assert!(resolve_send_message_reply_to(true, None, "").is_err());
+        assert!(resolve_send_message_reply_to(true, Some(&literal_id), "trigger-msg").is_err());
+        assert!(resolve_send_message_reply_to(false, Some("{{trigger.message_id}}"), "").is_err());
     }
 
     #[tokio::test]
