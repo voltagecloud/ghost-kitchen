@@ -72,6 +72,8 @@ test -s /opt/web-deps/modules.tar
 test -s /opt/web-deps/inputs.sha256
 rustc --version
 cargo --version
+clang --version
+mold --version
 rustfmt --version
 cargo clippy --version
 cargo nextest --version
