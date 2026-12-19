@@ -48,11 +48,15 @@ impl Drop for GeminiLogin {
 }
 
 impl GeminiLogin {
+    pub(crate) fn new(value: String) -> Self {
+        Self(value)
+    }
+
     pub(crate) fn value(&self) -> &str {
         &self.0
     }
 
-    fn allowed(&self) -> bool {
+    pub(crate) fn allowed(&self) -> bool {
         if self.0.is_empty() || self.0.len() > 8192 {
             return false;
         }
@@ -125,6 +129,60 @@ pub(crate) enum CodexWorker {
     Revoked,
 }
 
+/// Per-account Codex refresh broker grant (`wa_<26>.<32hex>.seed`). Never
+/// holds upstream OpenAI tokens (those stay in `buzz-codex-broker-<key>`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CodexBrokerGrant {
+    pub(crate) url: String,
+    pub(crate) ca_certificate: String,
+    pub(crate) refresh_token: String,
+}
+
+impl std::fmt::Debug for CodexBrokerGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CodexBrokerGrant(redacted)")
+    }
+}
+
+impl Drop for CodexBrokerGrant {
+    fn drop(&mut self) {
+        self.refresh_token.zeroize();
+    }
+}
+
+impl CodexBrokerGrant {
+    pub(crate) fn allowed(&self, account_id: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(&self.url) else {
+            return false;
+        };
+        let url_ok = parsed.scheme() == "https"
+            && parsed.host_str().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.path() == "/oauth/token"
+            && parsed.query().is_none()
+            && parsed.fragment().is_none();
+        let cert_ok = self.ca_certificate.len() <= 8192
+            && self
+                .ca_certificate
+                .starts_with("-----BEGIN CERTIFICATE-----\n")
+            && self
+                .ca_certificate
+                .trim_end()
+                .ends_with("-----END CERTIFICATE-----");
+        let token_ok = self
+            .refresh_token
+            .strip_prefix(account_id)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .and_then(|rest| rest.strip_suffix(".seed"))
+            .is_some_and(|hex| {
+                hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+        url_ok && cert_ok && token_ok
+    }
+}
+
 /// One stored account. Only enrollment sets `org` and `ready`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,10 +198,17 @@ pub(crate) struct Stored {
     pub(crate) gemini_login: Option<GeminiLogin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_worker: Option<CodexWorker>,
+    /// Per-account K8s-CAS Codex broker grant (`wa_<26>.<32hex>.seed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_grant: Option<CodexBrokerGrant>,
     /// The subscription token for the owner's hosted Paseo assistant. A
     /// manager older than this field refuses a store that has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) token: Option<AccountToken>,
+    /// Unix seconds when a stored long-lived subscription token expires, if
+    /// known (for example 365 days after `claude setup-token`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) token_expires_at: Option<u64>,
 }
 
 impl Stored {
@@ -156,6 +221,19 @@ impl Stored {
             }
             _ => None,
         }
+    }
+
+    /// The per-account K8s-CAS Codex broker grant for a ready Codex account.
+    #[allow(dead_code)]
+    pub(crate) fn codex_grant(&self) -> Option<&CodexBrokerGrant> {
+        (self.provider == crate::routing::CODEX && self.status == Status::Ready)
+            .then_some(self.codex_grant.as_ref())
+            .flatten()
+    }
+
+    /// Whether a stored long-lived token has reached its recorded expiry.
+    pub(crate) fn is_token_expired(&self, now: u64) -> bool {
+        self.token_expires_at.is_some_and(|exp| now >= exp)
     }
 
     /// The shared subscription setup token (`sk-ant-oat01-...`) for a ready
@@ -176,6 +254,7 @@ impl Stored {
             status: self.status,
             cleanup_pending: false,
             token: self.token.is_some(),
+            token_expires_at: self.token_expires_at,
         }
     }
 }
@@ -293,6 +372,17 @@ impl Store {
                         (_, _, None) => true,
                     }
                     && match (
+                        &account.codex_grant,
+                        account.provider.as_str(),
+                        account.status,
+                    ) {
+                        (Some(grant), "codex", Status::Ready | Status::OnHold) => {
+                            grant.allowed(&account.id)
+                        }
+                        (Some(_), _, _) => false,
+                        (None, _, _) => true,
+                    }
+                    && match (
                         &account.codex_worker,
                         account.provider.as_str(),
                         account.status,
@@ -303,12 +393,14 @@ impl Store {
                             Status::Ready | Status::OnHold,
                         ) => token.allowed("codex"),
                         (Some(CodexWorker::Revoked), "codex", Status::Revoked) => true,
-                        (Some(_), _, _) | (None, "codex", Status::Ready) => false,
+                        (Some(_), _, _) => false,
+                        (None, "codex", Status::Ready) => account.codex_grant.is_some(),
                         (None, _, _) => true,
                     }
                     && account.token.as_ref().is_none_or(|token| {
                         account.status != Status::Revoked && token.allowed(&account.provider)
                     })
+                    && (account.token_expires_at.is_none() || account.status != Status::Revoked)
                     && file.accounts[..index].iter().all(|a| a.id != account.id)
             })
             && file.pool.valid()
@@ -498,6 +590,13 @@ pub(crate) enum Request {
         attempt: String,
         code: String,
     },
+    /// Re-sign in an existing Claude, Codex, or Gemini account via the
+    /// unified volume-less browser/device flow.
+    #[serde(rename = "renew")]
+    Renew { account: String },
+    /// Remove a never-ready `Pending` account (no credentials stored yet).
+    #[serde(rename = "discard")]
+    Discard { revision: String, account: String },
 }
 
 /// A sign-in action, for [`crate::claude_signin`].
@@ -516,15 +615,19 @@ pub(crate) fn default_alias(provider: &str) -> &'static str {
     match provider {
         crate::routing::CLAUDE => "Claude Code",
         "codex" => "Codex",
+        crate::routing::GEMINI => "Gemini",
         _ => "Work account",
     }
 }
 
 impl Request {
-    /// The Claude sign-in action this request is, if any.
+    /// The sign-in action this request is, if any.
     pub(crate) fn signin(&self) -> Option<SignIn<'_>> {
         match self {
             Self::SignIn { account, flow } => Some(SignIn::Start(account, *flow)),
+            Self::Renew { account } => {
+                Some(SignIn::Start(account, crate::claude_signin::Flow::Browser))
+            }
             Self::SignInStatus { account } => Some(SignIn::Status(account)),
             Self::SignInCode {
                 account,
@@ -554,6 +657,8 @@ impl Request {
             | Self::SignInStatus { .. }
             | Self::SignInCode { .. }
             | Self::SignInCancel { .. }
+            | Self::Renew { .. }
+            | Self::Discard { .. }
             | Self::Routing { .. }
             | Self::SetDefault { .. }
             | Self::SetMode { .. } => true,
@@ -575,13 +680,16 @@ impl Request {
     }
 
     /// Whether a success can change what the hosted Paseo daemon receives
-    /// ([`hosted_accounts`]): a token, an alias, or a revoke. Connect,
-    /// Gemini enrollment, and the pool never change it, so they never
-    /// report a delivery failure after their write is saved.
+    /// ([`hosted_accounts`]): a token, Gemini enrollment, an alias, or a
+    /// revoke. Connect, Discard, and the pool never change delivered accounts,
+    /// so they never report a delivery failure after their write is saved.
     pub(crate) fn changes_delivery(&self) -> bool {
         matches!(
             self,
-            Self::SetToken { .. } | Self::Rename { .. } | Self::Revoke { .. }
+            Self::SetToken { .. }
+                | Self::EnrollGemini { .. }
+                | Self::Rename { .. }
+                | Self::Revoke { .. }
         )
     }
 
@@ -589,6 +697,14 @@ impl Request {
     pub(crate) fn revokes(&self) -> Option<&str> {
         match self {
             Self::Revoke { account, .. } => Some(account),
+            _ => None,
+        }
+    }
+
+    /// The account a discard names, for best-effort sign-in Pod cleanup.
+    pub(crate) fn discards(&self) -> Option<&str> {
+        match self {
+            Self::Discard { account, .. } => Some(account),
             _ => None,
         }
     }
@@ -654,6 +770,7 @@ impl Request {
             | Self::SignInStatus { .. }
             | Self::SignInCode { .. }
             | Self::SignInCancel { .. }
+            | Self::Renew { .. }
             | Self::Routing { .. }
             | Self::SetDefault { .. }
             | Self::SetMode { .. } => return Err(failed("invalid_work_accounts")),
@@ -678,8 +795,29 @@ impl Request {
                     created_at: nostr::Timestamp::now().as_secs(),
                     gemini_login: None,
                     codex_worker: None,
+                    codex_grant: None,
                     token: None,
+                    token_expires_at: None,
                 });
+                edit(&revision, accounts, pool).await?
+            }
+            Self::Discard { revision, account } => {
+                let Some(index) = accounts.iter().position(|a| {
+                    a.id == account
+                        && a.status == Status::Pending
+                        && a.token.is_none()
+                        && a.gemini_login.is_none()
+                        && a.codex_grant.is_none()
+                        && a.codex_worker.is_none()
+                }) else {
+                    return Err(failed("invalid_work_accounts"));
+                };
+                accounts.remove(index);
+                let mut pool = pool;
+                for tier in &mut pool.tiers {
+                    tier.retain(|id| id != &account);
+                }
+                pool.tiers.retain(|tier| !tier.is_empty());
                 edit(&revision, accounts, pool).await?
             }
             Self::EnrollGemini {
@@ -767,10 +905,12 @@ impl Request {
                     .ok_or_else(|| failed("invalid_work_accounts"))?;
                 entry.status = Status::Revoked;
                 entry.gemini_login = None;
-                if entry.codex_worker.is_some() {
+                if entry.codex_worker.is_some() || entry.codex_grant.is_some() {
                     entry.codex_worker = Some(CodexWorker::Revoked);
                 }
+                entry.codex_grant = None;
                 entry.token = None;
+                entry.token_expires_at = None;
                 edit(&revision, accounts, pool).await?
             }
             Self::Pool { revision, tiers } => {
@@ -838,22 +978,61 @@ fn takes_token(provider: &str) -> bool {
     provider == crate::routing::CLAUDE || provider == "codex"
 }
 
-/// Version of the [`hosted_accounts`] value.
-const HOSTED_ACCOUNTS_VERSION: u32 = 1;
+/// Version 1 of [`hosted_accounts`]: token-only Claude/Codex entries, kept
+/// whenever no Codex broker grant or Gemini login is present so rolling
+/// upgrades never break an older `paseo-daemon`.
+const HOSTED_ACCOUNTS_V1: u32 = 1;
+/// Version 2 of [`hosted_accounts`]: adds Codex broker `grant` and Gemini
+/// `login` entries across all 3 providers.
+const HOSTED_ACCOUNTS_V2: u32 = 2;
 
 /// The value of the hosted Paseo daemon's `BUZZ_PASEO_WORK_ACCOUNTS`
-/// (`crate::paseo::WORK_ACCOUNTS_KEY`): compact JSON
-/// `{"version":1,"accounts":[{"id","provider","alias","token"}]}` with every
-/// account that has a subscription token and is neither revoked nor on hold,
-/// in connection order (`created_at`, then ID). `None` when no account
-/// qualifies. The value holds tokens: never log or format it.
+/// (`crate::paseo::WORK_ACCOUNTS_KEY`): compact JSON with every ready
+/// non-expired account across Claude, Codex, and Gemini (plus legacy
+/// non-revoked `SetToken` entries), in connection order (`created_at`, then
+/// ID). Emits `version: 1` when every entry is a simple `"token"` and
+/// `version: 2` whenever any Codex broker `grant` or Gemini `login` is
+/// present. `None` when no account qualifies. Never log or format the value.
 pub(crate) fn hosted_accounts(store: &Store) -> Result<Option<Zeroizing<String>>, Value> {
+    hosted_accounts_at(store, nostr::Timestamp::now().as_secs())
+}
+
+pub(crate) fn hosted_accounts_at(
+    store: &Store,
+    now: u64,
+) -> Result<Option<Zeroizing<String>>, Value> {
     #[derive(Serialize)]
-    struct Hosted<'a> {
-        id: &'a str,
-        provider: &'a str,
-        alias: &'a str,
-        token: &'a str,
+    #[serde(untagged)]
+    enum Hosted<'a> {
+        Token {
+            id: &'a str,
+            provider: &'a str,
+            alias: &'a str,
+            token: &'a str,
+        },
+        Grant {
+            id: &'a str,
+            provider: &'a str,
+            alias: &'a str,
+            grant: &'a CodexBrokerGrant,
+        },
+        Login {
+            id: &'a str,
+            provider: &'a str,
+            alias: &'a str,
+            login: &'a str,
+        },
+    }
+    impl Hosted<'_> {
+        fn id(&self) -> &str {
+            match self {
+                Self::Token { id, .. } | Self::Grant { id, .. } | Self::Login { id, .. } => id,
+            }
+        }
+
+        fn needs_v2(&self) -> bool {
+            !matches!(self, Self::Token { .. })
+        }
     }
     #[derive(Serialize)]
     struct File<'a> {
@@ -863,13 +1042,47 @@ pub(crate) fn hosted_accounts(store: &Store) -> Result<Option<Zeroizing<String>>
     let mut accounts: Vec<(u64, Hosted<'_>)> = store
         .accounts
         .iter()
-        .filter(|account| !matches!(account.status, Status::Revoked | Status::OnHold))
+        .filter(|account| {
+            !matches!(account.status, Status::Revoked | Status::OnHold)
+                && !account.is_token_expired(now)
+        })
         .filter_map(|account| {
-            let hosted = Hosted {
-                id: &account.id,
-                provider: &account.provider,
-                alias: &account.alias,
-                token: account.token.as_ref()?.value(),
+            let hosted = match account.provider.as_str() {
+                crate::routing::CLAUDE => Hosted::Token {
+                    id: &account.id,
+                    provider: &account.provider,
+                    alias: &account.alias,
+                    token: account.token.as_ref()?.value(),
+                },
+                crate::routing::CODEX => {
+                    if let Some(grant) = account.codex_grant() {
+                        Hosted::Grant {
+                            id: &account.id,
+                            provider: &account.provider,
+                            alias: &account.alias,
+                            grant,
+                        }
+                    } else {
+                        Hosted::Token {
+                            id: &account.id,
+                            provider: &account.provider,
+                            alias: &account.alias,
+                            token: account.token.as_ref()?.value(),
+                        }
+                    }
+                }
+                crate::routing::GEMINI => {
+                    if account.status != Status::Ready {
+                        return None;
+                    }
+                    Hosted::Login {
+                        id: &account.id,
+                        provider: &account.provider,
+                        alias: &account.alias,
+                        login: account.gemini_login.as_ref()?.value(),
+                    }
+                }
+                _ => return None,
             };
             Some((account.created_at, hosted))
         })
@@ -877,14 +1090,16 @@ pub(crate) fn hosted_accounts(store: &Store) -> Result<Option<Zeroizing<String>>
     if accounts.is_empty() {
         return Ok(None);
     }
-    accounts.sort_by(|(a, x), (b, y)| (a, x.id).cmp(&(b, y.id)));
+    accounts.sort_by(|(a, x), (b, y)| (a, x.id()).cmp(&(b, y.id())));
+    let version = if accounts.iter().any(|(_, hosted)| hosted.needs_v2()) {
+        HOSTED_ACCOUNTS_V2
+    } else {
+        HOSTED_ACCOUNTS_V1
+    };
     let accounts = accounts.into_iter().map(|(_, hosted)| hosted).collect();
-    serde_json::to_string(&File {
-        version: HOSTED_ACCOUNTS_VERSION,
-        accounts,
-    })
-    .map(|text| Some(Zeroizing::new(text)))
-    .map_err(|_| unavailable())
+    serde_json::to_string(&File { version, accounts })
+        .map(|text| Some(Zeroizing::new(text)))
+        .map_err(|_| unavailable())
 }
 
 /// The listing with what an owner's Accounts page shows beside it: when a

@@ -946,6 +946,7 @@ impl Work {
                     defaults: &manager.defaults,
                     control: &crate::claude_signin::control_key(&manager.keys),
                     link: &crate::claude_signin::HttpLink,
+                    codex_broker: manager.codex_broker.as_deref(),
                 };
                 if let Some(action) = request.signin() {
                     use crate::work_accounts::SignIn;
@@ -995,6 +996,7 @@ impl Work {
                     return crate::routing::Refusal::Undeliverable.reply(None);
                 }
                 let revoked = request.revokes().map(str::to_owned);
+                let discarded = request.discards().map(str::to_owned);
                 let delivers = request.changes_delivery();
                 let reply = request
                     .run(
@@ -1004,9 +1006,21 @@ impl Work {
                         manager.config.routing.enabled,
                     )
                     .await;
+                if let (Some(account), true) = (discarded, reply["ok"] == true) {
+                    if let Some(key) = crate::routing::claude_key(&account) {
+                        crate::claude_signin::delete_signin_pod_if_any(
+                            &manager.client,
+                            &developer.namespace,
+                            key,
+                        )
+                        .await;
+                    }
+                }
                 // A revoked Claude account loses its volume and every
-                // session holding it. A revoked Gemini or Codex account ends every
-                // session on it. A failed cleanup is
+                // session holding it. A revoked Codex account loses its
+                // broker Secret (`buzz-codex-broker-<key>`), any sign-in Pod,
+                // and every session on it. A revoked Gemini account ends any
+                // sign-in Pod and every session on it. A failed cleanup is
                 // reported; revoking again repeats it.
                 if let (Some(account), true) = (revoked, reply["ok"] == true) {
                     if let Some(key) = crate::routing::claude_key(&account) {
@@ -1032,7 +1046,32 @@ impl Work {
                                     crate::routing::GEMINI | crate::routing::CODEX
                                 ) =>
                             {
-                                crate::routing::revoked_sessions(
+                                let broker_deleted = if provider == crate::routing::CODEX {
+                                    let res = if let Some(broker) = &manager.codex_broker {
+                                        broker.revoke(&developer.namespace, &account).await
+                                    } else {
+                                        crate::codex_broker_k8s::delete_secret(
+                                            &manager.client,
+                                            &developer.namespace,
+                                            &account,
+                                        )
+                                        .await
+                                    };
+                                    res.map_err(|_| {
+                                        crate::work_accounts::failed(
+                                            "work_account_revoke_incomplete",
+                                        )
+                                    })
+                                } else {
+                                    Ok(())
+                                };
+                                crate::claude_signin::delete_signin_pod_if_any(
+                                    &manager.client,
+                                    &developer.namespace,
+                                    key,
+                                )
+                                .await;
+                                let sessions_ended = crate::routing::revoked_sessions(
                                     &manager.client,
                                     &developer.namespace,
                                     if provider == crate::routing::CODEX {
@@ -1045,7 +1084,8 @@ impl Work {
                                 .await
                                 .map_err(|()| {
                                     crate::work_accounts::failed("work_account_revoke_incomplete")
-                                })
+                                });
+                                broker_deleted.and(sessions_ended)
                             }
                             Ok(_) => Ok(()),
                             Err(error) => Err(error),
@@ -1130,6 +1170,8 @@ pub struct Manager {
     swarm: crate::swarm::Coordinator,
     /// Where usage reports come from, when installed (`usage::run`).
     usage: Option<std::sync::Arc<dyn crate::usage::Source>>,
+    /// Per-account K8s-Secret-CAS Codex refresh broker, when configured.
+    codex_broker: Option<std::sync::Arc<crate::codex_broker_k8s::WorkAccountCodexBroker>>,
 }
 
 #[derive(Default)]
@@ -1215,15 +1257,20 @@ impl Manager {
     }
 
     /// Refresh the availability cache from `source` (`usage::run`).
-    #[expect(
-        dead_code,
-        reason = "the per-account login runner source installs it in a follow-up"
-    )]
     pub(crate) fn with_usage_source(
         mut self,
         source: std::sync::Arc<dyn crate::usage::Source>,
     ) -> Self {
         self.usage = Some(source);
+        self
+    }
+
+    /// Attach the per-account K8s-Secret-CAS Codex refresh broker.
+    pub(crate) fn with_codex_broker(
+        mut self,
+        broker: std::sync::Arc<crate::codex_broker_k8s::WorkAccountCodexBroker>,
+    ) -> Self {
+        self.codex_broker = Some(broker);
         self
     }
 
@@ -1559,6 +1606,7 @@ impl Manager {
             delegations: Box::new(crate::gateway_delegation::RelayDelegations),
             swarm: crate::swarm::Coordinator::default(),
             usage: None,
+            codex_broker: None,
         }
     }
 

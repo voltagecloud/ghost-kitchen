@@ -28,7 +28,7 @@ mod oauth;
 pub mod server;
 pub use oauth::OAuth;
 
-const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TOKEN_BYTES: usize = 8192;
 const EXPIRY_WINDOW: i64 = 300;
 
@@ -131,7 +131,7 @@ impl Tokens {
         Ok(tokens)
     }
 
-    pub(super) fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         if !token(&self.refresh_token) || !token(&self.account_id) {
             return Err(Error::InvalidLogin);
         }
@@ -145,7 +145,7 @@ impl Tokens {
         Ok(())
     }
 
-    fn expiring(&self, now: i64) -> Result<bool, Error> {
+    pub(crate) fn expiring(&self, now: i64) -> Result<bool, Error> {
         claims(&self.access_token)?["exp"]
             .as_i64()
             .map(|expires| expires <= now.saturating_add(EXPIRY_WINDOW))
@@ -386,7 +386,7 @@ impl Broker {
 }
 
 // Compare fixed-sized digests so mismatches do not expose a token prefix.
-fn same_credential(left: &str, right: &str) -> bool {
+pub(crate) fn same_credential(left: &str, right: &str) -> bool {
     fn base(value: &str) -> Option<&str> {
         value.rsplit_once('.').map(|(base, _)| base)
     }

@@ -64,6 +64,8 @@ pub(crate) enum Status {
     Available,
     /// A failed thread or a usage report showed a limit.
     Exhausted,
+    /// Upstream auth or refresh failed; the owner must sign in again.
+    NeedsSignIn,
     /// No usable report: selectable, never treated as exhausted.
     Unknown,
 }
@@ -111,11 +113,15 @@ impl Marks {
     // Exposed for upcoming availability UI/reporting consumers (Wave 2).
     #[allow(dead_code)]
     pub(crate) fn status(&self, account: &str, now: u64) -> Status {
-        if self.exhausted(account, now).is_some() {
+        if let Some(mark) = self.marks.get(account).filter(|mark| mark.until > now) {
+            if mark.limit == "needs_signin" {
+                return Status::NeedsSignIn;
+            }
             return Status::Exhausted;
         }
         match self.availability.get(account).map(|entry| entry.status) {
             Some(Status::Available) => Status::Available,
+            Some(Status::NeedsSignIn) => Status::NeedsSignIn,
             _ => Status::Unknown,
         }
     }
@@ -230,6 +236,22 @@ impl Marks {
                 self.observe(account, limit, report.resets_at, now);
                 self.mark(account, mark, now);
             }
+            Reported::NeedsSignIn => {
+                let mark = Mark {
+                    limit: "needs_signin".into(),
+                    until: until("needs_signin", None, now),
+                };
+                self.cache(
+                    account,
+                    Availability {
+                        status: Status::NeedsSignIn,
+                        limit: Some("needs_signin".into()),
+                        resets_at: None,
+                        checked_at: now,
+                    },
+                );
+                self.mark(account, mark, now);
+            }
             Reported::Unknown => {
                 if self.exhausted(account, now).is_none() {
                     self.cache(
@@ -330,6 +352,38 @@ pub(crate) async fn record(
     })
     .await
     .map(drop)
+}
+
+/// Clear a `needs_signin` mark/availability after a successful re-sign-in so
+/// the renewed account is immediately routable without waiting for the next
+/// usage poll.
+pub(crate) async fn clear_needs_signin(
+    client: &kube::Client,
+    namespace: &str,
+    owner: PublicKey,
+    account: &str,
+) {
+    let _ = update(client, namespace, owner, |marks| {
+        let mut changed = false;
+        if marks
+            .marks
+            .get(account)
+            .is_some_and(|mark| mark.limit == "needs_signin")
+        {
+            marks.marks.remove(account);
+            changed = true;
+        }
+        if marks
+            .availability
+            .get(account)
+            .is_some_and(|entry| entry.status == Status::NeedsSignIn)
+        {
+            marks.availability.remove(account);
+            changed = true;
+        }
+        changed
+    })
+    .await;
 }
 
 /// Read, change and write the owner's marks against concurrent writers.
@@ -579,5 +633,17 @@ mod tests {
         let unreadable = parse(&secret(b"{")).unwrap();
         assert!(unreadable.availability.is_empty());
         assert_eq!(unreadable.exhausted("wa_a", 500), Some(Some(900)));
+    }
+
+    #[test]
+    fn needs_signin_marks_account_unavailable_until_available_clears_it() {
+        use crate::usage::Reported;
+        let mut marks = Marks::default();
+        marks.apply(&report(Reported::NeedsSignIn, None), 100);
+        assert!(marks.exhausted("wa_a", 150).is_some());
+        assert_eq!(marks.status("wa_a", 150), Status::NeedsSignIn);
+        marks.apply(&report(Reported::Available, None), 200);
+        assert_eq!(marks.exhausted("wa_a", 200), None);
+        assert_eq!(marks.status("wa_a", 200), Status::Available);
     }
 }

@@ -34,7 +34,9 @@ fn account(c: char, provider: &str, status: Status, org: Option<&str>) -> Stored
                 serde_json::from_value(json!("at-fixture")).unwrap(),
             )
         }),
+        codex_grant: None,
         token: None,
+        token_expires_at: None,
     }
 }
 fn route(c: char, provider: &str) -> Route {

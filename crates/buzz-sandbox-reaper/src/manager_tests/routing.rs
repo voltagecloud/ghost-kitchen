@@ -51,7 +51,9 @@ async fn routed() -> (Manager, sandbox_fake::Shared) {
         codex_worker: Some(crate::work_accounts::CodexWorker::Active(
             serde_json::from_value(json!("at-test")).unwrap(),
         )),
+        codex_grant: None,
         token: None,
+        token_expires_at: None,
     };
     Store::write(
         client.clone(),

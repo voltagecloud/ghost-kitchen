@@ -24,6 +24,7 @@ status` confirms a Claude subscription, so a cancelled, expired, failed or
 unverifiable sign-in leaves the account's current login untouched.
 """
 import argparse
+import base64
 import getpass
 import hashlib
 import hmac
@@ -39,6 +40,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -54,27 +56,48 @@ MAX_STATUS_BYTES = 32768
 # Only these reach the claude process: nothing can select an API key,
 # another provider, or another config directory.
 PASSED_VARIABLES = ('PATH', 'LANG', 'LC_ALL', 'CLAUDE_CONFIG_DIR')
+UNIFIED_PASSED_VARIABLES = ('PATH', 'LANG', 'LC_ALL')
 ROWS, COLUMNS = 40, 120
+UNIFIED_COLUMNS = 512
 # Browser flow. The runner gives up a little before the manager's Pod
 # deadline, so an abandoned sign-in ends here, without a result.
 BROWSER_SECONDS = 840
-# After the code is written, claude must finish within this time.
+# After the code is written, the CLI must finish within this time.
 VERIFY_SECONDS = 90
+# After verification succeeds, wait this long for the manager's one-shot POST /result.
+CLAIM_SECONDS = 120
 MAX_OUTPUT_BYTES = 65536
 MAX_REQUEST_BYTES = 2048
 MAX_URL_BYTES = 4096
 MAX_REFUSALS = 20
 MAX_EMAIL_BYTES = 254
-# Only Anthropic's own authorize pages are relayed.
+MAX_TOKEN_BYTES = 8192
+MAX_AUTH_FILE_BYTES = 16384
+MAX_GEMINI_TOKEN_BYTES = 6144
+PROVIDERS = ('claude', 'codex', 'gemini')
+# Only Anthropic's own authorize pages are relayed for Claude.
 AUTHORIZE_HOSTS = ('claude.com', 'claude.ai', 'platform.claude.com', 'console.anthropic.com')
 ESCAPES = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]')
 # A URL counts only once something ends it, so output split mid-URL is
 # never read as a shorter URL.
 AUTHORIZE_URL = re.compile(
     r'https://[A-Za-z0-9.-]+/[^\s"\'<>\x07\x1b]*oauth/authorize\?[^\s"\'<>\x07\x1b]+(?=[\s"\'<>\x07\x1b])')
+GEMINI_AUTHORIZE_URL = re.compile(
+    r'https://accounts\.google\.com/o/oauth2/[^\s"\'<>\x07\x1b]+(?=[\s"\'<>\x07\x1b])')
+CODEX_DEVICE_URL = 'https://auth.openai.com/codex/device'
+CODEX_DEVICE_URL_RE = re.compile(
+    r'https://auth\.openai\.com/codex/device(?=[/\s"\'<>\x07\x1b]|$)')
+CODEX_USER_CODE_RE = re.compile(r'(?<![A-Za-z0-9-])([A-Z0-9]{4,5}-[A-Z0-9]{4,6})(?![A-Za-z0-9-])')
 CODE_PROMPT = 'paste code here'
+GEMINI_CODE_PROMPTS = ('paste', 'authorization code', 'enter code', 'verification code', 'code:')
 # An authorization code as Claude's callback page shows it (`code#state`).
 CODE = re.compile(r'[A-Za-z0-9._~#-]{8,1024}')
+# Google OAuth authorization codes include `/` (e.g. `4/0A...`).
+GEMINI_CODE = re.compile(r'[A-Za-z0-9._~#/%+=-]{8,1024}')
+CLAUDE_SETUP_TOKEN = re.compile(r'sk-ant-oat01-[A-Za-z0-9_-]{16,8000}')
+AGY_SIGNED_IN = re.compile(
+    r'Signed in as ([A-Za-z0-9._%+-]{1,64}@([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+)) \(Google OAuth\)\.')
+GEMINI_DOMAINS = ('voltage.cloud',)
 
 
 def claude_env(config_dir):
@@ -351,8 +374,271 @@ def authorize_url(text):
     return None
 
 
-def asks_for_code(text):
-    return CODE_PROMPT in ESCAPES.sub('', text).lower()
+def authorize_url_for(provider, text):
+    """The first provider-appropriate authorize or device URL in output."""
+    if provider == 'claude':
+        return authorize_url(text)
+    plain = ESCAPES.sub('', text)
+    if provider == 'gemini':
+        for match in GEMINI_AUTHORIZE_URL.finditer(plain):
+            url = match.group(0)
+            parsed = urllib.parse.urlsplit(url)
+            if (len(url) <= MAX_URL_BYTES and parsed.scheme == 'https'
+                    and parsed.hostname == 'accounts.google.com' and not parsed.port
+                    and parsed.path.startswith('/o/oauth2/') and parsed.query):
+                return url
+        return None
+    if provider == 'codex':
+        if CODEX_DEVICE_URL_RE.search(plain):
+            return CODEX_DEVICE_URL
+        return None
+    return None
+
+
+def codex_user_code(text):
+    """The device user code from `codex login --device-auth` output, or None."""
+    plain = ESCAPES.sub('', text)
+    match = CODEX_USER_CODE_RE.search(plain)
+    return match.group(1) if match else None
+
+
+def asks_for_code(text, provider='claude'):
+    plain = ESCAPES.sub('', text).lower()
+    if provider == 'claude':
+        return CODE_PROMPT in plain
+    if provider == 'gemini':
+        return any(prompt in plain for prompt in GEMINI_CODE_PROMPTS)
+    return False
+
+
+def valid_code(provider, code):
+    if not isinstance(code, str):
+        return False
+    if provider == 'claude':
+        return CODE.fullmatch(code) is not None
+    if provider == 'gemini':
+        return GEMINI_CODE.fullmatch(code) is not None
+    return False
+
+
+def valid_email(value):
+    return (isinstance(value, str) and 3 <= len(value) <= MAX_EMAIL_BYTES
+            and value.count('@') == 1 and value.isprintable() and ' ' not in value)
+
+
+def valid_token(value):
+    return (isinstance(value, str) and 0 < len(value) <= MAX_TOKEN_BYTES
+            and not any(ch.isspace() or ord(ch) < 32 for ch in value))
+
+
+def jwt_claims(bearer):
+    """Decode the payload JSON of a JWT without logging it. None if invalid."""
+    if not valid_token(bearer):
+        return None
+    parts = bearer.split('.')
+    if len(parts) != 3 or not parts[1]:
+        return None
+    padded = parts[1] + '=' * (-len(parts[1]) % 4)
+    try:
+        data = base64.urlsafe_b64decode(padded.encode('ascii'))
+        claims = json.loads(data)
+    except (ValueError, UnicodeError):
+        return None
+    return claims if isinstance(claims, dict) else None
+
+
+def provider_env(provider, scratch):
+    """Clean environment for one unified volume-less sign-in CLI."""
+    env = {key: os.environ[key] for key in UNIFIED_PASSED_VARIABLES if key in os.environ}
+    env['HOME'] = scratch
+    env['TERM'] = 'xterm-256color'
+    if provider == 'claude':
+        env['CLAUDE_CONFIG_DIR'] = scratch
+    elif provider == 'codex':
+        env['CODEX_HOME'] = scratch
+    return env
+
+
+def bounded_read_file(path, limit):
+    """Read a regular non-symlink file up to `limit` bytes, or None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not os.path.isfile(path) or os.path.islink(path) or st.st_size > limit:
+        return None
+    try:
+        with open(path, 'rb') as handle:
+            raw = handle.read(limit + 1)
+    except OSError:
+        return None
+    return raw if len(raw) <= limit else None
+
+
+def bounded_command_stdout(argv, env, limit=MAX_STATUS_BYTES, timeout=STATUS_SECONDS):
+    """Run a command with DEVNULL stdin/stderr and bounded stdout read."""
+    try:
+        child = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None, None
+    deadline = time.monotonic() + timeout
+    output = b''
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None, None
+            ready, _, _ = select.select([child.stdout], [], [], left)
+            if not ready:
+                continue
+            data = os.read(child.stdout.fileno(), 4096)
+            if not data:
+                break
+            output += data
+            if len(output) > limit:
+                return None, None
+        code = child.wait(timeout=max(deadline - time.monotonic(), 0.1))
+    except (OSError, subprocess.TimeoutExpired):
+        return None, None
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        child.stdout.close()
+    return code, output.decode('utf-8', 'replace')
+
+
+def extract_claude_setup_token(text):
+    """Extract a `claude setup-token` (`sk-ant-oat01-...`) from PTY output."""
+    plain = ESCAPES.sub('', text)
+    # Rejoin soft-wrapped lines only if needed; 512-col PTY keeps tokens intact.
+    match = CLAUDE_SETUP_TOKEN.search(plain)
+    if not match:
+        return None
+    token = match.group(0)
+    return token if len(token) <= MAX_TOKEN_BYTES else None
+
+
+def extract_codex_result(scratch):
+    """Verify `auth.json` from `codex login --device-auth` in memory only."""
+    raw = bounded_read_file(os.path.join(scratch, 'auth.json'), MAX_AUTH_FILE_BYTES)
+    if raw is None:
+        return None, 'invalid_auth'
+    try:
+        saved = json.loads(raw)
+    except ValueError:
+        return None, 'invalid_auth'
+    if not isinstance(saved, dict):
+        return None, 'invalid_auth'
+    if saved.get('auth_mode') != 'chatgpt' or saved.get('OPENAI_API_KEY') is not None:
+        return None, 'not_subscription'
+    tokens = saved.get('tokens')
+    if not isinstance(tokens, dict):
+        return None, 'invalid_auth'
+    extracted = {}
+    for field in ('id_token', 'access_token', 'refresh_token', 'account_id'):
+        value = tokens.get(field)
+        if not valid_token(value):
+            return None, 'invalid_auth'
+        extracted[field] = value
+    id_claims = jwt_claims(extracted['id_token'])
+    access_claims = jwt_claims(extracted['access_token'])
+    if id_claims is None or access_claims is None:
+        return None, 'invalid_auth'
+    auth_claim = id_claims.get('https://api.openai.com/auth')
+    if not isinstance(auth_claim, dict) or auth_claim.get('chatgpt_account_id') != extracted['account_id']:
+        return None, 'invalid_auth'
+    exp = access_claims.get('exp')
+    if not isinstance(exp, int) or isinstance(exp, bool):
+        return None, 'invalid_auth'
+    email = id_claims.get('email')
+    if not valid_email(email):
+        profile_claim = id_claims.get('https://api.openai.com/profile')
+        candidate = profile_claim.get('email') if isinstance(profile_claim, dict) else None
+        email = candidate if valid_email(candidate) else None
+    return {'provider': 'codex', 'tokens': extracted, 'email': email}, None
+
+
+def extract_gemini_result(scratch, agy='agy'):
+    """Verify `agy login --status` is `@voltage.cloud` and read token JSON."""
+    env = provider_env('gemini', scratch)
+    code, stdout = bounded_command_stdout([agy, 'login', '--status'], env)
+    if code != 0 or stdout is None:
+        return None, 'invalid_auth'
+    match = AGY_SIGNED_IN.fullmatch(stdout.strip()[:256])
+    if not match:
+        return None, 'invalid_auth'
+    email, domain = match.group(1), match.group(2)
+    if domain not in GEMINI_DOMAINS:
+        return None, 'wrong_domain'
+    token_path = os.path.join(scratch, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+    raw = bounded_read_file(token_path, MAX_GEMINI_TOKEN_BYTES)
+    if raw is None:
+        return None, 'invalid_auth'
+    try:
+        saved = json.loads(raw)
+    except ValueError:
+        return None, 'invalid_auth'
+    if (not isinstance(saved, dict)
+            or saved.get('auth_method') != 'consumer'
+            or not isinstance(saved.get('token'), dict)
+            or not saved['token']):
+        return None, 'invalid_auth'
+    cached_email = saved.get('id_token_email')
+    if not isinstance(cached_email, str) or '@' not in cached_email:
+        return None, 'invalid_auth'
+    user, _, cached_domain = cached_email.rpartition('@')
+    if not user or '@' in user or cached_domain not in GEMINI_DOMAINS:
+        return None, 'wrong_domain'
+    encoded = base64.b64encode(raw).decode('ascii')
+    return {'provider': 'gemini', 'login': encoded, 'email': email if valid_email(email) else None}, None
+
+
+class ResultVault:
+    """In-memory one-shot credential handoff for `POST /result`, synchronized
+    with `Commit` so a cancel and a claim never race."""
+
+    def __init__(self, commit):
+        self.commit = commit
+        self.payload = None
+        self.ready = False
+        self.claimed = False
+        self.claimed_event = threading.Event()
+
+    def store(self, payload):
+        with self.commit.lock:
+            if self.commit.cancelled.is_set() or self.claimed:
+                return False
+            self.payload = payload
+            self.ready = True
+            return True
+
+    def claim(self):
+        with self.commit.lock:
+            if not self.ready or self.claimed or self.payload is None or self.commit.cancelled.is_set():
+                return None
+            payload = self.payload
+            self.payload = None
+            self.claimed = True
+            self.commit.promoted = True
+            self.claimed_event.set()
+            return payload
+
+    def cancel(self):
+        with self.commit.lock:
+            if self.claimed or self.commit.promoted:
+                return False
+            self.payload = None
+            self.ready = False
+            self.commit.cancelled.set()
+            self.claimed_event.set()
+            return True
+
+    def clear(self):
+        with self.commit.lock:
+            self.payload = None
+            self.ready = False
 
 
 class Login:
@@ -448,16 +734,185 @@ class Login:
             pass
 
 
-def control_handler(login, digest, commit=None):
-    """The manager's control endpoint: GET /status, POST /code, and POST
-    /cancel, which answers 409 once the login has reached the account
-    volume. Every request presents the control token; its hash must match."""
+class UnifiedLogin:
+    """Volume-less sign-in CLI under a PTY for `claude`, `codex`, or `gemini`."""
+
+    def __init__(self, provider, scratch, binary=None):
+        if provider not in PROVIDERS:
+            raise ValueError('unsupported sign-in provider')
+        self.provider = provider
+        self.scratch = scratch
+        self.lock = threading.Lock()
+        self.output = ''
+        self.post_code_output = ''
+        self.url = None
+        self.user_code = None
+        self.prompted = False
+        self.code_written = False
+        self.code_at = None
+        self.ready_to_claim = False
+        self.exit_code = None
+        if provider == 'codex':
+            config_path = os.path.join(scratch, 'config.toml')
+            with open(config_path, 'w', encoding='utf-8') as handle:
+                handle.write('cli_auth_credentials_store = "file"\n')
+            os.chmod(config_path, 0o600)
+        argv = self._argv(provider, binary)
+        env = provider_env(provider, scratch)
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            try:
+                os.execvpe(argv[0], argv, env)
+            except OSError:
+                os._exit(127)
+        import fcntl
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack('HHHH', ROWS, UNIFIED_COLUMNS, 0, 0))
+
+    @staticmethod
+    def _argv(provider, binary):
+        if provider == 'claude':
+            cmd = binary or 'claude'
+            return [cmd, 'setup-token']
+        if provider == 'codex':
+            cmd = binary or 'codex'
+            return [cmd, '-c', 'cli_auth_credentials_store="file"', 'login', '--device-auth']
+        cmd = binary or 'agy'
+        return [cmd, 'login', '--no-browser']
+
+    def set_ready_to_claim(self):
+        with self.lock:
+            self.ready_to_claim = True
+            self.output = ''
+            self.post_code_output = ''
+
+    def take_post_code_output(self):
+        with self.lock:
+            text = self.post_code_output
+            self.post_code_output = ''
+            return text
+
+    def state(self):
+        with self.lock:
+            if self.ready_to_claim:
+                return {'state': 'ready_to_claim', 'url': None, 'needs_code': False}
+            if self.code_written:
+                return {'state': 'verifying', 'url': None, 'needs_code': False}
+            if self.provider == 'codex':
+                if self.url is None or self.user_code is None:
+                    return {'state': 'starting', 'url': None, 'needs_code': False}
+                return {'state': 'waiting_for_browser', 'url': self.url,
+                        'user_code': self.user_code, 'needs_code': False}
+            if self.url is None:
+                return {'state': 'starting', 'url': None, 'needs_code': False}
+            return {'state': 'waiting_for_code' if self.prompted else 'waiting_for_browser',
+                    'url': self.url, 'needs_code': self.prompted}
+
+    def read(self, data):
+        text = data.decode('utf-8', 'replace')
+        with self.lock:
+            if self.code_written:
+                if self.provider == 'claude':
+                    # Only claude setup-token prints its token after the code.
+                    self.post_code_output = (self.post_code_output + text)[-MAX_OUTPUT_BYTES:]
+                return
+            self.output = (self.output + text)[-MAX_OUTPUT_BYTES:]
+            if self.url is None:
+                self.url = authorize_url_for(self.provider, self.output)
+            if self.provider == 'codex':
+                if self.user_code is None:
+                    self.user_code = codex_user_code(self.output)
+            else:
+                self.prompted = self.prompted or asks_for_code(self.output, self.provider)
+
+    def write_code(self, code):
+        """Write one code to the login's terminal. Single use."""
+        with self.lock:
+            if self.provider == 'codex' or self.code_written or not self.prompted:
+                return False
+            self.code_written = True
+            self.code_at = time.monotonic()
+            self.output = ''
+        os.write(self.fd, code.encode('ascii') + b'\r')
+        return True
+
+    def _drain_fd(self):
+        for _ in range(32):
+            try:
+                ready, _, _ = select.select([self.fd], [], [], 0.05)
+            except (OSError, ValueError, InterruptedError):
+                break
+            if not ready:
+                break
+            try:
+                data = os.read(self.fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            self.read(data)
+
+    def run(self, deadline, cancelled=None):
+        """Read until the CLI exits. False if stopped for time or `cancelled`."""
+        while True:
+            now = time.monotonic()
+            with self.lock:
+                verify_by = self.code_at + VERIFY_SECONDS if self.code_at else None
+            if (now >= deadline or (verify_by is not None and now >= verify_by)
+                    or (cancelled is not None and cancelled.is_set())):
+                self.stop()
+                return False
+            try:
+                ready, _, _ = select.select([self.fd], [], [], 0.5)
+            except InterruptedError:
+                continue
+            if self.fd in ready:
+                try:
+                    data = os.read(self.fd, 4096)
+                except OSError:
+                    data = b''
+                if not data:
+                    break
+                self.read(data)
+            finished, status = os.waitpid(self.pid, os.WNOHANG)
+            if finished:
+                self.pid = None
+                self.exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
+                self._drain_fd()
+                break
+        if self.pid is not None:
+            try:
+                _, status = os.waitpid(self.pid, 0)
+                self.exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
+            except ChildProcessError:
+                pass
+            self.pid = None
+        self.stop()
+        return True
+
+    def stop(self):
+        if self.pid is not None:
+            try:
+                os.kill(self.pid, signal.SIGTERM)
+                os.waitpid(self.pid, 0)
+            except (ProcessLookupError, ChildProcessError):
+                pass
+            self.pid = None
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+def control_handler(login, digest, commit=None, vault=None, provider='claude'):
+    """The manager's control endpoint: GET /status, POST /code, POST /cancel,
+    and (when `vault` is set) one-time POST /result. Every request presents
+    the control token; its hash must match."""
     commit = commit or Commit()
     refusals = [0]
 
     class Control(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
-            # Nothing about a request is logged: a code may be in its body.
+            # Nothing about a request is logged: a code or credential may be in its body.
             pass
 
         def reply(self, status, body):
@@ -489,9 +944,17 @@ def control_handler(login, digest, commit=None):
             if not self.allowed():
                 return self.reply(403, {'error': 'refused'})
             if self.path == '/cancel':
-                if not commit.cancel():
+                ok = vault.cancel() if vault is not None else commit.cancel()
+                if not ok:
                     return self.reply(409, {'error': 'already promoted'})
                 return self.reply(200, login.state())
+            if self.path == '/result':
+                if vault is None:
+                    return self.reply(404, {'error': 'not found'})
+                payload = vault.claim()
+                if payload is None:
+                    return self.reply(409, {'error': 'not ready'})
+                return self.reply(200, payload)
             if self.path != '/code':
                 return self.reply(404, {'error': 'not found'})
             try:
@@ -504,7 +967,7 @@ def control_handler(login, digest, commit=None):
                 code = json.loads(self.rfile.read(length)).get('code')
             except (ValueError, AttributeError):
                 code = None
-            if not isinstance(code, str) or not CODE.fullmatch(code.strip()):
+            if not isinstance(code, str) or not valid_code(provider, code.strip()):
                 return self.reply(400, {'error': 'invalid'})
             written = login.write_code(code.strip())
             if not written:
@@ -512,6 +975,72 @@ def control_handler(login, digest, commit=None):
             self.reply(200, login.state())
 
     return Control
+
+
+def unified_serve(port, digest, provider, binary=None, staging_root=None,
+                  result_path=RESULT_PATH, seconds=BROWSER_SECONDS,
+                  claim_seconds=CLAIM_SECONDS, cancelled=None):
+    """Run a volume-less browser/device sign-in for `claude`, `codex`, or
+    `gemini` in an ephemeral scratch directory. Holds the verified credential
+    in memory only until one manager-authenticated `POST /result` claims it,
+    then clears memory and exits cleanly. Never writes credentials to logs or
+    `result_path`."""
+    if provider not in PROVIDERS:
+        raise ValueError('unsupported sign-in provider')
+    commit = Commit(cancelled)
+    cancelled = commit.cancelled
+    vault = ResultVault(commit)
+    parent = staging_root if staging_root and os.path.isdir(staging_root) else None
+    scratch_dir = tempfile.TemporaryDirectory(prefix=f'buzz-signin-{provider}-', dir=parent)
+    os.chmod(scratch_dir.name, 0o700)
+    login = UnifiedLogin(provider, scratch_dir.name, binary=binary)
+    server = http.server.ThreadingHTTPServer(
+        ('0.0.0.0', port),
+        control_handler(login, digest, commit, vault=vault, provider=provider),
+    )
+    server.daemon_threads = True
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    termination = None
+    deadline = time.monotonic() + seconds
+    try:
+        finished = login.run(deadline, cancelled)
+        if finished and not cancelled.is_set():
+            payload, reason = None, None
+            if login.exit_code != 0:
+                reason = 'failed'
+            elif provider == 'claude':
+                token = extract_claude_setup_token(login.take_post_code_output())
+                if token is None:
+                    reason = 'not_subscription'
+                else:
+                    payload = {'provider': 'claude', 'token': token, 'email': None}
+            elif provider == 'codex':
+                payload, reason = extract_codex_result(scratch_dir.name)
+            elif provider == 'gemini':
+                payload, reason = extract_gemini_result(scratch_dir.name, agy=binary or 'agy')
+            if payload is not None and not cancelled.is_set():
+                if vault.store(payload):
+                    payload = None
+                    login.set_ready_to_claim()
+                    wait_for = max(0.0, min(claim_seconds, deadline - time.monotonic()))
+                    vault.claimed_event.wait(timeout=wait_for)
+                    # Give the HTTP handler a brief moment to flush the 200 response.
+                    if vault.claimed:
+                        time.sleep(0.05)
+                        termination = {'claimed': True, 'provider': provider}
+            elif reason is not None and not cancelled.is_set():
+                termination = {'failed': True, 'provider': provider, 'reason': reason}
+    finally:
+        vault.clear()
+        login.take_post_code_output()
+        server.shutdown()
+        server.server_close()
+        scratch_dir.cleanup()
+        if termination is not None:
+            with open(result_path, 'w', encoding='utf-8') as handle:
+                handle.write(json.dumps(termination, separators=(',', ':')))
+    return termination
 
 
 def browser_serve(port, digest, config_dir, staging, claude='claude', result_path=RESULT_PATH,
@@ -598,10 +1127,17 @@ def main():
     if args.action == 'serve' and os.environ.get('BUZZ_CLAUDE_SIGNIN_FLOW') == 'browser':
         digest = os.environ['BUZZ_CLAUDE_SIGNIN_CONTROL_SHA256']
         port = int(os.environ.get('BUZZ_CLAUDE_SIGNIN_CONTROL_PORT', '7682'))
-        result = browser_serve(port, digest, os.environ['CLAUDE_CONFIG_DIR'],
-                               os.environ['BUZZ_CLAUDE_SIGNIN_STAGING'],
+        provider = os.environ.get('BUZZ_SIGNIN_PROVIDER', 'claude')
+        mode = os.environ.get('BUZZ_CLAUDE_SIGNIN_MODE', 'setup_token')
+        if mode == 'volume' and provider == 'claude':
+            result = browser_serve(port, digest, os.environ['CLAUDE_CONFIG_DIR'],
+                                   os.environ['BUZZ_CLAUDE_SIGNIN_STAGING'],
+                                   cancelled=cancel_on_sigterm())
+            sys.exit(0 if result is not None and subscribed(result) else 1)
+        result = unified_serve(port, digest, provider,
+                               staging_root=os.environ.get('BUZZ_CLAUDE_SIGNIN_STAGING'),
                                cancelled=cancel_on_sigterm())
-        sys.exit(0 if result is not None and subscribed(result) else 1)
+        sys.exit(0 if result is not None and result.get('claimed') is True else 1)
     if args.action == 'serve':
         digest = os.environ['BUZZ_CLAUDE_SIGNIN_TOKEN_SHA256']
         port = int(os.environ.get('BUZZ_CLAUDE_SIGNIN_PORT', '7681'))

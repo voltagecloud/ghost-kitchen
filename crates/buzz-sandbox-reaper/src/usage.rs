@@ -47,6 +47,9 @@ pub(crate) enum Reported {
     Available,
     /// `usage_limit` or `out_of_credits`.
     Exhausted { limit: String },
+    /// The account's brokered credentials were rejected or interrupted; the
+    /// owner must sign in again.
+    NeedsSignIn,
     /// No usable answer. Never treated as exhausted.
     Unknown,
 }
@@ -56,6 +59,7 @@ impl Reported {
         match self {
             Self::Available => "available",
             Self::Exhausted { .. } => "exhausted",
+            Self::NeedsSignIn => "needs_signin",
             Self::Unknown => "unknown",
         }
     }

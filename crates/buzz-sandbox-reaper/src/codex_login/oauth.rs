@@ -50,7 +50,7 @@ impl OAuth {
     }
 
     #[cfg(test)]
-    pub(super) fn local(endpoint: &str) -> Result<Self, Error> {
+    pub(crate) fn local(endpoint: &str) -> Result<Self, Error> {
         let url = Url::parse(endpoint).map_err(|_| Error::Upstream)?;
         if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") {
             return Err(Error::Upstream);
@@ -58,7 +58,7 @@ impl OAuth {
         Self::endpoint(endpoint)
     }
 
-    pub(super) async fn refresh(&self, previous: &Tokens) -> Result<Tokens, Error> {
+    pub(crate) async fn refresh(&self, previous: &Tokens) -> Result<Tokens, Error> {
         let response = self
             .client
             .post(&self.endpoint)

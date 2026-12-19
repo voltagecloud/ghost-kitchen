@@ -166,7 +166,9 @@ async fn fixture(routes: Value) -> Fixture {
                 serde_json::from_value(json!("at-synthetic-worker")).unwrap(),
             )
         }),
+        codex_grant: None,
         token: None,
+        token_expires_at: None,
     };
     Store::write(
         client.clone(),

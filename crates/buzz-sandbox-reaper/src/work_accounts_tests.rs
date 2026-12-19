@@ -648,7 +648,9 @@ fn stored_account(c: char, provider: &str, status: Status, created_at: u64) -> S
                 serde_json::from_value(json!("at-fixture")).unwrap(),
             )
         }),
+        codex_grant: None,
         token: None,
+        token_expires_at: None,
     }
 }
 
@@ -765,4 +767,158 @@ async fn codex_worker_grants_require_a_saved_token_and_matching_provider_and_sta
             "work_accounts_unavailable"
         );
     }
+}
+
+#[tokio::test]
+async fn renew_and_discard_are_gateway_allowed_and_discard_only_removes_never_ready_pending() {
+    let renew: Request = serde_json::from_value(
+        json!({"action": "renew", "account": format!("wa_{}", "a".repeat(26))}),
+    )
+    .unwrap();
+    assert!(renew.gateway_may());
+    assert!(matches!(
+        renew.signin(),
+        Some(SignIn::Start(_, crate::claude_signin::Flow::Browser))
+    ));
+
+    let state = fresh();
+    let added = call(
+        &state,
+        json!({"action": "connect", "revision": "", "provider": "gemini"}),
+        true,
+    )
+    .await;
+    assert_eq!(added["ok"], true);
+    let rev = added["revision"].as_str().unwrap().to_owned();
+    let id = added["accounts"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(added["accounts"][0]["alias"], "Gemini");
+
+    let discard_req: Request =
+        serde_json::from_value(json!({"action": "discard", "revision": &rev, "account": &id}))
+            .unwrap();
+    assert!(discard_req.gateway_may());
+
+    let after = call(
+        &state,
+        json!({"action": "discard", "revision": rev, "account": id}),
+        true,
+    )
+    .await;
+    assert_eq!(after["ok"], true);
+    assert!(after["accounts"].as_array().unwrap().is_empty());
+
+    // Ready account cannot be discarded.
+    let added = call(
+        &state,
+        json!({"action": "connect", "revision": after["revision"], "provider": "claude"}),
+        true,
+    )
+    .await;
+    let rev = added["revision"].as_str().unwrap().to_owned();
+    let claude_id = added["accounts"][0]["id"].as_str().unwrap().to_owned();
+    let tokenized = call(
+        &state,
+        json!({"action": "set_token", "revision": rev, "account": claude_id, "token": CLAUDE_TOKEN}),
+        true,
+    )
+    .await;
+    let refused = call(
+        &state,
+        json!({"action": "discard", "revision": tokenized["revision"], "account": claude_id}),
+        true,
+    )
+    .await;
+    assert_eq!(refused["code"], "invalid_work_accounts");
+}
+
+#[test]
+fn hosted_accounts_emits_v1_for_tokens_and_v2_for_codex_grant_and_gemini_and_skips_expired() {
+    let mut claude = stored_account('a', "claude", Status::Ready, 1);
+    claude.token = Some(token(CLAUDE_TOKEN));
+    claude.token_expires_at = Some(2_000);
+
+    let mut expired_claude = stored_account('b', "claude", Status::Ready, 2);
+    expired_claude.token = Some(token(CLAUDE_TOKEN));
+    expired_claude.token_expires_at = Some(1_000);
+
+    // Claude-only store stays version 1 (rolling-upgrade safe) and skips expired token.
+    let v1_store = Store {
+        accounts: vec![claude.clone(), expired_claude],
+        ..Default::default()
+    };
+    let v1_text = hosted_accounts_at(&v1_store, 1_500).unwrap().unwrap();
+    let v1: Value = serde_json::from_str(&v1_text).unwrap();
+    assert_eq!(v1["version"], 1);
+    assert_eq!(v1["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(v1["accounts"][0]["id"], claude.id);
+
+    // Adding a Codex broker grant and Ready Gemini login upgrades output to version 2.
+    let mut codex = stored_account('c', "codex", Status::Ready, 3);
+    codex.codex_worker = None;
+    codex.codex_grant = Some(CodexBrokerGrant {
+        url: "https://codex-refresh.buzz-sandbox-manager.svc.cluster.local:8443/oauth/token".into(),
+        ca_certificate: "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n".into(),
+        refresh_token: format!("{}.{}.seed", codex.id, "a".repeat(32)),
+    });
+    let mut gemini = stored_account('d', "gemini", Status::Ready, 4);
+    let login_b64 = STANDARD.encode(
+        json!({"auth_method": "consumer", "id_token_email": "dev@voltage.cloud",
+            "token": {"access_token": "ya29.fixture"}})
+        .to_string(),
+    );
+    gemini.gemini_login = Some(GeminiLogin::new(login_b64.clone()));
+
+    let v2_store = Store {
+        accounts: vec![gemini.clone(), codex.clone(), claude.clone()],
+        ..Default::default()
+    };
+    let v2_text = hosted_accounts_at(&v2_store, 1_500).unwrap().unwrap();
+    let v2: Value = serde_json::from_str(&v2_text).unwrap();
+    assert_eq!(v2["version"], 2);
+    let rows = v2["accounts"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["provider"], "claude");
+    assert_eq!(rows[0]["token"], CLAUDE_TOKEN);
+    assert_eq!(rows[1]["provider"], "codex");
+    assert_eq!(
+        rows[1]["grant"]["refresh_token"],
+        codex.codex_grant.as_ref().unwrap().refresh_token
+    );
+    assert_eq!(rows[2]["provider"], "gemini");
+    assert_eq!(rows[2]["login"], login_b64);
+}
+
+#[tokio::test]
+async fn revoking_a_broker_backed_codex_account_preserves_revoked_worker_tombstone() {
+    let state = fresh();
+    let client = sandbox_fake::client(&state);
+    let mut codex = stored_account('k', "codex", Status::Ready, 1);
+    codex.codex_worker = None;
+    codex.codex_grant = Some(CodexBrokerGrant {
+        url: "https://codex-refresh.buzz-sandbox-manager.svc.cluster.local:8443/oauth/token".into(),
+        ca_certificate: "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n".into(),
+        refresh_token: format!("{}.{}.seed", codex.id, "b".repeat(32)),
+    });
+    let written = Store::write(
+        client.clone(),
+        NS,
+        owner().public_key(),
+        "",
+        vec![codex.clone()],
+        Pool::default(),
+    )
+    .await
+    .unwrap();
+    let reply = call(
+        &state,
+        json!({"action": "revoke", "revision": written.revision, "account": codex.id}),
+        true,
+    )
+    .await;
+    assert_eq!(reply["ok"], true);
+    let reloaded = load(&state).await;
+    let entry = reloaded.get(&codex.id).unwrap();
+    assert_eq!(entry.status, Status::Revoked);
+    assert!(entry.codex_grant.is_none());
+    assert_eq!(entry.codex_worker, Some(CodexWorker::Revoked));
 }
