@@ -18,9 +18,13 @@ spec:
         {{- with .Values.warmPool.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- with .Values.warmPool.podAnnotations }}
+      {{- if or .Values.warmPool.podAnnotations .Values.warmPool.toolIsolation }}
       annotations:
-        {{- toYaml . | nindent 8 }}
+        {{- $annotations := .Values.warmPool.podAnnotations | default dict }}
+        {{- if .Values.warmPool.toolIsolation }}
+        {{- $annotations = merge (dict "eks.amazonaws.com/skip-containers" "agent,tools") $annotations }}
+        {{- end }}
+        {{- toYaml $annotations | nindent 8 }}
       {{- end }}
     spec:
       restartPolicy: Never
@@ -82,6 +86,60 @@ spec:
               value: /home/agent-provider/.gitconfig
             - name: GIT_CONFIG_NOSYSTEM
               value: "1"
+            - name: GIT_CONFIG_COUNT
+              value: "13"
+            - name: GIT_CONFIG_KEY_0
+              value: core.fsmonitor
+            - name: GIT_CONFIG_VALUE_0
+              value: "false"
+            - name: GIT_CONFIG_KEY_1
+              value: core.hooksPath
+            - name: GIT_CONFIG_VALUE_1
+              value: /dev/null
+            - name: GIT_CONFIG_KEY_2
+              value: credential.helper
+            - name: GIT_CONFIG_VALUE_2
+              value: ""
+            - name: GIT_CONFIG_KEY_3
+              value: core.sshCommand
+            - name: GIT_CONFIG_VALUE_3
+              value: ssh
+            - name: GIT_CONFIG_KEY_4
+              value: core.pager
+            - name: GIT_CONFIG_VALUE_4
+              value: cat
+            - name: GIT_CONFIG_KEY_5
+              value: core.editor
+            - name: GIT_CONFIG_VALUE_5
+              value: "true"
+            - name: GIT_CONFIG_KEY_6
+              value: core.askPass
+            - name: GIT_CONFIG_VALUE_6
+              value: ""
+            - name: GIT_CONFIG_KEY_7
+              value: protocol.ext.allow
+            - name: GIT_CONFIG_VALUE_7
+              value: never
+            - name: GIT_CONFIG_KEY_8
+              value: diff.external
+            - name: GIT_CONFIG_VALUE_8
+              value: ""
+            - name: GIT_CONFIG_KEY_9
+              value: core.attributesFile
+            - name: GIT_CONFIG_VALUE_9
+              value: /dev/null
+            - name: GIT_CONFIG_KEY_10
+              value: filter.lfs.clean
+            - name: GIT_CONFIG_VALUE_10
+              value: ""
+            - name: GIT_CONFIG_KEY_11
+              value: filter.lfs.smudge
+            - name: GIT_CONFIG_VALUE_11
+              value: ""
+            - name: GIT_CONFIG_KEY_12
+              value: filter.lfs.process
+            - name: GIT_CONFIG_VALUE_12
+              value: ""
             - name: CLAUDE_CONFIG_DIR
               value: /home/agent/.claude
             {{- end }}

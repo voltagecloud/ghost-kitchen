@@ -173,14 +173,9 @@ impl Target {
             .provider_config
             .as_object_mut()
             .ok_or("provider_config must be an object")?;
-        // Only managed defaults may choose an EKS projection and its account.
-        if defaults
-            .get("pod_options")
-            .and_then(|opts| opts.get("eks_irsa"))
-            .is_some()
-        {
-            config.remove("service_account");
-        }
+        // Only managed defaults (or manager routing / deny-only) may select a
+        // ServiceAccount or EKS IRSA projection; never the wire request.
+        config.remove("service_account");
         if let Some(options) = config
             .get_mut("pod_options")
             .and_then(serde_json::Value::as_object_mut)

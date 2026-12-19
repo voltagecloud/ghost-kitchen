@@ -347,7 +347,17 @@ impl DenyOnly {
                 }
             }
         }
-        let channel = channel_of(event)?;
+        let channel = match event_channel(event) {
+            EventChannel::None => return None,
+            EventChannel::Single(channel) => channel,
+            EventChannel::Ambiguous => {
+                tracing::warn!(
+                    sibling = %sibling,
+                    "event carries ambiguous or malformed h tags; failing closed"
+                );
+                return Some(Refusal::Unchecked);
+            }
+        };
         let filter = serde_json::json!({
             "kinds": [KIND_AGENT_CHANNEL_GRANT],
             "authors": [owner.to_hex()],
@@ -567,17 +577,40 @@ fn has_tag(event: &Event, name: &str) -> bool {
         .any(|tag| tag.as_slice().first().map(String::as_str) == Some(name))
 }
 
-/// The event's NIP-29 channel, from its single `h` tag.
-fn channel_of(event: &Event) -> Option<Uuid> {
-    let mut channels = event
+/// Result of inspecting an event's `h` tags without conflating "no channel tag"
+/// (e.g. a DM) with "multiple or malformed channel tags" (which must fail closed).
+enum EventChannel {
+    None,
+    Single(Uuid),
+    Ambiguous,
+}
+
+fn event_channel(event: &Event) -> EventChannel {
+    let mut h_tags = event
         .tags
         .iter()
-        .filter(|t| t.as_slice().first().map(String::as_str) == Some("h"))
-        .filter_map(|t| t.as_slice().get(1))
-        .filter_map(|v| Uuid::parse_str(v).ok());
-    match (channels.next(), channels.next()) {
-        (Some(channel), None) => Some(channel),
-        _ => None,
+        .filter(|t| t.as_slice().first().map(String::as_str) == Some("h"));
+    let Some(first) = h_tags.next() else {
+        return EventChannel::None;
+    };
+    if h_tags.next().is_some() {
+        return EventChannel::Ambiguous;
+    }
+    match first
+        .as_slice()
+        .get(1)
+        .and_then(|v| Uuid::parse_str(v).ok())
+    {
+        Some(channel) => EventChannel::Single(channel),
+        None => EventChannel::Ambiguous,
+    }
+}
+
+/// The event's NIP-29 channel, from its single `h` tag.
+fn channel_of(event: &Event) -> Option<Uuid> {
+    match event_channel(event) {
+        EventChannel::Single(channel) => Some(channel),
+        EventChannel::None | EventChannel::Ambiguous => None,
     }
 }
 

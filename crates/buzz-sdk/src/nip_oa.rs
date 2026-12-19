@@ -319,6 +319,64 @@ pub fn verify_auth_tag_for_auth_event(
     Ok(owner_pubkey)
 }
 
+/// Verify a NIP-OA credential against a specific signed Nostr event's kind and
+/// `created_at` timestamp.
+///
+/// Unlike [`verify_auth_tag_for_auth_event`] (which is for connection-level
+/// NIP-AA admission and ignores `kind=` clauses), this function evaluates every
+/// condition clause per NIP-OA: `kind=<n>` requires exact equality with
+/// `event_kind`, and `created_at<` / `created_at>` are enforced strictly
+/// against `event_created_at`. Unknown non-empty clauses fail closed.
+///
+/// # Errors
+///
+/// Returns [`SdkError::InvalidInput`] when the credential is invalid or the
+/// event fails any `kind=` or `created_at` condition.
+pub fn verify_auth_tag_for_event(
+    auth_tag_json: &str,
+    agent_pubkey: &PublicKey,
+    event_kind: u16,
+    event_created_at: u64,
+) -> Result<PublicKey, SdkError> {
+    let parsed = parse_auth_tag_fields(auth_tag_json)?;
+    let owner_pubkey = verify_parsed_auth_tag(&parsed, agent_pubkey)?;
+
+    if parsed.conditions.is_empty() {
+        return Ok(owner_pubkey);
+    }
+
+    for clause in parsed.conditions.split('&') {
+        let satisfied = if let Some(value) = clause.strip_prefix("kind=") {
+            let expected = value
+                .parse::<u16>()
+                .map_err(|e| SdkError::InvalidInput(format!("invalid kind= clause: {e}")))?;
+            event_kind == expected
+        } else if let Some(value) = clause.strip_prefix("created_at<") {
+            let bound = value
+                .parse::<u64>()
+                .map_err(|e| SdkError::InvalidInput(format!("invalid created_at< bound: {e}")))?;
+            event_created_at < bound
+        } else if let Some(value) = clause.strip_prefix("created_at>") {
+            let bound = value
+                .parse::<u64>()
+                .map_err(|e| SdkError::InvalidInput(format!("invalid created_at> bound: {e}")))?;
+            event_created_at > bound
+        } else {
+            return Err(SdkError::InvalidInput(format!(
+                "unsupported condition clause: {clause:?}"
+            )));
+        };
+
+        if !satisfied {
+            return Err(SdkError::InvalidInput(format!(
+                "event (kind={event_kind}, created_at={event_created_at}) does not satisfy {clause}"
+            )));
+        }
+    }
+
+    Ok(owner_pubkey)
+}
+
 /// Parse a NIP-OA `auth` tag JSON string into a [`Tag`] without verifying the
 /// signature.
 ///
@@ -688,6 +746,48 @@ mod tests {
         assert_eq!(
             verify_auth_tag_for_auth_event(&in_window, &agent_pubkey, 200)
                 .expect("in-window credential passes"),
+            owner_keys.public_key()
+        );
+    }
+
+    #[test]
+    fn event_verification_enforces_kind_and_time_conditions() {
+        let owner_keys = Keys::generate();
+        let agent_pubkey = Keys::generate().public_key();
+
+        let unrestricted =
+            compute_auth_tag(&owner_keys, &agent_pubkey, "").expect("sign unrestricted credential");
+        assert_eq!(
+            verify_auth_tag_for_event(&unrestricted, &agent_pubkey, 24210, 200)
+                .expect("unrestricted credential passes"),
+            owner_keys.public_key()
+        );
+
+        let chat_only = compute_auth_tag(
+            &owner_keys,
+            &agent_pubkey,
+            "kind=9&created_at>100&created_at<300",
+        )
+        .expect("sign kind=9 credential");
+        assert_eq!(
+            verify_auth_tag_for_event(&chat_only, &agent_pubkey, 9, 200)
+                .expect("matching kind passes"),
+            owner_keys.public_key()
+        );
+        assert!(
+            verify_auth_tag_for_event(&chat_only, &agent_pubkey, 24210, 200).is_err(),
+            "kind=9 attestation must be refused for kind=24210"
+        );
+        assert!(
+            verify_auth_tag_for_event(&chat_only, &agent_pubkey, 9, 300).is_err(),
+            "created_at<300 must remain strict"
+        );
+
+        let control_only = compute_auth_tag(&owner_keys, &agent_pubkey, "kind=24210")
+            .expect("sign kind=24210 credential");
+        assert_eq!(
+            verify_auth_tag_for_event(&control_only, &agent_pubkey, 24210, 200)
+                .expect("matching control kind passes"),
             owner_keys.public_key()
         );
     }

@@ -844,6 +844,24 @@ def claude_runner_check(profile, env, claude='claude', *, command_name=None, arg
             'The Claude account runner has no subscription sign-in. Sign in again in Ghost Kitchen Setup')
 
 
+# Loader and interpreter hijack variables scrubbed unconditionally before any
+# runner executes inside the credentialed agent container.
+UNSAFE_LOADER_VARIABLES = (
+    'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT', 'LD_DEBUG', 'LD_ORIGIN_PATH',
+    'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH',
+    'NODE_OPTIONS', 'NODE_PATH', 'NODE_EXTRA_CA_CERTS',
+    'PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP', 'PYTHONUSERBASE', 'PYTHONINSPECT',
+    'BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS', 'PERL5OPT', 'RUBYOPT',
+)
+
+
+def scrub_loader_env(env):
+    for key in list(env):
+        upper = key.upper()
+        if upper.startswith(('LD_', 'DYLD_')) or upper in UNSAFE_LOADER_VARIABLES:
+            env.pop(key, None)
+
+
 def main():
     """Load the owner profile and cluster access before starting a session or worker."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -866,6 +884,7 @@ def main():
             start_build_job(worker_events)
             return
         env = bootstrap(gemini=False)
+        scrub_loader_env(env)
         step('configuring staging cluster diagnostics')
         install_cluster_access(env)
         os.umask(buzz_env.workspace_umask(env))
@@ -903,10 +922,8 @@ def main():
             env['BUZZ_ACP_AGENT_COMMAND'] = ACP
             env['PATH'] = GOOGLE_ENV['PATH']
             env.pop('BUZZ_ACP_LAUNCH_PREFIX', None)
-            env.pop('LD_PRELOAD', None)
-            env.pop('LD_LIBRARY_PATH', None)
-            env.pop('LD_AUDIT', None)
             arguments = remaining
+        scrub_loader_env(env)
         # Ensure workspace-visible operations and the exec'd harness inherit the
         # shared group-writable umask (002) under tool isolation rather than 077.
         os.umask(buzz_env.workspace_umask(env))

@@ -64,15 +64,52 @@ pub async fn call_load_skill(arguments: &Value, skills: &[SkillEntry]) -> ToolRe
         }
     };
 
-    // Read the file off the async executor to avoid blocking a Tokio worker.
+    // Read the file off the async executor, re-verifying that neither the skill
+    // directory nor SKILL.md was swapped for an escaping symlink after discovery.
     let skill_path = entry.path.clone();
-    let raw = match tokio::task::spawn_blocking(move || std::fs::read_to_string(&skill_path))
-        .await
-        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+    let skill_name_owned = name.to_owned();
+    let raw = match tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let skill_dir = skill_path
+            .parent()
+            .ok_or_else(|| format!("could not determine skill directory for {skill_name_owned:?}"))?;
+        if skill_dir
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            return Err(format!(
+                "refusing to load {skill_name_owned:?}: skill directory is a symlink"
+            ));
+        }
+        let canonical_dir = skill_dir
+            .canonicalize()
+            .map_err(|e| format!("could not canonicalize skill directory: {e}"))?;
+        #[cfg(unix)]
+        let dir_dev = {
+            use std::os::unix::fs::MetadataExt;
+            Some(
+                std::fs::metadata(&canonical_dir)
+                    .map_err(|e| format!("could not stat skill directory: {e}"))?
+                    .dev(),
+            )
+        };
+        #[cfg(not(unix))]
+        let dir_dev = None;
+        let safe_path = crate::hints::confine_regular_file(&skill_path, &canonical_dir, dir_dev)
+            .ok_or_else(|| {
+                format!(
+                    "refusing to load {skill_name_owned:?}: SKILL.md resolves outside the skill directory"
+                )
+            })?;
+        std::fs::read_to_string(&safe_path)
+            .map_err(|e| format!("could not read {:?}: {e}", skill_path))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("task failed: {e}")))
     {
         Ok(s) => s,
         Err(e) => {
-            return error_result(&format!("load_skill: could not read {:?}: {e}", entry.path));
+            return error_result(&format!("load_skill: {e}"));
         }
     };
 
@@ -172,9 +209,18 @@ async fn load_supporting_file(
         }
     };
 
-    // Traversal guard: canonicalize both paths and verify the file stays inside
-    // the skill directory. Fail hard if the skill directory itself can't be
-    // canonicalized — a degraded guard is worse than no guard.
+    // Traversal guard: refuse if skill_dir itself became a symlink, canonicalize
+    // both paths, verify same filesystem device and strict containment, and read
+    // the verified canonical path directly.
+    if skill_dir
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return error_result(&format!(
+            "load_skill: refusing to load {skill_name:?}/{rel_path}: skill directory is a symlink"
+        ));
+    }
     let canonical_skill_dir = match skill_dir.canonicalize() {
         Ok(p) => p,
         Err(e) => {
@@ -183,18 +229,42 @@ async fn load_supporting_file(
             ));
         }
     };
+    #[cfg(unix)]
+    let dir_dev = {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata(&canonical_skill_dir) {
+            Ok(m) => Some(m.dev()),
+            Err(e) => {
+                return error_result(&format!(
+                    "load_skill: could not stat skill directory for {skill_name:?}: {e}"
+                ));
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let dir_dev: Option<u64> = None;
 
     // Clone the path so we can move it into spawn_blocking.
     let file_path = file_path.clone();
     let skill_name = skill_name.to_owned();
     let rel_path_owned = rel_path.clone();
 
-    match tokio::task::spawn_blocking(move || file_path.canonicalize().map(|c| (c, file_path)))
-        .await
-        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+    match tokio::task::spawn_blocking(move || {
+        let canonical_file = file_path.canonicalize()?;
+        Ok::<_, std::io::Error>(canonical_file)
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
     {
-        Ok((canonical_file, resolved_path)) if canonical_file.starts_with(&canonical_skill_dir) => {
-            match tokio::task::spawn_blocking(move || std::fs::read_to_string(&resolved_path))
+        Ok(canonical_file)
+            if crate::hints::confine_regular_file(
+                &canonical_file,
+                &canonical_skill_dir,
+                dir_dev,
+            )
+            .is_some() =>
+        {
+            match tokio::task::spawn_blocking(move || std::fs::read_to_string(&canonical_file))
                 .await
                 .unwrap_or_else(|e| Err(std::io::Error::other(e)))
             {

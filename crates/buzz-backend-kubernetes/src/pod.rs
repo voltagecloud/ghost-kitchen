@@ -61,8 +61,8 @@ const PROVIDER_HOME_PATH: &str = buzz_sdk::isolation::PROVIDER_HOME_PATH;
 /// Git settings the provider's git runs with. `GIT_CONFIG_COUNT` entries are
 /// command-line scope and win over the workspace's `.git/config`, which tools
 /// can write: no fsmonitor, hooks, credential helper, ssh command, pager,
-/// editor, askpass or external protocol helpers.
-const PROVIDER_GIT_CONFIG: [(&str, &str); 8] = [
+/// editor, askpass, external diff/attributes/LFS filters, or external protocol helpers.
+const PROVIDER_GIT_CONFIG: [(&str, &str); 13] = [
     ("core.fsmonitor", "false"),
     ("core.hooksPath", "/dev/null"),
     ("credential.helper", ""),
@@ -71,6 +71,11 @@ const PROVIDER_GIT_CONFIG: [(&str, &str); 8] = [
     ("core.editor", "true"),
     ("core.askPass", ""),
     ("protocol.ext.allow", "never"),
+    ("diff.external", ""),
+    ("core.attributesFile", "/dev/null"),
+    ("filter.lfs.clean", ""),
+    ("filter.lfs.smudge", ""),
+    ("filter.lfs.process", ""),
 ];
 
 /// Environment that gives the provider its own HOME, Claude config directory
@@ -1433,6 +1438,11 @@ mod tests {
             ("core.hooksPath", "/dev/null"),
             ("credential.helper", ""),
             ("core.sshCommand", "ssh"),
+            ("diff.external", ""),
+            ("core.attributesFile", "/dev/null"),
+            ("filter.lfs.clean", ""),
+            ("filter.lfs.smudge", ""),
+            ("filter.lfs.process", ""),
         ] {
             assert!(pairs.contains(&want), "missing git setting {want:?}");
         }

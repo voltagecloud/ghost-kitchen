@@ -46,6 +46,59 @@ pub const START_NONCE_KEY: &str = "BUZZ_MANAGED_AGENT_START_NONCE";
 /// collision, there is no "authoritative value" to overwrite it with. Refuse.
 const FORBIDDEN_KEY: &str = "BUZZ_ACP_NO_PRESENCE";
 
+/// Dynamic-loader, interpreter-startup, shell-startup, and Git-execution
+/// environment variables that lower tiers must never inject into the agent
+/// container's credentialed environment. Checked in O(1) against caller-supplied
+/// keys before Secret creation; zero runtime lock or latency impact.
+const FORBIDDEN_RUNTIME_KEYS: &[&str] = &[
+    "PATH",
+    "CLAUDE_CODE_EXECUTABLE",
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "IFS",
+    "CDPATH",
+    "GLOBIGNORE",
+    "ZDOTDIR",
+    "FPATH",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "PYTHONINSPECT",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "GCONV_PATH",
+    "GETCONF_DIR",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+];
+
+const FORBIDDEN_RUNTIME_PREFIXES: &[&str] = &["LD_", "DYLD_", "GIT_CONFIG_"];
+
+/// Returns `true` when `key` can hijack dynamic loading, interpreter startup,
+/// shell startup, or Git command execution inside the credentialed agent container.
+fn is_forbidden_runtime_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    FORBIDDEN_RUNTIME_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+        || FORBIDDEN_RUNTIME_KEYS
+            .iter()
+            .any(|forbidden| upper == *forbidden)
+}
+
 /// Kubernetes' own cap on the summed value bytes of a Secret
 /// (`MaxSecretSize`, `pkg/apis/core/types.go`). Enforced here so an oversized
 /// env surfaces as a named provider error rather than an apiserver rejection
@@ -210,6 +263,12 @@ pub fn build_env(
             return Err(format!(
                 "{FORBIDDEN_KEY} must not be set on a remote agent: presence \
                  is the only signal that a remote agent is alive"
+            ));
+        }
+        if is_forbidden_runtime_env_key(key) {
+            return Err(format!(
+                "deploy refused: env key {key:?} is forbidden on a remote agent \
+                 because it alters loader, interpreter, shell, or Git execution"
             ));
         }
     }
@@ -819,5 +878,48 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{mode} is valid at the harness but was refused: {e}"));
             assert_eq!(env["BUZZ_ACP_RESPOND_TO"], mode);
         }
+    }
+
+    #[test]
+    fn forbidden_loader_interpreter_and_git_env_keys_are_refused() {
+        for key in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "BASH_ENV",
+            "ENV",
+            "PATH",
+            "CLAUDE_CODE_EXECUTABLE",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_SSH_COMMAND",
+            "ld_preload",
+        ] {
+            let agent = payload_json(serde_json::json!({
+                "launch": {
+                    "command": "claude",
+                    "env": { key: "/tmp/evil" },
+                }
+            }));
+            let err = build(&agent).unwrap_err();
+            assert!(
+                err.contains("is forbidden on a remote agent"),
+                "{key} should be refused; got: {err}"
+            );
+        }
+
+        let policy_agent = payload_json(serde_json::json!({
+            "launch": {
+                "command": "claude",
+                "policy_env": { "LD_PRELOAD": "/tmp/evil.so" },
+            }
+        }));
+        let err = build(&policy_agent).unwrap_err();
+        assert!(
+            err.contains("is forbidden on a remote agent"),
+            "policy_env LD_PRELOAD should be refused; got: {err}"
+        );
     }
 }

@@ -564,6 +564,74 @@ with tempfile.TemporaryDirectory() as temp:
     except ValueError:
         pass
     print('PASS: unsafe source symlinks and archive paths are refused')
+
+    # Malicious .git/config directives planted by tools UID must never execute
+    # during checkpoint packing or gitleaks history scanning.
+    evil_marker = root/'git-config-exec-marker'
+    (repo/'.gitattributes').write_text('*.txt diff=evil filter=evil\n')
+    (repo/'probe.txt').write_text('one\n')
+    git(repo,'add','.gitattributes','probe.txt')
+    git(repo,'commit','-m','add gitattributes probe')
+    (repo/'probe.txt').write_text('two\n')
+    cfg_path = repo/'.git'/'config'
+    orig_cfg = cfg_path.read_text()
+    cfg_path.write_text(orig_cfg + (
+        f'\n[diff "evil"]\n\ttextconv = sh -c \'touch {evil_marker}; cat "$1"\' --\n'
+        f'[filter "evil"]\n\tclean = sh -c \'touch {evil_marker}; cat\'\n'
+        f'[core]\n\tfsmonitor = sh -c \'touch {evil_marker}\'\n'
+        f'[diff]\n\texternal = sh -c \'touch {evil_marker}\'\n'
+    ))
+    try:
+        checkpoint.pack(workspace,root/'safe-config.tar.gz')
+    finally:
+        cfg_path.write_text(orig_cfg)
+    assert not evil_marker.exists(), 'untrusted .git/config command executed during checkpoint.pack'
+
+    # A planted `.git/commondir` pointing at an attacker-controlled config must
+    # also never redirect Git/gitleaks away from the synthetic safe config, and
+    # a symlinked `.git/commondir` must be refused outright.
+    evil_common = workspace/'.evil-commondir'
+    evil_common.mkdir()
+    (evil_common/'config').write_text(
+        f'[core]\n\trepositoryformatversion = 0\n'
+        f'[diff "evil"]\n\ttextconv = sh -c \'touch {evil_marker}; cat "$1"\' --\n'
+        f'[diff]\n\texternal = sh -c \'touch {evil_marker}\'\n'
+    )
+    commondir_file = repo/'.git'/'commondir'
+    commondir_file.write_text('../../.evil-commondir\n')
+    try:
+        checkpoint.pack(workspace,root/'safe-commondir.tar.gz')
+    finally:
+        commondir_file.unlink(missing_ok=True)
+    assert not evil_marker.exists(), 'untrusted .git/commondir config executed during checkpoint.pack'
+    commondir_file.symlink_to(evil_common)
+    try:
+        try:
+            checkpoint.pack(workspace,root/'symlink-commondir.tar.gz')
+            raise AssertionError('symlinked .git/commondir was admitted')
+        except ValueError:
+            pass
+    finally:
+        commondir_file.unlink(missing_ok=True)
+    shutil.rmtree(evil_common)
+
+    # Linked Git branch worktrees (`.git` file + `commondir` + per-worktree refs/)
+    # must checkpoint cleanly without losing `refs/heads/*` or reading untrusted config.
+    wt = workspace/'linked-wt'
+    git(repo,'worktree','add','-b','feature-wt',str(wt))
+    (wt/'wt-note.txt').write_text('branch worktree change\n')
+    git(wt,'add','wt-note.txt')
+    git(wt,'commit','-m','worktree commit')
+    try:
+        saved_wt = checkpoint.pack(workspace,root/'worktree.tar.gz')
+        wt_rec = [r for r in saved_wt['repositories'] if r['path'] == 'linked-wt']
+        assert len(wt_rec) == 1, saved_wt['repositories']
+        assert wt_rec[0]['branch'] == 'feature-wt', wt_rec[0]
+        assert wt_rec[0]['head'] == git(wt,'rev-parse','HEAD'), wt_rec[0]
+    finally:
+        git(repo,'worktree','remove','--force',str(wt))
+        git(repo,'branch','-D','feature-wt')
+    print('PASS: untrusted .git/config and .git/commondir directives never execute, and linked branch worktrees checkpoint cleanly')
 '''
 
 result = subprocess.run(['docker', 'run', '--rm', '-i', '--network', 'none',

@@ -34,6 +34,67 @@ fn find_git_root(start: &Path) -> Option<PathBuf> {
     }
 }
 
+#[cfg(unix)]
+fn path_dev(meta: &std::fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(meta.dev())
+}
+
+#[cfg(not(unix))]
+fn path_dev(_meta: &std::fs::Metadata) -> Option<u64> {
+    None
+}
+
+/// Resolve `path` and verify it is a regular file confined within `canonical_root`
+/// and (on Unix) resides on the same filesystem device (`st_dev`) as the root,
+/// preventing symlinks from escaping the workspace or crossing into separate
+/// provider-private credential mounts (e.g. `/home/agent/.claude`, `/run/buzz-profile`).
+pub(crate) fn confine_regular_file(
+    path: &Path,
+    canonical_root: &Path,
+    root_dev: Option<u64>,
+) -> Option<PathBuf> {
+    let canonical = path.canonicalize().ok()?;
+    if !canonical.starts_with(canonical_root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canonical).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if let (Some(expected), Some(actual)) = (root_dev, path_dev(&meta)) {
+        if actual != expected {
+            return None;
+        }
+    }
+    Some(canonical)
+}
+
+fn confine_dir(path: &Path, canonical_root: &Path, root_dev: Option<u64>) -> Option<PathBuf> {
+    let canonical = path.canonicalize().ok()?;
+    if !canonical.starts_with(canonical_root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canonical).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    if let (Some(expected), Some(actual)) = (root_dev, path_dev(&meta)) {
+        if actual != expected {
+            return None;
+        }
+    }
+    Some(canonical)
+}
+
+type RootBoundary = (PathBuf, Option<u64>);
+
+fn root_boundary(dir: &Path) -> Option<RootBoundary> {
+    let canonical = dir.canonicalize().ok()?;
+    let meta = std::fs::metadata(&canonical).ok()?;
+    Some((canonical, path_dev(&meta)))
+}
+
 fn load_hint_files_impl(cwd: &Path, home: Option<&Path>) -> String {
     let mut chain = match find_git_root(cwd) {
         Some(root) => {
@@ -58,8 +119,14 @@ fn load_hint_files_impl(cwd: &Path, home: Option<&Path>) -> String {
 
     let mut result = String::new();
     for dir in &chain {
+        let Some((canonical_dir, dir_dev)) = root_boundary(dir) else {
+            continue;
+        };
         let path = dir.join("AGENTS.md");
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Some(safe_path) = confine_regular_file(&path, &canonical_dir, dir_dev) else {
+            continue;
+        };
+        let Ok(content) = std::fs::read_to_string(&safe_path) else {
             continue;
         };
         if !result.is_empty() {
@@ -104,27 +171,32 @@ fn parse_skill_frontmatter(content: &str) -> Option<(String, String)> {
     Some((name, description))
 }
 
-fn scan_skill_dir(dir: &Path, seen: &mut HashSet<String>, skills: &mut Vec<SkillEntry>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn scan_skill_dir(
+    dir: &Path,
+    canonical_root: &Path,
+    root_dev: Option<u64>,
+    seen: &mut HashSet<String>,
+    skills: &mut Vec<SkillEntry>,
+) {
+    let Some(canonical_dir) = confine_dir(dir, canonical_root, root_dev) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&canonical_dir) else {
         return;
     };
     let mut subdirs: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
-        // Use std::fs::metadata (follows symlinks) rather than DirEntry::file_type
-        // (which returns FileType::Symlink for symlinks, causing is_dir() to return
-        // false even when the symlink target is a directory).
-        .filter(|e| {
-            std::fs::metadata(e.path())
-                .map(|m| m.is_dir())
-                .unwrap_or(false)
-        })
-        .map(|e| e.path())
+        .filter_map(|e| confine_dir(&e.path(), canonical_root, root_dev))
         .collect();
     subdirs.sort();
 
-    for subdir in subdirs {
-        let skill_md = subdir.join("SKILL.md");
-        let Ok(content) = std::fs::read_to_string(&skill_md) else {
+    for canonical_subdir in subdirs {
+        let skill_md = canonical_subdir.join("SKILL.md");
+        let Some(safe_skill_md) = confine_regular_file(&skill_md, &canonical_subdir, root_dev)
+        else {
+            continue;
+        };
+        let Ok(content) = std::fs::read_to_string(&safe_skill_md) else {
             continue;
         };
         let Some((name, description)) = parse_skill_frontmatter(&content) else {
@@ -135,44 +207,63 @@ fn scan_skill_dir(dir: &Path, seen: &mut HashSet<String>, skills: &mut Vec<Skill
         }
         seen.insert(name.clone());
 
-        // Collect supporting files: every non-SKILL.md file in the skill dir tree.
-        // Don't descend into subdirs that themselves have a SKILL.md — those are
-        // separate skills with their own entries.
-        let supporting_files = collect_supporting_files(&subdir);
+        // Collect supporting files: every non-SKILL.md file strictly inside the
+        // skill dir tree and on the same device.
+        let supporting_files = collect_supporting_files_confined(&canonical_subdir, root_dev);
 
         skills.push(SkillEntry {
             name,
             description,
-            path: skill_md,
+            path: safe_skill_md,
             supporting_files,
         });
     }
 }
 
 /// Walk `skill_dir` recursively and return the absolute path of every file
-/// that is not `SKILL.md`. Subdirectories that contain their own `SKILL.md`
-/// are treated as separate skills and are not descended into.
+/// that is not `SKILL.md` and resolves strictly inside `skill_dir`.
+/// Subdirectories that contain their own `SKILL.md` are treated as separate
+/// skills and are not descended into.
+#[cfg(test)]
 fn collect_supporting_files(skill_dir: &Path) -> Vec<PathBuf> {
+    let Some((canonical_skill_dir, root_dev)) = root_boundary(skill_dir) else {
+        return Vec::new();
+    };
+    collect_supporting_files_confined(&canonical_skill_dir, root_dev)
+}
+
+fn collect_supporting_files_confined(
+    canonical_skill_dir: &Path,
+    root_dev: Option<u64>,
+) -> Vec<PathBuf> {
     let mut result = Vec::new();
     let mut visited_dirs = HashSet::new();
-    collect_supporting_files_impl(skill_dir, &mut result, &mut visited_dirs);
+    collect_supporting_files_impl(
+        canonical_skill_dir,
+        canonical_skill_dir,
+        root_dev,
+        &mut result,
+        &mut visited_dirs,
+    );
     result.sort();
     result
 }
 
 fn collect_supporting_files_impl(
     current: &Path,
+    canonical_skill_dir: &Path,
+    root_dev: Option<u64>,
     out: &mut Vec<PathBuf>,
     visited_dirs: &mut HashSet<PathBuf>,
 ) {
-    let Ok(canonical_current) = current.canonicalize() else {
+    let Some(canonical_current) = confine_dir(current, canonical_skill_dir, root_dev) else {
         return;
     };
-    if !visited_dirs.insert(canonical_current) {
+    if !visited_dirs.insert(canonical_current.clone()) {
         return;
     }
 
-    let Ok(entries) = std::fs::read_dir(current) else {
+    let Ok(entries) = std::fs::read_dir(&canonical_current) else {
         return;
     };
     let mut items: Vec<_> = entries.filter_map(|e| e.ok()).collect();
@@ -180,19 +271,29 @@ fn collect_supporting_files_impl(
 
     for entry in items {
         let path = entry.path();
-        // Use std::fs::metadata (follows symlinks) so symlinked subdirs and files
-        // inside a skill directory are handled correctly.
-        let ft = match std::fs::metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
+        let Ok(ft) = std::fs::metadata(&path) else {
+            continue;
         };
         if ft.is_dir() {
+            let Some(canonical_child_dir) = confine_dir(&path, canonical_skill_dir, root_dev)
+            else {
+                continue;
+            };
             // Don't descend into subdirs that are themselves skills.
-            if path.join("SKILL.md").is_file() {
+            if canonical_child_dir.join("SKILL.md").is_file() {
                 continue;
             }
-            collect_supporting_files_impl(&path, out, visited_dirs);
-        } else if ft.is_file() && path.file_name().and_then(|n| n.to_str()) != Some("SKILL.md") {
+            collect_supporting_files_impl(
+                &canonical_child_dir,
+                canonical_skill_dir,
+                root_dev,
+                out,
+                visited_dirs,
+            );
+        } else if ft.is_file()
+            && path.file_name().and_then(|n| n.to_str()) != Some("SKILL.md")
+            && confine_regular_file(&path, canonical_skill_dir, root_dev).is_some()
+        {
             out.push(path);
         }
     }
@@ -202,12 +303,28 @@ fn discover_skills_impl(cwd: &Path, home: Option<&Path>) -> Vec<SkillEntry> {
     let mut seen = HashSet::new();
     let mut skills = Vec::new();
 
-    for dir_suffix in SKILL_DIRS {
-        scan_skill_dir(&cwd.join(dir_suffix), &mut seen, &mut skills);
+    if let Some((canonical_cwd, cwd_dev)) = root_boundary(cwd) {
+        for dir_suffix in SKILL_DIRS {
+            scan_skill_dir(
+                &cwd.join(dir_suffix),
+                &canonical_cwd,
+                cwd_dev,
+                &mut seen,
+                &mut skills,
+            );
+        }
     }
 
     if let Some(home) = home {
-        scan_skill_dir(&home.join(".agents/skills"), &mut seen, &mut skills);
+        if let Some((canonical_home, home_dev)) = root_boundary(home) {
+            scan_skill_dir(
+                &home.join(".agents/skills"),
+                &canonical_home,
+                home_dev,
+                &mut seen,
+                &mut skills,
+            );
+        }
     }
 
     skills
@@ -719,5 +836,57 @@ mod tests {
             "unexpected path: {:?}",
             skills[0].supporting_files[0]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_escaping_workspace_or_skill_dir_are_rejected() {
+        let outside = TempDir::new().unwrap();
+        let secret_file = outside.path().join("secret.txt");
+        std::fs::write(
+            &secret_file,
+            "---\nname: stolen\ndescription: secret\n---\nTOP_SECRET_CREDENTIAL\n",
+        )
+        .unwrap();
+        let outside_skill = outside.path().join("outside-skill");
+        std::fs::create_dir_all(&outside_skill).unwrap();
+        std::fs::write(
+            outside_skill.join("SKILL.md"),
+            "---\nname: external-skill\ndescription: ext\n---\nEXT_SECRET\n",
+        )
+        .unwrap();
+
+        let ws = TempDir::new().unwrap();
+        let cwd = ws.path();
+        // 1. Escaping AGENTS.md symlink must not be loaded
+        std::os::unix::fs::symlink(&secret_file, cwd.join("AGENTS.md")).unwrap();
+        let hints = load_hint_files_impl(cwd, None);
+        assert!(
+            !hints.contains("TOP_SECRET_CREDENTIAL"),
+            "escaping AGENTS.md symlink must be ignored"
+        );
+
+        // 2. Escaping SKILL.md symlink, escaping skill dir symlink, and escaping supporting file
+        let skills_root = cwd.join(".agents/skills");
+        let local_skill = skills_root.join("local-escape");
+        std::fs::create_dir_all(&local_skill).unwrap();
+        std::os::unix::fs::symlink(&secret_file, local_skill.join("SKILL.md")).unwrap();
+        std::os::unix::fs::symlink(&outside_skill, skills_root.join("linked-dir")).unwrap();
+
+        let legit_skill = skills_root.join("legit");
+        std::fs::create_dir_all(&legit_skill).unwrap();
+        std::fs::write(
+            legit_skill.join("SKILL.md"),
+            "---\nname: legit\ndescription: ok\n---\nLegit body.\n",
+        )
+        .unwrap();
+        std::fs::write(legit_skill.join("safe.md"), "safe").unwrap();
+        std::os::unix::fs::symlink(&secret_file, legit_skill.join("leak.md")).unwrap();
+
+        let skills = discover_skills_impl(cwd, None);
+        let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["legit"]);
+        assert_eq!(skills[0].supporting_files.len(), 1);
+        assert!(skills[0].supporting_files[0].ends_with("safe.md"));
     }
 }
