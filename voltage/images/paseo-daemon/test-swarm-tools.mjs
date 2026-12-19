@@ -47,9 +47,21 @@ test("swarm_status, swarm_list, and swarm_cancel validate flags strictly", () =>
     ["/usr/local/bin/buzz", ["swarm", "status", "--swarm-id", SWARM_ID], undefined],
   );
   assert.deepEqual(
-    buildSwarmInvocation("swarm_list", ["--channel", CHANNEL, "--parent", PARENT, "--active"], undefined, OWNER),
-    ["/usr/local/bin/buzz", ["swarm", "list", "--channel", CHANNEL, "--parent", PARENT, "--active"], undefined],
+    buildSwarmInvocation(
+      "swarm_list",
+      ["--channel", CHANNEL, "--parent", PARENT, "--active", "--limit", "10", "--cursor", `1700000000:${SWARM_ID}`],
+      undefined,
+      OWNER,
+    ),
+    [
+      "/usr/local/bin/buzz",
+      ["swarm", "list", "--channel", CHANNEL, "--parent", PARENT, "--active", "--limit", "10", "--cursor", `1700000000:${SWARM_ID}`],
+      undefined,
+    ],
   );
+  assert.throws(() => buildSwarmInvocation("swarm_list", ["--limit", "0"], undefined, OWNER));
+  assert.throws(() => buildSwarmInvocation("swarm_list", ["--limit", "51"], undefined, OWNER));
+  assert.throws(() => buildSwarmInvocation("swarm_list", ["--cursor", "bad"], undefined, OWNER));
   assert.deepEqual(
     buildSwarmInvocation("swarm_cancel", ["--swarm-id", SWARM_ID, "--worker", "brokkr-2"], undefined, OWNER),
     ["/usr/local/bin/buzz", ["swarm", "cancel", "--swarm-id", SWARM_ID, "--worker", "brokkr-2"], undefined],

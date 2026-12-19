@@ -266,6 +266,8 @@ async fn create_add_workers_list_and_cancel_duplicate_personas() {
             channel_id: Some(CHANNEL.into()),
             parent_thread_root: Some(parent),
             active_only: true,
+            cursor: None,
+            limit: None,
         },
     )
     .await;
@@ -305,7 +307,7 @@ async fn create_add_workers_list_and_cancel_duplicate_personas() {
         &owner,
         "swarm-add-after-cancel",
         SwarmRequest::AddWorkers(AddWorkersRequest {
-            swarm_id,
+            swarm_id: swarm_id.clone(),
             workers: vec![WorkerSpec {
                 roster_name: "brokkr-4".into(),
                 agent_pubkey: brokkr.public_key(),
@@ -313,7 +315,7 @@ async fn create_add_workers_list_and_cancel_duplicate_personas() {
                     &owner,
                     CHANNEL,
                     brokkr.public_key(),
-                    &swarm_id_2,
+                    &swarm_id,
                     "brokkr-4",
                     "late",
                 ),
@@ -464,7 +466,8 @@ async fn scheduler_respects_max_concurrency_and_launches_duplicate_personas() {
     assert_eq!(w3.state, WorkerState::Running);
     assert_eq!(stored.record.state, SwarmState::Active);
 
-    // Also verify classify_worker extracts swarm_summary from a terminated Pod's log.
+    // Also verify classify_worker detects Completed, pod UID mismatch (replaced),
+    // and confirmed Sandbox absence (sandbox_deleted).
     let sb_obj: kube::core::DynamicObject = serde_json::from_value(json!({
         "apiVersion": "agents.x-k8s.io/v1beta1",
         "kind": "Sandbox",
@@ -504,8 +507,7 @@ async fn scheduler_respects_max_concurrency_and_launches_duplicate_personas() {
                 "ready": false,
                 "state": {
                     "terminated": {
-                        "exitCode": 0,
-                        "message": "{\"version\":1,\"swarm_summary\":{\"last_reply_event_id\":\"abcd\",\"excerpt\":\"[brokkr-1] Opened PR #42\"}}"
+                        "exitCode": 0
                     }
                 }
             }]
@@ -516,15 +518,35 @@ async fn scheduler_respects_max_concurrency_and_launches_duplicate_personas() {
         Some(&sb_obj),
         Some(&pod_obj),
         &owner.public_key().to_hex(),
+        Some("pod-uid-1"),
         chrono::Utc::now(),
     )
     .unwrap();
     assert_eq!(outcome.state, WorkerState::Completed);
-    assert_eq!(outcome.completion_event_id.as_deref(), Some("abcd"));
-    assert_eq!(
-        outcome.summary_excerpt.as_deref(),
-        Some("[brokkr-1] Opened PR #42")
-    );
+
+    // Mismatched Pod UID must NOT attribute replacement's Completed to old worker.
+    let replaced = super::scheduler::classify_worker(
+        Some(&sb_obj),
+        Some(&pod_obj),
+        &owner.public_key().to_hex(),
+        Some("pod-uid-old"),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(replaced.state, WorkerState::Failed);
+    assert_eq!(replaced.error_code.as_deref(), Some("replaced"));
+
+    // Confirmed absent Sandbox classifies as Failed("sandbox_deleted").
+    let deleted = super::scheduler::classify_worker(
+        None,
+        None,
+        &owner.public_key().to_hex(),
+        Some("pod-uid-1"),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(deleted.state, WorkerState::Failed);
+    assert_eq!(deleted.error_code.as_deref(), Some("sandbox_deleted"));
 }
 
 #[tokio::test]
@@ -615,9 +637,11 @@ fn retryable_classification_and_limits_validation() {
         max_concurrency: 2,
         notify_mode: NotifyMode::All,
         worker_inactivity_seconds: Some(300),
+        initial_spec: None,
         created_at: 100,
         updated_at: 200,
         state: SwarmState::Completed,
+        cancel_requested: false,
         workers: vec![store::WorkerRecord {
             roster_name: "brokkr-1".into(),
             agent_pubkey: brokkr_keys().public_key(),
@@ -633,6 +657,9 @@ fn retryable_classification_and_limits_validation() {
             state: WorkerState::Completed,
             attempts: 1,
             retry_after: 0,
+            claim_id: None,
+            claim_expires_at: None,
+            stop_requested: false,
             sandbox_name: Some("sb-1".into()),
             pod_uid: None,
             last_error_code: None,
@@ -641,12 +668,773 @@ fn retryable_classification_and_limits_validation() {
             started_at: Some(100),
             finished_at: Some(200),
             each_notified: false,
+            pending_each_event: None,
         }],
         parent_summary_event_id: None,
+        pending_summary_event: None,
         parent_summary_attempts: 0,
     });
     assert!(summary.contains("Swarm **Audit**"));
     assert!(summary.contains("[brokkr-1]"));
     assert!(summary.contains("buzz://message?channel="));
     let _ = BTreeMap::<String, String>::new();
+}
+
+fn make_manager_with_config(cluster: &sandbox_fake::Shared, extra: Value) -> Arc<Manager> {
+    let mut cfg = json!({
+        "version": 1,
+        "checkpoint_bucket": "bucket",
+        "work_account_routing": false,
+        "developers": {
+            "dev": {
+                "owner_pubkey": owner_keys().public_key().to_hex(),
+                "namespace": NAMESPACE,
+                "profile_secret_arn": "arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/dev/profile-AbCdEf"
+            }
+        }
+    });
+    if let (Some(dst), Some(src)) = (cfg.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    let config = ManagerConfig::parse(&cfg.to_string()).unwrap();
+    let client = sandbox_fake::client(cluster);
+    let enrollment = crate::enroll::tests::offline(Default::default());
+    let mut defaults = serde_json::Map::new();
+    defaults.insert(
+        "image".into(),
+        json!(format!(
+            "ghcr.io/example/buzz-agent@sha256:{}",
+            "a".repeat(64)
+        )),
+    );
+    defaults.insert("inactivity_seconds".into(), json!(7200));
+    defaults.insert(
+        "pod_options".into(),
+        json!({ "active_deadline_seconds": 3600 }),
+    );
+    Arc::new(
+        Manager::new(manager_keys(), config, client, enrollment).with_sandbox_defaults(defaults),
+    )
+}
+
+#[tokio::test]
+async fn competing_launch_claims_and_restart_recovery_on_both_sides_of_provider_creation() {
+    let cluster = sandbox_fake::Shared::default();
+    let manager = make_manager(&cluster);
+    let owner = owner_keys();
+    let brokkr = brokkr_keys();
+    register_persona(manager.cluster(), &owner, &brokkr).await;
+
+    let swarm_id = uuid::Uuid::new_v4().to_string();
+    let create = SwarmRequest::Create(CreateRequest {
+        swarm_id: swarm_id.clone(),
+        relay_url: RELAY.into(),
+        channel_id: CHANNEL.into(),
+        parent_thread_root: None,
+        title: "Claim and restart".into(),
+        max_concurrency: 2,
+        notify_mode: NotifyMode::None,
+        worker_inactivity_seconds: Some(300),
+        workers: vec![
+            WorkerSpec {
+                roster_name: "brokkr-1".into(),
+                agent_pubkey: brokkr.public_key(),
+                trigger: signed_trigger(
+                    &owner,
+                    CHANNEL,
+                    brokkr.public_key(),
+                    &swarm_id,
+                    "brokkr-1",
+                    "t1",
+                ),
+            },
+            WorkerSpec {
+                roster_name: "brokkr-2".into(),
+                agent_pubkey: brokkr.public_key(),
+                trigger: signed_trigger(
+                    &owner,
+                    CHANNEL,
+                    brokkr.public_key(),
+                    &swarm_id,
+                    "brokkr-2",
+                    "t2",
+                ),
+            },
+        ],
+    });
+    assert_eq!(
+        send_swarm(&manager, &owner, "claim-create", create).await["ok"],
+        true
+    );
+
+    let dev = manager.developers().next().unwrap();
+    let stored = store::get(&manager.cluster(), NAMESPACE, &swarm_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let w1 = stored.record.workers[0].clone();
+
+    // Two competing claimants race for brokkr-1: strictly one must win!
+    let (c1, c2) = tokio::join!(
+        super::scheduler::claim_worker_for_launch(&manager, &dev, &stored.record, &w1),
+        super::scheduler::claim_worker_for_launch(&manager, &dev, &stored.record, &w1),
+    );
+    assert_eq!(
+        usize::from(c1.is_some()) + usize::from(c2.is_some()),
+        1,
+        "exactly one competing claimant may win Launching"
+    );
+
+    // Side A (restart BEFORE provider created the Sandbox): expire brokkr-1's
+    // claim lease and verify reconciler requeues it (and next pass launches it).
+    store::update_cas(&manager.cluster(), NAMESPACE, &swarm_id, |rec| {
+        rec.workers[0].claim_expires_at = Some(1);
+        Ok(true)
+    })
+    .await
+    .unwrap();
+
+    // Side B (restart AFTER provider created the Sandbox): launch brokkr-2
+    // normally, then reset its record back to stranded `Launching` while its
+    // Sandbox already exists on the cluster; reconciler must adopt it as Running
+    // without launching a second Sandbox.
+    let permits = Arc::new(Semaphore::new(4));
+    run_once(&manager, &permits, false).await;
+    let after = store::get(&manager.cluster(), NAMESPACE, &swarm_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.record.workers[0].state, WorkerState::Running);
+    assert_eq!(after.record.workers[1].state, WorkerState::Running);
+
+    let w2_sb = after.record.workers[1].sandbox_name.clone().unwrap();
+    store::update_cas(&manager.cluster(), NAMESPACE, &swarm_id, |rec| {
+        rec.workers[1].state = WorkerState::Launching;
+        rec.workers[1].claim_id = Some("stranded-claim".into());
+        rec.workers[1].claim_expires_at = Some(1);
+        Ok(true)
+    })
+    .await
+    .unwrap();
+
+    run_once(&manager, &permits, false).await;
+    let adopted = store::get(&manager.cluster(), NAMESPACE, &swarm_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(adopted.record.workers[1].state, WorkerState::Running);
+    assert_eq!(adopted.record.workers[1].claim_id, None);
+    assert_eq!(
+        adopted.record.workers[1].sandbox_name.as_deref(),
+        Some(w2_sb.as_str())
+    );
+}
+
+#[tokio::test]
+async fn cancel_while_launch_is_in_flight_fences_and_stops_sandbox() {
+    let cluster = sandbox_fake::Shared::default();
+    let manager = make_manager(&cluster);
+    let owner = owner_keys();
+    let brokkr = brokkr_keys();
+    register_persona(manager.cluster(), &owner, &brokkr).await;
+
+    let swarm_id = uuid::Uuid::new_v4().to_string();
+    let create = SwarmRequest::Create(CreateRequest {
+        swarm_id: swarm_id.clone(),
+        relay_url: RELAY.into(),
+        channel_id: CHANNEL.into(),
+        parent_thread_root: None,
+        title: "Cancel mid-launch".into(),
+        max_concurrency: 2,
+        notify_mode: NotifyMode::None,
+        worker_inactivity_seconds: Some(300),
+        workers: vec![WorkerSpec {
+            roster_name: "brokkr-1".into(),
+            agent_pubkey: brokkr.public_key(),
+            trigger: signed_trigger(
+                &owner,
+                CHANNEL,
+                brokkr.public_key(),
+                &swarm_id,
+                "brokkr-1",
+                "task",
+            ),
+        }],
+    });
+    assert_eq!(
+        send_swarm(&manager, &owner, "cm-create", create).await["ok"],
+        true
+    );
+
+    let dev = manager.developers().next().unwrap();
+    let stored = store::get(&manager.cluster(), NAMESPACE, &swarm_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let w1 = stored.record.workers[0].clone();
+
+    // 1. Claim worker (simulating launch paused before provider returns).
+    let (claim_id, attempts, det_name) =
+        super::scheduler::claim_worker_for_launch(&manager, &dev, &stored.record, &w1)
+            .await
+            .expect("claim must succeed");
+
+    // 2. Cancel while provider creation is paused in flight: must persist
+    //    `stop_requested = true` and stay `active` (`stopping: 1`).
+    let cancel = send_swarm(
+        &manager,
+        &owner,
+        "cm-cancel",
+        SwarmRequest::Cancel {
+            swarm_id: swarm_id.clone(),
+            worker: None,
+        },
+    )
+    .await;
+    assert_eq!(cancel["ok"], true, "{cancel}");
+    assert_eq!(cancel["stopping"], 1, "{cancel}");
+    assert_eq!(cancel["swarm"]["state"], "active", "{cancel}");
+
+    // 3. Now simulate provider creation finishing and creating the Sandbox.
+    let meta = buzz_backend_kubernetes::provider::SwarmMeta {
+        swarm_id: swarm_id.clone(),
+        worker: w1.roster_name.clone(),
+        parent_thread_root: None,
+    };
+    let start = crate::mobile_launch::Start::swarm(
+        owner.public_key(),
+        brokkr.public_key(),
+        RELAY,
+        CHANNEL,
+        &w1.thread_root,
+        w1.trigger.created_at.as_secs(),
+        meta,
+    )
+    .unwrap();
+    let launch = start
+        .request(manager.cluster(), NAMESPACE, manager.routing())
+        .await;
+    let resp = manager
+        .run_swarm_launch(
+            &dev,
+            owner.public_key(),
+            brokkr.public_key(),
+            launch,
+            Some(300),
+        )
+        .await;
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert!(cluster.lock().unwrap().sandboxes.contains_key(&det_name));
+
+    // 4. Late launch completion MUST fence against cancel and stop the Sandbox.
+    super::scheduler::finalize_worker_launch(
+        &manager,
+        &dev,
+        &stored.record,
+        &w1,
+        &claim_id,
+        attempts,
+        &det_name,
+        resp,
+    )
+    .await;
+
+    let final_rec = store::get(&manager.cluster(), NAMESPACE, &swarm_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_rec.record.state, SwarmState::Cancelled);
+    assert!(!final_rec.record.workers[0].stop_requested);
+    assert_eq!(final_rec.record.workers[0].claim_id, None);
+    let sb = cluster.lock().unwrap().sandboxes.get(&det_name).cloned();
+    assert!(
+        sb.is_none()
+            || sb.as_ref().unwrap()["spec"]["operatingMode"] == "Suspended"
+            || sb.as_ref().unwrap()["metadata"]["annotations"]
+                [buzz_backend_kubernetes::lifecycle::LIFECYCLE]
+                == "ended",
+        "fenced Sandbox must be stopped: {sb:?}"
+    );
+}
+
+#[tokio::test]
+async fn dispatch_rechecks_private_workers_and_applies_job_binding() {
+    let cluster = sandbox_fake::Shared::default();
+    let manager = make_manager(&cluster);
+    let owner = owner_keys();
+    let brokkr = brokkr_keys();
+    let tyr = tyr_keys();
+    register_persona(manager.cluster(), &owner, &brokkr).await;
+    register_persona(manager.cluster(), &owner, &tyr).await;
+
+    let swarm_id = uuid::Uuid::new_v4().to_string();
+    let t_brokkr = signed_trigger(
+        &owner,
+        CHANNEL,
+        brokkr.public_key(),
+        &swarm_id,
+        "brokkr-1",
+        "private later",
+    );
+    let t_tyr = signed_trigger(
+        &owner,
+        CHANNEL,
+        tyr.public_key(),
+        &swarm_id,
+        "tyr-1",
+        "bound job root",
+    );
+    let tyr_root = t_tyr.id.to_hex();
+    let create = SwarmRequest::Create(CreateRequest {
+        swarm_id: swarm_id.clone(),
+        relay_url: RELAY.into(),
+        channel_id: CHANNEL.into(),
+        parent_thread_root: None,
+        title: "Policy rechecks".into(),
+        max_concurrency: 2,
+        notify_mode: NotifyMode::None,
+        worker_inactivity_seconds: Some(300),
+        workers: vec![
+            WorkerSpec {
+                roster_name: "brokkr-1".into(),
+                agent_pubkey: brokkr.public_key(),
+                trigger: t_brokkr,
+            },
+            WorkerSpec {
+                roster_name: "tyr-1".into(),
+                agent_pubkey: tyr.public_key(),
+                trigger: t_tyr,
+            },
+        ],
+    });
+    assert_eq!(
+        send_swarm(&manager, &owner, "pol-create", create).await["ok"],
+        true
+    );
+
+    // Plant a malformed controller job-bind Secret for tyr-1's (channel, root)
+    // to prove run_swarm_launch executes crate::job_binding::apply.
+    let norm_relay = crate::mobile_launch::relay_endpoint(RELAY).unwrap();
+    let key = serde_json::to_vec(&(
+        "job-bind-v1",
+        NAMESPACE,
+        tyr.public_key().to_hex(),
+        CHANNEL,
+        tyr_root.as_str(),
+        norm_relay.as_str(),
+    ))
+    .unwrap();
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&key);
+    let bind_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let bind_name = format!("job-bind-{}", &bind_hex[..48]);
+    let mut bad_secret = k8s_openapi::api::core::v1::Secret {
+        type_: Some("Opaque".into()),
+        string_data: Some(BTreeMap::from([(
+            "binding.json".into(),
+            "{not-json".into(),
+        )])),
+        ..Default::default()
+    };
+    bad_secret.metadata.name = Some(bind_name);
+    bad_secret.metadata.namespace = Some(NAMESPACE.into());
+    kube::Api::<k8s_openapi::api::core::v1::Secret>::namespaced(manager.cluster(), NAMESPACE)
+        .create(&kube::api::PostParams::default(), &bad_secret)
+        .await
+        .unwrap();
+
+    // Restart manager with brokkr newly designated a private worker AND a
+    // configured job_controller_pubkey so job_binding::apply runs for tyr-1.
+    let dm_chan = uuid::Uuid::new_v4().to_string();
+    let brokkr_hex = brokkr.public_key().to_hex();
+    let controller = Keys::parse(&"55".repeat(32)).unwrap();
+    let restarted = make_manager_with_config(
+        &cluster,
+        json!({
+            "developers": {
+                "dev": {
+                    "owner_pubkey": owner.public_key().to_hex(),
+                    "namespace": NAMESPACE,
+                    "profile_secret_arn": "arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/dev/profile-AbCdEf",
+                    "job_controller_pubkey": controller.public_key().to_hex()
+                }
+            },
+            "private_workers": {
+                brokkr_hex.clone(): {
+                    "channel_id": dm_chan,
+                    "relay_url": RELAY,
+                    "profile_secret_arn": format!("arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/silverbullet/agent/{brokkr_hex}-AbCdEf"),
+                    "service_account": format!("silverbullet-{}", &brokkr_hex[..12])
+                }
+            }
+        }),
+    );
+
+    let permits = Arc::new(Semaphore::new(4));
+    run_once(&restarted, &permits, false).await;
+
+    let stored = store::get(&restarted.cluster(), NAMESPACE, &swarm_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let w_brokkr = &stored.record.workers[0];
+    let w_tyr = &stored.record.workers[1];
+    assert_eq!(w_brokkr.state, WorkerState::Failed);
+    assert_eq!(
+        w_brokkr.last_error_code.as_deref(),
+        Some("private_worker_denied")
+    );
+    assert_eq!(w_tyr.state, WorkerState::Failed);
+    assert!(
+        w_tyr
+            .last_error_code
+            .as_deref()
+            .is_some_and(|c| c.starts_with("job_bind_")),
+        "expected job_binding::apply refusal, got {:?}",
+        w_tyr.last_error_code
+    );
+    assert!(
+        cluster.lock().unwrap().sandboxes.is_empty(),
+        "neither private worker nor invalid job-bound worker may create a Sandbox"
+    );
+}
+
+#[tokio::test]
+async fn create_replay_capacity_race_and_add_replay_after_finish() {
+    let cluster = sandbox_fake::Shared::default();
+    let manager = make_manager_with_config(
+        &cluster,
+        json!({
+            "swarm_limits": {
+                "max_active_swarms_per_owner": 1
+            }
+        }),
+    );
+    let owner = owner_keys();
+    let brokkr = brokkr_keys();
+    register_persona(manager.cluster(), &owner, &brokkr).await;
+
+    // 1. Two distinct creates racing for the single owner capacity slot:
+    //    strictly one must succeed and one must fail with swarm_capacity_exceeded.
+    let s1 = uuid::Uuid::new_v4().to_string();
+    let s2 = uuid::Uuid::new_v4().to_string();
+    let c1 = SwarmRequest::Create(CreateRequest {
+        swarm_id: s1.clone(),
+        relay_url: RELAY.into(),
+        channel_id: CHANNEL.into(),
+        parent_thread_root: None,
+        title: "Race 1".into(),
+        max_concurrency: 2,
+        notify_mode: NotifyMode::None,
+        worker_inactivity_seconds: Some(300),
+        workers: vec![WorkerSpec {
+            roster_name: "brokkr-1".into(),
+            agent_pubkey: brokkr.public_key(),
+            trigger: signed_trigger(&owner, CHANNEL, brokkr.public_key(), &s1, "brokkr-1", "a"),
+        }],
+    });
+    let c2 = SwarmRequest::Create(CreateRequest {
+        swarm_id: s2.clone(),
+        relay_url: RELAY.into(),
+        channel_id: CHANNEL.into(),
+        parent_thread_root: None,
+        title: "Race 2".into(),
+        max_concurrency: 2,
+        notify_mode: NotifyMode::None,
+        worker_inactivity_seconds: Some(300),
+        workers: vec![WorkerSpec {
+            roster_name: "brokkr-1".into(),
+            agent_pubkey: brokkr.public_key(),
+            trigger: signed_trigger(&owner, CHANNEL, brokkr.public_key(), &s2, "brokkr-1", "b"),
+        }],
+    });
+    let (r1, r2) = tokio::join!(
+        send_swarm(&manager, &owner, "race-1", c1.clone()),
+        send_swarm(&manager, &owner, "race-2", c2.clone()),
+    );
+    let oks = usize::from(r1["ok"] == true) + usize::from(r2["ok"] == true);
+    assert_eq!(oks, 1, "r1={r1}, r2={r2}");
+    let (winner_id, winner_req) = if r1["ok"] == true {
+        assert_eq!(r2["code"], "swarm_capacity_exceeded");
+        (s1, c1)
+    } else {
+        assert_eq!(r1["code"], "swarm_capacity_exceeded");
+        (s2, c2)
+    };
+
+    // 2. Conflicting replay (different max_concurrency) MUST be rejected.
+    let SwarmRequest::Create(mut bad_replay) = winner_req.clone() else {
+        unreachable!();
+    };
+    bad_replay.max_concurrency = 3;
+    let bad = send_swarm(
+        &manager,
+        &owner,
+        "bad-replay-conc",
+        SwarmRequest::Create(bad_replay),
+    )
+    .await;
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert_eq!(bad["code"], "swarm_exists");
+
+    // 3. AddWorkers succeeds, then Cancel finishes the swarm; exact replay of
+    //    that AddWorkers MUST still succeed (lost-ACK recovery).
+    let add_req = SwarmRequest::AddWorkers(AddWorkersRequest {
+        swarm_id: winner_id.clone(),
+        workers: vec![WorkerSpec {
+            roster_name: "brokkr-2".into(),
+            agent_pubkey: brokkr.public_key(),
+            trigger: signed_trigger(
+                &owner,
+                CHANNEL,
+                brokkr.public_key(),
+                &winner_id,
+                "brokkr-2",
+                "added",
+            ),
+        }],
+    });
+    assert_eq!(
+        send_swarm(&manager, &owner, "add-1", add_req.clone()).await["ok"],
+        true
+    );
+    // Exact original Create replay still succeeds even after AddWorkers grew workers!
+    assert_eq!(
+        send_swarm(&manager, &owner, "orig-replay", winner_req).await["ok"],
+        true
+    );
+    // Cancel finishes swarm & frees the owner capacity slot.
+    assert_eq!(
+        send_swarm(
+            &manager,
+            &owner,
+            "cancel-winner",
+            SwarmRequest::Cancel {
+                swarm_id: winner_id.clone(),
+                worker: None,
+            }
+        )
+        .await["swarm"]["state"],
+        "cancelled"
+    );
+    // Exact replay of AddWorkers after finish succeeds!
+    let add_replay = send_swarm(&manager, &owner, "add-replay-after-finish", add_req).await;
+    assert_eq!(add_replay["ok"], true, "{add_replay}");
+}
+
+#[tokio::test]
+async fn fan_in_persists_signed_events_before_send_for_exact_replay() {
+    let cluster = sandbox_fake::Shared::default();
+    let manager = make_manager(&cluster);
+    let owner = owner_keys();
+    let brokkr = brokkr_keys();
+    register_persona(manager.cluster(), &owner, &brokkr).await;
+
+    let swarm_id = uuid::Uuid::new_v4().to_string();
+    let parent = "d".repeat(64);
+    let create = SwarmRequest::Create(CreateRequest {
+        swarm_id: swarm_id.clone(),
+        relay_url: RELAY.into(),
+        channel_id: CHANNEL.into(),
+        parent_thread_root: Some(parent.clone()),
+        title: "Idempotent fan-in".into(),
+        max_concurrency: 2,
+        notify_mode: NotifyMode::Each,
+        worker_inactivity_seconds: Some(300),
+        workers: vec![WorkerSpec {
+            roster_name: "brokkr-1".into(),
+            agent_pubkey: brokkr.public_key(),
+            trigger: signed_trigger(
+                &owner,
+                CHANNEL,
+                brokkr.public_key(),
+                &swarm_id,
+                "brokkr-1",
+                "task",
+            ),
+        }],
+    });
+    assert_eq!(
+        send_swarm(&manager, &owner, "fi-create", create).await["ok"],
+        true
+    );
+    let dev = manager.developers().next().unwrap();
+    let (finished, _) = store::update_cas(&manager.cluster(), NAMESPACE, &swarm_id, |rec| {
+        rec.workers[0].state = WorkerState::Completed;
+        rec.workers[0].finished_at = Some(200);
+        rec.workers[0].summary_excerpt = Some("done".into());
+        rec.refresh_state(200);
+        Ok(true)
+    })
+    .await
+    .unwrap();
+
+    let norm_relay = crate::mobile_launch::relay_endpoint(RELAY).unwrap();
+    let reg_name = Registration::name(owner.public_key(), brokkr.public_key(), &norm_relay);
+    let reg_secret =
+        kube::Api::<k8s_openapi::api::core::v1::Secret>::namespaced(manager.cluster(), NAMESPACE)
+            .get(&reg_name)
+            .await
+            .unwrap();
+    let identity =
+        crate::mentions::Identity::read(reg_secret, NAMESPACE, owner.public_key(), &norm_relay)
+            .unwrap();
+
+    // Persist per-worker Each event before send; calling again after a simulated
+    // lost ACK / restart MUST return the exact same signed event ID.
+    let (after_each_1, ev_each_1) = super::scheduler::ensure_pending_each_event(
+        &manager,
+        &dev,
+        &finished,
+        &finished.workers[0],
+        &identity,
+        &parent,
+    )
+    .await
+    .unwrap();
+    let reloaded = store::get(&manager.cluster(), NAMESPACE, &swarm_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .record;
+    let (_, ev_each_2) = super::scheduler::ensure_pending_each_event(
+        &manager,
+        &dev,
+        &reloaded,
+        &reloaded.workers[0],
+        &identity,
+        &parent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ev_each_1.id, ev_each_2.id);
+
+    // Same invariant for final aggregated summary event.
+    let (_, ev_sum_1) = super::scheduler::ensure_pending_summary_event(
+        &manager,
+        &dev,
+        &after_each_1,
+        &identity,
+        &parent,
+    )
+    .await
+    .unwrap();
+    let reloaded = store::get(&manager.cluster(), NAMESPACE, &swarm_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .record;
+    let (_, ev_sum_2) = super::scheduler::ensure_pending_summary_event(
+        &manager, &dev, &reloaded, &identity, &parent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ev_sum_1.id, ev_sum_2.id);
+}
+
+#[tokio::test]
+async fn deleted_sandbox_reconciles_running_worker_and_list_paginates_with_cursor() {
+    let cluster = sandbox_fake::Shared::default();
+    let manager = make_manager(&cluster);
+    let owner = owner_keys();
+    let brokkr = brokkr_keys();
+    register_persona(manager.cluster(), &owner, &brokkr).await;
+
+    // Create 5 swarms to test cursor pagination + confirmed Sandbox deletion.
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let sid = uuid::Uuid::new_v4().to_string();
+        let req = SwarmRequest::Create(CreateRequest {
+            swarm_id: sid.clone(),
+            relay_url: RELAY.into(),
+            channel_id: CHANNEL.into(),
+            parent_thread_root: None,
+            title: format!("Swarm {i}"),
+            max_concurrency: 1,
+            notify_mode: NotifyMode::None,
+            worker_inactivity_seconds: Some(300),
+            workers: vec![WorkerSpec {
+                roster_name: "brokkr-1".into(),
+                agent_pubkey: brokkr.public_key(),
+                trigger: signed_trigger(
+                    &owner,
+                    CHANNEL,
+                    brokkr.public_key(),
+                    &sid,
+                    "brokkr-1",
+                    &format!("task {i}"),
+                ),
+            }],
+        });
+        assert_eq!(
+            send_swarm(&manager, &owner, &format!("pg-{i}"), req).await["ok"],
+            true
+        );
+        ids.push(sid);
+    }
+
+    // Launch all 5 workers, then delete swarm 0's Sandbox directly from cluster.
+    let permits = Arc::new(Semaphore::new(8));
+    run_once(&manager, &permits, false).await;
+    let s0 = store::get(&manager.cluster(), NAMESPACE, &ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    let sb0 = s0.record.workers[0].sandbox_name.clone().unwrap();
+    assert_eq!(s0.record.workers[0].state, WorkerState::Running);
+    cluster.lock().unwrap().sandboxes.remove(&sb0);
+
+    run_once(&manager, &permits, false).await;
+    let s0_after = store::get(&manager.cluster(), NAMESPACE, &ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s0_after.record.workers[0].state, WorkerState::Failed);
+    assert_eq!(
+        s0_after.record.workers[0].last_error_code.as_deref(),
+        Some("sandbox_deleted")
+    );
+
+    // Paginate List with limit=2 and verify every swarm is returned once with
+    // stable cursor and bounded response size.
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        pages += 1;
+        let resp = send_swarm(
+            &manager,
+            &owner,
+            &format!("page-{pages}"),
+            SwarmRequest::List {
+                channel_id: None,
+                parent_thread_root: None,
+                active_only: false,
+                cursor: cursor.clone(),
+                limit: Some(2),
+            },
+        )
+        .await;
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert!(
+            serde_json::to_string(&resp).unwrap().len()
+                <= buzz_session_control::swarm::MAX_LIST_RESPONSE_BYTES
+        );
+        let batch = resp["swarms"].as_array().unwrap();
+        assert!(batch.len() <= 2);
+        for item in batch {
+            seen.push(item["swarm_id"].as_str().unwrap().to_owned());
+        }
+        cursor = resp["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 3);
+    seen.sort();
+    let mut expected = ids;
+    expected.sort();
+    assert_eq!(seen, expected);
 }

@@ -6,8 +6,8 @@ use std::io::Read;
 use std::time::Duration;
 
 use buzz_session_control::swarm::{
-    is_canonical_uuid, is_hex_id, is_roster_name, AddWorkersRequest, CreateRequest, NotifyMode,
-    Request as SwarmRequest, WorkerSpec, SWARM_TAG,
+    is_canonical_uuid, is_hex_id, is_roster_name, parse_list_cursor, AddWorkersRequest,
+    CreateRequest, NotifyMode, Request as SwarmRequest, WorkerSpec, MAX_LIST_LIMIT, SWARM_TAG,
 };
 use buzz_session_control::{build_request, open_reply, Op, Request as Envelope, Status, KIND};
 use buzz_ws_client::{NostrWsConnection, RelayMessage};
@@ -104,6 +104,12 @@ pub(crate) enum SwarmCmd {
         /// Return only active (non-terminal) swarms
         #[arg(long, default_value_t = false)]
         active: bool,
+        /// Optional pagination cursor (`<created_at>:<swarm_id>`) from the prior page
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Optional page size (`1..=50`, default 20)
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Cancel an active swarm or one named worker inside it
     Cancel {
@@ -375,6 +381,8 @@ pub(crate) async fn dispatch(cmd: SwarmCmd, client: &BuzzClient) -> Result<(), C
             channel,
             parent,
             active,
+            cursor,
+            limit,
         } => {
             if let Some(ref ch) = channel {
                 if !is_canonical_uuid(ch) {
@@ -388,6 +396,20 @@ pub(crate) async fn dispatch(cmd: SwarmCmd, client: &BuzzClient) -> Result<(), C
                     ));
                 }
             }
+            if let Some(ref cur) = cursor {
+                if parse_list_cursor(cur).is_none() {
+                    return Err(CliError::Usage(
+                        "cursor must have the form <unix_seconds>:<canonical_swarm_uuid>".into(),
+                    ));
+                }
+            }
+            if let Some(lim) = limit {
+                if lim == 0 || lim > MAX_LIST_LIMIT {
+                    return Err(CliError::Usage(format!(
+                        "limit must be between 1 and {MAX_LIST_LIMIT}"
+                    )));
+                }
+            }
             let manager_pk = resolve_manager_pubkey(client, manager.as_deref()).await?;
             let relay_ws = ws_relay_url(client.relay_url())?;
             let response = send_manager_swarm(
@@ -398,6 +420,8 @@ pub(crate) async fn dispatch(cmd: SwarmCmd, client: &BuzzClient) -> Result<(), C
                     channel_id: channel,
                     parent_thread_root: parent,
                     active_only: active,
+                    cursor,
+                    limit,
                 },
             )
             .await?;

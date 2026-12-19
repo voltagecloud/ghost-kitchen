@@ -1394,45 +1394,13 @@ impl Manager {
         launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
         observer: Option<&dyn provider::BindObserver>,
     ) -> serde_json::Value {
-        let mut target = Target::Managed {
-            client: self.client.clone(),
-            namespace: developer.namespace.clone(),
-            agent,
-            owner,
-            defaults: self.defaults.clone(),
-            env: self.shared_env(developer),
-            gate: None,
-        };
-        let mut launch = match launch {
-            Ok(launch) => launch,
-            Err(error) => return error,
-        };
-        if let Err(error) = launch.bind(&mut target) {
-            return error;
-        }
-        let list_hold = match crate::deny_only::enforce(
-            self,
-            developer,
-            &mut launch.request,
-            &mut target,
-        )
-        .await
-        {
-            Ok(hold) => hold,
-            Err(error) => return error,
-        };
-        if let Err(error) = crate::job_binding::apply(developer, &launch.request, &mut target).await
-        {
-            drop(list_hold);
-            return error;
-        }
-        let response =
-            response_value(&provider::run_observed(launch.request, &target, observer).await);
-        drop(list_hold);
-        self.finish_start(developer, response).await
+        self.run_managed_launch(developer, owner, agent, launch, None, observer)
+            .await
     }
 
-    /// Run one swarm worker launch with an optional inactivity timeout override.
+    /// Run one swarm worker launch with an optional inactivity timeout override,
+    /// sharing the exact deny-only and controller job-binding policy path with
+    /// ordinary launches.
     pub(crate) async fn run_swarm_launch(
         &self,
         developer: &Developer,
@@ -1440,6 +1408,19 @@ impl Manager {
         agent: PublicKey,
         launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
         inactivity_seconds: Option<u64>,
+    ) -> serde_json::Value {
+        self.run_managed_launch(developer, owner, agent, launch, inactivity_seconds, None)
+            .await
+    }
+
+    async fn run_managed_launch(
+        &self,
+        developer: &Developer,
+        owner: PublicKey,
+        agent: PublicKey,
+        launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
+        inactivity_seconds: Option<u64>,
+        observer: Option<&dyn provider::BindObserver>,
     ) -> serde_json::Value {
         let mut defaults = self.defaults.clone();
         if let Some(secs) = inactivity_seconds {
@@ -1472,7 +1453,13 @@ impl Manager {
             Ok(hold) => hold,
             Err(error) => return error,
         };
-        let response = response_value(&provider::run(launch.request, &target).await);
+        if let Err(error) = crate::job_binding::apply(developer, &launch.request, &mut target).await
+        {
+            drop(list_hold);
+            return error;
+        }
+        let response =
+            response_value(&provider::run_observed(launch.request, &target, observer).await);
         drop(list_hold);
         self.finish_start(developer, response).await
     }

@@ -22,9 +22,11 @@ or the Paseo Personal Assistant's `swarm_create` / `swarm_add` tools.
    `add_workers`) envelope to the Sandbox Manager (`BUZZ_SANDBOX_MANAGER_PUBKEY`
    or relay NIP-11 `sandbox_manager`).
 4. `buzz-sandbox-reaper` persists CAS-protected swarm state in a namespaced
-   Secret (`buzz-swarm-<swarm_id>`), ignores root `buzz-swarm` triggers in the
-   single-slot mention inbox, and fans out workers concurrently via
-   `routing::route_launch` and `buzz-backend-kubernetes`.
+   Secret (`buzz-swarm-<swarm_id>`), reserves per-owner capacity atomically via
+   `buzz-swarm-owner-<owner_prefix>`, ignores root `buzz-swarm` triggers in the
+   single-slot mention inbox, and fans out workers concurrently through the
+   shared managed launch path (`deny_only`, `job_binding`, `routing::route_launch`,
+   and `buzz-backend-kubernetes`).
 5. Each duplicate persona receives its own deterministic `Sandbox` keyed by
    `(agent_pubkey, channel_id, worker_thread_root)`, its own
    `BUZZ_ACP_BOUND_SESSION`, its own work-account pin, and post-fingerprint
@@ -32,10 +34,21 @@ or the Paseo Personal Assistant's `swarm_create` / `swarm_add` tools.
 6. Because `BUZZ_SWARM_*` is copied from Sandbox annotations after fingerprint
    computation, follow-up human or PA mentions in any worker thread reuse or
    checkpoint-recover that Sandbox without fingerprint divergence.
-7. When workers exit, the Swarm Coordinator reconciles their Pod/Sandbox state,
+7. Launch claims record a unique `claim_id` and `180s` lease so competing ticks
+   cannot double-launch and manager restarts reconcile stranded `Launching`
+   workers against the deterministic Sandbox before retrying. Cancellation
+   persists durable `stop_requested` intent before calling `stop_named`, fences
+   late launch completion, and retries until confirmed stopped.
+8. When workers exit (or if a running Sandbox is confirmed deleted or replaced
+   with a different Pod UID), the Swarm Coordinator reconciles their state,
+   reads worker summaries directly from each worker's thread on the relay,
    backfills queued workers (retrying gracefully on `work_account_busy` or
-   transient quota pressure), and posts an idempotent fan-in summary to
-   `parent_thread_root` linking every worker thread.
+   transient quota pressure), and persists signed fan-in events before sending
+   so retries replay the exact same Nostr event ID.
+9. `buzz swarm list` / `Op::Swarm(List)` replies are cursor-paginated
+   (`--cursor <created_at>:<swarm_id>`, `--limit 1..=50`, 48 KB response cap)
+   so long swarm histories stay within the 65,535-byte session-control reply
+   envelope.
 
 ## Dynamic expansion and multiple swarms
 

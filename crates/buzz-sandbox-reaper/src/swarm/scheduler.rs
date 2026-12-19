@@ -1,21 +1,20 @@
 //! Concurrent swarm fan-out scheduler, completion reconciler, and parent-thread
 //! fan-in notifier.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_backend_kubernetes::lifecycle::{
     self, annotation, sandbox_resource, EndedReason, Observation, State as LifecycleState,
-    AGENT_CONTAINER, ENDED_REASON, INITIAL_POD, LABEL_SWARM_ID,
+    AGENT_CONTAINER, ENDED_REASON, INITIAL_POD, LABEL_SWARM_ID, OWNER,
 };
-use buzz_backend_kubernetes::provider::SwarmMeta;
+use buzz_backend_kubernetes::provider::{stop_named, SandboxOptions, SwarmMeta};
 use buzz_session_control::swarm::NotifyMode;
 use buzz_ws_client::NostrWsConnection;
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::{api::ListParams, core::DynamicObject, Api, ResourceExt};
 use nostr::{Event, EventBuilder, Kind, PublicKey, Tag, Timestamp};
-use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -31,20 +30,9 @@ const PRUNE_EVERY_TICKS: u64 = 120; // ~10 minutes
 const MAX_LAUNCH_ATTEMPTS: u8 = 12;
 const MAX_PARENT_SUMMARY_ATTEMPTS: u8 = 3;
 const RELAY_IO_TIMEOUT: Duration = Duration::from_secs(15);
-
-#[derive(Debug, Deserialize)]
-struct TerminationLogPayload {
-    #[serde(default)]
-    swarm_summary: Option<TerminationSwarmSummary>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TerminationSwarmSummary {
-    #[serde(default)]
-    last_reply_event_id: Option<String>,
-    #[serde(default)]
-    excerpt: String,
-}
+/// Lease duration for a `Launching` claim before the reconciler treats an
+/// unfinished launch (e.g. across a manager restart) as abandoned.
+pub(super) const LAUNCH_CLAIM_LEASE_SECS: u64 = 180;
 
 /// Main background loop wired into `serve::run_services`.
 pub(crate) async fn run(manager: Arc<Manager>, stop: CancellationToken) {
@@ -111,6 +99,8 @@ async fn reconcile_namespace(
         .map(|s| s.record)
         .filter(|r| {
             !r.state.is_terminal()
+                || r.has_pending_stops()
+                || r.has_pending_each_notices()
                 || (r.parent_thread_root.is_some()
                     && r.notify_mode != NotifyMode::None
                     && r.parent_summary_event_id.is_none()
@@ -121,10 +111,22 @@ async fn reconcile_namespace(
         return;
     }
 
+    // Propagate list errors: never treat a Kubernetes API failure as confirmed
+    // Sandbox deletion.
     let (sandboxes_by_name, pods_by_name) =
-        snapshot_swarm_resources(&manager.cluster(), &developer.namespace).await;
+        match snapshot_swarm_resources(&manager.cluster(), &developer.namespace).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(
+                    namespace = %developer.namespace,
+                    %error,
+                    "swarm resource list failed; skipping reconcile tick"
+                );
+                return;
+            }
+        };
 
-    // 1. Reconcile Running workers against live Sandbox/Pod lifecycle states.
+    // 1. Reconcile pending stops, abandoned launches, and Running workers.
     let mut active_swarms = Vec::new();
     for swarm in relevant {
         let updated = reconcile_swarm_workers(
@@ -136,7 +138,7 @@ async fn reconcile_namespace(
         )
         .await;
         let updated = flush_parent_notifications(manager, developer, updated).await;
-        if !updated.state.is_terminal() {
+        if !updated.state.is_terminal() && !updated.cancel_requested {
             active_swarms.push(updated);
         }
     }
@@ -175,7 +177,10 @@ async fn reconcile_namespace(
             while *cursor < swarm.workers.len() {
                 let candidate = &swarm.workers[*cursor];
                 *cursor += 1;
-                if candidate.state == WorkerState::Queued && candidate.retry_after <= now {
+                if candidate.state == WorkerState::Queued
+                    && !candidate.stop_requested
+                    && candidate.retry_after <= now
+                {
                     launch_plan.push((swarm.clone(), candidate.clone()));
                     *planned_per_swarm.entry(swarm.swarm_id.clone()).or_default() += 1;
                     added_any = true;
@@ -204,38 +209,42 @@ async fn reconcile_namespace(
     while launches.join_next().await.is_some() {}
 }
 
-async fn snapshot_swarm_resources(
+pub(super) async fn snapshot_swarm_resources(
     client: &kube::Client,
     namespace: &str,
-) -> (HashMap<String, DynamicObject>, HashMap<String, Pod>) {
+) -> Result<(HashMap<String, DynamicObject>, HashMap<String, Pod>), kube::Error> {
     let sandboxes_api: Api<DynamicObject> =
         Api::namespaced_with(client.clone(), namespace, &sandbox_resource());
     let pods_api: Api<Pod> = Api::namespaced(client.clone(), namespace);
     let params = ListParams::default().labels(LABEL_SWARM_ID);
     let sandboxes = sandboxes_api
         .list(&params)
-        .await
-        .map(|l| {
-            l.items
-                .into_iter()
-                .map(|obj| (obj.name_any(), obj))
-                .collect::<HashMap<_, _>>()
-        })
-        .unwrap_or_default();
+        .await?
+        .items
+        .into_iter()
+        .map(|obj| (obj.name_any(), obj))
+        .collect::<HashMap<_, _>>();
     let pods = pods_api
         .list(&params)
-        .await
-        .map(|l| {
-            l.items
-                .into_iter()
-                .map(|pod| (pod.name_any(), pod))
-                .collect::<HashMap<_, _>>()
-        })
-        .unwrap_or_default();
-    (sandboxes, pods)
+        .await?
+        .items
+        .into_iter()
+        .map(|pod| (pod.name_any(), pod))
+        .collect::<HashMap<_, _>>();
+    Ok((sandboxes, pods))
 }
 
-#[derive(Debug)]
+fn deterministic_sandbox_name(channel_id: &str, thread_root: &str, agent: PublicKey) -> String {
+    SandboxOptions::Thread {
+        channel_id: channel_id.to_owned(),
+        thread_root: thread_root.to_owned(),
+        recovery: None,
+        swarm: None,
+    }
+    .sandbox_name(&agent.to_hex())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct WorkerOutcome {
     pub state: WorkerState,
     pub error_code: Option<String>,
@@ -243,9 +252,8 @@ pub(super) struct WorkerOutcome {
     pub summary_excerpt: Option<String>,
 }
 
-fn pod_termination_info(pod: &Pod) -> Option<(i32, Option<TerminationSwarmSummary>)> {
-    let terminated = pod
-        .status
+fn pod_exit_code(pod: &Pod) -> Option<i32> {
+    pod.status
         .as_ref()?
         .container_statuses
         .as_ref()?
@@ -254,80 +262,83 @@ fn pod_termination_info(pod: &Pod) -> Option<(i32, Option<TerminationSwarmSummar
         .state
         .as_ref()?
         .terminated
-        .as_ref()?;
-    let summary = terminated
-        .message
-        .as_deref()
-        .and_then(|msg| serde_json::from_str::<TerminationLogPayload>(msg).ok())
-        .and_then(|payload| payload.swarm_summary);
-    Some((terminated.exit_code, summary))
+        .as_ref()
+        .map(|t| t.exit_code)
 }
 
+/// Classify a `Running` worker against a clean cluster snapshot.
+///
+/// - When `sandbox` is `None` (confirmed absent from a successful `List`),
+///   returns `Failed("sandbox_deleted")` so deleted Sandboxes never hold slots
+///   forever.
+/// - When `expected_pod_uid` is `Some` and differs from the Sandbox's
+///   `INITIAL_POD` annotation (or live Pod UID), returns `Failed("replaced")`
+///   so a same-name replacement's outcome is never misattributed.
 pub(super) fn classify_worker(
     sandbox: Option<&DynamicObject>,
     pod: Option<&Pod>,
     expected_owner: &str,
+    expected_pod_uid: Option<&str>,
     now_utc: chrono::DateTime<chrono::Utc>,
 ) -> Option<WorkerOutcome> {
-    let sandbox = sandbox?;
-    let pod_info = pod.and_then(pod_termination_info);
+    let Some(sandbox) = sandbox else {
+        return Some(WorkerOutcome {
+            state: WorkerState::Failed,
+            error_code: Some("sandbox_deleted".into()),
+            completion_event_id: None,
+            summary_excerpt: None,
+        });
+    };
+
+    if let Some(expected_uid) = expected_pod_uid {
+        let actual_uid = annotation(sandbox, INITIAL_POD)
+            .or_else(|| pod.and_then(|p| p.metadata.uid.as_deref()));
+        if actual_uid.is_some_and(|uid| uid != expected_uid) {
+            return Some(WorkerOutcome {
+                state: WorkerState::Failed,
+                error_code: Some("replaced".into()),
+                completion_event_id: None,
+                summary_excerpt: None,
+            });
+        }
+    }
+
+    let exit_code = pod.and_then(pod_exit_code).unwrap_or(0);
     let obs = Observation::from_objects(sandbox, pod, now_utc, None);
     let state = lifecycle::classify(&obs, expected_owner);
     match state {
-        LifecycleState::Completed { message, .. } => {
-            let (exit_code, mut summary) = pod_info.unwrap_or((0, None));
-            if summary.is_none() {
-                summary = message
-                    .as_deref()
-                    .and_then(|msg| serde_json::from_str::<TerminationLogPayload>(msg).ok())
-                    .and_then(|payload| payload.swarm_summary);
-            }
-            let (completion_event_id, summary_excerpt) = match summary {
-                Some(s) => (
-                    s.last_reply_event_id,
-                    (!s.excerpt.is_empty()).then_some(s.excerpt),
-                ),
-                None => (None, None),
-            };
+        LifecycleState::Completed { .. } => {
             if exit_code == 0 {
                 Some(WorkerOutcome {
                     state: WorkerState::Completed,
                     error_code: None,
-                    completion_event_id,
-                    summary_excerpt,
+                    completion_event_id: None,
+                    summary_excerpt: None,
                 })
             } else {
                 Some(WorkerOutcome {
                     state: WorkerState::Failed,
                     error_code: Some(format!("exit_{exit_code}")),
-                    completion_event_id,
-                    summary_excerpt,
+                    completion_event_id: None,
+                    summary_excerpt: None,
                 })
             }
         }
         LifecycleState::Ended { .. } => {
             let reason = annotation(sandbox, ENDED_REASON).unwrap_or("completed");
-            let (exit_code, summary) = pod_info.unwrap_or((0, None));
-            let (completion_event_id, summary_excerpt) = match summary {
-                Some(s) => (
-                    s.last_reply_event_id,
-                    (!s.excerpt.is_empty()).then_some(s.excerpt),
-                ),
-                None => (None, None),
-            };
             if reason == EndedReason::Completed.as_str() && exit_code == 0 {
                 Some(WorkerOutcome {
                     state: WorkerState::Completed,
                     error_code: None,
-                    completion_event_id,
-                    summary_excerpt,
+                    completion_event_id: None,
+                    summary_excerpt: None,
                 })
             } else {
                 Some(WorkerOutcome {
                     state: WorkerState::Failed,
                     error_code: Some(reason.to_owned()),
-                    completion_event_id,
-                    summary_excerpt,
+                    completion_event_id: None,
+                    summary_excerpt: None,
                 })
             }
         }
@@ -360,6 +371,16 @@ pub(super) fn classify_worker(
     }
 }
 
+enum LaunchingAction {
+    Adopt {
+        sandbox_name: String,
+        pod_uid: Option<String>,
+        outcome: Option<WorkerOutcome>,
+    },
+    Requeue,
+    Abandon,
+}
+
 async fn reconcile_swarm_workers(
     manager: &Manager,
     developer: &Developer,
@@ -369,22 +390,117 @@ async fn reconcile_swarm_workers(
 ) -> SwarmRecord {
     let now_utc = chrono::Utc::now();
     let now = Timestamp::now().as_secs();
-    let mut transitions: BTreeMap<String, WorkerOutcome> = BTreeMap::new();
+    let owner_hex = swarm.owner.to_hex();
+
+    let mut cleared_stops: BTreeSet<String> = BTreeSet::new();
+    let mut launch_actions: BTreeMap<String, LaunchingAction> = BTreeMap::new();
+    let mut running_transitions: BTreeMap<String, WorkerOutcome> = BTreeMap::new();
 
     for worker in &swarm.workers {
+        let det_name = worker.sandbox_name.clone().unwrap_or_else(|| {
+            deterministic_sandbox_name(&swarm.channel_id, &worker.thread_root, worker.agent_pubkey)
+        });
+
+        // 1. Retry unconfirmed stop requests until the Sandbox is confirmed
+        //    stopped/absent and no active launch claim remains in flight.
+        if worker.stop_requested {
+            let active_claim =
+                worker.claim_id.is_some() && worker.claim_expires_at.unwrap_or(0) > now;
+            if active_claim {
+                // The in-flight `launch_worker` owns fencing until lease expiry.
+                continue;
+            }
+            let already_gone_or_ended = match sandboxes.get(&det_name) {
+                None => true,
+                Some(sb) => {
+                    let obs = Observation::from_objects(sb, pods.get(&det_name), now_utc, None);
+                    matches!(
+                        lifecycle::classify(&obs, &owner_hex),
+                        LifecycleState::Ended { .. }
+                    )
+                }
+            };
+            if already_gone_or_ended {
+                cleared_stops.insert(worker.roster_name.clone());
+            } else {
+                match stop_named(
+                    manager.cluster(),
+                    &developer.namespace,
+                    &det_name,
+                    &owner_hex,
+                    Some(&worker.agent_pubkey.to_hex()),
+                    None,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        cleared_stops.insert(worker.roster_name.clone());
+                    }
+                    Err(stop_err) => {
+                        tracing::warn!(
+                            swarm_id = %swarm.swarm_id,
+                            worker = %worker.roster_name,
+                            sandbox = %det_name,
+                            error = %stop_err,
+                            "swarm reconciler stop_named retry failed"
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 2. Reconcile stranded `Launching` attempts (e.g. after manager
+        //    restart or failed completion CAS).
+        if worker.state == WorkerState::Launching {
+            if let Some(sb) = sandboxes.get(&det_name) {
+                if annotation(sb, OWNER) == Some(owner_hex.as_str()) {
+                    let pod = pods.get(&det_name);
+                    let pod_uid = annotation(sb, INITIAL_POD)
+                        .map(str::to_owned)
+                        .or_else(|| pod.and_then(|p| p.metadata.uid.clone()));
+                    let mut outcome =
+                        classify_worker(Some(sb), pod, &owner_hex, pod_uid.as_deref(), now_utc);
+                    if let Some(ref mut out) = outcome {
+                        if out.summary_excerpt.is_none() {
+                            if let Some((event_id, excerpt)) =
+                                fetch_latest_worker_reply(manager, developer, swarm, worker).await
+                            {
+                                out.completion_event_id = Some(event_id);
+                                out.summary_excerpt = Some(excerpt);
+                            }
+                        }
+                    }
+                    launch_actions.insert(
+                        worker.roster_name.clone(),
+                        LaunchingAction::Adopt {
+                            sandbox_name: det_name,
+                            pod_uid,
+                            outcome,
+                        },
+                    );
+                }
+            } else if worker.claim_expires_at.unwrap_or(0) <= now {
+                if worker.attempts < MAX_LAUNCH_ATTEMPTS {
+                    launch_actions.insert(worker.roster_name.clone(), LaunchingAction::Requeue);
+                } else {
+                    launch_actions.insert(worker.roster_name.clone(), LaunchingAction::Abandon);
+                }
+            }
+            continue;
+        }
+
+        // 3. Reconcile `Running` workers against live Sandbox/Pod state (and
+        //    confirmed Sandbox deletion).
         if worker.state != WorkerState::Running {
             continue;
         }
-        let Some(name) = worker.sandbox_name.as_deref() else {
-            continue;
-        };
-        let sandbox = sandboxes.get(name);
-        let pod = pods.get(name);
-        let owner_hex = swarm.owner.to_hex();
-        if let Some(mut outcome) = classify_worker(sandbox, pod, &owner_hex, now_utc) {
-            // If termination log had no summary excerpt, best-effort read the
-            // agent's latest reply in its worker thread via the relay.
-            if outcome.summary_excerpt.is_none() {
+        let sandbox = sandboxes.get(&det_name);
+        let pod = pods.get(&det_name);
+        if let Some(mut outcome) =
+            classify_worker(sandbox, pod, &owner_hex, worker.pod_uid.as_deref(), now_utc)
+        {
+            if outcome.summary_excerpt.is_none() && outcome.state == WorkerState::Completed {
                 if let Some((event_id, excerpt)) =
                     fetch_latest_worker_reply(manager, developer, swarm, worker).await
                 {
@@ -392,33 +508,95 @@ async fn reconcile_swarm_workers(
                     outcome.summary_excerpt = Some(excerpt);
                 }
             }
-            transitions.insert(worker.roster_name.clone(), outcome);
+            running_transitions.insert(worker.roster_name.clone(), outcome);
         }
     }
 
-    if transitions.is_empty() {
+    if cleared_stops.is_empty() && launch_actions.is_empty() && running_transitions.is_empty() {
         return swarm.clone();
     }
 
-    store::update_cas(
+    let updated = store::update_cas(
         &manager.cluster(),
         &developer.namespace,
         &swarm.swarm_id,
         |rec| {
             let mut changed = false;
             for worker in &mut rec.workers {
-                if worker.state != WorkerState::Running {
+                if cleared_stops.contains(&worker.roster_name) && worker.stop_requested {
+                    let still_active_claim =
+                        worker.claim_id.is_some() && worker.claim_expires_at.unwrap_or(0) > now;
+                    if !still_active_claim {
+                        worker.stop_requested = false;
+                        worker.claim_id = None;
+                        worker.claim_expires_at = None;
+                        changed = true;
+                    }
                     continue;
                 }
-                if let Some(outcome) = transitions.get(&worker.roster_name) {
-                    worker.state = outcome.state;
-                    worker.last_error_code.clone_from(&outcome.error_code);
-                    worker
-                        .completion_event_id
-                        .clone_from(&outcome.completion_event_id);
-                    worker.summary_excerpt.clone_from(&outcome.summary_excerpt);
-                    worker.finished_at = Some(now);
-                    changed = true;
+                if worker.state == WorkerState::Launching && !worker.stop_requested {
+                    if let Some(action) = launch_actions.get(&worker.roster_name) {
+                        match action {
+                            LaunchingAction::Adopt {
+                                sandbox_name,
+                                pod_uid,
+                                outcome,
+                            } => {
+                                worker.claim_id = None;
+                                worker.claim_expires_at = None;
+                                worker.sandbox_name = Some(sandbox_name.clone());
+                                if worker.pod_uid.is_none() {
+                                    worker.pod_uid.clone_from(pod_uid);
+                                }
+                                worker.started_at.get_or_insert(now);
+                                if let Some(out) = outcome {
+                                    worker.state = out.state;
+                                    worker.last_error_code.clone_from(&out.error_code);
+                                    worker
+                                        .completion_event_id
+                                        .clone_from(&out.completion_event_id);
+                                    worker.summary_excerpt.clone_from(&out.summary_excerpt);
+                                    worker.finished_at = Some(now);
+                                } else {
+                                    worker.state = WorkerState::Running;
+                                    worker.last_error_code = None;
+                                }
+                                changed = true;
+                            }
+                            LaunchingAction::Requeue => {
+                                if worker.claim_expires_at.unwrap_or(0) <= now {
+                                    worker.state = WorkerState::Queued;
+                                    worker.claim_id = None;
+                                    worker.claim_expires_at = None;
+                                    worker.last_error_code = Some("launch_abandoned".into());
+                                    changed = true;
+                                }
+                            }
+                            LaunchingAction::Abandon => {
+                                if worker.claim_expires_at.unwrap_or(0) <= now {
+                                    worker.state = WorkerState::Failed;
+                                    worker.claim_id = None;
+                                    worker.claim_expires_at = None;
+                                    worker.last_error_code = Some("launch_abandoned".into());
+                                    worker.finished_at = Some(now);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if worker.state == WorkerState::Running && !worker.stop_requested {
+                    if let Some(outcome) = running_transitions.get(&worker.roster_name) {
+                        worker.state = outcome.state;
+                        worker.last_error_code.clone_from(&outcome.error_code);
+                        worker
+                            .completion_event_id
+                            .clone_from(&outcome.completion_event_id);
+                        worker.summary_excerpt.clone_from(&outcome.summary_excerpt);
+                        worker.finished_at = Some(now);
+                        changed = true;
+                    }
                 }
             }
             if changed {
@@ -428,7 +606,76 @@ async fn reconcile_swarm_workers(
         },
     )
     .await
-    .unwrap_or_else(|_| swarm.clone())
+    .map(|(rec, _)| rec)
+    .unwrap_or_else(|_| swarm.clone());
+
+    if updated.state.is_terminal() && !updated.has_pending_stops() {
+        store::release_owner_slot(
+            &manager.cluster(),
+            &developer.namespace,
+            updated.owner,
+            &updated.swarm_id,
+        )
+        .await;
+    }
+    updated
+}
+
+/// Claim a `Queued` worker for launch via CAS with a unique `claim_id` and
+/// lease deadline. Returns `Some((claim_id, attempts, deterministic_sandbox))`
+/// ONLY to the single caller whose CAS actually committed.
+pub(super) async fn claim_worker_for_launch(
+    manager: &Manager,
+    developer: &Developer,
+    swarm: &SwarmRecord,
+    worker: &WorkerRecord,
+) -> Option<(String, u8, String)> {
+    let now = Timestamp::now().as_secs();
+    let claim_id = uuid::Uuid::new_v4().to_string();
+    let det_name =
+        deterministic_sandbox_name(&swarm.channel_id, &worker.thread_root, worker.agent_pubkey);
+    let claimed = store::update_cas(
+        &manager.cluster(),
+        &developer.namespace,
+        &swarm.swarm_id,
+        |rec| {
+            if rec.cancel_requested {
+                return Ok(false);
+            }
+            let Some(w) = rec
+                .workers
+                .iter_mut()
+                .find(|w| w.roster_name == worker.roster_name)
+            else {
+                return Ok(false);
+            };
+            if w.state != WorkerState::Queued || w.stop_requested || w.retry_after > now {
+                return Ok(false);
+            }
+            w.state = WorkerState::Launching;
+            w.claim_id = Some(claim_id.clone());
+            w.claim_expires_at = Some(now + LAUNCH_CLAIM_LEASE_SECS);
+            w.sandbox_name = Some(det_name.clone());
+            w.attempts = w.attempts.saturating_add(1);
+            rec.updated_at = now;
+            Ok(true)
+        },
+    )
+    .await;
+    let Ok((claimed_swarm, applied)) = claimed else {
+        return None;
+    };
+    if !applied {
+        return None;
+    }
+    let w = claimed_swarm
+        .workers
+        .iter()
+        .find(|w| w.roster_name == worker.roster_name)?;
+    if w.state != WorkerState::Launching || w.claim_id.as_deref() != Some(claim_id.as_str()) {
+        return None;
+    }
+    Some((claim_id, w.attempts, det_name))
 }
 
 async fn launch_worker(
@@ -437,43 +684,52 @@ async fn launch_worker(
     swarm: &SwarmRecord,
     worker: &WorkerRecord,
 ) {
-    let now = Timestamp::now().as_secs();
-    // Claim Launching via CAS so concurrent ticks never launch the same worker twice.
-    let claimed = store::update_cas(
-        &manager.cluster(),
-        &developer.namespace,
-        &swarm.swarm_id,
-        |rec| {
-            let Some(w) = rec
-                .workers
-                .iter_mut()
-                .find(|w| w.roster_name == worker.roster_name)
-            else {
-                return Ok(false);
-            };
-            if w.state != WorkerState::Queued || w.retry_after > now {
-                return Ok(false);
-            }
-            w.state = WorkerState::Launching;
-            w.attempts = w.attempts.saturating_add(1);
-            rec.updated_at = now;
-            Ok(true)
-        },
-    )
-    .await;
-    let Ok(claimed_swarm) = claimed else {
+    let Some((claim_id, attempts, det_name)) =
+        claim_worker_for_launch(manager, developer, swarm, worker).await
+    else {
         return;
     };
-    let attempts = claimed_swarm
-        .workers
-        .iter()
-        .find(|w| w.roster_name == worker.roster_name)
-        .map_or(worker.attempts + 1, |w| w.attempts);
-    if !claimed_swarm
-        .workers
-        .iter()
-        .any(|w| w.roster_name == worker.roster_name && w.state == WorkerState::Launching)
-    {
+
+    // Recheck private-worker eligibility at dispatch time so a persona newly
+    // designated private across a manager restart cannot launch from the queue.
+    if manager.private_worker(worker.agent_pubkey).is_some() {
+        let now = Timestamp::now().as_secs();
+        let updated = store::update_cas(
+            &manager.cluster(),
+            &developer.namespace,
+            &swarm.swarm_id,
+            |rec| {
+                let Some(w) = rec
+                    .workers
+                    .iter_mut()
+                    .find(|w| w.roster_name == worker.roster_name)
+                else {
+                    return Ok(false);
+                };
+                if w.claim_id.as_deref() != Some(claim_id.as_str()) {
+                    return Ok(false);
+                }
+                w.state = WorkerState::Failed;
+                w.claim_id = None;
+                w.claim_expires_at = None;
+                w.last_error_code = Some("private_worker_denied".into());
+                w.finished_at = Some(now);
+                rec.refresh_state(now);
+                Ok(true)
+            },
+        )
+        .await;
+        if let Ok((rec, _)) = updated {
+            if rec.state.is_terminal() && !rec.has_pending_stops() {
+                store::release_owner_slot(
+                    &manager.cluster(),
+                    &developer.namespace,
+                    rec.owner,
+                    &rec.swarm_id,
+                )
+                .await;
+            }
+        }
         return;
     }
 
@@ -509,12 +765,32 @@ async fn launch_worker(
         Err(refused) => refused,
     };
 
+    finalize_worker_launch(
+        manager, developer, swarm, worker, &claim_id, attempts, &det_name, response,
+    )
+    .await;
+}
+
+/// Complete a claimed launch, fencing against concurrent cancellation by
+/// immediately stopping any Sandbox created for a cancelled worker.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn finalize_worker_launch(
+    manager: &Manager,
+    developer: &Developer,
+    swarm: &SwarmRecord,
+    worker: &WorkerRecord,
+    claim_id: &str,
+    attempts: u8,
+    det_name: &str,
+    response: Value,
+) {
     let finish_now = Timestamp::now().as_secs();
     let ok = response["ok"] == true;
     let sandbox_name = response["agent_id"]
         .as_str()
         .or_else(|| response["sandbox_name"].as_str())
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .unwrap_or_else(|| det_name.to_owned());
     let pod_uid = response["pod_uid"].as_str().map(str::to_owned);
     let code = response["code"]
         .as_str()
@@ -533,11 +809,13 @@ async fn launch_worker(
         );
     }
 
-    let _ = store::update_cas(
+    let mut must_stop = false;
+    let cas_result = store::update_cas(
         &manager.cluster(),
         &developer.namespace,
         &swarm.swarm_id,
         |rec| {
+            must_stop = false;
             let Some(w) = rec
                 .workers
                 .iter_mut()
@@ -545,23 +823,39 @@ async fn launch_worker(
             else {
                 return Ok(false);
             };
-            if w.state != WorkerState::Launching {
-                // Cancelled while in flight; leave terminal state intact.
+            // Cancel fence: if the swarm or worker was cancelled while launch
+            // was in flight, DO NOT mark Running and DO NOT silently discard a
+            // newly created Sandbox — trigger immediate stop_named below.
+            if rec.cancel_requested || w.stop_requested || w.state == WorkerState::Cancelled {
+                must_stop = true;
+                let mut changed = false;
+                if w.sandbox_name.as_deref() != Some(sandbox_name.as_str()) {
+                    w.sandbox_name = Some(sandbox_name.clone());
+                    changed = true;
+                }
+                if !w.stop_requested {
+                    w.stop_requested = true;
+                    changed = true;
+                }
+                if w.state != WorkerState::Cancelled {
+                    w.state = WorkerState::Cancelled;
+                    w.finished_at = Some(finish_now);
+                    w.last_error_code = Some("cancelled".into());
+                    changed = true;
+                }
+                if changed {
+                    rec.refresh_state(finish_now);
+                }
+                return Ok(changed);
+            }
+            if w.state != WorkerState::Launching || w.claim_id.as_deref() != Some(claim_id) {
                 return Ok(false);
             }
+            w.claim_id = None;
+            w.claim_expires_at = None;
             if ok {
                 w.state = WorkerState::Running;
-                w.sandbox_name = sandbox_name.clone().or_else(|| {
-                    Some(
-                        buzz_backend_kubernetes::provider::SandboxOptions::Thread {
-                            channel_id: rec.channel_id.clone(),
-                            thread_root: w.thread_root.clone(),
-                            recovery: None,
-                            swarm: None,
-                        }
-                        .sandbox_name(&w.agent_pubkey.to_hex()),
-                    )
-                });
+                w.sandbox_name = Some(sandbox_name.clone());
                 w.pod_uid.clone_from(&pod_uid);
                 w.last_error_code = None;
                 w.started_at = Some(finish_now);
@@ -581,31 +875,93 @@ async fn launch_worker(
     )
     .await;
 
+    if must_stop {
+        let stop_ok = stop_named(
+            manager.cluster(),
+            &developer.namespace,
+            &sandbox_name,
+            &swarm.owner.to_hex(),
+            Some(&worker.agent_pubkey.to_hex()),
+            None,
+        )
+        .await
+        .is_ok();
+        let fence_now = Timestamp::now().as_secs();
+        let after = store::update_cas(
+            &manager.cluster(),
+            &developer.namespace,
+            &swarm.swarm_id,
+            |rec| {
+                let Some(w) = rec
+                    .workers
+                    .iter_mut()
+                    .find(|w| w.roster_name == worker.roster_name)
+                else {
+                    return Ok(false);
+                };
+                if w.claim_id.as_deref() == Some(claim_id) {
+                    w.claim_id = None;
+                    w.claim_expires_at = None;
+                }
+                if stop_ok {
+                    w.stop_requested = false;
+                }
+                rec.refresh_state(fence_now);
+                Ok(true)
+            },
+        )
+        .await;
+        if let Ok((rec, _)) = after {
+            if rec.state.is_terminal() && !rec.has_pending_stops() {
+                store::release_owner_slot(
+                    &manager.cluster(),
+                    &developer.namespace,
+                    rec.owner,
+                    &rec.swarm_id,
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    if let Ok((rec, _)) = &cas_result {
+        if rec.state.is_terminal() && !rec.has_pending_stops() {
+            store::release_owner_slot(
+                &manager.cluster(),
+                &developer.namespace,
+                rec.owner,
+                &rec.swarm_id,
+            )
+            .await;
+        }
+    }
+
     // Also inspect initial pod UID on the Sandbox if provider did not return it.
     if ok && pod_uid.is_none() {
-        if let Some(name) = sandbox_name {
-            let api: Api<DynamicObject> =
-                Api::namespaced_with(manager.cluster(), &developer.namespace, &sandbox_resource());
-            if let Ok(Some(sb)) = api.get_opt(&name).await {
-                if let Some(uid) = annotation(&sb, INITIAL_POD).map(str::to_owned) {
-                    let _ = store::update_cas(
-                        &manager.cluster(),
-                        &developer.namespace,
-                        &swarm.swarm_id,
-                        |rec| {
-                            if let Some(w) = rec
-                                .workers
-                                .iter_mut()
-                                .find(|w| w.roster_name == worker.roster_name)
-                            {
+        let api: Api<DynamicObject> =
+            Api::namespaced_with(manager.cluster(), &developer.namespace, &sandbox_resource());
+        if let Ok(Some(sb)) = api.get_opt(&sandbox_name).await {
+            if let Some(uid) = annotation(&sb, INITIAL_POD).map(str::to_owned) {
+                let _ = store::update_cas(
+                    &manager.cluster(),
+                    &developer.namespace,
+                    &swarm.swarm_id,
+                    |rec| {
+                        if let Some(w) = rec
+                            .workers
+                            .iter_mut()
+                            .find(|w| w.roster_name == worker.roster_name)
+                        {
+                            if w.pod_uid.is_none() {
                                 w.pod_uid = Some(uid.clone());
                                 return Ok(true);
                             }
-                            Ok(false)
-                        },
-                    )
-                    .await;
-                }
+                        }
+                        Ok(false)
+                    },
+                )
+                .await;
             }
         }
     }
@@ -748,6 +1104,114 @@ pub(crate) fn format_fan_in_summary(swarm: &SwarmRecord) -> String {
     lines.join("\n")
 }
 
+/// Persist a signed per-worker `Each` notice event BEFORE sending so retries or
+/// restarts after a lost relay ACK replay the exact same event ID.
+pub(super) async fn ensure_pending_each_event(
+    manager: &Manager,
+    developer: &Developer,
+    swarm: &SwarmRecord,
+    worker: &WorkerRecord,
+    identity: &Identity,
+    parent_root: &str,
+) -> Option<(SwarmRecord, Event)> {
+    if let Some(existing) = worker.pending_each_event.clone() {
+        return Some((swarm.clone(), existing));
+    }
+    let detail = worker
+        .summary_excerpt
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(worker.last_error_code.as_deref())
+        .unwrap_or("done");
+    let text = format!(
+        "[{}] {:?} in swarm `{}` — {} (buzz://message?channel={}&id={})",
+        worker.roster_name, worker.state, swarm.title, detail, swarm.channel_id, worker.thread_root
+    );
+    let signed = build_parent_reply(
+        identity,
+        &swarm.channel_id,
+        parent_root,
+        swarm.requester,
+        text,
+    )
+    .ok()?;
+    let (updated, _) = store::update_cas(
+        &manager.cluster(),
+        &developer.namespace,
+        &swarm.swarm_id,
+        |rec| {
+            let Some(entry) = rec
+                .workers
+                .iter_mut()
+                .find(|entry| entry.roster_name == worker.roster_name)
+            else {
+                return Ok(false);
+            };
+            if entry.each_notified || entry.pending_each_event.is_some() {
+                return Ok(false);
+            }
+            entry.pending_each_event = Some(signed.clone());
+            Ok(true)
+        },
+    )
+    .await
+    .ok()?;
+    let persisted = updated
+        .workers
+        .iter()
+        .find(|entry| entry.roster_name == worker.roster_name)
+        .and_then(|entry| {
+            if entry.each_notified {
+                None
+            } else {
+                entry.pending_each_event.clone()
+            }
+        })?;
+    Some((updated, persisted))
+}
+
+/// Persist the signed final fan-in summary event BEFORE sending so retries or
+/// restarts after a lost relay ACK replay the exact same event ID.
+pub(super) async fn ensure_pending_summary_event(
+    manager: &Manager,
+    developer: &Developer,
+    swarm: &SwarmRecord,
+    identity: &Identity,
+    parent_root: &str,
+) -> Option<(SwarmRecord, Event)> {
+    if let Some(existing) = swarm.pending_summary_event.clone() {
+        return Some((swarm.clone(), existing));
+    }
+    let summary_text = format_fan_in_summary(swarm);
+    let signed = build_parent_reply(
+        identity,
+        &swarm.channel_id,
+        parent_root,
+        swarm.requester,
+        summary_text,
+    )
+    .ok()?;
+    let (updated, _) = store::update_cas(
+        &manager.cluster(),
+        &developer.namespace,
+        &swarm.swarm_id,
+        |rec| {
+            if rec.parent_summary_event_id.is_some() || rec.pending_summary_event.is_some() {
+                return Ok(false);
+            }
+            rec.pending_summary_event = Some(signed.clone());
+            Ok(true)
+        },
+    )
+    .await
+    .ok()?;
+    if updated.parent_summary_event_id.is_some() {
+        return None;
+    }
+    let persisted = updated.pending_summary_event.clone()?;
+    Some((updated, persisted))
+}
+
 async fn flush_parent_notifications(
     manager: &Manager,
     developer: &Developer,
@@ -760,12 +1224,12 @@ async fn flush_parent_notifications(
         return swarm;
     }
 
-    // Per-worker progress notes when NotifyMode::Each.
+    // Per-worker progress notes when NotifyMode::Each (persist-before-send).
     if swarm.notify_mode == NotifyMode::Each {
         let pending_each: Vec<WorkerRecord> = swarm
             .workers
             .iter()
-            .filter(|w| w.state.is_terminal() && !w.each_notified)
+            .filter(|w| w.state.is_terminal() && !w.stop_requested && !w.each_notified)
             .cloned()
             .collect();
         for w in pending_each {
@@ -774,51 +1238,43 @@ async fn flush_parent_notifications(
             else {
                 continue;
             };
-            let detail = w
-                .summary_excerpt
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(w.last_error_code.as_deref())
-                .unwrap_or("done");
-            let text = format!(
-                "[{}] {:?} in swarm `{}` — {} (buzz://message?channel={}&id={})",
-                w.roster_name, w.state, swarm.title, detail, swarm.channel_id, w.thread_root
-            );
-            if let Ok(event) = build_parent_reply(
-                &identity,
-                &swarm.channel_id,
-                &parent_root,
-                swarm.requester,
-                text,
-            ) {
-                if publish_as_identity(&identity, event).await.is_ok() {
-                    if let Ok(updated) = store::update_cas(
-                        &manager.cluster(),
-                        &developer.namespace,
-                        &swarm.swarm_id,
-                        |rec| {
-                            if let Some(entry) = rec
-                                .workers
-                                .iter_mut()
-                                .find(|entry| entry.roster_name == w.roster_name)
-                            {
-                                entry.each_notified = true;
-                                return Ok(true);
-                            }
-                            Ok(false)
-                        },
-                    )
+            let Some((after_persist, event)) =
+                ensure_pending_each_event(manager, developer, &swarm, &w, &identity, &parent_root)
                     .await
-                    {
-                        swarm = updated;
-                    }
+            else {
+                continue;
+            };
+            swarm = after_persist;
+            if publish_as_identity(&identity, event).await.is_ok() {
+                if let Ok((updated, _)) = store::update_cas(
+                    &manager.cluster(),
+                    &developer.namespace,
+                    &swarm.swarm_id,
+                    |rec| {
+                        if let Some(entry) = rec
+                            .workers
+                            .iter_mut()
+                            .find(|entry| entry.roster_name == w.roster_name)
+                        {
+                            entry.each_notified = true;
+                            entry.pending_each_event = None;
+                            return Ok(true);
+                        }
+                        Ok(false)
+                    },
+                )
+                .await
+                {
+                    swarm = updated;
                 }
             }
         }
     }
 
-    // Final aggregated fan-in summary once every worker is terminal.
+    // Final aggregated fan-in summary once every worker is terminal and all
+    // stops are confirmed (persist-before-send).
     if !swarm.state.is_terminal()
+        || swarm.has_pending_stops()
         || swarm.parent_summary_event_id.is_some()
         || swarm.parent_summary_attempts >= MAX_PARENT_SUMMARY_ATTEMPTS
     {
@@ -831,16 +1287,12 @@ async fn flush_parent_notifications(
     else {
         return swarm;
     };
-    let summary_text = format_fan_in_summary(&swarm);
-    let Ok(event) = build_parent_reply(
-        &identity,
-        &swarm.channel_id,
-        &parent_root,
-        swarm.requester,
-        summary_text,
-    ) else {
+    let Some((after_persist, event)) =
+        ensure_pending_summary_event(manager, developer, &swarm, &identity, &parent_root).await
+    else {
         return swarm;
     };
+    swarm = after_persist;
     let event_id = event.id.to_hex();
     let published = publish_as_identity(&identity, event).await.is_ok();
     store::update_cas(
@@ -851,10 +1303,12 @@ async fn flush_parent_notifications(
             rec.parent_summary_attempts = rec.parent_summary_attempts.saturating_add(1);
             if published {
                 rec.parent_summary_event_id = Some(event_id.clone());
+                rec.pending_summary_event = None;
             }
             Ok(true)
         },
     )
     .await
+    .map(|(rec, _)| rec)
     .unwrap_or(swarm)
 }

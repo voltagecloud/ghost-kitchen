@@ -157,6 +157,19 @@ export function buildSwarmInvocation(operation, args = [], text, owner) {
         const val = args[++i];
         if (!val || !HEX64.test(val)) throw new Error("invalid --parent event ID");
         cliArgs.push("--parent", val);
+      } else if (flag === "--cursor") {
+        const val = args[++i];
+        if (!val || !/^[0-9]+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(val)) {
+          throw new Error("invalid --cursor");
+        }
+        cliArgs.push("--cursor", val);
+      } else if (flag === "--limit") {
+        const val = args[++i];
+        const n = Number(val);
+        if (!val || !/^[0-9]+$/.test(val) || !Number.isInteger(n) || n < 1 || n > 50) {
+          throw new Error("invalid --limit (expected 1..50)");
+        }
+        cliArgs.push("--limit", String(n));
       } else {
         throw new Error(`unsupported swarm_list argument ${flag}`);
       }

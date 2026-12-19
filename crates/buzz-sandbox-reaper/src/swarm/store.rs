@@ -2,6 +2,8 @@
 //!
 //! Each swarm lives in `buzz-swarm-<swarm_id>` inside the owning developer's
 //! namespace, using the existing Secret RBAC verbs (`get/list/create/update/delete`).
+//! Active per-owner capacity slots are reserved atomically via a separate
+//! CAS-protected Secret `buzz-swarm-owner-<owner_prefix>`.
 
 use std::collections::BTreeMap;
 
@@ -18,11 +20,13 @@ use serde_json::{json, Value};
 pub(crate) const LABEL_SWARM: &str = "buzz.voltage.cloud/swarm";
 pub(crate) const LABEL_SWARM_OWNER: &str = "buzz.voltage.cloud/swarm-owner";
 pub(crate) const LABEL_SWARM_STATE: &str = "buzz.voltage.cloud/swarm-state";
+pub(crate) const LABEL_OWNER_INDEX: &str = "buzz.voltage.cloud/swarm-owner-index";
 pub(crate) const LABEL_VALUE_V1: &str = "v1";
 pub(crate) const DATA_KEY: &str = "swarm.json";
+pub(crate) const OWNER_INDEX_DATA_KEY: &str = "slots.json";
 const MAX_SECRET_BYTES: usize = 512 * 1024;
 const TERMINAL_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
-const MAX_CAS_RETRIES: usize = 4;
+const MAX_CAS_RETRIES: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +72,32 @@ impl WorkerState {
     }
 }
 
+/// Immutable per-worker identity captured from the original `Create` request
+/// for exact idempotent replay verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InitialWorkerSpec {
+    pub roster_name: String,
+    pub agent_pubkey: PublicKey,
+    pub thread_root: String,
+}
+
+/// Immutable normalized `Create` specification persisted on [`SwarmRecord`] so
+/// replays are verified against the exact original create inputs (even after
+/// later `AddWorkers` calls append more workers).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InitialCreateSpec {
+    pub relay_url: String,
+    pub channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_root: Option<String>,
+    pub title: String,
+    pub max_concurrency: u8,
+    pub notify_mode: NotifyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_inactivity_seconds: Option<u64>,
+    pub workers: Vec<InitialWorkerSpec>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SwarmRecord {
     pub version: u32,
@@ -83,12 +113,18 @@ pub(crate) struct SwarmRecord {
     pub notify_mode: NotifyMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_inactivity_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_spec: Option<InitialCreateSpec>,
     pub created_at: u64,
     pub updated_at: u64,
     pub state: SwarmState,
+    #[serde(default)]
+    pub cancel_requested: bool,
     pub workers: Vec<WorkerRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_summary_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_summary_event: Option<Event>,
     #[serde(default)]
     pub parent_summary_attempts: u8,
 }
@@ -105,6 +141,12 @@ pub(crate) struct WorkerRecord {
     #[serde(default)]
     pub retry_after: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_expires_at: Option<u64>,
+    #[serde(default)]
+    pub stop_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_uid: Option<String>,
@@ -120,13 +162,23 @@ pub(crate) struct WorkerRecord {
     pub finished_at: Option<u64>,
     #[serde(default)]
     pub each_notified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_each_event: Option<Event>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OwnerSlotIndex {
+    version: u32,
+    owner: PublicKey,
+    active_swarm_ids: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StoreError {
     AlreadyExists,
     NotFound,
     Conflict,
+    CapacityExceeded,
     TooLarge,
     Corrupt,
     Api,
@@ -141,9 +193,32 @@ impl SwarmRecord {
         owner.to_hex()[..32].to_owned()
     }
 
-    /// Recompute [`Self::state`] from the current worker states.
+    pub(crate) fn owner_index_secret_name(owner: PublicKey) -> String {
+        format!("buzz-swarm-owner-{}", Self::owner_label(owner))
+    }
+
+    pub(crate) fn has_pending_stops(&self) -> bool {
+        self.workers.iter().any(|w| w.stop_requested)
+    }
+
+    pub(crate) fn has_pending_each_notices(&self) -> bool {
+        self.parent_thread_root.is_some()
+            && self.notify_mode == NotifyMode::Each
+            && self
+                .workers
+                .iter()
+                .any(|w| w.state.is_terminal() && !w.stop_requested && !w.each_notified)
+    }
+
+    /// Recompute [`Self::state`] from the current worker states and pending
+    /// stop intent. A swarm stays `Active` while any worker is non-terminal OR
+    /// still has an unconfirmed `stop_requested` fence.
     pub(crate) fn refresh_state(&mut self, now: u64) {
-        if self.workers.iter().any(|w| !w.state.is_terminal()) {
+        if self
+            .workers
+            .iter()
+            .any(|w| !w.state.is_terminal() || w.stop_requested)
+        {
             self.state = SwarmState::Active;
         } else if self
             .workers
@@ -176,6 +251,7 @@ impl SwarmRecord {
                     "link": format!("buzz://message?channel={}&id={}", self.channel_id, w.thread_root),
                     "state": w.state,
                     "attempts": w.attempts,
+                    "stop_requested": w.stop_requested,
                     "sandbox_name": w.sandbox_name,
                     "pod_uid": w.pod_uid,
                     "last_error_code": w.last_error_code,
@@ -192,6 +268,7 @@ impl SwarmRecord {
             "parent_thread_root": self.parent_thread_root,
             "title": self.title,
             "state": self.state,
+            "cancel_requested": self.cancel_requested,
             "max_concurrency": self.max_concurrency,
             "notify_mode": self.notify_mode,
             "created_at": self.created_at,
@@ -221,6 +298,7 @@ impl SwarmRecord {
             "parent_thread_root": self.parent_thread_root,
             "title": self.title,
             "state": self.state,
+            "cancel_requested": self.cancel_requested,
             "worker_count": self.workers.len(),
             "counts": counts,
             "created_at": self.created_at,
@@ -342,14 +420,15 @@ pub(crate) async fn replace(
 }
 
 /// CAS update loop: loads the current record, applies `mutate`, and persists
-/// with `resourceVersion` fencing. Returns `Ok(None)` when `mutate` requests
-/// no write.
+/// with `resourceVersion` fencing. Returns `(record, true)` only when `mutate`
+/// returned `Ok(true)` and the replace committed; returns `(record, false)` on
+/// a no-op so callers can distinguish a won CAS from a losing claimant.
 pub(crate) async fn update_cas<F>(
     client: &kube::Client,
     namespace: &str,
     swarm_id: &str,
     mut mutate: F,
-) -> Result<SwarmRecord, StoreError>
+) -> Result<(SwarmRecord, bool), StoreError>
 where
     F: FnMut(&mut SwarmRecord) -> Result<bool, StoreError>,
 {
@@ -359,15 +438,162 @@ where
             .ok_or(StoreError::NotFound)?;
         let changed = mutate(&mut stored.record)?;
         if !changed {
-            return Ok(stored.record);
+            return Ok((stored.record, false));
         }
         match replace(client, namespace, stored).await {
-            Ok(updated) => return Ok(updated.record),
+            Ok(updated) => return Ok((updated.record, true)),
             Err(StoreError::Conflict) => continue,
             Err(err) => return Err(err),
         }
     }
     Err(StoreError::Conflict)
+}
+
+/// Atomically reserve one active-swarm slot for `owner` via CAS on the
+/// per-owner index Secret `buzz-swarm-owner-<owner_prefix>`.
+///
+/// Reconciles stale/terminal IDs lazily when the index appears full so two
+/// concurrent `Create` calls can never both claim the last available slot.
+pub(crate) async fn reserve_owner_slot(
+    client: &kube::Client,
+    namespace: &str,
+    owner: PublicKey,
+    swarm_id: &str,
+    max_active: usize,
+) -> Result<(), StoreError> {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let name = SwarmRecord::owner_index_secret_name(owner);
+    for _ in 0..MAX_CAS_RETRIES {
+        let existing = api.get_opt(&name).await.map_err(|_| StoreError::Api)?;
+        let (mut index, mut secret, is_new) = match existing {
+            Some(secret) => {
+                let bytes = &secret
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get(OWNER_INDEX_DATA_KEY))
+                    .ok_or(StoreError::Corrupt)?
+                    .0;
+                let idx: OwnerSlotIndex =
+                    serde_json::from_slice(bytes).map_err(|_| StoreError::Corrupt)?;
+                if idx.version != 1 || idx.owner != owner {
+                    return Err(StoreError::Corrupt);
+                }
+                (idx, secret, false)
+            }
+            None => {
+                // Seed from any pre-existing active swarms (e.g. upgrade path).
+                let active_ids: Vec<String> = list(client, namespace, Some(owner), true)
+                    .await?
+                    .into_iter()
+                    .map(|s| s.record.swarm_id)
+                    .collect();
+                let mut secret = Secret {
+                    type_: Some("Opaque".into()),
+                    ..Default::default()
+                };
+                secret.metadata.name = Some(name.clone());
+                secret.metadata.namespace = Some(namespace.to_owned());
+                (
+                    OwnerSlotIndex {
+                        version: 1,
+                        owner,
+                        active_swarm_ids: active_ids,
+                    },
+                    secret,
+                    true,
+                )
+            }
+        };
+
+        if index.active_swarm_ids.iter().any(|id| id == swarm_id) {
+            return Ok(());
+        }
+
+        // If at or above capacity, prune any tracked IDs whose swarm Secret is
+        // now terminal or deleted before enforcing the limit.
+        if index.active_swarm_ids.len() >= max_active {
+            let mut still_active = Vec::with_capacity(index.active_swarm_ids.len());
+            for id in &index.active_swarm_ids {
+                match get(client, namespace, id).await? {
+                    Some(stored)
+                        if !stored.record.state.is_terminal()
+                            || stored.record.has_pending_stops() =>
+                    {
+                        still_active.push(id.clone());
+                    }
+                    _ => {}
+                }
+            }
+            index.active_swarm_ids = still_active;
+        }
+
+        if index.active_swarm_ids.len() >= max_active {
+            return Err(StoreError::CapacityExceeded);
+        }
+
+        index.active_swarm_ids.push(swarm_id.to_owned());
+        let json = serde_json::to_string(&index).map_err(|_| StoreError::Corrupt)?;
+        let labels = secret.metadata.labels.get_or_insert_with(BTreeMap::new);
+        labels.insert(LABEL_OWNER_INDEX.into(), LABEL_VALUE_V1.into());
+        labels.insert(LABEL_SWARM_OWNER.into(), SwarmRecord::owner_label(owner));
+        secret.data = None;
+        secret.string_data = Some(BTreeMap::from([(OWNER_INDEX_DATA_KEY.into(), json)]));
+
+        let result = if is_new {
+            api.create(&PostParams::default(), &secret).await
+        } else {
+            api.replace(&name, &PostParams::default(), &secret).await
+        };
+        match result {
+            Ok(_) => return Ok(()),
+            Err(err) if is_reason(&err, "AlreadyExists") || is_reason(&err, "Conflict") => continue,
+            Err(_) => return Err(StoreError::Api),
+        }
+    }
+    Err(StoreError::Conflict)
+}
+
+/// Best-effort CAS removal of a finished or rolled-back `swarm_id` from the
+/// owner's active slot index Secret.
+pub(crate) async fn release_owner_slot(
+    client: &kube::Client,
+    namespace: &str,
+    owner: PublicKey,
+    swarm_id: &str,
+) {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let name = SwarmRecord::owner_index_secret_name(owner);
+    for _ in 0..MAX_CAS_RETRIES {
+        let Ok(Some(mut secret)) = api.get_opt(&name).await else {
+            return;
+        };
+        let Some(bytes) = secret
+            .data
+            .as_ref()
+            .and_then(|d| d.get(OWNER_INDEX_DATA_KEY))
+            .map(|b| &b.0)
+        else {
+            return;
+        };
+        let Ok(mut index) = serde_json::from_slice::<OwnerSlotIndex>(bytes) else {
+            return;
+        };
+        let before = index.active_swarm_ids.len();
+        index.active_swarm_ids.retain(|id| id != swarm_id);
+        if index.active_swarm_ids.len() == before {
+            return;
+        }
+        let Ok(json) = serde_json::to_string(&index) else {
+            return;
+        };
+        secret.data = None;
+        secret.string_data = Some(BTreeMap::from([(OWNER_INDEX_DATA_KEY.into(), json)]));
+        match api.replace(&name, &PostParams::default(), &secret).await {
+            Ok(_) => return,
+            Err(err) if is_reason(&err, "Conflict") => continue,
+            Err(_) => return,
+        }
+    }
 }
 
 pub(crate) async fn list(
@@ -428,6 +654,7 @@ pub(crate) async fn prune_expired(client: &kube::Client, namespace: &str) {
             continue;
         };
         if stored.record.state.is_terminal()
+            && !stored.record.has_pending_stops()
             && now.saturating_sub(stored.record.updated_at) > TERMINAL_RETENTION_SECS
         {
             if let Some(name) = name {

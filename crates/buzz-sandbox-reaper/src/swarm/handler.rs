@@ -4,14 +4,19 @@ use std::collections::BTreeSet;
 
 use buzz_backend_kubernetes::provider::{stop_named, SandboxOptions};
 use buzz_session_control::swarm::{
-    AddWorkersRequest, CreateRequest, Request as SwarmRequest, WorkerSpec,
+    format_list_cursor, parse_list_cursor, AddWorkersRequest, CreateRequest,
+    Request as SwarmRequest, WorkerSpec, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT,
+    MAX_LIST_RESPONSE_BYTES,
 };
 use k8s_openapi::api::core::v1::Secret;
 use kube::Api;
 use nostr::{PublicKey, Timestamp};
 use serde_json::{json, Value};
 
-use super::store::{self, StoreError, SwarmRecord, SwarmState, WorkerRecord, WorkerState};
+use super::store::{
+    self, InitialCreateSpec, InitialWorkerSpec, StoreError, SwarmRecord, SwarmState, WorkerRecord,
+    WorkerState,
+};
 use crate::manager::{Developer, Manager};
 use crate::mentions::Identity;
 use crate::mobile_launch::{relay_endpoint, Registration};
@@ -24,6 +29,10 @@ fn store_err(error: StoreError) -> Value {
     match error {
         StoreError::NotFound => err("swarm_not_found", "swarm was not found"),
         StoreError::Conflict => err("swarm_conflict", "swarm changed concurrently; retry"),
+        StoreError::CapacityExceeded => err(
+            "swarm_capacity_exceeded",
+            "too many active swarms for this owner; wait for one to finish or cancel it",
+        ),
         StoreError::TooLarge => err("swarm_too_large", "swarm state exceeds storage limit"),
         StoreError::AlreadyExists => err("swarm_exists", "swarm_id already exists"),
         StoreError::Corrupt | StoreError::Api => err(
@@ -59,6 +68,8 @@ pub(crate) async fn handle(
             channel_id,
             parent_thread_root,
             active_only,
+            cursor,
+            limit,
         } => {
             handle_list(
                 manager,
@@ -67,6 +78,8 @@ pub(crate) async fn handle(
                 channel_id.as_deref(),
                 parent_thread_root.as_deref(),
                 active_only,
+                cursor.as_deref(),
+                limit,
             )
             .await
         }
@@ -134,6 +147,9 @@ fn build_worker_records(workers: Vec<WorkerSpec>) -> Vec<WorkerRecord> {
             state: WorkerState::Queued,
             attempts: 0,
             retry_after: 0,
+            claim_id: None,
+            claim_expires_at: None,
+            stop_requested: false,
             sandbox_name: None,
             pod_uid: None,
             last_error_code: None,
@@ -142,23 +158,60 @@ fn build_worker_records(workers: Vec<WorkerSpec>) -> Vec<WorkerRecord> {
             started_at: None,
             finished_at: None,
             each_notified: false,
+            pending_each_event: None,
         })
         .collect()
 }
 
-fn matches_existing_create(existing: &SwarmRecord, create: &CreateRequest, relay: &str) -> bool {
-    existing.relay_url == relay
-        && existing.channel_id == create.channel_id
-        && existing.parent_thread_root == create.parent_thread_root
-        && existing.title == create.title
-        && existing.workers.len() >= create.workers.len()
-        && create.workers.iter().all(|w| {
-            existing.workers.iter().any(|e| {
+fn build_initial_spec(
+    create: &CreateRequest,
+    relay: &str,
+    max_concurrency: u8,
+    worker_inactivity_seconds: u64,
+) -> InitialCreateSpec {
+    InitialCreateSpec {
+        relay_url: relay.to_owned(),
+        channel_id: create.channel_id.clone(),
+        parent_thread_root: create.parent_thread_root.clone(),
+        title: create.title.clone(),
+        max_concurrency,
+        notify_mode: create.notify_mode,
+        worker_inactivity_seconds: Some(worker_inactivity_seconds),
+        workers: create
+            .workers
+            .iter()
+            .map(|w| InitialWorkerSpec {
+                roster_name: w.roster_name.clone(),
+                agent_pubkey: w.agent_pubkey,
+                thread_root: w.trigger.id.to_hex(),
+            })
+            .collect(),
+    }
+}
+
+fn matches_existing_create(existing: &SwarmRecord, expected: &InitialCreateSpec) -> bool {
+    if let Some(saved) = &existing.initial_spec {
+        return saved == expected;
+    }
+    // Legacy record fallback (records written before `initial_spec` existed):
+    // require exact match on every create field and the initial worker list.
+    existing.relay_url == expected.relay_url
+        && existing.channel_id == expected.channel_id
+        && existing.parent_thread_root == expected.parent_thread_root
+        && existing.title == expected.title
+        && existing.max_concurrency == expected.max_concurrency
+        && existing.notify_mode == expected.notify_mode
+        && existing.worker_inactivity_seconds == expected.worker_inactivity_seconds
+        && existing.workers.len() == expected.workers.len()
+        && existing
+            .workers
+            .iter()
+            .zip(expected.workers.iter())
+            .all(|(e, w)| {
                 e.roster_name == w.roster_name
                     && e.agent_pubkey == w.agent_pubkey
-                    && e.thread_root == w.trigger.id.to_hex()
+                    && e.thread_root == w.thread_root
             })
-        })
 }
 
 async fn handle_create(
@@ -180,10 +233,16 @@ async fn handle_create(
         Err(refused) => return refused,
     };
 
+    let max_concurrency = u8::try_from(limits.effective_concurrency(create.max_concurrency))
+        .unwrap_or(limits.max_concurrency);
+    let worker_inactivity_seconds = limits.effective_inactivity(create.worker_inactivity_seconds);
+    let expected_spec =
+        build_initial_spec(&create, &relay, max_concurrency, worker_inactivity_seconds);
+
     // Idempotent replay check before charging active-swarm limits.
     match store::get(&manager.cluster(), &developer.namespace, &create.swarm_id).await {
         Ok(Some(existing)) if existing.record.owner == owner => {
-            if matches_existing_create(&existing.record, &create, &relay) {
+            if matches_existing_create(&existing.record, &expected_spec) {
                 manager.swarm_coordinator().wake();
                 return json!({"ok": true, "swarm": existing.record.to_detail_json()});
             }
@@ -195,18 +254,6 @@ async fn handle_create(
         Ok(Some(_)) => return err("unauthorized_owner", "swarm belongs to a different owner"),
         Ok(None) => {}
         Err(error) => return store_err(error),
-    }
-
-    let active =
-        match store::list(&manager.cluster(), &developer.namespace, Some(owner), true).await {
-            Ok(list) => list,
-            Err(error) => return store_err(error),
-        };
-    if active.len() >= limits.max_active_swarms_per_owner {
-        return err(
-            "swarm_capacity_exceeded",
-            "too many active swarms for this owner; wait for one to finish or cancel it",
-        );
     }
 
     if let Err(refused) = verify_workers(
@@ -222,9 +269,21 @@ async fn handle_create(
         return refused;
     }
 
+    // Atomically reserve one per-owner capacity slot via CAS on the owner index
+    // Secret so concurrent Create requests can never both claim the last slot.
+    if let Err(error) = store::reserve_owner_slot(
+        &manager.cluster(),
+        &developer.namespace,
+        owner,
+        &create.swarm_id,
+        limits.max_active_swarms_per_owner,
+    )
+    .await
+    {
+        return store_err(error);
+    }
+
     let now = Timestamp::now().as_secs();
-    let max_concurrency = u8::try_from(limits.effective_concurrency(create.max_concurrency))
-        .unwrap_or(limits.max_concurrency);
     let record = SwarmRecord {
         version: 1,
         swarm_id: create.swarm_id.clone(),
@@ -236,14 +295,15 @@ async fn handle_create(
         title: create.title,
         max_concurrency,
         notify_mode: create.notify_mode,
-        worker_inactivity_seconds: Some(
-            limits.effective_inactivity(create.worker_inactivity_seconds),
-        ),
+        worker_inactivity_seconds: Some(worker_inactivity_seconds),
+        initial_spec: Some(expected_spec.clone()),
         created_at: now,
         updated_at: now,
         state: SwarmState::Active,
+        cancel_requested: false,
         workers: build_worker_records(create.workers),
         parent_summary_event_id: None,
+        pending_summary_event: None,
         parent_summary_attempts: 0,
     };
 
@@ -255,14 +315,43 @@ async fn handle_create(
         Err(StoreError::AlreadyExists) => {
             match store::get(&manager.cluster(), &developer.namespace, &record.swarm_id).await {
                 Ok(Some(existing)) if existing.record.owner == owner => {
-                    json!({"ok": true, "swarm": existing.record.to_detail_json()})
+                    if matches_existing_create(&existing.record, &expected_spec) {
+                        manager.swarm_coordinator().wake();
+                        json!({"ok": true, "swarm": existing.record.to_detail_json()})
+                    } else {
+                        err(
+                            "swarm_exists",
+                            "swarm_id already exists with a different specification",
+                        )
+                    }
                 }
-                Ok(_) => err("swarm_exists", "swarm_id already exists"),
+                Ok(Some(_)) => err("unauthorized_owner", "swarm belongs to a different owner"),
+                Ok(None) => err("swarm_conflict", "swarm changed concurrently; retry"),
                 Err(error) => store_err(error),
             }
         }
-        Err(error) => store_err(error),
+        Err(error) => {
+            store::release_owner_slot(
+                &manager.cluster(),
+                &developer.namespace,
+                owner,
+                &record.swarm_id,
+            )
+            .await;
+            store_err(error)
+        }
     }
+}
+
+fn is_exact_add_replay(existing: &SwarmRecord, candidates: &[WorkerRecord]) -> bool {
+    !candidates.is_empty()
+        && candidates.iter().all(|c| {
+            existing.workers.iter().any(|prev| {
+                prev.roster_name == c.roster_name
+                    && prev.agent_pubkey == c.agent_pubkey
+                    && prev.thread_root == c.thread_root
+            })
+        })
 }
 
 async fn handle_add_workers(
@@ -280,14 +369,22 @@ async fn handle_add_workers(
     if existing.record.owner != owner {
         return err("unauthorized_owner", "swarm belongs to a different owner");
     }
-    if existing.record.state.is_terminal() {
+    if let Err(validation) = add.validate(&existing.record.channel_id) {
+        return err("swarm_invalid", &validation.to_string());
+    }
+    let new_records = build_worker_records(add.workers.clone());
+
+    // Exact replay check precedes terminal-state refusal so a lost ACK remains
+    // recoverable even after the last worker exits.
+    if is_exact_add_replay(&existing.record, &new_records) {
+        return json!({"ok": true, "swarm": existing.record.to_detail_json()});
+    }
+
+    if existing.record.state.is_terminal() || existing.record.cancel_requested {
         return err(
             "swarm_already_finished",
             "cannot add workers to a finished swarm; start a new swarm instead",
         );
-    }
-    if let Err(validation) = add.validate(&existing.record.channel_id) {
-        return err("swarm_invalid", &validation.to_string());
     }
     if let Err(refused) = verify_workers(
         manager,
@@ -303,18 +400,21 @@ async fn handle_add_workers(
     }
 
     let limits = manager.swarm_limits();
-    let new_records = build_worker_records(add.workers);
     let mut reject_reason: Option<(&'static str, &'static str)> = None;
     let updated = store::update_cas(
         &manager.cluster(),
         &developer.namespace,
         &add.swarm_id,
         |rec| {
+            reject_reason = None;
             if rec.owner != owner {
                 reject_reason = Some(("unauthorized_owner", "swarm belongs to a different owner"));
                 return Ok(false);
             }
-            if rec.state.is_terminal() {
+            if is_exact_add_replay(rec, &new_records) {
+                return Ok(false);
+            }
+            if rec.state.is_terminal() || rec.cancel_requested {
                 reject_reason = Some((
                     "swarm_already_finished",
                     "cannot add workers to a finished swarm; start a new swarm instead",
@@ -374,7 +474,7 @@ async fn handle_add_workers(
         return err(code, msg);
     }
     match updated {
-        Ok(record) => {
+        Ok((record, _applied)) => {
             manager.swarm_coordinator().wake();
             json!({"ok": true, "swarm": record.to_detail_json()})
         }
@@ -398,6 +498,7 @@ async fn handle_status(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_list(
     manager: &Manager,
     owner: PublicKey,
@@ -405,7 +506,23 @@ async fn handle_list(
     channel_id: Option<&str>,
     parent_thread_root: Option<&str>,
     active_only: bool,
+    cursor: Option<&str>,
+    limit: Option<usize>,
 ) -> Value {
+    let parsed_cursor = match cursor {
+        Some(raw) => match parse_list_cursor(raw) {
+            Some((ts, id)) => Some((ts, id.to_owned())),
+            None => {
+                return err(
+                    "swarm_invalid",
+                    "cursor must have the form <unix_seconds>:<canonical_swarm_uuid>",
+                )
+            }
+        },
+        None => None,
+    };
+    let page_limit = limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+
     let swarms = match store::list(
         &manager.cluster(),
         &developer.namespace,
@@ -417,16 +534,61 @@ async fn handle_list(
         Ok(list) => list,
         Err(error) => return store_err(error),
     };
-    let items: Vec<Value> = swarms
+
+    let filtered: Vec<SwarmRecord> = swarms
         .into_iter()
         .map(|s| s.record)
         .filter(|r| channel_id.is_none_or(|ch| r.channel_id == ch))
         .filter(|r| {
             parent_thread_root.is_none_or(|parent| r.parent_thread_root.as_deref() == Some(parent))
         })
-        .map(|r| r.to_list_json())
+        .filter(|r| match &parsed_cursor {
+            Some((cur_ts, cur_id)) => {
+                r.created_at < *cur_ts
+                    || (r.created_at == *cur_ts && r.swarm_id.as_str() > cur_id.as_str())
+            }
+            None => true,
+        })
         .collect();
-    json!({"ok": true, "swarms": items})
+
+    // Enforce both item limit and strict encoded response size budget so List
+    // can never exceed the 65,535-byte session-control plaintext envelope.
+    let mut items: Vec<Value> = Vec::new();
+    let mut last_cursor_key: Option<(u64, String)> = None;
+    // Envelope overhead: {"ok":true,"swarms":[],"next_cursor":"9999999999:<uuid>"}
+    let mut used_bytes: usize = 128;
+    let mut has_more = false;
+
+    for record in &filtered {
+        if items.len() >= page_limit {
+            has_more = true;
+            break;
+        }
+        let item = record.to_list_json();
+        let item_bytes = serde_json::to_string(&item).map_or(0, |s| s.len() + 1);
+        if !items.is_empty() && used_bytes + item_bytes > MAX_LIST_RESPONSE_BYTES {
+            has_more = true;
+            break;
+        }
+        used_bytes += item_bytes;
+        last_cursor_key = Some((record.created_at, record.swarm_id.clone()));
+        items.push(item);
+    }
+
+    let mut reply = json!({"ok": true, "swarms": items});
+    if has_more {
+        if let Some((ts, id)) = last_cursor_key {
+            reply["next_cursor"] = json!(format_list_cursor(ts, &id));
+        }
+    }
+    reply
+}
+
+struct PendingStop {
+    roster_name: String,
+    sandbox_name: String,
+    agent_hex: String,
+    launch_in_flight: bool,
 }
 
 async fn handle_cancel(
@@ -436,10 +598,15 @@ async fn handle_cancel(
     swarm_id: &str,
     worker_filter: Option<&str>,
 ) -> Value {
-    let mut to_stop: Vec<(String, String)> = Vec::new();
+    let mut to_stop: Vec<PendingStop> = Vec::new();
     let mut reject: Option<(&'static str, &'static str)> = None;
     let now = Timestamp::now().as_secs();
+
+    // 1. Durably persist cancel/stop intent BEFORE attempting stop_named.
+    //    Any Running or Launching worker keeps `stop_requested = true` until
+    //    stop_named succeeds AND no in-flight launch remains active.
     let updated = store::update_cas(&manager.cluster(), &developer.namespace, swarm_id, |rec| {
+        reject = None;
         if rec.owner != owner {
             reject = Some(("unauthorized_owner", "swarm belongs to a different owner"));
             return Ok(false);
@@ -455,29 +622,48 @@ async fn handle_cancel(
         }
         let mut changed = false;
         to_stop.clear();
+        if worker_filter.is_none() && !rec.cancel_requested {
+            rec.cancel_requested = true;
+            changed = true;
+        }
         for worker in &mut rec.workers {
             if worker_filter.is_some_and(|target| worker.roster_name != target) {
                 continue;
             }
-            if worker.state.is_terminal() {
+            if worker.state.is_terminal() && !worker.stop_requested {
                 continue;
             }
-            if worker.state.is_in_flight() {
-                let sandbox_name = worker.sandbox_name.clone().unwrap_or_else(|| {
-                    SandboxOptions::Thread {
-                        channel_id: rec.channel_id.clone(),
-                        thread_root: worker.thread_root.clone(),
-                        recovery: None,
-                        swarm: None,
-                    }
-                    .sandbox_name(&worker.agent_pubkey.to_hex())
+            let sandbox_name = worker.sandbox_name.clone().unwrap_or_else(|| {
+                SandboxOptions::Thread {
+                    channel_id: rec.channel_id.clone(),
+                    thread_root: worker.thread_root.clone(),
+                    recovery: None,
+                    swarm: None,
+                }
+                .sandbox_name(&worker.agent_pubkey.to_hex())
+            });
+            let launch_in_flight = worker.state == WorkerState::Launching
+                || (worker.claim_id.is_some() && worker.claim_expires_at.unwrap_or(0) > now);
+            let needs_stop = worker.state.is_in_flight() || worker.stop_requested;
+            if needs_stop {
+                worker.sandbox_name = Some(sandbox_name.clone());
+                if !worker.stop_requested {
+                    worker.stop_requested = true;
+                    changed = true;
+                }
+                to_stop.push(PendingStop {
+                    roster_name: worker.roster_name.clone(),
+                    sandbox_name,
+                    agent_hex: worker.agent_pubkey.to_hex(),
+                    launch_in_flight,
                 });
-                to_stop.push((sandbox_name, worker.agent_pubkey.to_hex()));
             }
-            worker.state = WorkerState::Cancelled;
-            worker.finished_at = Some(now);
-            worker.last_error_code = Some("cancelled".into());
-            changed = true;
+            if worker.state != WorkerState::Cancelled {
+                worker.state = WorkerState::Cancelled;
+                worker.finished_at = Some(now);
+                worker.last_error_code = Some("cancelled".into());
+                changed = true;
+            }
         }
         if changed {
             rec.refresh_state(now);
@@ -489,30 +675,77 @@ async fn handle_cancel(
     if let Some((code, msg)) = reject {
         return err(code, msg);
     }
-    let record = match updated {
-        Ok(record) => record,
+    let mut record = match updated {
+        Ok((record, _applied)) => record,
         Err(error) => return store_err(error),
     };
 
-    for (sandbox_name, agent_hex) in to_stop {
-        if let Err(stop_err) = stop_named(
+    // 2. Stop every targeted Sandbox. Only clear `stop_requested` on workers
+    //    that were NOT mid-launch (an in-flight launch_worker fences itself
+    //    upon provider return, or the reconciler finishes stopping once its
+    //    claim lease expires) AND whose stop_named succeeded.
+    let mut confirmed_stopped: BTreeSet<String> = BTreeSet::new();
+    for item in to_stop {
+        match stop_named(
             manager.cluster(),
             &developer.namespace,
-            &sandbox_name,
+            &item.sandbox_name,
             &owner.to_hex(),
-            Some(&agent_hex),
+            Some(&item.agent_hex),
             None,
         )
         .await
         {
-            tracing::warn!(
-                swarm_id = %record.swarm_id,
-                sandbox = %sandbox_name,
-                error = %stop_err,
-                "swarm cancel stop_named returned error"
-            );
+            Ok(_) => {
+                if !item.launch_in_flight {
+                    confirmed_stopped.insert(item.roster_name);
+                }
+            }
+            Err(stop_err) => {
+                tracing::warn!(
+                    swarm_id = %record.swarm_id,
+                    sandbox = %item.sandbox_name,
+                    error = %stop_err,
+                    "swarm cancel stop_named returned error; reconciler will retry"
+                );
+            }
         }
     }
+
+    if !confirmed_stopped.is_empty() {
+        let done_now = Timestamp::now().as_secs();
+        if let Ok((after_stop, _)) =
+            store::update_cas(&manager.cluster(), &developer.namespace, swarm_id, |rec| {
+                let mut changed = false;
+                for worker in &mut rec.workers {
+                    if confirmed_stopped.contains(&worker.roster_name)
+                        && worker.stop_requested
+                        && worker.claim_id.is_none()
+                    {
+                        worker.stop_requested = false;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    rec.refresh_state(done_now);
+                }
+                Ok(changed)
+            })
+            .await
+        {
+            record = after_stop;
+        }
+    }
+
+    if record.state.is_terminal() && !record.has_pending_stops() {
+        store::release_owner_slot(&manager.cluster(), &developer.namespace, owner, swarm_id).await;
+    }
+
     manager.swarm_coordinator().wake();
-    json!({"ok": true, "swarm": record.to_detail_json()})
+    let stopping = record.workers.iter().filter(|w| w.stop_requested).count();
+    let mut reply = json!({"ok": true, "swarm": record.to_detail_json()});
+    if stopping > 0 {
+        reply["stopping"] = json!(stopping);
+    }
+    reply
 }

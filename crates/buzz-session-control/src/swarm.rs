@@ -56,6 +56,34 @@ pub enum NotifyMode {
     None,
 }
 
+/// Maximum number of swarms returned by one `List` page.
+pub const MAX_LIST_LIMIT: usize = 50;
+
+/// Default number of swarms returned by one `List` page.
+pub const DEFAULT_LIST_LIMIT: usize = 20;
+
+/// Maximum serialized JSON byte size for one `List` reply (well below the
+/// 65,535-byte session-control plaintext limit).
+pub const MAX_LIST_RESPONSE_BYTES: usize = 48_000;
+
+/// Parse a `List` pagination cursor of the form `<created_at>:<swarm_id>`.
+pub fn parse_list_cursor(cursor: &str) -> Option<(u64, &str)> {
+    let (ts_raw, swarm_id) = cursor.split_once(':')?;
+    if ts_raw.is_empty() || !ts_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ts: u64 = ts_raw.parse().ok()?;
+    if !is_canonical_uuid(swarm_id) {
+        return None;
+    }
+    Some((ts, swarm_id))
+}
+
+/// Format a `List` pagination cursor from `(created_at, swarm_id)`.
+pub fn format_list_cursor(created_at: u64, swarm_id: &str) -> String {
+    format!("{created_at}:{swarm_id}")
+}
+
 /// One [`crate::Op::Swarm`] control action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -70,7 +98,7 @@ pub enum Request {
         /// Canonical lowercase hyphenated UUID of the swarm.
         swarm_id: String,
     },
-    /// List swarms owned by this developer.
+    /// List swarms owned by this developer (paginated).
     List {
         /// Optional canonical channel UUID filter.
         #[serde(default)]
@@ -81,6 +109,12 @@ pub enum Request {
         /// When true, return only active (non-terminal) swarms.
         #[serde(default)]
         active_only: bool,
+        /// Optional opaque cursor (`<created_at>:<swarm_id>`) from the prior page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        /// Optional maximum items to return (`1..=50`, default 20).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
     },
     /// Cancel queued workers and stop running Sandboxes for a whole swarm or
     /// one named worker.
@@ -182,6 +216,12 @@ pub enum ValidationError {
     /// Trigger event failed signature, kind, size, or tag validation.
     #[error("worker trigger event is invalid: {0}")]
     InvalidTrigger(&'static str),
+    /// Invalid pagination cursor.
+    #[error("cursor must have the form <unix_seconds>:<canonical_swarm_uuid>")]
+    InvalidCursor,
+    /// Invalid pagination limit.
+    #[error("limit must be between 1 and {MAX_LIST_LIMIT}")]
+    InvalidLimit,
 }
 
 /// Whether `value` is a canonical lowercase hyphenated UUID (`8-4-4-4-12`).
@@ -452,6 +492,8 @@ impl Request {
             Self::List {
                 channel_id,
                 parent_thread_root,
+                cursor,
+                limit,
                 ..
             } => {
                 if let Some(ch) = channel_id {
@@ -462,6 +504,16 @@ impl Request {
                 if let Some(parent) = parent_thread_root {
                     if !is_hex_id(parent) {
                         return Err(ValidationError::InvalidParentThread);
+                    }
+                }
+                if let Some(cur) = cursor {
+                    if parse_list_cursor(cur).is_none() {
+                        return Err(ValidationError::InvalidCursor);
+                    }
+                }
+                if let Some(lim) = limit {
+                    if *lim == 0 || *lim > MAX_LIST_LIMIT {
+                        return Err(ValidationError::InvalidLimit);
                     }
                 }
                 Ok(())
@@ -606,5 +658,46 @@ mod tests {
         assert_eq!(clamp_inactivity_seconds(Some(10)), MIN_INACTIVITY_SECS);
         assert_eq!(clamp_inactivity_seconds(Some(99_999)), MAX_INACTIVITY_SECS);
         assert_eq!(clamp_inactivity_seconds(None), DEFAULT_INACTIVITY_SECS);
+
+        let cur = format_list_cursor(1_700_000_000, "11111111-2222-4333-8444-555555555555");
+        assert_eq!(
+            parse_list_cursor(&cur),
+            Some((1_700_000_000, "11111111-2222-4333-8444-555555555555"))
+        );
+        assert_eq!(parse_list_cursor("bad-cursor"), None);
+        assert_eq!(parse_list_cursor("123:not-a-uuid"), None);
+
+        let good_list = Request::List {
+            channel_id: None,
+            parent_thread_root: None,
+            active_only: false,
+            cursor: Some(cur),
+            limit: Some(10),
+        };
+        assert!(good_list.validate_shape().is_ok());
+
+        let bad_limit = Request::List {
+            channel_id: None,
+            parent_thread_root: None,
+            active_only: false,
+            cursor: None,
+            limit: Some(MAX_LIST_LIMIT + 1),
+        };
+        assert_eq!(
+            bad_limit.validate_shape(),
+            Err(ValidationError::InvalidLimit)
+        );
+
+        let bad_cursor = Request::List {
+            channel_id: None,
+            parent_thread_root: None,
+            active_only: false,
+            cursor: Some("not-valid".into()),
+            limit: None,
+        };
+        assert_eq!(
+            bad_cursor.validate_shape(),
+            Err(ValidationError::InvalidCursor)
+        );
     }
 }
