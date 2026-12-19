@@ -17,6 +17,7 @@ import collections
 import contextlib
 import json
 import os
+from pathlib import Path
 import signal
 import socket
 import struct
@@ -283,7 +284,40 @@ class JobEvents:
             event_warning('local job event enqueue unconfirmed')
 
 
+def node_capacity():
+    # The gate admits work in *other* Pods. Its own cgroup is not the node.
+    try:
+        memory = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+    except (ValueError, OSError):
+        memory = 0
+    return os.cpu_count() or 1, max(0, memory)
+
+
+def default_slots(cpus, memory):
+    # Match Order Up's heavy lane and host reserve. Unknown sizes admit one.
+    return max(1, min(cpus // 8, (memory // (1 << 30) - 3) // 12))
+
+
+def cargo_jobs(cpus, memory, cgroup=Path('/sys/fs/cgroup')):
+    # A compiler runs inside this Pod. Respect both affinity and quota.
+    with contextlib.suppress(OSError, AttributeError):
+        cpus = min(cpus, len(os.sched_getaffinity(0)))
+    with contextlib.suppress(OSError, ValueError, ZeroDivisionError):
+        quota, period = (cgroup / 'cpu.max').read_text().split()
+        cpus = min(cpus, int(quota) // int(period))
+    with contextlib.suppress(OSError, ValueError):
+        memory = min(memory, int((cgroup / 'memory.max').read_text()))
+    # Reserve headroom for the agent, linker and concurrent build scripts.
+    return max(1, min(cpus, (memory // (1 << 30) - 1) // 2))
+
+
+def set_cargo_jobs(command, env):
+    if RUNNERS.get(command[0]) == 'cargo' and 'CARGO_BUILD_JOBS' not in env:
+        env['CARGO_BUILD_JOBS'] = str(cargo_jobs(*node_capacity()))
+
+
 def run(command):
+    set_cargo_jobs(command, os.environ)
     address = os.environ.get('BUZZ_HEAVY_GATE', DEFAULT_GATE)
     events = JobEvents(os.environ)
     off = address in ('', 'off')
@@ -317,7 +351,8 @@ def run(command):
 
 def main(argv):
     if os.path.basename(argv[0]) == 'buzz-agent-gate':
-        slots = int(os.environ.get('BUZZ_HEAVY_SLOTS', '2'))
+        slots = (int(os.environ['BUZZ_HEAVY_SLOTS']) if 'BUZZ_HEAVY_SLOTS' in os.environ
+                 else default_slots(*node_capacity()))
         port = int(os.environ.get('BUZZ_HEAVY_PORT', '7070'))
         if slots < 1:
             raise SystemExit('BUZZ_HEAVY_SLOTS must be at least 1')

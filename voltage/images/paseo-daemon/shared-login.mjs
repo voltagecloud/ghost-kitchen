@@ -155,7 +155,7 @@ export async function launch(args, {
     await check();
     controller.signal.throwIfAborted();
     const result = await supervise({ binary, args, env: childEnv, signals: process, log, graceMs, pollMs,
-      label: "shared ChatGPT assistant", provider: "codex", check });
+      label: "shared ChatGPT assistant", file: credentialsFile, provider: "codex", check });
     if (result.code === 0) await savePicker(preferences, home, initial).catch(() => log("Could not save model preferences."));
     return result;
   } catch {

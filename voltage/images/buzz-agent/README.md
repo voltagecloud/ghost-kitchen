@@ -133,6 +133,10 @@ recorded binding. The harness checks that request, its turn, and the thread
 before publishing the signed completion and again before starting a turn. A
 busy recipient receives the completion after its current turn ends.
 
+On Linux the harness watches the inbox for new job requests and queue receipts.
+While a request is outstanding, it also retries remote status checks because
+worker results can arrive without a local file change.
+
 A registered wake holds idle shutdown until the completion is queued, or until
 five minutes after the wake deadline (worker shutdown plus two minutes). This
 hold stays on while job status or the inbox is unreadable. A missing worker
@@ -203,7 +207,11 @@ fixtures during execution.
 
 Heavy jobs share each worker through a node-local gate. `/opt/buzz-heavy/bin` is first on `PATH`; its `cargo` and `go` wrappers run compiling commands (`build`, `check`, `clippy`, `test`, `run`, and similar) through `buzz-heavy`, which holds one of the node's slots while the command runs.
 Other heavy commands, such as browser test suites, can use `buzz-heavy -- <command>` directly. Nested calls reuse the outer slot.
-The gate is the same image run as `buzz-agent-gate` by a DaemonSet on agent workers (`BUZZ_HEAVY_SLOTS`, default 2), reached at `BUZZ_HEAVY_GATE` (default `agent-gate.buzz-agent-gate.svc.cluster.local:7070`).
+The gate is the same image run as `buzz-agent-gate` by a DaemonSet on agent workers when `BUZZ_HEAVY_GATE=host:port` is set. It defaults to off. Unless
+`BUZZ_HEAVY_SLOTS` is set, each node admits one slot per 8 CPUs and 12 GiB
+after reserving 3 GiB, with at least one slot. The Cargo wrapper respects
+`CARGO_BUILD_JOBS`. Otherwise it uses CPU affinity and cgroup v2 quota, with
+one job per 2 GiB after reserving 1 GiB and a minimum of one job.
 A slot is released when its connection closes, including when the job crashes. If the gate is unreachable, the command runs without admission and prints a warning.
 
 After the entrypoint verifies the Kubernetes Sandbox Pod binding, it uses

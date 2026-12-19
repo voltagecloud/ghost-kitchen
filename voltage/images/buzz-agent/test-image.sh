@@ -162,6 +162,8 @@ docker run --rm --entrypoint /bin/bash "$IMAGE" -ceu '
   knots --recursive --language rust --count-anonymous-closures --format json src > knots.json
   python3 -c "import json; json.load(open(\"knots.json\"))"
 '
+python3 -B "$(dirname "$0")/test-capacity.py"
+python3 -B "$(dirname "$0")/test-review-events.py"
 python3 "$(dirname "$0")/test-review.py" "$IMAGE"
 docker run --rm --network none -v "$(cd "$(dirname "$0")" && pwd)/test-gate-queue.py:/tmp/test-gate-queue.py:ro" \
   -e PYTHONPATH=/usr/local/bin --entrypoint python3 "$IMAGE" -B /tmp/test-gate-queue.py

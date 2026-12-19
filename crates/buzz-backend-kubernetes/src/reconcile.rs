@@ -22,15 +22,16 @@ use crate::config::ProviderConfig;
 use crate::gc;
 use crate::naming::AgentIdentity;
 use crate::observe::{self, StartupObservation};
+use crate::watch::Observation;
 use chrono::{DateTime, Utc};
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Outcome of a create against the deterministic pod name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateOutcome {
-    Created,
+    Created(Option<String>),
     /// 409 with `Status.reason: AlreadyExists` — a concurrent attempt won.
     /// Discriminated on the typed reason, never on the HTTP code alone: 409 is
     /// also `Conflict`, which means a failed precondition (`:780-794`).
@@ -89,6 +90,10 @@ pub trait Substrate {
     async fn get_pod(&self, name: &str) -> Result<Option<Pod>, String>;
 
     async fn sleep(&self, duration: Duration);
+
+    async fn wait_for_pod(&self, _name: &str, _observed: Observation<'_>, _remaining: Duration) {
+        self.sleep(POLL_INTERVAL).await;
+    }
 
     /// Monotonic elapsed time since the operation began. Fake-clock driven in
     /// tests; the deadline must not depend on wall-clock adjustments.
@@ -228,10 +233,16 @@ async fn try_preflight_gc(
 /// period (`:1177-1195`).
 async fn await_disappearance(substrate: &impl Substrate, name: &str) -> Result<(), String> {
     while substrate.elapsed() < DEADLINE {
-        if substrate.get_pod(name).await?.is_none() {
+        let Some(pod) = substrate.get_pod(name).await? else {
             return Ok(());
-        }
-        substrate.sleep(POLL_INTERVAL).await;
+        };
+        substrate
+            .wait_for_pod(
+                name,
+                Observation::Present(pod.metadata.resource_version.as_deref()),
+                DEADLINE.saturating_sub(substrate.elapsed()),
+            )
+            .await;
     }
     Err(format!(
         "timed out after {}s waiting for {name} to finish terminating",
@@ -275,6 +286,29 @@ async fn drop_own_secret(substrate: &impl Substrate, identity: &AgentIdentity, s
     }
 }
 
+/// The name can be reused or the management marker removed while we wait.
+/// Only an actual 404 permits watching for the winner to appear.
+async fn observe_winner(
+    substrate: &impl Substrate,
+    identity: &AgentIdentity,
+) -> Result<Option<VerifiedPod>, String> {
+    let name = identity.pod_name();
+    let Some(pod) = substrate.get_pod(&name).await? else {
+        return Ok(None);
+    };
+    let startup = settle(substrate, &pod).await?;
+    observe::verify(&pod, identity, startup)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "a pod named {name} already exists in this namespace but is not \
+                 managed by this provider for this agent (it lacks the management \
+                 marker or carries a different agent identity). Remove it, or \
+                 deploy this agent to a different namespace."
+            )
+        })
+}
+
 /// Lost the create race: adopt the elected winner.
 ///
 /// Observe-only by construction — this function has no delete edge for the
@@ -289,26 +323,9 @@ async fn adopt_winner(
 ) -> Result<String, String> {
     let name = identity.pod_name();
 
-    // Verify before adopting. A pod under our deterministic name that fails
-    // the marker/annotation check is not ours to adopt, wait for, or touch —
-    // and it will never become ours, so this is terminal rather than a retry.
-    match substrate.get_pod(&name).await? {
-        None => {}
-        Some(pod) => {
-            let startup = settle(substrate, &pod).await?;
-            if observe::verify(&pod, identity, startup).is_none() {
-                drop_own_secret(substrate, identity, own_secret).await;
-                return Err(format!(
-                    "a pod named {name} already exists in this namespace but is not \
-                     managed by this provider for this agent (it lacks the management \
-                     marker or carries a different agent identity). Remove it, or \
-                     deploy this agent to a different namespace."
-                ));
-            }
-        }
-    }
-
+    let initial = observe_winner(substrate, identity).await;
     drop_own_secret(substrate, identity, own_secret).await;
+    initial?;
 
     // Then wait for the winner exactly as we would wait for our own pod:
     // success still means the harness container started.
@@ -321,7 +338,7 @@ async fn adopt_winner(
                 latest_condition(substrate, identity).await
             ));
         }
-        match observe_pod(substrate, identity).await? {
+        match observe_winner(substrate, identity).await? {
             Some(pod) if matches!(pod.startup, Startup::Started) => return Ok(pod.name),
             Some(pod) if pod.deletion_marked => {
                 return Err(format!(
@@ -343,7 +360,17 @@ async fn adopt_winner(
             }
             // Gone again, or still coming up: keep observing under this
             // operation's deadline.
-            _ => substrate.sleep(POLL_INTERVAL).await,
+            observed => {
+                substrate
+                    .wait_for_pod(
+                        &name,
+                        observed.as_ref().map_or(Observation::Missing, |pod| {
+                            Observation::Present(Some(&pod.fence.resource_version))
+                        }),
+                        DEADLINE.saturating_sub(substrate.elapsed()),
+                    )
+                    .await
+            }
         }
     }
 }
@@ -390,7 +417,17 @@ pub async fn deploy(
             // Self-healing states. Never delete, on this call or any later one
             // — what replaces a never-started pod is a config change, never a
             // deadline (`:717-729`).
-            Action::Observe { .. } => substrate.sleep(POLL_INTERVAL).await,
+            Action::Observe { .. } => {
+                substrate
+                    .wait_for_pod(
+                        &identity.pod_name(),
+                        observed.as_ref().map_or(Observation::Missing, |pod| {
+                            Observation::Present(Some(&pod.fence.resource_version))
+                        }),
+                        DEADLINE.saturating_sub(substrate.elapsed()),
+                    )
+                    .await
+            }
 
             // A pull that will not self-heal: report now rather than spend the
             // remaining deadline on it. Still no delete authority.
@@ -468,15 +505,16 @@ pub async fn deploy(
                     // observes what we just created and runs the same rows
                     // every other state runs through. One loop, one table.
                     //
-                    // Sleep first. A just-created pod cannot already be
-                    // started, so the immediate observation has no outcome but
-                    // "still coming up" — and if it ever came back
-                    // unverifiable, re-entering without advancing the clock
-                    // would hot-spin creates against the apiserver for the
-                    // whole deadline.
-                    CreateOutcome::Created => {
+                    // Watch from the creation response to catch an immediate startup.
+                    CreateOutcome::Created(version) => {
                         created_this_call = true;
-                        substrate.sleep(POLL_INTERVAL).await
+                        substrate
+                            .wait_for_pod(
+                                &identity.pod_name(),
+                                Observation::Present(version.as_deref()),
+                                DEADLINE.saturating_sub(substrate.elapsed()),
+                            )
+                            .await;
                     }
                     CreateOutcome::AlreadyExists => {
                         return adopt_winner(substrate, identity, &secret_name).await
@@ -604,11 +642,11 @@ mod tests {
             let name = pod.metadata.name.clone().unwrap();
             self.log(format!("create_pod {name}"));
             let outcome = if self.create_outcomes.borrow().is_empty() {
-                CreateOutcome::Created
+                CreateOutcome::Created(Some("1".into()))
             } else {
                 self.create_outcomes.borrow_mut().remove(0)
             };
-            if outcome == CreateOutcome::Created {
+            if matches!(outcome, CreateOutcome::Created(_)) {
                 // The apiserver stamps these on admission; a builder never
                 // carries them. Without them the pod fails `verify`'s fence
                 // extraction and the loop can never see what it just created.
@@ -1456,6 +1494,32 @@ mod tests {
             !fake.mutations().iter().any(|c| c.starts_with("delete_pod")),
             "the create loser deleted the winner"
         );
+    }
+
+    #[test]
+    fn create_loser_stops_when_the_winner_loses_its_marker() {
+        let id = identity();
+        let cfg = config();
+        let fake = Fake::default();
+        *fake.winner.borrow_mut() = Some(our_pod(&id, &cfg, Some(waiting("ContainerCreating"))));
+        fake.create_outcomes
+            .borrow_mut()
+            .push(CreateOutcome::AlreadyExists);
+        let name = id.pod_name();
+        fake.on_poll.borrow_mut().push(Box::new(move |pods| {
+            pods.get_mut(&name)
+                .unwrap()
+                .metadata
+                .labels
+                .as_mut()
+                .unwrap()
+                .remove(LABEL_MANAGED_BY);
+        }));
+
+        let err = run(&fake, &id, &cfg).unwrap_err();
+        assert!(err.contains("not managed by this provider"), "got: {err}");
+        assert_eq!(fake.elapsed(), POLL_INTERVAL);
+        assert!(!fake.mutations().iter().any(|c| c.starts_with("delete_pod")));
     }
 
     /// The loser waits for the winner to *start* — adopting a not-yet-started

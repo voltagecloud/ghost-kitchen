@@ -24,6 +24,8 @@
 //!   request and event are retired, so the harness stops polling it and it
 //!   no longer counts toward the job tool's request limit.
 
+mod inbox_watch;
+
 use crate::pool::DispatchAdmission;
 use std::{
     fs::{File, OpenOptions},
@@ -181,7 +183,7 @@ impl Notifications {
     fn spawn(inbox: Inbox, ctx: Arc<crate::pool::PromptContext>) -> Self {
         let (sender, receiver) = mpsc::channel(MAX_REQUESTS);
         let pending = Arc::new(AtomicBool::new(false));
-        let task = tokio::spawn(inbox.clone().poll(sender, pending.clone(), ctx));
+        let task = tokio::spawn(inbox.clone().run(sender, pending.clone(), ctx));
         Self {
             inbox,
             receiver,
@@ -230,22 +232,21 @@ impl Notifications {
 }
 
 impl Inbox {
-    async fn poll(
+    async fn run(
         self,
         sender: mpsc::Sender<(String, Event)>,
         pending: Arc<AtomicBool>,
         ctx: Arc<crate::pool::PromptContext>,
     ) {
         let mut offered = std::collections::HashSet::new();
-        let mut interval = tokio::time::interval(POLL_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut watch = inbox_watch::InboxWatch::arm(&self.path);
         loop {
-            interval.tick().await;
             self.retire_receipts();
             let Some(requests) = self.requests() else {
                 // Fail closed: an unreadable inbox may still name a wake.
                 tracing::error!("job wake inbox could not be read");
                 pending.store(true, Ordering::Relaxed);
+                tokio::time::sleep(POLL_INTERVAL).await;
                 continue;
             };
             let now = Timestamp::now().as_secs();
@@ -258,6 +259,7 @@ impl Inbox {
                 }),
                 Ordering::Relaxed,
             );
+            let retry = !requests.is_empty();
             for (id, expires) in requests {
                 if offered.contains(&id) || self.queued_path(&id).exists() {
                     continue;
@@ -277,6 +279,19 @@ impl Inbox {
                         return;
                     }
                     offered.insert(id);
+                }
+            }
+            // A remote result can arrive without touching the local inbox.
+            // Only outstanding jobs need periodic status checks.
+            match &mut watch {
+                Some(active) => {
+                    if !active.wait(retry).await {
+                        watch = inbox_watch::InboxWatch::arm(&self.path);
+                    }
+                }
+                None => {
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                    watch = inbox_watch::InboxWatch::arm(&self.path);
                 }
             }
         }
@@ -494,23 +509,28 @@ impl Inbox {
         builder.sign_with_keys(&self.relay.keys).ok()
     }
 
-    async fn publish(&self, event: &Event) -> bool {
+    async fn published(&self, event: &Event) -> bool {
         let filter = json!({"ids":[event.id],"kinds":[9],"#h":[self.channel],"limit":1,"consistency":"strong"});
-        let delivery = async {
-            if let Ok(raw) = self.relay.query_raw(&[filter]).await {
-                if raw.as_array().is_some_and(|events| {
-                    events.iter().any(|candidate| {
-                        serde_json::from_value::<Event>(candidate.clone()).is_ok_and(|candidate| {
-                            candidate.id == event.id && candidate.verify().is_ok()
-                        })
+        self.relay.query_raw(&[filter]).await.is_ok_and(|raw| {
+            raw.as_array().is_some_and(|events| {
+                events.iter().any(|candidate| {
+                    serde_json::from_value::<Event>(candidate.clone()).is_ok_and(|candidate| {
+                        candidate.id == event.id && candidate.verify().is_ok()
                     })
-                }) {
-                    return true;
-                }
-            }
-            self.relay.submit_event(event).await.is_ok_and(|reply| {
-                reply["accepted"] == true && reply["event_id"] == event.id.to_hex()
+                })
             })
+        })
+    }
+
+    async fn publish(&self, event: &Event) -> bool {
+        let delivery = async {
+            // An ambiguous acknowledgement can still mean the relay stored
+            // the event. Confirm the exact signed id before waiting to retry.
+            self.published(event).await
+                || self.relay.submit_event(event).await.is_ok_and(|reply| {
+                    reply["accepted"] == true && reply["event_id"] == event.id.to_hex()
+                })
+                || self.published(event).await
         };
         tokio::time::timeout(Duration::from_secs(20), delivery)
             .await
@@ -1227,6 +1247,21 @@ mod tests {
         fixture.server.abort();
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn idle_inbox_wakes_on_atomic_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watch = inbox_watch::InboxWatch::arm(dir.path()).unwrap();
+        let tmp = dir.path().join("temporary");
+        std::fs::write(&tmp, "123").unwrap();
+        std::fs::hard_link(&tmp, dir.path().join(format!("{JOB}.request"))).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), watch.wait(false))
+                .await
+                .unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn a_registered_wake_holds_shutdown_while_its_status_is_unavailable() {
         let fixture = Fixture::new().await;
@@ -1323,6 +1358,18 @@ mod tests {
         }
         assert!(!exists(newest, "request") && !exists(newest, "event"));
         assert!(exists(waiting, "request"), "an unqueued request is kept");
+    }
+
+    #[tokio::test]
+    async fn ambiguous_publish_confirms_the_stored_wake_in_the_same_attempt() {
+        let fixture = Fixture::new().await;
+        fixture.request(Timestamp::now().as_secs() + 600);
+        let (_turn, nonce) = fixture.turn(&fixture.root);
+        fixture.report("passed", 0, &nonce);
+        let event = fixture.inbox.event(JOB, &fixture.ctx).await.unwrap();
+        assert!(fixture.inbox.publish(&event).await);
+        assert_eq!(fixture.accepted.lock().unwrap().as_slice(), &[event]);
+        fixture.server.abort();
     }
 
     #[tokio::test]

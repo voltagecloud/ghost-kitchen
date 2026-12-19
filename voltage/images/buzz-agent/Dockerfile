@@ -62,7 +62,6 @@ COPY --from=development-rust /usr/local/rustup /opt/rustup
 COPY --from=development-rust /usr/local/cargo/bin /usr/local/bin
 ENV RUSTUP_HOME=/opt/rustup \
     CARGO_HOME=/home/agent/.cargo \
-    CARGO_BUILD_JOBS=2 \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang \

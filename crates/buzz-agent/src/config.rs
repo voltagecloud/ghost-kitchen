@@ -735,7 +735,10 @@ impl Config {
             )?,
             max_context_tokens: parse_env("BUZZ_AGENT_MAX_CONTEXT_TOKENS", 200_000u64)?,
             max_handoffs: parse_env("BUZZ_AGENT_MAX_HANDOFFS", 10)?,
-            max_parallel_tools: parse_env("BUZZ_AGENT_MAX_PARALLEL_TOOLS", 8usize)?,
+            max_parallel_tools: parse_env(
+                "BUZZ_AGENT_MAX_PARALLEL_TOOLS",
+                std::thread::available_parallelism().map_or(1, |cpus| cpus.get().min(8)),
+            )?,
             max_pending_permissions: parse_env("BUZZ_AGENT_MAX_PENDING_PERMISSIONS", 32usize)?,
             permission_timeout: Duration::from_secs(parse_env(
                 "BUZZ_AGENT_PERMISSION_TIMEOUT_SECS",

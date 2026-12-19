@@ -34,7 +34,7 @@ The owner adds work accounts once in Ghost Kitchen Setup → Accounts. The manag
 Each account provider has the same tools, permissions, and environment restrictions as the personal assistant for its provider, and works without a profile token.
 Its command is `work-account-launch.mjs <account id> <claude|codex>`. The launcher reads the file at launch and sets only that account's token; it never uses the profile token.
 `paseo-agents-watch` adds, renames, and removes account providers without a restart, about a minute after the Secret changes.
-When an account is removed, or its token is cleared or replaced, the launcher stops that account's running sessions within 15 seconds; start a new conversation to use the new token.
+The launcher checks credentials on mount changes and every 15 seconds as a fallback. Removing an account or changing its token stops its running sessions. Start a new conversation to use the new token.
 An invalid file keeps the current providers, and new sessions fail until the file is valid again. The `wa-` + 26-character ids are reserved for account providers.
 
 To switch subscriptions, start a new conversation and select another personal assistant in the provider picker.
@@ -489,8 +489,8 @@ The agent watcher requests refreshes without a restart; the daemon serializes co
 Each provider declares one preselected model, so the model picker does not ask for a choice; the bridge offers no ACP model selection.
 
 New or changed agents need no daemon restart when Terraform mounts the daemon Secret's `BUZZ_PASEO_AGENTS` key at `/etc/paseo-buzz/agents/agents.json`.
-`paseo-agents-watch` checks that file every 30 seconds.
-Each poll validates the list with the startup builder (`providers.mjs`).
+`paseo-agents-watch` watches the parent directory for file changes and Kubernetes Secret rotations. It also reconciles every 30 seconds to recover from missed events.
+Each check validates the list with the startup builder (`providers.mjs`).
 Only changed configuration, managed-profile drift, or a pending failed reload requests `paseo reload`.
 The daemon reconciles providers and native profiles inside its configuration queue.
 Kubernetes refreshes the mounted file about a minute after the manager updates the Secret, so a new agent appears within about two minutes.
@@ -947,7 +947,7 @@ A failed lookup or an empty about does not mark the profile seeded.
 The about is display text and never enters a prompt or a command line.
 This one-time policy avoids guessing whether a stale stock editor snapshot represents an intentional note edit.
 
-The watcher compares the desired configuration every 30 seconds and skips unchanged snapshots.
+The watcher compares the desired configuration on input changes and during reconciliation. It skips unchanged snapshots.
 Managed-profile drift triggers reload; a failed reload remains pending even when disk already matches.
 A version-checked adapter reconciles providers and profiles inside Paseo's serialized configuration queue.
 The watcher does not write `config.json` outside that queue.

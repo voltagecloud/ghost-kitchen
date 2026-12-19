@@ -74,7 +74,12 @@ impl JobEventsHandle {
             if pending == 0 {
                 break;
             }
-            sleep(Duration::from_millis(100)).await;
+            if tokio::time::timeout_at(deadline, self.producer.drained.notified())
+                .await
+                .is_err()
+            {
+                break;
+            }
         }
         self.tasks.abort_all();
         while self.tasks.join_next().await.is_some() {}
@@ -267,6 +272,7 @@ struct Producer {
     expires_at: u64,
     outbox: Mutex<Outbox>,
     wake: Notify,
+    drained: Notify,
     socket: PathBuf,
     isolated_socket: Mutex<Option<PathBuf>>,
     // Keep the directory locked through the last in-flight blocking write.
@@ -557,6 +563,7 @@ impl Producer {
                 expires_at,
                 outbox: Mutex::new(outbox),
                 wake: Notify::new(),
+                drained: Notify::new(),
                 socket: socket.into(),
                 isolated_socket: Mutex::new(None),
                 _lock: lock,
@@ -576,7 +583,14 @@ impl Producer {
                 .outbox
                 .lock()
                 .map_err(|_| anyhow::anyhow!("job journal poisoned"))?;
-            f(&producer, &mut outbox)
+            let pending = outbox.pending();
+            let result = f(&producer, &mut outbox);
+            if pending > 0 && outbox.pending() == 0 {
+                // One drain waiter. notify_one retains the permit if the last
+                // receipt arrives between the pending check and the await.
+                producer.drained.notify_one();
+            }
+            result
         })
         .await?
     }

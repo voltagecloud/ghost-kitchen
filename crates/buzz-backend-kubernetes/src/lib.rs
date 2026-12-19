@@ -9,6 +9,7 @@
 
 pub mod lifecycle;
 pub mod provider;
+pub mod watch;
 pub mod wire;
 
 pub use config::{

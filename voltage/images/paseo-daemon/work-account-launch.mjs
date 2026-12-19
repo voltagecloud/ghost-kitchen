@@ -7,10 +7,11 @@
 //
 // At launch it reads the mounted accounts file and sets only that account's
 // token; it never falls back to the developer profile's token. While the CLI
-// runs, it re-reads the file every 15 seconds. When the account is removed,
+// runs, it re-reads on file changes and at least every 15 seconds. When the account is removed,
 // its token changes, or the file stops validating, it stops the CLI and its
 // process group (SIGTERM, then SIGKILL after 5 seconds) and exits non-zero. Never prints a token.
 import { spawn } from "node:child_process";
+import { watchInputs } from "./input-watch.mjs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -80,7 +81,7 @@ export async function runWorkAccount(argv, {
 
   return supervise({
     binary: binaries[provider], args, env: accountEnv(env, account), signals, log, graceMs, pollMs,
-    label: `work account ${id}`, provider,
+    label: `work account ${id}`, provider, file,
     check: async () => {
       const current = await findAccount(file, id, provider);
       if (current.token !== account.token) throw new Error("its token was replaced; start a new conversation");
@@ -89,7 +90,7 @@ export async function runWorkAccount(argv, {
 }
 
 /** Both native launchers supervise the child group until the projection changes. */
-export async function supervise({ binary, args, env, signals, log, graceMs, pollMs, label, provider, check }) {
+export async function supervise({ binary, args, env, signals, log, graceMs, pollMs, label, provider, file, check }) {
   // Its own process group, so stopping a revoked account also reaches the
   // tools and MCP servers the CLI started, which inherit its token. Paseo's
   // own group cleanup no longer reaches that group, so the launcher forwards
@@ -101,7 +102,7 @@ export async function supervise({ binary, args, env, signals, log, graceMs, poll
     }
   };
   const groupAlive = () => { try { process.kill(-child.pid, 0); return true; } catch { return false; } };
-  let pollTimer = null, killTimer = null, revoked = false, exited = false;
+  let killTimer = null, revoked = false, exited = false;
   const forward = Object.fromEntries(FORWARDED.map((name) => [name, () => {
     group(name);
     if (name !== "SIGUSR2") killTimer ??= setTimeout(() => group("SIGKILL"), graceMs);
@@ -115,22 +116,16 @@ export async function supervise({ binary, args, env, signals, log, graceMs, poll
     group("SIGTERM");
     killTimer ??= setTimeout(() => group("SIGKILL"), graceMs);
   };
-  // One read at a time; the next is scheduled only after this one settles.
-  const poll = async () => {
-    pollTimer = null;
-    try { await check(); } catch (error) {
-      stop(error.message);
-      return;
-    }
-    if (!exited && !revoked) pollTimer = setTimeout(poll, pollMs);
-  };
-  pollTimer = setTimeout(poll, pollMs);
+  const unwatch = watchInputs([file], async () => {
+    if (revoked || exited) return;
+    try { await check(); } catch (error) { stop(error.message); }
+  }, pollMs);
 
   return await new Promise((resolve) => {
     const finish = (result) => {
       if (exited) return;
       exited = true;
-      clearTimeout(pollTimer);
+      unwatch();
       clearTimeout(killTimer);
       for (const [name, handler] of Object.entries(forward)) signals.off(name, handler);
       const done = () => resolve(revoked ? { code: EXIT_REVOKED } : result);

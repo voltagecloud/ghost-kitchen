@@ -100,6 +100,7 @@ voltage/
 !voltage/images/paseo-daemon/unwrap-buzz-prompts.mjs
 !voltage/images/paseo-daemon/providers.mjs
 !voltage/images/paseo-daemon/agents-watch.mjs
+!voltage/images/paseo-daemon/input-watch.mjs
 !voltage/images/paseo-daemon/assistant-providers.mjs
 !voltage/images/paseo-daemon/work-account-launch.mjs
 !voltage/images/paseo-daemon/shared-login.mjs
