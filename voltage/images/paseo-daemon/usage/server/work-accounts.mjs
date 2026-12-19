@@ -34,6 +34,9 @@ export const WORK_ACCOUNTS_FILE_NAME = "work-accounts.json";
 /** The launch command of every account provider: NODE LAUNCHER <id> <provider>. */
 export const NODE = "/usr/local/bin/node";
 export const LAUNCHER = "/usr/local/lib/paseo-buzz/work-account-launch.mjs";
+/** The shared ChatGPT profile launcher and its fixed mounted grant file. */
+export const SHARED_LAUNCHER = "/usr/local/lib/paseo-buzz/shared-login.mjs";
+export const SHARED_GRANT = `${DEFAULT_CREDENTIALS_DIR}/codex-login.json`;
 
 const TOKEN_PREFIX = Object.freeze({ claude: "sk-ant-oat01-", codex: "at-" });
 export const WORK_ACCOUNT_PROVIDERS = Object.freeze(Object.keys(TOKEN_PREFIX));
@@ -167,4 +170,10 @@ export function launchedAccount(launch, provider) {
   if (launch?.command !== NODE || !Array.isArray(args) || args.length !== 3) return null;
   const [launcher, id, kind] = args;
   return launcher === LAUNCHER && typeof id === "string" && ACCOUNT_ID.test(id) && kind === provider ? id : null;
+}
+
+/** Whether `launch` is the shared ChatGPT profile launcher, unchanged. */
+export function isSharedCodexLaunch(launch) {
+  return launch?.command === NODE && Array.isArray(launch?.args) &&
+    launch.args.length === 1 && launch.args[0] === SHARED_LAUNCHER;
 }

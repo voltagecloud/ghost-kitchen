@@ -243,3 +243,217 @@ console.log("PASS Codex 0.169.0 shape: credit balance, usage limit resets and li
   assert.equal((await source.fetch(ca[0].input)).status, "available"); assert.equal(calls, 2);
 }
 console.log("PASS hosted Claude 429 wait, 5xx, refused, network and unreadable responses");
+
+// Global host discovery lists hosted work accounts even when no base profile
+// token or launch is present, while session discovery stays strictly scoped.
+{
+  const { createHostedClaudeUsageSource } = await import("./usage/server/claude.mjs");
+  const { LAUNCHER, NODE, SHARED_LAUNCHER } = await import("./usage/server/work-accounts.mjs");
+  const codexId = `wa_${"e".repeat(26)}`, claudeId = `wa_${"f".repeat(26)}`;
+  let workList = [
+    { id: codexId, provider: "codex", alias: "Team ChatGPT", token: "at-team-codex-token" },
+    { id: claudeId, provider: "claude", alias: "Team Claude", token: "sk-ant-oat01-team-claude-token" },
+  ];
+  const readAccounts = async () => workList;
+  const sessionEnv = { HOME: env.HOME, CODEX_ACCESS_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "" };
+
+  // Base providers disabled (no scope.launch) still discover work accounts globally.
+  const codexOnlyWork = createHostedUsageSource({ env: { HOME: env.HOME }, epoch: "fixture", readAccounts, readSharedGrant: async () => null, read: async () => snapshot });
+  const globalCodex = await codexOnlyWork.discover({ kind: "global" });
+  assert.deepEqual(globalCodex, [{ key: `work-${codexId}-fixture`, label: "Hosted ChatGPT · Team ChatGPT", harness: "Codex", provider: "codex", input: { account: `work-${codexId}-fixture` } }]);
+  const claudeOnlyWork = createHostedClaudeUsageSource({ env: { HOME: env.HOME }, epoch: "fixture", readAccounts, read: async () => ({ status: "available", windows: [], balances: [] }) });
+  const globalClaude = await claudeOnlyWork.discover({ kind: "global" });
+  assert.deepEqual(globalClaude, [{ key: `work-${claudeId}-fixture`, label: "Hosted Claude · Team Claude", harness: "Claude Code", provider: "claude", input: { account: `work-${claudeId}-fixture` } }]);
+  // Session scope without matching launcher returns nothing even when work accounts exist.
+  assert.deepEqual(await codexOnlyWork.discover({ kind: "session", provider: "codex", launch: { command: "codex", args: [], env: sessionEnv } }), []);
+  assert.deepEqual(await claudeOnlyWork.discover({ kind: "session", provider: "claude", launch: { command: "claude", args: [], env: sessionEnv } }), []);
+
+  // Invalid work-accounts.json never breaks profile discovery on global scope.
+  const corruptProfile = createHostedUsageSource({ env, epoch: "fixture", readAccounts: async () => { throw Error("PRIVATE_WORK_ERROR"); }, readSharedGrant: async () => null, read: async () => snapshot });
+  assert.deepEqual(await corruptProfile.discover(scope), [{ key: "hosted-codex-fixture", harness: "Codex", provider: "codex", input: { account: "hosted-codex-fixture" } }]);
+  const corruptClaude = createHostedClaudeUsageSource({ env: both, epoch: "fixture", readAccounts: async () => { throw Error("PRIVATE_WORK_ERROR"); }, read: async () => ({ status: "available", windows: [], balances: [] }) });
+  assert.deepEqual(await corruptClaude.discover({ kind: "global", launch: claudeLaunch }), [{ key: "hosted-claude-fixture", harness: "Claude Code", provider: "claude", input: { account: "hosted-claude-fixture" } }]);
+
+  // Shared ChatGPT login (codex-login.json + shared-login.mjs): global & session
+  // discovery, grant-fingerprint rotation, removal invalidation, and tamper rejection.
+  let grantText = JSON.stringify({ url: "https://broker.invalid/oauth/token", ca_certificate: "-----BEGIN CERTIFICATE-----\nfix", refresh_token: "acc." + "a".repeat(32) + ".seed" });
+  let sharedReads = 0;
+  const sharedEnv = { HOME: env.HOME, CODEX_ACCESS_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "", OPENAI_API_KEY: "", CODEX_API_KEY: "" };
+  const sharedLaunch = { command: NODE, args: [SHARED_LAUNCHER], env: sharedEnv };
+  const sharedSource = createHostedUsageSource({
+    env: { HOME: env.HOME },
+    epoch: "fixture",
+    readAccounts,
+    readSharedGrant: async () => grantText,
+    read: async () => snapshot,
+    readShared: async () => { sharedReads++; return snapshot; },
+  });
+  const sharedGlobal = await sharedSource.discover({ kind: "global", launch: sharedLaunch });
+  assert.equal(sharedGlobal.length, 2, "global discovery includes both shared profile and Codex work account");
+  assert.match(sharedGlobal[0].key, /^shared-codex-fixture-[a-f0-9]{24}$/);
+  assert.equal(sharedGlobal[1].key, `work-${codexId}-fixture`);
+  assert.equal(JSON.stringify(sharedGlobal).includes("seed"), false, "no grant token in discovered account");
+  assert.deepEqual(await sharedSource.discover({ kind: "session", provider: "codex", launch: sharedLaunch }), [sharedGlobal[0]], "session scope returns only shared profile");
+  assert.deepEqual(await sharedSource.fetch(sharedGlobal[0].input), expected);
+  assert.equal(sharedReads, 1);
+
+  // Replacing codex-login.json invalidates the old key and emits a fresh key.
+  grantText = JSON.stringify({ url: "https://broker.invalid/oauth/token", ca_certificate: "-----BEGIN CERTIFICATE-----\nfix", refresh_token: "acc." + "b".repeat(32) + ".seed" });
+  assert.equal((await sharedSource.fetch(sharedGlobal[0].input)).status, "unavailable");
+  assert.equal(sharedReads, 1, "replaced grant does not invoke shared reader for stale key");
+  const rotated = await sharedSource.discover({ kind: "session", provider: "codex", launch: sharedLaunch });
+  assert.equal(rotated.length, 1);
+  assert.notEqual(rotated[0].key, sharedGlobal[0].key);
+  assert.deepEqual(await sharedSource.fetch(rotated[0].input), expected);
+  assert.equal(sharedReads, 2);
+
+  // Removing codex-login.json stops shared discovery and returns unavailable on fetch.
+  grantText = null;
+  assert.equal((await sharedSource.fetch(rotated[0].input)).status, "unavailable");
+  assert.deepEqual(await sharedSource.discover({ kind: "session", provider: "codex", launch: sharedLaunch }), []);
+
+  // Tampered shared launches, foreign overrides, unknown scope kinds, and malformed launches are rejected.
+  grantText = JSON.stringify({ url: "https://broker.invalid/oauth/token", ca_certificate: "-----BEGIN CERTIFICATE-----\nfix", refresh_token: "acc." + "c".repeat(32) + ".seed" });
+  const foreignOverrides = [
+    { OPENAI_API_KEY: "sk-foreign" },
+    { CODEX_API_KEY: "sk-foreign" },
+    { OPENAI_BASE_URL: "https://synthetic.invalid" },
+    { CODEX_REFRESH_TOKEN_URL_OVERRIDE: "https://evil.invalid/oauth/token" },
+    { CODEX_CA_CERTIFICATE: "/tmp/evil-ca.pem" },
+    { CODEX_CONFIG: "/tmp/evil.toml" },
+  ];
+  const workCodexLaunch = { command: NODE, args: [LAUNCHER, codexId, "codex"], env: sessionEnv };
+  for (const bad of [
+    { kind: "other", provider: "codex", launch: sharedLaunch },
+    { kind: "other", provider: "codex", launch: workCodexLaunch },
+    { kind: "session", provider: "claude", launch: sharedLaunch },
+    { kind: "session", provider: "codex", launch: { ...sharedLaunch, command: "node" } },
+    { kind: "session", provider: "codex", launch: { ...sharedLaunch, args: [SHARED_LAUNCHER, "extra"] } },
+    { kind: "session", provider: "codex", launch: { ...sharedLaunch, args: null } },
+    { kind: "session", provider: "codex", launch: { ...sharedLaunch, env: { ...sharedEnv, CODEX_ACCESS_TOKEN: "at-leaked" } } },
+    { kind: "session", provider: "codex", launch: { ...sharedLaunch, env: { ...sharedEnv, HOME: "/other" } } },
+    ...foreignOverrides.map((override) => ({ kind: "session", provider: "codex", launch: { ...sharedLaunch, env: { ...sharedEnv, ...override } } })),
+    ...foreignOverrides.map((override) => ({ kind: "session", provider: "codex", launch: { ...workCodexLaunch, env: { ...sessionEnv, ...override } } })),
+  ]) assert.deepEqual(await sharedSource.discover(bad), []);
+  for (const override of foreignOverrides) {
+    const profileWithOverride = createHostedUsageSource({ env: { ...env, ...override }, epoch: "fixture", readAccounts: async () => [], readSharedGrant: async () => grantText, read: async () => snapshot, readShared: async () => snapshot });
+    assert.deepEqual(await profileWithOverride.discover({ kind: "session", provider: "codex", launch: { command: "codex", args: [], env: { ...env, ...override } } }), []);
+    assert.equal((await profileWithOverride.fetch({ account: "hosted-codex-fixture" })).status, "unavailable");
+    assert.deepEqual(await profileWithOverride.discover({ kind: "session", provider: "codex", launch: sharedLaunch }), []);
+  }
+  // Malformed launch args and unknown scope kinds never throw or match on Codex or Claude.
+  assert.deepEqual(await corruptProfile.discover({ kind: "session", provider: "codex", launch: { command: "codex", args: "", env } }), []);
+  assert.deepEqual(await corruptProfile.discover({ kind: "other", provider: "codex", launch: { command: "codex", args: [], env } }), []);
+  assert.deepEqual(await corruptClaude.discover({ kind: "session", provider: "claude", launch: { command: "claude", args: "", env: both } }), []);
+  assert.deepEqual(await corruptClaude.discover({ kind: "other", provider: "claude", launch: claudeLaunch }), []);
+
+  // Mid-fetch grant rotation invalidates the result instead of caching the replacement account under the old key.
+  {
+    let swapGrant = JSON.stringify({ url: "https://broker.invalid/oauth/token", ca_certificate: "-----BEGIN CERTIFICATE-----\nfix", refresh_token: "acc." + "1".repeat(32) + ".seed" });
+    const swapSource = createHostedUsageSource({
+      env: { HOME: env.HOME },
+      epoch: "fixture",
+      readAccounts: async () => [],
+      readSharedGrant: async () => swapGrant,
+      readShared: async () => {
+        swapGrant = JSON.stringify({ url: "https://broker.invalid/oauth/token", ca_certificate: "-----BEGIN CERTIFICATE-----\nfix", refresh_token: "acc." + "2".repeat(32) + ".seed" });
+        return snapshot;
+      },
+    });
+    const beforeSwap = await swapSource.discover({ kind: "session", provider: "codex", launch: sharedLaunch });
+    assert.equal(beforeSwap.length, 1);
+    assert.equal((await swapSource.fetch(beforeSwap[0].input)).status, "unavailable", "mid-fetch grant swap must not cache new account under old key");
+  }
+
+  // Ensure work account session still works alongside shared launcher.
+  assert.equal((await sharedSource.discover({ kind: "session", provider: "codex", launch: workCodexLaunch }))[0].key, `work-${codexId}-fixture`);
+
+  // Graceful stop delivers SIGTERM and waits for launcher cleanup, excluding CODEX_ACCESS_TOKEN.
+  const { mkdtemp, readFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const cleanDir = await mkdtemp(path.join(tmpdir(), "hosted-usage-graceful-"));
+  const marker = path.join(cleanDir, "cleaned");
+  try {
+    const res = await readRateLimits({
+      env: { ...childEnv, ...sentinels },
+      command: NODE,
+      args: [SHARED_LAUNCHER, "app-server"],
+      gracefulStop: true,
+      killGraceMs: 2000,
+      includeAccessToken: false,
+      timeoutMs: 3000,
+      spawnProcess(command, args, options) {
+        assert.equal(command, NODE);
+        assert.deepEqual(args, [SHARED_LAUNCHER, "app-server"]);
+        assert.equal("CODEX_ACCESS_TOKEN" in options.env, false, "shared launch omits CODEX_ACCESS_TOKEN");
+        assert.equal("PASEO_PASSWORD" in options.env, false);
+        return spawn(process.execPath, ["--input-type=module", "-e", `
+          import fs from "node:fs";
+          import readline from "node:readline";
+          const keepAlive = setInterval(() => {}, 1000);
+          process.on("SIGTERM", () => {
+            clearInterval(keepAlive);
+            fs.writeFileSync(${JSON.stringify(marker)}, "cleaned");
+            process.exit(0);
+          });
+          readline.createInterface({ input: process.stdin }).on("line", line => {
+            const m = JSON.parse(line);
+            if (m.id === 1) console.log(JSON.stringify({ id: 1, result: {} }));
+            if (m.id === 2) console.log(JSON.stringify({ id: 2, result: ${JSON.stringify(snapshot)} }));
+          });
+        `], options);
+      },
+    });
+    assert.deepEqual(res, snapshot);
+    assert.equal(await readFile(marker, "utf8"), "cleaned", "gracefulStop waits for SIGTERM cleanup");
+  } finally {
+    await rm(cleanDir, { recursive: true, force: true });
+  }
+
+  // Graceful stop escalates to SIGKILL after killGraceMs if the child ignores SIGTERM.
+  let stubbornChild;
+  const stubbornRes = await readRateLimits({
+    env: childEnv,
+    gracefulStop: true,
+    killGraceMs: 120,
+    includeAccessToken: false,
+    timeoutMs: 3000,
+    spawnProcess(_command, _args, options) {
+      stubbornChild = spawn(process.execPath, ["--input-type=module", "-e", `
+        import readline from "node:readline";
+        setInterval(() => {}, 1000);
+        process.on("SIGTERM", () => {});
+        readline.createInterface({ input: process.stdin }).on("line", line => {
+          const m = JSON.parse(line);
+          if (m.id === 1) console.log(JSON.stringify({ id: 1, result: {} }));
+          if (m.id === 2) console.log(JSON.stringify({ id: 2, result: ${JSON.stringify(snapshot)} }));
+        });
+      `], options);
+      return stubbornChild;
+    },
+  });
+  assert.deepEqual(stubbornRes, snapshot);
+  await new Promise((resolve) => {
+    if (stubbornChild.exitCode !== null || stubbornChild.signalCode !== null) return resolve();
+    stubbornChild.once("exit", resolve);
+  });
+  assert.equal(stubbornChild.signalCode, "SIGKILL", "gracefulStop escalates to SIGKILL when SIGTERM is ignored");
+
+  // Graceful stop settles immediately on spawn ENOENT without waiting for killGraceMs.
+  const spawnFailStart = Date.now();
+  await assert.rejects(
+    readRateLimits({
+      env: childEnv,
+      command: "/nonexistent/codex-usage-binary",
+      args: ["app-server"],
+      gracefulStop: true,
+      killGraceMs: 10000,
+      includeAccessToken: false,
+      timeoutMs: 10000,
+    }),
+    /could not start/,
+  );
+  assert.ok(Date.now() - spawnFailStart < 2000, "spawn ENOENT with gracefulStop settles without waiting killGraceMs");
+}
+console.log("PASS global work accounts discovery, shared ChatGPT login usage, and graceful cleanup");

@@ -6,11 +6,11 @@
 // and paseo-agents-watch, so all three build identical entries.
 import { stat } from "node:fs/promises";
 import {
-  DEFAULT_CREDENTIALS_DIR, LAUNCHER, NODE, WORK_ACCOUNT_PROVIDER_ID, isWorkAccountProviderId, providerIdFor, readWorkAccounts,
+  LAUNCHER, NODE, SHARED_GRANT, SHARED_LAUNCHER, WORK_ACCOUNT_PROVIDER_ID, isWorkAccountProviderId, providerIdFor, readWorkAccounts,
   workAccountLabel, workAccountsFile,
 } from "./usage/server/work-accounts.mjs";
 
-export { WORK_ACCOUNT_PROVIDER_ID, isWorkAccountProviderId, readWorkAccounts, workAccountsFile };
+export { SHARED_GRANT, WORK_ACCOUNT_PROVIDER_ID, isWorkAccountProviderId, readWorkAccounts, workAccountsFile };
 
 // Tool policy reduces mistakes; shell access makes it unsuitable as an
 // authorization boundary. The GitHub token itself must be read-only.
@@ -70,9 +70,6 @@ function claudeAssistant({ claudeOrderUp }) {
     paseoTools: { enabled: true, disabledTools: [...DISABLED_PASEO_TOOLS] },
   };
 }
-
-const SHARED_LAUNCHER = "/usr/local/lib/paseo-buzz/shared-login.mjs";
-export const SHARED_GRANT = `${DEFAULT_CREDENTIALS_DIR}/codex-login.json`;
 
 // Only presence reaches the provider config. An invalid mount must never
 // silently select a different account. The launcher validates it at use.

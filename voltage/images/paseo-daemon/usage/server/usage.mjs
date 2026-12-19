@@ -1,9 +1,13 @@
 // Query the supported Codex app-server protocol. Never open login stores or
 // forward a provider launch/environment to a child or to the client.
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { displayAlias, launchedAccount, readWorkAccounts, workAccountsFile } from "./work-accounts.mjs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  displayAlias, isSharedCodexLaunch, launchedAccount, NODE, readBounded, readWorkAccounts,
+  SHARED_GRANT, SHARED_LAUNCHER, workAccountsFile,
+} from "./work-accounts.mjs";
 
+const MAX_SHARED_GRANT_BYTES = 32 * 1024;
 const unavailable = () => ({ status: "unavailable", problem: {
   kind: "no_quota", detail: "Codex did not report quota windows or a credit balance for this hosted account.",
 } });
@@ -18,28 +22,69 @@ const reached = {
 };
 
 /** A bounded, read-only protocol conversation; no turns, logins or config writes. */
-export function readRateLimits({ spawnProcess = spawn, timeoutMs = 15000, env = process.env } = {}) {
+export function readRateLimits({
+  spawnProcess = spawn,
+  timeoutMs = 15000,
+  env = process.env,
+  command = "/usr/local/bin/codex",
+  args = ["app-server"],
+  gracefulStop = false,
+  killGraceMs = 2000,
+  includeAccessToken = true,
+} = {}) {
   return new Promise((resolve, reject) => {
     // Preserve the existing native login and home/account scope. An explicit
     // allowlist excludes other providers, daemon secrets and loader overrides.
     const childEnv = {};
-    for (const key of ["CODEX_ACCESS_TOKEN", "HOME", "CODEX_HOME", "PATH", "LANG", "LC_ALL", "TZ", "TMPDIR"]) {
+    const allowlist = includeAccessToken
+      ? ["CODEX_ACCESS_TOKEN", "HOME", "CODEX_HOME", "PATH", "LANG", "LC_ALL", "TZ", "TMPDIR"]
+      : ["HOME", "CODEX_HOME", "PATH", "LANG", "LC_ALL", "TZ", "TMPDIR"];
+    for (const key of allowlist) {
       if (typeof env[key] === "string") childEnv[key] = env[key];
     }
     // The managed image pins this binary; no credential argument or new store.
-    const child = spawnProcess("/usr/local/bin/codex", ["app-server"], {
+    const child = spawnProcess(command, args, {
       stdio: ["pipe", "pipe", "ignore"],
       env: childEnv,
     });
-    let buffer = "", bytes = 0, settled = false;
-    const finish = (error, value) => {
+    let buffer = "", bytes = 0, settled = false, closing = false;
+    const settle = (error, value) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      child.stdin.destroy();
-      child.kill("SIGKILL");
       if (error) reject(new Error(error));
       else resolve(value);
+    };
+    const finish = (error, value) => {
+      if (closing) return;
+      closing = true;
+      clearTimeout(timer);
+      if (!gracefulStop) {
+        child.stdin.destroy();
+        child.kill("SIGKILL");
+        settle(error, value);
+        return;
+      }
+      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
+        child.stdin.destroy();
+        settle(error, value);
+        return;
+      }
+      const killTimer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch { /* Already exited. */ }
+        settle(error, value);
+      }, killGraceMs);
+      killTimer.unref?.();
+      child.once("exit", () => {
+        clearTimeout(killTimer);
+        settle(error, value);
+      });
+      let signaled = false;
+      try { signaled = child.kill("SIGTERM"); } catch { signaled = false; }
+      child.stdin.destroy();
+      if (!signaled) {
+        clearTimeout(killTimer);
+        settle(error, value);
+      }
     };
     const timer = setTimeout(() => finish("Hosted Codex usage request timed out."), timeoutMs);
     const send = (message) => child.stdin.write(JSON.stringify(message) + "\n");
@@ -47,11 +92,12 @@ export function readRateLimits({ spawnProcess = spawn, timeoutMs = 15000, env = 
     child.on("exit", () => finish("Hosted Codex usage process exited before replying."));
     child.stdin.on("error", () => finish("Hosted Codex usage connection failed."));
     child.stdout.on("data", (chunk) => {
+      if (closing) return;
       bytes += chunk.length;
       if (bytes > 1024 * 1024) return finish("Hosted Codex usage response exceeded its size limit.");
       buffer += chunk.toString("utf8");
       let newline;
-      while (!settled && (newline = buffer.indexOf("\n")) >= 0) {
+      while (!closing && (newline = buffer.indexOf("\n")) >= 0) {
         const line = buffer.slice(0, newline);
         buffer = buffer.slice(newline + 1);
         let message;
@@ -143,24 +189,66 @@ export function quotaReport(result) {
 }
 
 /**
- * Only the managed daemon's unchanged access-token launch, or a hosted work
- * account's unchanged launcher, owns a report. `readAccounts` resolves the
- * validated work accounts; a work account's token is read at each fetch.
+ * Only the managed daemon's unchanged access-token launch, its shared ChatGPT
+ * login launcher, or a hosted work account owns a report. `readAccounts`
+ * resolves the validated work accounts; each account's token and the shared
+ * grant are read at each fetch.
  */
-export function createHostedUsageSource({ env = process.env, read = readRateLimits, epoch = randomUUID(),
-  readAccounts = () => readWorkAccounts(workAccountsFile(env)) } = {}) {
+export function createHostedUsageSource({
+  env = process.env,
+  read = readRateLimits,
+  readShared = ({ env: sharedEnv } = {}) => readRateLimits({
+    env: sharedEnv,
+    command: NODE,
+    args: [SHARED_LAUNCHER, "app-server"],
+    gracefulStop: true,
+    // Exceed shared-login.mjs supervise() KILL_GRACE_MS (5s) + group drain (1s)
+    // so shared-login.mjs always cleans up its ephemeral CODEX_HOME directory.
+    killGraceMs: 7500,
+    includeAccessToken: false,
+  }),
+  epoch = randomUUID(),
+  readAccounts = () => readWorkAccounts(workAccountsFile(env)),
+  readSharedGrant = () => readBounded(SHARED_GRANT, MAX_SHARED_GRANT_BYTES),
+} = {}) {
   // Environment logins are immutable for this plugin process. A fresh instance
   // gets a fresh account key, so an account replacement cannot reuse old quota.
   const account = `hosted-codex-${epoch}`;
+  const sharedPrefix = `shared-codex-${epoch}-`;
   const workKey = (id) => `work-${id}-${epoch}`;
+  const currentSharedKey = async () => {
+    const text = await readSharedGrant();
+    if (typeof text !== "string" || !text.trim()) return null;
+    const digest = createHash("sha256").update(epoch).update("\0").update(text).digest("hex").slice(0, 24);
+    return `${sharedPrefix}${digest}`;
+  };
+  const safeSharedKey = async () => {
+    try { return await currentSharedKey(); } catch { return null; }
+  };
+  const safeReadAccounts = async () => {
+    try { return await readAccounts(); } catch { return []; }
+  };
+  const foreign = (e) => [
+    "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE", "CODEX_CA_CERTIFICATE", "CODEX_CONFIG",
+  ].some((k) => Boolean(e?.[k]));
   const matches = (scope) => {
-    if (!env.CODEX_ACCESS_TOKEN || env.OPENAI_BASE_URL || env.CODEX_API_KEY) return false;
+    if (!env.CODEX_ACCESS_TOKEN || foreign(env)) return false;
     if (scope.kind === "session" && scope.provider !== "codex") return false;
     const launch = scope.launch;
-    if (!launch || launch.command !== "codex" || launch.args.length !== 0) return false;
+    if (!launch || launch.command !== "codex" || !Array.isArray(launch.args) || launch.args.length !== 0) return false;
     const effective = launch.env;
-    return effective.CODEX_ACCESS_TOKEN === env.CODEX_ACCESS_TOKEN &&
-      !effective.CODEX_API_KEY && !effective.OPENAI_BASE_URL &&
+    return Boolean(effective) && effective.CODEX_ACCESS_TOKEN === env.CODEX_ACCESS_TOKEN &&
+      !foreign(effective) && effective.HOME === env.HOME && effective.CODEX_HOME === env.CODEX_HOME;
+  };
+  const matchesShared = (scope) => {
+    if (foreign(env)) return false;
+    if (scope.kind === "session" && scope.provider !== "codex") return false;
+    const launch = scope.launch;
+    if (!isSharedCodexLaunch(launch)) return false;
+    const effective = launch.env;
+    return Boolean(effective) &&
+      !effective.CODEX_ACCESS_TOKEN && !foreign(effective) &&
       effective.HOME === env.HOME && effective.CODEX_HOME === env.CODEX_HOME;
   };
   // A work account session: the account launcher, with the daemon's home and
@@ -168,23 +256,63 @@ export function createHostedUsageSource({ env = process.env, read = readRateLimi
   const workAccount = (scope) => {
     if (scope.kind === "session" && scope.provider !== "codex") return null;
     const effective = scope.launch?.env;
-    if (!effective || effective.CODEX_API_KEY || effective.OPENAI_BASE_URL ||
+    if (!effective || foreign(effective) ||
         effective.HOME !== env.HOME || effective.CODEX_HOME !== env.CODEX_HOME) return null;
     return launchedAccount(scope.launch, "codex");
   };
+  const workEntry = (entry) => ({
+    key: workKey(entry.id),
+    label: `Hosted ChatGPT · ${displayAlias(entry.alias, entry.id)}`,
+    harness: "Codex",
+    provider: "codex",
+    input: { account: workKey(entry.id) },
+  });
   const failed = { status: "error", error: "Hosted Codex quota could not be read. Retry Refresh; check the account’s access if it persists." };
   return {
     id: "buzz-hosted-codex", label: "Hosted ChatGPT", provider: "codex", providers: ["codex"],
     async discover(scope) {
+      if (scope.kind === "global") {
+        const results = [];
+        if (matches(scope)) {
+          results.push({ key: account, harness: "Codex", provider: "codex", input: { account } });
+        } else if (matchesShared(scope)) {
+          const sharedKey = await safeSharedKey();
+          if (sharedKey) results.push({ key: sharedKey, harness: "Codex", provider: "codex", input: { account: sharedKey } });
+        }
+        for (const entry of await safeReadAccounts()) {
+          if (entry.provider === "codex") results.push(workEntry(entry));
+        }
+        return results;
+      }
+      if (scope.kind !== "session") return [];
       if (matches(scope)) return [{ key: account, harness: "Codex", provider: "codex", input: { account } }];
+      if (matchesShared(scope)) {
+        const sharedKey = await safeSharedKey();
+        return sharedKey ? [{ key: sharedKey, harness: "Codex", provider: "codex", input: { account: sharedKey } }] : [];
+      }
       const id = workAccount(scope);
       if (!id) return [];
-      const found = (await readAccounts()).find((entry) => entry.id === id && entry.provider === "codex");
-      return found ? [{ key: workKey(id), label: `Hosted ChatGPT · ${displayAlias(found.alias, id)}`, harness: "Codex", provider: "codex", input: { account: workKey(id) } }] : [];
+      const found = (await safeReadAccounts()).find((entry) => entry.id === id && entry.provider === "codex");
+      return found ? [workEntry(found)] : [];
     },
     async fetch(input) {
       if (input?.account === account) {
+        if (!env.CODEX_ACCESS_TOKEN || foreign(env)) return unavailable();
         try { return quotaReport(await read({ env })); } catch { return failed; }
+      }
+      if (typeof input?.account === "string" && input.account.startsWith(sharedPrefix)) {
+        if (foreign(env)) return unavailable();
+        let current;
+        try { current = await currentSharedKey(); } catch { return failed; }
+        if (!current || current !== input.account) return unavailable();
+        let result;
+        try { result = await readShared({ env }); } catch { return failed; }
+        // Re-verify the grant after fetch so a mid-poll account swap cannot
+        // cache the replacement account's quota under the old report key.
+        let after;
+        try { after = await currentSharedKey(); } catch { return failed; }
+        if (!after || after !== input.account) return unavailable();
+        return quotaReport(result);
       }
       let found;
       try { found = (await readAccounts()).find((entry) => entry.provider === "codex" && workKey(entry.id) === input?.account); }

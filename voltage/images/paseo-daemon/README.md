@@ -992,10 +992,15 @@ Confirm the assistant receives completion, error, and any required permission de
 
 Generated configurations enable Paseo's existing Usage requests. The selected
 host label (for example `work_agents`) identifies a host, not a provider.
-The managed Codex access-token launch uses the `buzz-hosted-usage` directory
-plugin. It reads `account/rateLimits/read` through the pinned Codex 0.177.4
-app-server protocol. Reported percentages, reset times and credit balances
-populate the existing dialog. Missing values do not become zero.
+The managed Codex access-token launch and the shared ChatGPT login launcher
+(`shared-login.mjs` with `/etc/paseo-buzz/credentials/codex-login.json`) both
+use the `buzz-hosted-usage` directory plugin. It reads `account/rateLimits/read`
+through the pinned Codex 0.177.4 app-server protocol. For the shared ChatGPT
+login, it fingerprints the mounted grant per plugin lifetime so a replacement
+invalidates cached quota, omits `CODEX_ACCESS_TOKEN`, and stops `shared-login.mjs`
+with `SIGTERM` so its ephemeral `CODEX_HOME` is removed cleanly. Reported
+percentages, reset times and credit balances populate the existing dialog.
+Missing values do not become zero.
 Codex reports two different purchases. A credit balance (`credits`) shows as
 credits, or as `None` when Codex reports `hasCredits: false`. Usage limit
 resets (`rateLimitResetCredits.availableCount`) show as a count and are not
@@ -1019,11 +1024,14 @@ wait. Network failures, 5xx answers, other refusals and unreadable bodies
 each have a fixed message. The daemon log records the class and HTTP status,
 never the body or the token.
 No token-count estimate represents a subscription balance.
-Both sources also report a work account session: they accept only the exact
-account launcher command for their provider, show the account's alias, and read
-that account's current token from `work-accounts.json` at each fetch. A removed
-account reports nothing. The plugin is always enabled because the daemon never
-reloads plugin entries and accounts can be added after startup.
+Both sources also discover every validated work account for their provider from
+`work-accounts.json` during global host usage refreshes (even when no base
+profile token is configured) as well as for individual work-account sessions:
+session discovery accepts only the exact account launcher command for its
+provider, shows the account's alias, and reads that account's current token from
+`work-accounts.json` at each fetch. A removed account reports nothing. The
+plugin is always enabled because the daemon never reloads plugin entries and
+accounts can be added after startup.
 
 The helper inherits the plugin's existing login without credential arguments or
 new credential files. It creates no thread and sends no model request. It has
