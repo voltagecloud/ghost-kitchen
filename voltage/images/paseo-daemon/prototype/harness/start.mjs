@@ -17,6 +17,7 @@
 // thread through the plugin's own `thread.open` RPC, and writes
 // $HARNESS_WORK/state.json for walk.mjs. Ctrl-C stops the daemon.
 import { writeFixtures } from "./fixtures/make.mjs";
+import { ORIGIN, files as linkedFiles, serveOrderUp, writeLinked } from "./linked.mjs";
 import { buzzProviders } from "../../providers.mjs";
 import { adaptThreadRecords } from "../../channels/server/thread-records.mjs";
 import { spawn, execFile } from "node:child_process";
@@ -39,6 +40,10 @@ const stockManifest = process.argv.includes("--stock-manifest");
 // thread for the app to open, for example from Buzz mentions.
 const scenario = process.argv.includes("--scenario") ? process.argv[process.argv.indexOf("--scenario") + 1] : "taylor";
 const noOpen = process.argv.includes("--no-open");
+// `--linked [phase]` adds synthetic OrderUp linked runs (see linked.mjs); the default phase is `decision`.
+const linked = process.argv.includes("--linked");
+const linkedPhase = linked && /^[a-z]+$/.test(process.argv[process.argv.indexOf("--linked") + 1] ?? "")
+  ? process.argv[process.argv.indexOf("--linked") + 1] : "decision";
 // Resolve the parent once so aliases share the same lock and cleanup paths.
 if (!requested || requested.split(path.sep).includes("..")) throw new Error("Invalid harness work path");
 const resolved = path.resolve(requested);
@@ -118,7 +123,8 @@ if (!existsSync(work)) {
 checkpoint();
 // Remove only harness-owned paths. Keep unrelated siblings and the marker.
 for (const file of [home, userHome, stubs, fixtureRoot, daemonLog, log, pidFile,
-  path.join(work, "state.json"), path.join(work, "controls.json"), path.join(work, "viewer-guest"), pidFile + ".tmp", path.join(work, "state.json.tmp")]) {
+  path.join(work, "state.json"), path.join(work, "controls.json"), path.join(work, "viewer-guest"), pidFile + ".tmp", path.join(work, "state.json.tmp"),
+  ...Object.values(linkedFiles(work)).filter((file) => !file.endsWith("state.json"))]) {
   checkpoint();
   await checkPath(file);
   if (!restart || file === fixtureRoot || file === stubs || file.endsWith(".tmp")) {
@@ -167,6 +173,14 @@ const env = {
   HARNESS_STATE: work,
   // Plain mode leaves the flag unset and uses the shipped ACP provider.
   ...(plain ? {} : { BUZZ_PASEO_PLUGIN_PROVIDERS: "1" }),
+  ...Object.fromEntries(Object.keys(process.env).filter((key) => key.startsWith("ORDER_UP_")).map((key) => [key, undefined])),
+  // Shortens the plugin's minute-long watch and decision passes for daemon tests (at least 1 s).
+  ...(process.env.HARNESS_WATCH_INTERVAL_MS ? { BUZZ_PASEO_WATCH_INTERVAL_MS: process.env.HARNESS_WATCH_INTERVAL_MS } : {}),
+  ...(linked ? {
+    ORDER_UP_SERVER_API: "http://127.0.0.1:8741",
+    ORDER_UP_AUTHENTICATED_LOGBOOK_ORIGIN: ORIGIN,
+    ORDER_UP_LINKED_RUNS_FILE: linkedFiles(work).grant,
+  } : {}),
   ...(stockManifest ? {} : {
     NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --require ${path.join(here, "manifest-override.cjs")}`.trim(),
     HARNESS_MANIFEST_TARGET: path.join(channels, "paseo-plugin.json"),
@@ -184,6 +198,8 @@ async function paseo(args) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 checkpoint();
+const orderUp = linked ? await serveOrderUp(work) : null;
+process.on("exit", () => orderUp?.close());
 console.log(`harness: work dir ${work}`);
 daemon = spawn(path.join(paseoBin, "paseo"), ["daemon", "run", "--home", home], { env, cwd: work, stdio: ["ignore", "pipe", "pipe"], detached: true });
 for (const stream of [daemon.stdout, daemon.stderr]) stream.on("data", (chunk) => appendFile(daemonLog, chunk).catch(() => {}));
@@ -286,6 +302,10 @@ try {
   for (const session of sessions) session.url = `${url}h/${encodeURIComponent(serverId)}/agent/${encodeURIComponent(session.agentId)}`;
   const state = { scenario, sessions, url, sessionUrl, serverId, daemonPid: daemon.pid, port, home, work, agentId, workspace, channel: firstChannel.channel, root: firstThread.root, opened };
   await publish(path.join(work, "state.json"), state);
+  if (linked && agentId) {
+    await writeLinked(work, linkedPhase);
+    console.log(`harness: linked runs (${linkedPhase}); change with node linked.mjs ${work} <phase>`);
+  }
   console.log(`harness: thread session ${agentId} (${JSON.stringify(opened)})`);
   console.log(`harness: web UI ${url}`);
   console.log(`harness: session ${sessionUrl}`);

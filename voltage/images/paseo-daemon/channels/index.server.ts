@@ -4,12 +4,15 @@ import { registerWorkerChat, registerChatNavigation } from "./server/worker-chat
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 // runAcpProvider is exported from server/acp, not from server (0.19 to 0.21).
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
-import { activity, channelMembers, channelViewerRole, threadSpeaker, threadState } from "./shared/contracts";
+import { activity, linkedRuns, channelMembers, channelViewerRole, threadSpeaker, threadState } from "./shared/contracts";
 // A plain module keeps the server logic testable with node.
 import { createActivity, run } from "./server/activity.mjs";
 import { createThreads } from "./server/threads.mjs";
 import { createThreadWatch } from "./server/thread-watch.mjs";
 import path from "node:path";
+import { createLinkedRuns } from "./server/linked-runs.mjs";
+import { createLinkedDecisions } from "./server/linked-decisions.mjs";
+import { freshness } from "./shared/thread-status.mjs";
 import { createSpeakers } from "./server/speakers.mjs";
 import { inboxItems, inboxMarkRead, inboxAssist } from "./shared/contracts";
 import { createInbox } from "./server/inbox.mjs";
@@ -87,7 +90,10 @@ export default function contribute(server: PluginServerContext) {
   // Starts at once through the paseo CLI; hooks feed it turns, and any handler's API lets it update cards.
   // BUZZ_PASEO_WATCH_INTERVAL_MS (at least 1 s) shortens the minute between passes for the daemon test.
   const interval = Number(process.env.BUZZ_PASEO_WATCH_INTERVAL_MS);
+  // Created below, once the activity feed and the linked read exist.
+  let decisions: ReturnType<typeof createLinkedDecisions> | null = null;
   const delegated = createDelegatedWatch({ owner, notifications: server.notifications, log,
+    coveredBy: (childId: string) => decisions?.covers(childId) ?? false,
     ...(Number.isFinite(interval) && interval >= 1000 ? { intervalMs: interval } : {}) });
   const threads = createThreads({ owner, startupReceiptLookup: delegated.startupReceiptLookup });
   // Paseo 0.19 hands its API to handlers, not to the plugin's start: the
@@ -103,6 +109,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(inboxItems, (_input, context) => {
     watch.attach(context.paseo);
     delegated.attach(context.paseo);
+    decisions?.attach(context.paseo);
     const stop = inbox.subscribe((snapshot: unknown) => {
       context.push(snapshot as never).catch(() => log("inbox push failed"));
     });
@@ -117,6 +124,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(activity, (_input, context) => {
     watch.attach(context.paseo);
     delegated.attach(context.paseo);
+    decisions?.attach(context.paseo);
     const stop = feed.subscribe((snapshot: unknown) => {
       context.push(snapshot as never).catch(() => log("activity push failed"));
     });
@@ -125,6 +133,7 @@ export default function contribute(server: PluginServerContext) {
   registerChatNavigation(server, owner, feed.viewerRole, (input, context) => {
     watch.attach(context.paseo);
     delegated.attach(context.paseo);
+    decisions?.attach(context.paseo);
     return threads.open(input, context.paseo);
   }, undefined, requests.signal, delegated.startupReceiptLookup);
   server.handle(channelViewerRole, async ({ channel }) => ({ role: await feed.viewerRole(channel) }));
@@ -142,6 +151,21 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(threadState, (input) => feed.threadState(input));
   const speakers = createSpeakers({ owner });
+  const readRuns = createLinkedRuns({ owner, feed, speakers, cli });
+  decisions = createLinkedDecisions({
+    owner, read: readRuns, granted: readRuns.grantedDecisions, notifications: server.notifications, log,
+    ...(Number.isFinite(interval) && interval >= 1000 ? { intervalMs: interval } : {}),
+    stateFile: path.join(process.env.PASEO_HOME ?? path.join(process.env.HOME ?? "", ".paseo"), "buzz-linked-decisions.json"),
+    // The read needs a live feed. Without an app subscribed, refresh it for this pass only.
+    prepare: async () => {
+      const current = feed.current();
+      if (!current || current.status !== "live" || freshness(current, Date.now() / 1000).stale) await feed.refresh();
+    },
+  });
+  server.handle(linkedRuns, (input, context) => {
+    decisions?.attach(context.paseo);
+    return readRuns(input, context.paseo, context.signal);
+  });
   server.handle(threadSpeaker, (input, context) => speakers.speaker(input, context.paseo));
 
   const stopHandoffs = registerHandoffs(server);
@@ -156,6 +180,6 @@ export default function contribute(server: PluginServerContext) {
     threads.close();
     speakers.close();
     controls.close();
-    await Promise.all([watching, feed.close(), inbox.close(), actions.close(), delegated.close()]);
+    await Promise.all([watching, feed.close(), inbox.close(), actions.close(), delegated.close(), decisions?.close()]);
   };
 }

@@ -390,7 +390,7 @@ const latestLink = (items) => {
  */
 export function createDelegatedWatch({ owner, stateFile = path.join(process.env.PASEO_HOME ?? ".", "buzz-delegated-watch.json"),
   notifications, exec = run, cli = paseoCli(exec), providers = reusedProviders(), now = Date.now,
-  intervalMs = INTERVAL_MS, log = () => {} }) {
+  intervalMs = INTERVAL_MS, log = () => {}, coveredBy = () => false }) {
   let api = null, state = null, loading = null, timer = null, running = null, closed = false, started = false;
   let saving = Promise.resolve(), unsaved = false;
   const abort = new AbortController();
@@ -540,12 +540,17 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
   const push = async (entry, childId, parentAvailable) => {
     if (typeof notifications?.send !== "function") return "done";
     const alert = entry.alert;
+    // An open linked decision for this child already pushed one actionable alert. No signal
+    // ties a thread question to that decision, so hold the question instead of dropping it:
+    // after the decision resolves, a question still open gets its one push, an answered one none.
+    if (alert.kind === "question" && coveredBy(childId)) return "deferred";
     try {
       const result = await notifications.send({
         title: `${entry.label}: ${KINDS[alert.kind]}`,
         body: singleLine(alert.text, 300),
         key: `buzz-watch:${alert.key}`,
         open: { type: "agent", agentId: parentAvailable ? entry.parent : childId },
+        data: { kind: "buzz-agent", agentId: parentAvailable ? entry.parent : childId },
       });
       return result?.status === "rate_limited" ? "retry" : "done";
     } catch (error) {
@@ -917,8 +922,11 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
         (alert.kind === "question" && age >= ESCALATE_SECS);
       if (urgent) {
         const outcome = await push(entry, childId, reached);
-        alert.notifyAttempts += outcome === "done" ? 0 : 1;
-        alert.notify = outcome === "done" ? "done" : alert.notifyAttempts >= MAX_ATTEMPTS ? "gave-up" : "pending";
+        // A deferred push is neither sent nor failed: it is rechecked on the next pass.
+        if (outcome !== "deferred") {
+          alert.notifyAttempts += outcome === "done" ? 0 : 1;
+          alert.notify = outcome === "done" ? "done" : alert.notifyAttempts >= MAX_ATTEMPTS ? "gave-up" : "pending";
+        }
       }
     }
     await showCard(childId, entry, live);

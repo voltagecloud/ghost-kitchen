@@ -46,7 +46,7 @@ const maxRetiredDecisions = 64;
 // Stop admitting new identities at capacity instead of evicting a replay fence.
 export function goalHistory() {
   type Seen = Pick<Binding, "childId" | "runId" | "attempt" | "revision" | "decisionId">;
-  return new Map<string, Seen & { retired: Set<string> }>();
+  return new Map<string, Seen & { state: z.infer<typeof snapshot>["state"]; retired: Set<string> }>();
 }
 
 export function goalReads(
@@ -102,12 +102,17 @@ export function goalReads(
         // change, a different decision, or confirmed progress past waiting.
         const row = boundSnapshot(read, binding);
         if (!row) return [];
+        // Permissions can change at equal revision. Run state cannot, and a
+        // terminal attempt can only be superseded by a new attempt.
+        if (previous && row.state !== previous.state &&
+            (revision === previous.revision || (attempt === previous.attempt &&
+              ["succeeded", "failed", "cancelled"].includes(previous.state)))) return [];
         const resolved = row.state !== "waiting";
         if (retired.size < maxRetiredDecisions && previous?.decisionId && (attempt > previous.attempt || resolved ||
             (binding.decisionId && previous.decisionId !== binding.decisionId))) retired.add(previous.decisionId);
         const decisionId = retired.size < maxRetiredDecisions && binding.decisionId && !retired.has(binding.decisionId) ? binding.decisionId : undefined;
         const remembered = decisionId ?? (previous?.decisionId && !retired.has(previous.decisionId) ? previous.decisionId : undefined);
-        latest.set(id, { childId, runId, attempt, revision, decisionId: remembered, retired });
+        latest.set(id, { childId, runId, attempt, revision, state: row.state, decisionId: remembered, retired });
         const recheckAndOpen = async (stillAllowed: () => boolean) => {
           if (!stillAllowed() || !current || current.checking ||
               !current.bindings.some((b) => b.recheckAndOpen === recheckAndOpen)) return;
@@ -194,24 +199,28 @@ export function linkedGoals(parentId: string, route: Route | null, activity: Act
       read.channel !== route.channel || read.root !== route.root) return [];
 
   const member = activity.channels.find((c) => c.channel === route.channel);
-  if (!member) return [];
-  const privateAccess = member.canPost === true;
+  if (member?.canPost !== true) return [];
   return read.bindings.flatMap((binding) => {
     const { childId, runId, recheckAndOpen } = binding;
     if (!childId || !uniqueBinding(binding, read.bindings)) return [];
     const s = boundSnapshot(read, binding);
     if (!s) return [];
-    const mine = privateAccess && !!runId && s.state === "waiting" && s.decision?.assignee === read.viewer &&
+    const mine = !!runId && s.state === "waiting" && s.decision?.assignee === read.viewer &&
       s.decision.id === binding.decisionId;
     const question = mine ? line.safeParse(s.decision?.question) : null;
-    const canOpen = privateAccess && recheckAndOpen && permittedUrl(read, binding);
-    return [{ childId, mine, checking: read.checking, question: question?.success ? question.data : null,
+    const canOpen = recheckAndOpen && permittedUrl(read, binding);
+    return [{ childId, runId, decisionId: mine ? binding.decisionId ?? null : null, mine, checking: read.checking,
+      question: question?.success ? question.data : null,
       open: canOpen ? recheckAndOpen : null, state: s.state, goal: s.goal, step: s.step,
       updatedAt: s.updatedAt, blocker: s.blocker, outcome: s.outcome }];
   }).sort((a, b) => Number(b.mine) - Number(a.mine));
 }
 
-type Goal = Omit<ReturnType<typeof linkedGoals>[number], "open"> & { open: ((mounted: () => boolean) => void) | null };
+type Goal = Omit<ReturnType<typeof linkedGoals>[number], "open"> & {
+  open: ((mounted: () => boolean) => void) | null;
+  /** The decision a notification opened, still current and the viewer's own. */
+  focused?: boolean;
+};
 export type UseGoals = {
   (parentId: string): Goal[];
   revoke?: (channel: string) => void;
@@ -220,6 +229,27 @@ export type UseGoals = {
 // OrderUp stays off until an authenticated projection source is available.
 export const useLinkedGoals: UseGoals = () => [];
 
+const STATE_WORDS = {
+  pending: "Queued", running: "Running", waiting: "Waiting", succeeded: "Done", failed: "Failed", cancelled: "Cancelled",
+} as const;
+const updated = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+/** Plain text a screen reader reads once for the whole goal; the Open run link stays a separate stop. */
+export function goalSummary(goal: Pick<Goal, "mine" | "focused" | "state" | "goal" | "question" | "step" | "blocker" | "outcome" | "updatedAt">) {
+  const when = new Date(goal.updatedAt);
+  return [
+    goal.mine ? "Your decision" : "Linked run",
+    goal.focused ? "opened from your notification" : null,
+    goal.goal,
+    goal.question ? "Question: " + goal.question : null,
+    "Status: " + STATE_WORDS[goal.state],
+    "Step: " + goal.step,
+    goal.blocker ? "Blocked: " + goal.blocker : null,
+    goal.outcome ? "Outcome: " + goal.outcome : null,
+    Number.isFinite(when.getTime()) ? "Updated " + updated.format(when) : null,
+  ].filter(Boolean).join(". ");
+}
+
 /** Shared by the native card and Paseo's responsive roster popover/sheet. */
 export function LinkedGoal({ goal, colors }: { goal: Goal; colors: PluginTheme["colors"] }) {
   const mounted = useRef(false);
@@ -227,24 +257,32 @@ export function LinkedGoal({ goal, colors }: { goal: Goal; colors: PluginTheme["
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const text = { color: colors.foreground, fontSize: 13 };
+  const text = { color: colors.foreground, fontSize: 13, lineHeight: 18 };
+  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 };
+  const when = new Date(goal.updatedAt);
+  const warn = goal.mine || goal.state === "failed";
   return (
-    <View testID="buzz-linked-goal" style={{ backgroundColor: colors.surface2, padding: 10, borderRadius: 8, gap: 4 }}>
-      <Text style={{ color: goal.mine ? colors.statusWarning : colors.foregroundMuted, fontSize: 12 }}>
-        {goal.mine ? "Your decision" : "Run · " + goal.state}
-      </Text>
-      <Text style={[text, { fontWeight: "600" }]}>{goal.goal}</Text>
-      {goal.question ? <Text style={text}>{goal.question}</Text> : null}
-      <Text style={text}>{goal.step}</Text>
-      {goal.blocker ? <Text style={text}>Blocked · {goal.blocker}</Text> : null}
-      {goal.outcome ? <Text style={text}>Outcome · {goal.outcome}</Text> : null}
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Updated {new Date(goal.updatedAt).toLocaleString()}</Text>
+    <View testID={goal.focused ? "buzz-linked-goal-focused" : "buzz-linked-goal"}
+      style={{ backgroundColor: colors.surface2, padding: 10, borderRadius: 8, gap: 4,
+        borderLeftWidth: 3, borderLeftColor: goal.focused || goal.mine ? colors.statusWarning : colors.border }}>
+      <View accessible accessibilityLabel={goalSummary(goal)} style={{ gap: 4 }}>
+        <Text style={[muted, warn ? { color: colors.statusWarning } : null, { fontWeight: "600" }]}>
+          {(goal.mine ? "Your decision" : "Linked run") + " · " + STATE_WORDS[goal.state]}
+          {goal.focused ? <Text style={muted}> · from your notification</Text> : null}
+        </Text>
+        <Text style={[text, { fontWeight: "600" }]}>{goal.goal}</Text>
+        {goal.question ? <Text style={text}>{goal.question}</Text> : null}
+        <Text style={text}>Step · {goal.step}</Text>
+        {goal.blocker ? <Text style={text}>Blocked · {goal.blocker}</Text> : null}
+        {goal.outcome ? <Text style={text}>Outcome · {goal.outcome}</Text> : null}
+        {Number.isFinite(when.getTime()) ? <Text style={muted}>Updated {updated.format(when)}</Text> : null}
+      </View>
       {goal.open ? (
-        <Pressable accessibilityRole="link" accessibilityLabel={goal.checking ? "Checking run access" : "Open run"}
+        <Pressable testID="buzz-linked-goal-open" accessibilityRole="link" accessibilityLabel={goal.checking ? "Checking run access" : "Open run: " + goal.goal}
           disabled={!!goal.checking} accessibilityState={{ busy: !!goal.checking, disabled: !!goal.checking }}
           onPress={() => goal.open?.(() => mounted.current)}
-          style={{ minHeight: 44, justifyContent: "center" }}>
-          <Text style={[text, { textDecorationLine: "underline" }]}>{goal.checking ? "Checking…" : "Open run"}</Text>
+          style={{ minHeight: 44, minWidth: 44, justifyContent: "center", alignSelf: "flex-start" }}>
+          <Text accessible={false} style={[text, { textDecorationLine: "underline" }]}>{goal.checking ? "Checking…" : "Open run"}</Text>
         </Pressable>
       ) : null}
     </View>

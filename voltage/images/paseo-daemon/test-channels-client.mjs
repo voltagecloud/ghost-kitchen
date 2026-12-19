@@ -22,7 +22,8 @@ const host = {
     + 'export const Platform = { OS: "web", select: (options) => options.web ?? options.default };',
   "@getpaseo/plugin/client": `export const ${["openExternalUrl", "useComposer", "useComposers"]
     .map((name) => `${name} = () => { throw new Error("Unexpected call to ${name}"); }`).join(", ")};
-    export const useAgent = (id, select) => select(globalThis.taskAgent);
+    // Stock Paseo returns null without calling the selector for an unknown agent.
+    export const useAgent = (id, select) => globalThis.taskAgent == null ? null : select(globalThis.taskAgent);
     export const usePaseo = () => globalThis.paseoHost;
     // The host's live sessions and workspaces, as a test sets them in globalThis.paseoHost.
     export const useAgents = (query) => (globalThis.paseoHost?.agents ?? []).filter((agent) => !query.hosts || query.hosts.includes(agent.hostId ?? "host"))
