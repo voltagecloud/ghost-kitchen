@@ -1090,6 +1090,7 @@ fi
 node "$(dirname "$0")/test-inbox.mjs"
 node "$(dirname "$0")/test-handoffs.mjs"
 node --test "$(dirname "$0")/test-lific-intake.mjs"
+node --test "$(dirname "$0")/test-memory-tools.mjs"
 node "$(dirname "$0")/test-delegated-watch.mjs"
 node "$(dirname "$0")/test-agents-watch.mjs"
 node "$(dirname "$0")/test-native-profiles.mjs"

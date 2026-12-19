@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { approvedIntake, createLificIntake, hostedConfig, hostedReader, intakeConfig } from "./channels/server/lific-intake.mjs";
+import { buildMemoryInvocation, isMemoryOperation, MEMORY_NEEDS_TEXT, MEMORY_READ_OPS, MEMORY_WRITE_OPS } from "./memory-tools.mjs";
 import { buildSwarmInvocation, SWARM_READ_OPS, SWARM_WRITE_OPS } from "./swarm-tools.mjs";
 
 const require = createRequire("/usr/local/lib/node_modules/@getpaseo/server/package.json");
@@ -71,8 +72,8 @@ const writes = {
   workflow_trigger: [["workflows", "trigger"], ["--workflow", "--inputs"]],
   workflow_decide: [["workflows", "approve"], ["--approval-ref", "--approved", "--note"]],
 };
-const readOperations = [...Object.keys(reads), ...SWARM_READ_OPS, "workspaces", "memory_list", "memory_get", "memory_hash", "code_clone", "code_fetch", "code_diff", "code_show"];
-const writeOperations = [...Object.keys(writes), ...SWARM_WRITE_OPS, "memory_set", "memory_patch", "memory_remove"];
+const readOperations = [...Object.keys(reads), ...SWARM_READ_OPS, "workspaces", ...MEMORY_READ_OPS, "code_clone", "code_fetch", "code_diff", "code_show"];
+const writeOperations = [...Object.keys(writes), ...SWARM_WRITE_OPS, ...MEMORY_WRITE_OPS];
 const environment = Object.fromEntries(["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "USER",
   "BUZZ_RELAY_URL", "BUZZ_PRIVATE_KEY", "BUZZ_PASEO_OWNER", "BUZZ_AUTH_TAG",
   "BUZZ_SANDBOX_MANAGER_PUBKEY",
@@ -98,7 +99,6 @@ const orderUpBaseUrl = (() => {
 const secrets = [environment.BUZZ_PRIVATE_KEY, environment.GITHUB_READ_TOKEN, orderUpToken, orderUpOriginProof].filter(Boolean);
 const redact = (value) => secrets.reduce((text, secret) => text.split(secret).join("[redacted]"), value);
 const owner = environment.BUZZ_PASEO_OWNER;
-const slug = /^[a-zA-Z0-9][a-zA-Z0-9/_-]{0,127}$/;
 const repoSlug = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
 const devIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const k8sName = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -152,21 +152,14 @@ function invocation(name, input) {
   if (operation.startsWith("swarm_")) {
     return buildSwarmInvocation(operation, args, text, owner);
   }
-  const needsText = ["message", "workflow_create", "workflow_update", "memory_set", "memory_patch"].includes(operation);
+  const needsText = ["message", "workflow_create", "workflow_update", ...MEMORY_NEEDS_TEXT].includes(operation);
   if (needsText !== (text !== undefined)) throw new Error("provide inline text only for message, workflow definition, or memory writes");
   if (operation === "workspaces") {
     if (args.length || !/^[0-9a-f]{64}$/.test(owner ?? "")) throw new Error("workspace lookup requires an enrolled owner and no arguments");
     return ["/usr/local/bin/buzz", ["paseo", "workspace", "list", "--owner", owner]];
   }
-  if (operation.startsWith("memory_")) {
-    if (!/^[0-9a-f]{64}$/.test(owner ?? "")) throw new Error("relay memory needs a configured owner");
-    const action = operation.slice(7);
-    const count = action === "list" ? 0 : action === "patch" ? 2 : 1;
-    if (args.length !== count || (count && !slug.test(args[0])) || (action === "patch" && !/^[0-9a-f]{64}$/.test(args[1]))) throw new Error("invalid memory slug or base hash");
-    const verb = { list: "ls", get: "get", hash: "hash", set: "set", patch: "patch", remove: "rm" }[action];
-    return ["/usr/local/bin/buzz", ["mem", verb, ...(count ? [args[0]] : []),
-      ...(action === "set" ? ["-"] : []), ...(action === "patch" ? ["--base-hash", args[1]] : []),
-      "--owner", owner, ...(action === "list" ? ["--json"] : [])], text];
+  if (isMemoryOperation(operation)) {
+    return buildMemoryInvocation(operation, args, text, owner);
   }
   if (operation.startsWith("code_")) {
     if (args.length < 1 || args.length > 3 || args.some((arg) => arg.startsWith("-"))) throw new Error("provide repository and optional revisions");
@@ -469,9 +462,9 @@ async function boundedText(response, limit) {
 }
 
 const toolDefs = [
-  { name: "buzz_read", description: "Read Buzz channels, threads, workspaces, workflows, routing-layer swarms (swarm_status, swarm_list), owner-scoped memory, or code. Flags match the corresponding buzz command. Memory get/hash takes [slug]; code operations take [owner/repository, optional revisions].",
+  { name: "buzz_read", description: "Read Buzz channels, threads, workspaces, workflows, routing-layer swarms (swarm_status, swarm_list), owner-scoped memory (memory_list, memory_get, memory_hash), proactivity status (proactivity_status, proactivity_check [--topic <slug>]), shared NIP-SM memory (shared_memory_list [--workspace|--channel <uuid>], shared_memory_get [<slug>, --workspace|--channel <uuid>]), or code. Flags match the corresponding buzz command. Memory get/hash takes [slug]; code operations take [owner/repository, optional revisions].",
     annotations: { readOnlyHint: true }, operations: readOperations },
-  { name: "buzz_write", description: "Send a message, launch/expand/cancel routing-layer swarms (swarm_create, swarm_add with JSON manifest in text; swarm_cancel), modify a workflow, or write owner-scoped relay memory. Supply exact message/YAML/JSON/memory text inline. Memory patch arguments are [slug, base_hash]; other memory writes take [slug]. Text is literal; file input is unsupported.",
+  { name: "buzz_write", description: "Send a message, launch/expand/cancel routing-layer swarms (swarm_create, swarm_add with JSON manifest in text; swarm_cancel), modify a workflow, update proactivity state (proactivity_configure, proactivity_record [--topic <slug>, --summary <text>], proactivity_resolve [--topic <slug>, --status accepted|declined], proactivity_reopen [--topic <slug>]), or write owner-scoped relay memory (memory_set, memory_append, memory_patch, memory_remove). Supply exact message/YAML/JSON/memory text inline. Memory patch arguments are [slug, base_hash]; memory_set/memory_append/memory_remove take [slug] (memory_append rejects core). Text is literal; file input is unsupported.",
     annotations: { readOnlyHint: false }, operations: writeOperations },
   ...(orderUpBaseUrl ? [
     { name: "order_up_read", description: "Read local OrderUp delivery status (summary, digest, cluster, board, orders, land_queue, test_health) and, when Fleet is enabled on the sibling order-up-server, company-wide authorized-repo rollups (fleet_digest [hours], active_work [--repo], company_usage [--window 24h|7d|30d|90d] [--repo] [--dev], fleet_test_health [--repo] [--status], fleet_land_queue [--repo] [--active-only true|false]).",

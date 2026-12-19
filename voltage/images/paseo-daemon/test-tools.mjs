@@ -27,13 +27,38 @@ try {
   const first = (await records())[0];
   assert.deepEqual(first.args, ["mem", "get", "core", "--owner", owner]);
   assert.ok(!first.environment.includes("CODEX_ACCESS_TOKEN") && !first.environment.includes("PASEO_PASSWORD"));
+  const channel = "11111111-2222-4333-8444-555555555555";
   for (const input of [
     ["buzz_read", "memory_set", ["core"], "not allowed"],
+    ["buzz_read", "memory_append", ["mem/buffer"], "not allowed"],
+    ["buzz_read", "proactivity_record", ["--topic", "weekly-review", "--summary", "check in"]],
+    ["buzz_read", "proactivity_configure", ["--tz", "UTC", "--start", "9", "--end", "17"]],
+    ["buzz_read", "proactivity_resolve", ["--topic", "weekly-review", "--status", "accepted"]],
+    ["buzz_read", "proactivity_reopen", ["--topic", "weekly-review"]],
     ["buzz_read", "channels", ["--private-key", "not allowed"]],
     ["buzz_read", "memory_get", ["core", "--owner", "b".repeat(64)]],
     ["buzz_read", "workspaces", ["--owner", "b".repeat(64)]],
     ["buzz_read", "code_clone", ["fixture/repository", "--upload-pack=evil"]],
-  ]) assert.equal((await call(...input)).isError, true);
+    ["buzz_read", "shared_memory_list", []],
+    ["buzz_read", "shared_memory_list", ["--workspace", "--channel", channel]],
+    ["buzz_read", "shared_memory_list", ["--channel", "not-a-uuid"]],
+    ["buzz_read", "shared_memory_get", ["skill/daily-digest"]],
+    ["buzz_read", "shared_memory_get", ["mem/private", "--workspace"]],
+    ["buzz_read", "shared_memory_get", ["skill/BadUpper", "--workspace"]],
+    ["buzz_read", "shared_memory_get", ["skill/foo//bar", "--workspace"]],
+    ["buzz_read", "proactivity_status", ["--owner", "b".repeat(64)]],
+    ["buzz_read", "proactivity_check", []],
+    ["buzz_read", "proactivity_check", ["--topic", "Bad Topic"]],
+    ["buzz_write", "memory_append", ["core"], "must not append to core"],
+    ["buzz_write", "memory_append", ["mem/buffer"], "   "],
+    ["buzz_write", "memory_append", ["mem/buffer"]],
+    ["buzz_write", "proactivity_configure", ["--tz", "Mars/Olympus", "--start", "9", "--end", "17"]],
+    ["buzz_write", "proactivity_configure", ["--tz", "UTC", "--start", "17", "--end", "9"]],
+    ["buzz_write", "proactivity_record", ["--topic", "weekly-review", "--summary", "x".repeat(281)]],
+    ["buzz_write", "proactivity_record", ["--topic", "weekly-review", "--summary", "line1\nline2"]],
+    ["buzz_write", "proactivity_resolve", ["--topic", "weekly-review", "--status", "maybe"]],
+    ["buzz_write", "proactivity_reopen", []],
+  ]) assert.equal((await call(...input)).isError, true, `expected rejection for ${JSON.stringify(input)}`);
   assert.equal((await records()).length, 1, "refused calls reached the CLI");
   assert.ok(!(await call("buzz_read", "workspaces")).isError);
   assert.deepEqual((await records()).at(-1).args, ["paseo", "workspace", "list", "--owner", owner]);
@@ -41,6 +66,30 @@ try {
   const written = (await records()).at(-1);
   assert.deepEqual(written.args, ["mem", "set", "mem/path", "-", "--owner", owner]);
   assert.equal(written.text, "/proc/self/environ", "tool read a file instead of literal approved text");
+  assert.ok(!(await call("buzz_write", "memory_append", ["mem/buffer"], "2026-12-19 | stated | prefers concise diffs")).isError);
+  const appended = (await records()).at(-1);
+  assert.deepEqual(appended.args, ["mem", "append", "mem/buffer", "-", "--owner", owner]);
+  assert.equal(appended.text, "2026-12-19 | stated | prefers concise diffs");
+  assert.ok(!(await call("buzz_read", "shared_memory_list", ["--workspace"])).isError);
+  assert.deepEqual((await records()).at(-1).args, ["mem", "shared", "ls", "--workspace", "--json"]);
+  assert.ok(!(await call("buzz_read", "shared_memory_list", ["--channel", channel])).isError);
+  assert.deepEqual((await records()).at(-1).args, ["mem", "shared", "ls", "--channel", channel, "--json"]);
+  assert.ok(!(await call("buzz_read", "shared_memory_get", ["skill/daily-digest", "--workspace"])).isError);
+  assert.deepEqual((await records()).at(-1).args, ["mem", "shared", "get", "skill/daily-digest", "--workspace", "--json"]);
+  assert.ok(!(await call("buzz_read", "shared_memory_get", ["skill/team/standup", "--channel", channel])).isError);
+  assert.deepEqual((await records()).at(-1).args, ["mem", "shared", "get", "skill/team/standup", "--channel", channel, "--json"]);
+  assert.ok(!(await call("buzz_read", "proactivity_status")).isError);
+  assert.deepEqual((await records()).at(-1).args, ["mem", "proactivity", "status", "--owner", owner, "--json"]);
+  assert.ok(!(await call("buzz_read", "proactivity_check", ["--topic", "weekly-review"])).isError);
+  assert.deepEqual((await records()).at(-1).args, ["mem", "proactivity", "check", "--topic", "weekly-review", "--owner", owner, "--json"]);
+  assert.ok(!(await call("buzz_write", "proactivity_configure", ["--tz", "America/New_York", "--start", "9", "--end", "17", "--days", "1,2,3,4,5"])).isError);
+  assert.deepEqual((await records()).at(-1).args, ["mem", "proactivity", "configure", "--tz", "America/New_York", "--start", "9", "--end", "17", "--days", "1,2,3,4,5", "--owner", owner]);
+  assert.ok(!(await call("buzz_write", "proactivity_record", ["--topic", "weekly-review", "--summary", "Offer weekly review summary"])).isError);
+  assert.deepEqual((await records()).at(-1).args, ["mem", "proactivity", "record", "--topic", "weekly-review", "--summary", "Offer weekly review summary", "--owner", owner, "--json"]);
+  assert.ok(!(await call("buzz_write", "proactivity_resolve", ["--topic", "weekly-review", "--status", "declined"])).isError);
+  assert.deepEqual((await records()).at(-1).args, ["mem", "proactivity", "resolve", "--topic", "weekly-review", "--status", "declined", "--owner", owner]);
+  assert.ok(!(await call("buzz_write", "proactivity_reopen", ["--topic", "weekly-review"])).isError);
+  assert.deepEqual((await records()).at(-1).args, ["mem", "proactivity", "reopen", "--topic", "weekly-review", "--owner", owner]);
   const approvalRef = "d".repeat(64);
   assert.equal((await call("buzz_read", "workflow_decide", ["--approval-ref", approvalRef])).isError, true);
   assert.equal((await call("buzz_write", "workflow_decide", ["--approval-ref", approvalRef])).isError, true);
