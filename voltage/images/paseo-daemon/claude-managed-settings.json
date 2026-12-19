@@ -1,3 +1,5 @@
 {
-  "effortLevel": "medium"
+  "effortLevel": "medium",
+  "allowManagedHooksOnly": true,
+  "enableAllProjectMcpServers": false
 }

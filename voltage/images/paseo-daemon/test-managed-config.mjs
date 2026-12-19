@@ -159,3 +159,9 @@ test("reload rebuilds work account providers from the mounted file and never tou
   const plain = { daemon: {} };
   assert.equal(await reconcileManagedConfig(plain, { env: accountsEnv, read: files(null) }), plain);
 });
+
+test("claude-managed-settings.json blocks untrusted repository hooks and project MCP servers", () => {
+  const settings = JSON.parse(readFileSync(new URL("./claude-managed-settings.json", import.meta.url), "utf8"));
+  assert.equal(settings.allowManagedHooksOnly, true);
+  assert.equal(settings.enableAllProjectMcpServers, false);
+});

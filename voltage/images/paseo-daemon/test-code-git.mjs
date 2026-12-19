@@ -1,7 +1,7 @@
 // Real Git smart-HTTP fixture. Only the network origin is rewritten locally;
 // the production helper still constructs clone/fetch/show/diff operations.
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, lstat, chmod, access } from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
 import os from "node:os";
@@ -83,5 +83,24 @@ try {
   assert.equal(git(["rev-parse", "HEAD"], checkout), before);
   await run(["view", "fixture/repo", "agent/view"], { GITHUB_READ_TOKEN_REPOSITORIES: '["fixture/other"]' });
   assert.equal(await readFile(path.join(view, "code.txt"), "utf8"), "agent branch v2\n", "a repository absent from the prefetch manifest still has a view");
-  console.log("PASS: real Git partial clone, lazy file checkout, sandbox branch fetch, detached file view and diff, branch view");
+  // Containment: committed symlinks are checked out as plain text (core.symlinks=false)
+  // and repo-local hooks configured in .git/config never execute (core.hooksPath=/dev/null).
+  git(["switch", "-c", "security/symlink-and-hook"], source);
+  await symlink("/etc/passwd", path.join(source, "escape-link"));
+  git(["add", "escape-link"], source);
+  git(["-c", "commit.gpgsign=false", "commit", "-m", "add escaping symlink"], source);
+  git(["push", origin, "security/symlink-and-hook"], source);
+  const evilHooks = path.join(directory, "evil-hooks");
+  const hookMarker = path.join(directory, "hook-ran");
+  await mkdir(evilHooks);
+  await writeFile(path.join(evilHooks, "post-checkout"), `#!/bin/sh\necho pwned > "${hookMarker}"\n`);
+  await chmod(path.join(evilHooks, "post-checkout"), 0o755);
+  git(["config", "core.hooksPath", evilHooks], checkout);
+  git(["config", "core.symlinks", "true"], checkout);
+  await run(["fetch", "fixture/repo", "security/symlink-and-hook"]);
+  const linkStat = await lstat(path.join(checkout, "escape-link"));
+  assert.equal(linkStat.isSymbolicLink(), false, "committed symlink must not be materialized as a symlink");
+  assert.equal(await readFile(path.join(checkout, "escape-link"), "utf8"), "/etc/passwd");
+  await assert.rejects(() => access(hookMarker), "repo-local core.hooksPath must not execute");
+  console.log("PASS: real Git partial clone, lazy file checkout, sandbox branch fetch, detached file view and diff, branch view, git containment");
 } finally { await new Promise((resolve) => server.close(resolve)); await rm(directory, { recursive: true, force: true }); }

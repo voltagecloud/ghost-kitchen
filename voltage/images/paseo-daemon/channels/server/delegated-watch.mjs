@@ -790,13 +790,45 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
   };
 
   /**
+   * Enrolled worker pubkeys currently authorized in config.json for `owner`,
+   * or `null` when provider config cannot be read (so a transient read error
+   * does not drop active watches, while explicit removal stops delivery).
+   */
+  const enrolledWorkers = async () => {
+    try {
+      const entries = await providers();
+      if (!entries || typeof entries !== "object") return null;
+      const keys = new Set();
+      for (const provider of Object.values(entries)) {
+        const command = provider?.command;
+        if (provider?.extends === "acp" && Array.isArray(command) &&
+            command[0] === "buzz" && command[1] === "acp-bridge") {
+          const key = workerKey(provider, owner);
+          if (key) keys.add(key);
+        }
+      }
+      return keys;
+    } catch {
+      return null;
+    }
+  };
+
+  /**
    * One child: reconcile a draft of its record with Paseo and the relay,
    * commit it only if no hook changed the record meanwhile, then deliver.
    */
-  const check = async (childId, entry) => {
+  const check = async (childId, entry, enrolled) => {
     // Hooks bump `gen`; a pass that sees a newer generation yields to it.
     const gen = entry.gen ?? 0;
     const live = () => !closed && state.children[childId] === entry && (entry.gen ?? 0) === gen;
+    if (enrolled && !enrolled.has(entry.agent)) {
+      retire(entry);
+      entry.alert = null;
+      await showCard(childId, entry, live, true);
+      if (!live()) return;
+      if (!entry.card) { preserveWindow(childId, entry); delete state.children[childId]; }
+      return;
+    }
     const child = await cli.inspect(childId, signal);
     if (!live()) return;
     if (!child) { preserveWindow(childId, entry); delete state.children[childId]; return; }
@@ -1062,11 +1094,12 @@ export function createDelegatedWatch({ owner, stateFile = path.join(process.env.
         if (unsaved && !await save()) return;
         prune();
         await recoverWindows();
+        const enrolled = await enrolledWorkers();
         const checked = [];
         for (const [id, entry] of Object.entries(state.children)) {
           if (closed) return;
           try {
-            const result = await check(id, entry);
+            const result = await check(id, entry, enrolled);
             if (result) checked.push(result);
           }
           catch (error) { log(`delegated watch: ${error?.message ?? error}`); }
