@@ -69,6 +69,32 @@ export function createHostedClaudeUsageSource({env=process.env, read=readClaudeU
   const limited = new Map(); // The last 429 report per account; Refresh does not call again before its retryAt.
   const foreign = e => ['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','ANTHROPIC_BASE_URL','CLAUDE_CODE_USE_BEDROCK','CLAUDE_CODE_USE_VERTEX','CLAUDE_CODE_USE_FOUNDRY'].some(k=>Boolean(e[k]));
   const failed = {status:'error',error:'Hosted Claude quota could not be read. Retry Refresh; check the account’s access if it persists.'};
+  const safeReadAccounts = async () => {
+    try { return await readAccounts(); } catch { return []; }
+  };
+  const matchesProfile = (scope) => {
+    if (!token || foreign(env)) return false;
+    if (scope.kind === 'session' && scope.provider !== 'claude') return false;
+    const launch = scope.launch; const effective = launch?.env;
+    return Boolean(effective) && !foreign(effective) &&
+      effective.HOME === env.HOME && effective.CLAUDE_CONFIG_DIR === env.CLAUDE_CONFIG_DIR &&
+      launch.command === 'claude' && Array.isArray(launch.args) && launch.args.length === 0 &&
+      effective.CLAUDE_CODE_OAUTH_TOKEN === token;
+  };
+  const workAccount = (scope) => {
+    if (scope.kind === 'session' && scope.provider !== 'claude') return null;
+    const launch = scope.launch; const effective = launch?.env;
+    if (!effective || foreign(effective) ||
+        effective.HOME !== env.HOME || effective.CLAUDE_CONFIG_DIR !== env.CLAUDE_CONFIG_DIR) return null;
+    return launchedAccount(launch, 'claude');
+  };
+  const workEntry = (entry) => ({
+    key: workKey(entry.id),
+    label: `Hosted Claude · ${displayAlias(entry.alias, entry.id)}`,
+    harness: 'Claude Code',
+    provider: 'claude',
+    input: { account: workKey(entry.id) },
+  });
   const fetchFor = async (key, secret) => {
     const last = limited.get(key);
     if (last && Date.parse(last.retryAt) > now()) return last;
@@ -78,20 +104,24 @@ export function createHostedClaudeUsageSource({env=process.env, read=readClaudeU
   return {
     id:'buzz-hosted-claude',label:'Hosted Claude',provider:'claude',providers:['claude'],
     async discover(scope) {
-      const launch = scope.launch; const effective = launch?.env;
-      if ((scope.kind==='session' && scope.provider!=='claude') || !effective || foreign(effective) ||
-          effective.HOME!==env.HOME || effective.CLAUDE_CONFIG_DIR!==env.CLAUDE_CONFIG_DIR) return [];
-      if (token && !foreign(env) && launch.command==='claude' && launch.args?.length===0 && effective.CLAUDE_CODE_OAUTH_TOKEN===token) {
-        return [{key:account,harness:'Claude Code',provider:'claude',input:{account}}];
+      if (scope.kind === 'global') {
+        const results = [];
+        if (matchesProfile(scope)) results.push({key:account,harness:'Claude Code',provider:'claude',input:{account}});
+        for (const entry of await safeReadAccounts()) {
+          if (entry.provider === 'claude') results.push(workEntry(entry));
+        }
+        return results;
       }
+      if (scope.kind !== 'session') return [];
+      if (matchesProfile(scope)) return [{key:account,harness:'Claude Code',provider:'claude',input:{account}}];
       // A work account session: the account launcher, unchanged.
-      const id = launchedAccount(launch, 'claude');
+      const id = workAccount(scope);
       if (!id) return [];
-      const found = (await readAccounts()).find(entry => entry.id===id && entry.provider==='claude');
-      return found ? [{key:workKey(id),label:`Hosted Claude · ${displayAlias(found.alias, id)}`,harness:'Claude Code',provider:'claude',input:{account:workKey(id)}}] : [];
+      const found = (await safeReadAccounts()).find(entry => entry.id===id && entry.provider==='claude');
+      return found ? [workEntry(found)] : [];
     },
     async fetch(input) {
-      if (input?.account===account) return fetchFor(account, token);
+      if (input?.account===account) return token && !foreign(env) ? fetchFor(account, token) : empty();
       let found;
       try { found = (await readAccounts()).find(entry => entry.provider==='claude' && workKey(entry.id)===input?.account); }
       catch { return failed; }
