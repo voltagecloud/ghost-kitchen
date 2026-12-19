@@ -410,12 +410,25 @@ pub struct MemoryEntry {
     pub updated_at: u64,
 }
 
+/// Upper bound on `MemoryEntry::repeat_count` to prevent tie-break gaming.
+pub const MAX_REPEAT_COUNT: u32 = 10_000;
+
+/// Maximum forward clock skew (seconds) allowed between `entry.updated_at` and
+/// the signed outer event's `created_at` to prevent future-dated TTL/LWW pinning.
+pub const MAX_ENTRY_UPDATED_AT_SKEW_SECS: u64 = 60;
+
 impl MemoryEntry {
     /// Validate entry fields and source reference shapes.
     pub fn validate(&self) -> Result<(), SharedMemoryError> {
         if self.id.is_empty() || self.id.len() > ENTRY_ID_MAX_BYTES {
             return Err(SharedMemoryError::InvalidBody(format!(
                 "entry `id` must be 1..={ENTRY_ID_MAX_BYTES} bytes"
+            )));
+        }
+        if self.repeat_count > MAX_REPEAT_COUNT {
+            return Err(SharedMemoryError::InvalidBody(format!(
+                "entry `repeat_count` {} exceeds maximum {MAX_REPEAT_COUNT}",
+                self.repeat_count
             )));
         }
         if self.id.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -827,6 +840,21 @@ pub fn parse_and_validate_event(event: &Event) -> Result<ParsedSharedMemory, Sha
         if !cited.contains(eid) {
             return Err(SharedMemoryError::InvalidEnvelope(format!(
                 "`e` tag {eid} is not cited in body.entries[*].sources"
+            )));
+        }
+    }
+
+    // 6. Bound entry.updated_at against the signed outer event's created_at so
+    //    unprivileged writers cannot pin entries permanently with u64::MAX.
+    let max_updated_at = event
+        .created_at
+        .as_secs()
+        .saturating_add(MAX_ENTRY_UPDATED_AT_SKEW_SECS);
+    for entry in &body.entries {
+        if entry.updated_at > max_updated_at {
+            return Err(SharedMemoryError::InvalidBody(format!(
+                "entry {:?} `updated_at` ({}) exceeds event `created_at` + {MAX_ENTRY_UPDATED_AT_SKEW_SECS}s",
+                entry.id, entry.updated_at
             )));
         }
     }
@@ -1735,5 +1763,37 @@ mod tests {
         assert_eq!(select_head([tie_a, tie_b]).unwrap().id, expected_id);
         assert_eq!(monotonic_created_at(100, Some(100)), 101);
         assert_eq!(monotonic_created_at(100, None), 100);
+    }
+
+    #[test]
+    fn rejects_excessive_repeat_count_and_future_updated_at() {
+        let keys = Keys::generate();
+        let mut high_repeat = sample_entry(
+            "e1",
+            Explicitness::Observed,
+            vec![sample_source('1', None)],
+            None,
+            100,
+        );
+        high_repeat.repeat_count = MAX_REPEAT_COUNT + 1;
+        assert!(high_repeat.validate().is_err());
+
+        let future_body = SharedMemoryBody::new(
+            "skill/a",
+            "title",
+            MemoryScope::Workspace,
+            vec![sample_entry(
+                "e1",
+                Explicitness::Observed,
+                vec![sample_source('1', None)],
+                None,
+                u64::MAX,
+            )],
+        );
+        let ev = build_shared_memory_event(&keys, &future_body, 1_700_000_000).unwrap();
+        assert!(
+            parse_and_validate_event(&ev).is_err(),
+            "future-dated entry.updated_at must be rejected"
+        );
     }
 }

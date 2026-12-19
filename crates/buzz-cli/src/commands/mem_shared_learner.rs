@@ -631,37 +631,11 @@ async fn fetch_anchored_transcript_inputs(
     Ok(out)
 }
 
-fn extract_transcript_update_summary(upd: &serde_json::Value) -> Option<String> {
-    let kind = upd.get("sessionUpdate").and_then(|v| v.as_str())?;
-    match kind {
-        "tool_call_update" => {
-            let status = upd.get("status").and_then(|v| v.as_str()).unwrap_or("");
-            if status == "failed" || status == "error" {
-                let title = upd.get("title").and_then(|v| v.as_str()).unwrap_or("tool");
-                let raw = upd
-                    .get("rawOutput")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let snippet: String = raw.chars().take(240).collect();
-                return Some(format!("Pitfall: tool {title} failed: {snippet}"));
-            }
-            None
-        }
-        "agent_message_chunk" => {
-            let text = upd
-                .get("content")
-                .and_then(|c| c.get("text"))
-                .and_then(|t| t.as_str())
-                .unwrap_or_default()
-                .trim();
-            if text.is_empty() {
-                None
-            } else {
-                Some(text.chars().take(400).collect())
-            }
-        }
-        _ => None,
-    }
+fn extract_transcript_update_summary(_upd: &serde_json::Value) -> Option<String> {
+    // Defense in depth: never extract raw tool outputs (`tool_call_update.rawOutput`)
+    // or unposted `agent_message_chunk` text from owner/gateway-private NIP-AT
+    // transcripts into plaintext NIP-SM shared memory.
+    None
 }
 
 async fn publish_planned_writes(
@@ -692,6 +666,11 @@ pub async fn cmd_learn(
     json: bool,
 ) -> Result<(), CliError> {
     let scope = resolve_explicit_scope(workspace, channel)?;
+    if include_transcripts || !transcript_agent_flags.is_empty() {
+        return Err(CliError::Usage(
+            "--include-transcripts is disabled: private NIP-AT transcripts (kind:44201) cannot be automatically distilled into plaintext shared memory (kind:30182); review and publish explicitly with `buzz mem shared set`".into(),
+        ));
+    }
     if !(1..=720).contains(&window_hours) {
         return Err(CliError::Usage(
             "--window-hours must be between 1 and 720".into(),
@@ -1771,7 +1750,8 @@ mod tests {
                 },
             ],
         );
-        let foreign_head = build_shared_memory_event(&foreign_agent, &foreign_body, 200).unwrap();
+        let foreign_head =
+            build_shared_memory_event(&foreign_agent, &foreign_body, now_secs()).unwrap();
 
         let published = Arc::new(Mutex::new(Vec::<Event>::new()));
         let app = Router::new()
@@ -2089,9 +2069,10 @@ mod tests {
             )
         };
 
-        let owner_head = build_shared_memory_event(&owner, &make_mixed_body(), 150).unwrap();
+        let head_ts = now_secs();
+        let owner_head = build_shared_memory_event(&owner, &make_mixed_body(), head_ts).unwrap();
         let foreign_head =
-            build_shared_memory_event(&foreign_agent, &make_mixed_body(), 160).unwrap();
+            build_shared_memory_event(&foreign_agent, &make_mixed_body(), head_ts).unwrap();
 
         let published = Arc::new(Mutex::new(Vec::<Event>::new()));
         let saw_priv_meta_lookup = Arc::new(Mutex::new(false));

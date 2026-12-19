@@ -18,14 +18,23 @@ pub(crate) async fn fetch_own_repo_announcement(
     client: &BuzzClient,
     repo_id: &str,
 ) -> Result<Option<Event>, CliError> {
+    let me = client.keys().public_key();
     let filter = serde_json::json!({
         "kinds": [KIND_GIT_REPO_ANNOUNCEMENT],
-        "authors": [client.keys().public_key().to_hex()],
+        "authors": [me.to_hex()],
         "#d": [repo_id],
         "limit": 1,
     });
     let raw = client.query(&filter).await?;
     let mut events = parse_events(&raw)?;
+    for event in &events {
+        BuzzClient::verify_fetched_event(
+            event,
+            &me,
+            nostr::Kind::Custom(KIND_GIT_REPO_ANNOUNCEMENT as u16),
+            Some(repo_id),
+        )?;
+    }
     events.sort_by_key(|event| std::cmp::Reverse(event.created_at));
     Ok(events.into_iter().next())
 }

@@ -2004,15 +2004,121 @@ where
     Ok(())
 }
 
-/// Relay-side target-channel and cited-source ACL validation for NIP-SM `kind:30182`.
+/// Pure write-authorization gate for NIP-SM `kind:30182` documents:
+/// - Workspace `skill/*` requires community `admin` or `owner` (unless on a
+///   stewardless open relay).
+/// - Workspace `profile/<pubkey>` and `person-skill/<pubkey>/*` require
+///   `author == target` or community `admin`/`owner`.
+/// - Channel `profile/<pubkey>` and `person-skill/<pubkey>/*` require
+///   `author == target`, channel `admin`/`owner`, or community `admin`/`owner`.
+fn check_shared_memory_write_authz(
+    author_hex: &str,
+    scope: buzz_core::shared_memory::MemoryScope,
+    slug: &buzz_core::shared_memory::SharedMemorySlug,
+    community_role: &str,
+    channel_role: Option<&str>,
+    require_relay_membership: bool,
+    community_has_steward: bool,
+) -> Result<(), &'static str> {
+    use buzz_core::shared_memory::MemoryScope;
+
+    let is_community_privileged = matches!(community_role, "admin" | "owner");
+    let is_channel_privileged = matches!(channel_role, Some("admin" | "owner"));
+
+    if let Some(target_hex) = slug.target_pubkey() {
+        if author_hex == target_hex || is_community_privileged {
+            return Ok(());
+        }
+        return match scope {
+            MemoryScope::Workspace => Err(
+                "restricted: only the subject or a community admin/owner may write workspace person memory",
+            ),
+            MemoryScope::Channel { .. } if is_channel_privileged => Ok(()),
+            MemoryScope::Channel { .. } => Err(
+                "restricted: only the subject or a channel/community admin/owner may write channel person memory",
+            ),
+        };
+    }
+
+    if matches!(scope, MemoryScope::Workspace)
+        && !is_community_privileged
+        && (require_relay_membership || community_has_steward)
+    {
+        return Err(
+            "restricted: only a community admin or owner may write workspace shared skills",
+        );
+    }
+
+    Ok(())
+}
+
+/// Relay-side target-channel, writer-ACL, and cited-source validation for NIP-SM `kind:30182`.
 async fn validate_shared_memory_sources(
     tenant: &TenantContext,
     state: &AppState,
+    event: &Event,
     parsed: &buzz_core::shared_memory::ParsedSharedMemory,
     channel_row: Option<&buzz_db::channel::ChannelRecord>,
 ) -> Result<(), IngestError> {
     use buzz_core::shared_memory::MemoryScope;
     use std::collections::{HashMap, HashSet};
+
+    let author_hex = event.pubkey.to_hex();
+    let author_bytes = event.pubkey.to_bytes().to_vec();
+    let community_member = state
+        .db
+        .get_relay_member(tenant.community(), &author_hex)
+        .await
+        .map_err(|e| {
+            IngestError::Internal(format!(
+                "error: database error checking shared-memory community role: {}",
+                e.kind()
+            ))
+        })?;
+    let community_role = community_member
+        .as_ref()
+        .map(|m| m.role.as_str())
+        .unwrap_or("");
+    let community_has_steward = if state.config.require_relay_membership
+        || matches!(community_role, "admin" | "owner")
+        || !matches!(parsed.body.scope, MemoryScope::Workspace)
+    {
+        true
+    } else {
+        state
+            .db
+            .has_admin_or_owner(tenant.community())
+            .await
+            .map_err(|e| {
+                IngestError::Internal(format!(
+                    "error: database error checking community steward: {}",
+                    e.kind()
+                ))
+            })?
+    };
+    let channel_role = match (parsed.body.scope, parsed.slug.target_pubkey()) {
+        (MemoryScope::Channel { channel_id }, Some(target)) if target != author_hex => state
+            .db
+            .get_member_role(tenant.community(), channel_id, &author_bytes)
+            .await
+            .map_err(|e| {
+                IngestError::Internal(format!(
+                    "error: database error checking shared-memory channel role: {}",
+                    e.kind()
+                ))
+            })?,
+        _ => None,
+    };
+    check_shared_memory_write_authz(
+        &author_hex,
+        parsed.body.scope,
+        &parsed.slug,
+        community_role,
+        channel_role.as_deref(),
+        state.config.require_relay_membership,
+        community_has_steward,
+    )
+    .map_err(|msg| IngestError::AuthFailed(msg.to_string()))?;
 
     let mut channel_meta: HashMap<Uuid, Option<SharedMemoryChannelInfo>> = HashMap::new();
 
@@ -3876,7 +3982,7 @@ async fn ingest_event_inner_operation(
     }
 
     if let Some(ref parsed) = parsed_shared_memory {
-        validate_shared_memory_sources(tenant, state, parsed, channel_row.as_ref()).await?;
+        validate_shared_memory_sources(tenant, state, &event, parsed, channel_row.as_ref()).await?;
     }
 
     if kind_u32 == KIND_AGENT_TURN_METRIC {
@@ -6283,6 +6389,78 @@ mod postgres_tests {
             &[&["d", &prof_d], &["scope", "workspace"]],
         );
         assert!(validate_shared_memory_envelope(&prof_no_p).is_err());
+    }
+
+    #[test]
+    fn shared_memory_write_authz_enforces_workspace_and_subject_ownership() {
+        use buzz_core::shared_memory::{MemoryScope, SharedMemorySlug};
+
+        let alice = "a".repeat(64);
+        let bob = "b".repeat(64);
+        let ch = Uuid::new_v4();
+        let ws_skill = SharedMemorySlug::parse("skill/deploy").unwrap();
+        let bob_profile = SharedMemorySlug::parse(&format!("profile/{bob}")).unwrap();
+
+        assert!(check_shared_memory_write_authz(
+            &alice,
+            MemoryScope::Workspace,
+            &ws_skill,
+            "member",
+            None,
+            true,
+            true,
+        )
+        .is_err());
+        assert!(check_shared_memory_write_authz(
+            &alice,
+            MemoryScope::Workspace,
+            &ws_skill,
+            "admin",
+            None,
+            true,
+            true,
+        )
+        .is_ok());
+        assert!(check_shared_memory_write_authz(
+            &alice,
+            MemoryScope::Workspace,
+            &bob_profile,
+            "member",
+            None,
+            true,
+            true,
+        )
+        .is_err());
+        assert!(check_shared_memory_write_authz(
+            &alice,
+            MemoryScope::Channel { channel_id: ch },
+            &bob_profile,
+            "member",
+            Some("member"),
+            true,
+            true,
+        )
+        .is_err());
+        assert!(check_shared_memory_write_authz(
+            &bob,
+            MemoryScope::Workspace,
+            &bob_profile,
+            "member",
+            None,
+            true,
+            true,
+        )
+        .is_ok());
+        assert!(check_shared_memory_write_authz(
+            &alice,
+            MemoryScope::Channel { channel_id: ch },
+            &bob_profile,
+            "member",
+            Some("admin"),
+            true,
+            true,
+        )
+        .is_ok());
     }
 
     #[test]

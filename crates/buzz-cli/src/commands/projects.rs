@@ -261,6 +261,8 @@ async fn fetch_project(
         }
         None => client.keys().public_key().to_hex(),
     };
+    let expected_pk = PublicKey::from_hex(&pubkey)
+        .map_err(|e| CliError::Usage(format!("invalid owner pubkey: {e}")))?;
     let filter = serde_json::json!({
         "kinds": [KIND_PROJECT],
         "authors": [pubkey],
@@ -269,6 +271,14 @@ async fn fetch_project(
     });
     let raw = client.query(&filter).await?;
     let mut events = parse_events(&raw)?;
+    for event in &events {
+        BuzzClient::verify_fetched_event(
+            event,
+            &expected_pk,
+            nostr::Kind::Custom(KIND_PROJECT as u16),
+            Some(slug),
+        )?;
+    }
     events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
     Ok(events.into_iter().next())
 }
