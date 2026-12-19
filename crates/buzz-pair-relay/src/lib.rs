@@ -25,7 +25,7 @@
 //! - **Freshness** — `created_at` must be within ±120 s of relay wall-clock.
 //! - **Deduplication** — duplicate event IDs are rejected; dedup entries expire after 300 s.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -106,7 +106,7 @@ struct Sub {
 }
 
 type DedupState = (
-    HashSet<[u8; 32]>,
+    HashMap<[u8; 32], tokio::time::Instant>,
     VecDeque<([u8; 32], tokio::time::Instant)>,
 );
 
@@ -134,7 +134,7 @@ impl Relay {
             subs: Mutex::new(Vec::new()),
             conn_count: AtomicU32::new(0),
             next_conn_id: AtomicU64::new(0),
-            seen_ids: Mutex::new((HashSet::new(), VecDeque::new())),
+            seen_ids: Mutex::new((HashMap::new(), VecDeque::new())),
             delivered: Mutex::new(HashMap::new()),
         }
     }
@@ -146,39 +146,39 @@ impl Relay {
     /// (reserved — caller MUST call `unreserve_id` if delivery fails).
     fn reserve_id(&self, id: &[u8; 32]) -> Result<bool, ()> {
         let mut guard = self.seen_ids.lock();
-        let (set, queue) = &mut *guard;
-        while let Some((oldest_id, ts)) = queue.front() {
+        let (map, queue) = &mut *guard;
+        while let Some((oldest_id, ts)) = queue.front().copied() {
             if ts.elapsed() >= ENTRY_TTL {
-                let oldest = *oldest_id;
                 queue.pop_front();
-                set.remove(&oldest);
+                if map.get(&oldest_id) == Some(&ts) {
+                    map.remove(&oldest_id);
+                }
             } else {
                 break;
             }
         }
-        if set.contains(id) {
+        if map.contains_key(id) {
             return Ok(true); // duplicate
         }
         while queue.len() >= DEDUP_CAP {
-            if let Some((oldest_id, _)) = queue.pop_front() {
-                set.remove(&oldest_id);
+            if let Some((oldest_id, ts)) = queue.pop_front() {
+                if map.get(&oldest_id) == Some(&ts) {
+                    map.remove(&oldest_id);
+                }
             }
         }
         // Optimistically reserve the slot.
-        set.insert(*id);
-        queue.push_back((*id, tokio::time::Instant::now()));
+        let now = tokio::time::Instant::now();
+        map.insert(*id, now);
+        queue.push_back((*id, now));
         Ok(false)
     }
 
-    /// Remove a previously reserved ID (called when delivery fails).
+    /// Remove a previously reserved ID in O(1) (called when delivery fails).
+    /// Any remaining timestamped entry in `queue` is lazily ignored on eviction.
     fn unreserve_id(&self, id: &[u8; 32]) {
         let mut guard = self.seen_ids.lock();
-        let (set, queue) = &mut *guard;
-        if set.remove(id) {
-            if let Some(pos) = queue.iter().position(|(eid, _)| eid == id) {
-                queue.remove(pos);
-            }
-        }
+        guard.0.remove(id);
     }
 
     /// Atomically check for exactly one subscriber and deliver.

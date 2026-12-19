@@ -1158,7 +1158,9 @@ async fn handle_ephemeral_event(
         // publish/fan-out path below so other relay nodes receive the live delta.
     }
 
-    if let Some(ch_id) = super::ingest::extract_channel_id(&event) {
+    let ch_id = super::ingest::extract_channel_id_strict(&event)
+        .map_err(|msg| IngestError::Rejected(msg.into()))?;
+    if let Some(ch_id) = ch_id {
         publish_channel_ephemeral(&state, &conn.tenant, event, ch_id, &pubkey_bytes).await?;
     } else {
         // Channel-less ephemeral events (e.g., NIP-AB pairing kind:24134).
