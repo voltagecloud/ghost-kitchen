@@ -12,6 +12,7 @@ pub(crate) mod github_snapshot;
 pub(crate) mod grant_v2;
 pub mod issues;
 pub mod mem;
+pub mod mem_proactivity;
 pub mod mem_shared;
 pub mod mem_shared_learner;
 pub mod messages;

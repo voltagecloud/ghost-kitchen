@@ -156,7 +156,7 @@ impl LearnerWorkflowSpec {
 }
 
 /// Validate a 5-, 6-, or 7-field UTC cron expression including field syntax and numeric ranges.
-fn validate_cron_expression(raw: &str) -> Result<(), LearnerError> {
+pub(crate) fn validate_cron_expression(raw: &str) -> Result<(), LearnerError> {
     let cron = raw.trim();
     if cron.is_empty()
         || cron.contains("{{")

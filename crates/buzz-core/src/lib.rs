@@ -11,6 +11,8 @@ pub mod agent_turn_metric;
 pub mod channel;
 /// Private event-based dispatch permissions.
 pub mod dispatch;
+/// Personal NIP-AE memory dreaming scheduled workflow YAML builder.
+pub mod dream_workflow;
 /// NIP-AE Agent Engrams — slug grammar, conversation key, d-tag derivation,
 /// body parse/serialize, envelope build/validate, head selection.
 pub mod engram;
@@ -36,10 +38,14 @@ pub mod nip10;
 pub mod observer;
 /// NIP-AB device pairing — crypto primitives, message types, and errors.
 pub mod pairing;
+/// Scheduled workflow YAML builder binding NIP-SM playbooks to per-user prefs.
+pub mod playbook_workflow;
 /// Presence status types shared across crates.
 pub mod presence;
 /// NIP-PMA owner-encrypted private managed-agent wire codec.
 pub mod private_managed_agent;
+/// Fail-closed proactivity policy and offer ledger (`mem/proactivity`).
+pub mod proactivity;
 /// Canonical relay runtime identities.
 pub mod relay;
 /// NIP-SM Shared Agent Memory — slug grammar, ACL scope validation, explicitness

@@ -91,6 +91,7 @@ voltage/
 !voltage/images/paseo-daemon/approve-codex-mcp.mjs
 !voltage/images/paseo-daemon/seccomp.mjs
 !voltage/images/paseo-daemon/tools.mjs
+!voltage/images/paseo-daemon/memory-tools.mjs
 !voltage/images/paseo-daemon/swarm-tools.mjs
 !voltage/images/paseo-daemon/via.sh
 !voltage/images/paseo-daemon/assistant.md

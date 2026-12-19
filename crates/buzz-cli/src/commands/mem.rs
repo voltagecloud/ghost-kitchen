@@ -19,18 +19,25 @@ use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
+use buzz_core::dream_workflow::{build_personal_dream_workflow_yaml, PersonalDreamWorkflowSpec};
 use buzz_core::engram::{
-    self, conversation_key, d_tag, normalize_slug, select_head, validate_and_decrypt, Body, Listing,
+    self, conversation_key, d_tag, normalize_slug, select_head, validate_and_decrypt, Body,
+    EngramError, Listing,
 };
 use buzz_core::kind::KIND_AGENT_ENGRAM;
 use nostr::PublicKey;
+use uuid::Uuid;
 
 use crate::client::BuzzClient;
+use crate::commands::workflows::install_or_update_workflow;
 use crate::error::CliError;
 
 /// Resolve the agent's owner pubkey: explicit `--owner` flag wins, otherwise
 /// fall back to the NIP-OA `auth_tag` (which carries owner pubkey in slot 1).
-fn resolve_owner(client: &BuzzClient, owner_flag: Option<&str>) -> Result<PublicKey, CliError> {
+pub(crate) fn resolve_owner(
+    client: &BuzzClient,
+    owner_flag: Option<&str>,
+) -> Result<PublicKey, CliError> {
     if let Some(s) = owner_flag {
         return PublicKey::from_hex(s)
             .map_err(|e| CliError::Usage(format!("--owner must be a 64-hex pubkey: {e}")));
@@ -78,7 +85,7 @@ fn resolve_reader(
     Ok((agent, owner, owner))
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -90,8 +97,19 @@ fn now_secs() -> u64 {
 /// `message` field starts with `"duplicate:"` when the write was rejected
 /// as already-superseded by a later head (NIP-33 LWW). In that case we
 /// surface a `Conflict` so callers don't lie about success.
-async fn submit_engram(client: &BuzzClient, event: nostr::Event) -> Result<(), CliError> {
-    let raw = client.submit_event(event).await?;
+pub(crate) async fn submit_engram(
+    client: &BuzzClient,
+    event: nostr::Event,
+) -> Result<(), CliError> {
+    let raw = match client.submit_event(event).await {
+        Ok(raw) => raw,
+        Err(CliError::Relay { status: 409, body }) => {
+            return Err(CliError::Conflict(format!(
+                "relay reported engram revision conflict: {body}"
+            )));
+        }
+        Err(other) => return Err(other),
+    };
     let parsed: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| CliError::Other(format!("relay response is not JSON: {e} ({raw})")))?;
     let accepted = parsed
@@ -100,6 +118,9 @@ async fn submit_engram(client: &BuzzClient, event: nostr::Event) -> Result<(), C
         .unwrap_or(false);
     let message = parsed.get("message").and_then(|v| v.as_str()).unwrap_or("");
     if !accepted {
+        if message.starts_with("conflict:") {
+            return Err(CliError::Conflict(message.to_string()));
+        }
         return Err(CliError::Other(format!("relay rejected event: {message}")));
     }
     if message.starts_with("duplicate:") || message == "duplicate" {
@@ -133,7 +154,7 @@ fn parse_events(json: &str) -> Result<Vec<nostr::Event>, CliError> {
 }
 
 /// Fetch the head event for `slug`, returning `(Option<Event>, Option<Body>)`.
-async fn fetch_head(
+pub(crate) async fn fetch_head(
     client: &BuzzClient,
     agent: &PublicKey,
     owner: &PublicKey,
@@ -152,6 +173,7 @@ async fn fetch_head(
         "authors": [agent.to_hex()],
         "#d": [d],
         "#p": [owner.to_hex()],
+        "consistency": "strong",
         "limit": 16,
     });
     let raw = client.query(&filter).await?;
@@ -689,8 +711,14 @@ pub async fn cmd_patch(
     let created_at = engram::monotonic_created_at(now_secs(), prior_created_at);
 
     let agent = client.keys();
-    let event = engram::build_event(agent, &owner, &body, created_at)
-        .map_err(|e| CliError::Other(format!("build event failed: {e}")))?;
+    let event = engram::build_event_with_expected_revision(
+        agent,
+        &owner,
+        &body,
+        created_at,
+        Some(Some(&head.id)),
+    )
+    .map_err(|e| CliError::Other(format!("build event failed: {e}")))?;
     let id = event.id.to_hex();
     submit_engram(client, event).await?;
     eprintln!("wrote {slug} (event {id}, created_at {created_at}, sha256 {new_hash})");
@@ -734,6 +762,171 @@ pub async fn cmd_rm(
     Ok(())
 }
 
+/// Read an inline value or `-` from stdin with NIP-44 size bound and empty-stdin guardrail.
+fn read_value_or_stdin(raw_value: &str, allow_empty: bool) -> Result<String, CliError> {
+    if raw_value != "-" {
+        return Ok(raw_value.to_string());
+    }
+    let limit = engram::NIP44_PLAINTEXT_MAX + 1;
+    let mut buf = String::new();
+    std::io::stdin()
+        .take(limit as u64)
+        .read_to_string(&mut buf)
+        .map_err(|e| CliError::Other(format!("stdin read failed: {e}")))?;
+    if buf.len() > engram::NIP44_PLAINTEXT_MAX {
+        return Err(CliError::Usage(format!(
+            "stdin value exceeds {}-byte NIP-44 plaintext limit",
+            engram::NIP44_PLAINTEXT_MAX
+        )));
+    }
+    if buf.is_empty() && !allow_empty {
+        return Err(CliError::Usage(
+            "refusing to write empty value from stdin (an upstream pipeline step likely \
+             failed). Pass --allow-empty to confirm."
+                .into(),
+        ));
+    }
+    Ok(buf)
+}
+
+fn combine_append_value(existing: &str, addition: &str, separator: &str) -> String {
+    if existing.is_empty() {
+        addition.to_string()
+    } else if addition.is_empty() {
+        existing.to_string()
+    } else {
+        format!("{existing}{separator}{addition}")
+    }
+}
+
+/// `buzz mem append <slug> <value|->` — append content to an existing memory slug with
+/// bounded CAS retry on `CliError::Conflict`.
+///
+/// Rejects `core` as an append target so identity edits always go through CAS `patch`.
+pub async fn cmd_append(
+    client: &BuzzClient,
+    raw_slug: &str,
+    raw_value: &str,
+    owner_flag: Option<&str>,
+    separator: &str,
+    allow_empty: bool,
+    max_retries: usize,
+) -> Result<(), CliError> {
+    let slug =
+        normalize_slug(raw_slug).map_err(|e| CliError::Usage(format!("invalid slug: {e}")))?;
+    if slug == engram::CORE_SLUG {
+        return Err(CliError::Usage(
+            "cannot append to `core`; use `buzz mem patch core --base-hash <hex>` instead".into(),
+        ));
+    }
+    if slug == buzz_core::proactivity::PROACTIVITY_SLUG {
+        return Err(CliError::Usage(
+            "cannot append to `mem/proactivity`; use `buzz mem proactivity` subcommands instead"
+                .into(),
+        ));
+    }
+    let addition = read_value_or_stdin(raw_value, allow_empty)?;
+    let owner = resolve_owner(client, owner_flag)?;
+    let agent_pubkey = client.keys().public_key();
+    let retries = max_retries.clamp(1, 5);
+
+    for attempt in 0..=retries {
+        let (head, body) = fetch_head(client, &agent_pubkey, &owner, &slug).await?;
+        let existing = match body {
+            None | Some(Body::Memory { value: None, .. }) => String::new(),
+            Some(Body::Memory { value: Some(v), .. }) => v,
+            Some(Body::Core { .. }) => {
+                return Err(CliError::Usage(
+                    "cannot append to `core`; use `buzz mem patch core --base-hash <hex>` instead"
+                        .into(),
+                ));
+            }
+        };
+
+        let combined = combine_append_value(&existing, &addition, separator);
+        if combined.len() > engram::NIP44_PLAINTEXT_MAX {
+            return Err(CliError::Usage(format!(
+                "appended value would exceed {}-byte NIP-44 plaintext limit (got {} bytes)",
+                engram::NIP44_PLAINTEXT_MAX,
+                combined.len()
+            )));
+        }
+
+        let new_hash = sha256_hex(&combined);
+        let body = Body::Memory {
+            slug: slug.clone(),
+            value: Some(combined),
+        };
+        let prior_created_at = head.as_ref().map(|e| e.created_at.as_secs());
+        let expected_head = head.as_ref().map(|e| &e.id);
+        let created_at = engram::monotonic_created_at(now_secs(), prior_created_at);
+
+        let event = engram::build_event_with_expected_revision(
+            client.keys(),
+            &owner,
+            &body,
+            created_at,
+            Some(expected_head),
+        )
+        .map_err(|e| match e {
+            EngramError::BodyTooLarge(n) => CliError::Usage(format!(
+                "serialized engram body exceeds {}-byte NIP-44 plaintext limit ({n} bytes)",
+                engram::NIP44_PLAINTEXT_MAX
+            )),
+            other => CliError::Other(format!("build event failed: {other}")),
+        })?;
+        let id = event.id.to_hex();
+
+        match submit_engram(client, event).await {
+            Ok(()) => {
+                eprintln!(
+                    "appended to {slug} (event {id}, created_at {created_at}, sha256 {new_hash})"
+                );
+                return Ok(());
+            }
+            Err(CliError::Conflict(_)) if attempt < retries => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(CliError::Conflict(format!(
+        "failed to append to `{slug}` after {retries} conflict retries"
+    )))
+}
+
+/// `buzz mem dream-workflow` — render or idempotently install a personal memory dreaming workflow.
+pub async fn cmd_dream_workflow(
+    client: &BuzzClient,
+    agent: &str,
+    cron: Option<&str>,
+    buffer_slug: Option<&str>,
+    channel: Option<Uuid>,
+    install: bool,
+) -> Result<(), CliError> {
+    let mut spec = PersonalDreamWorkflowSpec::with_defaults(agent);
+    if let Some(expr) = cron {
+        spec.cron = expr.to_string();
+    }
+    if let Some(slug) = buffer_slug {
+        spec.buffer_slug = slug.to_string();
+    }
+
+    let yaml =
+        build_personal_dream_workflow_yaml(&spec).map_err(|e| CliError::Usage(e.to_string()))?;
+    if !install {
+        print!("{yaml}");
+        return Ok(());
+    }
+
+    let target_channel = channel
+        .ok_or_else(|| CliError::Usage("--channel <uuid> is required with --install".into()))?;
+    let expected_name = spec
+        .workflow_name()
+        .map_err(|e| CliError::Usage(e.to_string()))?;
+    install_or_update_workflow(client, target_channel, &expected_name, &yaml).await?;
+    Ok(())
+}
+
 pub async fn dispatch(cmd: crate::MemCmd, client: &BuzzClient) -> Result<(), CliError> {
     use crate::MemCmd;
     match cmd {
@@ -752,6 +945,25 @@ pub async fn dispatch(cmd: crate::MemCmd, client: &BuzzClient) -> Result<(), Cli
             owner,
             allow_empty,
         } => cmd_set(client, &slug, &value, owner.as_deref(), allow_empty).await,
+        MemCmd::Append {
+            slug,
+            value,
+            owner,
+            separator,
+            allow_empty,
+            max_retries,
+        } => {
+            cmd_append(
+                client,
+                &slug,
+                &value,
+                owner.as_deref(),
+                &separator,
+                allow_empty,
+                max_retries,
+            )
+            .await
+        }
         MemCmd::Patch {
             slug,
             patch_file,
@@ -774,6 +986,24 @@ pub async fn dispatch(cmd: crate::MemCmd, client: &BuzzClient) -> Result<(), Cli
             .await
         }
         MemCmd::Rm { slug, owner } => cmd_rm(client, &slug, owner.as_deref()).await,
+        MemCmd::DreamWorkflow {
+            agent,
+            cron,
+            buffer_slug,
+            channel,
+            install,
+        } => {
+            cmd_dream_workflow(
+                client,
+                &agent,
+                cron.as_deref(),
+                buffer_slug.as_deref(),
+                channel,
+                install,
+            )
+            .await
+        }
+        MemCmd::Proactivity(sub) => crate::commands::mem_proactivity::dispatch(sub, client).await,
         MemCmd::Shared(sub) => crate::commands::mem_shared::dispatch(sub, client).await,
     }
 }
@@ -1042,5 +1272,378 @@ mod tests {
         let multi = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n\
                      --- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n";
         assert_eq!(multi.lines().filter(|l| l.starts_with("--- ")).count(), 2);
+    }
+
+    #[test]
+    fn dream_workflow_yaml_passes_buzz_workflow_schema_and_literal_invariants() {
+        use buzz_workflow::schema::parse_yaml;
+        use buzz_workflow::{ActionDef, TriggerDef};
+
+        let spec = PersonalDreamWorkflowSpec::with_defaults("Assistant");
+        let yaml = build_personal_dream_workflow_yaml(&spec).expect("render dream yaml");
+        let (def, _) = parse_yaml(&yaml).expect("buzz-workflow must parse dream yaml");
+        assert!(def.enabled);
+        assert!(matches!(def.trigger, TriggerDef::Schedule { .. }));
+        assert_eq!(def.steps.len(), 1);
+        let step = &def.steps[0];
+        let ActionDef::SendMessage {
+            ref text,
+            reply_in_thread,
+            ..
+        } = step.action
+        else {
+            panic!("expected send_message step");
+        };
+        assert!(!reply_in_thread);
+        assert!(text.starts_with("@Assistant "));
+        assert!(
+            !text.contains("{{") && !text.contains("}}"),
+            "personal dream workflow must remain pure literal for scheduled_literal provenance"
+        );
+    }
+
+    #[test]
+    fn cli_parses_mem_append_dream_proactivity_and_workflows_playbook() {
+        use clap::Parser;
+        let ch = Uuid::new_v4().to_string();
+
+        // mem append
+        let cli = crate::Cli::try_parse_from([
+            "buzz",
+            "mem",
+            "append",
+            "mem/buffer",
+            "entry 1",
+            "--separator",
+            "\n---\n",
+            "--max-retries",
+            "4",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            crate::Cmd::Mem(crate::MemCmd::Append {
+                ref slug,
+                ref value,
+                ref separator,
+                max_retries: 4,
+                ..
+            }) if slug == "mem/buffer" && value == "entry 1" && separator == "\n---\n"
+        ));
+
+        // mem dream-workflow
+        let cli = crate::Cli::try_parse_from([
+            "buzz",
+            "mem",
+            "dream-workflow",
+            "--agent",
+            "Assistant",
+            "--cron",
+            "15 5 * * *",
+            "--buffer-slug",
+            "mem/inbox",
+            "--channel",
+            &ch,
+            "--install",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            crate::Cmd::Mem(crate::MemCmd::DreamWorkflow {
+                ref agent,
+                install: true,
+                ..
+            }) if agent == "Assistant"
+        ));
+
+        // mem proactivity check
+        let cli = crate::Cli::try_parse_from([
+            "buzz",
+            "mem",
+            "proactivity",
+            "check",
+            "--topic",
+            "weekly-sync",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            crate::Cmd::Mem(crate::MemCmd::Proactivity(
+                crate::commands::mem_proactivity::ProactivityCmd::Check {
+                    ref topic,
+                    json: true,
+                    ..
+                }
+            )) if topic == "weekly-sync"
+        ));
+
+        // workflows playbook
+        let cli = crate::Cli::try_parse_from([
+            "buzz",
+            "workflows",
+            "playbook",
+            "--skill",
+            "skill/morning-brief",
+            "--workspace",
+            "--agent",
+            "Assistant",
+            "--cron",
+            "0 14 * * 1-5",
+            "--workflow-channel",
+            &ch,
+            "--install",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            crate::Cmd::Workflows(crate::WorkflowsCmd::Playbook {
+                ref skill,
+                workspace: true,
+                install: true,
+                ..
+            }) if skill == "skill/morning-brief"
+        ));
+    }
+
+    #[tokio::test]
+    async fn mem_append_handles_create_append_core_rejection_size_and_conflict_retries() {
+        use axum::{routing::post, Json, Router};
+        use nostr::{Event, Keys};
+        use std::sync::{Arc, Mutex};
+
+        struct RelayState {
+            events: Vec<Event>,
+            conflicts_remaining: usize,
+        }
+
+        let state = Arc::new(Mutex::new(RelayState {
+            events: Vec::new(),
+            conflicts_remaining: 0,
+        }));
+
+        let app = Router::new()
+            .route(
+                "/query",
+                post({
+                    let state = Arc::clone(&state);
+                    move |Json(_filter): Json<serde_json::Value>| {
+                        let state = Arc::clone(&state);
+                        async move { Json(serde_json::json!(state.lock().unwrap().events)) }
+                    }
+                }),
+            )
+            .route(
+                "/events",
+                post({
+                    let state = Arc::clone(&state);
+                    move |Json(ev): Json<Event>| {
+                        let state = Arc::clone(&state);
+                        async move {
+                            let mut guard = state.lock().unwrap();
+                            if guard.conflicts_remaining > 0 {
+                                guard.conflicts_remaining -= 1;
+                                return Json(serde_json::json!({
+                                    "accepted": true,
+                                    "message": "duplicate: superseded"
+                                }));
+                            }
+                            guard.events.push(ev);
+                            Json(serde_json::json!({"accepted": true, "message": ""}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let agent = Keys::generate();
+        let owner = Keys::generate();
+        let owner_hex = owner.public_key().to_hex();
+        let client = BuzzClient::new(format!("http://{addr}"), agent.clone(), None, None).unwrap();
+
+        // 1. Rejects `core`
+        let err = cmd_append(&client, "core", "hi", Some(&owner_hex), "\n", false, 3)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliError::Usage(_)));
+
+        // 2. First append creates fresh value without leading separator
+        cmd_append(
+            &client,
+            "mem/buffer",
+            "line 1",
+            Some(&owner_hex),
+            "\n",
+            false,
+            3,
+        )
+        .await
+        .unwrap();
+
+        // 3. Second append joins with separator and succeeds after 2 CAS conflicts
+        state.lock().unwrap().conflicts_remaining = 2;
+        cmd_append(
+            &client,
+            "mem/buffer",
+            "line 2",
+            Some(&owner_hex),
+            "\n",
+            false,
+            3,
+        )
+        .await
+        .unwrap();
+
+        let (_, body) = fetch_head(
+            &client,
+            &agent.public_key(),
+            &owner.public_key(),
+            "mem/buffer",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            body,
+            Some(Body::Memory {
+                slug: "mem/buffer".into(),
+                value: Some("line 1\nline 2".into()),
+            })
+        );
+
+        // 4. Exhausting max_retries returns CliError::Conflict
+        state.lock().unwrap().conflicts_remaining = 5;
+        let err = cmd_append(
+            &client,
+            "mem/buffer",
+            "line 3",
+            Some(&owner_hex),
+            "\n",
+            false,
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CliError::Conflict(_)));
+
+        // 5. Oversized append fails with Usage
+        let huge = "x".repeat(engram::NIP44_PLAINTEXT_MAX);
+        let err = cmd_append(
+            &client,
+            "mem/buffer",
+            &huge,
+            Some(&owner_hex),
+            "\n",
+            false,
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CliError::Usage(_)));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dream_workflow_install_creates_then_idempotently_updates() {
+        use axum::{routing::post, Json, Router};
+        use nostr::{Event, Keys};
+        use std::sync::{Arc, Mutex};
+
+        let keys = Keys::generate();
+        let ch = Uuid::new_v4();
+        let stored: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let app = Router::new()
+            .route(
+                "/query",
+                post({
+                    let stored = Arc::clone(&stored);
+                    move |Json(_filter): Json<serde_json::Value>| {
+                        let stored = Arc::clone(&stored);
+                        async move { Json(serde_json::json!(*stored.lock().unwrap())) }
+                    }
+                }),
+            )
+            .route(
+                "/events",
+                post({
+                    let stored = Arc::clone(&stored);
+                    move |Json(ev): Json<Event>| {
+                        let stored = Arc::clone(&stored);
+                        async move {
+                            stored.lock().unwrap().push(ev);
+                            Json(serde_json::json!({"accepted": true, "message": ""}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = BuzzClient::new(format!("http://{addr}"), keys, None, None).unwrap();
+
+        // --install without --channel fails closed
+        let err = cmd_dream_workflow(&client, "Assistant", None, None, None, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliError::Usage(_)));
+
+        // First install creates workflow
+        cmd_dream_workflow(&client, "Assistant", None, None, Some(ch), true)
+            .await
+            .unwrap();
+        assert_eq!(stored.lock().unwrap().len(), 1);
+        let first_d = stored.lock().unwrap()[0]
+            .tags
+            .iter()
+            .find_map(|t| {
+                (t.as_slice().first().map(String::as_str) == Some("d"))
+                    .then(|| t.as_slice()[1].clone())
+            })
+            .unwrap();
+        let first_id = stored.lock().unwrap()[0].id.to_hex();
+
+        // Second install updates existing workflow ID with expected-revision
+        cmd_dream_workflow(
+            &client,
+            "Assistant",
+            Some("0 5 * * *"),
+            None,
+            Some(ch),
+            true,
+        )
+        .await
+        .unwrap();
+        let events = stored.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        let second_d = events[1]
+            .tags
+            .iter()
+            .find_map(|t| {
+                (t.as_slice().first().map(String::as_str) == Some("d"))
+                    .then(|| t.as_slice()[1].clone())
+            })
+            .unwrap();
+        let second_rev = events[1]
+            .tags
+            .iter()
+            .find_map(|t| {
+                (t.as_slice().first().map(String::as_str) == Some("expected-revision"))
+                    .then(|| t.as_slice()[1].clone())
+            })
+            .unwrap();
+        assert_eq!(second_d, first_d);
+        assert_eq!(second_rev, first_id);
+
+        server.abort();
     }
 }
