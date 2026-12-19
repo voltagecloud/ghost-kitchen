@@ -1127,6 +1127,8 @@ pub struct Manager {
     delegations: Box<dyn crate::gateway_delegation::Delegations>,
     /// Wakeup handle for the routing-layer swarm scheduler.
     swarm: crate::swarm::Coordinator,
+    /// Where usage reports come from, when installed (`usage::run`).
+    usage: Option<std::sync::Arc<dyn crate::usage::Source>>,
 }
 
 #[derive(Default)]
@@ -1209,6 +1211,23 @@ impl Manager {
             auth,
         });
         self
+    }
+
+    /// Refresh the availability cache from `source` (`usage::run`).
+    #[expect(
+        dead_code,
+        reason = "the per-account login runner source installs it in a follow-up"
+    )]
+    pub(crate) fn with_usage_source(
+        mut self,
+        source: std::sync::Arc<dyn crate::usage::Source>,
+    ) -> Self {
+        self.usage = Some(source);
+        self
+    }
+
+    pub(crate) fn usage_source(&self) -> Option<std::sync::Arc<dyn crate::usage::Source>> {
+        self.usage.clone()
     }
 
     #[cfg(test)]
@@ -1537,6 +1556,7 @@ impl Manager {
             gateways: crate::gateway_index::GatewayIndex::new(!enrollment_hosts_daemons),
             delegations: Box::new(crate::gateway_delegation::RelayDelegations),
             swarm: crate::swarm::Coordinator::default(),
+            usage: None,
         }
     }
 

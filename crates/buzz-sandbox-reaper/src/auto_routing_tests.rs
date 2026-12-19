@@ -527,6 +527,7 @@ async fn an_exhausted_automatic_list_refuses_with_the_reset() {
             limit: "usage_limit".into(),
             until: now + 3600,
         },
+        None,
         "pod-a",
         now,
     )

@@ -1061,6 +1061,7 @@ async fn mark(state: &sandbox_fake::Shared, account: &str) {
         owner().public_key(),
         account,
         mark,
+        None,
         &format!("pod-{account}"),
         now,
     )
@@ -1462,4 +1463,188 @@ fn held_key_ignores_token_shared_claude_pods_without_account_pvc() {
     }))
     .unwrap();
     assert_eq!(held_key(&signin_pod, None), Some(key));
+}
+
+/// Ready Gemini accounts `a` and `b`, listed in that order.
+async fn two_gemini_accounts() -> (sandbox_fake::Shared, Vec<Route>) {
+    let ready = |c| {
+        let mut entry = account(c, GEMINI, Status::Ready, None);
+        entry.gemini_login = Some(serde_json::from_value(json!(gemini_fixture_login())).unwrap());
+        entry
+    };
+    let routes = vec![route('a', GEMINI), route('b', GEMINI)];
+    (
+        routed(vec![ready('a'), ready('b')], routes.clone()).await,
+        routes,
+    )
+}
+
+/// A new thread each call.
+fn new_thread(n: u32) -> Event {
+    mention(vec![Tag::parse(["t", &format!("thread-{n}")]).unwrap()])
+}
+
+/// A source with a fixed answer per account; others are unanswered.
+struct Fixed(Vec<crate::usage::Report>);
+
+impl crate::usage::Source for Fixed {
+    fn report<'a>(
+        &'a self,
+        _owner: PublicKey,
+        target: &'a crate::usage::Target,
+    ) -> futures_util::future::BoxFuture<'a, Option<crate::usage::Report>> {
+        let found = self.0.iter().find(|r| r.account == target.account).cloned();
+        Box::pin(async move { found })
+    }
+}
+
+/// A source that never answers.
+struct Stalled;
+
+impl crate::usage::Source for Stalled {
+    fn report<'a>(
+        &'a self,
+        _owner: PublicKey,
+        _target: &'a crate::usage::Target,
+    ) -> futures_util::future::BoxFuture<'a, Option<crate::usage::Report>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+fn gemini_report(c: char, status: crate::usage::Reported) -> crate::usage::Report {
+    crate::usage::Report {
+        account: id(c),
+        provider: GEMINI.into(),
+        status,
+        resets_at: None,
+    }
+}
+
+async fn refresh_with(state: &sandbox_fake::Shared, source: &dyn crate::usage::Source) {
+    let client = sandbox_fake::client(state);
+    let store = Store::load(client.clone(), NS, owner().public_key())
+        .await
+        .unwrap();
+    crate::usage::refresh(
+        &client,
+        NS,
+        owner().public_key(),
+        source,
+        &crate::usage::targets(&store),
+        std::time::Duration::from_millis(200),
+    )
+    .await
+    .unwrap();
+}
+
+async fn cached(state: &sandbox_fake::Shared) -> crate::marks::Marks {
+    crate::marks::load(&sandbox_fake::client(state), NS, owner().public_key())
+        .await
+        .unwrap()
+}
+
+/// A report that shows an account out of credits skips it for every new
+/// thread, though no thread failed on it. Mutation: skip `marks.apply` for
+/// an exhausted report → the first thread pins `a`.
+#[tokio::test]
+async fn a_report_skips_an_exhausted_account_before_any_thread_fails() {
+    let (state, routes) = two_gemini_accounts().await;
+    let out = crate::usage::Reported::Exhausted {
+        limit: crate::marks::OUT_OF_CREDITS.into(),
+    };
+    let source = Fixed(vec![
+        gemini_report('a', out),
+        gemini_report('b', crate::usage::Reported::Available),
+    ]);
+    refresh_with(&state, &source).await;
+    let marks = cached(&state).await;
+    assert!(marks.handled.is_empty(), "no thread failed");
+    let now = Timestamp::now().as_secs();
+    assert_eq!(marks.status(&id('a'), now), crate::marks::Status::Exhausted);
+    assert_eq!(marks.status(&id('b'), now), crate::marks::Status::Available);
+    for n in 0..3 {
+        let picked = resolve_as(&state, routes.clone(), &new_thread(n), Requester::Owner).await;
+        assert_eq!(resolved(picked), id('b'));
+    }
+}
+
+/// A source that fails, answers late, or answers for another account leaves
+/// every account unknown and selectable. Mutation: map a missing report to
+/// `out_of_credits` → the thread pins `b`.
+#[tokio::test]
+async fn a_failed_report_is_unknown_and_keeps_the_account_selectable() {
+    let (state, routes) = two_gemini_accounts().await;
+    let mut stray = gemini_report(
+        'b',
+        crate::usage::Reported::Exhausted {
+            limit: "usage_limit".into(),
+        },
+    );
+    stray.provider = CLAUDE.into();
+    refresh_with(&state, &Fixed(vec![stray])).await;
+    refresh_with(&state, &Stalled).await;
+    let marks = cached(&state).await;
+    let now = Timestamp::now().as_secs();
+    assert_eq!(marks.status(&id('a'), now), crate::marks::Status::Unknown);
+    assert_eq!(marks.status(&id('b'), now), crate::marks::Status::Unknown);
+    assert!(marks.marks.is_empty());
+    let picked = resolve_as(&state, routes, &new_thread(0), Requester::Owner).await;
+    assert_eq!(resolved(picked), id('a'));
+}
+
+/// A failed thread's mark reaches the shared cache in the same write, and
+/// a later unknown report keeps it: every worker of the owner skips the
+/// account. Mutation: drop `observe` from `Marks::claim` → no cache entry.
+#[tokio::test]
+async fn a_failure_mark_updates_the_shared_cache() {
+    let (state, routes) = two_gemini_accounts().await;
+    mark(&state, &id('a')).await;
+    let marks = cached(&state).await;
+    let entry = &marks.availability[&id('a')];
+    assert_eq!(entry.status, crate::marks::Status::Exhausted);
+    assert_eq!(entry.limit.as_deref(), Some("usage_limit"));
+    refresh_with(&state, &Stalled).await;
+    let now = Timestamp::now().as_secs();
+    assert_eq!(
+        cached(&state).await.status(&id('a'), now),
+        crate::marks::Status::Exhausted
+    );
+    let picked = resolve_as(&state, routes, &new_thread(0), Requester::Owner).await;
+    assert_eq!(resolved(picked), id('b'));
+}
+
+/// Selection reads only the cache: a launch completes while a refresh still
+/// waits on a source. Mutation: make `resolve` await a report → this test
+/// times out.
+#[tokio::test]
+async fn selection_does_not_wait_for_a_slow_report() {
+    let (state, routes) = two_gemini_accounts().await;
+    let refreshing = {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let client = sandbox_fake::client(&state);
+            let targets = [crate::usage::Target {
+                account: id('a'),
+                provider: GEMINI.into(),
+            }];
+            crate::usage::refresh(
+                &client,
+                NS,
+                owner().public_key(),
+                &Stalled,
+                &targets,
+                std::time::Duration::from_secs(3600),
+            )
+            .await
+        })
+    };
+    let picked = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        resolve_as(&state, routes, &new_thread(0), Requester::Owner),
+    )
+    .await
+    .expect("selection never waits for a report");
+    assert_eq!(resolved(picked), id('a'));
+    assert!(!refreshing.is_finished());
+    refreshing.abort();
 }

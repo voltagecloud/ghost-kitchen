@@ -260,17 +260,22 @@ pub(crate) async fn continue_thread(
     let client = manager.cluster();
     let namespace = developer.namespace.as_str();
     let now = nostr::Timestamp::now().as_secs();
-    let until = marks::until(stopped.resets_at, now);
+    let until = marks::until(&stopped.limit, stopped.resets_at, now);
     let mark = Mark {
         limit: stopped.limit.clone(),
         until,
     };
+    let reported = stopped
+        .resets_at
+        .and_then(|reset| u64::try_from(reset).ok())
+        .filter(|reset| *reset > now);
     match marks::claim(
         &client,
         namespace,
         owner,
         &stopped.account,
         mark,
+        reported,
         &stopped.pod,
         now,
     )
@@ -295,15 +300,19 @@ pub(crate) async fn continue_thread(
         Some(aliases) => aliases(account),
         None => "a work account".into(),
     };
-    let what = match stopped.limit.as_str() {
-        "out_of_credits" => "is out of credits",
-        _ => "is at its usage limit",
+    // Out of credits without a reported reset has no end to name: the mark
+    // is a backoff, not a reset.
+    let what = match (stopped.limit.as_str(), reported) {
+        (marks::OUT_OF_CREDITS, None) => "is out of credits".to_owned(),
+        (marks::OUT_OF_CREDITS, Some(_)) => {
+            format!("is out of credits until {}", reset_text(until, now))
+        }
+        _ => format!("is at its usage limit until {}", reset_text(until, now)),
     };
     let from = format!(
-        "{} ({}) {what} until {}.",
+        "{} ({}) {what}.",
         provider_name(stopped.provider),
         alias(&stopped.account),
-        reset_text(until, now)
     );
     let floor = stopped.floor.clamp(now.saturating_sub(MAX_FLOOR_AGE), now);
     let start = match Start::continuation(
