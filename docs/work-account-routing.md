@@ -525,6 +525,189 @@ A session cannot move between accounts or providers. When a session stops with `
 
 If no account is eligible, post the notice with the earliest known reset time. Do not start a session that fails immediately.
 
+## Subscription sign-in for many consumers
+
+Status: implemented in #102, #103, and #104 (on top of cross-provider routing #93 and the availability cache #99). Replaces the pasted [subscription token](#subscription-token), the stored Codex `at-` token (`codex_worker`), CLI-only Gemini enrollment, and the one-Pod lock of the [legacy volume-backed runner](#legacy-volume-backed-runner); legacy cleanup (Phase 4) follows after staging accounts renew.
+
+### Guiding principles and requirements
+
+1. **One sign-in, every consumer.** The owner signs in once per subscription in Ghost Kitchen Setup on the hosted daemon, through the provider's own sign-in page — zero CLI commands, zero pasted tokens, and zero per-consumer toggles. Every `ready` account across **Claude**, **Codex**, and **Gemini** is immediately available to:
+   - every remote Buzz agent persona, through cross-provider routing (#93) and the availability cache (#99), across unlimited concurrent Sandbox Pods;
+   - the owner's hosted Paseo personal assistant (`paseo-daemon-<dev>` in `buzz-paseo`), listed automatically in its provider picker.
+2. **Zero new infrastructure (KISS).**
+   - **Zero DynamoDB:** Codex single-use refresh tokens are serialized with native Kubernetes Secret `resourceVersion` CAS (`buzz-codex-broker-<key>` in etcd).
+   - **Zero PVCs:** No new subscription or sign-in allocates an EBS volume or takes a single-Pod `runner_busy` lock.
+   - **Zero Terraform changes:** All three providers reuse the existing volume-less `claude-signin` Pod identity and NetworkPolicy (control port `7682`, all 5 admission CEL rules already admit it), and Codex refreshes reuse the existing `codex-refresh:8443` TLS Service and NetworkPolicy.
+   - **One sign-in runner:** `claude-signin.py` (staying at `/usr/local/bin/buzz-claude-signin`) is parameterized by `BUZZ_SIGNIN_PROVIDER` (`claude` | `codex` | `gemini`) instead of running separate runner stacks.
+   - **Reuse proven runtimes:** Agent Pods reuse `profile.py`'s existing `configure_codex_login`, `configure_gemini`, and token-shared Claude paths. Hosted Paseo reuses `shared-login.mjs`'s broker bootstrap and `work-account-launch.mjs`.
+3. **Model and effort policy.** The router sets `BUZZ_ACP_MODEL` and `BUZZ_ACP_EFFORT_LEVEL` for each launch from an owner policy and the persona's level.
+
+| Provider | Sign-in (one runner, zero PVCs) | Storage (K8s Secrets only) | Agent Pods (`profile.py`) | Paseo assistant (`work-account-launch.mjs`) | Usage / cache |
+| --- | --- | --- | --- | --- | --- |
+| **Claude** | `claude setup-token` → authorize URL + 1 code | `token` + `token_expires_at` (1 yr) in account store | `BUZZ_ROUTED_CLAUDE_TOKEN` → `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CODE_OAUTH_TOKEN` | Agent stop records |
+| **Codex** | `codex login --device-auth` → device URL + short code (zero paste) | `buzz-codex-broker-<key>` K8s Secret (`resourceVersion` CAS) | `BUZZ_ROUTED_CODEX_GRANT` → existing `configure_codex_login` | Existing `shared-login.mjs` `bootstrap()` + temp `CODEX_HOME` | Broker `wham/usage` + stop records |
+| **Gemini** | `agy login --no-browser` → Google OAuth URL + 1 code (`@voltage.cloud`) | `gemini_login` in account store | `BUZZ_ROUTED_GEMINI_LOGIN` → existing `configure_gemini` | Private temp `HOME` + `agy` (`extends: "acp"`, `auto_accept: false`, `clientCapabilities` disabled) | Agent stop records |
+
+```mermaid
+flowchart LR
+    Setup["Ghost Kitchen Setup\nAdd: Claude · ChatGPT · Gemini"] -->|Gateway-signed| Mgr["buzz-sandbox-manager"]
+    Mgr -->|1 shared volume-less Pod\nport 7682| Runner["Unified Sign-In Runner\nclaude setup-token\ncodex login --device-auth\nagy login --no-browser"]
+    Runner -->|"POST /result (once, in-memory)"| Mgr
+
+    Mgr -->|"K8s Secret (etcd CAS)\nZero DynamoDB"| Store[("buzz-work-accounts-&lt;hash&gt;\n+ buzz-codex-broker-&lt;key&gt;")]
+
+    Store --> Router["Cross-Provider Router (#93)\n+ Availability Cache (#99)\n+ Model/Effort Policy"]
+    Store -->|"BUZZ_PASEO_WORK_ACCOUNTS v2\n(auto for all Ready accounts)"| Paseo["Hosted Paseo Assistant\nwork-account-launch.mjs\nClaude · ChatGPT · Gemini"]
+
+    Router -->|"Unlimited concurrent Pods"| Pods["Agent Sandbox Pods\nprofile.py\n(existing CLAUDE / CODEX / GEMINI paths)"]
+    Pods <-->|"Codex refresh\n(existing :8443 TLS)"| Mgr
+    Paseo <-->|"Codex refresh\n(existing :8443 TLS)"| Mgr
+```
+
+### Unified volume-less sign-in runner
+
+All three providers share one short-lived, volume-less sign-in Pod (`buzz-claude-signin` / `claude-signin.py`, selected by `BUZZ_SIGNIN_PROVIDER=claude|codex|gemini`). It runs the unmodified provider CLI in a scratch `tempdir`, holds the resulting credential in memory only (never in logs, files, or termination messages), and exposes a one-time manager-authenticated `POST /result` on control port `7682` (manager-only by NetworkPolicy). After returning the credential JSON once, it zeroizes memory and exits.
+
+- `claude_signin.rs` and `work_accounts.rs` allow `provider` in `{claude, codex, gemini}` on browser/device sign-in start, status, code, and cancel, and add `claim_result` (`POST /result`).
+- Allowed authorize URLs: Anthropic sign-in hosts for `claude`, `https://auth.openai.com/codex/device` plus `user_code` (`needs_code: false`) for `codex`, and `https://accounts.google.com/o/oauth2/...` for `gemini`.
+- No PVC is created for volume-less sign-in. The runner keeps the existing `claude-signin` Pod labels, ServiceAccount, and NetworkPolicy, so no Terraform or admission-policy change is needed.
+
+### Claude: setup token from one sign-in
+
+Anthropic documents `claude setup-token` for "CI pipelines, scripts, or other environments where interactive browser login isn't available" ([Generate a long-lived token](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token)). The command opens the same browser authorization flow as `/login` and prints a one-year OAuth token set as `CLAUDE_CODE_OAUTH_TOKEN`. It needs a Pro, Max, Ultra, Team, or Enterprise plan. Voltage builds no pass-through for Claude, because Claude Code's [legal and compliance](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) terms forbid intermediating Claude.ai credentials.
+
+- **Sign-in.** The unified runner executes unmodified `claude setup-token` under a PTY, reports the authorize URL, accepts the one code from Setup, verifies the `sk-ant-oat01-` prefix in memory, and hands it once to the manager via `POST /result`. The manager writes `token` and `token_expires_at` (one year from sign-in) to the owner's account store and marks the account `ready`. `claude setup-token` applies `forceLoginMethod` only (not `forceLoginOrgUUID`); the org stays display information.
+- **Consumers.** Sandbox Pods use the existing token-shared delivery ([Shared setup-token Claude workers](#shared-setup-token-claude-workers)): `BUZZ_ROUTED_CLAUDE_TOKEN` in the generation-bound launch Secret, `CLAUDE_CODE_OAUTH_TOKEN` on final `execvpe`, no PVC, and no `runner_busy` lock. Hosted Paseo receives the token in `BUZZ_PASEO_WORK_ACCOUNTS`. Every `ready` Claude account is included automatically.
+- **Expiry and renewal.** Setup shows **Sign-in ends** from `token_expires_at` and offers **Renew** on ready Claude accounts (including legacy volume accounts). After `token_expires_at`, selection skips the account (`now >= token_expires_at`) and Setup shows **Needs sign-in**. On **Renew** of a legacy volume-backed Claude account, the manager deletes its old `claude-account-<key>` PVC once the new setup token is saved.
+- **Usage.** Reported by agents only through `buzz-acp` stop records ([Account limit errors](#account-limit-errors)); the manager sends nothing to Anthropic with the token.
+- **Credential isolation.** Tools in a Sandbox run as the same UID and can read the token, so Claude accounts stay owner-only.
+
+### Codex: K8s-Secret-CAS refresh broker
+
+ChatGPT refresh tokens are single-use: a reused token fails with `refresh_token_reused` (openai/codex `rust-v0.177.4`, `codex-rs/login/src/auth/manager.rs:1908-1910`), and Codex's refresh lock is in-process only. Rather than running a per-account long-lived proxy Pod with an EBS volume or introducing DynamoDB, `buzz-sandbox-manager` serializes refreshes in a small K8s-Secret-CAS broker (`codex_broker_k8s.rs`) reusing the existing `codex-refresh:8443` TLS Service and NetworkPolicy.
+
+- **Sign-in.** The unified runner runs unmodified `codex login --device-auth` in a scratch `CODEX_HOME`, reports `https://auth.openai.com/codex/device` and the short `user_code` (`needs_code: false`, zero paste), validates `auth.json` (`auth_mode == "chatgpt"` and matching `account_id`), and hands it once to the manager via `POST /result`. A workspace admin must enable device-code login (beta) on the ChatGPT workspace.
+- **K8s-Secret-CAS storage (zero DynamoDB).** For each ready Codex work account, the manager stores broker state in a manager-only Kubernetes Secret `buzz-codex-broker-<key>` in the owner's developer namespace. A per-account in-process `Mutex` plus native etcd `resourceVersion` CAS transitions the Secret `Ready` → `Refreshing` → `POST https://auth.openai.com/oauth/token` (client ID `app_EMoamEEZ73f0CkXaXp7hrann`) → `Ready` with an incremented `token_version`. `codex_login/server.rs` dispatches `wa_*` refresh grants on the existing `POST /oauth/token` endpoint on port `8443` and starts without requiring `BUZZ_CODEX_JOURNAL_TABLE`. `Revoke` deletes `buzz-codex-broker-<key>` and invalidates active grants.
+- **Consumers.**
+  - **Agent Sandbox Pods:** `routing.rs` delivers `BUZZ_ROUTED_CODEX_GRANT` (`{url, ca_certificate, refresh_token}`) in the generation-bound launch Secret. `profile.py` pops it before any bootstrap helper and calls the existing `configure_codex_login(grant, env)`. Unlimited concurrent Pods share one ChatGPT account with zero PVCs.
+  - **Hosted Paseo assistant:** The manager includes Codex entries in `BUZZ_PASEO_WORK_ACCOUNTS` (`version: 2`) with the broker grant. `work-account-launch.mjs` calls the extracted `shared-login.mjs` `bootstrap()` helper into a private temp `CODEX_HOME`, reusing the existing `:8443` refresh path.
+- **Usage.** Implements the availability cache's pluggable `usage::Source` (#99), calling `GET https://chatgpt.com/backend-api/wham/usage` with the broker's fresh access token to report `rate_limit` windows and `credits`, combined with agent stop records.
+- **Credential isolation.** Consumers receive a broker grant and fresh access token inside their session environment (same UID as tools), so Codex work accounts stay owner-only while `credential_isolation` is `false`.
+
+### Gemini: browser sign-in and approval-gated Paseo assistant
+
+Hosted Gemini moves from CLI-only enrollment to the same one-click Setup flow and gains hosted Paseo assistant support alongside routed agent Pods:
+
+- **Sign-in.** The unified runner runs unmodified `agy login --no-browser` under a PTY in a scratch `HOME`, reports the Google OAuth authorize URL (`https://accounts.google.com/o/oauth2/...`), accepts the one code from Setup, verifies `agy login --status` belongs to `@voltage.cloud`, reads `antigravity-oauth-token` in memory, and hands it once to the manager via `POST /result`. The manager saves `gemini_login` in the owner's account store and marks the account `ready`.
+- **Consumers.**
+  - **Agent Sandbox Pods:** Reuses the existing `BUZZ_ROUTED_GEMINI_LOGIN` delivery and `profile.py`'s `configure_gemini`.
+  - **Hosted Paseo assistant:** Delivered automatically in `BUZZ_PASEO_WORK_ACCOUNTS` (`version: 2`). `work-account-launch.mjs` stages a private `0700` temp `HOME` (`/tmp/paseo-gemini/session-*`), verifies `@voltage.cloud`, scrubs API keys, and cleans up on exit or revoke.
+  - **Approval safety gate:** Base `antigravity` stays `{enabled: false}` in `paseo-daemon/entrypoint.sh`. `wa-*` Gemini work accounts run via `geminiAssistant(policy)` (`extends: "acp"`, `auto_accept: false`, `clientCapabilities: {terminal: false, fs: {readTextFile: false, writeTextFile: false}}`, `DISABLED_PASEO_TOOLS`), with `entrypoint.sh` deny rules covering `//tmp/paseo-gemini/**` and `~/.gemini/**`.
+- **Usage.** Reported by agents through stop records, as today.
+- **Credential isolation.** Gemini remains owner-only.
+
+### Rolling upgrade for `BUZZ_PASEO_WORK_ACCOUNTS`
+
+The manager auto-includes every `ready` account across Claude, Codex, and Gemini in `BUZZ_PASEO_WORK_ACCOUNTS`. While an owner has only Claude accounts, the manager writes `version: 1` so older daemons stay compatible. Once Codex or Gemini accounts are present, it writes `version: 2`. Deploy `paseo-daemon` (which reads both `version: 1` and `version: 2`) before `buzz-sandbox-manager` starts writing `version: 2` entries; an older daemon fails closed on `version: 2`.
+
+### Model and effort policy
+
+A persona declares an optional `level`. The owner's policy maps each provider (`claude`, `codex`, `gemini`) and level (`standard`, `deep`) to a model and effort. The router applies it at each launch.
+
+```json
+{
+  "model_policy": {
+    "version": 1,
+    "default_level": "standard",
+    "levels": {
+      "standard": {
+        "claude": {"model": "claude-sonnet-4-6", "effort": "medium"},
+        "codex":  {"model": "gpt-5.4",           "effort": "medium"},
+        "gemini": {"model": "gemini-2.5-pro",    "effort": "medium"}
+      },
+      "deep": {
+        "claude": {"model": "claude-opus-4-6",   "effort": "high"},
+        "codex":  {"model": "gpt-5.4",           "effort": "high"},
+        "gemini": {"model": "gemini-2.5-pro",    "effort": "high"}
+      }
+    }
+  }
+}
+```
+
+- Stored as one field of the owner's account store, written with the store revision. The hosted gateway may set it (`set_model_policy`).
+- A persona's registration body gets an optional `"level"` (`set_level`). Without it, the persona uses `default_level` (`standard`).
+- Resolution, first match wins: the list entry's or selector's `model` and `effort`; the owner's policy for the selected provider and the persona's level; the provider default. A model of one provider never reaches another, as in #93.
+- The manager sets `BUZZ_ACP_MODEL` and `BUZZ_ACP_EFFORT_LEVEL`. `buzz-acp` applies the effort through the adapter's `thought_level` config option (`extract_thought_level_config_id` in `crates/buzz-acp/src/acp.rs`): `effort` on `claude-agent-acp` and `reasoning_effort` on `codex-acp`. An effort that the adapter does not offer is skipped and logged.
+- Allowed values and pinned image runtimes: Claude Code `2.1.325` (`low`, `medium`, `high`, `xhigh`, `max`), Codex `0.177.4` with `@agentclientprotocol/codex-acp` `2.1.1` (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`), and Antigravity CLI `agy` `1.5.29`.
+
+### Ghost Kitchen Setup on the hosted daemon
+
+The owner signing key stays on the personal host. The hosted daemon signs only with its delegated gateway key.
+
+**1. Credentials and identity**
+
+| Row | Shows | Action on the hosted daemon |
+| --- | --- | --- |
+| GitHub token | Set or not set (presence status) | Replace, Clear |
+| Via token (1Password service account) | Set or not set (presence status) | Replace, Clear |
+| Owner identity | Owner public key, whether this daemon is delegated, what is missing | None. Shows personal-host pairing guidance and **Check again** |
+
+- The fields are write-only. No reply carries a value.
+- A gateway-allowed manager action, `set_credentials {github_read_token?, via_profile?, op_token?}`, updates **daemon-only credentials**. It travels encrypted to the manager, like enrollment. The manager checks that a GitHub token belongs to the enrolled GitHub login before saving it, so a stolen gateway key cannot swap in another identity. The worker profile (including worker GitHub/Via credentials, model keys, signer, owner, and relay) stays owner-signed.
+
+**2. Accounts**
+
+- One list across all three providers (**Claude**, **ChatGPT**, **Gemini**). Each row shows the provider, the name, the plan or org, and live status from the availability cache: **Ready**, **Exhausted until 15:40 UTC**, **Needs sign-in**, or **Signing in**. Claude and Gemini rows note usage as "reported by agents".
+- **Add account**: pick Claude, ChatGPT, or Gemini. Claude and Gemini open the authorize link and one code field; ChatGPT shows the device link and short code and needs nothing pasted. Zero token fields and zero **Use in Paseo** toggles.
+- **Renew** (ready Claude accounts, including legacy volume sign-ins), **Reconnect** (Codex and Gemini), **Rename**.
+- **Discard** for an account that never became `ready` (gateway-allowed). It holds no login and cleans up abandoned pending rows.
+- **Revoke** a ready account only on the personal host. The hosted row says so.
+
+**3. Routing, defaults, and personas**
+
+- **Pool order**: ordered tiers of accounts across providers. `pool` is gateway-allowed, matching `assign`.
+- **Defaults**: one row for each provider and level (`standard`, `deep`), with model and effort (`set_model_policy`).
+- **Agent accounts & personas**: hosted Setup renders **Agent accounts** (`HostedAgentAccounts`, with per-persona `level` via `set_level`, **Automatic** vs pinned account/provider, and last-used account) alongside pool and model defaults.
+
+**4. Workspaces and channel membership**
+
+- **New workspace** creates the channel and supports inviting teammates (subject to each teammate's channel-add policy).
+- Hosted Setup currently renders **Workspaces** and **People in channels** (`ChannelMembers`) for regular member management. The gateway may create channels and add or remove regular members; it cannot add itself to a private channel, assign the guest role, approve a workspace request (kind 40719), or share an agent (kind 30180). Those show as "Finish on your personal host".
+
+**Moves and removals**
+
+| Surface | Status | Reason |
+| --- | --- | --- |
+| Token fields, **Use in Paseo**, **Use for workers**, Gemini `Copy enroll command` | Removed from Setup UI (#104) | One sign-in delivers to every consumer. |
+| **Copy profiles for Ghost Kitchen** | Removed from hosted daemon (#104) | Import runs on the personal host. Routing and model policy replace per-profile models. |
+| Registered-agent model and effort | Folded into `model_policy` + persona `level` (#103, #104) | Instructions stay on the personal host (owner-signed). |
+| **Work accounts** tab on the hosted daemon | Removed in Phase 4 cleanup | Hosted accounts serve both workers and the Paseo assistant automatically. |
+| Workspace requests inbox, invited workspaces (`join-private`) | Keep on the personal host; hosted daemon shows pending status | Approval and private join need the owner key. |
+| Pairing, gateway grant renewal | Keep on the personal host | Create and renew the 90-day delegation. |
+| Starter-team deploy, agent sharing, channel settings | Keep on the personal host | Owner-signed. |
+
+Owner-signed actions that stay on the personal host: enrollment, worker profile credentials, gateway grant and renewal, account revoke, workspace approval, private-channel join, agent sharing, guest roles, starter-team deploy, and agent instructions.
+
+### Implementation phases
+
+| # | Work | Status |
+| --- | --- | --- |
+| 1 | **Unified sign-in runner, store & K8s-CAS Codex broker:** extend `claude-signin.py` (`claude` \| `codex` \| `gemini`) + `POST /result`; update `claude_signin.rs` & `work_accounts.rs` (`token_expires_at`, `Renew`, `Discard`, skip PVC, delete legacy Claude PVC on Renew); add `codex_broker_k8s.rs` (`buzz-codex-broker-<key>` etcd CAS, zero DynamoDB), wire `wa_*` grants in `codex_login/server.rs`, and wire `wham/usage` into the availability cache (#99). | Shipped (#102) |
+| 2 | **Agent routing, model/effort policy & Paseo assistant layer:** deliver `BUZZ_ROUTED_CODEX_GRANT` via `profile.py`'s existing `configure_codex_login`; add `model_policy` and persona `level`; skip expired Claude tokens; auto-include all 3 providers in `BUZZ_PASEO_WORK_ACCOUNTS` v2; reuse `shared-login.mjs` `bootstrap()` for Codex in `work-account-launch.mjs`; add Gemini temp-`HOME` launch and approval-gated `geminiAssistant` (`extends: "acp"`) in `assistant-providers.mjs`. | Shipped (#103) |
+| 3 | **Hosted Setup UI:** daemon-only `set_credentials`, unified Claude/ChatGPT/Gemini sign-in with `Renew`/`Reconnect`/`Discard` (no token paste fields), gateway `pool` + `set_model_policy` + `set_level` editors, and hosted Setup cleanup. | Shipped (#104) |
+| 4 | **Legacy cleanup (after staging accounts renew):** remove `runner_busy`, `busy_accounts`, `held_key`, legacy Claude PVCs, `enable_codex` / `codex_worker`, the hosted Work accounts tab, and document removal of the legacy DynamoDB table. | Pending staging renewals |
+
+Rollout order: deploy `paseo-daemon` (reading v1 and v2) before `buzz-sandbox-manager` writes `BUZZ_PASEO_WORK_ACCOUNTS` v2. Zero Terraform apply is required.
+
+### Open risks
+
+- **Codex single-use refresh token serialization:** a second refresher outside the K8s-Secret-CAS broker would invalidate the login (`refresh_token_reused`). All refreshes for a work account go through `buzz-codex-broker-<key>` CAS and `codex-refresh:8443`.
+- **Gemini (`agy`) approval enforcement in hosted Paseo:** `wa-*` Gemini providers run under `extends: "acp"` with `auto_accept: false` and `clientCapabilities` disabled while base `antigravity` stays disabled; re-verify permission prompts on any `agy` upgrade.
+- **Claude and Gemini usage visibility:** usage is known only after an agent hits a limit, so the first session on an exhausted account fails once and continues on the next account.
+- **Credential isolation:** Sandbox Pods receive credentials readable by tools running as the same UID, so Claude, Codex, and Gemini work accounts stay owner-only until `credential_isolation` is implemented.
+- **Shared concurrency:** one sign-in now carries many concurrent sessions, so each subscription reaches its provider usage windows sooner; cross-provider routing and continuation absorb exhaustion.
+
 ## Acceptance checks
 
 Each phase adds tests for the rows it delivers. Phase 1 covers the rows that need no credential delivery with unit and fake-cluster tests. Live checks need operator approval, and Codex sessions stay paused until he resumes them.
