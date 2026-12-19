@@ -352,6 +352,10 @@ pub struct Account {
     /// Absent from older managers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub token: bool,
+    /// A Claude subscription token is authorized for concurrent worker launches.
+    /// Absent from older managers and legacy volume-backed accounts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_token: bool,
 }
 
 #[cfg(test)]

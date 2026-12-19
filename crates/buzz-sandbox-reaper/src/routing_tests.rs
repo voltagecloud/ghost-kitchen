@@ -34,6 +34,7 @@ fn account(c: char, provider: &str, status: Status, org: Option<&str>) -> Stored
                 serde_json::from_value(json!("at-fixture")).unwrap(),
             )
         }),
+        claude_worker: None,
         token: None,
     }
 }
@@ -1091,6 +1092,7 @@ async fn codex_admission_rechecks_the_worker_credential_after_sandbox_creation()
         route: route('a', CODEX),
         login: None,
         codex: Some(serde_json::from_value(json!("at-fixture")).unwrap()),
+        claude: None,
     };
     admission.admit(&client, NS).await.unwrap();
     let mut store = Store::load(client.clone(), NS, admission.owner)
@@ -1098,6 +1100,62 @@ async fn codex_admission_rechecks_the_worker_credential_after_sandbox_creation()
         .unwrap();
     store.accounts[0].codex_worker = Some(crate::work_accounts::CodexWorker::Active(
         serde_json::from_value(json!("at-replaced")).unwrap(),
+    ));
+    Store::write(
+        client.clone(),
+        NS,
+        admission.owner,
+        &store.revision,
+        store.accounts,
+        store.pool,
+    )
+    .await
+    .unwrap();
+    assert!(admission.admit(&client, NS).await.is_err());
+}
+
+#[tokio::test]
+async fn claude_token_admission_rechecks_the_worker_credential_and_does_not_hold_volume() {
+    let mut claude = account('a', CLAUDE, Status::Ready, None);
+    claude.claude_worker = Some(crate::work_accounts::ClaudeWorker::Active(
+        serde_json::from_value(json!("sk-ant-oat01-fixture")).unwrap(),
+    ));
+    let state = routed(vec![claude], vec![route('a', CLAUDE)]).await;
+    let client = sandbox_fake::client(&state);
+    let admission = Admission {
+        owner: owner().public_key(),
+        route: route('a', CLAUDE),
+        login: None,
+        codex: None,
+        claude: Some(serde_json::from_value(json!("sk-ant-oat01-fixture")).unwrap()),
+    };
+    admission.admit(&client, NS).await.unwrap();
+
+    // A token-backed Claude Pod with a populated spec and no claude-account PVC does not hold the volume.
+    let token_pod: Pod = serde_json::from_value(json!({
+        "metadata": {"name": "tok-pod", "labels": {buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL: "a".repeat(26)}},
+        "spec": {"containers": [{"name": "agent", "image": "x"}], "volumes": [{"name": "workspace", "emptyDir": {}}]},
+        "status": {"phase": "Running"}
+    }))
+    .unwrap();
+    assert_eq!(held_key(&token_pod, None), None);
+
+    // A legacy PVC-backed Claude Pod mounting claude-account-<key> still holds the volume.
+    let vol_pod: Pod = serde_json::from_value(json!({
+        "metadata": {"name": "vol-pod", "labels": {buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL: "a".repeat(26)}},
+        "spec": {"containers": [{"name": "agent", "image": "x"}],
+            "volumes": [{"name": "claude-account", "persistentVolumeClaim": {"claimName": format!("claude-account-{}", "a".repeat(26))}}]},
+        "status": {"phase": "Running"}
+    }))
+    .unwrap();
+    assert_eq!(held_key(&vol_pod, None), Some("a".repeat(26)));
+
+    // Changing or revoking the stored Claude worker token fails admission.
+    let mut store = Store::load(client.clone(), NS, admission.owner)
+        .await
+        .unwrap();
+    store.accounts[0].claude_worker = Some(crate::work_accounts::ClaudeWorker::Active(
+        serde_json::from_value(json!("sk-ant-oat01-replaced")).unwrap(),
     ));
     Store::write(
         client.clone(),

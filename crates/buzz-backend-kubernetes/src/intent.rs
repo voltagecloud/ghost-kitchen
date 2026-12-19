@@ -89,6 +89,9 @@ pub struct IntentTemplate {
     /// their fingerprints are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_account: Option<String>,
+    /// Bind a restart to a token-backed Claude account without including token material.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_token_account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gemini_account: Option<String>,
     /// Bind a restart to its selected account without including token material.
@@ -146,6 +149,7 @@ impl IntentTemplate {
             run_as_group: crate::config::RUN_AS_GID,
             pod_options: crate::config::PodOptions::default(),
             claude_account: None,
+            claude_token_account: None,
             gemini_account: None,
             codex_account: None,
             job_journal: None,

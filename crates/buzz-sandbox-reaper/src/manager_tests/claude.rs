@@ -166,6 +166,7 @@ async fn fixture(routes: Value) -> Fixture {
                 serde_json::from_value(json!("at-synthetic-worker")).unwrap(),
             )
         }),
+        claude_worker: None,
         token: None,
     };
     Store::write(
@@ -1190,6 +1191,110 @@ async fn a_revoked_account_with_a_volume_is_listed_for_cleanup() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(claude(&reply).get("cleanup_pending").is_none(), "{reply}");
     assert!(f.state.lock().unwrap().claims.is_empty());
+}
+
+/// Token-backed Claude accounts (`enable_claude`) mount no account PVC and
+/// allow unlimited concurrent threads on the same subscription without
+/// `work_account_busy`, while preserving account labeling and revocation.
+#[tokio::test]
+async fn token_backed_claude_allows_concurrent_threads_and_revokes_all_sessions() {
+    use buzz_backend_kubernetes::{CLAUDE_ACCOUNT_LABEL, CLAUDE_LAUNCH_TOKEN, CLAUDE_RUNNER};
+
+    let f = fixture(json!([])).await;
+    let listed = accounts(&f, json!({"action": "list"})).await;
+    // Upgrade the existing Ready Claude account in place via set_token + enable_claude.
+    let with_token = accounts(
+        &f,
+        json!({
+            "action": "set_token",
+            "revision": listed["revision"],
+            "account": claude_id(),
+            "token": "sk-ant-oat01-concurrent-worker-token",
+        }),
+    )
+    .await;
+    assert_eq!(with_token["ok"], true, "{with_token}");
+    let enable = json!({
+        "action": "enable_claude",
+        "revision": with_token["revision"],
+        "account": claude_id(),
+    });
+    assert!(!serde_json::from_value::<Accounts>(enable.clone())
+        .unwrap()
+        .gateway_may());
+    let enabled = accounts(&f, enable).await;
+    assert_eq!(enabled["ok"], true, "{enabled}");
+    assert!(!enabled.to_string().contains("sk-ant-oat01-concurrent"));
+    let row = enabled["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == claude_id())
+        .unwrap();
+    assert_eq!(row["status"], "ready");
+    assert_eq!(row["worker_token"], true);
+
+    // Changing the Paseo assistant token later does not redirect workers.
+    let changed = accounts(
+        &f,
+        json!({
+            "action": "set_token",
+            "revision": enabled["revision"],
+            "account": claude_id(),
+            "token": "sk-ant-oat01-paseo-only-token",
+        }),
+    )
+    .await;
+    assert_eq!(changed["ok"], true, "{changed}");
+
+    // Route the worker to this single Claude subscription and launch 3 concurrent threads.
+    f.assign(json!([{"provider": "claude", "account": claude_id()}]))
+        .await;
+    let t1 = mention(&owner());
+    let t2 = mention(&owner());
+    let t3 = mention(&owner());
+    for (idx, event) in [t1, t2, t3].iter().enumerate() {
+        let reply = f.mention(event, None).await;
+        assert_eq!(reply["ok"], true, "thread {idx}: {reply}");
+    }
+    let sandboxes: Vec<Value> = f
+        .state
+        .lock()
+        .unwrap()
+        .sandboxes
+        .values()
+        .cloned()
+        .collect();
+    assert_eq!(sandboxes.len(), 3);
+    for sandbox in &sandboxes {
+        let env = f.launch_env(sandbox);
+        assert_eq!(
+            env[CLAUDE_LAUNCH_TOKEN],
+            "sk-ant-oat01-concurrent-worker-token"
+        );
+        assert_eq!(env[CLAUDE_RUNNER], "1");
+        assert_eq!(env["BUZZ_DEVELOPER_PROFILE_ARN"], ROUTED_PROFILE);
+        assert!(!env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(!sandbox.to_string().contains("sk-ant-oat01-concurrent"));
+        let pod = &sandbox["spec"]["podTemplate"];
+        assert_eq!(pod["metadata"]["labels"][CLAUDE_ACCOUNT_LABEL], CLAUDE_KEY);
+        assert_eq!(pod["spec"]["serviceAccountName"], "claude-runner");
+        assert!(!pod["spec"]["volumes"]
+            .to_string()
+            .contains("claude-account"));
+    }
+
+    // Revoking ends all 3 concurrent sessions and refuses subsequent launches.
+    let revoke = accounts(
+        &f,
+        json!({"action": "revoke", "revision": changed["revision"], "account": claude_id()}),
+    )
+    .await;
+    assert_eq!(revoke["ok"], true, "{revoke}");
+    f.no_sandbox();
+    let after = f.mention(&mention(&owner()), None).await;
+    assert_eq!(after["code"], "work_account_revoked", "{after}");
+    f.no_sandbox();
 }
 
 #[path = "codex.rs"]

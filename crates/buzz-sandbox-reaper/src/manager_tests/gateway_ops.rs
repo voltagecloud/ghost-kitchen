@@ -128,6 +128,7 @@ async fn hosted() -> Hosted {
             created_at: 1,
             gemini_login: None,
             codex_worker: None,
+            claude_worker: None,
             token: None,
         }],
         Pool::default(),

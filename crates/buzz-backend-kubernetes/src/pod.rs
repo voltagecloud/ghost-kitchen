@@ -455,6 +455,9 @@ pub fn build_pod(
     if let Some(key) = &cfg.claude_account {
         labels.insert(CLAUDE_ACCOUNT_LABEL.into(), key.clone());
     }
+    if let Some(key) = &cfg.claude_token_account {
+        labels.insert(CLAUDE_ACCOUNT_LABEL.into(), key.clone());
+    }
     Pod {
         metadata: ObjectMeta {
             name: Some(identity.pod_name()),
@@ -607,6 +610,7 @@ pub fn intent_template(
         );
     }
     template.claude_account = cfg.claude_account.clone();
+    template.claude_token_account = cfg.claude_token_account.clone();
     template.gemini_account = cfg.gemini_account.clone();
     template.codex_account = cfg.codex_account.clone();
     template
@@ -875,6 +879,55 @@ mod tests {
         assert!(config::parse(&cfg).is_ok());
         cfg["pod_options"] = serde_json::json!({"enable_subagents": true});
         assert!(config::parse(&cfg).is_err());
+    }
+
+    #[test]
+    fn a_token_backed_claude_pod_labels_without_mounting_an_account_volume() {
+        let plain = provider_config();
+        let baseline = intent_template(&plain, ["A".into()]).fingerprint();
+        let mut cfg = plain.clone();
+        let key = "abcdefghijklmnopqrstuvwxyz".to_string();
+        cfg.claude_token_account = Some(key.clone());
+        let token_fp = intent_template(&cfg, ["A".into()]).fingerprint();
+        assert_ne!(baseline, token_fp);
+        let mut vol_cfg = plain.clone();
+        vol_cfg.claude_account = Some(key.clone());
+        assert_ne!(
+            token_fp,
+            intent_template(&vol_cfg, ["A".into()]).fingerprint()
+        );
+
+        let pod = build_pod(&identity(), &cfg, "g", &token_fp);
+        assert_eq!(
+            pod.metadata.labels.as_ref().unwrap()[CLAUDE_ACCOUNT_LABEL],
+            key
+        );
+        let pod_spec = spec_of(&pod);
+        assert!(pod_spec
+            .volumes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|v| v.persistent_volume_claim.is_none()));
+        assert!(pod_spec.containers[0].env.is_none());
+
+        // Validation: invalid keys, subagents, or mixing with another account field fail.
+        let base = serde_json::json!({
+            "namespace": "buzz-agents-test",
+            "image": format!("ghcr.io/example/buzz-agent@sha256:{}", "a".repeat(64)),
+            "service_account": "claude-runner",
+        });
+        let mut bad = base.clone();
+        bad["claude_token_account"] = "bad".into();
+        assert!(config::parse(&bad).is_err());
+        let mut mixed = base.clone();
+        mixed["claude_token_account"] = key.clone().into();
+        mixed["claude_account"] = key.clone().into();
+        assert!(config::parse(&mixed).is_err());
+        let mut sub = base.clone();
+        sub["claude_token_account"] = key.into();
+        sub["pod_options"] = serde_json::json!({"enable_subagents": true});
+        assert!(config::parse(&sub).is_err());
     }
 
     #[test]

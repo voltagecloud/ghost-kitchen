@@ -187,6 +187,7 @@ async fn fixture(claude_status: Status) -> Fixture {
                 serde_json::from_value(json!("at-synthetic")).unwrap(),
             )
         }),
+        claude_worker: None,
         token: None,
     };
     Store::write(

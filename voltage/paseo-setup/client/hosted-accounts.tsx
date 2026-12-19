@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { copyText, SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, TextInput } from "@getpaseo/plugin/client/ui";
 import {
-  accountAlias, accountRoutes, enableCodex, hostedConnect, hostedList, hostedRoster, hostedProviders, hostedRename, hostedRevoke, hostedSetToken, hostedSignin, hostedSigninCancel, hostedSigninStatus,
+  accountAlias, accountRoutes, enableClaude, enableCodex, hostedConnect, hostedList, hostedRoster, hostedProviders, hostedRename, hostedRevoke, hostedSetToken, hostedSignin, hostedSigninCancel, hostedSigninStatus,
   maxRoutes, providerLabel, isAccountRoute, takesToken, tokenFor, tokenPrefixes, tokenRefusals, workerAssign, workerShow,
   type AccountRoute, type ClaudeSignin, type HostedAccount, type HostedAccounts, type HostedProvider, type TokenProvider, type WorkerAccounts,
 } from "../shared/hosted-accounts";
@@ -136,7 +136,7 @@ function PaseoToken({ account, name, provider, hosted, revision, targetRevision,
   perform: ReturnType<typeof useOnce>["perform"]; active: ReturnType<typeof useOnce>["active"];
   adopt: (store: HostedAccounts) => void; changed: () => Promise<void>; onEnabled?: () => void; theme?: Theme;
 }) {
-  const setToken = useRpc(hostedSetToken), enable = useRpc(enableCodex);
+  const setToken = useRpc(hostedSetToken), enable = useRpc(enableCodex), enableClaudeWorker = useRpc(enableClaude);
   const [draft, setDraft] = useState(""), [notice, setNotice] = useState<Notice>(null);
   const pending = useRef<TokenRequest | null>(null);
   const [retry, setRetry] = useState<"save" | "remove" | null>(null);
@@ -238,6 +238,25 @@ function PaseoToken({ account, name, provider, hosted, revision, targetRevision,
         }, error => setNotice({ message: message(error, "Refresh accounts before retrying worker enrollment."), error: true }))} />)}
     {account.provider === "codex" && account.status === "ready" &&
       <SettingsRow label={`Workers keep the token you enabled for ${name}, even if you change or remove its Paseo token. Revoke the account to stop worker use.`} />}
+    {account.provider === "claude" && (account.status === "pending" || (account.status === "ready" && !account.worker_token)) && on && !draft && !retry && (hosted
+      ? <SettingsRow label={`Enable ${name} for workers from Ghost Kitchen Setup on your personal host.`} />
+      : <SettingsAction
+        label={account.status === "ready"
+          ? "Authorize the saved subscription token so multiple Claude workers can run concurrently without the single-pod volume lock."
+          : "Authorize the saved subscription token for concurrent Claude workers. Workers using all ready accounts can bill this subscription on new threads."}
+        actionLabel={`Use ${name} for workers`} disabled={locked}
+        onPress={() => !locked && void perform(async () => {
+          const result = await enableClaudeWorker({ targetRevision, revision, account: account.id });
+          if (!active.current) return;
+          adopt(result);
+          const enabled = result.accounts.some(a => a.id === account.id && a.provider === "claude" && a.status === "ready" && a.worker_token === true);
+          if (enabled) onEnabled?.();
+          setNotice(enabled
+            ? { message: `${name} is ready for concurrent Claude workers. Check Automatic routing for new threads.`, error: false }
+            : { message: "Worker enrollment was not confirmed. Refresh accounts.", error: true });
+        }, error => setNotice({ message: message(error, "Refresh accounts before retrying worker enrollment."), error: true }))} />)}
+    {account.provider === "claude" && account.status === "ready" && account.worker_token &&
+      <SettingsRow label={`Workers keep the token you enabled for ${name} and run concurrently without a volume lock, even if you change or remove its Paseo token. Revoke the account to stop worker use.`} />}
     <Announce notice={notice} label={`Paseo for ${name}`} />
   </View>;
 }

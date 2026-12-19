@@ -83,6 +83,7 @@ const MANAGED_FIELDS: &[&str] = &[
     "identity_policy",
     "sandbox",
     "claude_account",
+    "claude_token_account",
     "gemini_account",
     "codex_account",
 ];
@@ -125,6 +126,8 @@ impl Target {
         // Only a managed target can supply an enrolled login.
         for name in [
             crate::GEMINI_LAUNCH_LOGIN,
+            crate::CLAUDE_LAUNCH_TOKEN,
+            crate::CLAUDE_RUNNER,
             crate::CODEX_LAUNCH_TOKEN,
             crate::CODEX_RUNNER,
         ] {
@@ -181,8 +184,9 @@ impl Target {
         {
             options.remove("eks_irsa");
         }
-        // Only the manager's routing selects an enrolled account volume.
+        // Only the manager's routing selects an enrolled account volume or token.
         config.remove("claude_account");
+        config.remove("claude_token_account");
         config.remove("gemini_account");
         config.remove("codex_account");
         config.extend(defaults.clone());
@@ -813,9 +817,9 @@ mod tests {
         let request = || -> wire::DeployRequest {
             serde_json::from_value(serde_json::json!({
                 "agent": {"relay_url": "wss://r", "private_key_nsec": "nsec1x",
-                    "launch": {"env": {crate::GEMINI_LAUNCH_LOGIN: "user-tier", crate::CODEX_LAUNCH_TOKEN:"x", crate::CODEX_RUNNER:"1"},
-                        "policy_env": {crate::GEMINI_LAUNCH_LOGIN: "default-tier", crate::CODEX_LAUNCH_TOKEN:"y", crate::CODEX_RUNNER:"1"}}},
-                "provider_config": {"gemini_account": "b".repeat(26), "codex_account": "a".repeat(26),
+                    "launch": {"env": {crate::GEMINI_LAUNCH_LOGIN: "user-tier", crate::CODEX_LAUNCH_TOKEN:"x", crate::CODEX_RUNNER:"1", crate::CLAUDE_LAUNCH_TOKEN:"sk-ant-oat01-x", crate::CLAUDE_RUNNER:"1"},
+                        "policy_env": {crate::GEMINI_LAUNCH_LOGIN: "default-tier", crate::CODEX_LAUNCH_TOKEN:"y", crate::CODEX_RUNNER:"1", crate::CLAUDE_LAUNCH_TOKEN:"sk-ant-oat01-y", crate::CLAUDE_RUNNER:"1"}}},
+                "provider_config": {"gemini_account": "b".repeat(26), "codex_account": "a".repeat(26), "claude_token_account": "d".repeat(26),
                     "sandbox": {"channel_id": uuid::Uuid::new_v4().to_string(),
                         "thread_root": "a".repeat(64)}}
             }))
@@ -826,8 +830,14 @@ mod tests {
         target.confine(&mut plain).unwrap();
         assert!(plain.provider_config.get("gemini_account").is_none());
         assert!(plain.provider_config.get("codex_account").is_none());
+        assert!(plain.provider_config.get("claude_token_account").is_none());
         let launch = plain.agent.launch.unwrap();
-        for key in [crate::CODEX_LAUNCH_TOKEN, crate::CODEX_RUNNER] {
+        for key in [
+            crate::CODEX_LAUNCH_TOKEN,
+            crate::CODEX_RUNNER,
+            crate::CLAUDE_LAUNCH_TOKEN,
+            crate::CLAUDE_RUNNER,
+        ] {
             assert!(!launch.env.contains_key(key));
             assert!(!launch.policy_env.contains_key(key));
         }

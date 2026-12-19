@@ -1075,6 +1075,40 @@ test("the owner can enable only a saved Codex token for workers without sending 
   await hosted.unmount();
 });
 
+test("the owner can enable a saved Claude token for concurrent workers on pending and legacy ready accounts", async () => {
+  const fixture = rpc();
+  const pendingClaude = account("a", { provider: "claude", status: "pending", token: true });
+  const legacyReady = account("b", { provider: "claude", status: "ready", token: true });
+  const alreadyToken = account("c", { provider: "claude", status: "ready", token: true, worker_token: true });
+  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
+  await fixture.answer("list", store([pendingClaude, legacyReady, alreadyToken]));
+  const pendingBtn = view.action("Use Voltage A for workers");
+  assert.ok(pendingBtn);
+  await act(() => pendingBtn.props.onPress());
+  assert.deepEqual(fixture.last("enable-claude").input, { targetRevision: "r", revision: "4", account: pendingClaude.id });
+  await fixture.answer("enable-claude", store([{ ...pendingClaude, status: "ready", worker_token: true }, legacyReady, alreadyToken], { revision: "5" }));
+  assert.match(view.text(), /Voltage A is ready for concurrent Claude workers/);
+  assert.equal(view.action("Use Voltage A for workers"), undefined);
+  // Expand the legacy PVC-backed ready account to upgrade it in place.
+  await act(() => view.action("Manage Voltage B").props.onPress());
+  const upgradeBtn = view.action("Use Voltage B for workers");
+  assert.ok(upgradeBtn);
+  await act(() => upgradeBtn.props.onPress());
+  assert.deepEqual(fixture.last("enable-claude").input, { targetRevision: "r", revision: "5", account: legacyReady.id });
+  await fixture.answer("enable-claude", store([{ ...pendingClaude, status: "ready", worker_token: true }, { ...legacyReady, worker_token: true }, alreadyToken], { revision: "6" }));
+  assert.equal(view.action("Use Voltage B for workers"), undefined);
+  // Already token-backed Claude account shows no enable button.
+  await act(() => view.action("Manage Voltage C").props.onPress());
+  assert.equal(view.action("Use Voltage C for workers"), undefined);
+  assert.match(view.text(), /run concurrently without a volume lock/);
+  await view.unmount();
+  const hosted = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false, hosted: true });
+  await fixture.answer("list", store([pendingClaude]));
+  assert.equal(hosted.action("Use Voltage A for workers"), undefined);
+  assert.match(hosted.text(), /Enable Voltage A for workers.*personal host/);
+  await hosted.unmount();
+});
+
 test("ready accounts collapse behind Manage while pending accounts stay open, revoke requires confirmation, and Gemini enroll command copies", async () => {
   const fixture = rpc();
   const copied = [];

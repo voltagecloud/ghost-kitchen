@@ -58,7 +58,7 @@ async fn execute(
         // every worker with the accounts its list names. A manager that
         // predates it refuses the request; nothing falls back.
         ("roster", None) => roster(&call(json!({"action": "list", "relay": relay})).await?),
-        ("connect" | "rename" | "revoke" | "enable-codex", None) => {
+        ("connect" | "rename" | "revoke" | "enable-codex" | "enable-claude", None) => {
             let payload = account_request(action, &input()?)?;
             accounts(&call(payload).await?)
         }
@@ -99,7 +99,7 @@ async fn execute(
             Ok(json!({"worker": row}))
         }
         _ => Err(CliError::Usage(
-            "work-accounts list, roster, connect, rename, revoke, pool, set-token, enable-codex, routing, set-default and signin take no --agent; show, assign and set-mode require one"
+            "work-accounts list, roster, connect, rename, revoke, pool, set-token, enable-codex, enable-claude, routing, set-default and signin take no --agent; show, assign and set-mode require one"
                 .into(),
         )),
     }
@@ -144,10 +144,10 @@ fn account_request(action: &str, input: &str) -> Result<Value, CliError> {
         return Err(invalid_input());
     }
     let mut payload = value.clone();
-    payload["action"] = if action == "enable-codex" {
-        "enable_codex"
-    } else {
-        action
+    payload["action"] = match action {
+        "enable-codex" => "enable_codex",
+        "enable-claude" => "enable_claude",
+        other => other,
     }
     .into();
     Ok(payload)

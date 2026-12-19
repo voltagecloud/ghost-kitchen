@@ -74,6 +74,10 @@ pub const CLAUDE_ACCOUNT_PATH: &str = "/var/lib/buzz/claude-account";
 pub const CLAUDE_ACCOUNT_CLAIM_PREFIX: &str = "claude-account-";
 /// The resolved generation credential populated by the managed routing target.
 pub const GEMINI_LAUNCH_LOGIN: &str = "BUZZ_ROUTED_GEMINI_LOGIN";
+/// The Claude token in a manager-authorized generation's launch Secret.
+pub const CLAUDE_LAUNCH_TOKEN: &str = "BUZZ_ROUTED_CLAUDE_TOKEN";
+/// The Claude runner marker set by the manager for subscription launches.
+pub const CLAUDE_RUNNER: &str = "BUZZ_CLAUDE_SUBSCRIPTION_RUNNER";
 /// The Codex token in a manager-authorized generation's launch Secret.
 pub const CODEX_LAUNCH_TOKEN: &str = "BUZZ_ROUTED_CODEX_TOKEN";
 /// The Codex runner must have both this marker and its generation's token.
@@ -251,6 +255,10 @@ pub struct ProviderConfig {
     /// `CLAUDE_CONFIG_DIR`. Only the session manager sets it: a managed
     /// target drops a request's own value.
     pub claude_account: Option<String>,
+    /// The Claude account key backed by a non-refreshing subscription token.
+    /// Carries [`CLAUDE_ACCOUNT_LABEL`] without mounting an account PVC,
+    /// allowing concurrent Pods on the same subscription.
+    pub claude_token_account: Option<String>,
     pub gemini_account: Option<String>,
     /// The Codex work account key, without its provider prefix.
     pub codex_account: Option<String>,
@@ -465,9 +473,20 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
         );
     }
 
+    let claude_token_account = optional_string(cfg, "claude_token_account")?;
+    if let Some(key) = &claude_token_account {
+        if !is_claude_account_key(key) || claude_account.is_some() || pod_options.enable_subagents {
+            return Err("invalid Claude token account launch configuration".into());
+        }
+    }
+
     let gemini_account = optional_string(cfg, "gemini_account")?;
     if let Some(key) = &gemini_account {
-        if !is_claude_account_key(key) || claude_account.is_some() || pod_options.enable_subagents {
+        if !is_claude_account_key(key)
+            || claude_account.is_some()
+            || claude_token_account.is_some()
+            || pod_options.enable_subagents
+        {
             return Err("invalid Gemini account launch configuration".into());
         }
     }
@@ -476,6 +495,7 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
     if let Some(key) = &codex_account {
         if !is_claude_account_key(key)
             || claude_account.is_some()
+            || claude_token_account.is_some()
             || gemini_account.is_some()
             || pod_options.enable_subagents
         {
@@ -492,6 +512,7 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
         service_account,
         pod_options,
         claude_account,
+        claude_token_account,
         gemini_account,
         codex_account,
     })

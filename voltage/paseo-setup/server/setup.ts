@@ -2,7 +2,7 @@ import { registerInvitedTeams } from "./invited-team";
 import { registerBundleUpdates } from "./updates";
 import { registeredAgents, registeredList, registeredRead, registeredApply, registeredSummary } from "../shared/registered-settings";
 import { browserProviders, connectReply, providerConnect, providerConnectCancel, providerConnectCode, providerConnectStatus } from "../shared/provider-connect";
-import { claudeSignin, enableCodex, hostedAccounts, hostedConnect, hostedList, hostedRoster, rosterAccounts, hostedRename, hostedRevoke, hostedRouting, hostedSetDefault, hostedSetMode, hostedSetToken, tokenRefusals, hostedSignin, hostedSigninCancel, hostedSigninStatus, routingPreview, routingRow, ownerDefault, workerAccounts, workerAssign, workerShow } from "../shared/hosted-accounts";
+import { claudeSignin, enableClaude, enableCodex, hostedAccounts, hostedConnect, hostedList, hostedRoster, rosterAccounts, hostedRename, hostedRevoke, hostedRouting, hostedSetDefault, hostedSetMode, hostedSetToken, tokenRefusals, hostedSignin, hostedSigninCancel, hostedSigninStatus, routingPreview, routingRow, ownerDefault, workerAccounts, workerAssign, workerShow } from "../shared/hosted-accounts";
 import { agentSettingsRead, agentSettingsSave, agentSettingsApply, agentSettingsSummary } from "../shared/agent-settings";
 import release from "../shared/release.json";
 import chatgptTarget from "../shared/chatgpt-target.json";
@@ -977,6 +977,13 @@ export default function contribute(server: PluginServerContext) {
     return accountsCall(hostedAccounts, ["enable-codex"], { revision, account }, targetRevision, false,
       { failure: stderr => stderr.includes("invalid_work_accounts") || stderr.includes("work_account_unsupported")
         ? "Could not enable this subscription. Refresh accounts and check that the manager supports Codex workers."
+        : accountsFailure(stderr) });
+  });
+  server.handle(enableClaude, ({ targetRevision, revision, account }) => {
+    if (hosted) throw new Error("Enable Claude for workers on your personal host.");
+    return accountsCall(hostedAccounts, ["enable-claude"], { revision, account }, targetRevision, false,
+      { failure: stderr => stderr.includes("invalid_work_accounts") || stderr.includes("work_account_claude_disabled")
+        ? "Could not enable this subscription. Refresh accounts and check that the manager supports token-backed Claude workers."
         : accountsFailure(stderr) });
   });
   server.handle(hostedRevoke, ({ targetRevision, revision, account }) =>

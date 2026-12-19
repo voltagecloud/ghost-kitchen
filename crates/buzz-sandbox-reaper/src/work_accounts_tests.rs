@@ -647,6 +647,7 @@ fn stored_account(c: char, provider: &str, status: Status, created_at: u64) -> S
                 serde_json::from_value(json!("at-fixture")).unwrap(),
             )
         }),
+        claude_worker: None,
         token: None,
     }
 }
@@ -747,6 +748,152 @@ async fn codex_worker_grants_require_a_saved_token_and_matching_provider_and_sta
         let client = sandbox_fake::client(&state);
         let mut row = stored_account('a', provider, status, 1);
         row.codex_worker = grant;
+        Store::write(
+            client.clone(),
+            NS,
+            owner().public_key(),
+            "",
+            vec![row],
+            Pool::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            Store::load(client, NS, owner().public_key())
+                .await
+                .unwrap_err()["code"],
+            "work_accounts_unavailable"
+        );
+    }
+}
+
+#[tokio::test]
+async fn claude_worker_grants_support_new_and_legacy_ready_upgrade_and_reject_invalid_states() {
+    let state = fresh();
+    let store = call(
+        &state,
+        json!({"action":"connect","revision":"","provider":"claude","alias":"Team A"}),
+        true,
+    )
+    .await;
+    let id = store["accounts"][0]["id"].as_str().unwrap().to_owned();
+    // Enabling without a saved token fails.
+    assert_eq!(
+        call(
+            &state,
+            json!({"action":"enable_claude","revision":store["revision"],"account":id}),
+            true
+        )
+        .await["code"],
+        "invalid_work_accounts"
+    );
+    // Reject extra fields.
+    assert!(serde_json::from_value::<Request>(
+        json!({"action":"enable_claude","revision":store["revision"],"account":id,"token":CLAUDE_TOKEN})
+    )
+    .is_err());
+    // Save token, then enable_claude marks Ready + worker_token: true.
+    let saved = call(
+        &state,
+        json!({"action":"set_token","revision":store["revision"],"account":id,"token":CLAUDE_TOKEN}),
+        true,
+    )
+    .await;
+    assert_eq!(saved["accounts"][0]["status"], "pending");
+    assert!(saved["accounts"][0].get("worker_token").is_none());
+    let enabled = call(
+        &state,
+        json!({"action":"enable_claude","revision":saved["revision"],"account":id}),
+        true,
+    )
+    .await;
+    assert_eq!(enabled["ok"], true, "{enabled}");
+    assert_eq!(enabled["accounts"][0]["status"], "ready");
+    assert_eq!(enabled["accounts"][0]["worker_token"], true);
+    assert!(!enabled.to_string().contains(CLAUDE_TOKEN));
+    // Idempotent retry at stale revision succeeds.
+    assert_eq!(
+        call(
+            &state,
+            json!({"action":"enable_claude","revision":saved["revision"],"account":id}),
+            true
+        )
+        .await,
+        enabled
+    );
+    // Revoke writes credential-free tombstone and clears worker_token.
+    let revoked = call(
+        &state,
+        json!({"action":"revoke","revision":enabled["revision"],"account":id}),
+        true,
+    )
+    .await;
+    assert_eq!(revoked["ok"], true);
+    assert_eq!(revoked["accounts"][0]["status"], "revoked");
+    assert!(revoked["accounts"][0].get("worker_token").is_none());
+    let loaded = Store::load(sandbox_fake::client(&state), NS, owner().public_key())
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded.accounts[0].claude_worker,
+        Some(ClaudeWorker::Revoked)
+    );
+
+    // In-place upgrade of a legacy PVC-backed Ready Claude account.
+    let state = fresh();
+    let client = sandbox_fake::client(&state);
+    let legacy = stored_account('b', "claude", Status::Ready, 1);
+    let written = Store::write(
+        client.clone(),
+        NS,
+        owner().public_key(),
+        "",
+        vec![legacy.clone()],
+        Pool::default(),
+    )
+    .await
+    .unwrap();
+    let with_token = call(
+        &state,
+        json!({"action":"set_token","revision":written.revision,"account":legacy.id,"token":CLAUDE_TOKEN}),
+        true,
+    )
+    .await;
+    assert_eq!(with_token["accounts"][0]["status"], "ready");
+    assert!(with_token["accounts"][0].get("worker_token").is_none());
+    let upgraded = call(
+        &state,
+        json!({"action":"enable_claude","revision":with_token["revision"],"account":legacy.id}),
+        true,
+    )
+    .await;
+    assert_eq!(upgraded["ok"], true, "{upgraded}");
+    assert_eq!(upgraded["accounts"][0]["status"], "ready");
+    assert_eq!(upgraded["accounts"][0]["worker_token"], true);
+
+    // Malformed claude_worker store entries fail closed.
+    for (provider, status, grant) in [
+        (
+            "claude",
+            Status::Ready,
+            Some(ClaudeWorker::Active(token(CODEX_TOKEN))),
+        ),
+        (
+            "codex",
+            Status::Ready,
+            Some(ClaudeWorker::Active(token(CLAUDE_TOKEN))),
+        ),
+        (
+            "claude",
+            Status::Revoked,
+            Some(ClaudeWorker::Active(token(CLAUDE_TOKEN))),
+        ),
+        ("claude", Status::Pending, Some(ClaudeWorker::Revoked)),
+    ] {
+        let state = fresh();
+        let client = sandbox_fake::client(&state);
+        let mut row = stored_account('a', provider, status, 1);
+        row.claude_worker = grant;
         Store::write(
             client.clone(),
             NS,

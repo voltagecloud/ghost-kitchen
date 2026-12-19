@@ -116,10 +116,13 @@ impl AccountToken {
 /// from silently falling back to the developer profile.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum CodexWorker {
+pub(crate) enum WorkerGrant {
     Active(AccountToken),
     Revoked,
 }
+
+pub(crate) type CodexWorker = WorkerGrant;
+pub(crate) type ClaudeWorker = WorkerGrant;
 
 /// One stored account. Only enrollment sets `org` and `ready`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +139,8 @@ pub(crate) struct Stored {
     pub(crate) gemini_login: Option<GeminiLogin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_worker: Option<CodexWorker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claude_worker: Option<ClaudeWorker>,
     /// The subscription token for the owner's hosted Paseo assistant. A
     /// manager older than this field refuses a store that has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +159,17 @@ impl Stored {
         }
     }
 
+    pub(crate) fn claude_worker_token(&self) -> Option<&AccountToken> {
+        match &self.claude_worker {
+            Some(ClaudeWorker::Active(token))
+                if self.provider == crate::routing::CLAUDE && self.status == Status::Ready =>
+            {
+                Some(token)
+            }
+            _ => None,
+        }
+    }
+
     fn view(&self) -> Account {
         Account {
             id: self.id.clone(),
@@ -163,6 +179,8 @@ impl Stored {
             status: self.status,
             cleanup_pending: false,
             token: self.token.is_some(),
+            worker_token: self.provider == crate::routing::CLAUDE
+                && matches!(self.claude_worker, Some(ClaudeWorker::Active(_))),
         }
     }
 }
@@ -293,6 +311,20 @@ impl Store {
                         (Some(_), _, _) | (None, "codex", Status::Ready) => false,
                         (None, _, _) => true,
                     }
+                    && match (
+                        &account.claude_worker,
+                        account.provider.as_str(),
+                        account.status,
+                    ) {
+                        (
+                            Some(ClaudeWorker::Active(token)),
+                            "claude",
+                            Status::Ready | Status::OnHold,
+                        ) => token.allowed("claude"),
+                        (Some(ClaudeWorker::Revoked), "claude", Status::Revoked) => true,
+                        (Some(_), _, _) => false,
+                        (None, _, _) => true,
+                    }
                     && account.token.as_ref().is_none_or(|token| {
                         account.status != Status::Revoked && token.allowed(&account.provider)
                     })
@@ -395,6 +427,9 @@ pub(crate) enum Request {
     /// Authorize the saved workspace token for this owner's Codex workers.
     #[serde(rename = "enable_codex")]
     EnableCodex { revision: String, account: String },
+    /// Authorize the saved Claude subscription token for concurrent Claude workers.
+    #[serde(rename = "enable_claude")]
+    EnableClaude { revision: String, account: String },
     /// Store (`token`) or clear (`null`) the subscription token the owner's
     /// hosted Paseo assistant uses for a Claude or Codex account
     /// ([`hosted_accounts`]). `token` must be present.
@@ -548,7 +583,8 @@ impl Request {
             Self::Revoke { .. }
             | Self::Pool { .. }
             | Self::EnrollGemini { .. }
-            | Self::EnableCodex { .. } => false,
+            | Self::EnableCodex { .. }
+            | Self::EnableClaude { .. } => false,
         }
     }
 
@@ -665,6 +701,7 @@ impl Request {
                     created_at: nostr::Timestamp::now().as_secs(),
                     gemini_login: None,
                     codex_worker: None,
+                    claude_worker: None,
                     token: None,
                 });
                 edit(&revision, accounts, pool).await?
@@ -702,6 +739,27 @@ impl Request {
                     entry.status = Status::Ready;
                 } else if entry.worker_token().is_none()
                     || entry.worker_token() != entry.token.as_ref()
+                {
+                    return Err(failed("invalid_work_accounts"));
+                }
+                edit(&revision, accounts, pool).await?
+            }
+            Self::EnableClaude { revision, account } => {
+                let entry = accounts
+                    .iter_mut()
+                    .find(|a| a.id == account && a.provider == crate::routing::CLAUDE)
+                    .ok_or_else(|| failed("invalid_work_accounts"))?;
+                if entry.status == Status::Pending
+                    || (entry.status == Status::Ready && entry.claude_worker.is_none())
+                {
+                    let token = entry
+                        .token
+                        .clone()
+                        .ok_or_else(|| failed("invalid_work_accounts"))?;
+                    entry.claude_worker = Some(ClaudeWorker::Active(token));
+                    entry.status = Status::Ready;
+                } else if entry.claude_worker_token().is_none()
+                    || entry.claude_worker_token() != entry.token.as_ref()
                 {
                     return Err(failed("invalid_work_accounts"));
                 }
@@ -747,6 +805,9 @@ impl Request {
                 entry.gemini_login = None;
                 if entry.codex_worker.is_some() {
                     entry.codex_worker = Some(CodexWorker::Revoked);
+                }
+                if entry.claude_worker.is_some() {
+                    entry.claude_worker = Some(ClaudeWorker::Revoked);
                 }
                 entry.token = None;
                 edit(&revision, accounts, pool).await?

@@ -165,6 +165,46 @@ class ToolIsolation(unittest.TestCase):
         self.assertEqual(set(configured['BUZZ_ACP_MCP_FORWARD_ENV'].split(',')),
                          {'ANTHROPIC_API_KEY', 'AWS_REGION', 'KUBERNETES_SERVICE_HOST'})
 
+    def test_claude_runner_token_pops_and_validates_subscription_tokens(self):
+        profile = load('agent_profile', 'profile.py')
+        saved = os.environ.copy()
+        clean = {k: v for k, v in saved.items() if k not in (
+            *profile.CLAUDE_RUNNER_FORBIDDEN, 'BUZZ_CLAUDE_SUBSCRIPTION_RUNNER', 'BUZZ_ROUTED_CLAUDE_TOKEN',
+            'BUZZ_CODEX_SUBSCRIPTION_RUNNER', 'BUZZ_ROUTED_CODEX_TOKEN', 'BUZZ_ROUTED_GEMINI_LOGIN',
+            'BUZZ_ACP_AGENT_ARGS', 'BUZZ_ACP_LAUNCH_PREFIX', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
+            'CLAUDE_CODE_OAUTH_TOKEN')}
+        try:
+            # No routed Claude token -> returns None.
+            os.environ.clear()
+            os.environ.update(clean)
+            self.assertIsNone(profile.claude_runner_token('claude-agent-acp', []))
+
+            # Valid token is popped from os.environ before helpers run.
+            os.environ['BUZZ_CLAUDE_SUBSCRIPTION_RUNNER'] = '1'
+            os.environ['BUZZ_ROUTED_CLAUDE_TOKEN'] = 'sk-ant-oat01-Fixture_Token-9'
+            token = profile.claude_runner_token('claude-agent-acp', [])
+            self.assertEqual(token, 'sk-ant-oat01-Fixture_Token-9')
+            self.assertNotIn('BUZZ_ROUTED_CLAUDE_TOKEN', os.environ)
+
+            # Reject missing runner marker, bad prefix, non-claude command, and billing overrides.
+            for env_extra, cmd, args in [
+                ({'BUZZ_CLAUDE_SUBSCRIPTION_RUNNER': '', 'BUZZ_ROUTED_CLAUDE_TOKEN': 'sk-ant-oat01-abc'}, 'claude-agent-acp', []),
+                ({'BUZZ_CLAUDE_SUBSCRIPTION_RUNNER': '1', 'BUZZ_ROUTED_CLAUDE_TOKEN': 'sk-ant-api03-bad'}, 'claude-agent-acp', []),
+                ({'BUZZ_CLAUDE_SUBSCRIPTION_RUNNER': '1', 'BUZZ_ROUTED_CLAUDE_TOKEN': 'sk-ant-oat01-abc'}, 'codex-acp', []),
+                ({'BUZZ_CLAUDE_SUBSCRIPTION_RUNNER': '1', 'BUZZ_ROUTED_CLAUDE_TOKEN': 'sk-ant-oat01-abc'}, 'claude-agent-acp', ['--agent-command=bash']),
+                ({'BUZZ_CLAUDE_SUBSCRIPTION_RUNNER': '1', 'BUZZ_ROUTED_CLAUDE_TOKEN': 'sk-ant-oat01-abc', 'ANTHROPIC_BASE_URL': 'https://x.invalid'}, 'claude-agent-acp', []),
+                ({'BUZZ_CLAUDE_SUBSCRIPTION_RUNNER': '1', 'BUZZ_ROUTED_CLAUDE_TOKEN': 'sk-ant-oat01-abc', 'CLAUDE_CODE_USE_BEDROCK': '1'}, 'claude-agent-acp', []),
+                ({'BUZZ_CLAUDE_SUBSCRIPTION_RUNNER': '1', 'BUZZ_ROUTED_CLAUDE_TOKEN': 'sk-ant-oat01-abc', 'CLAUDE_CODE_OAUTH_TOKEN': 'sk-ant-oat01-inherited'}, 'claude-agent-acp', []),
+            ]:
+                os.environ.clear()
+                os.environ.update(clean)
+                os.environ.update(env_extra)
+                with self.assertRaises(profile.Refused):
+                    profile.claude_runner_token(cmd, args)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
     def test_not_isolated_changes_nothing(self):
         self.assertIsNone(self.mod.apply({'HOME': self.dir.name}))
         self.assertFalse((Path(self.dir.name) / '.claude').exists())

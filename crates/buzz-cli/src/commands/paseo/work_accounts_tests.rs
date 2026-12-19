@@ -25,6 +25,15 @@ fn store_edits_accept_only_their_exact_fields() {
         &json!({"revision":"7","account":id('b'),"token":"at-extra"}).to_string()
     )
     .is_err());
+    assert_eq!(
+        account_request("enable-claude", &enable.to_string()).unwrap(),
+        json!({"action":"enable_claude","revision":"7","account":id('b')})
+    );
+    assert!(account_request(
+        "enable-claude",
+        &json!({"revision":"7","account":id('b'),"token":"sk-ant-oat01-extra"}).to_string()
+    )
+    .is_err());
     let rename = format!(r#"{{"revision":"7","account":"{}","alias":"B"}}"#, id('a'));
     assert_eq!(account_request("rename", &rename).unwrap()["alias"], "B");
     let revoke = format!(r#"{{"revision":"7","account":"{}"}}"#, id('a'));

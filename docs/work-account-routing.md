@@ -61,7 +61,7 @@ Removing an account from Paseo, revoking it, or putting it on hold ends its daem
 
 1. This change: per-account tokens and the picker.
 2. Automatic switch: when a conversation reaches its account's usage limit, continue it on the next ready account, as worker [continuation](#usage-limit-continuation) does.
-3. Owners can authorize saved Codex tokens for workers. Claude workers still require a runner login.
+3. Owners can authorize saved Codex and Claude subscription tokens (`enable_codex`, `enable_claude`) for concurrent workers without a volume lock. Legacy volume-backed Claude accounts remain supported as a single-pod fallback until upgraded.
 
 ## Hosted account contract
 
@@ -285,9 +285,22 @@ Do not remove the marker to restore compatibility. That could silently change bi
 
 ### Claude Code subscription
 
-The route is on whenever the manager has its `claude_runner` settings, which a normal Terraform apply creates. It runs on Voltage's Claude Team subscriptions. Setting `claude_subscription_routing: false` disables the shared runner configuration. It stops new Claude subscription launches and disables Codex worker enrollment and launches. Hosted personal assistants keep their own tokens.
+The route is on whenever the manager has its `claude_runner` settings, which a normal Terraform apply creates. It runs on Voltage's Claude Team subscriptions. Setting `claude_subscription_routing: false` disables the shared runner configuration. It stops new Claude subscription launches and disables Codex and Claude token worker enrollment and launches. Hosted personal assistants keep their own tokens.
 
-The credential never moves. Routing sends the work to the account; it never sends the account's credential to the work.
+#### Concurrent token-backed Claude workers (`enable_claude`)
+
+An owner can save a long-lived, non-refreshing Claude subscription token (`sk-ant-oat01-…`, from `claude setup-token`) via `set_token`, then authorize it for workers with the direct owner-signed `enable_claude` action (`buzz paseo work-accounts enable-claude`, or **Use _name_ for workers** in Ghost Kitchen Setup on a personal host). This works on both a `pending` Claude account and an existing `ready` volume-backed Claude account (upgrading it in place without revoking or recreating it).
+
+- The manager snapshots the token into `claude_worker` (`Active(token)`) in the manager-only Kubernetes account Secret and sets `status: ready` in one conditional write. `list` reports `worker_token: true` (omitted when false) and never returns the token.
+- Later Paseo token edits never redirect worker billing. Revocation clears `token`, records a credential-free `claude_worker: revoked` tombstone, deletes any legacy PVC, and ends every Sandbox and Pod carrying `buzz.voltage.cloud/claude-account=<key>`.
+- Each launch delivers the token through the generation-bound launch Secret (`BUZZ_ROUTED_CLAUDE_TOKEN`), checks it again at credential admission (`Admission::admit`), uses the existing `claude-runner` ServiceAccount and model-free routed profile, carries `buzz.voltage.cloud/claude-account=<key>`, and mounts **no account PVC**.
+- Because the setup token never refreshes and no `ReadWriteOncePod` volume is mounted, token-backed Claude accounts bypass `runner_busy` and `busy_accounts` and run unlimited concurrent threads/agents per subscription.
+- `profile.py` pops `BUZZ_ROUTED_CLAUDE_TOKEN` before running any bootstrap helpers, validates its prefix and the routed profile, and exports `CLAUDE_CODE_OAUTH_TOKEN` only on the final harness `execvpe`.
+- **Rollout.** Deploy the agent image with `claude_runner_token` before running `enable_claude`. An older manager refuses a store with `claude_worker` (`work_accounts_unavailable`), failing closed.
+
+#### Legacy volume-backed runner
+
+An account without `claude_worker` continues to use the legacy `ReadWriteOncePod` EBS volume path as a single-pod fallback until upgraded:
 
 ```mermaid
 flowchart LR

@@ -946,15 +946,24 @@ impl Work {
                     )
                     .await;
                 }
-                if matches!(request, crate::work_accounts::Request::EnableCodex { .. })
-                    && !manager
-                        .config
-                        .routing
-                        .claude
-                        .as_ref()
-                        .is_some_and(|runner| runner.profiles.contains_key(&owner))
+                if matches!(
+                    request,
+                    crate::work_accounts::Request::EnableCodex { .. }
+                        | crate::work_accounts::Request::EnableClaude { .. }
+                ) && !manager
+                    .config
+                    .routing
+                    .claude
+                    .as_ref()
+                    .is_some_and(|runner| runner.profiles.contains_key(&owner))
                 {
-                    return crate::routing::Refusal::Undeliverable.reply(None);
+                    let refusal = match request {
+                        crate::work_accounts::Request::EnableClaude { .. } => {
+                            crate::routing::Refusal::ClaudeDisabled
+                        }
+                        _ => crate::routing::Refusal::Undeliverable,
+                    };
+                    return refusal.reply(None);
                 }
                 let revoked = request.revokes().map(str::to_owned);
                 let delivers = request.changes_delivery();

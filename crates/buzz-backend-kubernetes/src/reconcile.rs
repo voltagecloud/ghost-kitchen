@@ -686,6 +686,7 @@ mod tests {
             service_account: None,
             pod_options: crate::config::PodOptions::default(),
             claude_account: None,
+            claude_token_account: None,
             gemini_account: None,
             codex_account: None,
         }

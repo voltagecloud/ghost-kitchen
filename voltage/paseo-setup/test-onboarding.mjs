@@ -138,6 +138,8 @@ function fixture() {
     const request = JSON.parse(input || "{}");
     if (rest[0] === "enable-codex") print({ enabled:true, revision:"5",
       accounts:[{ id:request.account, provider:"codex", alias:"B", org:null, status:"ready", token:true }] });
+    else if (rest[0] === "enable-claude") print({ enabled:true, revision:"6",
+      accounts:[{ id:request.account, provider:"claude", alias:"C", org:null, status:"ready", token:true, worker_token:true }] });
     else if (rest[0] === "signin") print({ account: request.account, attempt: "pod-uid-1", state: "starting", needs_code: false });
     else if (rest[0] === "signin-status") print({ account: request.account, attempt: "pod-uid-1", state: "waiting_for_code", needs_code: true, url: "https://claude.com/cai/oauth/authorize?state=s" });
     else if (rest[0] === "signin-code") print({ account: request.account, attempt: request.attempt, state: "verifying", needs_code: false });
@@ -667,6 +669,14 @@ process.stdout.write(fs.readFileSync(profile + "/status.json"));
     const sent = (await state()).accountCalls.at(-1);
     assert.deepEqual(sent.args, ["enable-codex"]);
     assert.deepEqual(JSON.parse(sent.input), enableInput);
+    const enableClaudeInput = { revision: "5", account: "wa_" + "c".repeat(26) };
+    const enabledClaude = await client.invokePluginRpc("buzz-setup", "setup.work-accounts.enable-claude",
+      { targetRevision: (await rpc("status")).targetRevision, ...enableClaudeInput });
+    assert.equal(enabledClaude.accounts[0].status, "ready");
+    assert.equal(enabledClaude.accounts[0].worker_token, true);
+    const sentClaude = (await state()).accountCalls.at(-1);
+    assert.deepEqual(sentClaude.args, ["enable-claude"]);
+    assert.deepEqual(JSON.parse(sentClaude.input), enableClaudeInput);
     const currentRegistered = await registered("read");
     assert.equal(currentRegistered.settings.instructions, "Desktop-created fixture");
     const registeredChange = { ...currentRegistered.settings, model:"synthetic-codex-model" };
@@ -1084,6 +1094,8 @@ else process.exit(2);
     { targetRevision, revision: "4", account: "wa_" + "c".repeat(26) }), /needs your owner key/);
   await assert.rejects(client.invokePluginRpc("buzz-setup", "setup.work-accounts.enable-codex",
     { targetRevision, revision: "4", account: "wa_" + "b".repeat(26) }), /personal host/);
+  await assert.rejects(client.invokePluginRpc("buzz-setup", "setup.work-accounts.enable-claude",
+    { targetRevision, revision: "4", account: "wa_" + "c".repeat(26) }), /personal host/);
   // A subscription token for the hosted Paseo assistant: stdin only, and never in a reply.
   const token = "sk-ant-oat01-Fixture_Secret";
   const setToken = (value) => client.invokePluginRpc("buzz-setup", "setup.work-accounts.set-token",

@@ -446,6 +446,7 @@ async fn gemini_limit_keeps_the_pin_when_a_codex_worker_cannot_deliver_to_claude
         created_at: 1,
         gemini_login: Some(serde_json::from_value(json!(login)).unwrap()),
         codex_worker: None,
+        claude_worker: None,
         token: None,
     });
     Store::write(

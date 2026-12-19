@@ -618,7 +618,7 @@ pub(crate) async fn resolve_binding(
             return pinned(pin, &store, requester, policy.credential_isolation);
         }
         check(&pin.route(), &store).map_err(|refusal| refusal.reply(None))?;
-        let busy = busy_accounts(client, namespace, policy, &routes, own).await?;
+        let busy = busy_accounts(client, namespace, policy, &routes, &store, own).await?;
         let route = select(
             &routes,
             &store,
@@ -652,7 +652,7 @@ pub(crate) async fn resolve_binding(
         // (`auto_routing::fence`).
         *bound = crate::auto_routing::fence(client, namespace, saved).await?;
     }
-    let busy = busy_accounts(client, namespace, policy, &routes, own).await?;
+    let busy = busy_accounts(client, namespace, policy, &routes, &store, own).await?;
     let route = select(
         &routes,
         &store,
@@ -904,6 +904,16 @@ fn pinned(
     Ok(Some(Pinned { route }))
 }
 
+/// How a Claude subscription launch authenticates to Claude Code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClaudeAuth {
+    /// Legacy EBS `ReadWriteOncePod` PVC mounted at `CLAUDE_ACCOUNT_PATH` (one Pod at a time).
+    Volume,
+    /// Non-refreshing subscription token delivered in the generation-bound launch Secret
+    /// (unlimited concurrent Pods, no PVC).
+    Token(AccountToken),
+}
+
 /// How a routed launch reaches its account. Login values redact Debug.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Delivery {
@@ -927,19 +937,22 @@ pub(crate) enum Delivery {
         /// The runner proves credential isolation, so it keeps the sharing
         /// manager and admits shared turns. Never set today.
         isolated: bool,
+        auth: ClaudeAuth,
         admission: Admission,
     },
 }
 
 /// What a delivery re-checks at credential admission
 /// ([`buzz_backend_kubernetes::provider::CredentialGate`]): the pinned route
-/// of `owner`'s store, and the exact sign-in delivered for Gemini or Codex.
+/// of `owner`'s store, and the exact sign-in delivered for Gemini, Codex, or
+/// token-backed Claude.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Admission {
     owner: PublicKey,
     route: Route,
     login: Option<crate::work_accounts::GeminiLogin>,
     codex: Option<AccountToken>,
+    claude: Option<AccountToken>,
 }
 
 impl Admission {
@@ -965,6 +978,14 @@ impl Admission {
                 .get(&self.route.account)
                 .and_then(|a| a.worker_token())
                 != self.codex.as_ref()
+        {
+            return Err(refuse(Refusal::NotEnrolled));
+        }
+        if self.claude.is_some()
+            && store
+                .get(&self.route.account)
+                .and_then(|a| a.claude_worker_token())
+                != self.claude.as_ref()
         {
             return Err(refuse(Refusal::NotEnrolled));
         }
@@ -998,12 +1019,19 @@ impl Admission {
 /// turns that are not the owner's.
 const RUNNER_STRIPPED: &[&str] = &[
     "BUZZ_ACP_SHARING_MANAGER",
+    "BUZZ_ACP_AGENT_ARGS",
+    "BUZZ_ACP_LAUNCH_PREFIX",
+    "BUZZ_CLAUDE_SUBSCRIPTION_RUNNER",
+    "BUZZ_ROUTED_CLAUDE_TOKEN",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
     "CLAUDE_CONFIG_DIR",
     "BUZZ_DEVELOPER_PROFILE_ARN",
 ];
@@ -1212,6 +1240,7 @@ impl Delivery {
             service_account,
             profile,
             isolated,
+            auth,
             ..
         } = self
         else {
@@ -1241,7 +1270,18 @@ impl Delivery {
             strip(&mut launch.policy_env);
         }
         defaults.insert("service_account".into(), service_account.clone().into());
-        defaults.insert("claude_account".into(), key.clone().into());
+        match auth {
+            ClaudeAuth::Volume => {
+                defaults.insert("claude_account".into(), key.clone().into());
+            }
+            ClaudeAuth::Token(token) => {
+                defaults.insert("claude_token_account".into(), key.clone().into());
+                env.insert(
+                    buzz_backend_kubernetes::CLAUDE_LAUNCH_TOKEN.into(),
+                    token.value().to_owned(),
+                );
+            }
+        }
         if let Some(options) = defaults
             .get_mut("pod_options")
             .and_then(Value::as_object_mut)
@@ -1254,7 +1294,7 @@ impl Delivery {
             env.remove("BUZZ_ACP_SHARING_MANAGER");
         }
         env.insert("BUZZ_DEVELOPER_PROFILE_ARN".into(), profile.clone());
-        env.insert("BUZZ_CLAUDE_SUBSCRIPTION_RUNNER".into(), "1".into());
+        env.insert(buzz_backend_kubernetes::CLAUDE_RUNNER.into(), "1".into());
         // The manager continues a runner's thread after a usage limit
         // (`crate::continuation`), so the harness leaves the notice to it.
         env.insert("BUZZ_ACP_ACCOUNT_CONTINUATION".into(), "true".into());
@@ -1374,14 +1414,41 @@ pub(crate) fn claude_key(account: &str) -> Option<&str> {
         .filter(|key| buzz_backend_kubernetes::is_claude_account_key(key))
 }
 
-/// The account key a live Pod holds, unless the Pod is this thread's own
-/// session. A sign-in runner always counts.
+/// Whether `pod` mounts the `claude-account-<key>` PVC (or is a sign-in Pod,
+/// or has no `spec` in a synthetic test fixture). Token-backed Claude Pods have
+/// a populated `spec` with no `claude-account-*` PVC and never hold the volume.
+fn mounts_claude_volume(pod: &Pod, key: &str) -> bool {
+    if pod
+        .metadata
+        .labels
+        .as_ref()
+        .is_some_and(|labels| labels.contains_key(crate::claude_signin::SIGNIN_LABEL))
+    {
+        return true;
+    }
+    let Some(spec) = pod.spec.as_ref() else {
+        return true;
+    };
+    let expected = crate::claude_signin::claim(key);
+    spec.volumes.as_deref().unwrap_or_default().iter().any(|v| {
+        v.persistent_volume_claim
+            .as_ref()
+            .is_some_and(|claim| claim.claim_name == expected)
+    })
+}
+
+/// The account key a live Pod holds on its volume, unless the Pod is this
+/// thread's own session. A sign-in runner always counts; a token-backed Claude
+/// Pod mounts no volume and never counts.
 fn held_key(pod: &Pod, own: Option<(PublicKey, &str, &str)>) -> Option<String> {
     let key = pod
         .metadata
         .labels
         .as_ref()
         .and_then(|labels| labels.get(buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL))?;
+    if !mounts_claude_volume(pod, key) {
+        return None;
+    }
     let ended = pod
         .status
         .as_ref()
@@ -1418,20 +1485,28 @@ pub(crate) async fn runner_busy(
         .any(|pod| held_key(pod, own).as_deref() == Some(key)))
 }
 
-/// The Claude accounts of `routes` whose runner serves another thread, by
-/// account ID. Lists Pods only when the list has a Claude entry and the
-/// Claude route is on.
+/// The legacy volume-backed Claude accounts of `routes` whose runner serves
+/// another thread, by account ID. Token-backed Claude accounts never lock a
+/// volume and are never busy. Lists Pods only when the list has a volume-backed
+/// Claude entry and the Claude route is on.
 async fn busy_accounts(
     client: &kube::Client,
     namespace: &str,
     policy: &Policy,
     routes: &[Entry],
+    store: &Store,
     own: (PublicKey, &str, &str),
 ) -> Result<std::collections::BTreeSet<String>, Value> {
     let claude: Vec<(&str, &str)> = routes
         .iter()
         .filter_map(Entry::account)
-        .filter(|route| route.provider == CLAUDE)
+        .filter(|route| {
+            route.provider == CLAUDE
+                && store
+                    .get(&route.account)
+                    .and_then(|account| account.claude_worker_token())
+                    .is_none()
+        })
         .filter_map(|route| Some((route.account.as_str(), claude_key(&route.account)?)))
         .collect();
     if claude.is_empty() || policy.claude.is_none() {
@@ -1483,6 +1558,7 @@ pub(crate) async fn deliver(
                 route: pinned.route.clone(),
                 login: Some(login),
                 codex: None,
+                claude: None,
             },
         });
     }
@@ -1516,6 +1592,7 @@ pub(crate) async fn deliver(
                 route: pinned.route.clone(),
                 login: None,
                 codex: Some(token.clone()),
+                claude: None,
             },
         });
     }
@@ -1532,6 +1609,30 @@ pub(crate) async fn deliver(
         .ok_or_else(|| Refusal::ClaudeDisabled.reply(None))?;
     claude_command(saved.payload["launch"]["command"].as_str())?;
     let key = claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
+    let store = Store::load(client.clone(), namespace, saved.owner)
+        .await
+        .map_err(|_| Refusal::Store.reply(None))?;
+    check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
+    if let Some(token) = store
+        .get(&pinned.route.account)
+        .and_then(|account| account.claude_worker_token())
+    {
+        sync_routed_profile(&runner.store, profile).await?;
+        return Ok(Delivery::Claude {
+            key: key.to_owned(),
+            service_account: runner.service_account.clone(),
+            profile: profile.routed.clone(),
+            isolated: policy.credential_isolation,
+            auth: ClaudeAuth::Token(token.clone()),
+            admission: Admission {
+                owner: saved.owner,
+                route: pinned.route.clone(),
+                login: None,
+                codex: None,
+                claude: Some(token.clone()),
+            },
+        });
+    }
     let channel = scope["channel_id"].as_str().unwrap_or_default();
     let root = scope["thread_root"].as_str().unwrap_or_default();
     if runner_busy(client, namespace, key, Some((saved.agent, channel, root))).await? {
@@ -1543,11 +1644,13 @@ pub(crate) async fn deliver(
         service_account: runner.service_account.clone(),
         profile: profile.routed.clone(),
         isolated: policy.credential_isolation,
+        auth: ClaudeAuth::Volume,
         admission: Admission {
             owner: saved.owner,
             route: pinned.route.clone(),
             login: None,
             codex: None,
+            claude: None,
         },
     })
 }

@@ -23,10 +23,10 @@ export const accountAlias = z.string().refine(alias => {
 }, "Use 1 to 48 visible characters for the account name.");
 const revision = z.string().max(256);
 export const accountStatus = z.enum(["pending", "ready", "revoked", "on_hold"]);
-/** `token` is true when the account holds a subscription token for Paseo; older managers omit it. */
+/** `token` is true when the account holds a subscription token for Paseo; `worker_token` is true when a Claude account uses a concurrent worker token. Older managers omit both. */
 export const hostedAccount = z.object({ id: accountId, provider: z.string().min(1), alias: accountAlias,
   org: z.string().nullable(), status: accountStatus, cleanup_pending: z.boolean().optional(),
-  token: z.boolean().optional() }).strict();
+  token: z.boolean().optional(), worker_token: z.boolean().optional() }).strict();
 export type HostedAccount = z.infer<typeof hostedAccount>;
 /** The owner's pool in priority tiers. Phase 3 selects from it; this editor only shows it. */
 export const accountPool = z.object({ tiers: z.array(z.array(accountId).min(1)).max(4) }).strict();
@@ -80,6 +80,9 @@ export const hostedRename = defineRpc({ name: "setup.work-accounts.rename",
   input: target.extend({ revision: revision.min(1), account: accountId, alias: accountAlias }), output: hostedAccounts });
 /** Authorize the saved workspace token for worker launches with the owner key. */
 export const enableCodex = defineRpc({ name: "setup.work-accounts.enable-codex",
+  input: target.extend({ revision: revision.min(1), account: accountId }).strict(), output: hostedAccounts });
+/** Authorize the saved Claude subscription token for concurrent worker launches with the owner key. */
+export const enableClaude = defineRpc({ name: "setup.work-accounts.enable-claude",
   input: target.extend({ revision: revision.min(1), account: accountId }).strict(), output: hostedAccounts });
 export const hostedRevoke = defineRpc({ name: "setup.work-accounts.revoke",
   input: target.extend({ revision: revision.min(1), account: accountId }), output: hostedAccounts });

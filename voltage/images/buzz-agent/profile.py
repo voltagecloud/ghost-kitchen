@@ -438,9 +438,29 @@ def codex_runner_token(command, arguments):
                                              for arg in arguments),
             'The Codex worker requires the packaged Codex adapter')
     require(not any(os.environ.get(key) for key in (
-        'BUZZ_CLAUDE_SUBSCRIPTION_RUNNER', 'BUZZ_ROUTED_GEMINI_LOGIN', 'BUZZ_ACP_AGENT_ARGS',
-        'BUZZ_ACP_SHARING_MANAGER', 'BUZZ_ACP_LAUNCH_PREFIX', 'OPENAI_BASE_URL', 'CODEX_CONFIG')),
+        'BUZZ_CLAUDE_SUBSCRIPTION_RUNNER', 'BUZZ_ROUTED_CLAUDE_TOKEN', 'BUZZ_ROUTED_GEMINI_LOGIN',
+        'BUZZ_ACP_AGENT_ARGS', 'BUZZ_ACP_SHARING_MANAGER', 'BUZZ_ACP_LAUNCH_PREFIX',
+        'OPENAI_BASE_URL', 'CODEX_CONFIG')),
         'The Codex worker cannot use another provider or shared launch')
+    return value
+
+
+def claude_runner_token(command, arguments):
+    """Take a token-backed Claude generation's token before running any bootstrap helper."""
+    value = os.environ.pop('BUZZ_ROUTED_CLAUDE_TOKEN', None)
+    if value is None:
+        return None
+    marker = os.environ.get('BUZZ_CLAUDE_SUBSCRIPTION_RUNNER')
+    require(marker == '1' and len(value) <= 8192 and re.fullmatch(r'sk-ant-oat01-[A-Za-z0-9_-]+', value),
+            'The Claude worker requires its enrolled subscription token')
+    require(command == 'claude-agent-acp' and not any(arg.split('=')[0] in ('--agent-command', '--agent-args')
+                                                    for arg in arguments),
+            'The Claude account runner runs only Claude Code')
+    require(not any(os.environ.get(key) for key in (
+        *CLAUDE_RUNNER_FORBIDDEN, 'BUZZ_CODEX_SUBSCRIPTION_RUNNER', 'BUZZ_ROUTED_CODEX_TOKEN',
+        'BUZZ_ROUTED_GEMINI_LOGIN', 'BUZZ_ACP_AGENT_ARGS', 'BUZZ_ACP_LAUNCH_PREFIX',
+        'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN')),
+        'The Claude account runner uses only its subscription sign-in')
     return value
 
 
@@ -497,7 +517,7 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
         child.stdout.close()
 
 
-def bootstrap(*, gemini, job_events=None):
+def bootstrap(*, gemini, claude_token=False, job_events=None):
     # This value is bound to the selected Sandbox generation by the manager.
     # Remove it before any helpers run or the environment is copied.
     login = os.environ.pop('BUZZ_ROUTED_GEMINI_LOGIN', None)
@@ -506,6 +526,9 @@ def bootstrap(*, gemini, job_events=None):
     if os.environ.get('BUZZ_CODEX_SUBSCRIPTION_RUNNER') == '1':
         require(not gemini and not deny_only() and profile['models'] == {} and 'codex_login' not in profile,
                 'The Codex worker requires a routed profile without model credentials')
+    if claude_token:
+        require(not gemini and not deny_only() and profile['models'] == {} and 'codex_login' not in profile,
+                'The Claude account runner profile must not hold model credentials')
     if gemini:
         step('checking the Gemini account')
         require(login is not None, 'Assign an enrolled Gemini work account before starting a Gemini session')
@@ -515,7 +538,7 @@ def bootstrap(*, gemini, job_events=None):
     env = os.environ.copy()
     for key in INHERITED_MODEL_VARIABLES:
         require(not env.get(key), 'Model credentials must come from the selected developer profile')
-    if env.get('BUZZ_CLAUDE_SUBSCRIPTION_RUNNER') == '1':
+    if env.get('BUZZ_CLAUDE_SUBSCRIPTION_RUNNER') == '1' and not claude_token:
         step('checking the Claude account runner')
         claude_runner_check(profile, env)
     # Checked non-empty above for a Gemini launch.
@@ -828,6 +851,8 @@ def main():
     if args.action == 'work':
         require('BUZZ_CODEX_SUBSCRIPTION_RUNNER' not in os.environ and 'BUZZ_ROUTED_CODEX_TOKEN' not in os.environ,
                 'Codex account delivery requires a primary session')
+        require('BUZZ_CLAUDE_SUBSCRIPTION_RUNNER' not in os.environ and 'BUZZ_ROUTED_CLAUDE_TOKEN' not in os.environ,
+                'Claude account delivery requires a primary session')
         worker_events = {key: value for key, value in job_events.items()
                          if key == 'BUZZ_JOB_EVENT_SOCKET' and not deny_only()}
         if 'BUZZ_WORKER_JOB_REPO' in os.environ:
@@ -853,12 +878,17 @@ def main():
         selection, remaining = selector.parse_known_args(arguments)
         command_name = selection.agent_command or os.environ.get('BUZZ_ACP_AGENT_COMMAND', '')
         codex_token = codex_runner_token(command_name, arguments)
+        claude_token = claude_runner_token(command_name, arguments)
         if os.environ.get('BUZZ_CLAUDE_SUBSCRIPTION_RUNNER') == '1':
             require(command_name == 'claude-agent-acp'
                     and not any(arg.split('=')[0] in ('--agent-command', '--agent-args') for arg in arguments),
                     'The Claude account runner runs only Claude Code')
         gemini = Path(command_name).name == 'agy'
-        env = bootstrap(gemini=gemini, job_events=job_events)
+        env = (
+            bootstrap(gemini=gemini, claude_token=True, job_events=job_events)
+            if claude_token is not None
+            else bootstrap(gemini=gemini, job_events=job_events)
+        )
         if gemini:
             from buzz_gemini import ACP, GOOGLE_ENV
 
@@ -895,6 +925,10 @@ def main():
             # Only the harness receives this login. Keep it out of setup helpers,
             # saved profiles, checkpoints and the MCP forwarding list.
             env['CODEX_ACCESS_TOKEN'] = codex_token
+        if claude_token is not None:
+            # Only the harness receives this token. Keep it out of setup helpers,
+            # saved profiles, checkpoints and the MCP forwarding list.
+            env['CLAUDE_CODE_OAUTH_TOKEN'] = claude_token
         os.execvpe(harness[0], harness, env | job_events)
 
 
