@@ -3,7 +3,10 @@ import { createHash } from "node:crypto";
 // Only enable process accounting on a cold start with the matching CLI on
 // every provider path. Older bridges have no lease and cannot be counted.
 export const managedAdmission = process.env.BUZZ_BRIDGE_ADMISSION === "1";
-export const MAX_BRIDGES = 40;
+const configuredMaxBridges = Number.parseInt(process.env.BUZZ_MAX_BRIDGES ?? "", 10);
+export const MAX_BRIDGES = Number.isInteger(configuredMaxBridges) && configuredMaxBridges > 0
+  ? configuredMaxBridges
+  : 10000;
 export const MAX_RECORDS = 2000;
 
 // Race only reads. The losing continuation has no journal or dispatch access.
@@ -33,8 +36,8 @@ export async function bridgeCapacity(exec, signal) {
   const result = await exec("buzz", ["bridge-capacity"], 5000, signal);
   if (result.code !== 0) throw new Error("bridge capacity unavailable");
   const snapshot = JSON.parse(result.stdout);
-  if (snapshot?.limit !== MAX_BRIDGES || !Number.isInteger(snapshot.free)
-    || snapshot.free < 0 || snapshot.free > MAX_BRIDGES
+  if (!Number.isInteger(snapshot?.limit) || snapshot.limit < 1 || !Number.isInteger(snapshot.free)
+    || snapshot.free < 0 || snapshot.free > snapshot.limit
     || typeof snapshot.contention !== "string" || !/^[a-f0-9-]{36}$/.test(snapshot.contention)) {
     throw new Error("invalid bridge capacity");
   }

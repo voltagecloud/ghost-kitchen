@@ -14,11 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
-use axum::extract::{DefaultBodyLimit, Request as AxumRequest, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request as AxumRequest, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as HttpResponse};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use buzz_backend_kubernetes::lifecycle::{
     annotation, sandbox_resource, CHANNEL, INITIAL_POD, LABEL_MANAGED_BY, MANAGED_BY, OWNER, THREAD,
@@ -105,7 +105,9 @@ struct AppState {
     token_file: Arc<PathBuf>,
 }
 
-/// Build the authenticated direct-jobs router (`/v1/jobs/start`, `/v1/jobs/stop`).
+/// Build the authenticated direct-jobs & cluster-internal management router
+/// (`/v1/jobs/start`, `/v1/jobs/stop`, `/v1/work-accounts/{developer}`,
+/// `/v1/work-accounts/{developer}/token`).
 pub(crate) fn router(manager: Arc<Manager>, token_file: PathBuf) -> Router {
     let state = AppState {
         manager,
@@ -114,6 +116,14 @@ pub(crate) fn router(manager: Arc<Manager>, token_file: PathBuf) -> Router {
     Router::new()
         .route("/v1/jobs/start", post(handle_start))
         .route("/v1/jobs/stop", post(handle_stop))
+        .route(
+            "/v1/work-accounts/{developer}",
+            get(handle_list_work_accounts),
+        )
+        .route(
+            "/v1/work-accounts/{developer}/token",
+            post(handle_set_work_account_token),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer_auth,
@@ -167,14 +177,35 @@ pub struct DirectJobEvents {
     pub ingest_url: Option<String>,
     #[serde(default)]
     pub ingest_token: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_allow_open_revision")]
     pub allow_open_revision: bool,
     #[serde(default = "default_isolated")]
     pub isolated: bool,
 }
 
+fn default_allow_open_revision() -> bool {
+    true
+}
+
 fn default_isolated() -> bool {
     true
+}
+
+/// Request payload for `POST /v1/work-accounts/{developer}/token`.
+/// Deliberately omits `Debug` so subscription tokens are never formatted.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectWorkAccountTokenRequest {
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default, deserialize_with = "Option::deserialize")]
+    pub token: Option<String>,
 }
 
 /// Response payload for `POST /v1/jobs/start`.
@@ -245,16 +276,23 @@ impl ApiError {
             .unwrap_or("request refused")
             .to_owned();
         let status = match code.as_str() {
-            "unauthorized_owner" | "signer_mismatch" | "job_controller_denied" => {
-                StatusCode::FORBIDDEN
-            }
+            "unauthorized_owner"
+            | "signer_mismatch"
+            | "job_controller_denied"
+            | "work_accounts_disabled" => StatusCode::FORBIDDEN,
             "launch_not_registered" => StatusCode::NOT_FOUND,
             "session_ended"
             | "session_ending"
             | "session_deleting"
             | "config_differs"
-            | "job_binding_conflict" => StatusCode::CONFLICT,
-            "job_bind_invalid" | "job_bind_expired" | "invalid_start" => StatusCode::BAD_REQUEST,
+            | "job_binding_conflict"
+            | "work_accounts_conflict"
+            | "work_account_limit"
+            | "work_account_busy" => StatusCode::CONFLICT,
+            "work_account_delivery_failed" => StatusCode::BAD_GATEWAY,
+            "job_bind_invalid" | "job_bind_expired" | "invalid_start" | "invalid_work_accounts" => {
+                StatusCode::BAD_REQUEST
+            }
             _ => default_status,
         };
         Self {
@@ -940,6 +978,133 @@ async fn handle_stop(
     }))
 }
 
+async fn handle_list_work_accounts(
+    State(state): State<AppState>,
+    AxumPath(developer_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let developer = state
+        .manager
+        .config()
+        .developer_by_id(&developer_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "unknown_developer",
+                "developer is not configured",
+            )
+        })?;
+    let mut reply = crate::work_accounts::Request::List { relay: None }
+        .run(
+            state.manager.client().clone(),
+            &developer.namespace,
+            developer.owner,
+            state.manager.routing().enabled,
+        )
+        .await;
+    if reply["ok"] != true {
+        return Err(ApiError::from_value(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            reply,
+        ));
+    }
+    crate::claude_signin::mark_cleanup(state.manager.client(), &developer.namespace, &mut reply)
+        .await;
+    Ok(Json(reply))
+}
+
+async fn handle_set_work_account_token(
+    State(state): State<AppState>,
+    AxumPath(developer_id): AxumPath<String>,
+    Json(req): Json<DirectWorkAccountTokenRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let developer = state
+        .manager
+        .config()
+        .developer_by_id(&developer_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "unknown_developer",
+                "developer is not configured",
+            )
+        })?;
+    if !state.manager.routing().enabled {
+        return Err(ApiError::from_value(
+            StatusCode::FORBIDDEN,
+            crate::work_accounts::failed("work_accounts_disabled"),
+        ));
+    }
+    let client = state.manager.client().clone();
+    let store =
+        crate::work_accounts::Store::load(client.clone(), &developer.namespace, developer.owner)
+            .await
+            .map_err(|err| ApiError::from_value(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+
+    let (account, revision) = if let Some(account) = req.account {
+        (account, req.revision.unwrap_or(store.revision))
+    } else if let Some(provider) = req.provider {
+        if let Some(existing) = store.accounts.iter().find(|a| {
+            a.provider == provider
+                && a.status != buzz_session_control::work_accounts::Status::Revoked
+        }) {
+            (existing.id.clone(), req.revision.unwrap_or(store.revision))
+        } else {
+            let connect = crate::work_accounts::Request::Connect {
+                revision: req.revision.unwrap_or(store.revision),
+                provider,
+                alias: req.alias,
+            }
+            .run(client.clone(), &developer.namespace, developer.owner, true)
+            .await;
+            if connect["ok"] != true {
+                return Err(ApiError::from_value(StatusCode::BAD_REQUEST, connect));
+            }
+            let created_id = connect["accounts"]
+                .as_array()
+                .and_then(|list| list.last())
+                .and_then(|entry| entry["id"].as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "work_accounts_unavailable",
+                        "could not read created work account ID",
+                    )
+                })?;
+            let next_rev = connect["revision"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_default();
+            (created_id, next_rev)
+        }
+    } else {
+        return Err(ApiError::bad_request(
+            "invalid_work_accounts",
+            "provide either account or provider",
+        ));
+    };
+
+    let mut reply = crate::work_accounts::Request::SetToken {
+        revision,
+        account,
+        token: req.token.map(crate::work_accounts::AccountToken::new),
+    }
+    .run(client.clone(), &developer.namespace, developer.owner, true)
+    .await;
+    if reply["ok"] != true {
+        return Err(ApiError::from_value(StatusCode::BAD_REQUEST, reply));
+    }
+    crate::claude_signin::mark_cleanup(&client, &developer.namespace, &mut reply).await;
+    state
+        .manager
+        .notify_work_accounts_changed(&developer)
+        .await
+        .map_err(|err| ApiError::from_value(StatusCode::BAD_GATEWAY, err))?;
+    Ok(Json(reply))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,6 +1214,22 @@ mod tests {
 
         fn app(&self) -> Router {
             router(Arc::clone(&self.manager), self.token_file.clone())
+        }
+
+        async fn get(&self, path: &str, token: Option<&str>) -> (StatusCode, Value) {
+            let mut req = axum::http::Request::get(path);
+            if let Some(tok) = token {
+                req = req.header(axum::http::header::AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            let resp = self
+                .app()
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+            (status, json)
         }
 
         async fn post(&self, path: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
@@ -1397,5 +1578,375 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::OK, "reply={reply}");
         assert_eq!(reply["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn direct_start_works_with_zero_nostr_ceremony_no_auth_tag_no_owner_no_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = "pure-http-direct-jobs-token-0123456789".to_owned();
+        let token_file = dir.path().join("jobs.token");
+        std::fs::write(&token_file, format!("{token}\n")).unwrap();
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+        let mgr_keys = Keys::generate();
+        let owner = Keys::generate();
+        let agent = Keys::generate();
+        let relay = "wss://relay.example.invalid".to_owned();
+
+        // Developer configured WITHOUT `job_controller_pubkey`.
+        let cfg_json = json!({
+            "version": 1,
+            "checkpoint_bucket": "agent-checkpoints-dev",
+            "developers": {
+                "dev": {
+                    "owner_pubkey": owner.public_key().to_hex(),
+                    "namespace": "agent-ns-dev",
+                    "profile_secret_arn": "arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/dev/profile-AbCdEf"
+                }
+            }
+        });
+        let cfg = ManagerConfig::parse(&cfg_json.to_string()).unwrap();
+        let state = sandbox_fake::Shared::default();
+        let client = sandbox_fake::client(&state);
+        let image = format!("ghcr.io/example/buzz-agent@sha256:{}", "a".repeat(64));
+        let defaults: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "image": image,
+            "service_account": "agent-workspace",
+            "pod_options": {"active_deadline_seconds": 3600}
+        }))
+        .unwrap();
+        let manager = Arc::new(
+            Manager::new(
+                mgr_keys,
+                cfg,
+                client.clone(),
+                crate::enroll::tests::offline(Default::default()),
+            )
+            .with_sandbox_defaults(defaults)
+            .with_list_relay(&relay, None),
+        );
+        let auth_tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap();
+        let reg_payload = json!({
+            "relay_url": relay,
+            "private_key_nsec": agent.secret_key().to_bech32().unwrap(),
+            "auth_tag": auth_tag,
+            "launch": {"owner_pubkey": owner.public_key().to_hex(), "env": {}}
+        });
+        Registration::new(owner.public_key(), agent.public_key(), reg_payload)
+            .unwrap()
+            .save(client, "agent-ns-dev")
+            .await
+            .unwrap();
+
+        let f = TestFixture {
+            _dir: dir,
+            token_file,
+            token,
+            state,
+            manager,
+            owner,
+            controller: Keys::generate(),
+            agent,
+        };
+        let channel_id = Uuid::new_v4();
+        let thread_root = EventId::from_byte_array([0x42; 32]).to_hex();
+
+        // Zero Nostr ceremony: no owner_pubkey, no auth_tag, no job_events.owner, no job_events.grant.
+        let (status, reply) = f
+            .post(
+                "/v1/jobs/start",
+                Some(&f.token),
+                json!({
+                    "developer": "dev",
+                    "agent_pubkey": f.agent.public_key().to_hex(),
+                    "channel_id": channel_id,
+                    "thread_root": thread_root,
+                    "job_events": {
+                        "scope": {
+                            "kitchen": "kitchen-1",
+                            "run": "run-pure-http",
+                            "session": "session-1",
+                            "attempt": "attempt-1",
+                            "project": "order-up"
+                        },
+                        "ingest_url": "http://order-up.buzz-paseo.svc.cluster.local:8741/api/v1/job-events",
+                        "ingest_token": "scoped-http-ingest-token"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        assert_eq!(reply["ok"], true);
+        let sandbox_name = reply["sandbox_name"].as_str().unwrap();
+        let state = f.state.lock().unwrap();
+        let sandbox = state.sandboxes.get(sandbox_name).unwrap();
+        let spec = &sandbox["spec"]["podTemplate"]["spec"];
+        // Verify limits.cpu is omitted by default (no CFS throttling).
+        assert!(spec["containers"][0]["resources"]["limits"]
+            .get("cpu")
+            .is_none());
+        let launch_secret_name = spec["containers"][0]["envFrom"][0]["secretRef"]["name"]
+            .as_str()
+            .unwrap();
+        let data = &state.secrets[launch_secret_name]["data"];
+        assert!(data.get("BUZZ_JOB_EVENT_OWNER").is_none());
+        assert!(data.get("BUZZ_JOB_EVENT_GRANT").is_none());
+        assert_eq!(
+            decode_secret_val(&data["BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION"]),
+            "1"
+        );
+    }
+
+    #[tokio::test]
+    async fn work_accounts_http_api_sets_claude_token_ready_and_launches_concurrent_pods() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = "direct-work-accounts-token-0123456789".to_owned();
+        let token_file = dir.path().join("jobs.token");
+        std::fs::write(&token_file, format!("{token}\n")).unwrap();
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+        let mgr_keys = Keys::generate();
+        let owner = Keys::generate();
+        let agent = Keys::generate();
+        let relay = "wss://relay.example.invalid".to_owned();
+        let legacy_profile = "arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/dev/profile-AbCdEf";
+        let routed_profile = "arn:aws:secretsmanager:us-west-2:000000000000:secret:voltage/staging/agents/dev/routed-profile-AbCdEf";
+
+        let cfg_json = json!({
+            "version": 1,
+            "checkpoint_bucket": "agent-checkpoints-dev",
+            "work_account_routing": true,
+            "claude_subscription_routing": true,
+            "claude_runner": {
+                "service_account": "claude-runner",
+                "signin_service_account": "claude-signin",
+                "storage_class": "gp3",
+                "storage_size": "1Gi"
+            },
+            "developers": {
+                "dev": {
+                    "owner_pubkey": owner.public_key().to_hex(),
+                    "namespace": "agent-ns-dev",
+                    "profile_secret_arn": legacy_profile,
+                    "routed_profile_secret_arn": routed_profile
+                }
+            }
+        });
+        #[derive(Default)]
+        struct TestProfileStore {
+            values: std::sync::Mutex<BTreeMap<String, String>>,
+        }
+        impl crate::enroll::ProfileStore for TestProfileStore {
+            fn get<'a>(
+                &'a self,
+                arn: &'a str,
+                _region: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                Option<crate::enroll::Stored>,
+                                crate::enroll::StoreFailed,
+                            >,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    Ok(self
+                        .values
+                        .lock()
+                        .unwrap()
+                        .get(arn)
+                        .map(|text| crate::enroll::Stored {
+                            text: zeroize::Zeroizing::new(text.clone()),
+                            version_id: "v".into(),
+                            created: None,
+                        }))
+                })
+            }
+
+            fn put<'a>(
+                &'a self,
+                arn: &'a str,
+                _region: &'a str,
+                profile: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<String, crate::enroll::StoreFailed>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    self.values
+                        .lock()
+                        .unwrap()
+                        .insert(arn.into(), profile.into());
+                    Ok("v".into())
+                })
+            }
+        }
+
+        let mut cfg = ManagerConfig::parse(&cfg_json.to_string()).unwrap();
+        let profile_store = Arc::new(TestProfileStore::default());
+        profile_store.values.lock().unwrap().insert(
+            legacy_profile.to_owned(),
+            json!({
+                "version": 1,
+                "developer": "dev",
+                "owner_pubkey": owner.public_key().to_hex(),
+                "git": {"name": "Dev", "email": "dev@example.invalid", "ssh_signing_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n"},
+                "github": {"login": "dev", "token": "gh"},
+                "via": {"profile": "[providers.f]\ntype=\"f\"\n[services.f]\nprovider=\"f\"\n", "op_token": "op"},
+                "models": {"anthropic_api_key": "should-never-reach-runner"}
+            })
+            .to_string(),
+        );
+        cfg.routing.claude.as_mut().unwrap().store =
+            crate::routing::ProfileStore(Some(profile_store));
+        let state = sandbox_fake::Shared::default();
+        let client = sandbox_fake::client(&state);
+        let image = format!("ghcr.io/example/buzz-agent@sha256:{}", "a".repeat(64));
+        let defaults: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "image": image,
+            "service_account": "agent-workspace",
+            "pod_options": {"active_deadline_seconds": 3600}
+        }))
+        .unwrap();
+        let manager = Arc::new(
+            Manager::new(
+                mgr_keys,
+                cfg,
+                client.clone(),
+                crate::enroll::tests::offline(Default::default()),
+            )
+            .with_sandbox_defaults(defaults)
+            .with_list_relay(&relay, None),
+        );
+        let auth_tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap();
+        let reg_payload = json!({
+            "relay_url": relay,
+            "private_key_nsec": agent.secret_key().to_bech32().unwrap(),
+            "auth_tag": auth_tag,
+            "launch": {
+                "command": "claude-agent-acp",
+                "owner_pubkey": owner.public_key().to_hex(),
+                "env": {}
+            }
+        });
+        Registration::new(owner.public_key(), agent.public_key(), reg_payload)
+            .unwrap()
+            .save(client, "agent-ns-dev")
+            .await
+            .unwrap();
+
+        let f = TestFixture {
+            _dir: dir,
+            token_file,
+            token,
+            state,
+            manager,
+            owner,
+            controller: Keys::generate(),
+            agent,
+        };
+
+        // Unauthenticated requests are rejected with 401.
+        let (status, _) = f.get("/v1/work-accounts/dev", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Configure a Claude subscription setup token via HTTP (zero Nostr signing!).
+        let setup_token = "sk-ant-oat01-sharedConcurrentSubscriptionToken_123";
+        let (status, reply) = f
+            .post(
+                "/v1/work-accounts/dev/token",
+                Some(&f.token),
+                json!({
+                    "provider": "claude",
+                    "alias": "Shared Claude",
+                    "token": setup_token
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "reply={reply}");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["accounts"][0]["status"], "ready");
+        assert_eq!(reply["accounts"][0]["token"], true);
+        assert!(!reply.to_string().contains(setup_token));
+
+        let (status, listed) = f.get("/v1/work-accounts/dev", Some(&f.token)).await;
+        assert_eq!(status, StatusCode::OK, "listed={listed}");
+        assert_eq!(listed["accounts"][0]["status"], "ready");
+        assert_eq!(listed["accounts"][0]["token"], true);
+        let account_id = listed["accounts"][0]["id"].as_str().unwrap().to_owned();
+        let account_key = crate::routing::claude_key(&account_id).unwrap().to_owned();
+
+        // Launch 2 concurrent Claude pods in separate threads on the SAME account!
+        let channel_id = Uuid::new_v4();
+        let mut sandbox_names = Vec::new();
+        for byte in [0x11u8, 0x22u8] {
+            let thread_root = EventId::from_byte_array([byte; 32]).to_hex();
+            let (status, start) = f
+                .post(
+                    "/v1/jobs/start",
+                    Some(&f.token),
+                    json!({
+                        "developer": "dev",
+                        "agent_pubkey": f.agent.public_key().to_hex(),
+                        "channel_id": channel_id,
+                        "thread_root": thread_root,
+                        "job_events": {
+                            "scope": {
+                                "kitchen": "kitchen-1",
+                                "run": format!("run-{byte:02x}"),
+                                "session": format!("session-{byte:02x}"),
+                                "attempt": "attempt-1",
+                                "project": "order-up"
+                            },
+                            "ingest_url": "http://order-up.buzz-paseo.svc.cluster.local:8741/api/v1/job-events",
+                            "ingest_token": "scoped-http-ingest-token"
+                        }
+                    }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "concurrent start failed: {start}");
+            sandbox_names.push(start["sandbox_name"].as_str().unwrap().to_owned());
+        }
+        assert_ne!(sandbox_names[0], sandbox_names[1]);
+
+        let state = f.state.lock().unwrap();
+        for name in &sandbox_names {
+            let sandbox = state.sandboxes.get(name).expect("sandbox created");
+            let template = &sandbox["spec"]["podTemplate"];
+            assert_eq!(
+                template["metadata"]["labels"][buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL],
+                account_key
+            );
+            assert_eq!(template["spec"]["serviceAccountName"], "claude-runner");
+            // Zero EBS PVC mounted!
+            assert!(template["spec"]["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v.get("persistentVolumeClaim").is_none()));
+            let launch_secret = template["spec"]["containers"][0]["envFrom"][0]["secretRef"]
+                ["name"]
+                .as_str()
+                .unwrap();
+            let data = &state.secrets[launch_secret]["data"];
+            assert_eq!(
+                decode_secret_val(&data[buzz_backend_kubernetes::CLAUDE_RUNNER]),
+                "1"
+            );
+            assert_eq!(
+                decode_secret_val(&data[buzz_backend_kubernetes::CLAUDE_LAUNCH_TOKEN]),
+                setup_token
+            );
+            assert_eq!(
+                decode_secret_val(&data["BUZZ_DEVELOPER_PROFILE_ARN"]),
+                routed_profile
+            );
+        }
     }
 }

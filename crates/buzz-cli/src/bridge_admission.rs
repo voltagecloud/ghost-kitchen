@@ -8,7 +8,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const LIMIT: usize = 40;
+/// Default bridge lease count. High enough that host memory, not a fixed
+/// software cap, bounds concurrent bridges. `BUZZ_MAX_BRIDGES` overrides it;
+/// the Paseo daemon reads the same variable (`bridge-capacity.mjs`).
+const DEFAULT_LIMIT: usize = 10_000;
+
+fn limit() -> usize {
+    std::env::var("BUZZ_MAX_BRIDGES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_LIMIT)
+}
 
 fn directory() -> Result<PathBuf, CliError> {
     dirs::home_dir()
@@ -86,9 +97,9 @@ fn slot(dir: &Path, index: usize) -> io::Result<Option<File>> {
     }
 }
 
-fn acquire(dir: &Path) -> io::Result<Option<File>> {
+fn acquire(dir: &Path, limit: usize) -> io::Result<Option<File>> {
     let mut gate = gate(dir)?;
-    for i in 0..LIMIT {
+    for i in 0..limit {
         if let Some(lease) = slot(dir, i)? {
             return Ok(Some(lease));
         }
@@ -99,15 +110,21 @@ fn acquire(dir: &Path) -> io::Result<Option<File>> {
     Ok(None)
 }
 
-fn snapshot(dir: &Path) -> io::Result<(usize, Uuid)> {
+fn snapshot(dir: &Path, limit: usize) -> io::Result<(usize, Uuid)> {
     let mut gate = gate(dir)?;
     let mut generation = [0; 16];
     if gate.metadata()?.len() != 0 {
         gate.read_exact(&mut generation)?;
     }
+    // Slot files are created lazily from index 0 upward, so a missing file
+    // is a free slot: never create thousands of files just to count them.
     let mut free = 0;
-    for i in 0..LIMIT {
-        free += usize::from(slot(dir, i)?.is_some());
+    for i in 0..limit {
+        match dir.join(i.to_string()).symlink_metadata() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => free += 1,
+            Err(err) => return Err(err),
+            Ok(_) => free += usize::from(slot(dir, i)?.is_some()),
+        }
     }
     Ok((free, Uuid::from_bytes(generation)))
 }
@@ -120,18 +137,22 @@ fn unavailable(err: io::Error) -> CliError {
 }
 
 pub(crate) fn admit() -> Result<File, CliError> {
-    acquire(&directory()?).map_err(unavailable)?.ok_or_else(|| {
-        CliError::Other(format!(
-            "all {LIMIT} Buzz bridges are in use; retry when a bridge exits"
-        ))
-    })
+    let limit = limit();
+    acquire(&directory()?, limit)
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            CliError::Other(format!(
+                "all {limit} Buzz bridges are in use; retry when a bridge exits"
+            ))
+        })
 }
 
 pub(crate) fn report() -> Result<(), CliError> {
-    let (free, contention) = snapshot(&directory()?).map_err(unavailable)?;
+    let limit = limit();
+    let (free, contention) = snapshot(&directory()?, limit).map_err(unavailable)?;
     println!(
         "{}",
-        serde_json::json!({"limit": LIMIT, "free": free, "contention": contention})
+        serde_json::json!({"limit": limit, "free": free, "contention": contention})
     );
     Ok(())
 }
@@ -141,12 +162,16 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
 
+    const LIMIT: usize = 40;
+
     #[test]
     fn final_slot_is_atomic_and_closed_history_does_not_reserve_it() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path();
-        let leases: Vec<_> = (0..39).map(|_| acquire(dir).unwrap().unwrap()).collect();
-        let (free, generation) = snapshot(dir).unwrap();
+        let leases: Vec<_> = (0..39)
+            .map(|_| acquire(dir, LIMIT).unwrap().unwrap())
+            .collect();
+        let (free, generation) = snapshot(dir, LIMIT).unwrap();
         assert_eq!(free, 1);
         let barrier = Arc::new(Barrier::new(8));
         let winners = std::thread::scope(|scope| {
@@ -155,7 +180,7 @@ mod tests {
                     let barrier = barrier.clone();
                     scope.spawn(move || {
                         barrier.wait();
-                        acquire(dir).unwrap()
+                        acquire(dir, LIMIT).unwrap()
                     })
                 })
                 .collect();
@@ -165,13 +190,26 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(winners.len(), 1);
-        assert_eq!(snapshot(dir).unwrap().0, 0);
+        assert_eq!(snapshot(dir, LIMIT).unwrap().0, 0);
         drop(winners);
-        let (free, later) = snapshot(dir).unwrap();
+        let (free, later) = snapshot(dir, LIMIT).unwrap();
         assert_eq!(free, 1);
         assert_ne!(later, generation);
         drop(leases);
-        assert_eq!(snapshot(dir).unwrap().0, LIMIT);
+        assert_eq!(snapshot(dir, LIMIT).unwrap().0, LIMIT);
+    }
+
+    #[test]
+    fn default_limit_is_high_and_missing_slots_count_free_without_creating_files() {
+        const _: () = assert!(DEFAULT_LIMIT >= 10_000);
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let _held: Vec<_> = (0..3)
+            .map(|_| acquire(dir, DEFAULT_LIMIT).unwrap().unwrap())
+            .collect();
+        assert_eq!(snapshot(dir, DEFAULT_LIMIT).unwrap().0, DEFAULT_LIMIT - 3);
+        // Only the three leases and the gate exist on disk.
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 4);
     }
 
     #[test]
@@ -179,7 +217,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path();
         std::fs::create_dir(dir.join("0")).unwrap();
-        assert!(acquire(dir).is_err());
-        assert!(snapshot(dir).is_err());
+        assert!(acquire(dir, LIMIT).is_err());
+        assert!(snapshot(dir, LIMIT).is_err());
     }
 }

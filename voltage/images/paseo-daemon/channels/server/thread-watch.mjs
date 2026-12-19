@@ -86,7 +86,7 @@ export function parseState(text) {
  * as well as the watcher's, records its root handled the moment its session
  * exists; a root whose import had not created one by a crash stays work.
  */
-export function createThreadWatch({ owner, threads, stateFile, admission = managedAdmission, scanMs = 10_000, providers = reusedProviders(), exec = run, now = Date.now, intervalMs = INTERVAL_MS, log = () => {} }) {
+export function createThreadWatch({ owner, threads, stateFile, admission = managedAdmission, maxLive = MAX_LIVE, scanMs = 10_000, providers = reusedProviders(), exec = run, now = Date.now, intervalMs = INTERVAL_MS, log = () => {} }) {
   const stop = new AbortController();
   let nextWarning = 0;
   let budget = null;
@@ -198,7 +198,7 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
           candidate.lastUserMessageAt === verified.lastUserMessageAt &&
           candidate.activeTurn?.turnId === verified.activeTurn?.turnId &&
           storedThread(candidate) === storedThread(verified);
-        return { live: MAX_LIVE - capacity.free, total, contention: capacity.contention, sessions, moved };
+        return { live: capacity.limit - capacity.free, total, contention: capacity.contention, sessions, moved };
       }
       cursor = listed.pageInfo.nextCursor;
       if (!cursor || cursors.has(cursor)) throw new Error("the Paseo agent list did not advance");
@@ -225,7 +225,7 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
           throw new Error("thread changed during recount");
         }
         current.total += claims.reconcile(current.sessions);
-        if (current.total >= AGENT_PAGE * AGENT_PAGES || current.live >= MAX_LIVE) {
+        if (current.total >= AGENT_PAGE * AGENT_PAGES || current.live >= maxLive) {
           budget = null;
           if (now() >= nextWarning) {
             log("thread watch paused: check bridge slots and pending imports against the 2000-session limit; retrying next tick");
@@ -334,10 +334,10 @@ export function createThreadWatch({ owner, threads, stateFile, admission = manag
       if (closed) return;
       if (item.retry && item.retry.next > now()) continue;
       if (unsaved || attempts >= NEW_LIMIT || !budget) break;
-      if (budget.live >= MAX_LIVE || budget.total >= AGENT_PAGES * AGENT_PAGE) {
+      if (budget.live >= maxLive || budget.total >= AGENT_PAGES * AGENT_PAGE) {
         if (now() >= nextWarning) {
           const limits = [];
-          if (budget.live >= MAX_LIVE) limits.push(`Buzz bridge budget (${budget.live}/${MAX_LIVE})`);
+          if (budget.live >= maxLive) limits.push(`Buzz bridge budget (${budget.live}/${maxLive})`);
           if (budget.total >= AGENT_PAGES * AGENT_PAGE) limits.push(`session scan limit (${budget.total}/${AGENT_PAGES * AGENT_PAGE})`);
           log(`thread watch paused: reached ${limits.join(" and ")}; queued threads retry automatically`);
           nextWarning = now() + 15 * 60_000;

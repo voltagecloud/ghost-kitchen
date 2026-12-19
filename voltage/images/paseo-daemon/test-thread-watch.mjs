@@ -4,9 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createThreads } from "./channels/server/threads.mjs";
-import { FIRST_LIMIT, FIRST_SECS, MAX_LIVE, createThreadWatch } from "./channels/server/thread-watch.mjs";
+import { FIRST_LIMIT, FIRST_SECS, MAX_LIVE as DEFAULT_MAX_LIVE, createThreadWatch } from "./channels/server/thread-watch.mjs";
 import { THREAD_KEY } from "./channels/shared/handoffs.mjs";
 import { PROVIDER } from "./channels/shared/threads.mjs";
+
+const MAX_LIVE = 40;
 
 const hex = (n) => n.toString(16).padStart(64, "0");
 const owner = hex(1), alice = hex(3), bob = hex(4);
@@ -96,7 +98,7 @@ async function fixture({ listing } = {}) {
   f.threads = createThreads({ owner, exec: f.exec, home });
   f.watch = (options = {}) => {
     const watch = createThreadWatch({
-      owner, providers: async () => ({ worker: { extends: "acp", command: ["buzz", "acp-bridge"] } }), threads: f.threads, stateFile: f.stateFile, exec: f.exec, now: () => f.clock, intervalMs: 3_600_000,
+      owner, providers: async () => ({ worker: { extends: "acp", command: ["buzz", "acp-bridge"] } }), threads: f.threads, stateFile: f.stateFile, exec: f.exec, now: () => f.clock, intervalMs: 3_600_000, maxLive: MAX_LIVE,
       log: (line) => f.logs.push(line), ...options,
     });
     // Attach through the same path the plugin uses, without starting a timed tick.
@@ -231,6 +233,12 @@ test("expired work is pruned while a newer root waits at capacity", async () => 
   await settle(watch);
   await watch.close();
   assert.deepEqual(Object.keys(JSON.parse(await readFile(f.stateFile, "utf8")).channels[owned].work), [fresh]);
+});
+
+test("default MAX_LIVE is high when BUZZ_MAX_BRIDGES is unset", () => {
+  if (!process.env.BUZZ_MAX_BRIDGES) {
+    assert.ok(DEFAULT_MAX_LIVE >= 10000, `expected high default MAX_LIVE, got ${DEFAULT_MAX_LIVE}`);
+  }
 });
 
 test("imports stop at 40 live Buzz bridges and resume below that", async () => {

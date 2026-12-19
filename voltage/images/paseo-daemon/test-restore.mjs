@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buzzProviders } from "./providers.mjs";
+import { MAX_BRIDGES } from "./channels/server/bridge-capacity.mjs";
 import { adaptThreadRecord } from "./channels/server/thread-records.mjs";
 import { LIMITS, buzzProvidersFromConfig, daemonReady, createRestorer, failures, restore, restorePass, restorable, run } from "./restore.mjs";
 
@@ -188,7 +189,7 @@ try {
       providers: [provider], log: line => lines.push(line),
       exec: async (command, args) => {
         calls.push([command, args[0]]);
-        if (command === "buzz") return { code: 0, stdout: JSON.stringify({ limit: 40, free: 2, contention: randomUUID() }) };
+        if (command === "buzz") return { code: 0, stdout: JSON.stringify({ limit: MAX_BRIDGES, free: 2, contention: randomUUID() }) };
         return { code: 0 };
       },
       ...options,

@@ -564,6 +564,7 @@ async fn set_token_stores_clears_and_refuses_what_it_cannot_deliver() {
 
     let stored = call(&state, set(&revision, claude, json!(CLAUDE_TOKEN)), true).await;
     assert_eq!(stored["accounts"][0]["token"], true, "{stored}");
+    assert_eq!(stored["accounts"][0]["status"], "ready", "{stored}");
     assert!(stored["accounts"][1].get("token").is_none(), "{stored}");
     assert!(!stored.to_string().contains(CLAUDE_TOKEN));
     let next = stored["revision"].as_str().unwrap().to_owned();

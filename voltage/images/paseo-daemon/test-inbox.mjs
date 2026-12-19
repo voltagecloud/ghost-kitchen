@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createInbox, createInboxPush } from "./channels/server/inbox.mjs";
+import { MAX_BRIDGES } from "./channels/server/bridge-capacity.mjs";
 import { createThreads } from "./channels/server/threads.mjs";
 import { createInboxActions } from "./channels/server/inbox-actions.mjs";
 
@@ -283,7 +284,7 @@ else {
   const fallback = createInboxPush({ admission: true, paseoHome: fixture, delays: [], exec: async (cmd, args) => {
     if (cmd === "buzz") {
       probes++;
-      return { code: 0, stdout: JSON.stringify({ limit: 40, free, contention }) };
+      return { code: 0, stdout: JSON.stringify({ limit: MAX_BRIDGES, free, contention }) };
     }
     if (args.includes("ls")) return { code: 0, stdout: "[]" };
     if (args[0] === "import") {

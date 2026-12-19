@@ -38,7 +38,7 @@ for action in ('run', 'work'):
     settings['SUBAGENT_CREDENTIALS'].mkdir(exist_ok=True)
     (settings['SUBAGENT_CREDENTIALS'] / 'token').touch()
     settings.update(
-        step=lambda message: None, bootstrap=lambda *, gemini, job_events=None: env, restore_checkpoint=lambda: None,
+        step=lambda message: None, bootstrap=lambda *, gemini, job_events=None, claude_token=None: env, restore_checkpoint=lambda: None,
         install_cluster_access=lambda env: env.update(KUBECONFIG=str(settings['DIRECTORY'] / 'staging-kubeconfig.json')),
         install_skills=lambda env: None,
         install_sandbox_instructions=lambda env, *, primary: (events.append('guide'), install(env, primary=primary)))

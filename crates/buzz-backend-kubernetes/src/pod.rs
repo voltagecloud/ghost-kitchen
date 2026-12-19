@@ -101,15 +101,13 @@ fn provider_home_env(has_claude_account: bool) -> Vec<EnvVar> {
     env
 }
 
-/// `PATH` of the tools container. It leads with `/opt/buzz-heavy/bin`, whose
-/// `cargo` and `go` shims route compiling commands through the per-node
-/// `buzz-heavy` admission gate; without it, builds run through the tools
-/// bridge are ungated. The image's `ENV PATH` cannot be read from here, so this
-/// must track the `ENV HOME=... PATH=...` line in
-/// `voltage/images/buzz-agent/Dockerfile` (same leading entries; the tools
-/// container omits the image's sbin directories on purpose).
-const TOOLS_PATH: &str =
-    "/opt/buzz-heavy/bin:/opt/buzz-runtimes/node_modules/.bin:/usr/local/bin:/usr/bin:/bin";
+/// `PATH` of the tools container. Excludes `/opt/buzz-heavy/bin` so builds run
+/// ungated and container memory/cgroup limits bound resource usage instead of
+/// a node-local FIFO TCP lock. The image's `ENV PATH` cannot be read from
+/// here, so this must track the non-heavy-gate entries in
+/// `voltage/images/buzz-agent/Dockerfile` (the tools container omits the
+/// image's sbin directories on purpose).
+const TOOLS_PATH: &str = "/opt/buzz-runtimes/node_modules/.bin:/usr/local/bin:/usr/bin:/bin";
 
 /// Tools container for `pod_options.tool_isolation`: own UID, no
 /// credential environment, no account or token volume, only the workspace and
@@ -277,15 +275,15 @@ pub fn build_pod(
     ]
     .into_iter()
     .collect();
-    let mut limits: BTreeMap<String, Quantity> = [
-        ("cpu".to_string(), Quantity(cfg.resources.cpu_limit.clone())),
-        (
-            "memory".to_string(),
-            Quantity(cfg.resources.memory_limit.clone()),
-        ),
-    ]
+    let mut limits: BTreeMap<String, Quantity> = [(
+        "memory".to_string(),
+        Quantity(cfg.resources.memory_limit.clone()),
+    )]
     .into_iter()
     .collect();
+    if let Some(cpu_limit) = &cfg.resources.cpu_limit {
+        limits.insert("cpu".to_string(), Quantity(cpu_limit.clone()));
+    }
 
     if let Some(value) = &cfg.pod_options.ephemeral_storage_request {
         requests.insert("ephemeral-storage".into(), Quantity(value.clone()));
@@ -299,6 +297,7 @@ pub fn build_pod(
         limits: Some(limits),
         ..Default::default()
     };
+    let mounts_claude_volume = cfg.claude_account.is_some() && cfg.claude_account_volume;
     let container = Container {
         name: CONTAINER_NAME.to_string(),
         image: Some(cfg.image.as_str().to_string()),
@@ -327,7 +326,7 @@ pub fn build_pod(
                     ..Default::default()
                 });
             }
-            if cfg.claude_account.is_some() {
+            if mounts_claude_volume {
                 mounts.push(VolumeMount {
                     name: CLAUDE_ACCOUNT_VOLUME.to_string(),
                     mount_path: CLAUDE_ACCOUNT_PATH.to_string(),
@@ -377,17 +376,15 @@ pub fn build_pod(
         }),
         // Not a secret: only where the native binary keeps its own login.
         env: {
-            let mut env: Vec<EnvVar> = cfg
-                .claude_account
-                .as_ref()
-                .map(|_| {
-                    vec![EnvVar {
-                        name: "CLAUDE_CONFIG_DIR".into(),
-                        value: Some(CLAUDE_ACCOUNT_PATH.into()),
-                        ..Default::default()
-                    }]
-                })
-                .unwrap_or_default();
+            let mut env: Vec<EnvVar> = if mounts_claude_volume {
+                vec![EnvVar {
+                    name: "CLAUDE_CONFIG_DIR".into(),
+                    value: Some(CLAUDE_ACCOUNT_PATH.into()),
+                    ..Default::default()
+                }]
+            } else {
+                Vec::new()
+            };
             if cfg.pod_options.tool_isolation {
                 // Container `env` wins over `envFrom`, so these hold whatever
                 // the Secret says: tools go through the bridge, MCP children
@@ -403,7 +400,7 @@ pub fn build_pod(
                         ..Default::default()
                     });
                 }
-                env.extend(provider_home_env(cfg.claude_account.is_some()));
+                env.extend(provider_home_env(mounts_claude_volume));
             }
             if cfg.pod_options.profile_secret_name.is_some() {
                 env.push(EnvVar {
@@ -516,16 +513,18 @@ pub fn build_pod(
                 if cfg.pod_options.enable_subagents {
                     volumes.push(subagent_token_volume());
                 }
-                if let Some(key) = &cfg.claude_account {
-                    volumes.push(Volume {
-                        name: CLAUDE_ACCOUNT_VOLUME.to_string(),
-                        persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
-                            claim_name: format!("{CLAUDE_ACCOUNT_CLAIM_PREFIX}{key}"),
-                            // The API omits the default false on read-back.
-                            read_only: None,
-                        }),
-                        ..Default::default()
-                    });
+                if mounts_claude_volume {
+                    if let Some(key) = &cfg.claude_account {
+                        volumes.push(Volume {
+                            name: CLAUDE_ACCOUNT_VOLUME.to_string(),
+                            persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                                claim_name: format!("{CLAUDE_ACCOUNT_CLAIM_PREFIX}{key}"),
+                                // The API omits the default false on read-back.
+                                read_only: None,
+                            }),
+                            ..Default::default()
+                        });
+                    }
                 }
                 if let Some(secret_name) = &cfg.pod_options.profile_secret_name {
                     volumes.push(Volume {
@@ -607,6 +606,7 @@ pub fn intent_template(
         );
     }
     template.claude_account = cfg.claude_account.clone();
+    template.claude_account_shared = cfg.claude_account.is_some() && !cfg.claude_account_volume;
     template.gemini_account = cfg.gemini_account.clone();
     template.codex_account = cfg.codex_account.clone();
     template
@@ -968,9 +968,73 @@ mod tests {
     }
 
     #[test]
-    fn resources_carry_the_configured_requests_and_limits() {
+    fn a_token_shared_claude_pod_labels_account_without_pvc_or_config_dir_override() {
         let mut cfg = provider_config();
-        cfg.resources.cpu_limit = "4".into();
+        let key = "abcdefghijklmnopqrstuvwxyz".to_string();
+        cfg.claude_account = Some(key.clone());
+        cfg.claude_account_volume = false;
+        cfg.pod_options.tool_isolation = true;
+        let fp = intent_template(&cfg, ["A".into()]).fingerprint();
+
+        let mut pvc_cfg = cfg.clone();
+        pvc_cfg.claude_account_volume = true;
+        assert_ne!(fp, intent_template(&pvc_cfg, ["A".into()]).fingerprint());
+
+        let pod = build_pod(&identity(), &cfg, "g", &fp);
+        let spec = spec(&pod);
+        assert_eq!(
+            pod.metadata.labels.as_ref().unwrap()[CLAUDE_ACCOUNT_LABEL],
+            key
+        );
+        assert!(spec
+            .volumes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|v| v.persistent_volume_claim.is_none()));
+        let agent = &spec.containers[0];
+        assert!(agent
+            .volume_mounts
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|m| m.name != CLAUDE_ACCOUNT_VOLUME && m.mount_path != CLAUDE_ACCOUNT_PATH));
+        let claude_dir = agent
+            .env
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|v| v.name == "CLAUDE_CONFIG_DIR")
+            .and_then(|v| v.value.as_deref());
+        assert_eq!(claude_dir, Some("/home/agent/.claude"));
+    }
+
+    #[test]
+    fn resources_carry_the_configured_requests_and_limits() {
+        let default_cfg = provider_config();
+        let default_pod = build_pod(
+            &identity(),
+            &default_cfg,
+            "g",
+            &Fingerprint::from_annotation("f"),
+        );
+        let default_r = spec(&default_pod).containers[0].resources.as_ref().unwrap();
+        assert_eq!(
+            default_r.requests.as_ref().unwrap()["cpu"],
+            Quantity("1".into())
+        );
+        assert_eq!(
+            default_r.requests.as_ref().unwrap()["memory"],
+            Quantity("2Gi".into())
+        );
+        assert!(!default_r.limits.as_ref().unwrap().contains_key("cpu"));
+        assert_eq!(
+            default_r.limits.as_ref().unwrap()["memory"],
+            Quantity("4Gi".into())
+        );
+
+        let mut cfg = provider_config();
+        cfg.resources.cpu_limit = Some("4".into());
         let pod = build_pod(&identity(), &cfg, "g", &Fingerprint::from_annotation("f"));
         let r = spec(&pod).containers[0].resources.as_ref().unwrap();
         assert_eq!(r.requests.as_ref().unwrap()["cpu"], Quantity("1".into()));
@@ -1207,7 +1271,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_container_path_routes_cargo_and_go_through_the_heavy_gate() {
+    fn tools_container_path_omits_heavy_gate_shims() {
         let pod = isolated_pod(serde_json::json!({}));
         let tools = container(&pod, TOOLS_CONTAINER_NAME);
         let path = tools
@@ -1218,10 +1282,10 @@ mod tests {
             .find(|v| v.name == "PATH")
             .and_then(|v| v.value.as_deref())
             .unwrap();
-        // The image's own `ENV PATH` is the source of truth: every directory in
-        // the tools PATH must also be in the image PATH, in the image's relative
-        // order, and the shim directory must lead both. An entry the image lacks
-        // fails here rather than silently shadowing the shims.
+        // The image's own `ENV PATH` is the source of truth for the remaining
+        // entries: every directory in the tools PATH must appear in the image
+        // PATH in the same relative order, while `/opt/buzz-heavy/bin` is
+        // omitted so builds are not serialized on the node-local TCP gate.
         let dockerfile = include_str!("../../../voltage/images/buzz-agent/Dockerfile");
         let image_path = dockerfile
             .lines()
@@ -1230,13 +1294,13 @@ mod tests {
             .expect("Dockerfile sets ENV PATH");
         let image_dirs: Vec<&str> = image_path.split(':').collect();
         let dirs: Vec<&str> = path.split(':').collect();
-        assert_eq!(
-            image_dirs[0], "/opt/buzz-heavy/bin",
-            "image PATH: {image_path}"
+        assert!(
+            !dirs.contains(&"/opt/buzz-heavy/bin"),
+            "tools PATH must omit /opt/buzz-heavy/bin: {path}"
         );
         assert_eq!(
-            dirs[0], "/opt/buzz-heavy/bin",
-            "tools PATH must lead with the heavy-gate shims: {path}"
+            dirs[0], "/opt/buzz-runtimes/node_modules/.bin",
+            "tools PATH should start with runtime binaries: {path}"
         );
         let in_image_order: Vec<&str> = image_dirs
             .iter()

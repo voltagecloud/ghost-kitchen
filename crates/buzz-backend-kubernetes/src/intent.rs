@@ -70,7 +70,8 @@ pub struct IntentTemplate {
     pub image: String,
     pub cpu_request: String,
     pub memory_request: String,
-    pub cpu_limit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_limit: Option<String>,
     pub memory_limit: String,
     pub service_account: Option<String>,
     pub restart_policy: &'static str,
@@ -85,10 +86,14 @@ pub struct IntentTemplate {
     pub run_as_group: i64,
     #[serde(skip_serializing_if = "crate::config::PodOptions::is_default")]
     pub pod_options: crate::config::PodOptions,
-    /// The mounted Claude account volume. Absent for every other Pod, so
-    /// their fingerprints are unchanged.
+    /// The Claude account key. Absent for every other Pod, so their
+    /// fingerprints are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_account: Option<String>,
+    /// True when the Claude account uses a shared subscription setup token
+    /// (zero PVC mount) rather than a legacy 1-pod account volume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_account_shared: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gemini_account: Option<String>,
     /// Bind a restart to its selected account without including token material.
@@ -146,6 +151,7 @@ impl IntentTemplate {
             run_as_group: crate::config::RUN_AS_GID,
             pod_options: crate::config::PodOptions::default(),
             claude_account: None,
+            claude_account_shared: false,
             gemini_account: None,
             codex_account: None,
             job_journal: None,
@@ -244,7 +250,7 @@ mod tests {
             ),
             (
                 "cpu_limit",
-                Box::new(|t: &mut IntentTemplate| t.cpu_limit = "8".into()),
+                Box::new(|t: &mut IntentTemplate| t.cpu_limit = Some("8".into())),
             ),
             (
                 "memory_limit",

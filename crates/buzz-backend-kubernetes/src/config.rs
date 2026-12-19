@@ -11,14 +11,13 @@ use k8s_openapi::api::core::v1::Toleration;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Resource requests and limits (§Pod shape: 1cpu/2Gi → 2cpu/4Gi, all four
-/// configurable — `cargo build` in an agent workspace makes 500m/1Gi
-/// unrealistic).
+/// Resource requests and limits (§Pod shape: 1cpu/2Gi → memory 4Gi, CPU limit
+/// optional and omitted by default to avoid CFS CPU throttling on idle nodes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resources {
     pub cpu_request: String,
     pub memory_request: String,
-    pub cpu_limit: String,
+    pub cpu_limit: Option<String>,
     pub memory_limit: String,
 }
 
@@ -27,7 +26,7 @@ impl Default for Resources {
         Self {
             cpu_request: "1".into(),
             memory_request: "2Gi".into(),
-            cpu_limit: "2".into(),
+            cpu_limit: None,
             memory_limit: "4Gi".into(),
         }
     }
@@ -78,6 +77,10 @@ pub const GEMINI_LAUNCH_LOGIN: &str = "BUZZ_ROUTED_GEMINI_LOGIN";
 pub const CODEX_LAUNCH_TOKEN: &str = "BUZZ_ROUTED_CODEX_TOKEN";
 /// The Codex runner must have both this marker and its generation's token.
 pub const CODEX_RUNNER: &str = "BUZZ_CODEX_SUBSCRIPTION_RUNNER";
+/// The Claude setup token in a manager-authorized generation's launch Secret.
+pub const CLAUDE_LAUNCH_TOKEN: &str = "BUZZ_ROUTED_CLAUDE_TOKEN";
+/// Marker identifying a routed Claude subscription runner.
+pub const CLAUDE_RUNNER: &str = "BUZZ_CLAUDE_SUBSCRIPTION_RUNNER";
 /// Label binding the Sandbox and Pod to their Codex account.
 pub const CODEX_ACCOUNT_LABEL: &str = "buzz.voltage.cloud/codex-account";
 /// Label binding the Pod to its named Gemini account.
@@ -247,13 +250,27 @@ pub struct ProviderConfig {
     pub service_account: Option<String>,
     /// Optional Pod placement, storage, and lifetime controls.
     pub pod_options: PodOptions,
-    /// The Claude account key whose volume this Pod mounts as its
-    /// `CLAUDE_CONFIG_DIR`. Only the session manager sets it: a managed
-    /// target drops a request's own value.
+    /// The Claude account key this Pod runs on. Only the session manager sets
+    /// it: a managed target drops a request's own value.
     pub claude_account: Option<String>,
+    /// Whether a Claude account Pod mounts the legacy 1-pod EBS PVC at
+    /// `CLAUDE_ACCOUNT_PATH` (`true`) or uses a shared subscription setup token
+    /// in its launch Secret (`false`, zero PVC mount).
+    pub claude_account_volume: bool,
     pub gemini_account: Option<String>,
     /// The Codex work account key, without its provider prefix.
     pub codex_account: Option<String>,
+}
+
+/// Read an optional boolean field.
+fn optional_bool(cfg: &serde_json::Value, field: &str) -> Result<Option<bool>, String> {
+    match cfg.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(b)) => Ok(Some(*b)),
+        Some(other) => Err(format!(
+            "provider_config.{field} must be a boolean, got {other}"
+        )),
+    }
 }
 
 /// Read an optional non-empty string field. Rejects non-string scalars rather
@@ -338,7 +355,7 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
     let resources = Resources {
         cpu_request: optional_string(cfg, "cpu_request")?.unwrap_or(defaults.cpu_request),
         memory_request: optional_string(cfg, "memory_request")?.unwrap_or(defaults.memory_request),
-        cpu_limit: optional_string(cfg, "cpu_limit")?.unwrap_or(defaults.cpu_limit),
+        cpu_limit: optional_string(cfg, "cpu_limit")?.or(defaults.cpu_limit),
         memory_limit: optional_string(cfg, "memory_limit")?.unwrap_or(defaults.memory_limit),
     };
 
@@ -458,6 +475,7 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
     {
         return Err("provider_config.claude_account must be a Claude account key".into());
     }
+    let claude_account_volume = optional_bool(cfg, "claude_account_volume")?.unwrap_or(true);
     if claude_account.is_some() && pod_options.enable_subagents {
         return Err(
             "provider_config.claude_account cannot enable sub-agents: workers would not run on the account"
@@ -492,6 +510,7 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
         service_account,
         pod_options,
         claude_account,
+        claude_account_volume,
         gemini_account,
         codex_account,
     })
@@ -542,7 +561,9 @@ pub fn config_schema() -> serde_json::Value {
                 "type": "string", "title": "Memory request", "default": defaults.memory_request
             },
             "cpu_limit": {
-                "type": "string", "title": "CPU limit", "default": defaults.cpu_limit
+                "type": "string",
+                "title": "CPU limit",
+                "description": "Optional CPU limit. Omit to avoid CFS CPU throttling and let memory limits bound the pod."
             },
             "memory_limit": {
                 "type": "string", "title": "Memory limit", "default": defaults.memory_limit
@@ -878,7 +899,7 @@ mod tests {
         assert_eq!(c.resources, Resources::default());
         assert_eq!(c.resources.cpu_request, "1");
         assert_eq!(c.resources.memory_request, "2Gi");
-        assert_eq!(c.resources.cpu_limit, "2");
+        assert_eq!(c.resources.cpu_limit, None);
         assert_eq!(c.resources.memory_limit, "4Gi");
         assert_eq!(c.inactivity_seconds, Some(DEFAULT_INACTIVITY_SECONDS));
         assert_eq!(c.context, None);
@@ -898,7 +919,7 @@ mod tests {
             Resources {
                 cpu_request: "500m".into(),
                 memory_request: "1Gi".into(),
-                cpu_limit: "4".into(),
+                cpu_limit: Some("4".into()),
                 memory_limit: "8Gi".into(),
             }
         );

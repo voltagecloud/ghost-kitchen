@@ -618,7 +618,7 @@ pub(crate) async fn resolve_binding(
             return pinned(pin, &store, requester, policy.credential_isolation);
         }
         check(&pin.route(), &store).map_err(|refusal| refusal.reply(None))?;
-        let busy = busy_accounts(client, namespace, policy, &routes, own).await?;
+        let busy = busy_accounts(client, namespace, policy, &store, &routes, own).await?;
         let route = select(
             &routes,
             &store,
@@ -652,7 +652,7 @@ pub(crate) async fn resolve_binding(
         // (`auto_routing::fence`).
         *bound = crate::auto_routing::fence(client, namespace, saved).await?;
     }
-    let busy = busy_accounts(client, namespace, policy, &routes, own).await?;
+    let busy = busy_accounts(client, namespace, policy, &store, &routes, own).await?;
     let route = select(
         &routes,
         &store,
@@ -925,28 +925,34 @@ pub(crate) enum Delivery {
         service_account: String,
         profile: String,
         /// The runner proves credential isolation, so it keeps the sharing
-        /// manager and admits shared turns. Never set today.
+        /// manager and admits shared turns.
         isolated: bool,
+        /// When set, delivers the shared Claude subscription setup token
+        /// (`sk-ant-oat01-...`) via the pod's launch Secret without mounting
+        /// a 1-pod EBS PVC or taking the `runner_busy` lock.
+        token: Option<AccountToken>,
         admission: Admission,
     },
 }
 
 /// What a delivery re-checks at credential admission
 /// ([`buzz_backend_kubernetes::provider::CredentialGate`]): the pinned route
-/// of `owner`'s store, and the exact sign-in delivered for Gemini or Codex.
+/// of `owner`'s store, and the exact sign-in delivered for Gemini, Codex, or
+/// token-shared Claude.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Admission {
     owner: PublicKey,
     route: Route,
     login: Option<crate::work_accounts::GeminiLogin>,
     codex: Option<AccountToken>,
+    claude_token: Option<AccountToken>,
 }
 
 impl Admission {
     /// Refuse unless the route is still ready in the owner's current store
     /// and still holds the delivered sign-in. Runs after the
     /// launch's Sandbox exists; revocation lists Sandboxes after its store
-    /// write ([`revoked_sandboxes`]), so one of the two always sees the other.
+    /// write ([`revoked_sessions`]), so one of the two always sees the other.
     pub(crate) async fn admit(
         &self,
         client: &kube::Client,
@@ -965,6 +971,14 @@ impl Admission {
                 .get(&self.route.account)
                 .and_then(|a| a.worker_token())
                 != self.codex.as_ref()
+        {
+            return Err(refuse(Refusal::NotEnrolled));
+        }
+        if self.claude_token.is_some()
+            && store
+                .get(&self.route.account)
+                .and_then(|a| a.claude_token())
+                != self.claude_token.as_ref()
         {
             return Err(refuse(Refusal::NotEnrolled));
         }
@@ -1006,6 +1020,8 @@ const RUNNER_STRIPPED: &[&str] = &[
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CONFIG_DIR",
     "BUZZ_DEVELOPER_PROFILE_ARN",
+    buzz_backend_kubernetes::CLAUDE_LAUNCH_TOKEN,
+    buzz_backend_kubernetes::CLAUDE_RUNNER,
 ];
 
 /// The saved command can run Claude directly or switch from Gemini.
@@ -1212,6 +1228,7 @@ impl Delivery {
             service_account,
             profile,
             isolated,
+            token,
             ..
         } = self
         else {
@@ -1242,6 +1259,14 @@ impl Delivery {
         }
         defaults.insert("service_account".into(), service_account.clone().into());
         defaults.insert("claude_account".into(), key.clone().into());
+        if let Some(token) = token {
+            // Token-shared Claude pods skip the 1-pod EBS PVC mount completely.
+            defaults.insert("claude_account_volume".into(), false.into());
+            env.insert(
+                buzz_backend_kubernetes::CLAUDE_LAUNCH_TOKEN.into(),
+                token.value().to_owned(),
+            );
+        }
         if let Some(options) = defaults
             .get_mut("pod_options")
             .and_then(Value::as_object_mut)
@@ -1254,7 +1279,7 @@ impl Delivery {
             env.remove("BUZZ_ACP_SHARING_MANAGER");
         }
         env.insert("BUZZ_DEVELOPER_PROFILE_ARN".into(), profile.clone());
-        env.insert("BUZZ_CLAUDE_SUBSCRIPTION_RUNNER".into(), "1".into());
+        env.insert(buzz_backend_kubernetes::CLAUDE_RUNNER.into(), "1".into());
         // The manager continues a runner's thread after a usage limit
         // (`crate::continuation`), so the harness leaves the notice to it.
         env.insert("BUZZ_ACP_ACCOUNT_CONTINUATION".into(), "true".into());
@@ -1418,13 +1443,15 @@ pub(crate) async fn runner_busy(
         .any(|pod| held_key(pod, own).as_deref() == Some(key)))
 }
 
-/// The Claude accounts of `routes` whose runner serves another thread, by
-/// account ID. Lists Pods only when the list has a Claude entry and the
-/// Claude route is on.
+/// The legacy PVC-backed Claude accounts of `routes` whose runner serves
+/// another thread, by account ID. Token-shared Claude accounts (`claude_token`
+/// present) never mount a 1-pod PVC and are never busy. Lists Pods only when
+/// the list has a legacy PVC Claude entry and the Claude route is on.
 async fn busy_accounts(
     client: &kube::Client,
     namespace: &str,
     policy: &Policy,
+    store: &Store,
     routes: &[Entry],
     own: (PublicKey, &str, &str),
 ) -> Result<std::collections::BTreeSet<String>, Value> {
@@ -1432,6 +1459,12 @@ async fn busy_accounts(
         .iter()
         .filter_map(Entry::account)
         .filter(|route| route.provider == CLAUDE)
+        .filter(|route| {
+            store
+                .get(&route.account)
+                .and_then(|a| a.claude_token())
+                .is_none()
+        })
         .filter_map(|route| Some((route.account.as_str(), claude_key(&route.account)?)))
         .collect();
     if claude.is_empty() || policy.claude.is_none() {
@@ -1483,6 +1516,7 @@ pub(crate) async fn deliver(
                 route: pinned.route.clone(),
                 login: Some(login),
                 codex: None,
+                claude_token: None,
             },
         });
     }
@@ -1516,6 +1550,7 @@ pub(crate) async fn deliver(
                 route: pinned.route.clone(),
                 login: None,
                 codex: Some(token.clone()),
+                claude_token: None,
             },
         });
     }
@@ -1531,11 +1566,22 @@ pub(crate) async fn deliver(
         .get(&saved.owner)
         .ok_or_else(|| Refusal::ClaudeDisabled.reply(None))?;
     claude_command(saved.payload["launch"]["command"].as_str())?;
+    let store = Store::load(client.clone(), namespace, saved.owner).await?;
+    check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
     let key = claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
-    let channel = scope["channel_id"].as_str().unwrap_or_default();
-    let root = scope["thread_root"].as_str().unwrap_or_default();
-    if runner_busy(client, namespace, key, Some((saved.agent, channel, root))).await? {
-        return Err(Refusal::Busy.reply(None));
+    let token = store
+        .get(&pinned.route.account)
+        .and_then(|account| account.claude_token())
+        .cloned();
+    // Only legacy PVC-only Claude accounts (no setup token) require the 1-pod
+    // `runner_busy` lock. Setup-token Claude accounts share across unlimited
+    // concurrent pods via each pod's launch Secret.
+    if token.is_none() {
+        let channel = scope["channel_id"].as_str().unwrap_or_default();
+        let root = scope["thread_root"].as_str().unwrap_or_default();
+        if runner_busy(client, namespace, key, Some((saved.agent, channel, root))).await? {
+            return Err(Refusal::Busy.reply(None));
+        }
     }
     sync_routed_profile(&runner.store, profile).await?;
     Ok(Delivery::Claude {
@@ -1543,11 +1589,13 @@ pub(crate) async fn deliver(
         service_account: runner.service_account.clone(),
         profile: profile.routed.clone(),
         isolated: policy.credential_isolation,
+        token: token.clone(),
         admission: Admission {
             owner: saved.owner,
             route: pinned.route.clone(),
             login: None,
             codex: None,
+            claude_token: token,
         },
     })
 }
