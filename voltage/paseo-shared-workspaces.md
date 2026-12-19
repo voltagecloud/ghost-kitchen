@@ -438,10 +438,12 @@ thread.
 
 A shared turn runs in a deny-only session, by the existing start-profile rule
 ([paseo-public-workspaces.md](paseo-public-workspaces.md), "Shared after
-start"). A Claude work runner and a Codex Sandbox follow the same rule: an
-agent with an enabled grant in the channel starts deny-only. A runner that
-started with the full profile refuses non-owner turns until it restarts
-deny-only.
+start"). A Claude work runner and a Codex Sandbox follow the same rule: a
+thread that a non-owner starts for an agent with an enabled grant in the
+channel starts deny-only. The owner's own start keeps the full profile in
+every channel, unless a deny-only session of the agent is already live in
+that thread. A runner that runs with the full profile refuses non-owner
+turns; a teammate starts a new thread for a shared session.
 
 Sharing is conversational only. An authorized member can make thread
 requests, reply, mention the agent, and correct a running turn, under the

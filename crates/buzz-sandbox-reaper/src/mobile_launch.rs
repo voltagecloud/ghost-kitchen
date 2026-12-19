@@ -352,6 +352,13 @@ pub(crate) struct Start {
     /// Whether the owner or a shared requester asked, for the Claude
     /// owner-only rule.
     requester: crate::routing::Requester,
+    /// Whether the owner started this session: a signed owner mention or
+    /// start, a live delegated gateway acting for the owner, or the manager
+    /// continuing a session that ran with the owner's full profile. Such a
+    /// start keeps the owner's credentials in a channel where the agent is
+    /// shared (`crate::deny_only::enforce`). A shared requester's task is
+    /// never owner-started, even when its human is the owner.
+    owner_started: bool,
     /// How far back the harness may replay (`BUZZ_ACP_REPLAY_FLOOR_MAX_AGE`).
     /// Only a usage-limit continuation sets it; its failed request can be
     /// older than the harness's 15-minute default.
@@ -376,6 +383,8 @@ impl Continuation {
 pub(crate) struct Launch {
     pub(crate) request: wire::Request,
     pub(crate) delivery: Option<crate::routing::Delivery>,
+    /// See [`Start`]'s `owner_started`.
+    pub(crate) owner_started: bool,
 }
 
 impl Launch {
@@ -452,6 +461,7 @@ impl Start {
             } else {
                 crate::routing::Requester::Shared
             },
+            owner_started: false,
             replay_max_age: None,
         })
     }
@@ -555,6 +565,7 @@ impl Start {
             scope,
             replay_floor: event.created_at.as_secs(),
             requester: crate::routing::Requester::Owner,
+            owner_started: true,
             replay_max_age: None,
         })
     }
@@ -573,6 +584,7 @@ impl Start {
         relay: &str,
         (channel, root): (&str, &str),
         floor: u64,
+        owner_started: bool,
     ) -> Result<Self, Value> {
         let scope = json!({"channel_id": channel, "thread_root": root});
         provider::check_sandbox_scope(&json!({"sandbox": scope})).map_err(|_| invalid())?;
@@ -583,6 +595,7 @@ impl Start {
             scope,
             replay_floor: floor,
             requester: crate::routing::Requester::Owner,
+            owner_started,
             replay_max_age: Some(crate::continuation::MAX_FLOOR_AGE),
         })
     }
@@ -607,6 +620,9 @@ impl Start {
             scope,
             replay_floor,
             requester: crate::routing::Requester::Owner,
+            // A controller job or a swarm worker is not a person's start:
+            // the channel's sharing grant decides its profile.
+            owner_started: false,
             replay_max_age: None,
         })
     }
@@ -636,6 +652,7 @@ impl Start {
             scope,
             replay_floor,
             requester: crate::routing::Requester::Owner,
+            owner_started: false,
             replay_max_age: None,
         })
     }
@@ -856,7 +873,11 @@ impl Start {
             return Err(store_failed());
         };
         provider::check_sandbox_request(deploy).map_err(|_| store_failed())?;
-        Ok(Launch { request, delivery })
+        Ok(Launch {
+            request,
+            delivery,
+            owner_started: self.owner_started,
+        })
     }
 }
 

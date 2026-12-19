@@ -83,9 +83,18 @@ pub(crate) struct Stopped {
     pub(crate) limit: String,
     pub(crate) resets_at: Option<i64>,
     pub(crate) floor: u64,
+    /// The stopped Pod's ServiceAccount: whether it ran deny-only.
+    pub(crate) service_account: Option<String>,
 }
 
 impl Stopped {
+    /// Whether the stopped Pod ran with the full profile: it names a
+    /// ServiceAccount other than the developer's `deny_only` one. A Pod
+    /// without one is not known to have run full.
+    pub(crate) fn ran_full(&self, deny_only: Option<&str>) -> bool {
+        matches!(self.service_account.as_deref(), Some(account) if Some(account) != deny_only)
+    }
+
     /// The stop record of a terminated work runner. The account and thread
     /// come from the labels and annotations the manager set; only the limit,
     /// reset, and floor come from the Pod, and each is bounded by the caller.
@@ -140,6 +149,10 @@ impl Stopped {
             limit: limit.to_owned(),
             resets_at: record["resets_at"].as_i64(),
             floor: record["floor"].as_u64()?,
+            service_account: pod
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.service_account_name.clone()),
         })
     }
 }
@@ -315,12 +328,21 @@ pub(crate) async fn continue_thread(
         alias(&stopped.account),
     );
     let floor = stopped.floor.clamp(now.saturating_sub(MAX_FLOOR_AGE), now);
+    // A session that ran with the owner's full profile continues with it;
+    // a deny-only one stays subject to the channel's sharing grant.
+    let ran_full = stopped.ran_full(
+        developer
+            .deny_only
+            .as_ref()
+            .map(|sandbox| sandbox.service_account.as_str()),
+    );
     let start = match Start::continuation(
         owner,
         stopped.agent,
         relay,
         (&stopped.channel, &stopped.root),
         floor,
+        ran_full,
     ) {
         Ok(start) => start,
         Err(_) => {

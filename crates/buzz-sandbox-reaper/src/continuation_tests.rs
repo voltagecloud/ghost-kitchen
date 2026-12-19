@@ -46,6 +46,7 @@ fn a_stopped_runner_is_read_from_its_termination_message() {
             limit: "usage_limit".into(),
             resets_at: Some(1_800_000_000),
             floor: 1_799_999_000,
+            service_account: None,
         })
     );
 }
@@ -107,4 +108,25 @@ fn an_exhausted_resolution_shows_the_earliest_reset() {
     );
     let revoked = Refusal::Revoked.reply(Some(2));
     assert!(refusal_text(&revoked, now).starts_with("I could not continue: A work account"));
+}
+
+/// A continuation keeps the profile the stopped Pod ran with. Mutation:
+/// make `ran_full` return `true` → a deny-only runner continues full.
+#[test]
+fn a_continuation_keeps_the_stopped_pods_profile() {
+    let message = json!({"version": 1,
+        "account_limit": {"limit": "usage_limit", "resets_at": null, "floor": 1_799_999_000}})
+    .to_string();
+    let mut stopped = Stopped::of(&pod(runner_labels(), &message)).unwrap();
+    let deny_only = Some("agent-deny-only");
+    for (account, full) in [
+        (Some("agent-workspace"), true),
+        (Some("agent-deny-only"), false),
+        (None, false),
+    ] {
+        stopped.service_account = account.map(str::to_owned);
+        assert_eq!(stopped.ran_full(deny_only), full, "{account:?}");
+    }
+    stopped.service_account = Some("agent-workspace".into());
+    assert!(stopped.ran_full(None), "no deny-only Sandbox configured");
 }

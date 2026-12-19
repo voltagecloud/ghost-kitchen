@@ -805,12 +805,13 @@ impl Work {
                 if let Err(error) = launch.bind(&mut target) {
                     return error;
                 }
+                let caller = crate::deny_only::StartCaller::of(&launch);
                 let list_hold = match crate::deny_only::enforce(
                     manager,
                     &developer,
                     &mut launch.request,
                     &mut target,
-                    crate::deny_only::StartCaller::OwnerOrManager,
+                    caller,
                 )
                 .await
                 {
@@ -1477,12 +1478,13 @@ impl Manager {
         if let Err(error) = launch.bind(&mut target) {
             return (error, None);
         }
+        let caller = crate::deny_only::StartCaller::of(&launch);
         let list_hold = match crate::deny_only::enforce(
             self,
             developer,
             &mut launch.request,
             &mut target,
-            crate::deny_only::StartCaller::OwnerOrManager,
+            caller,
         )
         .await
         {
