@@ -1112,3 +1112,38 @@ async fn codex_admission_rechecks_the_worker_credential_after_sandbox_creation()
     .unwrap();
     assert!(admission.admit(&client, NS).await.is_err());
 }
+
+#[test]
+fn held_key_ignores_token_shared_claude_pods_without_account_pvc() {
+    let key = "a".repeat(26);
+    // Token-shared Claude Pod carries CLAUDE_ACCOUNT_LABEL but mounts no claude-account PVC.
+    let token_pod: Pod = serde_json::from_value(json!({
+        "metadata": {"name": "tok-pod", "labels": {buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL: &key}},
+        "spec": {"containers": [{"name": "agent", "image": "x"}], "volumes": [{"name": "workspace", "emptyDir": {}}]},
+        "status": {"phase": "Running"}
+    }))
+    .unwrap();
+    assert_eq!(held_key(&token_pod, None), None);
+
+    // Legacy PVC-backed Claude Pod mounts claude-account-<key> and still holds the volume.
+    let vol_pod: Pod = serde_json::from_value(json!({
+        "metadata": {"name": "vol-pod", "labels": {buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL: &key}},
+        "spec": {"containers": [{"name": "agent", "image": "x"}],
+            "volumes": [{"name": "claude-account", "persistentVolumeClaim": {"claimName": format!("claude-account-{key}")}}]},
+        "status": {"phase": "Running"}
+    }))
+    .unwrap();
+    assert_eq!(held_key(&vol_pod, None), Some(key.clone()));
+
+    // A sign-in Pod always counts as holding the volume.
+    let signin_pod: Pod = serde_json::from_value(json!({
+        "metadata": {"name": "signin-pod", "labels": {
+            buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL: &key,
+            crate::claude_signin::SIGNIN_LABEL: "v1"
+        }},
+        "spec": {"containers": [{"name": "signin", "image": "x"}], "volumes": []},
+        "status": {"phase": "Running"}
+    }))
+    .unwrap();
+    assert_eq!(held_key(&signin_pod, None), Some(key));
+}

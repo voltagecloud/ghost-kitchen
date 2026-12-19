@@ -1399,14 +1399,42 @@ pub(crate) fn claude_key(account: &str) -> Option<&str> {
         .filter(|key| buzz_backend_kubernetes::is_claude_account_key(key))
 }
 
-/// The account key a live Pod holds, unless the Pod is this thread's own
-/// session. A sign-in runner always counts.
+/// Whether `pod` mounts the `claude-account-<key>` PVC (or is a sign-in Pod,
+/// or has no `spec` in a synthetic test fixture). Token-shared Claude Pods
+/// have a populated `spec` with no `claude-account-*` PVC and never hold the
+/// account volume.
+fn mounts_claude_volume(pod: &Pod, key: &str) -> bool {
+    if pod
+        .metadata
+        .labels
+        .as_ref()
+        .is_some_and(|labels| labels.contains_key(crate::claude_signin::SIGNIN_LABEL))
+    {
+        return true;
+    }
+    let Some(spec) = pod.spec.as_ref() else {
+        return true;
+    };
+    let expected = crate::claude_signin::claim(key);
+    spec.volumes.as_deref().unwrap_or_default().iter().any(|v| {
+        v.persistent_volume_claim
+            .as_ref()
+            .is_some_and(|claim| claim.claim_name == expected)
+    })
+}
+
+/// The account key a live Pod holds on its volume, unless the Pod is this
+/// thread's own session. A sign-in runner always counts; a token-shared Claude
+/// Pod mounts no volume and never counts.
 fn held_key(pod: &Pod, own: Option<(PublicKey, &str, &str)>) -> Option<String> {
     let key = pod
         .metadata
         .labels
         .as_ref()
         .and_then(|labels| labels.get(buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL))?;
+    if !mounts_claude_volume(pod, key) {
+        return None;
+    }
     let ended = pod
         .status
         .as_ref()

@@ -61,7 +61,7 @@ Removing an account from Paseo, revoking it, or putting it on hold ends its daem
 
 1. This change: per-account tokens and the picker.
 2. Automatic switch: when a conversation reaches its account's usage limit, continue it on the next ready account, as worker [continuation](#usage-limit-continuation) does.
-3. Owners can authorize saved Codex tokens for workers. Claude workers still require a runner login.
+3. Owners can authorize saved Codex tokens for workers (`enable_codex`), and Claude accounts with a saved subscription setup token (`set_token`) automatically deliver that token across concurrent worker Pods without a volume lock. Legacy volume-backed Claude accounts remain supported as a single-pod fallback.
 
 ## Hosted account contract
 
@@ -287,7 +287,18 @@ Do not remove the marker to restore compatibility. That could silently change bi
 
 The route is on whenever the manager has its `claude_runner` settings, which a normal Terraform apply creates. It runs on Voltage's Claude Team subscriptions. Setting `claude_subscription_routing: false` disables the shared runner configuration. It stops new Claude subscription launches and disables Codex worker enrollment and launches. Hosted personal assistants keep their own tokens.
 
-The credential never moves. Routing sends the work to the account; it never sends the account's credential to the work.
+#### Shared setup-token Claude workers
+
+When a Claude account holds a long-lived, non-refreshing `claude setup-token` (`sk-ant-oat01-…`, saved via `set_token` or the direct-jobs `POST /v1/work-accounts/{developer}/token` endpoint):
+
+- Saving the token on a `pending` Claude account promotes it directly to `ready`; saving it on an existing `ready` account switches future launches to token-shared delivery without revoking or recreating it.
+- Each launch delivers `BUZZ_CLAUDE_SUBSCRIPTION_RUNNER=1` and `BUZZ_ROUTED_CLAUDE_TOKEN` via the generation-bound launch Secret, rechecks the token at credential admission (`Admission::admit`), runs as the existing `claude-runner` ServiceAccount with the model-free routed profile, carries `buzz.voltage.cloud/claude-account=<key>` for revocation and usage-limit continuation, and mounts **no account PVC**.
+- Because the setup token never refreshes and no `ReadWriteOncePod` PVC is mounted, token-shared Claude accounts bypass `runner_busy` and `busy_accounts` and run unlimited concurrent threads/agents per subscription. Live token-shared Pods also do not count as holding the account volume in `held_key()`, so they never block `claude_signin`.
+- `profile.py` pops `BUZZ_ROUTED_CLAUDE_TOKEN` before running any bootstrap helper, validates its prefix and the routed profile, and sets `CLAUDE_CODE_OAUTH_TOKEN` only on the final harness `execvpe`.
+
+#### Legacy volume-backed runner
+
+A Claude account without a saved setup token continues to use the legacy `ReadWriteOncePod` EBS volume path as a single-pod fallback:
 
 ```mermaid
 flowchart LR
