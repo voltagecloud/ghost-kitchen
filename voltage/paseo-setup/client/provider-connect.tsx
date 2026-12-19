@@ -4,25 +4,36 @@ import { openExternalUrl, useRpc } from "@getpaseo/plugin/client";
 import { copyText, SettingsAction, SettingsInput, SettingsRow } from "@getpaseo/plugin/client/ui";
 import { providerLabel, type HostedAccount, type HostedProvider } from "../shared/hosted-accounts";
 import {
-  connectRow, liveStates, pollMs, providerConnect, providerConnectCancel, providerConnectCode, providerConnectStatus, signinCode,
-  type ConnectReply,
+  connectRow, liveStates, pollMs, providerConnect, providerConnectCancel, providerConnectCode, providerConnectStatus,
+  providerRenew, signinCodeFor, type ConnectReply,
 } from "../shared/provider-connect";
 
 type Perform = (action: () => Promise<void>, failed: (error: unknown) => void) => Promise<void>;
 type Notice = { message: string; error: boolean } | null;
 const message = (error: unknown, fallback: string) => error instanceof Error && error.message ? error.message : fallback;
 
+/** Format a Unix-second expiry as a stable UTC date string (`YYYY-MM-DD`). */
+export function formatExpiryDate(unixSeconds: number): string {
+  return new Date(unixSeconds * 1000).toISOString().slice(0, 10);
+}
+
 /**
- * Browser sign-in for one hosted account: one state and one next action.
- * Starting it opens the provider's own sign-in page; a pasted code goes to
- * the account's hosted runner once and is cleared from the field. The row
- * polls while the runner works and reads the accounts again once it is ready.
+ * Unified inline browser/device sign-in for one hosted account across all 3
+ * providers (Claude, Codex/ChatGPT, Gemini):
+ * - Claude: opens authorize link + 1 code field (claude setup-token); shows
+ *   `token_expires_at` ("Sign-in ends <date>") + Renew (also for legacy
+ *   volume accounts).
+ * - Codex (ChatGPT): opens device-code link + copyable `user_code`
+ *   (`needs_code: false`, zero paste; polls automatically until ready) +
+ *   Reconnect.
+ * - Gemini: opens Google authorize link + 1 code field + Reconnect.
  */
-export function ProviderConnect({ account, targetRevision, locked, perform, poll, active, changed, initial }: {
+export function ProviderConnect({ account, targetRevision, locked, perform, poll, active, changed, initial, onSigningIn }: {
   account: HostedAccount; targetRevision: string; locked: boolean; perform: Perform; poll: Perform;
   active: { current: boolean }; changed: () => Promise<void>; initial?: ConnectReply;
+  onSigningIn?: (live: boolean) => void;
 }) {
-  const start = useRpc(providerConnect), status = useRpc(providerConnectStatus);
+  const start = useRpc(providerConnect), renew = useRpc(providerRenew), status = useRpc(providerConnectStatus);
   const submit = useRpc(providerConnectCode), cancel = useRpc(providerConnectCancel);
   const [reply, setReply] = useState<ConnectReply | null>(initial ?? null);
   // The draft code and the attempt whose prompt it was pasted into.
@@ -32,7 +43,11 @@ export function ProviderConnect({ account, targetRevision, locked, perform, poll
   const generation = useRef(0);
   const request = { targetRevision, account: account.id, provider: account.provider as HostedProvider };
   const name = account.alias, provider = providerLabel(account.provider);
+  const isLive = !!reply && liveStates.includes(reply.state);
   const row = connectRow(account.provider, account.status === "ready", reply);
+
+  useEffect(() => { onSigningIn?.(isLive); }, [isLive]);
+  useEffect(() => () => { onSigningIn?.(false); }, []);
 
   const adopt = async (next: ConnectReply, at: number) => {
     if (!active.current || at !== generation.current) return;
@@ -42,10 +57,10 @@ export function ProviderConnect({ account, targetRevision, locked, perform, poll
       await changed();
     } else if (next.state === "expired" || next.state === "failed") setNotice(null);
   };
-  const begin = () => perform(async () => {
+  const begin = (useRenew = false) => perform(async () => {
     const at = ++generation.current;
     setNotice(null); setCopyable(false);
-    try { await adopt(await start(request), at); }
+    try { await adopt(await (useRenew ? renew(request) : start(request)), at); }
     catch (error) {
       if (!message(error, "").includes("already open")) throw error;
       // An earlier sign-in is still open (Setup reloaded mid-sign-in): resume it.
@@ -73,14 +88,37 @@ export function ProviderConnect({ account, targetRevision, locked, perform, poll
   // A draft belongs to one attempt's code prompt: it is dropped when that
   // prompt ends or another attempt replaces it, and is never sent to another.
   const draft = code && code.attempt === attempt && row.action === "paste" ? code.value : "";
-  const parsed = signinCode.safeParse(draft);
+  const parsed = signinCodeFor(account.provider).safeParse(draft);
   useEffect(() => { setCode(null); setField(v => v + 1); }, [row.action === "paste", attempt]);
+
+  const isClaude = account.provider === "claude";
+  const expiryText = isClaude && account.token_expires_at
+    ? `Sign-in ends ${formatExpiryDate(account.token_expires_at)}`
+    : undefined;
+  const readyActionLabel = isClaude ? `Renew ${name}` : `Reconnect ${name}`;
+  const readyHint = isClaude
+    ? (expiryText
+      ? `${expiryText}. Renew to issue a fresh sign-in token; the current one stays until the new one is checked.`
+      : "Legacy volume sign-in. Renew to switch to a fresh sign-in token; the current one stays until the new one is checked.")
+    : `${name} is ready. Sign in again to replace its subscription; the current one stays until the new one is checked.`;
+
   return <View>
     {row.action === "connect" && <SettingsAction label={`${name} needs sign-in. Sign in with its ${provider} subscription in your browser.`}
-      actionLabel={`Sign in ${name}`} disabled={locked} onPress={() => void begin()} />}
-    {row.state === "ready" && <SettingsAction label={`${name} is ready. Sign in again to replace its subscription; the current one stays until the new one is checked.`}
-      actionLabel={`Reconnect ${name}`} disabled={locked} onPress={() => void begin()} />}
+      actionLabel={`Sign in ${name}`} disabled={locked} onPress={() => void begin(false)} />}
+    {row.state === "ready" && <>
+      {expiryText && <SettingsRow label={expiryText} />}
+      <SettingsAction label={readyHint} actionLabel={readyActionLabel} disabled={locked} onPress={() => void begin(true)} />
+    </>}
     {row.state !== "idle" && row.state !== "ready" && <SettingsRow label={`${name}: ${row.label}`} />}
+    {reply?.state === "waiting_for_browser" && reply.user_code && <>
+      <SettingsRow label={`Device code: ${reply.user_code}`}
+        hint="Open the ChatGPT sign-in page below and enter this code. Setup checks automatically until sign-in finishes." />
+      <SettingsAction label={`Copy device code ${reply.user_code}`} actionLabel="Copy code"
+        onPress={() => void copyText(reply.user_code!).then(
+          () => setNotice({ message: "Device code copied.", error: false }),
+          () => setNotice({ message: "Cannot copy to the clipboard.", error: true }),
+        )} />
+    </>}
     {(row.action === "open" || row.action === "paste") && <SettingsAction label={`Open the ${provider} sign-in page for ${name}.`}
       actionLabel={`Open ${provider} sign-in`} onPress={open} />}
     {copyable && reply?.url && <SettingsAction label={`Copy the ${provider} sign-in link for ${name}.`} actionLabel="Copy sign-in link"
@@ -97,7 +135,7 @@ export function ProviderConnect({ account, targetRevision, locked, perform, poll
           await adopt(await submit({ ...request, attempt, code: parsed.data }), at);
         }, error => setNotice({ message: message(error, "The code was not accepted. Try again."), error: true }))} />
     </>}
-    {row.action === "retry" && <SettingsAction label={`${name}: ${row.label}`} actionLabel="Try again" disabled={locked} onPress={() => void begin()} />}
+    {row.action === "retry" && <SettingsAction label={`${name}: ${row.label}`} actionLabel="Try again" disabled={locked} onPress={() => void begin(account.status === "ready")} />}
     {row.cancel && <SettingsAction label={`Close the sign-in for ${name} without changing the account.`} actionLabel="Cancel sign-in" disabled={locked}
       onPress={() => {
         // Drop any read already in flight: its reply belongs to the cancelled attempt.

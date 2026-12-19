@@ -1,8 +1,8 @@
 import { registerInvitedTeams } from "./invited-team";
 import { registerBundleUpdates } from "./updates";
 import { registeredAgents, registeredList, registeredRead, registeredApply, registeredSummary } from "../shared/registered-settings";
-import { browserProviders, connectReply, providerConnect, providerConnectCancel, providerConnectCode, providerConnectStatus } from "../shared/provider-connect";
-import { claudeSignin, enableCodex, hostedAccounts, hostedConnect, hostedList, hostedRoster, rosterAccounts, hostedRename, hostedRevoke, hostedRouting, hostedSetDefault, hostedSetMode, hostedSetToken, tokenRefusals, hostedSignin, hostedSigninCancel, hostedSigninStatus, routingPreview, routingRow, ownerDefault, workerAccounts, workerAssign, workerShow } from "../shared/hosted-accounts";
+import { browserProviders, connectReply, providerConnect, providerConnectCancel, providerConnectCode, providerConnectStatus, providerRenew } from "../shared/provider-connect";
+import { claudeSignin, daemonCredentialPresence, delegationSummary, enableCodex, hostedAccounts, hostedConnect, hostedCredentialsStatus, hostedDiscard, hostedList, hostedPool, hostedRoster, rosterAccounts, hostedRename, hostedRevoke, hostedRouting, hostedSetCredentials, hostedSetDefault, hostedSetLevel, hostedSetMode, hostedSetModelPolicy, hostedSetToken, isAccountRoute, tokenRefusals, hostedSignin, hostedSigninCancel, hostedSigninStatus, routingPreview, routingRow, ownerDefault, workerAccounts, workerAssign, workerShow } from "../shared/hosted-accounts";
 import { agentSettingsRead, agentSettingsSave, agentSettingsApply, agentSettingsSummary } from "../shared/agent-settings";
 import release from "../shared/release.json";
 import chatgptTarget from "../shared/chatgpt-target.json";
@@ -972,6 +972,14 @@ export default function contribute(server: PluginServerContext) {
     accountsCall(hostedAccounts, ["connect"], { revision, provider, alias }, targetRevision, false));
   server.handle(hostedRename, ({ targetRevision, revision, account, alias }) =>
     accountsCall(hostedAccounts, ["rename"], { revision, account, alias }, targetRevision, false));
+  server.handle(hostedDiscard, ({ targetRevision, revision, account }) =>
+    accountsCall(hostedAccounts, ["discard"], { revision, account }, targetRevision, false));
+  server.handle(hostedPool, ({ targetRevision, revision, tiers }) =>
+    accountsCall(hostedAccounts, ["pool"], { revision, tiers }, targetRevision, false));
+  server.handle(hostedSetModelPolicy, ({ targetRevision, revision, policy }) =>
+    accountsCall(hostedAccounts, ["set-model-policy"], { revision, policy }, targetRevision, false));
+  server.handle(hostedSetLevel, ({ targetRevision, agent, revision, level }) =>
+    accountsCall(workerAccounts, ["--agent=" + agent, "set-level"], { revision, level }, targetRevision, false));
   server.handle(enableCodex, ({ targetRevision, revision, account }) => {
     if (hosted) throw new Error("Enable Codex for workers on your personal host.");
     return accountsCall(hostedAccounts, ["enable-codex"], { revision, account }, targetRevision, false,
@@ -993,14 +1001,16 @@ export default function contribute(server: PluginServerContext) {
     accountsCall(claudeSignin, ["signin-status"], { account }, targetRevision, false));
   server.handle(hostedSigninCancel, ({ targetRevision, account }) =>
     accountsCall(claudeSignin, ["signin-cancel"], { account }, targetRevision, false));
-  // Browser connection (shared/provider-connect.ts). The pasted code goes to
-  // the CLI on stdin only, is not logged and is not kept.
+  // Browser/device connection (shared/provider-connect.ts) across all 3 providers.
+  // Any pasted code goes to the CLI on stdin only, is not logged and is not kept.
   const connectCall = (args: string[], provider: string, input: Record<string, string>, targetRevision: string) => {
     if (!browserProviders.includes(provider as never)) throw new Error("Sign-in for this provider is not available from Ghost Kitchen yet.");
     return accountsCall(connectReply, args, input, targetRevision, false);
   };
   server.handle(providerConnect, ({ targetRevision, provider, account }) =>
     connectCall(["signin"], provider, { account, flow: "browser" }, targetRevision));
+  server.handle(providerRenew, ({ targetRevision, provider, account }) =>
+    connectCall(["renew"], provider, { account }, targetRevision));
   server.handle(providerConnectStatus, ({ targetRevision, provider, account }) =>
     connectCall(["signin-status"], provider, { account }, targetRevision));
   server.handle(providerConnectCode, ({ targetRevision, provider, account, attempt, code }) =>
@@ -1010,7 +1020,90 @@ export default function contribute(server: PluginServerContext) {
   server.handle(workerShow, ({ targetRevision, agent }) =>
     accountsCall(workerAccounts, ["--agent=" + agent, "show"], undefined, targetRevision, true));
   server.handle(workerAssign, ({ targetRevision, agent, revision, routes }) =>
-    accountsCall(workerAccounts, ["--agent=" + agent, "assign"], { revision, routes }, targetRevision, false, { routes }));
+    accountsCall(workerAccounts, ["--agent=" + agent, "assign"], { revision, routes }, targetRevision, false, {
+      routes: routes.filter(isAccountRoute),
+    }));
+
+  server.handle(hostedCredentialsStatus, async ({ targetRevision: requested }) => {
+    const budget = 30_000;
+    const deadline = performance.now() + budget;
+    const expired = new AbortController();
+    const signal = AbortSignal.any([lifetime.signal, expired.signal]);
+    const timeout = new Error("Credential status request timed out. Try again.");
+    const remaining = () => {
+      const ms = Math.floor(deadline - performance.now());
+      if (ms <= 0 || expired.signal.aborted) throw timeout;
+      signal.throwIfAborted();
+      if (requested !== targetRevision || hosted !== hostedOwner()) throw new Error("Ghost Kitchen connection changed. Refresh before checking credentials.");
+      return Math.min(ms, 20_000);
+    };
+    const execute = async () => {
+      remaining();
+      if (!hosted) await agentSettingsContext(requested, true);
+      try {
+        const manager = hosted ? await hostedManager(signal).catch(() => undefined) : undefined;
+        let currentProfile: z.infer<typeof accountProfile> | null = null;
+        if (!hosted || manager) {
+          const prof = hosted
+            ? await runHostedBuzz(["paseo", "profile"], "", remaining(), signal, manager).catch(() => null)
+            : await run(["paseo", "profile"], "", remaining(), undefined, signal).catch(() => null);
+          if (prof && prof.code === 0) {
+            try {
+              const parsed = accountProfile.safeParse(JSON.parse(prof.stdout));
+              if (parsed.success) currentProfile = parsed.data;
+            } catch {
+              // Malformed or empty CLI stdout leaves profile unavailable (null).
+            }
+          }
+        }
+        let delegation: z.infer<typeof delegationSummary> | null = null;
+        if (hosted) {
+          const del = await runHostedBuzz(["paseo", "delegation", "--owner=" + hosted], "", remaining(), signal).catch(() => null);
+          if (del && del.code === 0) {
+            try {
+              const parsed = delegationSummary.safeParse(JSON.parse(del.stdout));
+              if (parsed.success) delegation = parsed.data;
+            } catch {
+              // Malformed or empty CLI stdout leaves delegation unavailable (null).
+            }
+          }
+        }
+        return { profile: currentProfile, delegation };
+      } finally { if (!hosted) busy = false; }
+    };
+    const turn = hosted ? hostedTurn.then(execute) : execute();
+    if (hosted) hostedTurn = turn.then(() => {}, () => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expiry = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => { expired.abort(timeout); reject(timeout); }, budget);
+    });
+    try { return await Promise.race([turn, expiry]); }
+    finally { clearTimeout(timer); }
+  });
+
+  server.handle(hostedSetCredentials, ({ targetRevision, github_read_token, via_profile, op_token }) => {
+    const body: Record<string, string | null> = {};
+    if (github_read_token !== undefined) body.github_read_token = github_read_token;
+    if (via_profile !== undefined) body.via_profile = via_profile;
+    if (op_token !== undefined) body.op_token = op_token;
+    return accountsCall(daemonCredentialPresence, ["set-credentials"], body, targetRevision, false, {
+      failure: stderr => {
+        if (stderr.includes("github_login_mismatch") || stderr.includes("different login") || stderr.includes("GitHub refused")) {
+          return "GitHub rejected this read token or it belongs to a different GitHub account than your enrolled login.";
+        }
+        if (stderr.includes("invalid_git_read_token")) {
+          return "The daemon GitHub read token must be a fine-grained token starting with github_pat_.";
+        }
+        if (stderr.includes("invalid_daemon_via_pair")) {
+          return "Enter both valid Via TOML configuration and the dedicated vault token, or clear both together.";
+        }
+        if (stderr.includes("daemon_not_enrolled")) {
+          return "No hosted Paseo daemon is enrolled yet. Run setup on your personal host first.";
+        }
+        return accountsFailure(stderr);
+      },
+    });
+  });
 
   server.handle(hostedRouting, request => accountsCall(routingPreview, ["routing"], undefined, request.targetRevision, true));
   server.handle(hostedSetDefault, ({ targetRevision, revision, default: value }) =>

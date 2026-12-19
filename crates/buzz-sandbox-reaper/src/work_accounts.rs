@@ -641,6 +641,11 @@ pub(crate) enum Request {
     /// Remove a never-ready `Pending` account (no credentials stored yet).
     #[serde(rename = "discard")]
     Discard { revision: String, account: String },
+    /// Update daemon-only credentials (`github_read_token`, `via_profile`,
+    /// `op_token`) in the hosted Paseo daemon Secret without touching the
+    /// owner-signed worker profile.
+    #[serde(rename = "set_credentials")]
+    SetCredentials { credentials: Value },
 }
 
 /// A sign-in action, for [`crate::claude_signin`].
@@ -686,9 +691,10 @@ impl Request {
     }
 
     /// Whether an owner's enrolled hosted gateway may send this request
-    /// (`crate::manager::Work::Gateway`). Revoking an account and replacing
-    /// the pool stay owner-key only. A subscription token is for the hosted
-    /// assistant itself, which hosted Ghost Kitchen Setup sets as the gateway.
+    /// (`crate::manager::Work::Gateway`). Revoking an account stays owner-key
+    /// only. Pool ordering, model/effort policy, persona levels, unified
+    /// sign-in/renew/discard, and daemon-only `set_credentials` are allowed
+    /// from the hosted gateway.
     pub(crate) fn gateway_may(&self) -> bool {
         match self {
             Self::List { .. }
@@ -706,13 +712,12 @@ impl Request {
             | Self::Routing { .. }
             | Self::SetDefault { .. }
             | Self::SetMode { .. }
-            | Self::SetModelPolicy { .. }
-            | Self::SetLevel { .. } => true,
-            // A Gemini login is a credential: like `enroll`, owner-key only.
-            Self::Revoke { .. }
             | Self::Pool { .. }
-            | Self::EnrollGemini { .. }
-            | Self::EnableCodex { .. } => false,
+            | Self::SetModelPolicy { .. }
+            | Self::SetLevel { .. }
+            | Self::SetCredentials { .. } => true,
+            // A Gemini login is a credential: like `enroll`, owner-key only.
+            Self::Revoke { .. } | Self::EnrollGemini { .. } | Self::EnableCodex { .. } => false,
         }
     }
 
@@ -835,7 +840,8 @@ impl Request {
             | Self::Renew { .. }
             | Self::Routing { .. }
             | Self::SetDefault { .. }
-            | Self::SetMode { .. } => return Err(failed("invalid_work_accounts")),
+            | Self::SetMode { .. }
+            | Self::SetCredentials { .. } => return Err(failed("invalid_work_accounts")),
             Self::Connect {
                 revision,
                 provider,
@@ -1198,6 +1204,22 @@ pub(crate) fn hosted_accounts_at(
         .map_err(|_| unavailable())
 }
 
+fn attach_marks(listed: &mut Value, marks: &crate::marks::Marks, now: u64) {
+    let Some(accounts) = listed["accounts"].as_array_mut() else {
+        return;
+    };
+    for account in accounts {
+        let Some(id) = account["id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if marks.status(&id, now) == crate::marks::Status::NeedsSignIn {
+            account["needs_signin"] = true.into();
+        } else if let Some(until) = marks.exhausted(&id, now).flatten() {
+            account["exhausted_until"] = until.into();
+        }
+    }
+}
+
 /// The listing with what an owner's Accounts page shows beside it: when a
 /// usage-limit mark on each account ends, and every worker of this owner on
 /// `relay` with the accounts its list names. An unreadable marks store only
@@ -1215,16 +1237,8 @@ async fn detailed(
     let marks = crate::marks::load(client, namespace, owner).await;
     let now = nostr::Timestamp::now().as_secs();
     let mut listed = store.listed(true);
-    if let (Ok(marks), Some(accounts)) = (&marks, listed["accounts"].as_array_mut()) {
-        for account in accounts {
-            let until = account["id"]
-                .as_str()
-                .and_then(|id| marks.exhausted(id, now))
-                .flatten();
-            if let Some(until) = until {
-                account["exhausted_until"] = until.into();
-            }
-        }
+    if let Ok(marks) = &marks {
+        attach_marks(&mut listed, marks, now);
     }
     let workers: Vec<Value> = saved
         .iter()

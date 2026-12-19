@@ -69,13 +69,14 @@ pub(crate) enum PaseoCmd {
     WorkAccounts {
         #[arg(long, env = "BUZZ_MANAGER_PUBKEY", hide_env_values = true)]
         manager: String,
-        /// The registered agent; required by `show`, `assign` and `set-mode`.
+        /// The registered agent; required by `show`, `assign`, `set-mode` and `set-level`.
         #[arg(long, required_if_eq_any = [("action", "show"), ("action", "assign"),
-            ("action", "set-mode")])]
+            ("action", "set-mode"), ("action", "set-level")])]
         agent: Option<PublicKey>,
-        #[arg(value_parser = ["list", "roster", "connect", "rename", "revoke", "pool", "set-token", "enable-codex",
+        #[arg(value_parser = ["list", "roster", "connect", "rename", "revoke", "discard", "pool",
+            "set-token", "enable-codex", "set-model-policy", "set-level", "set-credentials",
             "show", "assign", "routing", "set-default", "set-mode", "signin", "signin-status",
-            "signin-code", "signin-cancel", "enroll-gemini"])]
+            "signin-code", "signin-cancel", "renew", "enroll-gemini"])]
         action: String,
         /// Account ID to enroll with native Google sign-in.
         #[arg(long, required_if_eq("action", "enroll-gemini"))]

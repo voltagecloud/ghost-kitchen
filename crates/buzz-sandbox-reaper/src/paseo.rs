@@ -741,6 +741,74 @@ impl DaemonSecrets {
             .map_err(|_| Failed("work_accounts_unavailable"))
     }
 
+    /// Update ONLY the daemon-only credentials (`github_read_token`,
+    /// `via_profile`, `op_token`) in the developer's active daemon Secret,
+    /// leaving pairing, gateway identity, agents, work accounts, and model
+    /// tokens untouched. Never writes to the worker profile.
+    pub async fn update_credentials(
+        &self,
+        developer: &Developer,
+        credentials: &DaemonCredentials,
+    ) -> Result<Value, Failed> {
+        let _serialized = self.lock.lock().await;
+        let api: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
+        let name = Self::name(&developer.id);
+        for _ in 0..WRITE_ATTEMPTS {
+            let identity = self.identity(&api, developer).await?;
+            let Some(prior) = identity.active else {
+                return Err(Failed("daemon_not_enrolled"));
+            };
+            let mut env = read_env(&prior)?;
+            // Never write through an incomplete or corrupt daemon identity.
+            pairing(&env, &self.relay_endpoint)?;
+            match credentials.git.as_ref() {
+                Some(GitReadToken::Set(token)) if valid_git_read_token(token) => {
+                    env.insert(GIT_READ_TOKEN_KEY.to_owned(), token.to_string());
+                }
+                Some(GitReadToken::Set(_)) => return Err(Failed("invalid_git_read_token")),
+                Some(GitReadToken::Remove) => {
+                    env.remove(GIT_READ_TOKEN_KEY);
+                }
+                None => {}
+            }
+            if let Some(via) = credentials.via.as_ref() {
+                match via {
+                    Some((profile, token)) => {
+                        env.insert(VIA_PROFILE_KEY.into(), profile.to_string());
+                        env.insert(OP_TOKEN_KEY.into(), token.to_string());
+                    }
+                    None => {
+                        env.remove(VIA_PROFILE_KEY);
+                        env.remove(OP_TOKEN_KEY);
+                    }
+                }
+            }
+            let presence = json!({
+                "github_read_token": env.get(GIT_READ_TOKEN_KEY).is_some_and(|v| !v.is_empty()),
+                "via_profile": env.get(VIA_PROFILE_KEY).is_some_and(|v| !v.is_empty()),
+                "op_token": env.get(OP_TOKEN_KEY).is_some_and(|v| !v.is_empty()),
+            });
+            let secret = Secret {
+                metadata: kube::core::ObjectMeta {
+                    annotations: Some(BTreeMap::from([(
+                        identity::STATE_ANNOTATION.into(),
+                        identity::ACTIVE.into(),
+                    )])),
+                    ..Default::default()
+                },
+                string_data: Some(env),
+                ..Default::default()
+            };
+            if self
+                .save(&api, Some(&prior), secret, &name, developer)
+                .await?
+            {
+                return Ok(presence);
+            }
+        }
+        Err(Failed("conflict"))
+    }
+
     /// Replace only [`WORK_ACCOUNTS_KEY`] in the developer's existing Secret
     /// with the owner's current hosted work accounts, after their account
     /// store changed. It removes the key when no account qualifies, and

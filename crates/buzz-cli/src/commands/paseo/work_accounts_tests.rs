@@ -583,3 +583,116 @@ fn the_routing_preview_is_projected_and_checked() {
     missing.as_object_mut().unwrap().remove("default");
     assert!(routing(&missing).is_err());
 }
+
+#[test]
+fn wave3_actions_validate_and_project_all_three_providers_policy_level_and_credentials() {
+    // Discard
+    assert_eq!(
+        account_request(
+            "discard",
+            &json!({"revision":"7","account":id('a')}).to_string()
+        )
+        .unwrap(),
+        json!({"action":"discard","revision":"7","account":id('a')})
+    );
+    // Renew
+    assert_eq!(
+        signin_request("renew", &json!({"account":id('a')}).to_string()).unwrap(),
+        json!({"action":"renew","account":id('a')})
+    );
+    let renew_reply = signin(
+        &json!({"account": id('a'), "state": "starting", "attempt": "pod-1", "needs_code": false}),
+        "renew",
+    )
+    .unwrap();
+    assert_eq!(renew_reply["state"], "starting");
+
+    // Codex device auth URL + user_code
+    let codex_reply = signin(
+        &json!({
+            "account": id('a'),
+            "state": "waiting_for_browser",
+            "attempt": "pod-2",
+            "needs_code": false,
+            "url": "https://auth.openai.com/codex/device",
+            "user_code": "ABCD-12345"
+        }),
+        "signin-status",
+    )
+    .unwrap();
+    assert_eq!(codex_reply["user_code"], "ABCD-12345");
+    assert_eq!(codex_reply["url"], "https://auth.openai.com/codex/device");
+
+    // Gemini Google OAuth URL + slash authorization code
+    let gemini_reply = signin(
+        &json!({
+            "account": id('b'),
+            "state": "waiting_for_code",
+            "attempt": "pod-3",
+            "needs_code": true,
+            "url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc"
+        }),
+        "signin-status",
+    )
+    .unwrap();
+    assert_eq!(gemini_reply["needs_code"], true);
+    let gemini_code = signin_request(
+        "signin-code",
+        &json!({"account": id('b'), "attempt": "pod-3", "code": "4/0AexampleCodeValue"})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(gemini_code["action"], "signin_code");
+
+    // Model policy & level
+    let policy = json!({
+        "version": 1,
+        "default_level": "standard",
+        "levels": {
+            "standard": {"claude": {"model": "claude-sonnet-4-6", "effort": "medium"}},
+            "deep": {"claude": {"model": "claude-opus-4-6", "effort": "high"}}
+        }
+    });
+    let policy_req =
+        model_policy_request(&json!({"revision": "4", "policy": policy}).to_string()).unwrap();
+    assert_eq!(policy_req["action"], "set_model_policy");
+    let listed = accounts(&json!({
+        "ok": true,
+        "enabled": true,
+        "revision": "5",
+        "accounts": [],
+        "pool": {"tiers": []},
+        "model_policy": policy,
+    }))
+    .unwrap();
+    assert_eq!(listed["model_policy"]["default_level"], "standard");
+
+    let level_req = level_request(
+        &json!({"revision": "9", "level": "deep"}).to_string(),
+        agent(),
+        "wss://relay.example.invalid",
+    )
+    .unwrap();
+    assert_eq!(level_req["action"], "set_level");
+    assert_eq!(level_req["level"], "deep");
+
+    // Daemon-only credentials
+    let creds_req = credentials_request(
+        &json!({"github_read_token": "github_pat_fixtureToken123"}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(creds_req["action"], "set_credentials");
+    assert!(credentials_request(&json!({"github_read_token": "ghp_bad"}).to_string()).is_err());
+    assert!(credentials_request(&json!({"via_profile": "[a]\n"}).to_string()).is_err());
+    assert!(credentials_request(&json!({"extra": "nope"}).to_string()).is_err());
+    let projected = credentials_presence(&json!({
+        "ok": true,
+        "credential_presence": {"github_read_token": true, "via_profile": false, "op_token": false},
+        "secret": "dropped"
+    }))
+    .unwrap();
+    assert_eq!(
+        projected,
+        json!({"credential_presence": {"github_read_token": true, "via_profile": false, "op_token": false}})
+    );
+}

@@ -541,11 +541,11 @@ test("saving a hosted agent order replaces the automatic preview without reopeni
     await flush();
     assert.equal(field("Scout: all ready Claude Code accounts: Studio"), undefined);
     assert.ok(field("Scout: custom order: Studio"));
-    const saved = "Saved order · Claude Code · Studio (ready)";
+    const saved = "Saved order · Claude Code · Studio (Ready)";
     assert.ok(field(saved));
     revoked = true;
     await act(() => view.action("Refresh accounts").props.onPress());
-    assert.ok(field("Saved order · Claude Code · Studio (revoked)"));
+    assert.ok(field("Saved order · Claude Code · Studio (Revoked)"));
     revoked = false;
     await act(() => view.action("Refresh routing").props.onPress());
     assert.ok(field(saved));
@@ -573,8 +573,14 @@ test("a gateway or owner change isolates the account list from late responses", 
     if (name === "setup.work-accounts.list") return gateway.startsWith("d") ? old : list(owner === OWNER ? "Current" : "Other");
     return {};
   });
-  const ready = alias => view.nodes().some(node => node.props.label === "Ready for workers · " + alias);
+  const ready = alias => view.nodes().some(node => node.props.label === "Ready · " + alias);
   try {
+    // Hosted Setup is organized into the 4 clean sections without copy-profiles noise.
+    const sections = view.nodes().filter(n => n.type === "SettingsSection").map(n => n.props.title);
+    assert.ok(sections.includes("Credentials & identity"));
+    assert.ok(sections.includes("Workspaces"));
+    assert.ok(!sections.includes("Register your Paseo profiles as Ghost Kitchen agents"));
+    assert.equal(view.action("Copy profiles for Ghost Kitchen"), undefined);
     assert.ok(view.nodes().some(node => node.props.hint?.includes("Channel members can read")));
     gateway = "e".repeat(64);
     await act(async () => t.mock.timers.tick(1500));
