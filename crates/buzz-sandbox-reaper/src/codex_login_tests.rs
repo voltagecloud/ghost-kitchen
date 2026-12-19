@@ -807,3 +807,59 @@ async fn a_request_during_a_burst_waits_for_a_permit() {
     let response = app.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 }
+
+/// `wa_` credentials dispatch to the K8s-Secret-CAS work-account broker even
+/// when no DynamoDB legacy developer-profile broker is configured.
+#[async_test]
+async fn work_account_credentials_dispatch_without_dynamodb_broker() {
+    let upstream = upstream().await;
+    let k8s_state = buzz_backend_kubernetes::sandbox_fake::Shared::default();
+    let client = buzz_backend_kubernetes::sandbox_fake::client(&k8s_state);
+    let wa_broker = Arc::new(
+        crate::codex_broker_k8s::WorkAccountCodexBroker::new(
+            client,
+            OAuth::local(&upstream.endpoint).unwrap(),
+            ["buzz-agent-staging-alice".into()],
+            "https://codex-refresh.buzz-sandbox-manager.svc.cluster.local:8443/oauth/token".into(),
+            CA.into(),
+        )
+        .unwrap(),
+    );
+    let account_id = format!("wa_{}", "f".repeat(26));
+    let grant = wa_broker
+        .enroll(
+            "buzz-agent-staging-alice",
+            &account_id,
+            tokens("acct-wa", chrono::Utc::now().timestamp() + 3600, "rt-wa"),
+        )
+        .await
+        .unwrap();
+    let app = server::router_with_brokers(None, Some(wa_broker), Arc::new(Semaphore::new(4)));
+    let request = Request::post("/oauth/token")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": grant.refresh_token})
+                .to_string(),
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let parsed: Value = from_slice(&body).unwrap();
+    assert_eq!(parsed["account_id"], "acct-wa");
+    assert!(parsed["refresh_token"]
+        .as_str()
+        .unwrap()
+        .starts_with(&format!("{account_id}.")));
+
+    // A non-`wa_` credential fails closed when legacy DynamoDB broker is absent.
+    let legacy_req = Request::post("/oauth/token")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": "alice.0123456789abcdef0123456789abcdef.seed"})
+                .to_string(),
+        ))
+        .unwrap();
+    let legacy_resp = app.oneshot(legacy_req).await.unwrap();
+    assert_eq!(legacy_resp.status(), StatusCode::UNAUTHORIZED);
+}

@@ -38,7 +38,9 @@ fn account(c: char, provider: &str, status: Status) -> Stored {
                 serde_json::from_value(json!("at-fixture")).unwrap(),
             )
         }),
+        codex_grant: None,
         token: None,
+        token_expires_at: None,
     }
 }
 

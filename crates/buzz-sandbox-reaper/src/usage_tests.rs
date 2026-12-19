@@ -79,7 +79,9 @@ fn targets_are_the_ready_accounts() {
         created_at: 1,
         gemini_login: None,
         codex_worker: None,
+        codex_grant: None,
         token: None,
+        token_expires_at: None,
     };
     let store = Store {
         accounts: vec![

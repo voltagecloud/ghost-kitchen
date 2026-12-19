@@ -633,6 +633,263 @@ def test_cancel_over_the_control_port_before_and_after_promotion():
             server.join(15)
             require(outcome and outcome[0] and signin.subscribed(outcome[0]), 'the promoted login lost its result')
 
+
+def _jwt(claims):
+    import base64
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=')
+    return f'e30.{payload}.sig'
+
+
+def _write_exe(path, content):
+    path.write_text(content)
+    path.chmod(stat.S_IRWXU)
+    return str(path)
+
+
+def test_unified_authorize_urls_are_provider_scoped():
+    google_ok = 'Open https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=s now'
+    require(signin.authorize_url_for('gemini', google_ok)
+            == 'https://accounts.google.com/o/oauth2/v2/auth?client_id=c&state=s',
+            'valid Google OAuth URL refused')
+    require(signin.authorize_url_for('claude', google_ok) is None, 'Claude accepted Google URL')
+    for bad in ('Open https://evil.example/o/oauth2/auth?x=1 ',
+                'Open http://accounts.google.com/o/oauth2/auth?x=1 ',
+                'Open https://accounts.google.com:8443/o/oauth2/auth?x=1 ',
+                'Open https://accounts.google.com/o/oauth2/auth '):
+        require(signin.authorize_url_for('gemini', bad) is None, 'Gemini accepted bad URL: ' + bad)
+    require(signin.authorize_url_for('codex', 'Visit https://auth.openai.com/codex/device\n')
+            == 'https://auth.openai.com/codex/device', 'valid Codex device URL refused')
+    require(signin.authorize_url_for('codex', 'Visit https://evil.example/codex/device\n') is None,
+            'Codex accepted evil URL')
+    require(signin.codex_user_code('Enter \x1b[1mWXYZ-12345\x1b[0m now') == 'WXYZ-12345',
+            'Codex user_code not extracted')
+
+
+def test_unified_claude_setup_token_one_shot_result_and_no_secret_in_termination():
+    root = Path(tempfile.mkdtemp(prefix='unified-claude-'))
+    staging = root / 'staging'
+    staging.mkdir()
+    result_path = root / 'termination'
+    secret_token = 'sk-ant-oat01-' + 'A9_z-' * 12
+    fake_claude = _write_exe(root / 'claude', f'''#!/usr/bin/env python3
+import os, sys
+assert sys.argv[1:] == ['setup-token'], sys.argv
+assert 'ANTHROPIC_API_KEY' not in os.environ
+sys.stdout.write('Open https://claude.com/cai/oauth/authorize?code=true&state=s\\n')
+sys.stdout.write('Paste code here if prompted > ')
+sys.stdout.flush()
+code = sys.stdin.readline().strip()
+assert code == 'fixture-code#state', code
+sys.stdout.write('Your token is:\\n{secret_token}\\n')
+sys.stdout.flush()
+''')
+    os.environ['ANTHROPIC_API_KEY'] = 'sk-ant-must-not-leak'
+    token = '1' * 64
+    digest = signin.hashlib.sha256(token.encode()).hexdigest()
+    port = free_port()
+    outcome = []
+    server = threading.Thread(target=lambda: outcome.append(signin.unified_serve(
+        port, digest, 'claude', binary=fake_claude, staging_root=str(staging),
+        result_path=str(result_path), seconds=20, claim_seconds=15)))
+    server.start()
+    reply = wait_for(port, token, 'waiting_for_code')
+    require(reply['needs_code'] is True and reply['url'].startswith('https://claude.com/'), 'bad status')
+    # /result before completion must be refused.
+    require(call(port, token, 'POST', '/result', {})[0] == 409, '/result accepted before ready')
+    require(call(port, '0' * 64, 'POST', '/result', {})[0] == 403, '/result accepted bad bearer')
+    status, reply = call(port, token, 'POST', '/code', {'code': 'fixture-code#state'})
+    require(status == 200 and reply['state'] == 'verifying', 'code refused')
+    wait_for(port, token, 'ready_to_claim')
+    status, claimed = call(port, token, 'POST', '/result', {})
+    require(status == 200, f'/result failed: {status}')
+    require(claimed == {'provider': 'claude', 'token': secret_token, 'email': None},
+            'unexpected claimed payload: ' + json.dumps(claimed))
+    # Second claim (if server still closing) must be refused; never return twice.
+    try:
+        second_status, _ = call(port, token, 'POST', '/result', {})
+        require(second_status == 409, f'second /result returned {second_status}')
+    except OSError:
+        pass
+    server.join(15)
+    require(not server.is_alive(), 'unified claude runner did not exit')
+    term_text = result_path.read_text()
+    require(json.loads(term_text) == {'claimed': True, 'provider': 'claude'}, term_text)
+    require(secret_token not in term_text, 'token leaked into termination log')
+    require(not list(staging.iterdir()), 'scratch dir was not cleaned up')
+
+
+def test_unified_codex_device_auth_and_validation():
+    root = Path(tempfile.mkdtemp(prefix='unified-codex-'))
+    staging = root / 'staging'
+    staging.mkdir()
+    result_path = root / 'termination'
+    acct_id = 'acct_test_12345'
+    id_tok = _jwt({'https://api.openai.com/auth': {'chatgpt_account_id': acct_id},
+                   'email': 'dev@voltage.cloud'})
+    acc_tok = _jwt({'exp': 1900000000})
+    auth_doc = json.dumps({
+        'auth_mode': 'chatgpt',
+        'OPENAI_API_KEY': None,
+        'tokens': {
+            'id_token': id_tok,
+            'access_token': acc_tok,
+            'refresh_token': 'rt-fixture-secret',
+            'account_id': acct_id,
+        },
+    })
+    ready_flag = root / 'approve'
+    fake_codex = _write_exe(root / 'codex', f'''#!/usr/bin/env python3
+import os, sys, time
+assert sys.argv[1:] == ['-c', 'cli_auth_credentials_store="file"', 'login', '--device-auth'], sys.argv
+home = os.environ['CODEX_HOME']
+assert 'cli_auth_credentials_store = "file"' in open(os.path.join(home, 'config.toml')).read()
+assert 'OPENAI_API_KEY' not in os.environ
+sys.stdout.write('1. Open https://auth.openai.com/codex/device\\n2. Enter ABCD-98765\\n')
+sys.stdout.flush()
+while not os.path.exists({str(ready_flag)!r}):
+    time.sleep(0.05)
+with open(os.path.join(home, 'auth.json'), 'w') as f:
+    f.write({auth_doc!r})
+''')
+    os.environ['OPENAI_API_KEY'] = 'sk-must-not-leak'
+    token = '2' * 64
+    digest = signin.hashlib.sha256(token.encode()).hexdigest()
+    port = free_port()
+    outcome = []
+    server = threading.Thread(target=lambda: outcome.append(signin.unified_serve(
+        port, digest, 'codex', binary=fake_codex, staging_root=str(staging),
+        result_path=str(result_path), seconds=20, claim_seconds=15)))
+    server.start()
+    reply = wait_for(port, token, 'waiting_for_browser')
+    require(reply == {'state': 'waiting_for_browser',
+                      'url': 'https://auth.openai.com/codex/device',
+                      'user_code': 'ABCD-98765',
+                      'needs_code': False}, 'unexpected codex status: ' + json.dumps(reply))
+    # Codex never takes a pasted code.
+    require(call(port, token, 'POST', '/code', {'code': 'abcdefghij'})[0] == 400,
+            'codex accepted POST /code')
+    ready_flag.write_text('ok')
+    wait_for(port, token, 'ready_to_claim')
+    status, claimed = call(port, token, 'POST', '/result', {})
+    require(status == 200 and claimed['provider'] == 'codex', 'codex claim failed')
+    require(claimed['tokens']['account_id'] == acct_id and claimed['email'] == 'dev@voltage.cloud',
+            'unexpected codex tokens')
+    server.join(15)
+    require(not server.is_alive(), 'codex runner did not exit')
+    term_text = result_path.read_text()
+    require(json.loads(term_text) == {'claimed': True, 'provider': 'codex'}, term_text)
+    require('rt-fixture-secret' not in term_text, 'codex refresh token leaked to termination log')
+
+    # Mismatched chatgpt_account_id must fail cleanly without exposing tokens.
+    bad_dir = root / 'bad-codex'
+    bad_dir.mkdir()
+    (bad_dir / 'auth.json').write_text(json.dumps({
+        'auth_mode': 'chatgpt', 'OPENAI_API_KEY': None,
+        'tokens': {'id_token': id_tok, 'access_token': acc_tok,
+                   'refresh_token': 'rt', 'account_id': 'wrong_acct'},
+    }))
+    payload, reason = signin.extract_codex_result(str(bad_dir))
+    require(payload is None and reason == 'invalid_auth', f'mismatched account accepted: {reason}')
+
+
+def test_unified_gemini_login_and_domain_enforcement():
+    for email, should_pass in (('alice@voltage.cloud', True), ('alice@gmail.com', False)):
+        root = Path(tempfile.mkdtemp(prefix='unified-gemini-'))
+        staging = root / 'staging'
+        staging.mkdir()
+        result_path = root / 'termination'
+        token_json = json.dumps({
+            'auth_method': 'consumer',
+            'id_token_email': email,
+            'token': {'access_token': 'ya29.fixture', 'refresh_token': '1//fixture'},
+        })
+        fake_agy = _write_exe(root / 'agy', f'''#!/usr/bin/env python3
+import os, sys
+assert 'GEMINI_API_KEY' not in os.environ and 'GOOGLE_API_KEY' not in os.environ
+if sys.argv[1:] == ['login', '--no-browser']:
+    sys.stdout.write('Open https://accounts.google.com/o/oauth2/v2/auth?client_id=agy&state=xyz\\n')
+    sys.stdout.write('Paste authorization code: ')
+    sys.stdout.flush()
+    code = sys.stdin.readline().strip()
+    assert code == '4/0AeanS0_fixture-code', code
+    target = os.path.join(os.environ['HOME'], '.gemini', 'antigravity-cli')
+    os.makedirs(target, exist_ok=True)
+    with open(os.path.join(target, 'antigravity-oauth-token'), 'w') as f:
+        f.write({token_json!r})
+elif sys.argv[1:] == ['login', '--status']:
+    print('Signed in as {email} (Google OAuth).')
+else:
+    sys.exit(2)
+''')
+        os.environ['GEMINI_API_KEY'] = 'AIza-must-not-leak'
+        token = '3' * 64
+        digest = signin.hashlib.sha256(token.encode()).hexdigest()
+        port = free_port()
+        outcome = []
+        server = threading.Thread(target=lambda: outcome.append(signin.unified_serve(
+            port, digest, 'gemini', binary=fake_agy, staging_root=str(staging),
+            result_path=str(result_path), seconds=20, claim_seconds=15)))
+        server.start()
+        reply = wait_for(port, token, 'waiting_for_code')
+        require(reply['needs_code'] is True
+                and reply['url'].startswith('https://accounts.google.com/o/oauth2/'),
+                'bad gemini status: ' + json.dumps(reply))
+        # Google OAuth code containing `/` is accepted.
+        status, reply = call(port, token, 'POST', '/code', {'code': '4/0AeanS0_fixture-code'})
+        require(status == 200 and reply['state'] == 'verifying', 'gemini code refused')
+        if should_pass:
+            wait_for(port, token, 'ready_to_claim')
+            status, claimed = call(port, token, 'POST', '/result', {})
+            require(status == 200 and claimed['provider'] == 'gemini' and claimed['email'] == email,
+                    'gemini claim failed')
+            import base64
+            require(json.loads(base64.b64decode(claimed['login']))['id_token_email'] == email,
+                    'gemini login payload mismatch')
+            server.join(15)
+            require(json.loads(result_path.read_text()) == {'claimed': True, 'provider': 'gemini'},
+                    'unexpected gemini termination')
+        else:
+            server.join(15)
+            require(not server.is_alive(), 'rejected gemini runner did not exit')
+            term = json.loads(result_path.read_text())
+            require(term == {'failed': True, 'provider': 'gemini', 'reason': 'wrong_domain'},
+                    'unexpected rejection termination: ' + json.dumps(term))
+            require('ya29.fixture' not in result_path.read_text(), 'gemini token leaked')
+
+
+def test_unified_cancel_before_claim_clears_vault_and_writes_no_termination():
+    root = Path(tempfile.mkdtemp(prefix='unified-cancel-'))
+    staging = root / 'staging'
+    staging.mkdir()
+    result_path = root / 'termination'
+    secret_token = 'sk-ant-oat01-' + 'B8_y-' * 12
+    fake_claude = _write_exe(root / 'claude', f'''#!/usr/bin/env python3
+import sys
+sys.stdout.write('Open https://claude.com/cai/oauth/authorize?code=true&state=s\\nPaste code here > ')
+sys.stdout.flush()
+sys.stdin.readline()
+sys.stdout.write('{secret_token}\\n')
+sys.stdout.flush()
+''')
+    token = '4' * 64
+    digest = signin.hashlib.sha256(token.encode()).hexdigest()
+    port = free_port()
+    outcome = []
+    server = threading.Thread(target=lambda: outcome.append(signin.unified_serve(
+        port, digest, 'claude', binary=fake_claude, staging_root=str(staging),
+        result_path=str(result_path), seconds=20, claim_seconds=15)))
+    server.start()
+    wait_for(port, token, 'waiting_for_code')
+    require(call(port, token, 'POST', '/code', {'code': 'fixture-code#state'})[0] == 200, 'code refused')
+    wait_for(port, token, 'ready_to_claim')
+    status, _ = call(port, token, 'POST', '/cancel', {})
+    require(status == 200, f'cancel before claim failed: {status}')
+    server.join(15)
+    require(not server.is_alive(), 'cancelled unified runner did not exit')
+    require(outcome == [None] and not result_path.exists(), 'cancelled unified runner wrote termination log')
+    require(not list(staging.iterdir()), 'scratch dir was not cleaned up')
+
+
 if __name__ == '__main__':
     for name, test in sorted(globals().items()):
         if name.startswith('test_') and callable(test):

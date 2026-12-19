@@ -74,6 +74,42 @@ pub fn authorize_url(url: &str) -> Option<String> {
     .then(|| parsed.to_string())
 }
 
+/// An authorize or device-verification URL that is safe to show the owner for
+/// `provider`: Anthropic OAuth for `claude`, Google OAuth for `gemini`, and
+/// OpenAI's device page for `codex`.
+pub fn authorize_url_for(provider: &str, url: &str) -> Option<String> {
+    if url.len() > MAX_AUTHORIZE_URL_BYTES || url.chars().any(char::is_control) {
+        return None;
+    }
+    match provider {
+        "claude" => authorize_url(url),
+        "gemini" => {
+            let parsed = url::Url::parse(url).ok()?;
+            (parsed.scheme() == "https"
+                && parsed.host_str() == Some("accounts.google.com")
+                && parsed.port().is_none()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.path().starts_with("/o/oauth2/")
+                && parsed.query().is_some_and(|q| !q.is_empty()))
+            .then(|| parsed.to_string())
+        }
+        "codex" => {
+            let parsed = url::Url::parse(url).ok()?;
+            (parsed.scheme() == "https"
+                && parsed.host_str() == Some("auth.openai.com")
+                && parsed.port().is_none()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.path() == "/codex/device"
+                && parsed.query().is_none()
+                && parsed.fragment().is_none())
+            .then(|| parsed.to_string())
+        }
+        _ => None,
+    }
+}
+
 /// A plausible authorization code as a provider's callback page shows it
 /// (Claude's is `code#state`): URL-safe characters and `#`, bounded.
 pub fn is_signin_code(code: &str) -> bool {
@@ -81,6 +117,34 @@ pub fn is_signin_code(code: &str) -> bool {
         && code
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._~#-".contains(&b))
+}
+
+/// A plausible authorization code for `provider`. Google OAuth codes include
+/// `/` (for example `4/0A...`); Codex uses device auth and takes no code.
+pub fn is_signin_code_for(provider: &str, code: &str) -> bool {
+    match provider {
+        "claude" => is_signin_code(code),
+        "gemini" => {
+            (8..=MAX_SIGNIN_CODE_BYTES).contains(&code.len())
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._~#/%+=-".contains(&b))
+        }
+        _ => false,
+    }
+}
+
+/// A short device-auth user code (for example `ABCD-12345`), display-safe.
+pub fn is_user_code(code: &str) -> bool {
+    let Some((left, right)) = code.split_once('-') else {
+        return false;
+    };
+    (4..=5).contains(&left.len())
+        && (4..=6).contains(&right.len())
+        && left
+            .bytes()
+            .chain(right.bytes())
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 /// A sign-in attempt: the sign-in runner's Pod UID, which is not secret.
@@ -352,6 +416,11 @@ pub struct Account {
     /// Absent from older managers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub token: bool,
+    /// Unix seconds when a stored long-lived subscription token expires (for
+    /// example a 1-year `claude setup-token`), if known. Absent from older
+    /// managers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_expires_at: Option<u64>,
 }
 
 #[cfg(test)]
@@ -527,5 +596,41 @@ mod tests {
         assert_eq!(strict.review_independence, ReviewIndependence::Strict);
         assert!(serde_json::from_str::<ListPolicy>(r#"{"fallback":"default_profile"}"#).is_err());
         assert!(serde_json::from_str::<ListPolicy>(r#"{"fallback":"api"}"#).is_err());
+    }
+
+    #[test]
+    fn provider_authorize_urls_codes_and_expiry_are_validated() {
+        assert!(
+            authorize_url_for("claude", "https://claude.com/cai/oauth/authorize?code=true")
+                .is_some()
+        );
+        assert!(
+            authorize_url_for("claude", "https://accounts.google.com/o/oauth2/v2/auth?a=1")
+                .is_none()
+        );
+        assert!(
+            authorize_url_for("gemini", "https://accounts.google.com/o/oauth2/v2/auth?a=1")
+                .is_some()
+        );
+        assert!(
+            authorize_url_for("gemini", "https://accounts.google.com/o/oauth2/v2/auth").is_none()
+        );
+        assert!(authorize_url_for("gemini", "https://evil.example/o/oauth2/v2/auth?a=1").is_none());
+        assert!(authorize_url_for("codex", "https://auth.openai.com/codex/device").is_some());
+        assert!(authorize_url_for("codex", "https://auth.openai.com/codex/device?x=1").is_none());
+        assert!(authorize_url_for("codex", "https://claude.ai/oauth/authorize?a=1").is_none());
+        assert!(is_signin_code_for("claude", "fixture-code#state"));
+        assert!(!is_signin_code_for("claude", "4/0AeanS0_code"));
+        assert!(is_signin_code_for("gemini", "4/0AeanS0_code"));
+        assert!(!is_signin_code_for("codex", "fixture-code#state"));
+        assert!(is_user_code("ABCD-12345"));
+        assert!(is_user_code("WXYZ-9876"));
+        assert!(!is_user_code("abcd-12345"));
+        assert!(!is_user_code("ABCD12345"));
+        let account: Account = serde_json::from_str(
+            r#"{"id":"wa_x","provider":"claude","alias":"A","org":null,"status":"ready","token":true,"token_expires_at":1900000000}"#,
+        )
+        .unwrap();
+        assert_eq!(account.token_expires_at, Some(1_900_000_000));
     }
 }

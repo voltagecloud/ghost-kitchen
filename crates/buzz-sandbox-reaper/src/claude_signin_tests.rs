@@ -48,15 +48,33 @@ struct FakeLink {
     cancels: std::sync::Mutex<usize>,
     /// The runner predates /cancel.
     unsupported: std::sync::Mutex<bool>,
+    /// One-shot credential payload returned on `POST /result`.
+    claimed: std::sync::Mutex<Option<ClaimedCredential>>,
 }
 
 impl FakeLink {
     fn set(&self, state: &str, url: Option<&str>, needs_code: bool) {
+        self.set_with_user_code(state, url, needs_code, None);
+    }
+
+    fn set_with_user_code(
+        &self,
+        state: &str,
+        url: Option<&str>,
+        needs_code: bool,
+        user_code: Option<&str>,
+    ) {
         *self.progress.lock().unwrap() = Some(Progress {
             state: state.into(),
             url: url.map(str::to_owned),
             needs_code,
+            user_code: user_code.map(str::to_owned),
         });
+    }
+
+    fn set_claim(&self, credential: ClaimedCredential) {
+        *self.claimed.lock().unwrap() = Some(credential);
+        self.set("ready_to_claim", None, false);
     }
 }
 
@@ -86,6 +104,7 @@ impl RunnerLink for FakeLink {
                 state: "verifying".into(),
                 url: None,
                 needs_code: false,
+                user_code: None,
             });
             Ok(progress.clone().unwrap())
         } else {
@@ -112,6 +131,16 @@ impl RunnerLink for FakeLink {
         };
         Box::pin(async move { reply })
     }
+
+    fn claim_result<'a>(
+        &'a self,
+        address: SocketAddr,
+        token: &'a str,
+    ) -> Pending<'a, Result<ClaimedCredential, LinkError>> {
+        self.calls.lock().unwrap().push((address, token.into()));
+        let payload = self.claimed.lock().unwrap().take();
+        Box::pin(async move { payload.ok_or(LinkError::NotWaiting) })
+    }
 }
 
 const CONTROL: [u8; 32] = [7; 32];
@@ -124,6 +153,7 @@ struct Fixture {
     runner: ClaudeRunner,
     defaults: serde_json::Map<String, Value>,
     link: FakeLink,
+    codex_broker: Option<WorkAccountCodexBroker>,
 }
 
 impl Fixture {
@@ -136,6 +166,7 @@ impl Fixture {
             defaults: &self.defaults,
             control: &CONTROL,
             link: &self.link,
+            codex_broker: self.codex_broker.as_ref(),
         }
     }
 
@@ -187,7 +218,9 @@ async fn fixture(claude_status: Status) -> Fixture {
                 serde_json::from_value(json!("at-synthetic")).unwrap(),
             )
         }),
+        codex_grant: None,
         token: None,
+        token_expires_at: None,
     };
     Store::write(
         client.clone(),
@@ -208,6 +241,7 @@ async fn fixture(claude_status: Status) -> Fixture {
         runner: runner(),
         defaults: defaults(),
         link: FakeLink::default(),
+        codex_broker: None,
     }
 }
 
@@ -766,6 +800,7 @@ async fn a_code_needs_a_waiting_browser_runner() {
 /// without one is reported as starting, with no URL.
 #[test]
 fn only_anthropic_authorize_urls_are_relayed() {
+    use buzz_session_control::work_accounts::authorize_url;
     assert_eq!(authorize_url(URL).as_deref(), Some(URL));
     for bad in [
         "http://claude.ai/oauth/authorize?x",
@@ -782,6 +817,7 @@ fn only_anthropic_authorize_urls_are_relayed() {
         state: state.into(),
         url: url.map(str::to_owned),
         needs_code: true,
+        user_code: None,
     };
     let reply = progress_reply(
         "a",
@@ -942,4 +978,316 @@ async fn a_cancel_reports_the_previous_login_and_errors_truthfully() {
     assert_eq!(reply["state"], "failed", "{reply}");
     assert_eq!(reply["attempt"], attempt.as_str());
     assert_eq!(f.status_of(&claude()).await, Status::Pending);
+}
+
+#[tokio::test]
+async fn unified_claude_browser_signin_is_volumeless_saves_token_and_deletes_legacy_pvc() {
+    let f = fixture(Status::Ready).await;
+    // Simulate a legacy PVC (e.g. wa_embr33v before Renew migration).
+    ensure_claim(&f.context(), &f.runner, KEY).await.unwrap();
+    assert!(f.state.lock().unwrap().claims.contains_key(&claim(KEY)));
+
+    let started = start(&f.context(), &claude(), Flow::Browser).await.unwrap();
+    let attempt = started["attempt"].as_str().unwrap().to_owned();
+    let pod = f.state.lock().unwrap().bare_pods[&signin_pod(KEY)].clone();
+    // Zero PVC mounted on the browser Pod; only emptyDir staging.
+    let volumes = pod["spec"]["volumes"].as_array().unwrap();
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0]["name"], "staging");
+    assert!(volumes[0].get("persistentVolumeClaim").is_none());
+    let env: BTreeMap<String, String> = pod["spec"]["containers"][0]["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["name"].as_str().unwrap().into(),
+                v["value"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(env[PROVIDER_ENV], "claude");
+    assert_eq!(env[MODE_ENV], "setup_token");
+
+    f.finish("Running", None);
+    let setup_token = format!("sk-ant-oat01-{}", "A9_z".repeat(12));
+    f.link.set_claim(ClaimedCredential::Claude {
+        token: setup_token.clone(),
+        email: Some("dev@voltage.cloud".into()),
+    });
+    let reply = status(&f.context(), &claude()).await.unwrap();
+    assert_eq!(reply["state"], "ready");
+    assert_eq!(reply["attempt"], attempt);
+    assert!(f.state.lock().unwrap().bare_pods.is_empty());
+    // Legacy PVC was deleted during Renew migration!
+    assert!(!f.state.lock().unwrap().claims.contains_key(&claim(KEY)));
+    let store = Store::load(f.client.clone(), NS, owner().public_key())
+        .await
+        .unwrap();
+    let saved = store.get(&claude()).unwrap();
+    assert_eq!(saved.status, Status::Ready);
+    assert_eq!(saved.claude_token().unwrap().value(), setup_token);
+    assert!(saved.token_expires_at.is_some());
+}
+
+#[tokio::test]
+async fn unified_codex_and_gemini_browser_signin_persist_broker_and_login() {
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use base64::Engine;
+
+    let mut f = fixture(Status::Pending).await;
+    let gemini_id = format!("wa_{}", "g".repeat(26));
+    let codex_pending = format!("wa_{}", "x".repeat(26));
+    let store = Store::load(f.client.clone(), NS, owner().public_key())
+        .await
+        .unwrap();
+    let mut accounts = store.accounts.clone();
+    accounts.push(Stored {
+        id: codex_pending.clone(),
+        provider: CODEX.into(),
+        alias: "Codex".into(),
+        org: None,
+        status: Status::Pending,
+        created_at: 2,
+        gemini_login: None,
+        codex_worker: None,
+        codex_grant: None,
+        token: None,
+        token_expires_at: None,
+    });
+    accounts.push(Stored {
+        id: gemini_id.clone(),
+        provider: GEMINI.into(),
+        alias: "Gemini".into(),
+        org: None,
+        status: Status::Pending,
+        created_at: 3,
+        gemini_login: None,
+        codex_worker: None,
+        codex_grant: None,
+        token: None,
+        token_expires_at: None,
+    });
+    Store::write(
+        f.client.clone(),
+        NS,
+        owner().public_key(),
+        &store.revision,
+        accounts,
+        store.pool,
+    )
+    .await
+    .unwrap();
+
+    // Codex without broker configured fails cleanly.
+    let err = start(&f.context(), &codex_pending, Flow::Browser)
+        .await
+        .unwrap_err();
+    assert_eq!(err["code"], "work_account_codex_disabled");
+
+    // Attach K8s-CAS broker and run full Codex device-auth sign-in.
+    f.codex_broker = Some(
+        WorkAccountCodexBroker::new(
+            f.client.clone(),
+            crate::codex_login::OAuth::local("http://127.0.0.1:1/oauth/token").unwrap(),
+            [NS.to_owned()],
+            "https://codex-refresh.buzz-sandbox-manager.svc.cluster.local:8443/oauth/token".into(),
+            "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n".into(),
+        )
+        .unwrap(),
+    );
+    let started = start(&f.context(), &codex_pending, Flow::Browser)
+        .await
+        .unwrap();
+    let attempt = started["attempt"].as_str().unwrap().to_owned();
+    let codex_key = claude_key(&codex_pending).unwrap();
+    {
+        let mut st = f.state.lock().unwrap();
+        let pod = st.bare_pods.get_mut(&signin_pod(codex_key)).unwrap();
+        pod["status"] = json!({"phase": "Running", "podIP": "10.0.0.8"});
+    }
+    f.link.set_with_user_code(
+        "waiting_for_browser",
+        Some("https://auth.openai.com/codex/device"),
+        false,
+        Some("WXYZ-12345"),
+    );
+    let waiting = status(&f.context(), &codex_pending).await.unwrap();
+    assert_eq!(
+        waiting,
+        json!({"ok": true, "account": codex_pending, "attempt": attempt,
+            "state": "waiting_for_browser", "needs_code": false,
+            "url": "https://auth.openai.com/codex/device", "user_code": "WXYZ-12345"})
+    );
+    let jwt = |claims: Value| format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()));
+    f.link.set_claim(ClaimedCredential::Codex {
+        tokens: crate::codex_login::Tokens {
+            id_token: jwt(json!({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-9"}})),
+            access_token: jwt(json!({"exp": 1_900_000_000i64})),
+            refresh_token: "rt-fixture".into(),
+            account_id: "acct-9".into(),
+        },
+        email: Some("codex@voltage.cloud".into()),
+    });
+    let ready = status(&f.context(), &codex_pending).await.unwrap();
+    assert_eq!(ready["state"], "ready");
+    assert!(f
+        .state
+        .lock()
+        .unwrap()
+        .secrets
+        .contains_key(&format!("buzz-codex-broker-{codex_key}")));
+    let saved = Store::load(f.client.clone(), NS, owner().public_key())
+        .await
+        .unwrap();
+    let saved_codex = saved.get(&codex_pending).unwrap();
+    assert_eq!(saved_codex.status, Status::Ready);
+    assert_eq!(saved_codex.alias, "codex@voltage.cloud");
+    assert!(saved_codex.codex_grant().is_some());
+
+    // Now run full Gemini browser sign-in with Google OAuth URL + `/` code.
+    let started = start(&f.context(), &gemini_id, Flow::Browser)
+        .await
+        .unwrap();
+    let attempt = started["attempt"].as_str().unwrap().to_owned();
+    let gemini_key = claude_key(&gemini_id).unwrap();
+    {
+        let mut st = f.state.lock().unwrap();
+        let pod = st.bare_pods.get_mut(&signin_pod(gemini_key)).unwrap();
+        pod["status"] = json!({"phase": "Running", "podIP": "10.0.0.9"});
+    }
+    let google_url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=agy&state=xyz";
+    f.link.set("waiting_for_code", Some(google_url), true);
+    let waiting = status(&f.context(), &gemini_id).await.unwrap();
+    assert_eq!(waiting["state"], "waiting_for_code");
+    assert_eq!(waiting["url"], google_url);
+    assert_eq!(waiting["needs_code"], true);
+    let sent = code(&f.context(), &gemini_id, &attempt, "4/0AeanS0_code")
+        .await
+        .unwrap();
+    assert_eq!(sent["state"], "verifying");
+    let valid_login = STANDARD.encode(
+        json!({"auth_method": "consumer", "id_token_email": "alice@voltage.cloud",
+            "token": {"access_token": "ya29.fixture"}})
+        .to_string(),
+    );
+    f.link.set_claim(ClaimedCredential::Gemini {
+        login: valid_login.clone(),
+        email: Some("alice@voltage.cloud".into()),
+    });
+    let ready = status(&f.context(), &gemini_id).await.unwrap();
+    assert_eq!(ready["state"], "ready");
+    let saved = Store::load(f.client.clone(), NS, owner().public_key())
+        .await
+        .unwrap();
+    let saved_gemini = saved.get(&gemini_id).unwrap();
+    assert_eq!(saved_gemini.status, Status::Ready);
+    assert_eq!(saved_gemini.org.as_deref(), Some("voltage.cloud"));
+    assert_eq!(saved_gemini.alias, "alice@voltage.cloud");
+    assert_eq!(
+        saved_gemini.gemini_login.as_ref().unwrap().value(),
+        valid_login
+    );
+}
+
+#[tokio::test]
+async fn concurrent_revoke_during_codex_claim_cleans_up_broker_secret_and_fails() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    let mut f = fixture(Status::Pending).await;
+    let codex_id = format!("wa_{}", "r".repeat(26));
+    let codex_key = claude_key(&codex_id).unwrap();
+    let store = Store::load(f.client.clone(), NS, owner().public_key())
+        .await
+        .unwrap();
+    let mut accounts = store.accounts.clone();
+    accounts.push(Stored {
+        id: codex_id.clone(),
+        provider: CODEX.into(),
+        alias: "Codex".into(),
+        org: None,
+        status: Status::Pending,
+        created_at: 2,
+        gemini_login: None,
+        codex_worker: None,
+        codex_grant: None,
+        token: None,
+        token_expires_at: None,
+    });
+    let written = Store::write(
+        f.client.clone(),
+        NS,
+        owner().public_key(),
+        &store.revision,
+        accounts,
+        store.pool,
+    )
+    .await
+    .unwrap();
+    f.codex_broker = Some(
+        WorkAccountCodexBroker::new(
+            f.client.clone(),
+            crate::codex_login::OAuth::local("http://127.0.0.1:1/oauth/token").unwrap(),
+            [NS.to_owned()],
+            "https://codex-refresh.buzz-sandbox-manager.svc.cluster.local:8443/oauth/token".into(),
+            "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n".into(),
+        )
+        .unwrap(),
+    );
+    let started = start(&f.context(), &codex_id, Flow::Browser).await.unwrap();
+    let attempt = started["attempt"].as_str().unwrap().to_owned();
+    {
+        let mut st = f.state.lock().unwrap();
+        let pod = st.bare_pods.get_mut(&signin_pod(codex_key)).unwrap();
+        pod["status"] = json!({"phase": "Running", "podIP": "10.0.0.10"});
+    }
+    // Simulate a concurrent revoke after start() and right before save_codex_grant() writes.
+    let mut revoked_accounts = written.accounts.clone();
+    revoked_accounts
+        .iter_mut()
+        .find(|a| a.id == codex_id)
+        .unwrap()
+        .status = Status::Revoked;
+    Store::write(
+        f.client.clone(),
+        NS,
+        owner().public_key(),
+        &written.revision,
+        revoked_accounts,
+        written.pool,
+    )
+    .await
+    .unwrap();
+
+    let jwt = |claims: Value| format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()));
+    f.link.set_claim(ClaimedCredential::Codex {
+        tokens: crate::codex_login::Tokens {
+            id_token: jwt(json!({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-r"}})),
+            access_token: jwt(json!({"exp": 1_900_000_000i64})),
+            refresh_token: "rt-fixture".into(),
+            account_id: "acct-r".into(),
+        },
+        email: Some("codex@voltage.cloud".into()),
+    });
+    let reply = claim_and_persist(
+        &f.context(),
+        &codex_id,
+        codex_key,
+        CODEX,
+        &attempt,
+        "10.0.0.10:7682".parse().unwrap(),
+        "tok",
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["state"], "failed");
+    assert!(
+        !f.state
+            .lock()
+            .unwrap()
+            .secrets
+            .contains_key(&format!("buzz-codex-broker-{codex_key}")),
+        "broker Secret was orphaned after concurrent revoke"
+    );
 }

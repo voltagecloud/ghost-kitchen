@@ -30,6 +30,7 @@ use zeroize::Zeroize;
 use super::journal::DynamoJournal;
 use super::oauth::CLIENT_ID;
 use super::{Broker, Error, OAuth};
+use crate::codex_broker_k8s::WorkAccountCodexBroker;
 use crate::enroll::ProfileStore;
 use crate::manager::Developer;
 
@@ -71,17 +72,24 @@ pub struct Options {
 const PERMITS: usize = 16;
 const PERMIT_WAIT: Duration = Duration::from_secs(30);
 
-/// The optional broker listener and its manager-owned login service.
+/// The optional broker listener and its manager-owned login services.
 pub struct Server {
     options: Options,
     tls: RustlsConfig,
-    pub broker: Arc<Broker>,
+    /// Legacy DynamoDB-backed developer-profile broker, present only when
+    /// `BUZZ_CODEX_JOURNAL_TABLE` is configured.
+    pub broker: Option<Arc<Broker>>,
+    /// K8s-Secret-CAS per-account Codex refresh broker (zero DynamoDB).
+    pub work_accounts: Arc<WorkAccountCodexBroker>,
 }
 
 impl Server {
     /// Load mounted certificates before accepting enrollment or refreshes.
+    /// Starts HTTPS `:8443` for work-account Codex broker grants even when
+    /// `BUZZ_CODEX_JOURNAL_TABLE` is unset.
     pub async fn prepare(
         options: Options,
+        client: kube::Client,
         store: Arc<dyn ProfileStore>,
         developers: impl IntoIterator<Item = Developer>,
     ) -> Result<Option<Self>> {
@@ -91,22 +99,26 @@ impl Server {
         let certificate = read_to_string(&options.ca_file)
             .await
             .map_err(|_| anyhow!("could not read the ChatGPT broker CA certificate"))?;
-        let broker = Arc::new(Broker::new(
-            store,
-            Arc::new(
-                DynamoJournal::new(
-                    options
-                        .journal_table
-                        .clone()
-                        .ok_or_else(|| anyhow!("ChatGPT broker journal table is required"))?,
-                )
-                .await?,
-            ),
+        let developers: Vec<Developer> = developers.into_iter().collect();
+        let namespaces: Vec<String> = developers.iter().map(|d| d.namespace.clone()).collect();
+        let work_accounts = Arc::new(WorkAccountCodexBroker::new(
+            client,
             OAuth::new()?,
-            developers,
-            url,
-            certificate,
+            namespaces,
+            url.clone(),
+            certificate.clone(),
         )?);
+        let broker = match options.journal_table.clone() {
+            Some(table) => Some(Arc::new(Broker::new(
+                store,
+                Arc::new(DynamoJournal::new(table).await?),
+                OAuth::new()?,
+                developers,
+                url,
+                certificate,
+            )?)),
+            None => None,
+        };
         let tls = RustlsConfig::from_pem_file(&options.certificate, &options.private_key)
             .await
             .map_err(|_| anyhow!("could not load the ChatGPT broker TLS certificate and key"))?;
@@ -114,6 +126,7 @@ impl Server {
             options,
             tls,
             broker,
+            work_accounts,
         }))
     }
 
@@ -122,7 +135,14 @@ impl Server {
         let handle = Handle::new();
         let server = bind_rustls(self.options.listen, self.tls.clone())
             .handle(handle.clone())
-            .serve(router(self.broker).into_make_service());
+            .serve(
+                router_with_brokers(
+                    self.broker,
+                    Some(self.work_accounts),
+                    Arc::new(Semaphore::new(PERMITS)),
+                )
+                .into_make_service(),
+            );
         let serving = async {
             let result = server.await;
             stop.cancel();
@@ -156,7 +176,8 @@ impl Server {
 
 #[derive(Clone)]
 struct Endpoint {
-    broker: Arc<Broker>,
+    broker: Option<Arc<Broker>>,
+    work_accounts: Option<Arc<WorkAccountCodexBroker>>,
     permits: Arc<Semaphore>,
 }
 
@@ -174,11 +195,21 @@ impl Drop for Refresh {
     }
 }
 
+#[cfg(test)]
 pub(super) fn router(broker: Arc<Broker>) -> Router {
     router_with(broker, Arc::new(Semaphore::new(PERMITS)))
 }
 
+#[cfg(test)]
 pub(super) fn router_with(broker: Arc<Broker>, permits: Arc<Semaphore>) -> Router {
+    router_with_brokers(Some(broker), None, permits)
+}
+
+pub(crate) fn router_with_brokers(
+    broker: Option<Arc<Broker>>,
+    work_accounts: Option<Arc<WorkAccountCodexBroker>>,
+    permits: Arc<Semaphore>,
+) -> Router {
     Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/oauth/token", post(refresh))
@@ -187,7 +218,11 @@ pub(super) fn router_with(broker: Arc<Broker>, permits: Arc<Semaphore>) -> Route
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(90),
         ))
-        .with_state(Endpoint { broker, permits })
+        .with_state(Endpoint {
+            broker,
+            work_accounts,
+            permits,
+        })
 }
 
 async fn refresh(
@@ -215,10 +250,21 @@ async fn refresh(
     // Keep its concurrency permit until the bounded broker work finishes.
     let rotation = tokio::spawn(async move {
         let _guard = permit;
-        endpoint
-            .broker
-            .refresh(&request.refresh_token, Utc::now().timestamp())
-            .await
+        let now = Utc::now().timestamp();
+        if request
+            .refresh_token
+            .starts_with(buzz_session_control::work_accounts::ACCOUNT_ID_PREFIX)
+        {
+            match endpoint.work_accounts {
+                Some(broker) => broker.refresh(&request.refresh_token, now).await,
+                None => Err(Error::Unauthorized),
+            }
+        } else {
+            match endpoint.broker {
+                Some(broker) => broker.refresh(&request.refresh_token, now).await,
+                None => Err(Error::Unauthorized),
+            }
+        }
     });
     match rotation.await.unwrap_or(Err(Error::Storage)) {
         Ok(response) => (

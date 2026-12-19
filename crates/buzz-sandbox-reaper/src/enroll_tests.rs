@@ -946,7 +946,9 @@ fn work_account(
         created_at: u64::from(c as u8),
         gemini_login: None,
         codex_worker: None,
+        codex_grant: None,
         token: token.map(|token| serde_json::from_value(json!(token)).unwrap()),
+        token_expires_at: None,
     }
 }
 

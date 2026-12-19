@@ -26,13 +26,14 @@ use buzz_backend_kubernetes::{
     CLAUDE_ACCOUNT_CLAIM_PREFIX, CLAUDE_ACCOUNT_LABEL, CLAUDE_ACCOUNT_PATH,
 };
 use buzz_session_control::work_accounts::{
-    authorize_url, is_alias, is_attempt, is_signin_code, Status,
+    authorize_url_for, is_alias, is_attempt, is_signin_code_for, is_subscription_token,
+    is_user_code, Status,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, PersistentVolumeClaim,
     PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource, Pod, PodSecurityContext, PodSpec,
-    ResourceRequirements, SeccompProfile, SecurityContext, Volume, VolumeMount,
+    ResourceRequirements, SeccompProfile, Secret, SecurityContext, Volume, VolumeMount,
     VolumeResourceRequirements,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -42,9 +43,13 @@ use nostr::PublicKey;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::routing::{claude_key, ClaudeRunner, CLAUDE};
-use crate::work_accounts::{default_alias, hex, Store};
+use crate::codex_broker_k8s::{self, WorkAccountCodexBroker};
+use crate::routing::{claude_key, ClaudeRunner, CLAUDE, CODEX, GEMINI};
+use crate::work_accounts::{
+    default_alias, hex, AccountToken, CodexBrokerGrant, GeminiLogin, Store,
+};
 
 /// Label on a sign-in runner. NetworkPolicy lets only the owner's Paseo
 /// daemon reach its terminal port.
@@ -55,11 +60,19 @@ pub(crate) const SIGNIN_PORT: i32 = 7681;
 pub(crate) const CONTROL_PORT: u16 = 7682;
 /// The environment variable that selects the runner's flow.
 const FLOW_ENV: &str = "BUZZ_CLAUDE_SIGNIN_FLOW";
+/// The environment variable that selects volume-less setup-token mode.
+const MODE_ENV: &str = "BUZZ_CLAUDE_SIGNIN_MODE";
+/// The environment variable that selects the sign-in provider (`claude` | `codex` | `gemini`).
+const PROVIDER_ENV: &str = "BUZZ_SIGNIN_PROVIDER";
 /// The per-runner nonce the control token is derived from.
 const NONCE_ENV: &str = "BUZZ_CLAUDE_SIGNIN_NONCE";
-/// Where a browser-flow runner stages its login until it is verified.
+/// Where a browser-flow runner stages its ephemeral scratch directory.
 const STAGING_ENV: &str = "BUZZ_CLAUDE_SIGNIN_STAGING";
 const STAGING_PATH: &str = "/var/lib/buzz/claude-signin-staging";
+/// Lifetime of a `claude setup-token` (`sk-ant-oat01-...`): 365 days.
+pub(crate) const CLAUDE_SETUP_TOKEN_TTL_SECS: u64 = 365 * 24 * 60 * 60;
+/// Largest credential claim response read from `POST /result`.
+const MAX_CLAIM_BYTES: usize = 32_768;
 
 /// How the owner completes a sign-in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -102,6 +115,51 @@ pub(crate) struct Progress {
     pub(crate) state: String,
     pub(crate) url: Option<String>,
     pub(crate) needs_code: bool,
+    /// Short device-auth code for Codex (`ABCD-12345`). Absent on older runners.
+    #[serde(default)]
+    pub(crate) user_code: Option<String>,
+}
+
+/// One-time credential payload returned by `POST /result` on a unified
+/// volume-less sign-in runner. Zeroized on drop; never formatted.
+#[derive(Deserialize)]
+#[serde(tag = "provider", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum ClaimedCredential {
+    Claude {
+        token: String,
+        #[serde(default)]
+        email: Option<String>,
+    },
+    Codex {
+        tokens: crate::codex_login::Tokens,
+        #[serde(default)]
+        email: Option<String>,
+    },
+    Gemini {
+        login: String,
+        #[serde(default)]
+        email: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for ClaimedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Claude { .. } => f.write_str("ClaimedCredential::Claude(redacted)"),
+            Self::Codex { .. } => f.write_str("ClaimedCredential::Codex(redacted)"),
+            Self::Gemini { .. } => f.write_str("ClaimedCredential::Gemini(redacted)"),
+        }
+    }
+}
+
+impl Drop for ClaimedCredential {
+    fn drop(&mut self) {
+        match self {
+            Self::Claude { token, .. } => token.zeroize(),
+            Self::Codex { .. } => {}
+            Self::Gemini { login, .. } => login.zeroize(),
+        }
+    }
 }
 
 /// A failed control request.
@@ -110,7 +168,8 @@ pub(crate) enum LinkError {
     /// Unreachable, refused, or an unreadable reply.
     Unavailable,
     /// The runner is not waiting for a code (already written, or no prompt),
-    /// or, for a cancel, its login already reached the account volume.
+    /// or, for a cancel, its login already reached the account volume, or,
+    /// for a claim, no result is ready.
     NotWaiting,
     /// The runner has no such endpoint: a runner from an earlier image.
     Unsupported,
@@ -134,12 +193,18 @@ pub(crate) trait RunnerLink: Send + Sync {
         code: &'a str,
     ) -> Pending<'a, Result<Progress, LinkError>>;
     /// Cancel the runner's sign-in. [`LinkError::NotWaiting`] when its
-    /// login already reached the account volume.
+    /// login already reached the account volume or was already claimed.
     fn cancel<'a>(
         &'a self,
         address: SocketAddr,
         token: &'a str,
     ) -> Pending<'a, Result<Progress, LinkError>>;
+    /// One-shot claim of the verified credential from `POST /result`.
+    fn claim_result<'a>(
+        &'a self,
+        address: SocketAddr,
+        token: &'a str,
+    ) -> Pending<'a, Result<ClaimedCredential, LinkError>>;
 }
 
 /// [`RunnerLink`] over in-cluster HTTP. Redirects are refused and replies
@@ -150,7 +215,11 @@ pub(crate) struct HttpLink;
 const MAX_CONTROL_BYTES: usize = 8192;
 
 impl HttpLink {
-    async fn send(request: reqwest::RequestBuilder, token: &str) -> Result<Progress, LinkError> {
+    async fn send_bytes(
+        request: reqwest::RequestBuilder,
+        token: &str,
+        limit: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, LinkError> {
         let response = request
             .bearer_auth(token)
             .timeout(std::time::Duration::from_secs(5))
@@ -167,19 +236,24 @@ impl HttpLink {
         if !status.is_success()
             || response
                 .content_length()
-                .is_some_and(|length| length > MAX_CONTROL_BYTES as u64)
+                .is_some_and(|length| length > limit as u64)
         {
             return Err(LinkError::Unavailable);
         }
         // Read in chunks and stop past the bound, whatever Content-Length said.
         let mut response = response;
-        let mut body = Vec::new();
+        let mut body = Zeroizing::new(Vec::new());
         while let Some(chunk) = response.chunk().await.map_err(|_| LinkError::Unavailable)? {
-            if body.len() + chunk.len() > MAX_CONTROL_BYTES {
+            if body.len() + chunk.len() > limit {
                 return Err(LinkError::Unavailable);
             }
             body.extend_from_slice(&chunk);
         }
+        Ok(body)
+    }
+
+    async fn send(request: reqwest::RequestBuilder, token: &str) -> Result<Progress, LinkError> {
+        let body = Self::send_bytes(request, token, MAX_CONTROL_BYTES).await?;
         serde_json::from_slice(&body).map_err(|_| LinkError::Unavailable)
     }
 
@@ -212,7 +286,7 @@ impl RunnerLink for HttpLink {
     ) -> Pending<'a, Result<Progress, LinkError>> {
         Box::pin(async move {
             let client = Self::client()?;
-            let body = zeroize::Zeroizing::new(json!({"code": code}).to_string());
+            let body = Zeroizing::new(json!({"code": code}).to_string());
             Self::send(
                 client
                     .post(format!("http://{address}/code"))
@@ -241,6 +315,26 @@ impl RunnerLink for HttpLink {
             .await
         })
     }
+
+    fn claim_result<'a>(
+        &'a self,
+        address: SocketAddr,
+        token: &'a str,
+    ) -> Pending<'a, Result<ClaimedCredential, LinkError>> {
+        Box::pin(async move {
+            let client = Self::client()?;
+            let body = Self::send_bytes(
+                client
+                    .post(format!("http://{address}/result"))
+                    .header("Content-Type", "application/json")
+                    .body("{}"),
+                token,
+                MAX_CLAIM_BYTES,
+            )
+            .await?;
+            serde_json::from_slice(&body).map_err(|_| LinkError::Unavailable)
+        })
+    }
 }
 /// How long a sign-in runner waits for the owner.
 const SIGNIN_SECONDS: i64 = 900;
@@ -264,11 +358,14 @@ fn failed(code: &str) -> Value {
         "work_account_claude_disabled" => {
             "Claude subscription routing is not enabled on this Sandbox manager."
         }
+        "work_account_codex_disabled" => {
+            "ChatGPT subscription sign-in is not enabled on this Sandbox manager."
+        }
         "work_account_busy" => {
             "This Claude account's runner is in use. Sign in again when its thread ends."
         }
         "work_account_signin_running" => {
-            "A sign-in for this Claude account is already open. Finish or cancel it first."
+            "A sign-in for this account is already open. Finish or cancel it first."
         }
         "work_account_signin_quota" => {
             "Every session slot is in use. End a session, then sign in again."
@@ -281,7 +378,7 @@ fn failed(code: &str) -> Value {
             "This sign-in is not waiting for a code. Check its status, or start it again."
         }
         "invalid_work_accounts" => "The work account request is invalid.",
-        _ => "The Claude account runner could not be read or updated. Retry.",
+        _ => "The account sign-in runner could not be read or updated. Retry.",
     };
     json!({"ok": false, "code": code, "error": error})
 }
@@ -302,26 +399,45 @@ pub(crate) struct Context<'a> {
     pub(crate) control: &'a [u8; 32],
     /// How the manager reaches a browser-flow runner.
     pub(crate) link: &'a dyn RunnerLink,
+    /// Per-account K8s-CAS Codex broker, required to enroll Codex accounts.
+    pub(crate) codex_broker: Option<&'a WorkAccountCodexBroker>,
 }
 
-/// The owner's ready-or-not Claude account, by ID, as a volume key.
-async fn account_key(context: &Context<'_>, account: &str) -> Result<(String, Store), Value> {
+fn browser_provider(provider: &str) -> bool {
+    matches!(provider, CLAUDE | CODEX | GEMINI)
+}
+
+/// The owner's unrevoked account, by ID, as `(key, provider, store)`.
+/// Terminal flow accepts only Claude; unified browser/device flow accepts
+/// Claude, Codex, and Gemini.
+async fn account_key(
+    context: &Context<'_>,
+    account: &str,
+    allow_all_providers: bool,
+) -> Result<(String, String, Store), Value> {
     let store = Store::load(context.client.clone(), context.namespace, context.owner).await?;
     let stored = store
         .get(account)
-        .filter(|stored| stored.provider == CLAUDE && stored.status != Status::Revoked)
+        .filter(|stored| {
+            stored.status != Status::Revoked
+                && if allow_all_providers {
+                    browser_provider(&stored.provider)
+                } else {
+                    stored.provider == CLAUDE
+                }
+        })
         .ok_or_else(|| failed("invalid_work_accounts"))?;
     let key = claude_key(&stored.id)
         .ok_or_else(|| failed("invalid_work_accounts"))?
         .to_owned();
-    Ok((key, store))
+    let provider = stored.provider.clone();
+    Ok((key, provider, store))
 }
 
-/// Start a sign-in runner for `account`. The terminal flow returns its
-/// one-time connect token, which only opens the terminal; it is not a Claude
-/// credential, and the runner keeps only its hash. The browser flow returns
-/// nothing secret: the manager derives the runner's control token again
-/// when it needs it.
+/// Start a sign-in runner for `account`. The terminal flow (Claude only)
+/// returns a one-time connect token and mounts the account PVC. The browser
+/// flow runs volume-less for all 3 providers (`claude`, `codex`, `gemini`)
+/// with zero PVCs and returns nothing secret.
 pub(crate) async fn start(
     context: &Context<'_>,
     account: &str,
@@ -330,7 +446,10 @@ pub(crate) async fn start(
     let runner = context
         .runner
         .ok_or_else(|| failed("work_account_claude_disabled"))?;
-    let (key, _) = account_key(context, account).await?;
+    let (key, provider, _) = account_key(context, account, flow == Flow::Browser).await?;
+    if flow == Flow::Browser && provider == CODEX && context.codex_broker.is_none() {
+        return Err(failed("work_account_codex_disabled"));
+    }
     let pods: Api<Pod> = Api::namespaced(context.client.clone(), context.namespace);
     if pods
         .get_opt(&signin_pod(&key))
@@ -340,13 +459,15 @@ pub(crate) async fn start(
     {
         return Err(failed("work_account_signin_running"));
     }
-    if crate::routing::runner_busy(&context.client, context.namespace, &key, None)
-        .await
-        .map_err(|_| unavailable())?
-    {
-        return Err(failed("work_account_busy"));
+    if flow == Flow::Terminal {
+        if crate::routing::runner_busy(&context.client, context.namespace, &key, None)
+            .await
+            .map_err(|_| unavailable())?
+        {
+            return Err(failed("work_account_busy"));
+        }
+        ensure_claim(context, runner, &key).await?;
     }
-    ensure_claim(context, runner, &key).await?;
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).map_err(|_| unavailable())?;
     let token = match flow {
@@ -354,7 +475,15 @@ pub(crate) async fn start(
         Flow::Browser => control_token(context.control, &signin_pod(&key), &hex(&secret)),
     };
     let digest = hex(&Sha256::digest(token.as_bytes()));
-    let pod = signin_spec(context, runner, &key, &digest, flow, &hex(&secret))?;
+    let pod = signin_spec(
+        context,
+        runner,
+        &key,
+        &provider,
+        &digest,
+        flow,
+        &hex(&secret),
+    )?;
     let created = match pods.create(&PostParams::default(), &pod).await {
         Ok(created) => created,
         Err(kube::Error::Api(error)) if error.code == 409 => {
@@ -433,12 +562,14 @@ async fn ensure_claim(
     }
 }
 
-/// The sign-in runner: the agent image's sign-in program, the account's
-/// volume, no agent key, no profile, no AWS role, no ServiceAccount token.
+/// The sign-in runner: the agent image's sign-in program, no agent key, no
+/// profile, no AWS role, no ServiceAccount token. Terminal flow mounts the
+/// legacy Claude PVC; unified browser flow mounts only an ephemeral emptyDir.
 fn signin_spec(
     context: &Context<'_>,
     runner: &ClaudeRunner,
     key: &str,
+    provider: &str,
     digest: &str,
     flow: Flow,
     nonce: &str,
@@ -474,11 +605,13 @@ fn signin_spec(
                         env("BUZZ_CLAUDE_SIGNIN_TOKEN_SHA256", digest),
                         env("BUZZ_CLAUDE_SIGNIN_PORT", &SIGNIN_PORT.to_string()),
                     ],
-                    // The nonce is not secret: the token also needs the
-                    // manager's control key.
+                    // Volume-less unified sign-in across Claude, Codex, and
+                    // Gemini. The nonce is not secret: the control token also
+                    // needs the manager's control key.
                     Flow::Browser => vec![
-                        env("CLAUDE_CONFIG_DIR", CLAUDE_ACCOUNT_PATH),
                         env(FLOW_ENV, "browser"),
+                        env(MODE_ENV, "setup_token"),
+                        env(PROVIDER_ENV, provider),
                         env("BUZZ_CLAUDE_SIGNIN_CONTROL_SHA256", digest),
                         env("BUZZ_CLAUDE_SIGNIN_CONTROL_PORT", &CONTROL_PORT.to_string()),
                         env(NONCE_ENV, nonce),
@@ -504,20 +637,18 @@ fn signin_spec(
                     limits: quantities("1", "1Gi", "256Mi"),
                     ..Default::default()
                 }),
-                volume_mounts: Some(
-                    [VolumeMount {
+                volume_mounts: Some(match flow {
+                    Flow::Terminal => vec![VolumeMount {
                         name: "claude-account".into(),
                         mount_path: CLAUDE_ACCOUNT_PATH.into(),
                         ..Default::default()
-                    }]
-                    .into_iter()
-                    .chain((flow == Flow::Browser).then(|| VolumeMount {
+                    }],
+                    Flow::Browser => vec![VolumeMount {
                         name: "staging".into(),
                         mount_path: STAGING_PATH.into(),
                         ..Default::default()
-                    }))
-                    .collect(),
-                ),
+                    }],
+                }),
                 security_context: Some(SecurityContext {
                     allow_privilege_escalation: Some(false),
                     capabilities: Some(Capabilities {
@@ -531,7 +662,7 @@ fn signin_spec(
             }],
             active_deadline_seconds: Some(SIGNIN_SECONDS),
             // Cancel deletes the Pod: the browser runner stops at SIGTERM
-            // without touching the account volume, so a short grace is enough.
+            // without touching any persistent state, so a short grace is enough.
             termination_grace_period_seconds: (flow == Flow::Browser).then_some(5),
             automount_service_account_token: Some(false),
             service_account_name: Some(runner.signin_service_account.clone()),
@@ -553,27 +684,25 @@ fn signin_spec(
                 }),
                 ..Default::default()
             }),
-            volumes: Some(
-                [Volume {
+            volumes: Some(match flow {
+                Flow::Terminal => vec![Volume {
                     name: "claude-account".into(),
                     persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
                         claim_name: claim(key),
                         read_only: Some(false),
                     }),
                     ..Default::default()
-                }]
-                .into_iter()
-                // The browser login stays here until it is verified.
-                .chain((flow == Flow::Browser).then(|| Volume {
+                }],
+                // Volume-less: scratch emptyDir only, zero PVCs.
+                Flow::Browser => vec![Volume {
                     name: "staging".into(),
                     empty_dir: Some(EmptyDirVolumeSource {
                         size_limit: Some(Quantity("64Mi".into())),
                         ..Default::default()
                     }),
                     ..Default::default()
-                }))
-                .collect(),
-            ),
+                }],
+            }),
             ..Default::default()
         }),
         ..Default::default()
@@ -656,19 +785,48 @@ fn attempt_of(pod: &Pod) -> Option<String> {
 }
 
 /// A browser-flow reply from the runner's progress. A waiting state
-/// without a safe URL is reported as still starting.
+/// without a safe URL (or for Codex, without a valid `user_code`) is reported
+/// as still starting.
+#[cfg(test)]
 pub(crate) fn progress_reply(account: &str, attempt: &str, progress: Progress) -> Value {
-    let url = progress.url.as_deref().and_then(authorize_url);
-    let state = match (progress.state.as_str(), &url) {
-        ("waiting_for_browser", Some(_)) => "waiting_for_browser",
-        ("waiting_for_code", Some(_)) => "waiting_for_code",
-        ("verifying", _) => "verifying",
+    progress_reply_for(CLAUDE, account, attempt, progress)
+}
+
+pub(crate) fn progress_reply_for(
+    provider: &str,
+    account: &str,
+    attempt: &str,
+    progress: Progress,
+) -> Value {
+    let url = progress
+        .url
+        .as_deref()
+        .and_then(|url| authorize_url_for(provider, url));
+    let user_code = (provider == CODEX)
+        .then(|| {
+            progress
+                .user_code
+                .as_deref()
+                .filter(|code| is_user_code(code))
+                .map(str::to_owned)
+        })
+        .flatten();
+    let state = match (provider, progress.state.as_str(), &url, &user_code) {
+        (CODEX, "waiting_for_browser", Some(_), Some(_)) => "waiting_for_browser",
+        (CODEX, "verifying" | "ready_to_claim", _, _) => "verifying",
+        (CODEX, _, _, _) => "starting",
+        (_, "waiting_for_browser", Some(_), _) => "waiting_for_browser",
+        (_, "waiting_for_code", Some(_), _) => "waiting_for_code",
+        (_, "verifying" | "ready_to_claim", _, _) => "verifying",
         _ => "starting",
     };
     let mut reply = json!({"ok": true, "account": account, "attempt": attempt, "state": state,
-        "needs_code": state == "waiting_for_code" && progress.needs_code});
+        "needs_code": provider != CODEX && state == "waiting_for_code" && progress.needs_code});
     if let (Some(url), true) = (url, state.starts_with("waiting_for_")) {
         reply["url"] = url.into();
+    }
+    if let (Some(user_code), "waiting_for_browser") = (user_code, state) {
+        reply["user_code"] = user_code.into();
     }
     reply
 }
@@ -676,6 +834,239 @@ pub(crate) fn progress_reply(account: &str, attempt: &str, progress: Progress) -
 fn browser_starting(account: &str, attempt: &str) -> Value {
     json!({"ok": true, "account": account, "attempt": attempt, "state": "starting",
         "needs_code": false})
+}
+
+/// Termination JSON written by the unified volume-less runner (never holds
+/// credentials).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnifiedTermination {
+    #[serde(default)]
+    claimed: bool,
+    #[serde(default)]
+    failed: bool,
+    #[allow(dead_code)]
+    provider: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// One-shot claim of a verified credential from a running unified runner,
+/// followed by validating, persisting to K8s Secrets, cleaning up any legacy
+/// Claude PVC, and deleting the runner Pod.
+async fn claim_and_persist(
+    context: &Context<'_>,
+    account: &str,
+    key: &str,
+    provider: &str,
+    attempt: &str,
+    address: SocketAddr,
+    token: &str,
+) -> Result<Value, Value> {
+    let claimed = match context.link.claim_result(address, token).await {
+        Ok(claimed) => claimed,
+        Err(LinkError::NotWaiting) => {
+            // Either already claimed concurrently or cancelled; report current store state.
+            let (_, _, store) = account_key(context, account, true).await?;
+            let state = if store
+                .get(account)
+                .is_some_and(|stored| stored.status == Status::Ready)
+            {
+                "ready"
+            } else {
+                "verifying"
+            };
+            return Ok(
+                json!({"ok": true, "account": account, "attempt": attempt, "state": state,
+                "needs_code": false}),
+            );
+        }
+        Err(LinkError::Unavailable | LinkError::Unsupported) => {
+            return Ok(json!({"ok": true, "account": account, "attempt": attempt,
+                "state": "verifying", "needs_code": false}));
+        }
+    };
+    let persisted = match (provider, &claimed) {
+        (CLAUDE, ClaimedCredential::Claude { token, email }) => {
+            if !is_subscription_token(CLAUDE, token) {
+                false
+            } else {
+                let expires_at = nostr::Timestamp::now()
+                    .as_secs()
+                    .saturating_add(CLAUDE_SETUP_TOKEN_TTL_SECS);
+                let saved = save_claude_token(
+                    context,
+                    account,
+                    AccountToken::new(token.clone()),
+                    expires_at,
+                    email.as_deref(),
+                )
+                .await?;
+                if saved {
+                    // Clean Renew migration for legacy volume-backed Claude accounts.
+                    delete_legacy_claim(&context.client, context.namespace, key).await;
+                }
+                saved
+            }
+        }
+        (CODEX, ClaimedCredential::Codex { tokens, email }) => {
+            let broker = context
+                .codex_broker
+                .ok_or_else(|| failed("work_account_codex_disabled"))?;
+            if tokens.validate().is_err() {
+                false
+            } else {
+                let grant = broker
+                    .enroll(context.namespace, account, tokens.clone())
+                    .await
+                    .map_err(|_| unavailable())?;
+                match save_codex_grant(context, account, grant, email.as_deref()).await {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        let _ = broker.revoke(context.namespace, account).await;
+                        false
+                    }
+                    Err(error) => {
+                        let _ = broker.revoke(context.namespace, account).await;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        (GEMINI, ClaimedCredential::Gemini { login, email }) => {
+            let login = GeminiLogin::new(login.clone());
+            if !login.allowed() {
+                false
+            } else {
+                save_gemini_login(context, account, login, email.as_deref()).await?
+            }
+        }
+        _ => false,
+    };
+    if persisted {
+        crate::marks::clear_needs_signin(
+            &context.client,
+            context.namespace,
+            context.owner,
+            account,
+        )
+        .await;
+    }
+    let pods: Api<Pod> = Api::namespaced(context.client.clone(), context.namespace);
+    let remove = DeleteParams {
+        preconditions: Some(Preconditions {
+            uid: Some(attempt.to_owned()),
+            resource_version: None,
+        }),
+        ..DeleteParams::default()
+    };
+    match pods.delete(&signin_pod(key), &remove).await {
+        Ok(_) => {}
+        Err(kube::Error::Api(error)) if error.code == 404 || error.code == 409 => {}
+        Err(_) => {}
+    }
+    let state = if persisted { "ready" } else { "failed" };
+    Ok(
+        json!({"ok": true, "account": account, "attempt": attempt, "state": state,
+        "needs_code": false}),
+    )
+}
+
+async fn delete_legacy_claim(client: &kube::Client, namespace: &str, key: &str) {
+    let claims: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
+    match claims.delete(&claim(key), &DeleteParams::default()).await {
+        Ok(_) => {}
+        Err(kube::Error::Api(error)) if error.code == 404 => {}
+        Err(_) => {
+            tracing::warn!(claim = %claim(key), "could not delete legacy Claude PVC after setup-token sign-in");
+        }
+    }
+}
+
+/// Update `account` in the owner's store. Returns `Ok(false)` when the account
+/// was concurrently revoked (no write performed).
+async fn update_account(
+    context: &Context<'_>,
+    account: &str,
+    email: Option<&str>,
+    mut apply: impl FnMut(&mut crate::work_accounts::Stored),
+) -> Result<bool, Value> {
+    for _ in 0..3 {
+        let store = Store::load(context.client.clone(), context.namespace, context.owner).await?;
+        let mut accounts = store.accounts.clone();
+        let Some(entry) = accounts.iter_mut().find(|a| a.id == account) else {
+            return Err(failed("invalid_work_accounts"));
+        };
+        if entry.status == Status::Revoked {
+            return Ok(false);
+        }
+        apply(entry);
+        if let Some(alias) = email.filter(|email| {
+            entry.status == Status::Ready
+                && entry.alias == default_alias(&entry.provider)
+                && is_alias(email)
+        }) {
+            entry.alias = alias.to_owned();
+        }
+        match Store::write(
+            context.client.clone(),
+            context.namespace,
+            context.owner,
+            &store.revision,
+            accounts,
+            store.pool.clone(),
+        )
+        .await
+        {
+            Ok(_) => return Ok(true),
+            Err(error) if error["code"] == "work_accounts_conflict" => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(unavailable())
+}
+
+async fn save_claude_token(
+    context: &Context<'_>,
+    account: &str,
+    token: AccountToken,
+    expires_at: u64,
+    email: Option<&str>,
+) -> Result<bool, Value> {
+    update_account(context, account, email, |entry| {
+        entry.status = Status::Ready;
+        entry.token = Some(token.clone());
+        entry.token_expires_at = Some(expires_at);
+    })
+    .await
+}
+
+async fn save_codex_grant(
+    context: &Context<'_>,
+    account: &str,
+    grant: CodexBrokerGrant,
+    email: Option<&str>,
+) -> Result<bool, Value> {
+    update_account(context, account, email, |entry| {
+        entry.status = Status::Ready;
+        entry.codex_grant = Some(grant.clone());
+    })
+    .await
+}
+
+async fn save_gemini_login(
+    context: &Context<'_>,
+    account: &str,
+    login: GeminiLogin,
+    email: Option<&str>,
+) -> Result<bool, Value> {
+    update_account(context, account, email, |entry| {
+        entry.status = Status::Ready;
+        entry.org = Some("voltage.cloud".into());
+        entry.gemini_login = Some(login.clone());
+    })
+    .await
 }
 
 /// The sign-in runner's state. A finished runner's result updates the
@@ -686,18 +1077,14 @@ fn browser_starting(account: &str, attempt: &str) -> Value {
 ///
 /// A browser-flow runner reports `starting`, `waiting_for_browser`,
 /// `waiting_for_code`, or `verifying` while it runs, with its `attempt`.
-/// It stages its login off the account volume and copies it on only once
-/// verified, so only a verified subscription changes the account (to
-/// `ready`). A login that is not a subscription, or a check that produced
-/// no status, is `failed`; a runner that ended without a result is
-/// `expired`. Neither changes the account. Without a runner the account's
-/// own state is reported: `ready` or `needs_signin`.
-///
-/// Concurrent reads of one finished runner are fenced by its UID: only a
-/// read that still finds that runner records its result, and the removal
-/// names the UID, so a replacement runner is never removed or overruled.
+/// When a unified runner reaches `ready_to_claim`, the manager claims its
+/// one-shot credential over `POST /result`, saves it to Kubernetes Secrets,
+/// and deletes the Pod. A login that fails validation is `failed`; a runner
+/// that ended without a result is `expired`. Neither changes the account.
+/// Without a runner the account's own state is reported: `ready` or
+/// `needs_signin`.
 pub(crate) async fn status(context: &Context<'_>, account: &str) -> Result<Value, Value> {
-    let (key, store) = account_key(context, account).await?;
+    let (key, provider, store) = account_key(context, account, true).await?;
     let pods: Api<Pod> = Api::namespaced(context.client.clone(), context.namespace);
     let name = signin_pod(&key);
     let stored_ready = |store: &Store| {
@@ -723,16 +1110,20 @@ pub(crate) async fn status(context: &Context<'_>, account: &str) -> Result<Value
                 return Ok(browser_starting(account, &attempt));
             };
             // An unreachable runner is still starting, or finishing.
-            return Ok(match context.link.status(address, token).await {
-                Ok(progress) => progress_reply(account, &attempt, progress),
+            return match context.link.status(address, token).await {
+                Ok(progress) if progress.state == "ready_to_claim" => {
+                    claim_and_persist(context, account, &key, &provider, &attempt, address, token)
+                        .await
+                }
+                Ok(progress) => Ok(progress_reply_for(&provider, account, &attempt, progress)),
                 Err(error) => {
                     // A runner that stays unreachable ends as expired; this
                     // names the usual cause (no route to its control port).
                     tracing::warn!(?error, pod = %name, port = CONTROL_PORT,
                         "a running browser sign-in runner did not answer on its control port");
-                    browser_starting(account, &attempt)
+                    Ok(browser_starting(account, &attempt))
                 }
-            });
+            };
         }
         ("Succeeded" | "Failed", _) => {}
         (_, Some(_)) => return Ok(browser_starting(account, &attempt)),
@@ -753,14 +1144,18 @@ pub(crate) async fn status(context: &Context<'_>, account: &str) -> Result<Value
         .and_then(|state| state.terminated.as_ref())
         .and_then(|terminated| terminated.message.clone())
         .unwrap_or_default();
-    let outcome: Option<Outcome> = (message.len() <= MAX_RESULT_BYTES)
+    let unified: Option<UnifiedTermination> = (browser.is_some()
+        && message.len() <= MAX_RESULT_BYTES)
+        .then(|| serde_json::from_str(message.trim()).ok())
+        .flatten();
+    let outcome: Option<Outcome> = (unified.is_none() && message.len() <= MAX_RESULT_BYTES)
         .then(|| serde_json::from_str(message.trim()).ok())
         .flatten();
     // Another read may have finished this runner, and a new one started:
     // then that read recorded the result, and this one reports the account.
     let current = pods.get_opt(&name).await.map_err(|_| unavailable())?;
     if current.as_ref().and_then(attempt_of).as_deref() != Some(attempt.as_str()) {
-        let (_, store) = account_key(context, account).await?;
+        let (_, _, store) = account_key(context, account, true).await?;
         let state = if stored_ready(&store) {
             "ready"
         } else {
@@ -796,14 +1191,17 @@ pub(crate) async fn status(context: &Context<'_>, account: &str) -> Result<Value
         Err(kube::Error::Api(error)) if error.code == 404 || error.code == 409 => {}
         Err(_) => return Err(unavailable()),
     }
-    let state = match (browser.is_some(), &outcome) {
-        (false, Some(outcome)) if subscribed(outcome) => "ready",
-        (false, Some(_)) => "needs_signin",
-        (false, None) if stored_ready(&store) => "ready",
-        (false, None) => "needs_signin",
-        (true, Some(_)) if verified.is_some() => "ready",
-        (true, Some(_)) => "failed",
-        (true, None) => "expired",
+    let state = match (browser.is_some(), &unified, &outcome) {
+        (true, Some(term), _) if term.claimed && stored_ready(&store) => "ready",
+        (true, Some(term), _) if term.failed || term.claimed => "failed",
+        (true, Some(_), _) => "expired",
+        (false, _, Some(outcome)) if subscribed(outcome) => "ready",
+        (false, _, Some(_)) => "needs_signin",
+        (false, _, None) if stored_ready(&store) => "ready",
+        (false, _, None) => "needs_signin",
+        (true, None, Some(_)) if verified.is_some() => "ready",
+        (true, None, Some(_)) => "failed",
+        (true, None, None) => "expired",
     };
     let mut reply = json!({"ok": true, "account": account, "state": state});
     if browser.is_some() {
@@ -830,10 +1228,13 @@ pub(crate) async fn code(
     attempt: &str,
     code: &str,
 ) -> Result<Value, Value> {
-    if !is_signin_code(code) || !is_attempt(attempt) {
+    if !is_attempt(attempt) {
         return Err(failed("invalid_work_accounts"));
     }
-    let (key, _) = account_key(context, account).await?;
+    let (key, provider, _) = account_key(context, account, true).await?;
+    if !is_signin_code_for(&provider, code) {
+        return Err(failed("invalid_work_accounts"));
+    }
     let pods: Api<Pod> = Api::namespaced(context.client.clone(), context.namespace);
     let Some(pod) = pods
         .get_opt(&signin_pod(&key))
@@ -853,7 +1254,7 @@ pub(crate) async fn code(
         return Err(failed("work_account_signin_no_code"));
     };
     match context.link.code(address, &token, code).await {
-        Ok(progress) => Ok(progress_reply(account, attempt, progress)),
+        Ok(progress) => Ok(progress_reply_for(&provider, account, attempt, progress)),
         Err(LinkError::NotWaiting) => Err(failed("work_account_signin_no_code")),
         Err(LinkError::Unavailable | LinkError::Unsupported) => Err(unavailable()),
     }
@@ -917,11 +1318,11 @@ async fn mark(
 /// or a refused start reports.
 ///
 /// A browser runner is never deleted once its login may have reached the
-/// account volume. A finished runner is finalized as [`status`] does, and
-/// its reply returned. A running one is asked to cancel on its control
-/// port first, under the same lock as its promotion: only a runner that
-/// confirms is deleted; one that already promoted keeps running, and its
-/// status is returned. An unreachable running runner is not deleted.
+/// account volume or been claimed. A finished runner is finalized as
+/// [`status`] does, and its reply returned. A running one is asked to cancel
+/// on its control port first: only a runner that confirms is deleted; one
+/// that already promoted/claimed keeps running, and its status is returned.
+/// An unreachable running runner is not deleted.
 pub(crate) async fn cancel(
     context: &Context<'_>,
     account: &str,
@@ -930,7 +1331,7 @@ pub(crate) async fn cancel(
     if attempt.is_some_and(|attempt| !is_attempt(attempt)) {
         return Err(failed("invalid_work_accounts"));
     }
-    let (key, _) = account_key(context, account).await?;
+    let (key, _, _) = account_key(context, account, true).await?;
     let pods: Api<Pod> = Api::namespaced(context.client.clone(), context.namespace);
     let attempt = match attempt {
         Some(attempt) => attempt.to_owned(),
@@ -957,7 +1358,7 @@ pub(crate) async fn cancel(
     // recorded any saved login), or a cancel already removed it. Report the
     // account as stored, never a bare "cancelled" that could hide a save.
     let Some(pod) = named else {
-        let (_, store) = account_key(context, account).await?;
+        let (_, _, store) = account_key(context, account, true).await?;
         let ready = store
             .get(account)
             .is_some_and(|stored| stored.status == Status::Ready);
@@ -1001,6 +1402,15 @@ pub(crate) async fn cancel(
     Ok(json!({"ok": true, "account": account, "state": "cancelled"}))
 }
 
+/// Best-effort deletion of any open sign-in Pod for `key` (for example on
+/// `Discard` of a pending account or `Revoke` of a Codex/Gemini account).
+pub(crate) async fn delete_signin_pod_if_any(client: &kube::Client, namespace: &str, key: &str) {
+    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let _ = pods
+        .delete(&signin_pod(key), &DeleteParams::default())
+        .await;
+}
+
 /// After a Claude account is revoked: delete its volume, which destroys the
 /// login, and every session that holds it ([`crate::routing::revoked_sessions`]). A Pod the Sandbox controller
 /// recreates cannot mount a deleted claim, so nothing makes another model
@@ -1028,10 +1438,10 @@ pub(crate) async fn revoked(
 
 /// Mark each revoked account in an account listing whose cleanup is not
 /// finished, so Setup keeps **Finish revoking**: a Claude account whose
-/// volume still exists, and a routed account with a Sandbox or Pod
-/// that still carries its label (a revoke that timed out, or a manager that
-/// restarted mid-cleanup). A failed read marks every revoked account: a
-/// retry is harmless.
+/// volume still exists, a Codex account whose broker Secret still exists, and
+/// a routed account with a Sandbox or Pod that still carries its label (a
+/// revoke that timed out, or a manager that restarted mid-cleanup). A failed
+/// read marks every revoked account: a retry is harmless.
 pub(crate) async fn mark_cleanup(client: &kube::Client, namespace: &str, reply: &mut Value) {
     let Some(accounts) = reply.get_mut("accounts").and_then(Value::as_array_mut) else {
         return;
@@ -1039,9 +1449,9 @@ pub(crate) async fn mark_cleanup(client: &kube::Client, namespace: &str, reply: 
     let label = |provider: &Value| {
         if provider == CLAUDE {
             Some(CLAUDE_ACCOUNT_LABEL)
-        } else if provider == crate::routing::CODEX {
+        } else if provider == CODEX {
             Some(buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL)
-        } else if provider == crate::routing::GEMINI {
+        } else if provider == GEMINI {
             Some(buzz_backend_kubernetes::GEMINI_ACCOUNT_LABEL)
         } else {
             None
@@ -1058,6 +1468,7 @@ pub(crate) async fn mark_cleanup(client: &kube::Client, namespace: &str, reply: 
     let mut complete = true;
     let claims: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
     let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let secrets: Api<Secret> = Api::namespaced(client.clone(), namespace);
     let sandboxes: Api<kube::core::DynamicObject> = Api::namespaced_with(
         client.clone(),
         namespace,
@@ -1109,6 +1520,22 @@ pub(crate) async fn mark_cleanup(client: &kube::Client, namespace: &str, reply: 
             ),
             None => complete = false,
         }
+    }
+    let broker_selector = ListParams::default().labels(codex_broker_k8s::BROKER_SECRET_LABEL);
+    match secrets.list(&broker_selector).await {
+        Ok(list) => {
+            for secret in list.items {
+                if let Some(key) = secret
+                    .metadata
+                    .name
+                    .as_deref()
+                    .and_then(|n| n.strip_prefix("buzz-codex-broker-"))
+                {
+                    held.insert((buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL, key.to_owned()));
+                }
+            }
+        }
+        Err(_) => complete = false,
     }
     for account in accounts.iter_mut().filter(|account| revoked(account)) {
         let Some(name) = label(&account["provider"]) else {

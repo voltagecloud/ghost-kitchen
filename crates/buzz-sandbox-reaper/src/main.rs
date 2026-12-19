@@ -19,7 +19,9 @@
 mod agent_config;
 mod auto_routing;
 mod claude_signin;
+mod codex_broker_k8s;
 mod codex_login;
+mod codex_usage;
 mod config;
 mod continuation;
 mod deny_only;

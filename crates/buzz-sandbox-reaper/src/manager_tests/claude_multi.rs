@@ -513,7 +513,9 @@ async fn gemini_limit_keeps_the_pin_when_the_worker_cannot_run_claude() {
         created_at: 1,
         gemini_login: Some(serde_json::from_value(json!(login)).unwrap()),
         codex_worker: None,
+        codex_grant: None,
         token: None,
+        token_expires_at: None,
     });
     Store::write(
         client.clone(),

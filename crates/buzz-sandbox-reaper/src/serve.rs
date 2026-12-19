@@ -144,13 +144,21 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
     // Claude runners read a routed profile the manager writes from the
     // developer profile, without model credentials.
     let config = config.with_profile_store(store.clone());
-    let broker = CodexLoginServer::prepare(args.codex, store.clone(), config.developers()).await?;
     let client = kube::Client::try_default()
         .await
         .context("build in-cluster Kubernetes client")?;
+    let broker = CodexLoginServer::prepare(
+        args.codex,
+        client.clone(),
+        store.clone(),
+        config.developers(),
+    )
+    .await?;
     let mut enrollment = Enrollment::new(github, store);
     if let Some(server) = &broker {
-        enrollment = enrollment.with_broker(Arc::clone(&server.broker));
+        if let Some(legacy) = &server.broker {
+            enrollment = enrollment.with_broker(Arc::clone(legacy));
+        }
     }
     if config.paseo_daemons() {
         let secrets = DaemonSecrets::new(
@@ -162,11 +170,23 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
         enrollment = enrollment.with_paseo(secrets);
     }
     let developers = config.len();
-    let manager = Arc::new(
-        Manager::new(keys, config, client, enrollment)
-            .with_sandbox_defaults(defaults)
-            .with_list_relay(&args.relay_url, auth_tag.clone()),
-    );
+    let owned_namespaces: Vec<(nostr::PublicKey, String)> = config
+        .owned_developers()
+        .map(|(owner, dev)| (owner, dev.namespace.clone()))
+        .collect();
+    let mut manager = Manager::new(keys, config, client, enrollment)
+        .with_sandbox_defaults(defaults)
+        .with_list_relay(&args.relay_url, auth_tag.clone());
+    if let Some(server) = &broker {
+        manager = manager.with_codex_broker(Arc::clone(&server.work_accounts));
+        let usage_source = crate::codex_usage::CodexUsageSource::new(
+            Arc::clone(&server.work_accounts),
+            owned_namespaces,
+        )
+        .context("build Codex usage source")?;
+        manager = manager.with_usage_source(Arc::new(usage_source));
+    }
+    let manager = Arc::new(manager);
     let jobs_server =
         DirectJobsServer::prepare(args.jobs_listen, args.jobs_token_file, Arc::clone(&manager))
             .await?;
