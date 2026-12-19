@@ -6,7 +6,8 @@ use crate::wire::{self, Request, Response};
 use crate::{client, cluster, config, env, identity, naming, reconcile, sandbox};
 
 pub use crate::sandbox::{
-    stop_named, Options as SandboxOptions, StopState, SwarmMeta, RECOVERY_BUDGET_SECS,
+    stop_named, stop_named_generation, Options as SandboxOptions, StopState, SwarmMeta,
+    RECOVERY_BUDGET_SECS,
 };
 
 /// The provider a shared-compute agent resolves to. Refused here as the

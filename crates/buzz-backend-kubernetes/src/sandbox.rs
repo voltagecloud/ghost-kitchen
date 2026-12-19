@@ -1518,6 +1518,33 @@ pub async fn stop_named(
     expected_agent: Option<&str>,
     expected_scope: Option<&Options>,
 ) -> Result<(String, StopState), ProviderError> {
+    stop_named_generation(
+        client,
+        namespace,
+        name,
+        owner,
+        expected_agent,
+        expected_scope,
+        None,
+    )
+    .await
+}
+
+/// Like [`stop_named`], additionally fencing against stopping a replacement
+/// Sandbox from a newer generation when `expected_generation` is `Some`.
+///
+/// If the live Sandbox carries a different `sandbox.voltage.cloud/generation`
+/// annotation, returns `Ok((name, StopState::Ended))` without modifying it so a
+/// delayed retry never suspends a recovered same-name worker.
+pub async fn stop_named_generation(
+    client: Client,
+    namespace: &str,
+    name: &str,
+    owner: &str,
+    expected_agent: Option<&str>,
+    expected_scope: Option<&Options>,
+    expected_generation: Option<&str>,
+) -> Result<(String, StopState), ProviderError> {
     let sandboxes = api(client, namespace);
     for attempt in 1..=STOP_ATTEMPTS {
         let Some(sandbox) = sandboxes
@@ -1548,6 +1575,11 @@ pub async fn stop_named(
                 ErrorCode::IdentityMismatch,
                 "Sandbox belongs to a different agent, owner, or thread",
             ));
+        }
+        if let Some(expected_gen) = expected_generation {
+            if annotation(&sandbox, GENERATION) != Some(expected_gen) {
+                return Ok((name.to_owned(), StopState::Ended));
+            }
         }
         match Lifecycle::of(&sandbox) {
             Lifecycle::Ended => return Ok((name.to_owned(), StopState::Ended)),

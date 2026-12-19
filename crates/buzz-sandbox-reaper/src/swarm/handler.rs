@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use buzz_backend_kubernetes::provider::{stop_named, SandboxOptions};
+use buzz_backend_kubernetes::provider::{stop_named_generation, SandboxOptions, StopState};
 use buzz_session_control::swarm::{
     format_list_cursor, parse_list_cursor, AddWorkersRequest, CreateRequest,
     Request as SwarmRequest, WorkerSpec, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT,
@@ -151,6 +151,7 @@ fn build_worker_records(workers: Vec<WorkerSpec>) -> Vec<WorkerRecord> {
             claim_expires_at: None,
             stop_requested: false,
             sandbox_name: None,
+            generation: None,
             pod_uid: None,
             last_error_code: None,
             completion_event_id: None,
@@ -163,20 +164,18 @@ fn build_worker_records(workers: Vec<WorkerSpec>) -> Vec<WorkerRecord> {
         .collect()
 }
 
-fn build_initial_spec(
-    create: &CreateRequest,
-    relay: &str,
-    max_concurrency: u8,
-    worker_inactivity_seconds: u64,
-) -> InitialCreateSpec {
+fn build_initial_spec(create: &CreateRequest, relay: &str) -> InitialCreateSpec {
+    // Capture the original caller-requested fields (not manager-clamped
+    // defaults) so an identical Create retry succeeds even if the operator
+    // later tunes manager defaults and restarts.
     InitialCreateSpec {
         relay_url: relay.to_owned(),
         channel_id: create.channel_id.clone(),
         parent_thread_root: create.parent_thread_root.clone(),
         title: create.title.clone(),
-        max_concurrency,
+        max_concurrency: create.max_concurrency,
         notify_mode: create.notify_mode,
-        worker_inactivity_seconds: Some(worker_inactivity_seconds),
+        worker_inactivity_seconds: create.worker_inactivity_seconds,
         workers: create
             .workers
             .iter()
@@ -233,11 +232,10 @@ async fn handle_create(
         Err(refused) => return refused,
     };
 
+    let expected_spec = build_initial_spec(&create, &relay);
     let max_concurrency = u8::try_from(limits.effective_concurrency(create.max_concurrency))
         .unwrap_or(limits.max_concurrency);
     let worker_inactivity_seconds = limits.effective_inactivity(create.worker_inactivity_seconds);
-    let expected_spec =
-        build_initial_spec(&create, &relay, max_concurrency, worker_inactivity_seconds);
 
     // Idempotent replay check before charging active-swarm limits.
     match store::get(&manager.cluster(), &developer.namespace, &create.swarm_id).await {
@@ -271,7 +269,7 @@ async fn handle_create(
 
     // Atomically reserve one per-owner capacity slot via CAS on the owner index
     // Secret so concurrent Create requests can never both claim the last slot.
-    if let Err(error) = store::reserve_owner_slot(
+    let _reserved_at = match store::reserve_owner_slot(
         &manager.cluster(),
         &developer.namespace,
         owner,
@@ -280,8 +278,9 @@ async fn handle_create(
     )
     .await
     {
-        return store_err(error);
-    }
+        Ok(ts) => ts,
+        Err(error) => return store_err(error),
+    };
 
     let now = Timestamp::now().as_secs();
     let record = SwarmRecord {
@@ -309,8 +308,32 @@ async fn handle_create(
 
     match store::create(&manager.cluster(), &developer.namespace, &record).await {
         Ok(stored) => {
-            manager.swarm_coordinator().wake();
-            json!({"ok": true, "swarm": stored.record.to_detail_json()})
+            // Fence against an extreme pause that caused our reservation lease
+            // to expire and get evicted before publication: if the index no
+            // longer holds our slot, roll back the unpublished Secret cleanly.
+            match store::is_owner_slot_held(
+                &manager.cluster(),
+                &developer.namespace,
+                owner,
+                &record.swarm_id,
+            )
+            .await
+            {
+                Ok(true) => {
+                    manager.swarm_coordinator().wake();
+                    json!({"ok": true, "swarm": stored.record.to_detail_json()})
+                }
+                Ok(false) => {
+                    store::delete_swarm_secret(
+                        &manager.cluster(),
+                        &developer.namespace,
+                        &record.swarm_id,
+                    )
+                    .await;
+                    store_err(StoreError::CapacityExceeded)
+                }
+                Err(error) => store_err(error),
+            }
         }
         Err(StoreError::AlreadyExists) => {
             match store::get(&manager.cluster(), &developer.namespace, &record.swarm_id).await {
@@ -331,13 +354,21 @@ async fn handle_create(
             }
         }
         Err(error) => {
-            store::release_owner_slot(
-                &manager.cluster(),
-                &developer.namespace,
-                owner,
-                &record.swarm_id,
-            )
-            .await;
+            // Reconcile before releasing the slot: on an ambiguous API timeout,
+            // the Secret may actually have committed, so release ONLY when
+            // confirmed absent.
+            if matches!(
+                store::get(&manager.cluster(), &developer.namespace, &record.swarm_id).await,
+                Ok(None)
+            ) {
+                store::release_owner_slot(
+                    &manager.cluster(),
+                    &developer.namespace,
+                    owner,
+                    &record.swarm_id,
+                )
+                .await;
+            }
             store_err(error)
         }
     }
@@ -588,6 +619,7 @@ struct PendingStop {
     roster_name: String,
     sandbox_name: String,
     agent_hex: String,
+    generation: Option<String>,
     launch_in_flight: bool,
 }
 
@@ -655,6 +687,7 @@ async fn handle_cancel(
                     roster_name: worker.roster_name.clone(),
                     sandbox_name,
                     agent_hex: worker.agent_pubkey.to_hex(),
+                    generation: worker.generation.clone(),
                     launch_in_flight,
                 });
             }
@@ -680,33 +713,39 @@ async fn handle_cancel(
         Err(error) => return store_err(error),
     };
 
-    // 2. Stop every targeted Sandbox. Only clear `stop_requested` on workers
-    //    that were NOT mid-launch (an in-flight launch_worker fences itself
-    //    upon provider return, or the reconciler finishes stopping once its
-    //    claim lease expires) AND whose stop_named succeeded.
+    // 2. Stop every targeted Sandbox with atomic generation fencing. Only clear
+    //    `stop_requested` when the provider confirms `Ended` or `Absent` AND no
+    //    in-flight launch remains active. `StopState::Ending` means the Pod is
+    //    still draining, so keep `stop_requested = true` until reconciliation
+    //    observes `Ended` or absent.
     let mut confirmed_stopped: BTreeSet<String> = BTreeSet::new();
     for item in to_stop {
-        match stop_named(
+        match stop_named_generation(
             manager.cluster(),
             &developer.namespace,
             &item.sandbox_name,
             &owner.to_hex(),
             Some(&item.agent_hex),
             None,
+            item.generation.as_deref(),
         )
         .await
         {
-            Ok(_) => {
+            Ok((_, StopState::Ended | StopState::Absent)) => {
                 if !item.launch_in_flight {
                     confirmed_stopped.insert(item.roster_name);
                 }
+            }
+            Ok((_, StopState::Ending)) => {
+                // Suspend patch accepted; reconciler keeps stop_requested=true
+                // until Sandbox reaches Ended or Absent.
             }
             Err(stop_err) => {
                 tracing::warn!(
                     swarm_id = %record.swarm_id,
                     sandbox = %item.sandbox_name,
                     error = %stop_err,
-                    "swarm cancel stop_named returned error; reconciler will retry"
+                    "swarm cancel stop_named_generation returned error; reconciler will retry"
                 );
             }
         }

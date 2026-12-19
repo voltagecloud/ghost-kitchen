@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use buzz_backend_kubernetes::lifecycle::{
     self, annotation, sandbox_resource, EndedReason, Observation, State as LifecycleState,
-    AGENT_CONTAINER, ENDED_REASON, INITIAL_POD, LABEL_SWARM_ID, OWNER,
+    AGENT_CONTAINER, ENDED_REASON, GENERATION, INITIAL_POD, LABEL_SWARM_ID, OWNER,
 };
-use buzz_backend_kubernetes::provider::{stop_named, SandboxOptions, SwarmMeta};
+use buzz_backend_kubernetes::provider::{
+    stop_named_generation, SandboxOptions, StopState, SwarmMeta,
+};
 use buzz_session_control::swarm::NotifyMode;
 use buzz_ws_client::NostrWsConnection;
 use k8s_openapi::api::core::v1::{Pod, Secret};
@@ -374,6 +376,7 @@ pub(super) fn classify_worker(
 enum LaunchingAction {
     Adopt {
         sandbox_name: String,
+        generation: Option<String>,
         pod_uid: Option<String>,
         outcome: Option<WorkerOutcome>,
     },
@@ -395,14 +398,16 @@ async fn reconcile_swarm_workers(
     let mut cleared_stops: BTreeSet<String> = BTreeSet::new();
     let mut launch_actions: BTreeMap<String, LaunchingAction> = BTreeMap::new();
     let mut running_transitions: BTreeMap<String, WorkerOutcome> = BTreeMap::new();
+    let mut observed_generations: BTreeMap<String, String> = BTreeMap::new();
 
     for worker in &swarm.workers {
         let det_name = worker.sandbox_name.clone().unwrap_or_else(|| {
             deterministic_sandbox_name(&swarm.channel_id, &worker.thread_root, worker.agent_pubkey)
         });
 
-        // 1. Retry unconfirmed stop requests until the Sandbox is confirmed
-        //    stopped/absent and no active launch claim remains in flight.
+        // 1. Retry unconfirmed stop requests until the target generation is
+        //    confirmed `Ended` or `Absent` (or replaced by a newer generation)
+        //    and no active launch claim remains in flight.
         if worker.stop_requested {
             let active_claim =
                 worker.claim_id.is_some() && worker.claim_expires_at.unwrap_or(0) > now;
@@ -410,40 +415,59 @@ async fn reconcile_swarm_workers(
                 // The in-flight `launch_worker` owns fencing until lease expiry.
                 continue;
             }
-            let already_gone_or_ended = match sandboxes.get(&det_name) {
-                None => true,
-                Some(sb) => {
-                    let obs = Observation::from_objects(sb, pods.get(&det_name), now_utc, None);
-                    matches!(
-                        lifecycle::classify(&obs, &owner_hex),
-                        LifecycleState::Ended { .. }
-                    )
+            match sandboxes.get(&det_name) {
+                None => {
+                    cleared_stops.insert(worker.roster_name.clone());
                 }
-            };
-            if already_gone_or_ended {
-                cleared_stops.insert(worker.roster_name.clone());
-            } else {
-                match stop_named(
-                    manager.cluster(),
-                    &developer.namespace,
-                    &det_name,
-                    &owner_hex,
-                    Some(&worker.agent_pubkey.to_hex()),
-                    None,
-                )
-                .await
-                {
-                    Ok(_) => {
-                        cleared_stops.insert(worker.roster_name.clone());
+                Some(sb) => {
+                    // Generation fence: if the Sandbox now carries a different
+                    // generation than the cancelled worker, a newer recovery
+                    // replaced it — NEVER suspend the replacement.
+                    if let Some(expected_gen) = worker.generation.as_deref() {
+                        if annotation(sb, GENERATION) != Some(expected_gen) {
+                            cleared_stops.insert(worker.roster_name.clone());
+                            continue;
+                        }
                     }
-                    Err(stop_err) => {
-                        tracing::warn!(
-                            swarm_id = %swarm.swarm_id,
-                            worker = %worker.roster_name,
-                            sandbox = %det_name,
-                            error = %stop_err,
-                            "swarm reconciler stop_named retry failed"
-                        );
+                    let obs = Observation::from_objects(sb, pods.get(&det_name), now_utc, None);
+                    match lifecycle::classify(&obs, &owner_hex) {
+                        LifecycleState::Ended { .. } => {
+                            cleared_stops.insert(worker.roster_name.clone());
+                        }
+                        LifecycleState::Ending { .. } | LifecycleState::Draining => {
+                            // Already draining; keep `stop_requested = true`
+                            // until reconciliation observes `Ended` or absent.
+                        }
+                        _ => {
+                            match stop_named_generation(
+                                manager.cluster(),
+                                &developer.namespace,
+                                &det_name,
+                                &owner_hex,
+                                Some(&worker.agent_pubkey.to_hex()),
+                                None,
+                                worker.generation.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok((_, StopState::Ended | StopState::Absent)) => {
+                                    cleared_stops.insert(worker.roster_name.clone());
+                                }
+                                Ok((_, StopState::Ending)) => {
+                                    // Suspend patch accepted; hold stop_requested
+                                    // while Pod drains to Ended/Absent.
+                                }
+                                Err(stop_err) => {
+                                    tracing::warn!(
+                                        swarm_id = %swarm.swarm_id,
+                                        worker = %worker.roster_name,
+                                        sandbox = %det_name,
+                                        error = %stop_err,
+                                        "swarm reconciler stop_named_generation retry failed"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -456,29 +480,65 @@ async fn reconcile_swarm_workers(
             if let Some(sb) = sandboxes.get(&det_name) {
                 if annotation(sb, OWNER) == Some(owner_hex.as_str()) {
                     let pod = pods.get(&det_name);
-                    let pod_uid = annotation(sb, INITIAL_POD)
-                        .map(str::to_owned)
-                        .or_else(|| pod.and_then(|p| p.metadata.uid.clone()));
-                    let mut outcome =
-                        classify_worker(Some(sb), pod, &owner_hex, pod_uid.as_deref(), now_utc);
-                    if let Some(ref mut out) = outcome {
-                        if out.summary_excerpt.is_none() {
-                            if let Some((event_id, excerpt)) =
-                                fetch_latest_worker_reply(manager, developer, swarm, worker).await
-                            {
-                                out.completion_event_id = Some(event_id);
-                                out.summary_excerpt = Some(excerpt);
+                    let obs = Observation::from_objects(sb, pod, now_utc, None);
+                    let lc = lifecycle::classify(&obs, &owner_hex);
+                    match lc {
+                        // Incomplete bind (Sandbox created, but bound Secret or
+                        // Pod startup not yet complete): NEVER adopt as Running.
+                        // Wait while lease is live; once expired, requeue so
+                        // idempotent provider::run finishes binding.
+                        LifecycleState::Binding { abandoned: false }
+                        | LifecycleState::BindingIncomplete { expired: false } => {
+                            if worker.claim_expires_at.unwrap_or(0) <= now {
+                                if worker.attempts < MAX_LAUNCH_ATTEMPTS {
+                                    launch_actions.insert(
+                                        worker.roster_name.clone(),
+                                        LaunchingAction::Requeue,
+                                    );
+                                } else {
+                                    launch_actions.insert(
+                                        worker.roster_name.clone(),
+                                        LaunchingAction::Abandon,
+                                    );
+                                }
                             }
                         }
+                        _ => {
+                            let generation = annotation(sb, GENERATION).map(str::to_owned);
+                            let pod_uid = annotation(sb, INITIAL_POD)
+                                .map(str::to_owned)
+                                .or_else(|| pod.and_then(|p| p.metadata.uid.clone()));
+                            let mut outcome = classify_worker(
+                                Some(sb),
+                                pod,
+                                &owner_hex,
+                                pod_uid.as_deref(),
+                                now_utc,
+                            );
+                            if let Some(ref mut out) = outcome {
+                                if out.summary_excerpt.is_none()
+                                    && out.state == WorkerState::Completed
+                                {
+                                    if let Some((event_id, excerpt)) =
+                                        fetch_latest_worker_reply(manager, developer, swarm, worker)
+                                            .await
+                                    {
+                                        out.completion_event_id = Some(event_id);
+                                        out.summary_excerpt = Some(excerpt);
+                                    }
+                                }
+                            }
+                            launch_actions.insert(
+                                worker.roster_name.clone(),
+                                LaunchingAction::Adopt {
+                                    sandbox_name: det_name,
+                                    generation,
+                                    pod_uid,
+                                    outcome,
+                                },
+                            );
+                        }
                     }
-                    launch_actions.insert(
-                        worker.roster_name.clone(),
-                        LaunchingAction::Adopt {
-                            sandbox_name: det_name,
-                            pod_uid,
-                            outcome,
-                        },
-                    );
                 }
             } else if worker.claim_expires_at.unwrap_or(0) <= now {
                 if worker.attempts < MAX_LAUNCH_ATTEMPTS {
@@ -497,6 +557,11 @@ async fn reconcile_swarm_workers(
         }
         let sandbox = sandboxes.get(&det_name);
         let pod = pods.get(&det_name);
+        if worker.generation.is_none() {
+            if let Some(gen) = sandbox.and_then(|sb| annotation(sb, GENERATION)) {
+                observed_generations.insert(worker.roster_name.clone(), gen.to_owned());
+            }
+        }
         if let Some(mut outcome) =
             classify_worker(sandbox, pod, &owner_hex, worker.pod_uid.as_deref(), now_utc)
         {
@@ -512,7 +577,11 @@ async fn reconcile_swarm_workers(
         }
     }
 
-    if cleared_stops.is_empty() && launch_actions.is_empty() && running_transitions.is_empty() {
+    if cleared_stops.is_empty()
+        && launch_actions.is_empty()
+        && running_transitions.is_empty()
+        && observed_generations.is_empty()
+    {
         return swarm.clone();
     }
 
@@ -539,12 +608,16 @@ async fn reconcile_swarm_workers(
                         match action {
                             LaunchingAction::Adopt {
                                 sandbox_name,
+                                generation,
                                 pod_uid,
                                 outcome,
                             } => {
                                 worker.claim_id = None;
                                 worker.claim_expires_at = None;
                                 worker.sandbox_name = Some(sandbox_name.clone());
+                                if worker.generation.is_none() {
+                                    worker.generation.clone_from(generation);
+                                }
                                 if worker.pod_uid.is_none() {
                                     worker.pod_uid.clone_from(pod_uid);
                                 }
@@ -587,6 +660,12 @@ async fn reconcile_swarm_workers(
                     continue;
                 }
                 if worker.state == WorkerState::Running && !worker.stop_requested {
+                    if worker.generation.is_none() {
+                        if let Some(gen) = observed_generations.get(&worker.roster_name) {
+                            worker.generation = Some(gen.clone());
+                            changed = true;
+                        }
+                    }
                     if let Some(outcome) = running_transitions.get(&worker.roster_name) {
                         worker.state = outcome.state;
                         worker.last_error_code.clone_from(&outcome.error_code);
@@ -791,7 +870,6 @@ pub(super) async fn finalize_worker_launch(
         .or_else(|| response["sandbox_name"].as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| det_name.to_owned());
-    let pod_uid = response["pod_uid"].as_str().map(str::to_owned);
     let code = response["code"]
         .as_str()
         .unwrap_or("launch_failed")
@@ -807,6 +885,25 @@ pub(super) async fn finalize_worker_launch(
             error = response["error"].as_str().unwrap_or(""),
             "swarm worker launch failed"
         );
+    }
+
+    // Inspect created Sandbox once to capture `generation` and `pod_uid`
+    // (needed both for Running reconciliation and generation-fenced stops).
+    let (mut pod_uid, mut generation) = (
+        response["pod_uid"].as_str().map(str::to_owned),
+        response["generation"].as_str().map(str::to_owned),
+    );
+    if ok && (pod_uid.is_none() || generation.is_none()) {
+        let api: Api<DynamicObject> =
+            Api::namespaced_with(manager.cluster(), &developer.namespace, &sandbox_resource());
+        if let Ok(Some(sb)) = api.get_opt(&sandbox_name).await {
+            if pod_uid.is_none() {
+                pod_uid = annotation(&sb, INITIAL_POD).map(str::to_owned);
+            }
+            if generation.is_none() {
+                generation = annotation(&sb, GENERATION).map(str::to_owned);
+            }
+        }
     }
 
     let mut must_stop = false;
@@ -825,12 +922,16 @@ pub(super) async fn finalize_worker_launch(
             };
             // Cancel fence: if the swarm or worker was cancelled while launch
             // was in flight, DO NOT mark Running and DO NOT silently discard a
-            // newly created Sandbox — trigger immediate stop_named below.
+            // newly created Sandbox — trigger immediate stop below.
             if rec.cancel_requested || w.stop_requested || w.state == WorkerState::Cancelled {
                 must_stop = true;
                 let mut changed = false;
                 if w.sandbox_name.as_deref() != Some(sandbox_name.as_str()) {
                     w.sandbox_name = Some(sandbox_name.clone());
+                    changed = true;
+                }
+                if w.generation.is_none() && generation.is_some() {
+                    w.generation.clone_from(&generation);
                     changed = true;
                 }
                 if !w.stop_requested {
@@ -856,6 +957,7 @@ pub(super) async fn finalize_worker_launch(
             if ok {
                 w.state = WorkerState::Running;
                 w.sandbox_name = Some(sandbox_name.clone());
+                w.generation.clone_from(&generation);
                 w.pod_uid.clone_from(&pod_uid);
                 w.last_error_code = None;
                 w.started_at = Some(finish_now);
@@ -876,16 +978,22 @@ pub(super) async fn finalize_worker_launch(
     .await;
 
     if must_stop {
-        let stop_ok = stop_named(
-            manager.cluster(),
-            &developer.namespace,
-            &sandbox_name,
-            &swarm.owner.to_hex(),
-            Some(&worker.agent_pubkey.to_hex()),
-            None,
-        )
-        .await
-        .is_ok();
+        // Clear `stop_requested` ONLY when the provider confirms `Ended` or
+        // `Absent`. When `StopState::Ending`, keep `stop_requested = true` so
+        // the reconciler holds `Active` until shutdown completes.
+        let stop_confirmed = matches!(
+            stop_named_generation(
+                manager.cluster(),
+                &developer.namespace,
+                &sandbox_name,
+                &swarm.owner.to_hex(),
+                Some(&worker.agent_pubkey.to_hex()),
+                None,
+                generation.as_deref(),
+            )
+            .await,
+            Ok((_, StopState::Ended | StopState::Absent))
+        );
         let fence_now = Timestamp::now().as_secs();
         let after = store::update_cas(
             &manager.cluster(),
@@ -903,7 +1011,7 @@ pub(super) async fn finalize_worker_launch(
                     w.claim_id = None;
                     w.claim_expires_at = None;
                 }
-                if stop_ok {
+                if stop_confirmed {
                     w.stop_requested = false;
                 }
                 rec.refresh_state(fence_now);
@@ -934,35 +1042,6 @@ pub(super) async fn finalize_worker_launch(
                 &rec.swarm_id,
             )
             .await;
-        }
-    }
-
-    // Also inspect initial pod UID on the Sandbox if provider did not return it.
-    if ok && pod_uid.is_none() {
-        let api: Api<DynamicObject> =
-            Api::namespaced_with(manager.cluster(), &developer.namespace, &sandbox_resource());
-        if let Ok(Some(sb)) = api.get_opt(&sandbox_name).await {
-            if let Some(uid) = annotation(&sb, INITIAL_POD).map(str::to_owned) {
-                let _ = store::update_cas(
-                    &manager.cluster(),
-                    &developer.namespace,
-                    &swarm.swarm_id,
-                    |rec| {
-                        if let Some(w) = rec
-                            .workers
-                            .iter_mut()
-                            .find(|w| w.roster_name == worker.roster_name)
-                        {
-                            if w.pod_uid.is_none() {
-                                w.pod_uid = Some(uid.clone());
-                                return Ok(true);
-                            }
-                        }
-                        Ok(false)
-                    },
-                )
-                .await;
-            }
         }
     }
 }

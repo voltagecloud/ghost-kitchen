@@ -27,6 +27,9 @@ pub(crate) const OWNER_INDEX_DATA_KEY: &str = "slots.json";
 const MAX_SECRET_BYTES: usize = 512 * 1024;
 const TERMINAL_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_CAS_RETRIES: usize = 6;
+/// Lease window during which a reserved owner slot without a committed swarm
+/// Secret yet MUST NOT be pruned by a competing `Create` caller.
+pub(crate) const SLOT_RESERVATION_LEASE_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -149,6 +152,8 @@ pub(crate) struct WorkerRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_uid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_code: Option<String>,
@@ -167,10 +172,34 @@ pub(crate) struct WorkerRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct OwnerSlotEntry {
+    swarm_id: String,
+    #[serde(default)]
+    reserved_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct OwnerSlotIndex {
     version: u32,
     owner: PublicKey,
+    #[serde(default)]
+    entries: Vec<OwnerSlotEntry>,
+    /// Legacy v1 bare-ID list preserved for forward/backward deserialization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     active_swarm_ids: Vec<String>,
+}
+
+impl OwnerSlotIndex {
+    fn normalized_entries(&mut self, fallback_ts: u64) {
+        for legacy_id in self.active_swarm_ids.drain(..) {
+            if !self.entries.iter().any(|e| e.swarm_id == legacy_id) {
+                self.entries.push(OwnerSlotEntry {
+                    swarm_id: legacy_id,
+                    reserved_at: fallback_ts,
+                });
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -253,6 +282,7 @@ impl SwarmRecord {
                     "attempts": w.attempts,
                     "stop_requested": w.stop_requested,
                     "sandbox_name": w.sandbox_name,
+                    "generation": w.generation,
                     "pod_uid": w.pod_uid,
                     "last_error_code": w.last_error_code,
                     "completion_event_id": w.completion_event_id,
@@ -452,18 +482,21 @@ where
 /// Atomically reserve one active-swarm slot for `owner` via CAS on the
 /// per-owner index Secret `buzz-swarm-owner-<owner_prefix>`.
 ///
-/// Reconciles stale/terminal IDs lazily when the index appears full so two
-/// concurrent `Create` calls can never both claim the last available slot.
+/// Pending reservations (entries whose swarm Secret has not yet been written)
+/// carry a `reserved_at` timestamp and are protected for
+/// [`SLOT_RESERVATION_LEASE_SECS`] so a concurrent caller cannot evict a live
+/// reservation between the index CAS and `store::create`.
 pub(crate) async fn reserve_owner_slot(
     client: &kube::Client,
     namespace: &str,
     owner: PublicKey,
     swarm_id: &str,
     max_active: usize,
-) -> Result<(), StoreError> {
+) -> Result<u64, StoreError> {
     let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
     let name = SwarmRecord::owner_index_secret_name(owner);
     for _ in 0..MAX_CAS_RETRIES {
+        let now = Timestamp::now().as_secs();
         let existing = api.get_opt(&name).await.map_err(|_| StoreError::Api)?;
         let (mut index, mut secret, is_new) = match existing {
             Some(secret) => {
@@ -473,19 +506,23 @@ pub(crate) async fn reserve_owner_slot(
                     .and_then(|d| d.get(OWNER_INDEX_DATA_KEY))
                     .ok_or(StoreError::Corrupt)?
                     .0;
-                let idx: OwnerSlotIndex =
+                let mut idx: OwnerSlotIndex =
                     serde_json::from_slice(bytes).map_err(|_| StoreError::Corrupt)?;
                 if idx.version != 1 || idx.owner != owner {
                     return Err(StoreError::Corrupt);
                 }
+                idx.normalized_entries(now);
                 (idx, secret, false)
             }
             None => {
                 // Seed from any pre-existing active swarms (e.g. upgrade path).
-                let active_ids: Vec<String> = list(client, namespace, Some(owner), true)
+                let entries: Vec<OwnerSlotEntry> = list(client, namespace, Some(owner), true)
                     .await?
                     .into_iter()
-                    .map(|s| s.record.swarm_id)
+                    .map(|s| OwnerSlotEntry {
+                        swarm_id: s.record.swarm_id,
+                        reserved_at: s.record.created_at,
+                    })
                     .collect();
                 let mut secret = Secret {
                     type_: Some("Opaque".into()),
@@ -497,7 +534,8 @@ pub(crate) async fn reserve_owner_slot(
                     OwnerSlotIndex {
                         version: 1,
                         owner,
-                        active_swarm_ids: active_ids,
+                        entries,
+                        active_swarm_ids: Vec::new(),
                     },
                     secret,
                     true,
@@ -505,33 +543,40 @@ pub(crate) async fn reserve_owner_slot(
             }
         };
 
-        if index.active_swarm_ids.iter().any(|id| id == swarm_id) {
-            return Ok(());
+        if let Some(existing_entry) = index.entries.iter().find(|e| e.swarm_id == swarm_id) {
+            return Ok(existing_entry.reserved_at);
         }
 
-        // If at or above capacity, prune any tracked IDs whose swarm Secret is
-        // now terminal or deleted before enforcing the limit.
-        if index.active_swarm_ids.len() >= max_active {
-            let mut still_active = Vec::with_capacity(index.active_swarm_ids.len());
-            for id in &index.active_swarm_ids {
-                match get(client, namespace, id).await? {
-                    Some(stored)
-                        if !stored.record.state.is_terminal()
-                            || stored.record.has_pending_stops() =>
-                    {
-                        still_active.push(id.clone());
+        // If at or above capacity, prune only entries whose swarm Secret is
+        // confirmed terminal (with no pending stops) OR absent with an EXPIRED
+        // reservation lease. Live pending reservations are NEVER evicted.
+        if index.entries.len() >= max_active {
+            let mut still_active = Vec::with_capacity(index.entries.len());
+            for entry in &index.entries {
+                match get(client, namespace, &entry.swarm_id).await? {
+                    Some(stored) => {
+                        if !stored.record.state.is_terminal() || stored.record.has_pending_stops() {
+                            still_active.push(entry.clone());
+                        }
                     }
-                    _ => {}
+                    None => {
+                        if now.saturating_sub(entry.reserved_at) < SLOT_RESERVATION_LEASE_SECS {
+                            still_active.push(entry.clone());
+                        }
+                    }
                 }
             }
-            index.active_swarm_ids = still_active;
+            index.entries = still_active;
         }
 
-        if index.active_swarm_ids.len() >= max_active {
+        if index.entries.len() >= max_active {
             return Err(StoreError::CapacityExceeded);
         }
 
-        index.active_swarm_ids.push(swarm_id.to_owned());
+        index.entries.push(OwnerSlotEntry {
+            swarm_id: swarm_id.to_owned(),
+            reserved_at: now,
+        });
         let json = serde_json::to_string(&index).map_err(|_| StoreError::Corrupt)?;
         let labels = secret.metadata.labels.get_or_insert_with(BTreeMap::new);
         labels.insert(LABEL_OWNER_INDEX.into(), LABEL_VALUE_V1.into());
@@ -545,12 +590,48 @@ pub(crate) async fn reserve_owner_slot(
             api.replace(&name, &PostParams::default(), &secret).await
         };
         match result {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(now),
             Err(err) if is_reason(&err, "AlreadyExists") || is_reason(&err, "Conflict") => continue,
             Err(_) => return Err(StoreError::Api),
         }
     }
     Err(StoreError::Conflict)
+}
+
+/// Check whether `swarm_id` still holds a slot in `owner`'s capacity index.
+pub(crate) async fn is_owner_slot_held(
+    client: &kube::Client,
+    namespace: &str,
+    owner: PublicKey,
+    swarm_id: &str,
+) -> Result<bool, StoreError> {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let name = SwarmRecord::owner_index_secret_name(owner);
+    let Some(secret) = api.get_opt(&name).await.map_err(|_| StoreError::Api)? else {
+        return Ok(false);
+    };
+    let bytes = &secret
+        .data
+        .as_ref()
+        .and_then(|d| d.get(OWNER_INDEX_DATA_KEY))
+        .ok_or(StoreError::Corrupt)?
+        .0;
+    let mut index: OwnerSlotIndex =
+        serde_json::from_slice(bytes).map_err(|_| StoreError::Corrupt)?;
+    index.normalized_entries(0);
+    Ok(index.entries.iter().any(|e| e.swarm_id == swarm_id))
+}
+
+/// Best-effort deletion of a newly created swarm Secret whose capacity
+/// reservation was lost after a long pause before publication.
+pub(crate) async fn delete_swarm_secret(client: &kube::Client, namespace: &str, swarm_id: &str) {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let _ = api
+        .delete(
+            &SwarmRecord::secret_name(swarm_id),
+            &DeleteParams::default(),
+        )
+        .await;
 }
 
 /// Best-effort CAS removal of a finished or rolled-back `swarm_id` from the
@@ -578,9 +659,10 @@ pub(crate) async fn release_owner_slot(
         let Ok(mut index) = serde_json::from_slice::<OwnerSlotIndex>(bytes) else {
             return;
         };
-        let before = index.active_swarm_ids.len();
-        index.active_swarm_ids.retain(|id| id != swarm_id);
-        if index.active_swarm_ids.len() == before {
+        index.normalized_entries(0);
+        let before = index.entries.len();
+        index.entries.retain(|e| e.swarm_id != swarm_id);
+        if index.entries.len() == before {
             return;
         }
         let Ok(json) = serde_json::to_string(&index) else {
