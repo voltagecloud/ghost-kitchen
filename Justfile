@@ -117,19 +117,8 @@ _ensure-services:
     fi
     echo "Starting services..."
     docker compose up -d || true
-    echo -n "Waiting for services"
-    for i in $(seq 1 40); do
-        pg=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-postgres 2>/dev/null || echo "not_found")
-        redis=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-redis 2>/dev/null || echo "not_found")
-        if [[ "$pg" == "healthy" && "$redis" == "healthy" ]]; then
-            echo " ready"
-            exit 0
-        fi
-        echo -n "."
-        sleep 3
-    done
-    echo " timed out"
-    exit 1
+    # Keep optional services independent of database readiness.
+    docker compose up -d --wait --wait-timeout 120 postgres redis
 
 # Apply database migrations and seed the local dev community if the dev database is running
 _ensure-migrations: _ensure-services
