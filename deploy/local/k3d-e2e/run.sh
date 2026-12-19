@@ -8,8 +8,8 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 KEEP_CLUSTER="${KEEP_CLUSTER:-0}"
-AGENT_BASE_IMAGE="${AGENT_BASE_IMAGE:-buzz-agent:lab279-UZhNjy36}"
-PASEO_BASE_IMAGE="${PASEO_BASE_IMAGE:-paseo-daemon:lab259-388cc066}"
+AGENT_BASE_IMAGE="${AGENT_BASE_IMAGE:-buzz-agent:local}"
+PASEO_BASE_IMAGE="${PASEO_BASE_IMAGE:-paseo-daemon:local}"
 
 # Locate k3d & kubectl (works on NixOS lab-builder and standard PATH hosts).
 K3D_BIN="${K3D_BIN:-$(command -v k3d || find /nix/store -maxdepth 3 -name k3d -type f -print -quit 2>/dev/null || true)}"
@@ -19,6 +19,13 @@ test -x "${KUBECTL_BIN:-}" || { echo "kubectl binary not found" >&2; exit 1; }
 
 unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH KUBERNETES_MASTER KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
 export DOCKER_HOST=unix:///var/run/docker.sock
+
+for base in "$AGENT_BASE_IMAGE" "$PASEO_BASE_IMAGE"; do
+  docker image inspect "$base" >/dev/null 2>&1 || {
+    echo "Missing $base. Build the base images as described in $SCRIPT_DIR/README.md" >&2
+    exit 1
+  }
+done
 
 TMP_DIR="$(mktemp -d /tmp/gk-k3d-e2e.XXXXXX)"
 export KUBECONFIG="${TMP_DIR}/kubeconfig"
@@ -42,6 +49,7 @@ kc() { "${KUBECTL_BIN}" --kubeconfig "${KUBECONFIG}" --context "${CONTEXT}" --re
 
 CLUSTER_CREATED=0
 REG_CREATED=0
+IMAGE_TAGS=(gk-relay:e2e gk-agent:e2e gk-paseo:e2e postgres:17-alpine redis:7-alpine moto:5.1.14)
 
 cleanup() {
   local rc=$?
@@ -60,15 +68,22 @@ cleanup() {
       done
     done
   fi
-  if [[ "${KEEP_CLUSTER}" == "1" ]]; then
-    log "KEEP_CLUSTER=1: preserving cluster ${CLUSTER} (KUBECONFIG=${KUBECONFIG})"
+  if [[ "${KEEP_CLUSTER}" == "1" && "$REG_CREATED" == 1 ]]; then
+    log "KEEP_CLUSTER=1: cluster=$CLUSTER registry=$REG_NAME KUBECONFIG=$KUBECONFIG images=$PUSH_HOST"
   else
     if [[ "$CLUSTER_CREATED" == 1 ]]; then
       docker stop --timeout 30 "$NODE" >/dev/null 2>&1 || true
       "${K3D_BIN}" cluster delete "$CLUSTER" >/dev/null 2>&1 || true
     fi
     if [[ "$REG_CREATED" == 1 ]]; then
+      for tag in "${IMAGE_TAGS[@]}"; do
+        docker image rm "$PUSH_HOST/$tag" >/dev/null 2>&1 || true
+      done
       "${K3D_BIN}" registry delete "$REG_NAME" >/dev/null 2>&1 || true
+    fi
+    # The registry can keep the cluster network attached during cluster delete.
+    if [[ "$CLUSTER_CREATED" == 1 ]]; then
+      docker network rm --force "$CONTEXT" >/dev/null || rc=1
     fi
     rm -rf -- "$TMP_DIR"
   fi
@@ -78,8 +93,25 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if docker network inspect "$CONTEXT" >/dev/null 2>&1; then
+  echo "Network $CONTEXT already exists. Retry for a fresh cluster name." >&2
+  exit 1
+fi
+
+for image in postgres:17-alpine redis:7-alpine "$MOTO_IMAGE"; do
+  docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
+done
+
 API_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 REG_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+
+PUSH_HOST="127.0.0.1:${REG_PORT}"
+for tag in "${IMAGE_TAGS[@]}"; do
+  if docker image inspect "$PUSH_HOST/$tag" >/dev/null 2>&1; then
+    echo "Local tag $PUSH_HOST/$tag already exists. Retry for a new registry port." >&2
+    exit 1
+  fi
+done
 
 log "1/7 Generating ephemeral TLS CA and creating local k3d registry k3d-${REG_NAME}.localhost:${REG_PORT}"
 mkdir -p "${TMP_DIR}/ca"
@@ -100,9 +132,8 @@ openssl x509 -req -in "${TMP_DIR}/server.csr" \
   -out "${TMP_DIR}/server.crt" -days 1 -extfile "${TMP_DIR}/tls.ext" >/dev/null 2>&1
 
 "${K3D_BIN}" registry create "${REG_NAME}" --port "127.0.0.1:${REG_PORT}" >/dev/null
-REG_CREATED=1
 REG_HOST="k3d-${REG_NAME}:${REG_PORT}"
-PUSH_HOST="127.0.0.1:${REG_PORT}"
+REG_CREATED=1
 
 log "2/7 Building local E2E images (gk-relay, gk-agent, gk-paseo) and pushing to local registry"
 for target in gk-relay gk-agent gk-paseo; do
@@ -818,21 +849,6 @@ kc -n buzz-paseo create secret generic e2e-paseo-secrets \
   --from-literal=daemon-keypair="${PASEO_KEYPAIR_JSON}" \
   --dry-run=client -o yaml | kc apply -f - >/dev/null
 
-ORDER_UP_CFG="$(cat <<'JSON'
-{
-  "kitchen_id": "k3d-e2e",
-  "projects": {
-    "ghost-kitchen": {
-      "repository": "voltagecloud/ghost-kitchen",
-      "default_branch": "main"
-    }
-  }
-}
-JSON
-)"
-kc -n buzz-paseo create configmap e2e-order-up-config \
-  --from-literal=config.json="${ORDER_UP_CFG}" --dry-run=client -o yaml | kc apply -f - >/dev/null
-
 kc apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: ServiceAccount
@@ -958,7 +974,6 @@ spec:
         capabilities: { drop: ["ALL"] }
       volumeMounts:
         - { name: paseo-home, mountPath: /home/paseo }
-        - { name: order-up-cfg, mountPath: /etc/order-up, readOnly: true }
         - { name: order-up-sa, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
     - name: job-receiver
       image: ${PASEO_IMAGE}
@@ -992,8 +1007,6 @@ spec:
         secretName: e2e-paseo-secrets
         defaultMode: 0400
         items: [{ key: controller-key, path: controller-key }]
-    - name: order-up-cfg
-      configMap: { name: e2e-order-up-config }
     - name: ca
       configMap: { name: e2e-ca }
     - name: order-up-sa
@@ -1013,13 +1026,13 @@ kc -n buzz-paseo exec paseo-order-up-e2e -c paseo-daemon -- python3 /usr/local/b
 log "Verifying live K8s state in buzz-agent-staging-dev1 (zero job-* PVCs, zero seed-job-* pods, memory emptyDir on UID 10001 only)"
 PVCS_JSON="$(kc -n buzz-agent-staging-dev1 get pvc -o json)"
 PODS_JSON="$(kc -n buzz-agent-staging-dev1 get pods -o json)"
-SECRETS_JSON="$(kc -n buzz-agent-staging-dev1 get secrets -l buzz.voltage.cloud/job-binding=true -o json)"
-python3 - <<'PY' "${PVCS_JSON}" "${PODS_JSON}" "${SECRETS_JSON}"
+BINDINGS="$(kc -n buzz-agent-staging-dev1 get secrets -l buzz.voltage.cloud/job-binding=true -o name)"
+python3 - <<'PY' "${PVCS_JSON}" "${PODS_JSON}" "${BINDINGS}"
 import json, sys
 
 pvcs = json.loads(sys.argv[1]).get("items", [])
 pods = json.loads(sys.argv[2]).get("items", [])
-secrets = json.loads(sys.argv[3]).get("items", [])
+bindings = sys.argv[3].splitlines()
 
 job_pvcs = [p["metadata"]["name"] for p in pvcs if p["metadata"]["name"].startswith("job-")]
 assert not job_pvcs, f"expected zero job-* PVCs, found {job_pvcs}"
@@ -1027,7 +1040,7 @@ assert not job_pvcs, f"expected zero job-* PVCs, found {job_pvcs}"
 seed_pods = [p["metadata"]["name"] for p in pods if p["metadata"]["name"].startswith("seed-job-")]
 assert not seed_pods, f"expected zero seed-job-* pods, found {seed_pods}"
 
-assert secrets, "expected at least one job-bind-* Secret"
+assert len(bindings) == 1, f"expected one binding after re-bind, found {len(bindings)}"
 
 assert pods, "expected at least one Sandbox agent Pod"
 agent_pod = pods[0]

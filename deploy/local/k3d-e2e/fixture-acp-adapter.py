@@ -104,7 +104,34 @@ for v in ANTHROPIC_API_KEY OPENAI_API_KEY BUZZ_PRIVATE_KEY BUZZ_AUTH_TAG GH_TOKE
 done
 # 3. Submit an isolated job observation over /run/buzz-tools-observations/submit.sock via buzz-heavy
 test -S /run/buzz-tools-observations/submit.sock
-BUZZ_HEAVY_GATE=off /usr/local/bin/buzz-heavy -- /bin/true
+# Use the shipped gate on Pod loopback. An unavailable gate can fail open,
+# so the verifier also checks the admitted count and both time buckets.
+python3 - <<'GATE'
+import asyncio
+import os
+import runpy
+
+heavy = "/usr/local/bin/buzz-heavy"
+
+
+async def run(address, exit_code):
+    child = await asyncio.create_subprocess_exec(
+        heavy, "--", "/bin/sh", "-c", f"sleep 0.1; exit {exit_code}",
+        env=dict(os.environ, BUZZ_HEAVY_GATE=address),
+    )
+    if await child.wait() != exit_code:
+        raise RuntimeError("buzz-heavy did not preserve the command exit code")
+
+
+async def demo():
+    gate = runpy.run_path(heavy)["Gate"](slots=1)
+    async with await asyncio.start_server(gate.handle, "127.0.0.1", 0) as server:
+        await run(f"127.0.0.1:{server.sockets[0].getsockname()[1]}", 0)
+    await run("off", 9)
+
+
+asyncio.run(demo())
+GATE
 echo "TOOLS_OK"
 """
     proc = subprocess.run(

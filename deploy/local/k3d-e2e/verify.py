@@ -14,10 +14,8 @@ Exercises the real end-to-end flow:
      cross-UID rw, preserved umask 002, provider-home credential isolation, RO /run/buzz-tools,
      tmpfs /run/buzz-job on UID 10001 only, zero secret leakage into tools, and isolated
      buzz-heavy observation submission).
-  6. Confirms `buzz-job-receiver serve` committed the observation to `order-up-server`
-     (`job_observation_stored: true`) and published the signed kind-24211 ack.
-  7. Re-runs `buzz-job-receiver bind` on the same bound thread to verify idempotent
-     GrantStore recovery and existing job-binding Secret reuse.
+  6. Re-binds the same thread and checks that the slot and expiry are unchanged.
+  7. Checks the five scoped observations against remote Health and Prometheus metrics.
 """
 import http.server
 import json
@@ -25,6 +23,7 @@ import os
 from pathlib import Path
 import queue
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -76,6 +75,59 @@ def run_cmd(cmd, *, env=None, timeout=180):
             f"stdout:\n{proc.stdout[-2000:]}\nstderr:\n{proc.stderr[-2000:]}"
         )
     return proc.stdout
+
+
+def check_order_up(api, kitchen_id, run_id):
+    """Compare a single attempt with the fresh kitchen's public read models."""
+    db = Path("/home/paseo/.local/state/order-up/runs.sqlite3")
+    deadline = time.monotonic() + 60
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        while True:
+            rows = con.execute(
+                "SELECT payload_json FROM controller_events "
+                "WHERE observer = 'gate' AND kitchen_id = ? AND run_id = ? "
+                "AND repo = 'voltagecloud/ghost-kitchen' AND attempt = 1",
+                (kitchen_id, run_id),
+            ).fetchall()
+            if len(rows) >= 5:
+                break
+            require(time.monotonic() < deadline, f"only {len(rows)}/5 observations for {run_id}")
+            time.sleep(1)
+        conflicts = con.execute("SELECT count(*) FROM controller_event_conflicts").fetchone()[0]
+        require(conflicts == 0, f"unexpected controller_event_conflicts={conflicts}")
+    finally:
+        con.close()
+
+    kinds = sorted(json.loads(row[0])["job_observation"]["kind"] for row in rows)
+    expected = ["heavy_gate_admission", "runner_result", "runner_result", "work_split", "work_split"]
+    require(kinds == expected, f"unexpected observations for {run_id}: {kinds}")
+
+    with urllib.request.urlopen(f"{api}/api/v1/health", timeout=15) as response:
+        health = json.load(response)
+    require(health["mode"] == "remote" and health["kitchen_id"] == kitchen_id,
+            "Health did not return this remote kitchen")
+    jobs = health["persisted"]["worker_job_observations"]
+    require(jobs["observations"] == 5 and jobs["heavy_gate"]["admitted"] == 1,
+            f"unexpected gate counts: {jobs}")
+    split = jobs["work_split"]
+    require(split["samples"] == 2 and split["managed_ms"] > 0 and split["observed_ms"] > 0,
+            f"missing managed or observed time: {split}")
+    runner, = jobs["runners"]
+    require(runner["runner"] == "heavy" and runner["passed"] == runner["failed"] == 1,
+            f"unexpected runner outcomes: {runner}")
+
+    with urllib.request.urlopen(f"{api}/metrics", timeout=15) as response:
+        metrics = set(response.read().decode().splitlines())
+    expected_metrics = {
+        'order_up_worker_heavy_gate_admissions_total{outcome="admitted"} 1',
+        'order_up_worker_runner_results_total{runner="heavy",outcome="passed"} 1',
+        'order_up_worker_runner_results_total{runner="heavy",outcome="failed"} 1',
+        'order_up_worker_job_observations_total{kind="work_split"} 2',
+    }
+    require(expected_metrics <= metrics, f"missing metrics: {expected_metrics - metrics}")
+    log(f"Order Up Health and metrics agree: 1 admitted, 1 passed, 1 expected failure, {split}")
+    return jobs
 
 
 def main():
@@ -339,51 +391,16 @@ def main():
 
     # 6. Wait for buzz-job-receiver serve to commit the observations to order-up-server
     log("Verifying Order Up received durable job_observations from buzz-job-receiver...")
-    obs_deadline = time.monotonic() + 60
-    obs_kinds = set()
-    while time.monotonic() < obs_deadline:
-        db_path = Path("/home/paseo/.local/state/order-up/runs.sqlite3")
-        if db_path.is_file():
-            import sqlite3
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            try:
-                rows = con.execute(
-                    "SELECT source_event_id, payload_json FROM controller_events "
-                    "WHERE observer = 'gate' AND kitchen_id = ?",
-                    (kitchen_id,),
-                ).fetchall()
-                obs_kinds = {
-                    json.loads(payload_json).get("job_observation", {}).get("kind")
-                    for _, payload_json in rows
-                }
-                if {"runner_result", "work_split"}.issubset(obs_kinds):
-                    conflicts = con.execute(
-                        "SELECT count(*) FROM controller_event_conflicts"
-                    ).fetchone()[0]
-                    require(conflicts == 0, f"unexpected controller_event_conflicts={conflicts}")
-                    log(
-                        f"Confirmed {len(rows)} durable gate job_observation row(s) in "
-                        f"Order Up controller_events (kinds={sorted(obs_kinds)}, conflicts=0)"
-                    )
-                    break
-            except sqlite3.OperationalError:
-                pass
-            finally:
-                con.close()
-        time.sleep(1.0)
-    require(
-        {"runner_result", "work_split"}.issubset(obs_kinds),
-        f"Order Up DB missing durable runner_result/work_split observations within 60s (saw {sorted(obs_kinds)})",
-    )
+    jobs = check_order_up(order_up_api, kitchen_id, run_id)
 
-    log("ALL K3D E2E VERIFICATION CHECKS PASSED!")
     print(json.dumps({
         "status": "PASS",
         "kitchen_id": kitchen_id,
         "thread_root": bind_state["thread_root"],
         "claim": bind_state["claim"],
         "run_id": run_id,
-        "observation_kinds": sorted(obs_kinds),
+        "observation_kinds": ["heavy_gate_admission", "runner_result", "work_split"],
+        "worker_job_observations": jobs,
         "verdict": verdict,
     }))
 
