@@ -948,6 +948,30 @@ impl Work {
                     link: &crate::claude_signin::HttpLink,
                     codex_broker: manager.codex_broker.as_deref(),
                 };
+                if let crate::work_accounts::Request::SetCredentials { credentials } = request {
+                    let parsed = match crate::paseo::DaemonCredentials::parse(Some(&credentials)) {
+                        Ok(Some(parsed)) => parsed,
+                        Ok(None) => {
+                            return crate::work_accounts::failed("invalid_work_accounts");
+                        }
+                        Err(crate::paseo::Failed(code)) => {
+                            let message = match code {
+                                "invalid_git_read_token" => {
+                                    "the Paseo GitHub read token must be a fine-grained token (github_pat_...)"
+                                }
+                                "invalid_daemon_via_pair" => {
+                                    "provide both Paseo via profile (valid TOML) and vault token, or clear both"
+                                }
+                                _ => "the daemon credentials request is invalid",
+                            };
+                            return serde_json::json!({"ok": false, "code": code, "error": message});
+                        }
+                    };
+                    return manager
+                        .enrollment
+                        .update_daemon_credentials(&developer, &parsed)
+                        .await;
+                }
                 if let Some(action) = request.signin() {
                     use crate::work_accounts::SignIn;
                     // A finished sign-in may rename the account it marks ready.

@@ -110,8 +110,6 @@ impl Marks {
 
     /// The account's availability at `now`: exhausted while a mark covers
     /// it, otherwise the last report, and unknown without one.
-    // Exposed for upcoming availability UI/reporting consumers (Wave 2).
-    #[allow(dead_code)]
     pub(crate) fn status(&self, account: &str, now: u64) -> Status {
         if let Some(mark) = self.marks.get(account).filter(|mark| mark.until > now) {
             if mark.limit == "needs_signin" {

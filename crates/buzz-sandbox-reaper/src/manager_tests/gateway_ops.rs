@@ -305,6 +305,42 @@ async fn a_hosted_gateway_edits_as_its_owner() {
     assert_eq!(assigned["ok"], true, "{assigned}");
     assert_eq!(assigned["routes"][0]["account"], CLAUDE, "{assigned}");
 
+    let store = hosted.store(&owner(), NAMESPACE).await;
+    let pooled = hosted
+        .send(
+            &hosted.gateway,
+            Op::WorkAccounts,
+            json!({"action": "pool", "revision": store.revision, "tiers": [[CLAUDE]]}),
+        )
+        .await;
+    assert_eq!(pooled["ok"], true, "{pooled}");
+    assert_eq!(pooled["pool"]["tiers"], json!([[CLAUDE]]), "{pooled}");
+
+    let policy = crate::model_policy::ModelPolicy::defaults();
+    let policy_reply = hosted
+        .send(
+            &hosted.gateway,
+            Op::WorkAccounts,
+            json!({"action": "set_model_policy", "revision": pooled["revision"], "policy": policy}),
+        )
+        .await;
+    assert_eq!(policy_reply["ok"], true, "{policy_reply}");
+    assert_eq!(
+        policy_reply["model_policy"]["default_level"], "standard",
+        "{policy_reply}"
+    );
+
+    let level_reply = hosted
+        .send(
+            &hosted.gateway,
+            Op::WorkAccounts,
+            json!({"action": "set_level", "agent": agent().public_key(), "relay": RELAY,
+                "revision": hosted.registration_revision(), "level": "deep"}),
+        )
+        .await;
+    assert_eq!(level_reply["ok"], true, "{level_reply}");
+    assert_eq!(level_reply["level"], "deep", "{level_reply}");
+
     let enrolled = hosted
         .send(
             &hosted.gateway,
@@ -581,8 +617,8 @@ async fn a_ready_signin_refreshes_the_daemon() {
     );
 }
 
-/// Revoke, the pool, `agentconfig` and the hosted daemon's own credentials
-/// stay owner-key only. Each is refused before anything changes.
+/// Revoke, `agentconfig`, `enroll` (worker profile) and `enroll_gemini` stay
+/// owner-key only. Each is refused before anything changes.
 /// Mutation: allow any of them in `gateway_may` (or allow every
 /// `workaccounts` request) → that case runs.
 #[tokio::test]
@@ -595,10 +631,6 @@ async fn a_hosted_gateway_is_refused_the_owner_key_only_ops() {
         (
             Op::WorkAccounts,
             json!({"action": "revoke", "revision": store.revision, "account": CLAUDE}),
-        ),
-        (
-            Op::WorkAccounts,
-            json!({"action": "pool", "revision": store.revision, "tiers": [[CLAUDE]]}),
         ),
         (
             Op::AgentConfig,
@@ -641,6 +673,184 @@ async fn a_hosted_gateway_is_refused_the_owner_key_only_ops() {
         )
         .await;
     assert_eq!(revoked["ok"], true, "{revoked}");
+}
+
+struct FakeGitHubVerifier(Arc<Mutex<Result<String, &'static str>>>);
+
+impl crate::enroll::GitHubVerifier for FakeGitHubVerifier {
+    fn login<'a>(
+        &'a self,
+        _token: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, &'static str>> + Send + 'a>,
+    > {
+        let answer = self.0.lock().unwrap().clone();
+        Box::pin(async move { answer })
+    }
+}
+
+fn daemon_secret_key(cluster: &sandbox_fake::Shared, developer: &str, key: &str) -> Option<String> {
+    use base64::Engine;
+    let encoded = cluster.lock().unwrap().secrets[&format!("paseo-daemon-{developer}")]["data"]
+        .get(key)?
+        .as_str()?
+        .to_owned();
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .unwrap();
+    Some(String::from_utf8(raw).unwrap())
+}
+
+/// Gateway-allowed `set_credentials` updates ONLY the hosted Paseo daemon's
+/// `buzz-paseo` Secret (`github_read_token`, `via_profile`, `op_token`) without
+/// ever writing the owner-signed worker profile, and verifies `github_read_token`
+/// against the developer's enrolled GitHub login (failing closed on mismatch or
+/// GitHub API error).
+#[tokio::test]
+async fn a_hosted_gateway_updates_only_daemon_credentials_and_verifies_github_login() {
+    let mut hosted = hosted().await;
+    let verifier_answer = Arc::new(Mutex::new(Ok::<String, &'static str>("ada-l".into())));
+    hosted.manager.enrollment = hosted
+        .manager
+        .enrollment
+        .with_github_verifier(Arc::new(FakeGitHubVerifier(verifier_answer.clone())));
+
+    let before_writes = hosted.written.lock().unwrap().len();
+    let before_gateway_key = daemon_secret_key(&hosted.cluster, "dev", "BUZZ_PRIVATE_KEY");
+
+    // 1. Matching GitHub login saves github_read_token in buzz-paseo Secret only.
+    let saved = hosted
+        .send(
+            &hosted.gateway,
+            Op::WorkAccounts,
+            json!({
+                "action": "set_credentials",
+                "credentials": {"github_read_token": "github_pat_fixtureMatchedToken"}
+            }),
+        )
+        .await;
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(
+        saved["credential_presence"],
+        json!({"github_read_token": true, "via_profile": false, "op_token": false})
+    );
+    assert_eq!(
+        daemon_secret_key(&hosted.cluster, "dev", crate::paseo::GIT_READ_TOKEN_KEY).as_deref(),
+        Some("github_pat_fixtureMatchedToken")
+    );
+    assert_eq!(
+        daemon_secret_key(&hosted.cluster, "dev", "BUZZ_PRIVATE_KEY"),
+        before_gateway_key
+    );
+    assert_eq!(
+        hosted.written.lock().unwrap().len(),
+        before_writes,
+        "set_credentials must never write the owner-signed worker profile"
+    );
+
+    // 2. Mismatched GitHub login fails closed and leaves Secret unchanged.
+    *verifier_answer.lock().unwrap() = Ok("someone-else".into());
+    let mismatched = hosted
+        .send(
+            &hosted.gateway,
+            Op::WorkAccounts,
+            json!({
+                "action": "set_credentials",
+                "credentials": {"github_read_token": "github_pat_fixtureWrongUser"}
+            }),
+        )
+        .await;
+    assert_eq!(mismatched["ok"], false, "{mismatched}");
+    assert_eq!(mismatched["code"], "github_login_mismatch", "{mismatched}");
+    assert_eq!(
+        daemon_secret_key(&hosted.cluster, "dev", crate::paseo::GIT_READ_TOKEN_KEY).as_deref(),
+        Some("github_pat_fixtureMatchedToken")
+    );
+
+    // 3. GitHub API failure fails closed and leaves Secret unchanged.
+    *verifier_answer.lock().unwrap() =
+        Err("could not reach GitHub to check the profile's token; retry");
+    let failed = hosted
+        .send(
+            &hosted.gateway,
+            Op::WorkAccounts,
+            json!({
+                "action": "set_credentials",
+                "credentials": {"github_read_token": "github_pat_fixtureApiDown"}
+            }),
+        )
+        .await;
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["code"], "github_login_mismatch", "{failed}");
+    assert_eq!(
+        daemon_secret_key(&hosted.cluster, "dev", crate::paseo::GIT_READ_TOKEN_KEY).as_deref(),
+        Some("github_pat_fixtureMatchedToken")
+    );
+
+    // 4. Setting via pair and clearing github_read_token succeeds without GitHub check.
+    let via = hosted
+        .send(
+            &hosted.gateway,
+            Op::WorkAccounts,
+            json!({
+                "action": "set_credentials",
+                "credentials": {
+                    "github_read_token": null,
+                    "via_profile": "[providers]\n[services]\n",
+                    "op_token": "ops_fixtureDaemonToken"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(via["ok"], true, "{via}");
+    assert_eq!(
+        via["credential_presence"],
+        json!({"github_read_token": false, "via_profile": true, "op_token": true})
+    );
+    assert_eq!(
+        daemon_secret_key(&hosted.cluster, "dev", crate::paseo::GIT_READ_TOKEN_KEY),
+        None
+    );
+    assert_eq!(
+        daemon_secret_key(&hosted.cluster, "dev", crate::paseo::OP_TOKEN_KEY).as_deref(),
+        Some("ops_fixtureDaemonToken")
+    );
+
+    // 5. Partial via pair fails closed.
+    let partial = hosted
+        .send(
+            &hosted.gateway,
+            Op::WorkAccounts,
+            json!({
+                "action": "set_credentials",
+                "credentials": {"via_profile": "[providers]\n"}
+            }),
+        )
+        .await;
+    assert_eq!(partial["ok"], false, "{partial}");
+    assert_eq!(partial["code"], "invalid_daemon_via_pair", "{partial}");
+
+    // 6. Clearing via pair removes both keys.
+    let cleared = hosted
+        .send(
+            &hosted.gateway,
+            Op::WorkAccounts,
+            json!({
+                "action": "set_credentials",
+                "credentials": {"via_profile": null, "op_token": null}
+            }),
+        )
+        .await;
+    assert_eq!(cleared["ok"], true, "{cleared}");
+    assert_eq!(
+        cleared["credential_presence"],
+        json!({"github_read_token": false, "via_profile": false, "op_token": false})
+    );
+    assert_eq!(
+        hosted.written.lock().unwrap().len(),
+        before_writes,
+        "set_credentials must never write the owner-signed worker profile"
+    );
 }
 
 /// Only a key that enrollment binds to exactly one owner acts, and only for

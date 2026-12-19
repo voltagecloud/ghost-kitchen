@@ -342,13 +342,31 @@ impl GitHub {
     }
 }
 
+/// Verifies which GitHub login owns a token. Injectable for unit tests;
+/// production uses [`GitHub`].
+pub trait GitHubVerifier: Send + Sync {
+    fn login<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, &'static str>> + Send + 'a>>;
+}
+
+impl GitHubVerifier for GitHub {
+    fn login<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, &'static str>> + Send + 'a>> {
+        Box::pin(async move { GitHub::login(self, token).await })
+    }
+}
+
 /// Longest one developer's work account delivery may take in a
 /// reconcile pass ([`Enrollment::reconcile_work_accounts`]).
 pub const WORK_ACCOUNT_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Enrollment steps 5 and 6.
 pub struct Enrollment {
-    github: GitHub,
+    github: Arc<dyn GitHubVerifier>,
     store: Arc<dyn ProfileStore>,
     broker: Option<Arc<Broker>>,
     paseo: Option<DaemonSecrets>,
@@ -359,12 +377,19 @@ pub struct Enrollment {
 impl Enrollment {
     pub fn new(github: GitHub, store: Arc<dyn ProfileStore>) -> Self {
         Self {
-            github,
+            github: Arc::new(github),
             store,
             broker: None,
             paseo: None,
             lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Replace the GitHub token verifier (for unit tests).
+    #[cfg(test)]
+    pub fn with_github_verifier(mut self, github: Arc<dyn GitHubVerifier>) -> Self {
+        self.github = github;
+        self
     }
 
     pub fn with_broker(mut self, broker: Arc<Broker>) -> Self {
@@ -877,9 +902,75 @@ impl Enrollment {
             reply["paseo_gateway_reserved"] = Value::Bool(gateway_reserved);
         }
         if let Some(pairing) = pairing {
+            if let Some(presence) = pairing.get("credential_presence").cloned() {
+                reply["daemon_credential_presence"] = presence;
+            }
             reply["paseo"] = pairing;
         }
         reply
+    }
+
+    /// Update ONLY the hosted Paseo daemon's `buzz-paseo` Secret keys
+    /// (`github_read_token`, `via_profile`, `op_token`) without touching the
+    /// owner-signed worker profile. When saving a `github_read_token`, checks
+    /// via GitHub API that the token belongs to the developer's enrolled
+    /// GitHub login, failing closed on mismatch or error.
+    pub async fn update_daemon_credentials(
+        &self,
+        developer: &Developer,
+        credentials: &paseo::DaemonCredentials,
+    ) -> Value {
+        let Some(secrets) = self.daemon(developer) else {
+            return refusal(
+                ErrorCode::PaseoStoreFailed,
+                "Paseo daemons are not configured",
+            );
+        };
+        if let Some(paseo::GitReadToken::Set(token)) = credentials.git.as_ref() {
+            let stored = match self.stored(developer).await {
+                Ok(Some((profile, _))) => profile,
+                Ok(None) => {
+                    return refusal(
+                        ErrorCode::GithubLoginMismatch,
+                        "no enrolled profile is on file; enroll on your personal host first",
+                    );
+                }
+                Err(refused) => return refused,
+            };
+            let Some(expected_login) = stored["github"]["login"]
+                .as_str()
+                .filter(|login| !login.is_empty())
+            else {
+                return refusal(
+                    ErrorCode::GithubLoginMismatch,
+                    "the enrolled profile has no GitHub login on file",
+                );
+            };
+            match self.github.login(token).await {
+                Ok(actual) if actual.eq_ignore_ascii_case(expected_login) => {}
+                Ok(_) => {
+                    return refusal(
+                        ErrorCode::GithubLoginMismatch,
+                        "the daemon GitHub read token belongs to a different login",
+                    );
+                }
+                Err(message) => {
+                    return refusal(ErrorCode::GithubLoginMismatch, message);
+                }
+            }
+        }
+        let _serialized = self.lock.lock().await;
+        match secrets.update_credentials(developer, credentials).await {
+            Ok(presence) => serde_json::json!({
+                "ok": true,
+                "credential_presence": presence,
+            }),
+            Err(paseo::Failed("daemon_not_enrolled")) => refusal(
+                ErrorCode::PaseoStoreFailed,
+                "no hosted Paseo daemon is enrolled yet; enroll on your personal host first",
+            ),
+            Err(failure) => paseo_write_refusal(failure),
+        }
     }
 }
 

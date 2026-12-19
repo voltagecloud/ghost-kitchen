@@ -44,10 +44,10 @@ export function WorkAccounts() {
   const nameError = name.trim() && !parsedName.success
     ? (parsedName.error.issues[0]?.message ?? "Use lowercase letters, digits or hyphens.")
     : null;
+  if (accounts?.local === false) return null;
   return <SettingsSection title="Work accounts">
     <SettingsCard>
       {accounts?.local && <SettingsRow label="Local workstation accounts" hint="Choose a named subscription in the provider picker when you start a new agent on this machine. Hosted daemon accounts live in Ghost Kitchen Setup." />}
-      {accounts?.local === false && <SettingsRow label="Hosted daemon — manage accounts in Ghost Kitchen Setup" hint="Connect named subscriptions on your workstation’s Paseo host. This hosted daemon still uses its existing Ghost Kitchen Setup enrollment." />}
       {accounts?.local && (accounts.routes.length
         ? accounts.routes.map(route => <SettingsRow key={route.id} label={route.label} hint={route.org ? `Organization ${route.org}` : undefined} />)
         : <SettingsRow label="No named work accounts on this host yet." hint="Add a Codex or Claude Code subscription below to separate work and personal usage." />)}

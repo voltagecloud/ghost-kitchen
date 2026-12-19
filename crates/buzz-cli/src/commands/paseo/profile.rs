@@ -359,12 +359,16 @@ pub(super) fn presence(response: &Value) -> Result<Value, CliError> {
             CliError::Other("the manager returned no supported profile summary".into())
         })?;
     let present = |section: &str, key: &str| stored[section][key].as_bool();
+    let daemon_presence = response["paseo"]
+        .get("credential_presence")
+        .or_else(|| response.get("daemon_credential_presence"));
+    let daemon_present = |key: &str| daemon_presence.and_then(|p| p[key].as_bool());
     Ok(json!({
         "stored": stored.is_object(),
         "codex_login_pending": response["codex_login_pending"] == true,
-        "paseo_github_read_token": response["paseo"]["credential_presence"]["github_read_token"].as_bool(),
-        "paseo_via_profile": response["paseo"]["credential_presence"]["via_profile"].as_bool(),
-        "paseo_op_token": response["paseo"]["credential_presence"]["op_token"].as_bool(),
+        "paseo_github_read_token": daemon_present("github_read_token"),
+        "paseo_via_profile": daemon_present("via_profile"),
+        "paseo_op_token": daemon_present("op_token"),
         // The manager's enrolled gateway is public. Its pairing values stay out.
         "gateway_pubkey": response["paseo"]["gateway_pubkey"]
             .as_str()

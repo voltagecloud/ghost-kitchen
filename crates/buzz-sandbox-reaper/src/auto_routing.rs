@@ -780,6 +780,9 @@ pub(crate) fn row(saved: &Registration, revision: Option<&str>, plan: &Plan) -> 
     };
     let mut row = json!({"agent": saved.agent, "name": crate::agent_config::name(saved),
         "revision": revision, "setting": setting});
+    if let Some(level) = &saved.level {
+        row["level"] = json!(level);
+    }
     match plan {
         Plan::Custom => {
             let accounts: Vec<&str> = saved

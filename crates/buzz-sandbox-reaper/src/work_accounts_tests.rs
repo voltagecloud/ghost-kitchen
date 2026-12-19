@@ -798,6 +798,31 @@ async fn renew_and_discard_are_gateway_allowed_and_discard_only_removes_never_re
             .unwrap();
     assert!(discard_req.gateway_may());
 
+    let pool_req: Request =
+        serde_json::from_value(json!({"action": "pool", "revision": &rev, "tiers": [[&id]]}))
+            .unwrap();
+    assert!(pool_req.gateway_may());
+
+    let policy_req: Request = serde_json::from_value(json!({
+        "action": "set_model_policy",
+        "revision": &rev,
+        "policy": crate::model_policy::ModelPolicy::defaults()
+    }))
+    .unwrap();
+    assert!(policy_req.gateway_may());
+
+    let creds_req: Request = serde_json::from_value(json!({
+        "action": "set_credentials",
+        "credentials": {"github_read_token": null}
+    }))
+    .unwrap();
+    assert!(creds_req.gateway_may());
+
+    let revoke_req: Request =
+        serde_json::from_value(json!({"action": "revoke", "revision": &rev, "account": &id}))
+            .unwrap();
+    assert!(!revoke_req.gateway_may());
+
     let after = call(
         &state,
         json!({"action": "discard", "revision": rev, "account": id}),

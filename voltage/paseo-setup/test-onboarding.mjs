@@ -644,7 +644,7 @@ process.stdout.write(fs.readFileSync(profile + "/status.json"));
     assert.deepEqual(found, { agents: [{ agent: "d1".repeat(32), name: "Desktop Scout" }], truncated: false });
     assert.ok(!(await rpc("status")).agents.some(({ pubkey }) => pubkey === found.agents[0].agent));
     const registered = async (method, values = {}) => client.invokePluginRpc("buzz-setup", "setup.registered-settings." + method, { targetRevision: (await rpc("status")).targetRevision, agent: found.agents[0].agent, ...values });
-    // Browser sign-in: the code reaches the CLI on stdin only, once, and Codex has no browser path.
+    // Browser/device sign-in across all 3 providers: codes reach the CLI on stdin only, once.
     const signinAccount = `wa_${"c".repeat(26)}`;
     const connect = async (method, values = {}) => client.invokePluginRpc("buzz-setup", "setup.provider." + method,
       { targetRevision: (await rpc("status")).targetRevision, account: signinAccount, provider: "claude", ...values });
@@ -653,9 +653,10 @@ process.stdout.write(fs.readFileSync(profile + "/status.json"));
     const pasted = "AbC123-xyz_9#state-42";
     assert.equal((await connect("connect-code", { attempt: "pod-uid-1", code: pasted })).state, "verifying");
     assert.equal((await connect("connect-cancel", { attempt: "pod-uid-1" })).state, "cancelled");
-    await assert.rejects(connect("connect", { provider: "codex" }), /not available from Ghost Kitchen yet/);
+    assert.deepEqual(await connect("connect", { provider: "codex" }), { account: signinAccount, attempt: "pod-uid-1", state: "starting", needs_code: false });
+    assert.deepEqual(await connect("connect", { provider: "gemini" }), { account: signinAccount, attempt: "pod-uid-1", state: "starting", needs_code: false });
     const accountCalls = (await state()).accountCalls;
-    assert.deepEqual(accountCalls.map(({ args }) => args), [["signin"], ["signin-status"], ["signin-code"], ["signin-cancel"]]);
+    assert.deepEqual(accountCalls.map(({ args }) => args), [["signin"], ["signin-status"], ["signin-code"], ["signin-cancel"], ["signin"], ["signin"]]);
     assert.deepEqual(JSON.parse(accountCalls[0].input), { account: signinAccount, flow: "browser" });
     assert.deepEqual(JSON.parse(accountCalls[2].input), { account: signinAccount, attempt: "pod-uid-1", code: pasted });
     assert.deepEqual(JSON.parse(accountCalls[3].input), { account: signinAccount, attempt: "pod-uid-1" });
@@ -1031,12 +1032,43 @@ const fs = require("node:fs");
 const args = process.argv.slice(2);
 const input = fs.readFileSync(0, "utf8");
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args, input, manager: process.env.BUZZ_MANAGER_PUBKEY, key: process.env.BUZZ_PRIVATE_KEY }) + "\\n");
-const action = args[args.indexOf("work-accounts") + 1];
+const action = args.includes("work-accounts") ? args[args.indexOf("work-accounts") + 1] : args[args.indexOf("paseo") + 1];
 const account = "wa_" + "c".repeat(26);
-if (action === "roster") console.log(JSON.stringify({ enabled: true, revision: "4", pool: { tiers: [] },
+if (action === "profile") {
+  if (fs.existsSync(${JSON.stringify(join(home, "bad-profile"))})) {
+    console.log("not-json");
+  } else {
+    console.log(JSON.stringify({
+      stored: true, gateway_pubkey: "1".repeat(64), github_login: "ada-l", git_name: "Ada", git_email: "ada@example.invalid",
+      github_token: true, git_signing_key: true, via_profile: true, op_token: true, codex_login: false, models: [],
+      paseo_github_read_token: false, paseo_via_profile: false, paseo_op_token: false,
+    }));
+  }
+}
+else if (action === "delegation") console.log(JSON.stringify({ active: true, permissions: ["channel-members"], expires_at: 1900000000 }));
+else if (action === "roster") console.log(JSON.stringify({ enabled: true, revision: "4", pool: { tiers: [] },
   accounts: [{ id: account, provider: "claude", alias: "a@example.invalid", org: null, status: "ready", exhausted_until: 1800000000 }],
   workers: [{ agent: "d1".repeat(32), name: "Scout", accounts: [account] }], workers_truncated: false, marks_unavailable: false }));
 else if (action === "signin-code") console.log(JSON.stringify({ account, attempt: "pod-uid-1", state: "verifying", needs_code: false }));
+else if (action === "renew") console.log(JSON.stringify({ account, attempt: "pod-uid-2", state: "starting", needs_code: false }));
+else if (action === "discard") console.log(JSON.stringify({ enabled: true, revision: "6", pool: { tiers: [] }, accounts: [] }));
+else if (action === "pool") console.log(JSON.stringify({ enabled: true, revision: "6", pool: { tiers: JSON.parse(input).tiers },
+  accounts: [{ id: account, provider: "claude", alias: "a@example.invalid", org: null, status: "ready" }] }));
+else if (action === "set-model-policy") console.log(JSON.stringify({ enabled: true, revision: "7", pool: { tiers: [] },
+  model_policy: JSON.parse(input).policy ?? undefined,
+  accounts: [{ id: account, provider: "claude", alias: "a@example.invalid", org: null, status: "ready" }] }));
+else if (action === "set-credentials") {
+  const body = JSON.parse(input);
+  if (body.github_read_token === "github_pat_wrongUser") {
+    console.error("Error: the Sandbox manager refused the request (github_login_mismatch): the daemon GitHub read token belongs to a different login");
+    process.exit(4);
+  }
+  console.log(JSON.stringify({ credential_presence: {
+    github_read_token: typeof body.github_read_token === "string",
+    via_profile: typeof body.via_profile === "string",
+    op_token: typeof body.op_token === "string",
+  } }));
+}
 else if (action === "list" || action === "connect") console.log(JSON.stringify({ enabled: true, revision: "4", pool: { tiers: [] },
   accounts: [{ id: account, provider: "claude", alias: "a@example.invalid", org: null, status: fs.existsSync(${JSON.stringify(join(home, "pending"))}) ? "pending" : "ready" }] }));
 else if (action === "revoke") { console.error("signer_mismatch"); process.exit(1); }
@@ -1048,6 +1080,7 @@ else if (action === "set-token") {
   console.log(JSON.stringify({ enabled: true, revision: "5", pool: { tiers: [] },
     accounts: [{ id: account, provider: "claude", alias: "a@example.invalid", org: null, status: "ready", ...(token ? { token: true } : {}) }] }));
 }
+else if (args.includes("set-level")) console.log(JSON.stringify({ agent: "d1".repeat(32), revision: "2", routes: [], pins: [], pins_truncated: false, level: JSON.parse(input).level ?? undefined }));
 else process.exit(2);
 `, { mode: 0o755 });
   const gatewayKey = "1".repeat(64);
@@ -1099,16 +1132,50 @@ else process.exit(2);
   await assert.rejects(client.invokePluginRpc("buzz-setup", "setup.work-accounts.assign", {
     targetRevision, agent: "d1".repeat(32), revision: "1", routes: [{ provider: "claude", account: listed.accounts[0].id }],
   }), /Refresh accounts/);
+  // Gateway-allowed pool, model policy, persona level, discard, renew, and daemon-only credentials.
+  const pooled = await client.invokePluginRpc("buzz-setup", "setup.work-accounts.pool",
+    { targetRevision, revision: "4", tiers: [[listed.accounts[0].id]] });
+  assert.deepEqual(pooled.pool.tiers, [[listed.accounts[0].id]]);
+  const policed = await client.invokePluginRpc("buzz-setup", "setup.work-accounts.set-model-policy", {
+    targetRevision, revision: "6", policy: {
+      version: 1, default_level: "standard",
+      levels: { standard: { claude: { model: "claude-sonnet-4-6", effort: "medium" } } },
+    },
+  });
+  assert.equal(policed.model_policy.default_level, "standard");
+  const leveled = await client.invokePluginRpc("buzz-setup", "setup.work-accounts.set-level",
+    { targetRevision, agent: "d1".repeat(32), revision: "1", level: "deep" });
+  assert.equal(leveled.level, "deep");
+  const renewed = await client.invokePluginRpc("buzz-setup", "setup.provider.renew",
+    { targetRevision, account: listed.accounts[0].id, provider: "claude" });
+  assert.equal(renewed.state, "starting");
+  const discarded = await client.invokePluginRpc("buzz-setup", "setup.work-accounts.discard",
+    { targetRevision, revision: "4", account: listed.accounts[0].id });
+  assert.deepEqual(discarded.accounts, []);
+  const credStatus = await client.invokePluginRpc("buzz-setup", "setup.credentials.status", { targetRevision });
+  assert.equal(credStatus.profile.github_login, "ada-l");
+  assert.equal(credStatus.delegation.active, true);
+  // Malformed/empty profile stdout degrades gracefully to profile: null without failing the RPC.
+  await writeFile(join(home, "bad-profile"), "");
+  const degradedStatus = await client.invokePluginRpc("buzz-setup", "setup.credentials.status", { targetRevision });
+  assert.equal(degradedStatus.profile, null);
+  assert.equal(degradedStatus.delegation.active, true);
+  const credSaved = await client.invokePluginRpc("buzz-setup", "setup.credentials.set",
+    { targetRevision, github_read_token: "github_pat_fixtureToken" });
+  assert.equal(credSaved.credential_presence.github_read_token, true);
+  await assert.rejects(client.invokePluginRpc("buzz-setup", "setup.credentials.set",
+    { targetRevision, github_read_token: "github_pat_wrongUser" }), /different GitHub account/);
   const recorded = (await readFile(calls, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  assert.deepEqual(recorded.map(({ args }) => args.slice(args.indexOf("work-accounts"))),
+  assert.deepEqual(recorded.slice(0, 10).map(({ args }) => args.slice(args.indexOf("work-accounts"))),
     [["work-accounts", "list"], ["work-accounts", "roster"], ["work-accounts", "connect"],
       ["work-accounts", "signin-code"], ["work-accounts", "revoke"], ["work-accounts", "set-token"],
       ["work-accounts", "set-token"], ["work-accounts", "set-token"], ["work-accounts", "set-token"], ["work-accounts", "list"]]);
   for (const call of recorded) {
-    assert.equal(call.manager, manager, "the manager key comes from the relay's NIP-11");
+    if (!call.args.includes("delegation")) assert.equal(call.manager, manager, "the manager key comes from the relay's NIP-11");
     assert.equal(call.key, gatewayKey, "the gateway key signs");
     assert.ok(!call.args.join(" ").includes(code), "the code reached argv");
     assert.ok(!call.args.join(" ").includes("sk-ant-"), "the token reached argv");
+    assert.ok(!call.args.join(" ").includes("github_pat_"), "the github read token reached argv");
   }
   assert.deepEqual(JSON.parse(recorded[5].input), { revision: "4", account: "wa_" + "c".repeat(26), token });
   assert.deepEqual(JSON.parse(recorded[6].input), { revision: "4", account: "wa_" + "c".repeat(26), token: null });

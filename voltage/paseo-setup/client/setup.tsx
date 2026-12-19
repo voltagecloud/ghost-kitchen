@@ -5,7 +5,8 @@ import { BundleLocation, ConnectionForm, SetupProgress } from "./first-run";
 import { BundleUpdates } from "./bundle-updates";
 import { WorkspaceRequestInbox } from "./workspace-requests";
 import { RegisteredSettingsEditor } from "./registered-settings";
-import { HostedAgentAccounts, HostedWorkAccounts } from "./hosted-accounts";
+import { HostedAgentAccounts, HostedWorkAccounts, type AccountLiveMark } from "./hosted-accounts";
+import { HostedCredentials } from "./hosted-credentials";
 import { AutomaticRouting } from "./automatic-routing";
 import { AgentSettingsEditor } from "./agent-settings";
 import { Agents } from "./agents";
@@ -34,7 +35,6 @@ import {
 import {
   cancelLogin,
   checkAccess,
-  copyProfiles,
   createBuzzIdentity,
   gatewayPermissionLabel,
   gatewayPermissions,
@@ -158,6 +158,8 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
   const active = useRef(true);
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   const [accountSnapshot, setAccountSnapshot] = useState<{ targetRevision: string; store: HostedAccounts }>();
+  const [liveMarks, setLiveMarks] = useState<Record<string, AccountLiveMark>>({});
+  useEffect(() => { setLiveMarks({}); }, [current.targetRevision]);
   const [orderVersions, setOrderVersions] = useState<Record<string, number>>({});
   const refreshOrder = (agent: string) => setOrderVersions(previous => ({ ...previous, [agent]: (previous[agent] ?? 0) + 1 }));
   const [routingRevision, setRoutingRevision] = useState(0);
@@ -175,7 +177,6 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
   const [modelOptions, setModelOptions] = useState(false);
   const [sandboxConfig, setSandboxConfig] = useState(false);
   const [permissionOptions, setPermissionOptions] = useState(false);
-  const readProfiles = useRpc(copyProfiles);
   const check = useRpc(checkAccess);
   const saveIdentity = useRpc(createBuzzIdentity);
   const startJob = useRpc(start);
@@ -287,37 +288,19 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
   if (current.hosted)
     return (
       <>
-      <SettingsSection title="Hosted Paseo">
-        <SettingsCard>
-          <SettingsRow label="Choose Workspaces → Open, then pick an agent to start a chat."
-            hint={visibility} />
-          <SettingsRow label="Manage on this hosted daemon: add and sign in AI accounts, set Paseo assistant tokens, edit automatic or per-agent routing, and manage channel members."
-            hint="For another account, choose Add account under Accounts. Keep sign-in codes and links out of chat." />
-          <SettingsRow label="Manage on your personal host: enable Codex worker access, revoke accounts, rotate GitHub/1Password/API credentials, pair devices, and deploy starter teams."
-            hint="Your owner signing key stays on your personal host." />
-        </SettingsCard>
-      </SettingsSection>
-      {/* Acts for the owner with this daemon's gateway key, as its grant allows. */}
       {current.job && <Text accessibilityRole={current.job.phase === "error" ? "alert" : undefined}
         accessibilityLiveRegion="polite" style={textStyle}>{current.job.message}</Text>}
-      <HostedWorkAccounts theme={theme} hosted onAccountsChanged={refreshAssignments} key={`accounts-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={working}>
+      {current.cleanupWarning && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={textStyle}>{cliCleanupWarning}</Text>}
+      <HostedCredentials key={`creds-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={working} theme={theme} />
+      <HostedWorkAccounts theme={theme} hosted liveMarks={liveMarks} onAccountsChanged={refreshAssignments} key={`accounts-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={working}>
         {(store, update) => <>
           <AutomaticRouting refreshRevision={routingRevision} snapshot={store} onRead={update} onModeChanged={refreshOrder} targetRevision={current.targetRevision} disabled={working} />
-          <HostedAgentAccounts snapshot={store} orderVersions={orderVersions} onAssigned={refreshAssignments} targetRevision={current.targetRevision} disabled={working} />
+          <HostedAgentAccounts refreshRevision={routingRevision} snapshot={store} orderVersions={orderVersions} onAssigned={refreshAssignments} onMarks={setLiveMarks} targetRevision={current.targetRevision} disabled={working} />
         </>}
       </HostedWorkAccounts>
-      <SettingsSection title="Register your Paseo profiles as Ghost Kitchen agents">
+      <SettingsSection title="Workspaces">
         <SettingsCard>
-          <SettingsRow label="Use the roles you saved in Agent Profiles" hint="Copy the names, models, instructions and When to use notes from this daemon’s personal Claude and Codex profiles. On import, the notes become the agents’ public Ghost Kitchen descriptions." />
-          <SettingsAction label="Copy personal profiles for import on your enrolled personal host" actionLabel="Copy profiles for Ghost Kitchen" disabled={working} onPress={() => void perform(async () => {
-            const result = await readProfiles({});
-            if (!active.current) return;
-            if ("message" in result) { setFeedback({ message: result.message }); return; }
-            await copyText(result.snapshot);
-            setFeedback({ message: `Copied ${result.count} profiles. On your personal host, open Ghost Kitchen Setup → Manage channels and agents → Remote agents → Import a custom team snapshot, paste, and choose Import custom team.` });
-          }, "Could not copy your profiles. Reopen Ghost Kitchen Setup on your hosted daemon and try again.")} />
-          {announce}
-      {current.cleanupWarning && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={textStyle}>{cliCleanupWarning}</Text>}
+          <SettingsRow label="Open a workspace and choose an agent to start a chat." hint={visibility} />
         </SettingsCard>
       </SettingsSection>
       <ChannelMembers hosted targetRevision={current.targetRevision} disabled={working} job={current.job} />

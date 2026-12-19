@@ -4,9 +4,9 @@
 //! plugin. Gemini sign-ins go only through the encrypted owner operation.
 use super::*;
 use buzz_session_control::work_accounts::{
-    authorize_url, is_account_id, is_alias, is_attempt, is_provider, is_signin_code,
-    is_subscription_token, routes_valid, Account, Entry, ListPolicy, Pool, Route, MAX_ACCOUNTS,
-    PROVIDERS,
+    authorize_url_for, is_account_id, is_alias, is_attempt, is_model, is_provider, is_signin_code,
+    is_signin_code_for, is_subscription_token, is_user_code, routes_valid, Account, Entry,
+    ListPolicy, Pool, Route, MAX_ACCOUNTS, PROVIDERS,
 };
 
 /// Longest Kubernetes resource version accepted as a revision.
@@ -58,13 +58,25 @@ async fn execute(
         // every worker with the accounts its list names. A manager that
         // predates it refuses the request; nothing falls back.
         ("roster", None) => roster(&call(json!({"action": "list", "relay": relay})).await?),
-        ("connect" | "rename" | "revoke" | "enable-codex", None) => {
+        ("connect" | "rename" | "revoke" | "discard" | "enable-codex", None) => {
             let payload = account_request(action, &input()?)?;
             accounts(&call(payload).await?)
         }
         ("pool", None) => {
             let payload = pool_request(&input()?)?;
             accounts(&call(payload).await?)
+        }
+        ("set-model-policy", None) => {
+            let payload = model_policy_request(&input()?)?;
+            accounts(&call(payload).await?)
+        }
+        ("set-level", Some(agent)) => {
+            let payload = level_request(&input()?, agent, &relay)?;
+            worker(&call(payload).await?, agent)
+        }
+        ("set-credentials", None) => {
+            let payload = credentials_request(&input()?)?;
+            credentials_presence(&call(payload).await?)
         }
         ("set-token", None) => {
             let payload = token_request(&input()?)?;
@@ -78,7 +90,7 @@ async fn execute(
             let payload = assign_request(&input()?, agent, &relay)?;
             worker(&call(payload).await?, agent)
         }
-        ("signin" | "signin-status" | "signin-code" | "signin-cancel", None) => {
+        ("signin" | "renew" | "signin-status" | "signin-code" | "signin-cancel", None) => {
             let payload = signin_request(action, &input()?)?;
             signin(&call(payload).await?, action)
         }
@@ -99,7 +111,7 @@ async fn execute(
             Ok(json!({"worker": row}))
         }
         _ => Err(CliError::Usage(
-            "work-accounts list, roster, connect, rename, revoke, pool, set-token, enable-codex, routing, set-default and signin take no --agent; show, assign and set-mode require one"
+            "work-accounts list, roster, connect, rename, revoke, discard, pool, set-token, enable-codex, set-model-policy, set-credentials, routing, set-default, renew and signin take no --agent; show, assign, set-mode and set-level require one"
                 .into(),
         )),
     }
@@ -197,6 +209,193 @@ fn pool_request(input: &str) -> Result<Value, CliError> {
         return Err(invalid_input());
     }
     Ok(json!({"action": "pool", "revision": request.revision, "tiers": pool.tiers}))
+}
+
+fn is_level_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn is_effort(effort: &str) -> bool {
+    !effort.is_empty()
+        && effort.trim() == effort
+        && effort.len() <= 64
+        && effort
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CliProviderTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+}
+
+impl CliProviderTarget {
+    fn valid(&self) -> bool {
+        self.model.as_deref().is_none_or(is_model) && self.effort.as_deref().is_none_or(is_effort)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CliLevelSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude: Option<CliProviderTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex: Option<CliProviderTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gemini: Option<CliProviderTarget>,
+}
+
+impl CliLevelSpec {
+    fn valid(&self) -> bool {
+        self.claude.as_ref().is_none_or(CliProviderTarget::valid)
+            && self.codex.as_ref().is_none_or(CliProviderTarget::valid)
+            && self.gemini.as_ref().is_none_or(CliProviderTarget::valid)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CliModelPolicy {
+    version: u32,
+    default_level: String,
+    levels: std::collections::BTreeMap<String, CliLevelSpec>,
+}
+
+impl CliModelPolicy {
+    fn valid(&self) -> bool {
+        self.version == 1
+            && is_level_name(&self.default_level)
+            && !self.levels.is_empty()
+            && self.levels.len() <= 8
+            && self.levels.contains_key(&self.default_level)
+            && self
+                .levels
+                .iter()
+                .all(|(name, spec)| is_level_name(name) && spec.valid())
+    }
+}
+
+/// The manager's `set_model_policy` payload for `{revision, policy}`.
+fn model_policy_request(input: &str) -> Result<Value, CliError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SetModelPolicy {
+        revision: String,
+        #[serde(default)]
+        policy: Option<CliModelPolicy>,
+    }
+    let request: SetModelPolicy = serde_json::from_str(input).map_err(|_| invalid_input())?;
+    if !revision_valid(&request.revision, true)
+        || !request.policy.as_ref().is_none_or(CliModelPolicy::valid)
+    {
+        return Err(invalid_input());
+    }
+    Ok(json!({
+        "action": "set_model_policy",
+        "revision": request.revision,
+        "policy": request.policy,
+    }))
+}
+
+/// The manager's `set_level` payload for `{revision, level}` on one persona.
+fn level_request(input: &str, agent: PublicKey, relay: &str) -> Result<Value, CliError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SetLevel {
+        revision: String,
+        #[serde(default)]
+        level: Option<String>,
+    }
+    let request: SetLevel = serde_json::from_str(input).map_err(|_| invalid_input())?;
+    if !revision_valid(&request.revision, false)
+        || !request.level.as_deref().is_none_or(is_level_name)
+    {
+        return Err(invalid_input());
+    }
+    Ok(json!({
+        "action": "set_level",
+        "agent": agent,
+        "relay": relay,
+        "revision": request.revision,
+        "level": request.level,
+    }))
+}
+
+/// The manager's daemon-only `set_credentials` payload for
+/// `{github_read_token?, via_profile?, op_token?}`. Credentials arrive only on
+/// stdin and are never printed.
+fn credentials_request(input: &str) -> Result<Value, CliError> {
+    let value: Value = serde_json::from_str(input).map_err(|_| invalid_input())?;
+    let object = value
+        .as_object()
+        .filter(|object| {
+            !object.is_empty()
+                && object.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "github_read_token" | "via_profile" | "op_token"
+                    )
+                })
+        })
+        .ok_or_else(invalid_input)?;
+    if let Some(token) = object.get("github_read_token") {
+        let ok = token.is_null()
+            || token.as_str().is_some_and(|t| {
+                t.starts_with("github_pat_")
+                    && (12..=4096).contains(&t.len())
+                    && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
+        if !ok {
+            return Err(invalid_input());
+        }
+    }
+    match (object.get("via_profile"), object.get("op_token")) {
+        (None, None) | (Some(Value::Null), Some(Value::Null)) => {}
+        (Some(Value::String(profile)), Some(Value::String(token)))
+            if !profile.trim().is_empty()
+                && profile.len() <= 64 * 1024
+                && !profile.contains('\0')
+                && toml::from_str::<toml::Value>(profile).is_ok()
+                && !token.is_empty()
+                && token.len() <= 8192
+                && token.bytes().all(|b| b.is_ascii_graphic()) => {}
+        _ => return Err(invalid_input()),
+    }
+    Ok(json!({"action": "set_credentials", "credentials": value}))
+}
+
+/// Project only presence booleans from a `set_credentials` reply.
+fn credentials_presence(response: &Value) -> Result<Value, CliError> {
+    let presence = response
+        .get("credential_presence")
+        .and_then(Value::as_object)
+        .ok_or_else(unavailable)?;
+    let flag = |key: &str| {
+        presence
+            .get(key)
+            .and_then(Value::as_bool)
+            .ok_or_else(unavailable)
+    };
+    Ok(json!({
+        "credential_presence": {
+            "github_read_token": flag("github_read_token")?,
+            "via_profile": flag("via_profile")?,
+            "op_token": flag("op_token")?,
+        }
+    }))
 }
 
 /// The manager's assign payload for the owner's `{revision, routes,
@@ -302,6 +501,8 @@ fn routing_row(row: &Value) -> Result<Value, CliError> {
         reason: Option<String>,
         #[serde(default)]
         review: bool,
+        #[serde(default)]
+        level: Option<String>,
     }
     let row: Row = serde_json::from_value(row.clone()).map_err(|_| unavailable())?;
     let valid = !row.name.is_empty()
@@ -316,7 +517,8 @@ fn routing_row(row: &Value) -> Result<Value, CliError> {
         && row.provider.as_deref().is_none_or(is_provider)
         && row.accounts.len() <= MAX_ACCOUNTS
         && row.accounts.iter().all(|id| is_account_id(id))
-        && row.reason.as_deref().is_none_or(is_code);
+        && row.reason.as_deref().is_none_or(is_code)
+        && row.level.as_deref().is_none_or(is_level_name);
     if !valid {
         return Err(unavailable());
     }
@@ -327,6 +529,9 @@ fn routing_row(row: &Value) -> Result<Value, CliError> {
     }
     if let Some(reason) = row.reason {
         output["reason"] = reason.into();
+    }
+    if let Some(level) = row.level {
+        output["level"] = level.into();
     }
     Ok(output)
 }
@@ -375,13 +580,16 @@ fn signin_request(action: &str, input: &str) -> Result<Value, CliError> {
     };
     let code_valid = match &request.code {
         None => action != "signin-code",
-        Some(code) => action == "signin-code" && is_signin_code(code),
+        Some(code) => {
+            action == "signin-code" && (is_signin_code(code) || is_signin_code_for("gemini", code))
+        }
     };
     if !is_account_id(&request.account) || !flow_valid || !code_valid || !attempt_valid {
         return Err(invalid_input());
     }
     let mut payload = json!({"action": match action {
         "signin" => "signin",
+        "renew" => "renew",
         "signin-status" => "signin_status",
         "signin-code" => "signin_code",
         _ => "signin_cancel",
@@ -427,7 +635,7 @@ fn signin(response: &Value, action: &str) -> Result<Value, CliError> {
         // A cancel that finds the runner finished, or finished by another
         // read, reports the result instead.
         ("signin-cancel", false) => &["cancelled", "ready", "needs_signin"],
-        ("signin", true) => &["starting"],
+        ("signin" | "renew", true) => &["starting"],
         ("signin-status" | "signin-code" | "signin-cancel", true) => BROWSER_STATES,
         _ => &[],
     };
@@ -447,9 +655,22 @@ fn signin(response: &Value, action: &str) -> Result<Value, CliError> {
         if state.starts_with("waiting_for_") {
             let url = response["url"]
                 .as_str()
-                .and_then(authorize_url)
+                .and_then(|url| {
+                    PROVIDERS
+                        .iter()
+                        .find_map(|provider| authorize_url_for(provider, url))
+                })
                 .ok_or_else(unavailable)?;
             output["url"] = url.into();
+        }
+        if state == "waiting_for_browser" {
+            if let Some(code) = response.get("user_code") {
+                let code = code
+                    .as_str()
+                    .filter(|code| is_user_code(code))
+                    .ok_or_else(unavailable)?;
+                output["user_code"] = code.into();
+            }
         }
     } else if action == "signin" {
         let token = response["token"]
@@ -496,8 +717,27 @@ fn accounts(response: &Value) -> Result<Value, CliError> {
         .as_str()
         .filter(|r| revision_valid(r, true))
         .ok_or_else(unavailable)?;
+    let mut plain_accounts = response["accounts"].clone();
+    let mut resets = Vec::new();
+    let mut needs_signin = Vec::new();
+    for account in plain_accounts.as_array_mut().into_iter().flatten() {
+        let reset = account
+            .as_object_mut()
+            .and_then(|account| account.remove("exhausted_until"));
+        resets.push(match reset {
+            None => None,
+            Some(reset) => Some(reset.as_u64().ok_or_else(unavailable)?),
+        });
+        let flag = account
+            .as_object_mut()
+            .and_then(|account| account.remove("needs_signin"));
+        needs_signin.push(match flag {
+            None => None,
+            Some(flag) => Some(flag.as_bool().ok_or_else(unavailable)?),
+        });
+    }
     let accounts: Vec<Account> =
-        serde_json::from_value(response["accounts"].clone()).map_err(|_| unavailable())?;
+        serde_json::from_value(plain_accounts).map_err(|_| unavailable())?;
     let valid = accounts.len() <= MAX_ACCOUNTS
         && accounts
             .iter()
@@ -515,7 +755,31 @@ fn accounts(response: &Value) -> Result<Value, CliError> {
     if !valid || !pool.valid() || !pooled {
         return Err(unavailable());
     }
-    Ok(json!({"enabled": enabled, "revision": revision, "accounts": accounts, "pool": pool}))
+    let mut output =
+        json!({"enabled": enabled, "revision": revision, "accounts": accounts, "pool": pool});
+    for ((account, reset), flag) in output["accounts"]
+        .as_array_mut()
+        .ok_or_else(unavailable)?
+        .iter_mut()
+        .zip(resets)
+        .zip(needs_signin)
+    {
+        if let Some(reset) = reset {
+            account["exhausted_until"] = reset.into();
+        }
+        if let Some(true) = flag {
+            account["needs_signin"] = true.into();
+        }
+    }
+    if let Some(policy) = response.get("model_policy").filter(|v| !v.is_null()) {
+        let policy: CliModelPolicy =
+            serde_json::from_value(policy.clone()).map_err(|_| unavailable())?;
+        if !policy.valid() {
+            return Err(unavailable());
+        }
+        output["model_policy"] = json!(policy);
+    }
+    Ok(output)
 }
 
 /// Most workers one roster read carries, matching the manager.
@@ -533,28 +797,7 @@ fn roster(response: &Value) -> Result<Value, CliError> {
         name: String,
         accounts: Vec<String>,
     }
-    let mut plain = response.clone();
-    let mut resets = Vec::new();
-    for account in plain["accounts"].as_array_mut().into_iter().flatten() {
-        let reset = account
-            .as_object_mut()
-            .and_then(|account| account.remove("exhausted_until"));
-        resets.push(match reset {
-            None => None,
-            Some(reset) => Some(reset.as_u64().ok_or_else(unavailable)?),
-        });
-    }
-    let mut output = accounts(&plain)?;
-    for (account, reset) in output["accounts"]
-        .as_array_mut()
-        .ok_or_else(unavailable)?
-        .iter_mut()
-        .zip(resets)
-    {
-        if let Some(reset) = reset {
-            account["exhausted_until"] = reset.into();
-        }
-    }
+    let mut output = accounts(response)?;
     // A manager with routing off has no workers to report.
     let workers: Vec<Worker> = match &response["workers"] {
         Value::Null if output["enabled"] == false => Vec::new(),
@@ -636,6 +879,13 @@ fn worker(response: &Value, agent: PublicKey) -> Result<Value, CliError> {
             return Err(unavailable());
         }
         output["compatible_providers"] = providers.clone();
+    }
+    if let Some(level) = response.get("level").filter(|v| !v.is_null()) {
+        let level = level
+            .as_str()
+            .filter(|l| is_level_name(l))
+            .ok_or_else(unavailable)?;
+        output["level"] = level.into();
     }
     Ok(output)
 }

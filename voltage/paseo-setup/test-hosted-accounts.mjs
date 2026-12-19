@@ -79,7 +79,7 @@ test("the hosted list stays hidden while the manager has routing off", async () 
   await view.unmount();
 });
 
-test("connect sends only provider, name and revision, and revoke names the immutable ID", async () => {
+test("connect sends only provider, name and revision, starts inline sign-in, and revoke names the immutable ID", async () => {
   const fixture = rpc();
   const view = await mount(HostedWorkAccounts, { targetRevision: "t", disabled: false });
   await fixture.answer("list", store([]));
@@ -89,9 +89,9 @@ test("connect sends only provider, name and revision, and revoke names the immut
   await act(() => view.action("Add account").props.onPress());
   assert.deepEqual(fixture.last("connect").input, { targetRevision: "t", revision: "4", provider: "codex", alias: "Voltage A" });
   await fixture.answer("connect", store([account("a", { alias: "Voltage A" })], { revision: "5" }));
-  assert.ok(view.field("Codex · Voltage A"));
-  // Codex has no browser sign-in while it is paused.
-  assert.equal(fixture.calls.some((call) => call.name.startsWith("setup.provider.")), false);
+  assert.deepEqual(fixture.last("setup.provider.connect").input, { targetRevision: "t", account: id("a"), provider: "codex" });
+  await fixture.answer("setup.provider.connect", { account: id("a"), attempt: "pod-uid-1", state: "starting", needs_code: false });
+  assert.match(view.text(), /Codex · Voltage A \(Signing in\)/);
   await act(() => view.action("Revoke Voltage A").props.onPress());
   assert.equal(fixture.last("revoke"), undefined, "revoke requires confirmation");
   await act(() => view.action("Confirm revoke Voltage A").props.onPress());
@@ -120,7 +120,7 @@ test("the worker editor orders entries, saves with the revision, and shows diffe
   await act(() => view.field("Add to this list").props.onValueChange(id("b")));
   await act(() => view.actions("Move up")[1].props.onPress());
   await act(() => view.field("Add to this list").props.onValueChange(id("d")));
-  assert.match(view.text(), /1\. Claude Code · Voltage B \(ready\)[\s\S]*2\. Codex · Voltage A/);
+  assert.match(view.text(), /1\. Claude Code · Voltage B \(Ready\)[\s\S]*2\. Codex · Voltage A/);
   await act(() => view.field("Model for entry 1").props.onChangeText(" claude-opus-5-5 "));
   await act(() => view.action("Save account list").props.onPress());
   assert.deepEqual(fixture.last("assign").input, { targetRevision: "t", agent: AGENT, revision: "9",
@@ -163,74 +163,114 @@ test("a list with pool selectors is shown read-only and never rewritten", async 
   await view.unmount();
 });
 
-test("a hosted Claude account signs in through its runner, never through Ghost Kitchen Setup", async () => {
-  const fixture = rpc();
-  const claude = account("c", { provider: "claude" });
-  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
-  await fixture.answer("list", store([claude, account("a")]));
-  assert.match(view.text(), /Claude Code · Voltage C \(needs sign-in\)/);
-  // Codex accounts get no sign-in runner.
-  assert.equal(view.action("Sign in Voltage A"), undefined);
-  await act(() => view.action("Use a terminal instead").props.onPress());
-  await act(() => view.action("Sign in Voltage C").props.onPress());
-  assert.deepEqual(fixture.last("signin").input, { targetRevision: "r", account: id("c") });
-  const token = "f".repeat(64);
-  await fixture.answer("signin", { account: id("c"), state: "starting", token, port: 7681 });
-  assert.equal(view.action("Sign in Voltage C").props.disabled, true);
-  await act(() => view.action("Check sign-in for Voltage C").props.onPress());
-  await fixture.answer("signin-status", { account: id("c"), state: "waiting", address: "10.0.0.7", port: 7681 });
-  assert.match(view.text(), /buzz-claude-signin connect 10\.0\.0\.7/);
-  assert.match(view.text(), new RegExp(token));
-  await act(() => view.action("Check sign-in for Voltage C").props.onPress());
-  await fixture.answer("signin-status", { account: id("c"), state: "ready", subscription_type: "max" });
-  assert.equal(fixture.last("list").input.targetRevision, "r");
-  await fixture.answer("list", store([{ ...claude, status: "ready" }, account("a")]));
-  assert.match(view.text(), /Voltage C is signed in \(max\)/);
-  assert.doesNotMatch(view.text(), new RegExp(token), "the token stays on screen after sign-in");
-  assert.ok(view.action("Reconnect Voltage C"));
-  // Nothing in any request carries a Claude credential or OAuth code.
-  for (const call of fixture.calls) assert.deepEqual(Object.keys(call.input).sort(), call.name === "list" ? ["targetRevision"] : ["account", "targetRevision"]);
-  await view.unmount();
+test("ChatGPT (codex) signs in inline via device link and copyable user_code with zero paste and auto-polls to ready", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const copied = [];
+  globalThis.__copied = async (text) => { copied.push(text); };
+  opened.length = 0;
+  try {
+    const fixture = rpc();
+    const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false, hosted: true });
+    await fixture.answer("list", store([]));
+    await act(() => view.field("Provider").props.onValueChange("codex"));
+    await act(() => view.action("Add account").props.onPress());
+    const added = account("a", { provider: "codex", alias: "Codex" });
+    await fixture.answer("connect", store([added], { revision: "5" }));
+    assert.deepEqual(fixture.last("setup.provider.connect").input, { targetRevision: "r", account: id("a"), provider: "codex" });
+    await fixture.answer("setup.provider.connect", { account: id("a"), attempt: "pod-codex-1", state: "starting", needs_code: false });
+    await tick();
+    await fixture.answer("setup.provider.connect-status", {
+      account: id("a"), attempt: "pod-codex-1", state: "waiting_for_browser",
+      url: "https://auth.openai.com/codex/device", user_code: "ABCD-12345", needs_code: false,
+    });
+    assert.match(view.text(), /Device code: ABCD-12345/);
+    assert.equal(view.field("Paste code"), undefined, "Codex device auth needs zero paste");
+    await act(() => view.action("Copy code").props.onPress());
+    assert.deepEqual(copied, ["ABCD-12345"]);
+    await act(() => view.action("Open Codex sign-in").props.onPress());
+    assert.deepEqual(opened, ["https://auth.openai.com/codex/device"]);
+    await tick();
+    await fixture.answer("setup.provider.connect-status", {
+      account: id("a"), attempt: "pod-codex-1", state: "ready", needs_code: false, subscription_type: "plus",
+    });
+    await fixture.answer("list", store([{ ...added, alias: "ada@example.com", status: "ready" }], { revision: "6" }));
+    assert.match(view.text(), /Codex · ada@example\.com \(Ready\)/);
+    assert.ok(view.action("Reconnect ada@example.com"));
+    assert.equal(view.action("Use ada@example.com in Paseo"), undefined);
+    assert.equal(view.action("Use ada@example.com for workers"), undefined);
+    await view.unmount();
+  } finally { mock.timers.reset(); }
 });
 
-test("a Claude sign-in can be cancelled, and refusals are shown", async () => {
-  const fixture = rpc();
-  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
-  await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
-  await act(() => view.action("Manage Voltage C").props.onPress());
-  await act(() => view.action("Use a terminal instead").props.onPress());
-  await act(() => view.action("Reconnect Voltage C").props.onPress());
-  await fixture.refuse("signin", "This Claude account's runner is in use. Sign in again when its thread ends.");
-  assert.match(view.text(), /runner is in use/);
-  await act(() => view.action("Reconnect Voltage C").props.onPress());
-  await fixture.answer("signin", { account: id("c"), state: "starting", token: "e".repeat(64), port: 7681 });
-  await act(() => view.action("Cancel sign-in for Voltage C").props.onPress());
-  await fixture.answer("signin-cancel", { account: id("c"), state: "cancelled" });
-  assert.match(view.text(), /sign-in for Voltage C is closed/);
-  assert.equal(view.action("Cancel sign-in for Voltage C"), undefined);
-  await view.unmount();
+test("Gemini signs in inline via Google authorize link and 1 code field (no terminal enroll dead-end)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  opened.length = 0;
+  try {
+    const fixture = rpc();
+    const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
+    await fixture.answer("list", store([]));
+    await act(() => view.field("Provider").props.onValueChange("gemini"));
+    await act(() => view.action("Add account").props.onPress());
+    const added = account("g", { provider: "gemini", alias: "Gemini" });
+    await fixture.answer("connect", store([added], { revision: "5" }));
+    assert.deepEqual(fixture.last("setup.provider.connect").input, { targetRevision: "r", account: id("g"), provider: "gemini" });
+    await fixture.answer("setup.provider.connect", { account: id("g"), attempt: "pod-gem-1", state: "starting", needs_code: false });
+    assert.equal(view.action("Copy enroll command"), undefined, "old terminal enroll command must be gone");
+    await tick();
+    const googleUrl = "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&scope=email";
+    await fixture.answer("setup.provider.connect-status", {
+      account: id("g"), attempt: "pod-gem-1", state: "waiting_for_code", url: googleUrl, needs_code: true,
+    });
+    await act(() => view.action("Open Gemini sign-in").props.onPress());
+    assert.deepEqual(opened, [googleUrl]);
+    const code = "4/0AexampleGoogleCode_123";
+    await act(() => view.field("Paste code").props.onChangeText(code));
+    await act(() => view.action("Submit code").props.onPress());
+    assert.deepEqual(fixture.last("setup.provider.connect-code").input, {
+      targetRevision: "r", account: id("g"), provider: "gemini", attempt: "pod-gem-1", code,
+    });
+    await fixture.answer("setup.provider.connect-code", { account: id("g"), attempt: "pod-gem-1", state: "verifying", needs_code: false });
+    await tick();
+    await fixture.answer("setup.provider.connect-status", { account: id("g"), attempt: "pod-gem-1", state: "ready", needs_code: false });
+    await fixture.answer("list", store([{ ...added, alias: "ada@voltage.cloud", status: "ready" }], { revision: "6" }));
+    assert.match(view.text(), /Gemini · ada@voltage\.cloud \(Ready\)/);
+    assert.ok(view.action("Reconnect ada@voltage.cloud"));
+    await view.unmount();
+  } finally { opened.length = 0; mock.timers.reset(); }
 });
 
-test("a sign-in the card stopped tracking can still be checked or cancelled", async () => {
+test("Claude shows token_expires_at and Renew (also for legacy volume accounts), live statuses, Rename, and Discard", async () => {
   const fixture = rpc();
-  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
-  // As after a reload: the account needs sign-in and the card has no local sign-in state.
-  await fixture.answer("list", store([account("c", { provider: "claude" })]));
-  await act(() => view.action("Use a terminal instead").props.onPress());
-  assert.ok(view.action("Check sign-in for Voltage C"), "Check is missing for an account that is not ready");
-  assert.ok(view.action("Cancel sign-in for Voltage C"), "Cancel is missing for an account that is not ready");
-  await act(() => view.action("Check sign-in for Voltage C").props.onPress());
-  await fixture.answer("signin-status", { account: id("c"), state: "ready" });
-  await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
-  assert.match(view.text(), /Voltage C is signed in/);
-  // A ready account hides them until a Reconnect finds an open sign-in.
-  assert.equal(view.action("Check sign-in for Voltage C"), undefined);
-  await act(() => view.action("Reconnect Voltage C").props.onPress());
-  await fixture.refuse("signin", "A sign-in for this account is already open. Check it or cancel it first.");
-  assert.match(view.text(), /already open\. Check it, or cancel it/);
-  await act(() => view.action("Cancel sign-in for Voltage C").props.onPress());
-  await fixture.answer("signin-cancel", { account: id("c"), state: "cancelled" });
-  assert.equal(view.action("Cancel sign-in for Voltage C"), undefined);
+  const futureReset = Math.floor(Date.now() / 1000) + 3600;
+  const expiry = Date.UTC(2027, 5, 15) / 1000;
+  const claudeExpiring = account("a", { provider: "claude", alias: "Claude Main", status: "ready", token: true, token_expires_at: expiry });
+  const claudeLegacy = account("b", { provider: "claude", alias: "Claude Legacy", status: "ready" });
+  const codexExhausted = account("c", { provider: "codex", alias: "Codex Busy", status: "ready", exhausted_until: futureReset });
+  const geminiNeedsSignin = account("d", { provider: "gemini", alias: "Gemini Stale", status: "ready", needs_signin: true });
+  const pendingStale = account("e", { provider: "claude", alias: "Unused Draft", status: "pending" });
+  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false, hosted: true });
+  await fixture.answer("list", store([claudeExpiring, claudeLegacy, codexExhausted, geminiNeedsSignin, pendingStale]));
+  const text = view.text();
+  assert.match(text, /Claude Code · Claude Main \(Ready\) · Sign-in ends 2027-06-15/);
+  assert.match(text, /Codex · Codex Busy \(Exhausted until /);
+  assert.match(text, /Gemini · Gemini Stale \(Needs sign-in\)/);
+  assert.match(text, /Claude Code · Unused Draft \(Needs sign-in\)/);
+  await act(() => view.action("Manage Claude Main").props.onPress());
+  assert.ok(view.action("Renew Claude Main"));
+  await act(() => view.action("Manage Claude Legacy").props.onPress());
+  assert.ok(view.action("Renew Claude Legacy"));
+  await act(() => view.field("Rename Claude Main").props.onChangeText("Work Primary"));
+  await act(() => view.action("Save name for Claude Main").props.onPress());
+  assert.deepEqual(fixture.last("rename").input, { targetRevision: "r", revision: "4", account: id("a"), alias: "Work Primary" });
+  await fixture.answer("rename", store([{ ...claudeExpiring, alias: "Work Primary" }, claudeLegacy, codexExhausted, geminiNeedsSignin, pendingStale], { revision: "5" }));
+  assert.match(view.text(), /Renamed to Work Primary/);
+  assert.ok(view.action("Discard Unused Draft"));
+  assert.equal(view.action("Discard Work Primary"), undefined, "ready accounts cannot be discarded");
+  await act(() => view.action("Discard Unused Draft").props.onPress());
+  assert.deepEqual(fixture.last("discard").input, { targetRevision: "r", revision: "5", account: id("e") });
+  await fixture.answer("discard", store([{ ...claudeExpiring, alias: "Work Primary" }, claudeLegacy, codexExhausted, geminiNeedsSignin], { revision: "6" }));
+  assert.match(view.text(), /Unused Draft was discarded/);
+  assert.doesNotMatch(view.text(), /Use .* in Paseo|Use .* for workers|claude setup-token|workspace access token/);
   await view.unmount();
 });
 
@@ -321,8 +361,8 @@ test("Add account signs a new Claude account in through the browser and a pasted
     await tick();
     await fixture.answer("setup.provider.connect-status", { account: id("c"), attempt: "pod-uid-1", state: "ready", needs_code: false, subscription_type: "max" });
     await fixture.answer("list", store([account("a", { status: "ready" }), { ...added, alias: "dev@example.com", status: "ready" }], { revision: "6" }));
-    assert.match(view.text(), /Claude Code · dev@example\.com \(ready\)/);
-    assert.ok(view.action("Reconnect dev@example.com"));
+    assert.match(view.text(), /Claude Code · dev@example\.com \(Ready\)/);
+    assert.ok(view.action("Renew dev@example.com"));
     assert.doesNotMatch(view.text(), new RegExp(code.replace(/[#-]/g, "\\$&")), "the code never reaches the screen");
     // No more polling once ready.
     const polls = fixture.calls.length;
@@ -418,8 +458,8 @@ test("a cancel that finds the login already saved shows the result instead of cl
     const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
     await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
     await act(() => view.action("Manage Voltage C").props.onPress());
-    await act(() => view.action("Reconnect Voltage C").props.onPress());
-    await fixture.answer("setup.provider.connect", { account: id("c"), attempt: "pod-uid-1", state: "verifying", needs_code: false });
+    await act(() => view.action("Renew Voltage C").props.onPress());
+    await fixture.answer("setup.provider.renew", { account: id("c"), attempt: "pod-uid-1", state: "verifying", needs_code: false });
     await act(() => view.action("Cancel sign-in").props.onPress());
     await fixture.answer("setup.provider.connect-cancel", { account: id("c"), attempt: "pod-uid-1", state: "ready", needs_code: false, subscription_type: "max" });
     assert.equal(fixture.last("list").input.targetRevision, "r", "the accounts are read again");
@@ -437,8 +477,8 @@ test("a cancel queued behind a poll that saved the login shows the saved account
     const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
     await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
     await act(() => view.action("Manage Voltage C").props.onPress());
-    await act(() => view.action("Reconnect Voltage C").props.onPress());
-    await fixture.answer("setup.provider.connect", { account: id("c"), attempt: "pod-uid-1", state: "verifying", needs_code: false });
+    await act(() => view.action("Renew Voltage C").props.onPress());
+    await fixture.answer("setup.provider.renew", { account: id("c"), attempt: "pod-uid-1", state: "verifying", needs_code: false });
     await tick();
     const poll = fixture.last("setup.provider.connect-status");
     await act(() => view.action("Cancel sign-in").props.onPress());
@@ -448,7 +488,7 @@ test("a cancel queued behind a poll that saved the login shows the saved account
     // The manager finds the attempt gone and reports the stored account.
     await fixture.answer("setup.provider.connect-cancel", { account: id("c"), state: "ready" });
     await fixture.answer("list", store([account("c", { provider: "claude", status: "ready", alias: "new@example.invalid" })]));
-    assert.match(view.text(), /Claude Code · new@example\.invalid \(ready\)/);
+    assert.match(view.text(), /Claude Code · new@example\.invalid \(Ready\)/);
     assert.match(view.text(), /has ended/);
     assert.doesNotMatch(view.text(), /is closed|not cancelled/);
     await view.unmount();
@@ -476,9 +516,9 @@ test("a cancelled reconnect keeps the previous login, and an ended attempt's err
     const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
     await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
     await act(() => view.action("Manage Voltage C").props.onPress());
-    // Reconnect, then the poll finishes the attempt as failed while Cancel waits.
-    await act(() => view.action("Reconnect Voltage C").props.onPress());
-    await fixture.answer("setup.provider.connect", { account: id("c"), attempt: "pod-uid-1", state: "verifying", needs_code: false });
+    // Renew, then the poll finishes the attempt as failed while Cancel waits.
+    await act(() => view.action("Renew Voltage C").props.onPress());
+    await fixture.answer("setup.provider.renew", { account: id("c"), attempt: "pod-uid-1", state: "verifying", needs_code: false });
     await tick();
     const poll = fixture.last("setup.provider.connect-status");
     await act(() => view.action("Cancel sign-in").props.onPress());
@@ -489,10 +529,10 @@ test("a cancelled reconnect keeps the previous login, and an ended attempt's err
     await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
     assert.match(view.text(), /has ended/);
     assert.doesNotMatch(view.text(), /is ready \(|is closed/, "a new login was implied");
-    assert.ok(view.action("Reconnect Voltage C"));
+    assert.ok(view.action("Renew Voltage C"));
     // A cancel that itself finished an attempt with an error shows it.
-    await act(() => view.action("Reconnect Voltage C").props.onPress());
-    await fixture.answer("setup.provider.connect", { account: id("c"), attempt: "pod-uid-2", state: "verifying", needs_code: false });
+    await act(() => view.action("Renew Voltage C").props.onPress());
+    await fixture.answer("setup.provider.renew", { account: id("c"), attempt: "pod-uid-2", state: "verifying", needs_code: false });
     await act(() => view.action("Cancel sign-in").props.onPress());
     await fixture.answer("setup.provider.connect-cancel", { account: id("c"), attempt: "pod-uid-2", state: "failed", needs_code: false });
     await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
@@ -706,135 +746,6 @@ test("a token is checked against its provider before any request", () => {
   assert.equal(input.safeParse({ ...base, revision: "", token: null }).success, false, "a revision is required");
 });
 
-test("an account is used in Paseo with a pasted token and removed again", async () => {
-  const fixture = rpc();
-  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
-  await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" }), account("g", { provider: "gemini", status: "ready" }),
-    account("x", { provider: "claude", status: "revoked" })]));
-  await act(() => view.action("Manage Voltage C").props.onPress());
-  await act(() => view.action("Manage Voltage G").props.onPress());
-  assert.equal(view.field("Paseo for Voltage C: on"), undefined);
-  assert.match(view.text(), /claude setup-token/);
-  // Gemini and revoked accounts have no token.
-  assert.equal(view.rendered.root.findAll((node) => node.type === "TextInput" && node.props.secureTextEntry).length, 1);
-  const field = () => view.input("Claude subscription token from claude setup-token for Voltage C");
-  assert.equal(field().props.secureTextEntry, true);
-  assert.equal(view.action("Remove Voltage C from Paseo"), undefined, "Remove before a token is set");
-  // One owner per label: the visible label is hidden from screen readers.
-  const labels = view.rendered.root.findAll((node) => node.type === "Text" && node.props.children === "Claude subscription token from claude setup-token");
-  assert.equal(labels.length, 1);
-  assert.equal(labels[0].props["aria-hidden"], true);
-  assert.equal(view.action("Use Voltage C in Paseo").props.disabled, true);
-  await act(() => field().props.onChangeText(CODEX_TOKEN));
-  assert.match(view.rendered.root.findByProps({ accessibilityRole: "alert" }).props.children, /sk-ant-oat01-/);
-  assert.equal(view.action("Use Voltage C in Paseo").props.disabled, true);
-  await act(() => field().props.onChangeText(` ${CLAUDE_TOKEN} `));
-  await act(() => view.action("Use Voltage C in Paseo").props.onPress());
-  assert.deepEqual(fixture.last("set-token").input, { targetRevision: "r", revision: "4", account: id("c"), token: CLAUDE_TOKEN });
-  assert.equal(field().props.value, "", "the field is cleared before the reply");
-  assert.equal(field().props.editable, false, "the field stays locked while the request runs");
-  await fixture.answer("set-token", store([account("c", { provider: "claude", status: "ready", token: true })], { revision: "5" }));
-  assert.match(view.text(), /Paseo for Voltage C: on/);
-  assert.match(view.text(), /choose Personal assistant \(Claude · Voltage C\)/);
-  assert.doesNotMatch(view.text(), /Fixture_Token/, "the token reached the screen");
-  await act(() => view.action("Remove Voltage C from Paseo").props.onPress());
-  assert.deepEqual(fixture.last("set-token").input, { targetRevision: "r", revision: "5", account: id("c"), token: null });
-  await fixture.answer("set-token", store([account("c", { provider: "claude", status: "ready" })], { revision: "6" }));
-  assert.equal(view.field("Paseo for Voltage C: on"), undefined);
-  assert.match(view.text(), /stays valid until you revoke it at claude\.ai/);
-  await view.unmount();
-});
-
-test("Enter in the token field sends it like the button, on the hosted daemon too", async () => {
-  const fixture = rpc();
-  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false, hosted: true });
-  await fixture.answer("list", store([account("a", { status: "ready" })]));
-  await act(() => view.action("Manage Voltage A").props.onPress());
-  const field = () => view.input("ChatGPT workspace access token for Voltage A");
-  assert.match(view.text(), /ChatGPT workspace access token/);
-  // Enter with an invalid token sends nothing.
-  await act(() => field().props.onChangeText("at-"));
-  await act(() => field().props.onSubmitEditing());
-  assert.equal(fixture.last("set-token"), undefined);
-  await act(() => field().props.onChangeText(CODEX_TOKEN));
-  await act(() => field().props.onSubmitEditing());
-  assert.deepEqual(fixture.last("set-token").input, { targetRevision: "r", revision: "4", account: id("a"), token: CODEX_TOKEN });
-  assert.equal(field().props.value, "");
-  // A second Enter while the request runs sends nothing more.
-  await act(() => field().props.onSubmitEditing());
-  assert.equal(fixture.calls.filter((call) => call.name === "set-token").length, 1);
-  await fixture.answer("set-token", store([account("a", { status: "ready", token: true })], { revision: "5" }));
-  assert.match(view.text(), /Personal assistant \(ChatGPT · Voltage A\)/);
-  assert.match(view.text(), /about a minute/);
-  // The account can go on hold while a replacement is in flight.
-  await act(() => field().props.onChangeText(CODEX_TOKEN));
-  await act(() => field().props.onSubmitEditing());
-  await fixture.answer("set-token", store([account("a", { status: "on_hold", token: true })], { revision: "6" }));
-  assert.match(view.text(), /Paused while this account is on hold/);
-  assert.doesNotMatch(view.text(), /about a minute/);
-  await view.unmount();
-});
-
-test("a token the daemon did not receive keeps a Retry of the same request", async () => {
-  const fixture = rpc();
-  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
-  await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })]));
-  await act(() => view.action("Manage Voltage C").props.onPress());
-  await act(() => view.input("Claude subscription token from claude setup-token for Voltage C").props.onChangeText(CLAUDE_TOKEN));
-  await act(() => view.action("Use Voltage C in Paseo").props.onPress());
-  const sent = fixture.last("set-token").input;
-  await fixture.refuse("set-token", `Request failed: ${DELIVERY} requestType=plugin.rpc.invoke.request code=handler_error`);
-  assert.match(view.text(), /token is saved, but your hosted Paseo daemon was not updated/);
-  // The card reads the accounts again: the token is stored at a new revision.
-  await fixture.answer("list", store([account("c", { provider: "claude", status: "ready", token: true })], { revision: "5" }));
-  assert.equal(view.input("Claude subscription token from claude setup-token for Voltage C").props.value, "", "the field kept the token");
-  const retry = () => view.action("Retry Paseo update for Voltage C");
-  await act(() => retry().props.onPress());
-  assert.deepEqual(fixture.last("set-token").input, sent, "Retry changed the request");
-  // A retry that fails again for another reason keeps Retry.
-  await fixture.refuse("set-token", "Work accounts were not confirmed. Refresh them before retrying.");
-  assert.ok(retry());
-  assert.doesNotMatch(view.text(), /paste it again/);
-  await act(() => retry().props.onPress());
-  assert.deepEqual(fixture.last("set-token").input, sent);
-  await fixture.answer("set-token", store([account("c", { provider: "claude", status: "ready", token: true })], { revision: "5" }));
-  assert.equal(retry(), undefined);
-  assert.match(view.text(), /Allow about a minute for Voltage C to appear/);
-  // A removal the daemon did not receive says the daemon can still use the token.
-  await act(() => view.action("Remove Voltage C from Paseo").props.onPress());
-  await fixture.refuse("set-token", `Request failed: ${DELIVERY} requestType=plugin.rpc.invoke.request code=handler_error`);
-  assert.match(view.text(), /removed, but your hosted Paseo daemon was not updated and can still use it/);
-  await fixture.answer("list", store([account("c", { provider: "claude", status: "ready" })], { revision: "6" }));
-  assert.equal(view.action("Remove Voltage C from Paseo"), undefined);
-  await act(() => retry().props.onPress());
-  assert.deepEqual(fixture.last("set-token").input, { targetRevision: "r", revision: "5", account: id("c"), token: null });
-  await fixture.answer("set-token", store([account("c", { provider: "claude", status: "ready" })], { revision: "6" }));
-  assert.equal(retry(), undefined);
-  await view.unmount();
-});
-
-test("an older manager and a conflict are explained, and the token is not kept", async () => {
-  const fixture = rpc();
-  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
-  await fixture.answer("list", store([account("a", { status: "ready" })]));
-  await act(() => view.action("Manage Voltage A").props.onPress());
-  const field = () => view.input("ChatGPT workspace access token for Voltage A");
-  await act(() => field().props.onChangeText(CODEX_TOKEN));
-  await act(() => view.action("Use Voltage A in Paseo").props.onPress());
-  await fixture.refuse("set-token", contract.tokenRefusals.unsupported);
-  assert.match(view.text(), /cannot use accounts in Paseo yet/);
-  assert.match(view.text(), /paste it again/);
-  assert.equal(field().props.value, "");
-  assert.equal(view.action("Retry Paseo update for Voltage A"), undefined, "Retry for a refused request");
-  await act(() => field().props.onChangeText(CODEX_TOKEN));
-  await act(() => view.action("Use Voltage A in Paseo").props.onPress());
-  await fixture.refuse("set-token", "Work accounts changed. Refresh them before trying again.");
-  assert.match(view.text(), /Work accounts changed/);
-  assert.equal(view.action("Retry Paseo update for Voltage A"), undefined);
-  assert.equal(view.action("Refresh accounts").props.disabled, false);
-  await view.unmount();
-});
-
 test("account load can recover and a second Claude subscription keeps its own sign-in", async () => {
   const fixture = rpc();
   const view = await mount(HostedWorkAccounts, { targetRevision: "t", disabled: false });
@@ -844,7 +755,7 @@ test("account load can recover and a second Claude subscription keeps its own si
   const first = account("a", { provider: "claude", status: "ready" });
   await fixture.answer("list", store([first]));
   assert.doesNotMatch(view.text(), /Register an agent/);
-  assert.match(view.text(), /Ready for workers · Voltage A/);
+  assert.match(view.text(), /Ready · Voltage A/);
   await act(() => view.action("Add account").props.onPress());
   const second = account("b", { provider: "claude" });
   await fixture.answer("connect", store([first, second], { revision: "5" }));
@@ -852,13 +763,13 @@ test("account load can recover and a second Claude subscription keeps its own si
   await fixture.refuse("setup.provider.connect", "Unavailable");
   assert.ok(view.action("Sign in Voltage B"));
   await act(() => view.action("Manage Voltage A").props.onPress());
-  assert.ok(view.action("Reconnect Voltage A"));
+  assert.ok(view.action("Renew Voltage A"));
   assert.equal(view.actions("Add account").length, 1);
   assert.match(view.text(), /Select Sign in to retry/);
   await act(() => view.action("Refresh accounts").props.onPress());
   const subscriptions = [first, { ...second, status: "ready" }];
   await fixture.answer("list", store(subscriptions, { revision: "6" }));
-  assert.match(view.text(), /Ready for workers · Voltage A, Voltage B/);
+  assert.match(view.text(), /Ready · Voltage A, Voltage B/);
   await view.unmount();
 
   const routes = await mount(HostedAgentAccounts, { targetRevision: "t", disabled: false });
@@ -902,11 +813,11 @@ test("an open order keeps its draft and follows account readiness and choices", 
   const view = await mount(WorkerAccountList, { ...props, snapshot: store([a]) });
   await fixture.answer("show", worker([{ provider: "claude", account: a.id }]));
   await act(() => view.field("Model for entry 1").props.onChangeText("custom-model"));
-  assert.match(view.text(), /Saved order · Claude Code · Voltage A \(ready\)/);
+  assert.match(view.text(), /Saved order · Claude Code · Voltage A \(Ready\)/);
   await act(() => view.rendered.update(React.createElement(WorkerAccountList, {
     ...props, snapshot: store([{ ...a, status: "revoked" }, b]),
   })));
-  assert.match(view.text(), /Saved order · Claude Code · Voltage A \(revoked\)/);
+  assert.match(view.text(), /Saved order · Claude Code · Voltage A \(Revoked\)/);
   assert.equal(view.field("Add to this list").props.options[1].value, b.id);
   for (const accounts of [[b], ...["pending", "on_hold", "revoked"].map(status => [{ ...a, status }, b])]) {
     await act(() => view.rendered.update(React.createElement(WorkerAccountList, { ...props, snapshot: store(accounts) })));
@@ -966,122 +877,8 @@ test("a disabled roster between account reads can recover on the same connection
   await view.unmount();
 });
 
-test("the hosted Codex form has one inset, wrapping token prompt beside the save button", async () => {
+test("ready accounts collapse behind Manage while pending accounts stay open, and revoke requires confirmation", async () => {
   const fixture = rpc();
-  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false, hosted: true });
-  await fixture.answer("list", store([account("a", { alias: "Codex" })]));
-  await act(() => view.field("Provider").props.onValueChange("codex"));
-  assert.equal(view.action("Add account").props.disabled, true);
-  assert.match(view.action("Add account").props.label, /different name/);
-  assert.match(view.text(), /ChatGPT workspace access token/);
-  assert.equal(view.text().match(/token/gi).length, 1);
-  assert.doesNotMatch(view.text(), /already in use|Paseo for Codex: off|Codex · Codex/);
-  const field = view.input("ChatGPT workspace access token for Codex");
-  const save = view.action("Use Codex in Paseo");
-  assert.equal(save.parent, field.parent);
-  assert.equal(field.parent.props.style.flexWrap, "wrap");
-  const group = field.parent.parent.props.style;
-  assert.ok(group.paddingHorizontal > 0 && group.paddingBottom > 0 && group.gap > 0);
-  assert.equal(Object.assign({}, ...field.props.style).minWidth, 0);
-  assert.equal(field.props.secureTextEntry, true);
-  assert.equal(save.props.accessibilityState.disabled, true);
-  await act(() => field.props.onChangeText(CODEX_TOKEN));
-  assert.equal(save.props.accessibilityState.disabled, false);
-  await act(() => save.props.onPress());
-  assert.deepEqual(fixture.last("set-token").input, { targetRevision: "r", revision: "4", account: id("a"), token: CODEX_TOKEN });
-  assert.equal(field.props.value, "");
-  await fixture.answer("set-token", store([account("a", { alias: "Codex", token: true })], { revision: "5" }));
-  assert.ok(view.action("Replace token for Codex"));
-  assert.equal(view.text().match(/choose Personal assistant/g).length, 1);
-  await view.unmount();
-});
-
-test("two Codex subscriptions use independent Paseo tokens without changing worker readiness", async () => {
-  const fixture = rpc();
-  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
-  const claude = account("c", { provider: "claude", status: "ready" });
-  const first = account("a", { token: true }), second = account("b");
-  await fixture.answer("list", store([claude, first]));
-  await act(() => view.field("Provider").props.onValueChange("codex"));
-  assert.doesNotMatch(view.action("Add account").props.label, /token/);
-  assert.doesNotMatch(view.text(), /sign-in not enrolled|not available yet/);
-  await act(() => view.field("Account name").props.onChangeText("Voltage A"));
-  assert.equal(view.action("Add account").props.disabled, true);
-  assert.match(view.field("Account name").props.error, /already in use/);
-  await act(() => view.action("Add account").props.onPress());
-  assert.equal(fixture.last("connect"), undefined);
-  await act(() => view.field("Account name").props.onChangeText("Voltage B"));
-  await act(() => view.action("Add account").props.onPress());
-  await fixture.answer("connect", store([claude, first, second], { revision: "5" }));
-  assert.equal(fixture.last("setup.provider.connect"), undefined);
-  await act(() => view.input("ChatGPT workspace access token for Voltage B").props.onChangeText(CODEX_TOKEN));
-  await act(() => view.input("ChatGPT workspace access token for Voltage B").props.onSubmitEditing());
-  assert.deepEqual(fixture.last("set-token").input, { targetRevision: "r", revision: "5", account: second.id, token: CODEX_TOKEN });
-  await fixture.answer("set-token", store([claude, first, { ...second, token: true }], { revision: "6" }));
-  assert.ok(view.action("Remove Voltage A from Paseo"));
-  assert.ok(view.action("Remove Voltage B from Paseo"));
-  assert.ok(view.field("Ready for workers · Voltage C"));
-  assert.ok(view.field("Codex · Voltage B (Paseo assistant only)"));
-  assert.ok(view.text().indexOf("Codex · Voltage B") < view.text().indexOf("Claude Code · Voltage C"));
-  assert.doesNotMatch(view.text(), /Enroll its sign-in|sign-in not enrolled|not available yet/);
-  assert.ok(!view.text().includes(CODEX_TOKEN));
-  await view.unmount();
-});
-
-test("existing same-name Codex rows can be distinguished and renamed without adding or revoking", async () => {
-  const fixture = rpc();
-  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
-  const a = account("a", { alias: "Codex" }), b = account("b", { alias: "Codex" });
-  await fixture.answer("list", store([a, b]));
-  await act(() => view.field("Provider").props.onValueChange("codex"));
-  assert.equal(view.action("Add account").props.disabled, true, "an empty alias would create a third Codex");
-  assert.ok(view.action("Revoke Codex · aaaaaaaa"));
-  assert.ok(view.action("Revoke Codex · bbbbbbbb"));
-  await act(() => view.field("New name for Codex · bbbbbbbb").props.onChangeText("Second"));
-  await act(() => view.action("Rename Codex · bbbbbbbb").props.onPress());
-  assert.deepEqual(fixture.last("rename").input, { targetRevision: "r", revision: "4", account: b.id, alias: "Second" });
-  await fixture.answer("rename", store([a, { ...b, alias: "Second" }], { revision: "5" }));
-  assert.ok(view.input("ChatGPT workspace access token for Codex"));
-  assert.ok(view.input("ChatGPT workspace access token for Second"));
-  assert.deepEqual(fixture.calls.map(c => c.name), ["list", "rename"]);
-  await view.unmount();
-});
-
-test("the owner can enable only a saved Codex token for workers without sending it again", async () => {
-  const fixture = rpc();
-  const a = account("a", { token: true }), b = account("b", { token: true });
-  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false });
-  await fixture.answer("list", store([a, b, account("c")]));
-  assert.equal(view.action("Use Voltage C for workers"), undefined);
-  const button = () => view.action("Use Voltage B for workers");
-  await act(() => view.input("ChatGPT workspace access token for Voltage B").props.onChangeText(CODEX_TOKEN));
-  assert.equal(button(), undefined, "a draft must not authorize the old token");
-  await act(() => view.input("ChatGPT workspace access token for Voltage B").props.onChangeText(""));
-  await act(() => button().props.onPress());
-  assert.deepEqual(fixture.last("enable-codex").input, { targetRevision: "r", revision: "4", account: b.id });
-  await fixture.refuse("enable-codex", "Work accounts changed. Refresh them before trying again.");
-  assert.match(view.text(), /Work accounts changed/);
-  await act(() => button().props.onPress());
-  await fixture.answer("enable-codex", store([a, { ...b, status: "ready" }], { revision: "5" }));
-  assert.ok(view.field("Ready for workers · Voltage B"));
-  // Enabling an existing pending Codex account keeps its card open so the confirmation notice stays visible.
-  assert.match(view.text(), /Voltage B is ready for Codex workers/);
-  assert.ok(view.action("Hide Voltage B"));
-  assert.ok(view.action("Use Voltage A for workers"));
-  assert.equal(button(), undefined);
-  assert.equal(fixture.last("set-token"), undefined);
-  await view.unmount();
-  const hosted = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false, hosted: true });
-  await fixture.answer("list", store([a]));
-  assert.equal(hosted.action("Use Voltage A for workers"), undefined);
-  assert.match(hosted.text(), /Enable Voltage A for workers.*personal host/);
-  await hosted.unmount();
-});
-
-test("ready accounts collapse behind Manage while pending accounts stay open, revoke requires confirmation, and Gemini enroll command copies", async () => {
-  const fixture = rpc();
-  const copied = [];
-  globalThis.__copied = async (text) => { copied.push(text); };
   let changed = 0;
   const readyClaude = account("a", { provider: "claude", status: "ready", token: true });
   const pendingGemini = account("g", { provider: "gemini", status: "pending" });
@@ -1089,15 +886,12 @@ test("ready accounts collapse behind Manage while pending accounts stay open, re
     targetRevision: "r", disabled: false, onAccountsChanged: () => { changed++; },
   });
   await fixture.answer("list", store([readyClaude, pendingGemini]));
-  // Healthy ready account starts collapsed with Paseo indicator; pending Gemini stays open.
   assert.ok(view.action("Manage Voltage A"));
-  assert.match(view.text(), /Claude Code · Voltage A \(ready\) · Paseo on/);
-  assert.equal(view.action("Reconnect Voltage A"), undefined);
+  assert.match(view.text(), /Claude Code · Voltage A \(Ready\)/);
+  assert.equal(view.action("Renew Voltage A"), undefined);
   assert.equal(view.action("Revoke Voltage A"), undefined);
-  assert.ok(view.action("Copy enroll command"));
-  await act(() => view.action("Copy enroll command").props.onPress());
-  assert.deepEqual(copied, ["buzz paseo work-accounts enroll-gemini"]);
-  // Expanding reveals Revoke, which requires explicit confirmation before any RPC.
+  assert.ok(view.action("Sign in Voltage G"));
+  assert.equal(view.action("Copy enroll command"), undefined);
   await act(() => view.action("Manage Voltage A").props.onPress());
   assert.ok(view.action("Hide Voltage A"));
   await act(() => view.action("Revoke Voltage A").props.onPress());
@@ -1106,24 +900,265 @@ test("ready accounts collapse behind Manage while pending accounts stay open, re
   await act(() => view.action("Cancel revoke").props.onPress());
   assert.equal(fixture.last("revoke"), undefined);
   assert.equal(view.action("Confirm revoke Voltage A"), undefined);
-  // Refresh accounts clears an armed revoke confirmation.
   await act(() => view.action("Revoke Voltage A").props.onPress());
   assert.ok(view.action("Confirm revoke Voltage A"));
   await act(() => view.action("Refresh accounts").props.onPress());
   await fixture.answer("list", store([readyClaude, pendingGemini]));
   assert.equal(view.action("Confirm revoke Voltage A"), undefined);
-  // Hide collapses a card even if confirmRevoke was holding it open after a status transition.
   await act(() => view.action("Revoke Voltage G").props.onPress());
   assert.ok(view.action("Confirm revoke Voltage G"));
   await act(() => view.action("Refresh accounts").props.onPress());
   await fixture.answer("list", store([readyClaude, { ...pendingGemini, status: "ready" }]));
   assert.equal(view.action("Confirm revoke Voltage G"), undefined);
   assert.ok(view.action("Manage Voltage G"));
-  // Confirming revoke sends the RPC and notifies routing.
   await act(() => view.action("Revoke Voltage A").props.onPress());
   await act(() => view.action("Confirm revoke Voltage A").props.onPress());
   assert.deepEqual(fixture.last("revoke").input, { targetRevision: "r", revision: "4", account: readyClaude.id });
   await fixture.answer("revoke", store([{ ...readyClaude, status: "revoked" }, pendingGemini], { revision: "5" }));
   assert.equal(changed, 1);
   await view.unmount();
+});
+
+test("Routing & personas exposes pool order, model/effort defaults, persona levels, and pinning", async () => {
+  const fixture = rpc();
+  const view = await mount(AutomaticRouting, { targetRevision: "t", disabled: false });
+  const initialStore = store([
+    account("a", { provider: "claude", alias: "Claude A", status: "ready" }),
+    account("b", { provider: "codex", alias: "Codex B", status: "ready" }),
+  ]);
+  await fixture.answer("list", initialStore);
+  await fixture.answer("routing", preview([row({ level: "standard" })]));
+
+  // 1. Pool order (gateway-allowed `pool`).
+  await act(() => view.action("Edit pool order").props.onPress());
+  await act(() => view.field("Add account to pool order").props.onValueChange(id("a")));
+  await act(() => view.field("Add account to pool order").props.onValueChange(id("b")));
+  await act(() => view.action("Save pool order").props.onPress());
+  assert.deepEqual(fixture.last("pool").input, { targetRevision: "t", revision: "4", tiers: [[id("a")], [id("b")]] });
+  const pooledStore = { ...initialStore, revision: "5", pool: { tiers: [[id("a")], [id("b")]] } };
+  await fixture.answer("pool", pooledStore);
+  assert.match(view.text(), /Pool order saved/);
+
+  // 2. Model & effort defaults (`set-model-policy`).
+  await act(() => view.action("Edit model defaults").props.onPress());
+  await act(() => view.field("Deep · Claude Code model").props.onChangeText("claude-opus-4-7"));
+  await act(() => view.field("Deep · Claude Code effort").props.onValueChange("xhigh"));
+  await act(() => view.action("Save model defaults").props.onPress());
+  const policyCall = fixture.last("set-model-policy");
+  assert.equal(policyCall.input.revision, "5");
+  assert.equal(policyCall.input.policy.levels.deep.claude.model, "claude-opus-4-7");
+  assert.equal(policyCall.input.policy.levels.deep.claude.effort, "xhigh");
+  await fixture.answer("set-model-policy", { ...pooledStore, revision: "6", model_policy: policyCall.input.policy });
+  assert.match(view.text(), /Model defaults saved/);
+
+  // 3. Persona level (`set-level`) and pinning to provider.
+  await act(() => view.action("Edit routing").props.onPress());
+  await act(() => view.field("Level for Scout").props.onValueChange("deep"));
+  await act(() => view.action("Save level for Scout").props.onPress());
+  assert.deepEqual(fixture.last("set-level").input, { targetRevision: "t", agent: AGENT, revision: "9", level: "deep" });
+  await fixture.answer("set-level", { ...worker([]), level: "deep" });
+  await fixture.answer("list", { ...pooledStore, revision: "6", model_policy: policyCall.input.policy });
+  await fixture.answer("routing", preview([row({ level: "deep", revision: "10" })]));
+  assert.match(view.text(), /Scout: Deep level saved/);
+
+  await act(() => view.field("Pin Scout to an account or provider").props.onValueChange("provider:codex"));
+  await act(() => view.action("Pin Scout").props.onPress());
+  assert.deepEqual(fixture.last("assign").input, {
+    targetRevision: "t", agent: AGENT, revision: "10", routes: [{ select: { provider: "codex" } }],
+  });
+  await fixture.answer("assign", worker([{ select: { provider: "codex" } }]));
+  await fixture.answer("list", { ...pooledStore, revision: "6", model_policy: policyCall.input.policy });
+  await fixture.answer("routing", preview([row({ setting: "custom", uses: "custom", accounts: [], level: "deep", revision: "11" })]));
+  assert.match(view.text(), /Scout pinned/);
+  await view.unmount();
+});
+
+const credsOutput = join(root, "creds.cjs");
+await build({
+  entryPoints: [fileURLToPath(new URL("./client/hosted-credentials.tsx", import.meta.url))],
+  outfile: credsOutput, bundle: true, platform: "node", format: "cjs", jsx: "automatic",
+  nodePaths: [join(prefix, "node_modules")], logLevel: "error",
+  plugins: [{ name: "host", setup(builder) {
+    builder.onResolve({ filter: /^react(?:\/jsx-runtime)?$/ }, (args) => ({ path: load.resolve(args.path), external: true }));
+    builder.onResolve({ filter: /^(react-native|@getpaseo\/plugin\/client(?:\/ui)?)$/ }, (args) => ({ path: args.path, namespace: "host" }));
+    builder.onLoad({ filter: /.*/, namespace: "host" }, ({ path }) => ({ contents: path === "react-native" ? 'export const View = "View"; export const Text = "Text"; export const Pressable = "Pressable";'
+      : path.endsWith("/ui")
+      ? hostComponents.map((name) => `export const ${name} = ${JSON.stringify(name)};`).join("\n")
+        + "\nexport const copyText = (text) => globalThis.__copied(text);"
+      : "export function useRpc(contract) { return async (input) => contract.output.parseAsync(await globalThis.__accountsFixture(contract.name, input)); }"
+        + "\nexport const openExternalUrl = (url) => globalThis.__opened(url);" }));
+  } }],
+});
+const { HostedCredentials } = load(credsOutput);
+
+test("Hosted Credentials & identity shows presence and delegation status and updates write-only daemon credentials", async () => {
+  const fixture = rpc();
+  const view = await mount(HostedCredentials, { targetRevision: "t", disabled: false });
+  const baseProfile = {
+    stored: true, gateway_pubkey: "1".repeat(64), github_login: "ada-l", git_name: "Ada", git_email: "ada@example.invalid",
+    github_token: true, git_signing_key: true, via_profile: true, op_token: true, codex_login: false, models: [],
+    paseo_github_read_token: false, paseo_via_profile: false, paseo_op_token: false,
+  };
+  await fixture.answer("setup.credentials.status", {
+    profile: baseProfile,
+    delegation: { active: true, permissions: ["channel-members"], expires_at: Date.UTC(2027, 2, 1) / 1000 },
+  });
+  assert.match(view.text(), /Owner delegation: active until 2027-03-01/);
+  assert.match(view.text(), /Enrolled GitHub account: ada-l/);
+  assert.match(view.text(), /Daemon GitHub read token: Not set/);
+  assert.match(view.text(), /Daemon Via credentials: Not set/);
+
+  await act(() => view.action("Check again").props.onPress());
+  await fixture.answer("setup.credentials.status", {
+    profile: baseProfile,
+    delegation: { active: false, permissions: [], expires_at: null },
+  });
+  assert.match(view.text(), /Owner delegation: inactive or expired/);
+
+  await act(() => view.action("Update daemon credentials").props.onPress());
+  assert.equal(view.action("Save GitHub read token").props.disabled, true);
+  await act(() => view.field("Daemon GitHub read token").props.onChangeText("github_pat_fixtureSecret123"));
+  assert.equal(view.action("Save GitHub read token").props.disabled, false);
+  await act(() => view.action("Save GitHub read token").props.onPress());
+  assert.deepEqual(fixture.last("setup.credentials.set").input, {
+    targetRevision: "t", github_read_token: "github_pat_fixtureSecret123",
+  });
+  await fixture.answer("setup.credentials.set", {
+    credential_presence: { github_read_token: true, via_profile: false, op_token: false },
+  });
+  assert.match(view.text(), /Daemon GitHub read token: Configured/);
+  assert.doesNotMatch(view.text(), /github_pat_fixtureSecret123/, "secret never shown on screen");
+
+  await act(() => view.input("Daemon Via TOML configuration").props.onChangeText("[providers]\n"));
+  assert.equal(view.action("Save Via credentials").props.disabled, true, "requires both via fields");
+  await act(() => view.field("Daemon Via vault token").props.onChangeText("ops_fixtureDaemonToken"));
+  await act(() => view.action("Save Via credentials").props.onPress());
+  assert.deepEqual(fixture.last("setup.credentials.set").input, {
+    targetRevision: "t", via_profile: "[providers]\n", op_token: "ops_fixtureDaemonToken",
+  });
+  await fixture.answer("setup.credentials.set", {
+    credential_presence: { github_read_token: true, via_profile: true, op_token: true },
+  });
+  assert.match(view.text(), /Daemon Via credentials: Configured/);
+  assert.doesNotMatch(view.text(), /ops_fixtureDaemonToken/, "secret never shown on screen");
+
+  await act(() => view.action("Clear GitHub read token").props.onPress());
+  assert.deepEqual(fixture.last("setup.credentials.set").input, { targetRevision: "t", github_read_token: null });
+  await fixture.answer("setup.credentials.set", {
+    credential_presence: { github_read_token: false, via_profile: true, op_token: true },
+  });
+  assert.match(view.text(), /Daemon GitHub read token: Not set/);
+
+  await act(() => view.action("Clear Via credentials").props.onPress());
+  assert.deepEqual(fixture.last("setup.credentials.set").input, { targetRevision: "t", via_profile: null, op_token: null });
+  await fixture.answer("setup.credentials.set", {
+    credential_presence: { github_read_token: false, via_profile: false, op_token: false },
+  });
+  assert.match(view.text(), /Daemon Via credentials: Not set/);
+
+  // Regression: gitKey and viaKey are independent — saving GitHub read token must not remount Via inputs blank.
+  await act(() => view.input("Daemon Via TOML configuration").props.onChangeText("[providers]\n[services]\n"));
+  await act(() => view.field("Daemon Via vault token").props.onChangeText("ops_keepMeVisible"));
+  await act(() => view.field("Daemon GitHub read token").props.onChangeText("github_pat_onlyGitClears"));
+  const viaNodeBefore = view.input("Daemon Via TOML configuration");
+  const opNodeBefore = view.field("Daemon Via vault token");
+  await act(() => view.action("Save GitHub read token").props.onPress());
+  await fixture.answer("setup.credentials.set", {
+    credential_presence: { github_read_token: true, via_profile: false, op_token: false },
+  });
+  assert.equal(view.input("Daemon Via TOML configuration"), viaNodeBefore, "Via TOML input must not remount on GitHub save");
+  assert.equal(view.field("Daemon Via vault token"), opNodeBefore, "Via vault token input must not remount on GitHub save");
+  assert.equal(view.input("Daemon Via TOML configuration").props.value, "[providers]\n[services]\n");
+  assert.equal(view.action("Save Via credentials").props.disabled, false);
+
+  // And saving Via credentials must not remount an in-progress GitHub token input.
+  await act(() => view.field("Daemon GitHub read token").props.onChangeText("github_pat_keepMeWhileViaSaves"));
+  const gitNodeBefore = view.field("Daemon GitHub read token");
+  await act(() => view.action("Save Via credentials").props.onPress());
+  await fixture.answer("setup.credentials.set", {
+    credential_presence: { github_read_token: true, via_profile: true, op_token: true },
+  });
+  assert.equal(view.field("Daemon GitHub read token"), gitNodeBefore, "GitHub input must not remount on Via save");
+  assert.equal(view.action("Save GitHub read token").props.disabled, false);
+  await view.unmount();
+});
+
+test("ModelPolicyEditor preserves custom CLI levels, custom default_level, and omitted effort/model fields", async () => {
+  const fixture = rpc();
+  const customPolicy = {
+    version: 1,
+    default_level: "fast",
+    levels: {
+      fast: { claude: { model: "claude-haiku-4-5" } },
+      standard: { claude: { model: "claude-sonnet-4-6" } },
+    },
+  };
+  const view = await mount(AutomaticRouting, { targetRevision: "t", disabled: false });
+  const initialStore = store([account("a", { provider: "claude", alias: "Claude A", status: "ready" })], {
+    model_policy: customPolicy,
+  });
+  await fixture.answer("list", initialStore);
+  await fixture.answer("routing", preview([row()]));
+
+  await act(() => view.action("Edit model defaults").props.onPress());
+  assert.match(view.text(), /Preserving additional custom levels: fast/);
+  assert.equal(view.field("Standard · Claude Code effort").props.value, "", "omitted effort stays Provider default");
+  assert.equal(view.field("Standard · Codex model").props.initialValue, "", "omitted model is not backfilled");
+  assert.equal(view.action("Save model defaults").props.disabled, true, "no unsaved changes yet");
+
+  await act(() => view.field("Deep · Claude Code model").props.onChangeText("claude-opus-4-6"));
+  assert.equal(view.action("Save model defaults").props.disabled, false);
+  await act(() => view.action("Save model defaults").props.onPress());
+  const sent = fixture.last("set-model-policy").input.policy;
+  assert.equal(sent.default_level, "fast");
+  assert.deepEqual(sent.levels.fast, { claude: { model: "claude-haiku-4-5" } });
+  assert.deepEqual(sent.levels.standard, { claude: { model: "claude-sonnet-4-6" } });
+  assert.deepEqual(sent.levels.deep, { claude: { model: "claude-opus-4-6" } });
+  await fixture.answer("set-model-policy", { ...initialStore, revision: "5", model_policy: sent });
+  assert.match(view.text(), /Model defaults saved/);
+  await view.unmount();
+});
+
+test("Renew clears stale needs_signin liveMarks immediately and refreshes roster marks", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const fixture = rpc();
+    const claude = account("c", { provider: "claude", alias: "Claude Main", status: "ready" });
+    let setMarksOuter;
+    function Harness() {
+      const [marks, setMarks] = React.useState({});
+      const [rev, setRev] = React.useState(0);
+      setMarksOuter = setMarks;
+      return React.createElement(HostedWorkAccounts, {
+        targetRevision: "r", disabled: false, hosted: true, liveMarks: marks,
+        onAccountsChanged: () => setRev(v => v + 1),
+      }, storeSnap => React.createElement(HostedAgentAccounts, {
+        targetRevision: "r", disabled: false, snapshot: storeSnap, refreshRevision: rev, onMarks: setMarks,
+      }));
+    }
+    const view = await mount(Harness, {});
+    await fixture.answer("list", store([claude]));
+    await fixture.answer("roster", {
+      ...store([{ ...claude, needs_signin: true }]),
+      workers: [{ agent: AGENT, name: "Scout", accounts: [claude.id] }],
+      workers_truncated: false, marks_unavailable: false,
+    });
+    assert.match(view.text(), /Claude Code · Claude Main \(Needs sign-in\)/);
+    await act(() => view.action("Renew Claude Main").props.onPress());
+    await fixture.answer("setup.provider.renew", { account: claude.id, attempt: "pod-renew-1", state: "verifying", needs_code: false });
+    await tick();
+    await fixture.answer("setup.provider.connect-status", { account: claude.id, attempt: "pod-renew-1", state: "ready", needs_code: false });
+    // Even before the refreshed roster arrives, list refresh + clearedSigninMarks shows Ready (not stuck Needs sign-in).
+    await fixture.answer("list", store([claude], { revision: "5" }));
+    assert.match(view.text(), /Claude Code · Claude Main \(Ready\)/);
+    // And HostedAgentAccounts re-reads roster with fresh marks.
+    await fixture.answer("roster", {
+      ...store([claude], { revision: "5" }),
+      workers: [{ agent: AGENT, name: "Scout", accounts: [claude.id] }],
+      workers_truncated: false, marks_unavailable: false,
+    });
+    assert.match(view.text(), /Claude Code · Claude Main \(Ready\)/);
+    assert.ok(typeof setMarksOuter === "function");
+    await view.unmount();
+  } finally { mock.timers.reset(); }
 });
