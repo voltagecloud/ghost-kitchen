@@ -974,7 +974,7 @@ fn extract_workflow_name_from_content(content: &str) -> Option<String> {
     None
 }
 
-async fn find_existing_workflow_for_update(
+pub(crate) async fn find_existing_workflow_for_update(
     client: &BuzzClient,
     target_channel: Uuid,
     expected_name: &str,

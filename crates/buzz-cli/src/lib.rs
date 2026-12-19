@@ -1381,6 +1381,49 @@ pub enum WorkflowsCmd {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Render or install a pure-literal scheduled playbook workflow bound to a NIP-SM skill
+    Playbook {
+        /// Canonical NIP-SM skill slug (`skill/<slug>`)
+        #[arg(long)]
+        skill: String,
+        /// Read the shared skill from workspace scope
+        #[arg(
+            long,
+            default_value_t = false,
+            conflicts_with = "channel",
+            required_unless_present = "channel"
+        )]
+        workspace: bool,
+        /// Read the shared skill from a restricted channel UUID
+        #[arg(
+            long,
+            conflicts_with = "workspace",
+            required_unless_present = "workspace"
+        )]
+        channel: Option<uuid::Uuid>,
+        /// Channel display name of the agent to wake (without leading `@`)
+        #[arg(long)]
+        agent: String,
+        /// UTC cron expression (mutually exclusive with `--interval`)
+        #[arg(
+            long,
+            conflicts_with = "interval",
+            required_unless_present = "interval"
+        )]
+        cron: Option<String>,
+        /// Schedule interval like `30m` or `6h` (minimum 60s; mutually exclusive with `--cron`)
+        #[arg(long, conflicts_with = "cron", required_unless_present = "cron")]
+        interval: Option<String>,
+        /// Per-user NIP-AE preferences slug (defaults to `mem/playbooks/<sub_slug>`)
+        #[arg(long)]
+        prefs_slug: Option<String>,
+        /// Target channel UUID for `--install` (required with `--workspace`; defaults to `--channel`)
+        #[arg(long)]
+        workflow_channel: Option<uuid::Uuid>,
+        /// Install or idempotently update the workflow definition on the relay instead of printing YAML
+        #[arg(long, default_value_t = false)]
+        install: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2284,6 +2327,22 @@ pub enum MemCmd {
         #[arg(long, default_value_t = false)]
         allow_empty: bool,
     },
+    /// Append to a memory slug (cannot target `core`). Pass `-` to read from stdin.
+    Append {
+        slug: String,
+        value: String,
+        #[arg(long)]
+        owner: Option<String>,
+        /// Separator inserted when the existing slug value is non-empty (default `\n`).
+        #[arg(long, default_value = "\n")]
+        separator: String,
+        /// Allow an empty stdin read (otherwise rejected to catch upstream pipeline failures).
+        #[arg(long, default_value_t = false)]
+        allow_empty: bool,
+        /// Maximum CAS conflict retries (clamped to 1..=5).
+        #[arg(long, default_value_t = 3)]
+        max_retries: usize,
+    },
     /// Apply a unified diff to a slug's current value (safer than set).
     ///
     /// Reads the diff from stdin or `--patch-file`. Refuses to apply if the
@@ -2320,6 +2379,27 @@ pub enum MemCmd {
         #[arg(long)]
         owner: Option<String>,
     },
+    /// Render or install a nightly personal memory dreaming workflow (`kind:30620`)
+    DreamWorkflow {
+        /// Channel display name of the agent to wake (without leading `@`)
+        #[arg(long)]
+        agent: String,
+        /// UTC cron expression (default `30 4 * * *`)
+        #[arg(long)]
+        cron: Option<String>,
+        /// Personal buffer slug to consolidate (default `mem/buffer`)
+        #[arg(long)]
+        buffer_slug: Option<String>,
+        /// Target channel UUID for `--install`
+        #[arg(long)]
+        channel: Option<uuid::Uuid>,
+        /// Install or idempotently update the workflow definition on the relay instead of printing YAML
+        #[arg(long, default_value_t = false)]
+        install: bool,
+    },
+    /// Fail-closed proactivity policy and offer ledger (`mem/proactivity`)
+    #[command(subcommand)]
+    Proactivity(commands::mem_proactivity::ProactivityCmd),
     /// ACL-scoped multiplayer shared memory (NIP-SM, kind 30182)
     #[command(subcommand)]
     Shared(commands::mem_shared::SharedMemCmd),
@@ -2925,7 +3005,40 @@ mod tests {
         );
         assert_eq!(
             names(&cmd, "workflows"),
-            vec!["approve", "create", "delete", "get", "list", "runs", "trigger", "update"]
+            vec![
+                "approve", "create", "delete", "get", "list", "playbook", "runs", "trigger",
+                "update"
+            ]
+        );
+        assert_eq!(
+            names(&cmd, "mem"),
+            vec![
+                "append",
+                "dream-workflow",
+                "get",
+                "hash",
+                "ls",
+                "patch",
+                "proactivity",
+                "rm",
+                "set",
+                "shared"
+            ]
+        );
+        let mem = cmd
+            .get_subcommands()
+            .find(|subcommand| subcommand.get_name() == "mem")
+            .expect("mem command");
+        assert_eq!(
+            names(mem, "proactivity"),
+            vec![
+                "check",
+                "configure",
+                "record",
+                "reopen",
+                "resolve",
+                "status"
+            ]
         );
         assert_eq!(
             names(&cmd, "paseo"),
@@ -3049,6 +3162,7 @@ mod tests {
             ("gateway", 3),
             ("issues", 6),
             ("media", 1),
+            ("mem", 10),
             ("messages", 8),
             ("pack", 2),
             ("paseo", 24),
@@ -3060,7 +3174,7 @@ mod tests {
             ("social", 7),
             ("upload", 1),
             ("users", 5),
-            ("workflows", 8),
+            ("workflows", 9),
         ];
 
         let cmd = Cli::command();

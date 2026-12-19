@@ -115,6 +115,7 @@ tempfile = "3"
 nix = { version = "0.31", default-features = false, features = ["signal"] }
 
 [dev-dependencies]
+buzz-workflow = { workspace = true }
 futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
 # Minimal HTTP test server for retry/policy integration tests

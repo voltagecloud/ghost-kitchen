@@ -1,9 +1,15 @@
+use buzz_core::playbook_workflow::{
+    build_playbook_workflow_yaml, PlaybookSchedule, PlaybookWorkflowSpec,
+};
+use buzz_core::shared_memory::MemoryScope;
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::client::{
     extract_d_tag, extract_relay_response_field, normalize_write_response, print_create_response,
     BuzzClient,
 };
+use crate::commands::mem_shared_learner::find_existing_workflow_for_update;
 use crate::error::CliError;
 use crate::validate::{parse_uuid, read_or_stdin, sdk_err, validate_uuid};
 
@@ -219,6 +225,107 @@ pub async fn cmd_approve_step(
     Ok(())
 }
 
+/// Idempotently install or update a `kind:30620` workflow definition in `target_channel`
+/// by matching its `name` field among existing definitions authored by the CLI key.
+pub(crate) async fn install_or_update_workflow(
+    client: &BuzzClient,
+    target_channel: Uuid,
+    expected_name: &str,
+    yaml: &str,
+) -> Result<String, CliError> {
+    let (workflow_id, builder) = if let Some((existing_id, expected_revision)) =
+        find_existing_workflow_for_update(client, target_channel, expected_name).await?
+    {
+        (
+            existing_id,
+            buzz_sdk::build_workflow_update(target_channel, existing_id, yaml, &expected_revision)
+                .map_err(sdk_err)?,
+        )
+    } else {
+        let new_id = Uuid::new_v4();
+        (
+            new_id,
+            buzz_sdk::build_workflow_def(target_channel, new_id, yaml).map_err(sdk_err)?,
+        )
+    };
+    let event = client.sign_event(builder)?;
+    let resp = client.submit_event(event).await?;
+    let final_id = extract_relay_response_field(&resp, "workflow_id")
+        .unwrap_or_else(|| workflow_id.to_string());
+    print_create_response(&resp, "workflow_id", &final_id);
+    Ok(final_id)
+}
+
+/// `buzz workflows playbook` — render or idempotently install a scheduled playbook workflow.
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_playbook_workflow(
+    client: &BuzzClient,
+    skill: &str,
+    workspace: bool,
+    channel: Option<Uuid>,
+    agent: &str,
+    cron: Option<&str>,
+    interval: Option<&str>,
+    prefs_slug: Option<&str>,
+    workflow_channel: Option<Uuid>,
+    install: bool,
+) -> Result<(), CliError> {
+    let scope = match (workspace, channel) {
+        (true, None) => MemoryScope::Workspace,
+        (false, Some(channel_id)) => MemoryScope::Channel { channel_id },
+        (true, Some(_)) => {
+            return Err(CliError::Usage(
+                "--workspace and --channel are mutually exclusive".into(),
+            ));
+        }
+        (false, None) => {
+            return Err(CliError::Usage(
+                "specify either --workspace or --channel <uuid>".into(),
+            ));
+        }
+    };
+
+    let schedule = match (cron, interval) {
+        (Some(expr), None) => PlaybookSchedule::Cron(expr.to_string()),
+        (None, Some(dur)) => PlaybookSchedule::Interval(dur.to_string()),
+        (Some(_), Some(_)) => {
+            return Err(CliError::Usage(
+                "--cron and --interval are mutually exclusive".into(),
+            ));
+        }
+        (None, None) => {
+            return Err(CliError::Usage(
+                "specify either --cron <expr> or --interval <dur>".into(),
+            ));
+        }
+    };
+
+    let mut spec = PlaybookWorkflowSpec::new(skill, scope, agent, schedule);
+    spec.prefs_slug = prefs_slug.map(str::to_string);
+
+    let yaml = build_playbook_workflow_yaml(&spec).map_err(|e| CliError::Usage(e.to_string()))?;
+    if !install {
+        print!("{yaml}");
+        return Ok(());
+    }
+
+    let target_channel = match (workflow_channel, scope) {
+        (Some(wf_ch), _) => wf_ch,
+        (None, MemoryScope::Channel { channel_id }) => channel_id,
+        (None, MemoryScope::Workspace) => {
+            return Err(CliError::Usage(
+                "--workflow-channel <uuid> is required with --install --workspace".into(),
+            ));
+        }
+    };
+
+    let expected_name = spec
+        .workflow_name()
+        .map_err(|e| CliError::Usage(e.to_string()))?;
+    install_or_update_workflow(client, target_channel, &expected_name, &yaml).await?;
+    Ok(())
+}
+
 pub async fn dispatch(cmd: crate::WorkflowsCmd, client: &BuzzClient) -> Result<(), CliError> {
     use crate::WorkflowsCmd;
     match cmd {
@@ -255,5 +362,207 @@ pub async fn dispatch(cmd: crate::WorkflowsCmd, client: &BuzzClient) -> Result<(
             )
             .await
         }
+        WorkflowsCmd::Playbook {
+            skill,
+            workspace,
+            channel,
+            agent,
+            cron,
+            interval,
+            prefs_slug,
+            workflow_channel,
+            install,
+        } => {
+            cmd_playbook_workflow(
+                client,
+                &skill,
+                workspace,
+                channel,
+                &agent,
+                cron.as_deref(),
+                interval.as_deref(),
+                prefs_slug.as_deref(),
+                workflow_channel,
+                install,
+            )
+            .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{routing::post, Json, Router};
+    use buzz_workflow::schema::parse_yaml;
+    use buzz_workflow::{ActionDef, TriggerDef};
+    use nostr::{Event, Keys};
+
+    use super::*;
+
+    #[test]
+    fn playbook_workflow_yaml_passes_buzz_workflow_schema_and_literal_invariants() {
+        let ch = Uuid::new_v4();
+        let specs = [
+            PlaybookWorkflowSpec::new(
+                "skill/morning-brief",
+                MemoryScope::Workspace,
+                "Assistant",
+                PlaybookSchedule::Cron("0 14 * * 1-5".into()),
+            ),
+            PlaybookWorkflowSpec::new(
+                "skill/ops/triage",
+                MemoryScope::Channel { channel_id: ch },
+                "OpsBot",
+                PlaybookSchedule::Interval("30m".into()),
+            ),
+        ];
+
+        for spec in specs {
+            let yaml = build_playbook_workflow_yaml(&spec).expect("render playbook yaml");
+            let (def, _) = parse_yaml(&yaml).expect("buzz-workflow must parse playbook yaml");
+            assert!(def.enabled);
+            assert!(matches!(def.trigger, TriggerDef::Schedule { .. }));
+            assert_eq!(def.steps.len(), 1);
+            let step = &def.steps[0];
+            let ActionDef::SendMessage {
+                ref text,
+                reply_in_thread,
+                ..
+            } = step.action
+            else {
+                panic!("expected send_message step");
+            };
+            assert!(!reply_in_thread);
+            assert!(text.starts_with(&format!("@{} ", spec.agent_name)));
+            assert!(
+                !text.contains("{{") && !text.contains("}}"),
+                "playbook workflow must remain pure literal for scheduled_literal provenance"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn playbook_install_creates_then_idempotently_updates_workflow() {
+        let keys = Keys::generate();
+        let target_ch = Uuid::new_v4();
+        let stored: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let app = Router::new()
+            .route(
+                "/query",
+                post({
+                    let stored = Arc::clone(&stored);
+                    move |Json(_filter): Json<serde_json::Value>| {
+                        let stored = Arc::clone(&stored);
+                        async move { Json(serde_json::json!(*stored.lock().unwrap())) }
+                    }
+                }),
+            )
+            .route(
+                "/events",
+                post({
+                    let stored = Arc::clone(&stored);
+                    move |Json(ev): Json<Event>| {
+                        let stored = Arc::clone(&stored);
+                        async move {
+                            stored.lock().unwrap().push(ev);
+                            Json(serde_json::json!({"accepted": true, "message": ""}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = BuzzClient::new(format!("http://{addr}"), keys, None, None).unwrap();
+
+        // Workspace install without --workflow-channel fails closed
+        let err = cmd_playbook_workflow(
+            &client,
+            "skill/morning-brief",
+            true,
+            None,
+            "Assistant",
+            Some("0 14 * * 1-5"),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CliError::Usage(_)));
+        assert!(stored.lock().unwrap().is_empty());
+
+        // Channel-scoped install defaults target channel to --channel
+        cmd_playbook_workflow(
+            &client,
+            "skill/morning-brief",
+            false,
+            Some(target_ch),
+            "Assistant",
+            Some("0 14 * * 1-5"),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stored.lock().unwrap().len(), 1);
+        let first_d = stored.lock().unwrap()[0]
+            .tags
+            .iter()
+            .find_map(|t| {
+                (t.as_slice().first().map(String::as_str) == Some("d"))
+                    .then(|| t.as_slice()[1].clone())
+            })
+            .unwrap();
+        let first_id = stored.lock().unwrap()[0].id.to_hex();
+
+        // Second install updates the same workflow ID with expected-revision
+        cmd_playbook_workflow(
+            &client,
+            "skill/morning-brief",
+            false,
+            Some(target_ch),
+            "Assistant",
+            None,
+            Some("1h"),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let events = stored.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        let second_d = events[1]
+            .tags
+            .iter()
+            .find_map(|t| {
+                (t.as_slice().first().map(String::as_str) == Some("d"))
+                    .then(|| t.as_slice()[1].clone())
+            })
+            .unwrap();
+        let second_rev = events[1]
+            .tags
+            .iter()
+            .find_map(|t| {
+                (t.as_slice().first().map(String::as_str) == Some("expected-revision"))
+                    .then(|| t.as_slice()[1].clone())
+            })
+            .unwrap();
+        assert_eq!(second_d, first_d);
+        assert_eq!(second_rev, first_id);
+        server.abort();
     }
 }

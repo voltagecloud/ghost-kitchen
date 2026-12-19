@@ -84,9 +84,12 @@ pub enum SharedMemCmd {
     Get {
         /// Logical NIP-SM slug (`skill/…`, `person-skill/<pubkey>/…`, or `profile/<pubkey>`)
         slug: String,
-        /// Channel UUID for channel-scoped memory (omit for workspace scope)
-        #[arg(long)]
+        /// Channel UUID for channel-scoped memory (omit or pass `--workspace` for workspace scope)
+        #[arg(long, conflicts_with = "workspace")]
         channel: Option<Uuid>,
+        /// Explicitly select workspace-scoped shared memory
+        #[arg(long, default_value_t = false, conflicts_with = "channel")]
+        workspace: bool,
         /// Author pubkey (hex or npub) to select a specific author's head
         #[arg(long)]
         author: Option<String>,
@@ -1044,6 +1047,7 @@ pub async fn dispatch(cmd: SharedMemCmd, client: &BuzzClient) -> Result<(), CliE
         SharedMemCmd::Get {
             slug,
             channel,
+            workspace: _,
             author,
             json,
         } => cmd_get(client, &slug, channel, author.as_deref(), json).await,
@@ -1292,10 +1296,34 @@ mod tests {
             SharedMemCmd::Get {
                 ref slug,
                 channel: Some(c),
+                workspace: false,
                 json: true,
                 ..
             } if slug == "skill/deploy" && c == ch
         ));
+
+        let get_ws =
+            TestCli::try_parse_from(["shared", "get", "skill/deploy", "--workspace", "--json"])
+                .unwrap();
+        assert!(matches!(
+            get_ws.cmd,
+            SharedMemCmd::Get {
+                ref slug,
+                channel: None,
+                workspace: true,
+                json: true,
+                ..
+            } if slug == "skill/deploy"
+        ));
+        assert!(TestCli::try_parse_from([
+            "shared",
+            "get",
+            "skill/deploy",
+            "--workspace",
+            "--channel",
+            &ch_str,
+        ])
+        .is_err());
 
         let set = TestCli::try_parse_from([
             "shared",
