@@ -158,6 +158,7 @@ COPY --from=crap-tools /opt/crap-tools/bin/knots /usr/local/bin/knots
 COPY --chmod=0644 voltage/images/buzz-agent/buzz_env.py /usr/local/bin/buzz_env.py
 COPY --chmod=0755 voltage/images/buzz-agent/account.py /usr/local/bin/buzz-agent-account
 COPY --chmod=0755 voltage/images/buzz-agent/job-git.py /usr/local/bin/buzz-job-git
+COPY --chmod=0755 voltage/images/buzz-agent/lific-mcp.py /usr/local/bin/buzz-lific-mcp
 COPY --chmod=0755 voltage/images/buzz-agent/profile.py /usr/local/bin/buzz-agent-profile
 COPY --chmod=0644 voltage/images/buzz-agent/tool-isolation.py /usr/local/bin/tool_isolation.py
 COPY --chmod=0755 voltage/images/buzz-agent/tool-isolation.py /usr/local/bin/buzz-agent-tool-isolation

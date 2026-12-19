@@ -28,7 +28,7 @@ docker run --rm -v "$HERE/check-bwrap.sh:/tmp/check-bwrap.sh:ro" \
   test "$(id -g)" = 10001
   test "$HOME" = /home/agent
   test "$(pwd)" = /home/agent
-  for binary in buzz-acp buzz-dev-mcp buzz-tools-bridge buzz-tools-shell buzz-tools-probe buzz-tools-selfcheck codex-acp claude-agent-acp codex claude kubectl buzz-subagent buzz-agent-review buzz-claude-signin buzz-seed-cargo mold; do
+  for binary in buzz-acp buzz-dev-mcp buzz-lific-mcp buzz-tools-bridge buzz-tools-shell buzz-tools-probe buzz-tools-selfcheck codex-acp claude-agent-acp codex claude kubectl buzz-subagent buzz-agent-review buzz-claude-signin buzz-seed-cargo mold; do
     command -v "$binary" >/dev/null
   done
   mold --version >/dev/null
