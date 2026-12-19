@@ -7778,6 +7778,13 @@ fn forwarded_mcp_env(
 /// other server: data-access servers are the owner's, not the channel's.
 const BUZZ_MCP_SERVERS: &[&str] = &["buzz-dev-mcp", "buzz-mcp"];
 
+/// The image's bridge to the owner's Lific bot, and the variable naming the
+/// settings file the profile bootstrap writes in the provider-only credential
+/// directory. The file holds paths and the gateway URL, so the path may ride
+/// on the adapter command line.
+const LIFIC_MCP_COMMAND: &str = "/usr/local/bin/buzz-lific-mcp";
+const LIFIC_CONFIG_ENV: &str = "BUZZ_ACP_LIFIC_CONFIG";
+
 fn build_mcp_servers(config: &Config) -> Vec<McpServer> {
     mcp_servers_with_env(config, |name| std::env::var(name).ok())
 }
@@ -7786,8 +7793,36 @@ fn mcp_servers_with_env(
     config: &Config,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Vec<McpServer> {
+    let mut servers: Vec<McpServer> = buzz_mcp_server(config, &lookup).into_iter().collect();
+    servers.extend(lific_mcp_server(config, &lookup));
+    servers
+}
+
+/// The owner's Lific bot, only in a full session whose bootstrap enrolled it.
+/// A deny-only session never receives it: the bot can change any project.
+fn lific_mcp_server(
+    config: &Config,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Option<McpServer> {
+    if config.deny_only {
+        return None;
+    }
+    let path = lookup(LIFIC_CONFIG_ENV).filter(|path| {
+        std::path::Path::new(path).is_absolute()
+            && path.ends_with("/.config/buzz-agent/lific.json")
+            && !path.split('/').any(|part| part == "..")
+    })?;
+    Some(McpServer {
+        name: "lific".into(),
+        command: LIFIC_MCP_COMMAND.into(),
+        args: vec!["--config".into(), path],
+        env: vec![],
+    })
+}
+
+fn buzz_mcp_server(config: &Config, lookup: &impl Fn(&str) -> Option<String>) -> Option<McpServer> {
     if config.mcp_command.is_empty() {
-        return vec![];
+        return None;
     }
     let buzz_server = std::path::Path::new(&config.mcp_command)
         .file_name()
@@ -7795,9 +7830,9 @@ fn mcp_servers_with_env(
         .is_some_and(|name| BUZZ_MCP_SERVERS.contains(&name));
     if config.deny_only && !buzz_server {
         tracing::warn!("deny-only session: dropping a non-buzz MCP server");
-        return vec![];
+        return None;
     }
-    vec![McpServer {
+    Some(McpServer {
         name: std::path::Path::new(&config.mcp_command)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -7880,7 +7915,7 @@ fn mcp_servers_with_env(
             env.extend(forwarded);
             env
         },
-    }]
+    })
 }
 
 #[cfg(test)]
@@ -12163,6 +12198,42 @@ mod build_mcp_servers_tests {
         // A full session keeps its configured server.
         config.deny_only = false;
         assert_eq!(build_mcp_servers(&config).len(), 1);
+    }
+
+    #[test]
+    fn lific_server_joins_only_a_full_session_with_an_enrolled_config() {
+        let mut config = test_config();
+        config.mcp_command = "/usr/local/bin/buzz-dev-mcp".into();
+        let path = "/home/agent-provider/.config/buzz-agent/lific.json";
+        let lookup = |value: &'static str| {
+            move |name: &str| (name == LIFIC_CONFIG_ENV).then(|| value.to_string())
+        };
+        let servers = mcp_servers_with_env(&config, lookup(path));
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[1].name, "lific");
+        assert_eq!(servers[1].command, LIFIC_MCP_COMMAND);
+        assert_eq!(servers[1].args, ["--config", path]);
+        assert!(servers[1].env.is_empty());
+        // Without a buzz server the Lific bridge still joins.
+        config.mcp_command = String::new();
+        assert_eq!(mcp_servers_with_env(&config, lookup(path)).len(), 1);
+        for bad in [
+            "",
+            "lific.json",
+            "/tmp/lific.json",
+            "/home/agent/.config/buzz-agent/../../../tmp/.config/buzz-agent/lific.json",
+        ] {
+            assert!(
+                mcp_servers_with_env(&config, lookup(bad)).is_empty(),
+                "{bad} was accepted"
+            );
+        }
+        // A deny-only session never receives it.
+        config.deny_only = true;
+        config.mcp_command = "/usr/local/bin/buzz-dev-mcp".into();
+        let servers = mcp_servers_with_env(&config, lookup(path));
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "buzz-dev-mcp");
     }
 
     #[test]

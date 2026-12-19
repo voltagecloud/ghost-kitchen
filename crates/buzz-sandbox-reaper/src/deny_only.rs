@@ -9,8 +9,9 @@
 //!   the owner's `30180` grant for the session's channel. An enabled grant, or
 //!   a failed read, starts the session deny-only: it runs as the developer's
 //!   deny-only ServiceAccount with the deny-only profile (no GitHub token, no
-//!   via or 1Password credentials, no SSH signing key), its own checkpoint
-//!   prefix (`<developer>/deny-only/`), `BUZZ_DENY_ONLY=1` and no sub-agents.
+//!   via or 1Password credentials, no Lific client certificate, no SSH signing
+//!   key), its own checkpoint prefix (`<developer>/deny-only/`),
+//!   `BUZZ_DENY_ONLY=1` and no sub-agents.
 //!   A developer without a configured deny-only Sandbox cannot start one.
 //!   Non-owners still cannot steer an owner-started session: admission
 //!   refuses their tasks for a thread whose live session runs full.
@@ -372,13 +373,14 @@ async fn any_deny_only(client: &kube::Client, developer: &Developer, agent: Publ
 }
 
 /// The deny-only profile: the developer profile without the GitHub login,
-/// the via and 1Password credentials and the SSH signing key, marked
-/// `"deny_only": true`. The image refuses a deny-only launch whose profile
-/// carries any of them.
+/// the via and 1Password credentials, the Lific client certificate and the
+/// SSH signing key, marked `"deny_only": true`. The image refuses a
+/// deny-only launch whose profile carries any of them.
 pub(crate) fn strip_profile(profile: &mut Value) -> Result<Value, ()> {
     let object = profile.as_object_mut().ok_or(())?;
     object.remove("github");
     object.remove("via");
+    object.remove("lific");
     object
         .get_mut("git")
         .and_then(Value::as_object_mut)
@@ -679,4 +681,30 @@ pub(crate) fn shared_after_start(owner: &PublicKey) -> String {
          Mention the agent in a new thread to start a shared session.",
         owner.to_hex()
     )
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::strip_profile;
+    use serde_json::json;
+
+    #[test]
+    fn the_restricted_profile_drops_every_write_and_data_credential() {
+        let mut profile = json!({
+            "version": 1, "developer": "dev", "owner_pubkey": "a".repeat(64),
+            "git": {"name": "Dev", "email": "dev@example.invalid", "ssh_signing_key": "SIGNING"},
+            "github": {"login": "dev", "token": "GITHUB"},
+            "via": {"profile": "VIA", "op_token": "OP"},
+            "lific": {"url": "https://lific.buzz-lific.svc.cluster.local:9444/mcp",
+                "tls_crt": "CERT", "tls_key": "KEY", "ca_crt": "CA"},
+            "models": {"anthropic_api_key": "MODEL"}
+        });
+        let stripped = strip_profile(&mut profile).unwrap();
+        for field in ["github", "via", "lific"] {
+            assert!(stripped.get(field).is_none(), "{field} survived");
+        }
+        assert!(stripped["git"].get("ssh_signing_key").is_none());
+        assert_eq!(stripped["deny_only"], true);
+        assert_eq!(stripped["models"]["anthropic_api_key"], "MODEL");
+    }
 }

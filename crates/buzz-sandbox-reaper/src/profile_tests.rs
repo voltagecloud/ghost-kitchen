@@ -259,3 +259,118 @@ fn a_partial_profile_may_omit_fields_but_not_add_them() {
         assert_eq!(check_partial(&partial), Err(Invalid(message)), "{pointer}");
     }
 }
+
+const CERT: &str = "-----BEGIN CERTIFICATE-----\nc3ludGhldGljLWNlcnQ=\n-----END CERTIFICATE-----\n";
+const KEY: &str = "-----BEGIN PRIVATE KEY-----\nc3ludGhldGljLWtleQ==\n-----END PRIVATE KEY-----\n";
+
+fn lific() -> Value {
+    json!({"url": "https://lific.buzz-lific.svc.cluster.local:9444/mcp",
+        "tls_crt": CERT, "tls_key": KEY, "ca_crt": CERT})
+}
+
+/// The operator's Lific access, the same rules as `profile.py`'s `validate_lific`.
+#[test]
+fn a_profile_may_carry_operator_lific_access() {
+    let mut value = profile();
+    value["lific"] = lific();
+    validate(&value).unwrap();
+    value["lific"]["ca_crt"] = json!(format!("{CERT}{CERT}"));
+    value["lific"]["tls_key"] = json!(KEY.replace(" PRIVATE", " EC PRIVATE").trim_end());
+    validate(&value).unwrap();
+    for (field, bad, message) in [
+        (
+            "url",
+            json!("http://lific.buzz-lific.svc.cluster.local:9444/mcp"),
+            "Invalid Lific URL",
+        ),
+        (
+            "url",
+            json!("https://lific.buzz-lific.svc.cluster.local/mcp"),
+            "Invalid Lific URL",
+        ),
+        (
+            "url",
+            json!("https://lific.buzz-lific.svc.cluster.local:443/mcp"),
+            "Invalid Lific URL",
+        ),
+        (
+            "url",
+            json!("https://lific.example.com:9444/mcp"),
+            "Invalid Lific URL",
+        ),
+        (
+            "url",
+            json!("https://u@lific.buzz-lific.svc.cluster.local:9444/mcp"),
+            "Invalid Lific URL",
+        ),
+        (
+            "url",
+            json!("https://lific.buzz-lific.svc.cluster.local:9444/mcp?x=1"),
+            "Invalid Lific URL",
+        ),
+        (
+            "url",
+            json!("https://lific.buzz-lific.svc.cluster.local:9444/mcp?"),
+            "Invalid Lific URL",
+        ),
+        (
+            "url",
+            json!("https://lific.buzz-lific.svc.cluster.local:9444/mcp/"),
+            "Invalid Lific URL",
+        ),
+        (
+            "url",
+            json!("https://LIFIC.buzz-lific.svc.cluster.local:9444/mcp"),
+            "Invalid Lific URL",
+        ),
+        ("url", json!(1), "Invalid Lific URL"),
+        ("tls_crt", json!(KEY), "Invalid Lific certificate"),
+        (
+            "ca_crt",
+            json!("not a certificate"),
+            "Invalid Lific certificate",
+        ),
+        ("ca_crt", json!(CERT.repeat(5)), "Invalid Lific certificate"),
+        ("tls_key", json!(CERT), "Invalid Lific key"),
+        (
+            "tls_key",
+            json!(KEY.replace("END PRIVATE", "END RSA PRIVATE")),
+            "Invalid Lific key",
+        ),
+    ] {
+        let mut value = profile();
+        value["lific"] = lific();
+        value["lific"][field] = bad;
+        assert_eq!(validate(&value), Err(Invalid(message)), "{field}");
+    }
+    let mut value = profile();
+    value["lific"] = json!({"url": "https://lific.buzz-lific.svc.cluster.local:9444/mcp"});
+    assert_eq!(
+        validate(&value),
+        Err(Invalid("Profile fields are incomplete or unsupported"))
+    );
+}
+
+/// Only an operator adds Lific access; enrollment preserves it.
+#[test]
+fn enrollment_cannot_set_lific_access_and_keeps_the_stored_one() {
+    let partial = json!({"version": 1, "owner_pubkey": "a".repeat(64), "lific": lific()});
+    assert_eq!(
+        check_partial(&partial),
+        Err(Invalid("Lific access is managed by the operator"))
+    );
+    let mut null = partial.clone();
+    null["lific"] = Value::Null;
+    assert_eq!(
+        check_partial(&null),
+        Err(Invalid("Lific access is managed by the operator"))
+    );
+    let mut stored = profile();
+    stored["lific"] = lific();
+    let merged = merge(
+        Some(stored),
+        json!({"version": 1, "git": {"email": "new@example.com"}}),
+    );
+    assert_eq!(merged["lific"], lific());
+    validate(&merged).unwrap();
+}

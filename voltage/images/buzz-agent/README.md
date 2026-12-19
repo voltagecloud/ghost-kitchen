@@ -452,6 +452,41 @@ python3 voltage/images/buzz-agent/test-depot.py buzz-agent:local \
 This builds a unique fixture in two fresh containers. The first must upload; the second must report a remote hit without cache errors.
 The test prints only counts and elapsed time. It does not persist credentials outside the disposable containers.
 
+### Lific tickets
+
+A full session can read and change Lific tickets as its owner's Lific bot.
+The access is optional and operator-managed. Without it, nothing changes.
+The bot's project roles set the scope. With the hosted Paseo lead role on every project, every full session of that developer can create, change, move and delete issues in all projects.
+That includes sub-agent workers and Order Up job Sandboxes, whose prompts can come from tracker content. Ticket operations cannot dispatch Order Up runs.
+
+The developer profile carries the agent gateway's client credentials in an optional `lific` object:
+
+```json
+{"lific": {"url": "https://lific.buzz-lific.svc.cluster.local:9444/mcp",
+           "tls_crt": "<client certificate PEM>", "tls_key": "<client key PEM>", "ca_crt": "<server CA PEM>"}}
+```
+
+The URL must be exactly `https://<service>.svc.cluster.local:9444/mcp`. The certificate and CA each hold one to four PEM certificates, and the key is one PKCS #8, SEC 1 or PKCS #1 PEM key.
+The gateway in the Lific Pod maps the verified subject `CN=paseo-<developer>` to that developer's non-admin bot key and accepts only MCP POSTs. No tracker key reaches the Sandbox.
+
+To enable it for a developer:
+
+1. Enroll the developer's Lific bot as for hosted Paseo: a non-admin `paseo-<developer>` bot with the agreed project roles, and its key in `buzz-lific/lific-agent-<developer>`.
+2. Use that developer's client certificate from the agents CA (`CN=paseo-<developer>`). The hosted Paseo Secret `buzz-paseo/lific-agent-client-<developer>` already holds it with the server CA.
+3. Add the `lific` object to the stored profile `voltage/staging/agents/<developer>/profile`. Enrollment refuses a client-supplied `lific` field and preserves the stored one. Routed profiles for the Claude and Codex account runners copy it.
+4. Allow the developer's Sandbox namespace to reach the gateway on TCP 9444 in both network policies. Then start a new session.
+
+At startup the bootstrap writes `lific-client.crt`, `lific-client.key`, `lific-ca.crt` and `lific.json` (mode `0600`) to the credential directory.
+With tool isolation that is `/home/agent-provider/.config/buzz-agent`, which the tools container cannot read. The directory is excluded from checkpoints.
+It sets `BUZZ_ACP_LIFIC_CONFIG`, and the harness adds a `lific` MCP server that runs `/usr/local/bin/buzz-lific-mcp --config <file>` beside the adapter.
+The server answers `initialize` and `ping` itself and forwards `tools/*` and `resources/*` over mutual TLS. It never logs tracker content or credentials.
+A failed or ambiguous request returns `Lific request unconfirmed`. Check the tracker before retrying a write.
+
+A deny-only session never gets Lific access. The manager strips `lific` from the restricted profile, the image refuses a deny-only profile that carries it, and the harness adds no Lific server.
+To revoke access, revoke the developer's Lific bot key, or remove the developer from `lific.agent_homes`, and remove the `lific` object from the stored profile.
+Revoking the client certificate alone does not stop access: the gateway on port 9444 checks no revocation list, and the hosted Paseo daemon uses the same certificate.
+Sessions that are already running keep their files until they end. Removing the profile field affects only new sessions.
+
 ## Shared ChatGPT login
 
 A profile may select `codex_login` instead of `openai_api_key` or `codex_access_token`.

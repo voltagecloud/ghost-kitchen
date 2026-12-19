@@ -27,6 +27,10 @@ const MODEL_FIELDS: &[&str] = &[
     "openrouter_api_key",
 ];
 
+/// Top-level fields a full profile may also hold. Only the manager writes
+/// `codex_login`; only an operator writes `lific`. Enrollment preserves both.
+const OPTIONAL: &[&str] = &["codex_login", "lific"];
+
 /// Why a profile was refused: one of `profile.py`'s messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Invalid(pub &'static str);
@@ -116,9 +120,9 @@ pub fn validate(profile: &Value) -> Result<(), Invalid> {
         .as_object()
         .filter(|map| {
             FIELDS.iter().all(|field| map.contains_key(*field))
-                && map
-                    .keys()
-                    .all(|field| FIELDS.contains(&field.as_str()) || field == "codex_login")
+                && map.keys().all(|field| {
+                    FIELDS.contains(&field.as_str()) || OPTIONAL.contains(&field.as_str())
+                })
         })
         .ok_or(Invalid("Profile fields are incomplete or unsupported"))?;
     let version = &top["version"];
@@ -171,6 +175,9 @@ pub fn validate(profile: &Value) -> Result<(), Invalid> {
         truthy(config.get("services")) && truthy(config.get("providers")),
         "via profile requires providers and services",
     )?;
+    if let Some(lific) = top.get("lific") {
+        validate_lific(lific)?;
+    }
     let models = top["models"]
         .as_object()
         .filter(|models| models.keys().all(|k| MODEL_FIELDS.contains(&k.as_str())))
@@ -252,6 +259,97 @@ fn validate_codex_login(value: &Value, developer: &str) -> Result<(), Invalid> {
     )
 }
 
+/// `profile.py`'s `validate_lific`: the Lific agent gateway's in-cluster
+/// URL and this developer's client certificate, key and server CA.
+fn validate_lific(value: &Value) -> Result<(), Invalid> {
+    let lific = fields(value, &["url", "tls_crt", "tls_key", "ca_crt"])?;
+    let raw = lific["url"].as_str().ok_or(Invalid("Invalid Lific URL"))?;
+    let url = Url::parse(raw).map_err(|_| Invalid("Invalid Lific URL"))?;
+    let host = url.host_str().unwrap_or_default();
+    require(
+        url.scheme() == "https"
+            && is_cluster_service_host(host)
+            && url.port() == Some(9444)
+            && raw.strip_prefix("https://").is_some_and(|rest| {
+                rest.strip_prefix(host)
+                    .is_some_and(|rest| rest == ":9444/mcp")
+            })
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "Invalid Lific URL",
+    )?;
+    for name in ["tls_crt", "ca_crt"] {
+        require(
+            lific[name].as_str().is_some_and(is_certificate_chain),
+            "Invalid Lific certificate",
+        )?;
+    }
+    require(
+        lific["tls_key"].as_str().is_some_and(is_private_key),
+        "Invalid Lific key",
+    )
+}
+
+/// `<label>(.<label>)*.svc.cluster.local`, each label a lowercase DNS label.
+fn is_cluster_service_host(host: &str) -> bool {
+    let Some(name) = host.strip_suffix(".svc.cluster.local") else {
+        return false;
+    };
+    !name.is_empty()
+        && name.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            let alnum = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+            (1..=63).contains(&bytes.len())
+                && bytes.iter().all(|b| alnum(b) || *b == b'-')
+                && bytes.first().is_some_and(alnum)
+                && bytes.last().is_some_and(alnum)
+        })
+}
+
+fn is_pem_body(body: &str, max: usize) -> bool {
+    (1..=max).contains(&body.len())
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\n'))
+}
+
+/// `profile.py`'s `CERTIFICATE`: one to four certificate blocks, each with
+/// an optional final newline.
+fn is_certificate_chain(value: &str) -> bool {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----\n";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut rest = value;
+    let mut blocks = 0;
+    while !rest.is_empty() {
+        let Some(after) = rest.strip_prefix(BEGIN) else {
+            return false;
+        };
+        let Some(end) = after.find(END) else {
+            return false;
+        };
+        if !is_pem_body(&after[..end], 8000) {
+            return false;
+        }
+        rest = &after[end + END.len()..];
+        rest = rest.strip_prefix('\n').unwrap_or(rest);
+        blocks += 1;
+    }
+    (1..=4).contains(&blocks)
+}
+
+/// `profile.py`'s `PRIVATE_KEY`: one PKCS #8, SEC 1 or PKCS #1 key block.
+fn is_private_key(value: &str) -> bool {
+    ["", "EC ", "RSA "].iter().any(|kind| {
+        let begin = format!("-----BEGIN {kind}PRIVATE KEY-----\n");
+        let end = format!("-----END {kind}PRIVATE KEY-----");
+        value
+            .strip_prefix(&begin)
+            .map(|rest| rest.strip_suffix('\n').unwrap_or(rest))
+            .and_then(|rest| rest.strip_suffix(&end))
+            .is_some_and(|body| is_pem_body(body, 4000))
+    })
+}
+
 /// The byte length of Python's `json.dumps(value)`: `", "` and `": "`
 /// separators, and every character outside `' '..='~'` escaped, as `\uXXXX`
 /// (a surrogate pair above U+FFFF) unless it has a short escape.
@@ -308,13 +406,18 @@ pub fn check_partial(profile: &Value) -> Result<(), Invalid> {
     let top = profile.as_object().ok_or(Invalid(INCOMPLETE))?;
     require(
         top.keys()
-            .all(|k| FIELDS.contains(&k.as_str()) || k == "codex_login"),
+            .all(|k| FIELDS.contains(&k.as_str()) || OPTIONAL.contains(&k.as_str())),
         INCOMPLETE,
     )?;
     // Clients may disconnect, but only the manager creates broker metadata.
     require(
         top.get("codex_login").is_none_or(Value::is_null),
         "ChatGPT broker metadata is managed by the Sandbox manager",
+    )?;
+    // An operator adds Lific access to the stored profile; enrollment keeps it.
+    require(
+        top.get("lific").is_none(),
+        "Lific access is managed by the operator",
     )?;
     let version = top.get("version").unwrap_or(&Value::Null);
     require(

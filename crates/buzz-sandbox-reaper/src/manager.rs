@@ -1269,8 +1269,8 @@ impl Manager {
     }
 
     /// Write `developer`'s deny-only profile: the developer profile without
-    /// the GitHub login, the via and 1Password credentials, and the SSH
-    /// signing key. Written only when it differs.
+    /// the GitHub login, the via and 1Password credentials, the Lific client
+    /// certificate and the SSH signing key. Written only when it differs.
     pub(crate) async fn sync_deny_only_profile(&self, developer: &Developer) -> Result<(), ()> {
         let sandbox = developer.deny_only.as_ref().ok_or(())?;
         let store = self.config.deny_only_store.0.as_ref().ok_or(())?;
