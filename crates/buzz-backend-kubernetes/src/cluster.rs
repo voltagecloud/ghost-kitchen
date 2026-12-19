@@ -200,7 +200,7 @@ impl Substrate for Cluster {
     async fn create_pod(&self, pod: &Pod) -> Result<CreateOutcome, String> {
         let name = pod.metadata.name.clone().unwrap_or_default();
         match self.pods().create(&PostParams::default(), pod).await {
-            Ok(_) => Ok(CreateOutcome::Created),
+            Ok(created) => Ok(CreateOutcome::Created(created.metadata.resource_version)),
             // The deterministic name is taken: a concurrent attempt won the
             // election. Discriminated on the reason — a 409 whose reason is
             // `Conflict` is a different condition and must not be read as a
@@ -246,6 +246,22 @@ impl Substrate for Cluster {
             Err(e) if reason_is(&e, REASON_NOT_FOUND) => Ok(None),
             Err(e) => Err(format!("could not read pod {name}: {e}")),
         }
+    }
+
+    async fn wait_for_pod(
+        &self,
+        name: &str,
+        observed: crate::watch::Observation<'_>,
+        remaining: Duration,
+    ) {
+        crate::watch::object_changed(
+            &self.pods(),
+            name,
+            observed,
+            tokio::time::Instant::now() + remaining,
+            Duration::from_secs(2),
+        )
+        .await;
     }
 
     async fn sleep(&self, duration: Duration) {

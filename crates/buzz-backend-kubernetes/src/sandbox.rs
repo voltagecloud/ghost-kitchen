@@ -21,6 +21,7 @@ use crate::lifecycle::{
     RESTORE_CHECKPOINT_SOURCE, SANDBOX_BINDING_VERSION, SESSION, SWARM_ID, SWARM_PARENT_THREAD,
     SWARM_WORKER, THREAD,
 };
+use crate::watch::Observation;
 use chrono::{DateTime, Utc};
 use k8s_openapi::api::core::v1::{EnvVar, EnvVarSource, ObjectFieldSelector, Pod, Secret};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
@@ -945,7 +946,14 @@ async fn recover(
                 if tokio::time::Instant::now() >= deadline {
                     return still_deleting();
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                crate::watch::object_changed(
+                    &session.sandboxes,
+                    &session.name,
+                    Observation::Present(current.metadata.resource_version.as_deref()),
+                    deadline,
+                    Duration::from_secs(1),
+                )
+                .await;
             }
             // A concurrent recovery of the same tombstone already won.
             Some(current) => return same_recovery(current, &previous, restore.as_deref()),
@@ -963,7 +971,14 @@ async fn recover(
                         if tokio::time::Instant::now() >= deadline {
                             return still_deleting();
                         }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        crate::watch::object_changed(
+                            &session.pods,
+                            &session.name,
+                            Observation::Present(child.metadata.resource_version.as_deref()),
+                            deadline,
+                            Duration::from_secs(1),
+                        )
+                        .await;
                     }
                     Some(_) => {
                         return refused(

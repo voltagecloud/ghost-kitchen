@@ -144,7 +144,16 @@ def contain():
 
 
 def cleanup(child):
-    deadline = time.monotonic() + 5
+    # Block before inspecting descendants. A child that exits between the
+    # nonblocking reap and the wait leaves SIGCHLD pending for sigtimedwait.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD})
+    try:
+        reap_descendants(child, time.monotonic() + 5)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def reap_descendants(child, deadline):
     while True:
         for pid, (_, started, state) in descendants().items():
             if state in ('Z', 'X'):
@@ -156,17 +165,21 @@ def cleanup(child):
             except (FileNotFoundError, ProcessLookupError):
                 pass
         if child is not None:
-            child.wait(timeout=5)
+            child.poll()
         try:
-            while os.waitpid(-1, os.WNOHANG)[0]:
-                pass
+            while True:
+                pid, status = os.waitpid(-1, os.WNOHANG)
+                if not pid:
+                    break
+                if child is not None and pid == child.pid:
+                    child.returncode = os.waitstatus_to_exitcode(status)
         except ChildProcessError:
             pass
         if not descendants():
             return
         if time.monotonic() >= deadline:
             raise Refused('could not stop the complete review process tree')
-        time.sleep(0.02)
+        signal.sigtimedwait({signal.SIGCHLD}, max(0, deadline - time.monotonic()))
 
 
 def run(command, *, cwd=None, env=None, stdin=subprocess.DEVNULL, timeout=60):
@@ -183,7 +196,7 @@ def run(command, *, cwd=None, env=None, stdin=subprocess.DEVNULL, timeout=60):
             while selector.get_map():
                 if time.monotonic() >= deadline:
                     raise Refused('command exceeded its review deadline')
-                for key, _ in selector.select(max(0, min(0.1, deadline - time.monotonic()))):
+                for key, _ in selector.select(max(0, deadline - time.monotonic())):
                     chunk = os.read(key.fileobj.fileno(), 8192)
                     if not chunk:
                         selector.unregister(key.fileobj)

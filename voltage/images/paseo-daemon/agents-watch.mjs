@@ -22,7 +22,8 @@ import { withAgents, buzzProviders, HEX_PUBKEY } from "./providers.mjs";
 import { configuredOwnedAgents, readAbouts as readAboutCache } from "./managed-config.mjs";
 import { ABOUTS_FILE, profileNote, reconcileNativeProfiles } from "./native-profiles.mjs";
 import { buzzProvidersFromConfig, createRestorer, daemonPass, restorable } from "./restore.mjs";
-import { applyWorkAccounts, assistantPolicy, loadWorkAccounts } from "./assistant-providers.mjs";
+import { watchInputs } from "./input-watch.mjs";
+import { applyWorkAccounts, assistantPolicy, loadWorkAccounts, workAccountsFile, SHARED_GRANT } from "./assistant-providers.mjs";
 
 const MAX_FILE_BYTES = 256 * 1024;
 const RELOAD_TIMEOUT_MS = 60_000;
@@ -314,13 +315,12 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   } catch (error) {
     restoreLog(`could not read the providers: ${String(error?.message ?? error).slice(0, 200)}`);
   }
-  for (;;) {
+  watchInputs([file, workAccountsFile(process.env), SHARED_GRANT, configFile, aboutsFile], async () => {
     try {
       ({ state } = await watchOnce({ state, readAgents, readConfig, readAbouts, readWorkAccounts, policy,
         reload: reloadDaemon, owner: process.env.BUZZ_PASEO_OWNER ?? "", log, restorer, abouts }));
     } catch (error) {
       log(`check failed: ${String(error?.message ?? error).slice(0, 200)}`);
     }
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
-  }
+  }, intervalMs);
 }

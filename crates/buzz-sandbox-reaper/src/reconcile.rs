@@ -286,8 +286,8 @@ pub fn record_pass(namespace: &str, result: &Result<Summary, String>) {
     }
 }
 
-/// The loop for one namespace: a pass every `interval`, and the Pod watch
-/// feeding [`Memory::observe_pod`] in between. Returns only on `cancel`; a
+/// Pod and Sandbox changes schedule a pass. The periodic pass also enforces
+/// age deadlines and recovers from disconnected watches. Returns only on `cancel`; a
 /// pass in flight finishes first (within [`PASS_DEADLINE`]).
 pub async fn run_namespace<S: CheckpointStore>(
     reconciler: Arc<Reconciler<S>>,
@@ -301,21 +301,35 @@ pub async fn run_namespace<S: CheckpointStore>(
     let mut receipts = watcher(pods, watcher::Config::default().labels(&pod_selector()))
         .default_backoff()
         .boxed();
+    let mut sandboxes = watcher(
+        reconciler.sandboxes(&name),
+        watcher::Config::default().labels(&selector()),
+    )
+    .default_backoff()
+    .boxed();
     let mut memory = Memory::default();
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Coalesce bursts without postponing the next pass on a busy namespace.
+    let mut scheduled = false;
     loop {
+        let mut dirty = false;
         tokio::select! {
             biased;
             () = cancel.cancelled() => return,
             _ = ticker.tick() => {
+                scheduled = false;
                 // Metrics, logs, and health record the outcome.
                 let _ = reconciler.pass_with_deadline(&name, &namespace, &mut memory, &health).await;
             }
             event = receipts.next() => match event {
-                Some(Ok(watcher::Event::Apply(pod) | watcher::Event::InitApply(pod)
-                    | watcher::Event::Delete(pod))) => memory.observe_pod(&pod),
-                Some(Ok(watcher::Event::Init | watcher::Event::InitDone)) => {}
+                Some(Ok(watcher::Event::Apply(pod) | watcher::Event::Delete(pod))) => {
+                    memory.observe_pod(&pod);
+                    dirty = true;
+                }
+                Some(Ok(watcher::Event::InitApply(pod))) => memory.observe_pod(&pod),
+                Some(Ok(watcher::Event::InitDone)) => dirty = true,
+                Some(Ok(watcher::Event::Init)) => {}
                 Some(Err(error)) => {
                     // The backoff re-establishes the watch; passes still run.
                     tracing::warn!(namespace = name, %error, "Pod watch failed; retrying");
@@ -326,6 +340,16 @@ pub async fn run_namespace<S: CheckpointStore>(
                 // and receipts come from passes alone.
                 None => receipts = futures_util::stream::pending().boxed(),
             },
+            event = sandboxes.next() => match event {
+                Some(Ok(watcher::Event::Apply(_) | watcher::Event::Delete(_) | watcher::Event::InitDone)) => dirty = true,
+                Some(Ok(_)) => {}
+                Some(Err(error)) => tracing::warn!(namespace = name, %error, "Sandbox watch failed; retrying"),
+                None => sandboxes = futures_util::stream::pending().boxed(),
+            },
+        }
+        if dirty && !scheduled {
+            scheduled = true;
+            ticker.reset_after(interval.min(Duration::from_millis(100)));
         }
     }
 }

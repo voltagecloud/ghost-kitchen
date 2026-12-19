@@ -2320,6 +2320,8 @@ only if still waiting. The agent container must be running in the original
 Pod owned by the Sandbox. A closed watch or expired version triggers a fresh
 snapshot within the same deadline. Allow direct clients time for both
 120-second phases and API overhead. Ready Pods return immediately.
+Grant watch on Sandboxes as well so recovery can observe Sandbox and Pod
+deletion. If a deletion watch fails, recovery retries reads within its deadline.
 
 Logs are JSON and name only event ids,
 operations and codes. The `buzz_ws_client` target is capped at `info`,

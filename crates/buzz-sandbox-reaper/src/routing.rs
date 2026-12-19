@@ -1351,7 +1351,7 @@ pub(crate) async fn revoked_sessions(
     };
     let deadline = tokio::time::Instant::now() + FENCE_DEADLINE;
     loop {
-        let mut pending = false;
+        let mut pending = None;
         for sandbox in sandboxes.list(&selector).await.map_err(|_| ())?.items {
             let (Some(name), Some(uid), true) = (
                 sandbox.metadata.name.as_deref(),
@@ -1360,7 +1360,11 @@ pub(crate) async fn revoked_sessions(
             ) else {
                 continue;
             };
-            pending = true;
+            pending = Some((
+                true,
+                name.to_owned(),
+                sandbox.metadata.resource_version.clone(),
+            ));
             if sandbox.metadata.deletion_timestamp.is_none() {
                 let mut params = bound(uid);
                 params.propagation_policy = Some(PropagationPolicy::Foreground);
@@ -1375,20 +1379,32 @@ pub(crate) async fn revoked_sessions(
             ) else {
                 continue;
             };
-            pending = true;
+            pending = Some((
+                false,
+                name.to_owned(),
+                pod.metadata.resource_version.clone(),
+            ));
             if pod.metadata.deletion_timestamp.is_none() {
                 let mut params = bound(uid);
                 params.grace_period_seconds = Some(1);
                 gone(pods.delete(name, &params).await)?;
             }
         }
-        if !pending {
+        let Some((sandbox, name, version)) = pending else {
             return Ok(());
-        }
+        };
         if tokio::time::Instant::now() >= deadline {
             return Err(());
         }
-        tokio::time::sleep(FENCE_POLL).await;
+        // Every matching object must disappear. Watch one outstanding deletion
+        // and re-list both kinds on wake, including any replacement generations.
+        use buzz_backend_kubernetes::watch::{object_changed, Observation};
+        let observed = Observation::Present(version.as_deref());
+        if sandbox {
+            object_changed(&sandboxes, &name, observed, deadline, FENCE_POLL).await;
+        } else {
+            object_changed(&pods, &name, observed, deadline, FENCE_POLL).await;
+        }
     }
 }
 

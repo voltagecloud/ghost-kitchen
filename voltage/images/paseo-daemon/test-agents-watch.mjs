@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { THREADS_ID, buzzProviders, isThreadsProvider, pluginProviders, withAgents } from "./providers.mjs";
 import { reconcileNativeProfiles } from "./native-profiles.mjs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { watchInputs } from "./input-watch.mjs";
+import { mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { buzz, checkOnce, createAboutRefresher, fetchAbouts, watchOnce } from "./agents-watch.mjs";
@@ -375,4 +376,33 @@ assert.equal(retained.size, 0);
   assert.deepEqual(applied.agents.providers, { claude: { enabled: false }, mine });
   assert.equal(accountReloads, 4);
   console.log("agents-watch work accounts: ok");
+}
+
+// A Kubernetes Secret update swaps ..data, leaving the public name unchanged.
+// Hold the first check open to exercise an update racing with reconciliation.
+{
+  const dir = await mkdtemp(path.join(os.tmpdir(), "projection-"));
+  const file = path.join(dir, "agents.json");
+  await symlink("..data/agents.json", file);
+  await symlink("old", path.join(dir, "..data"));
+  let checks = 0, release, observed, deadline;
+  const first = new Promise((resolve) => { release = resolve; });
+  const second = new Promise((resolve) => { observed = resolve; });
+  const close = watchInputs([file], async () => {
+    if (++checks === 1) await first;
+    else observed();
+  }, 60_000);
+  try {
+    await symlink("new", path.join(dir, "next"));
+    await rename(path.join(dir, "next"), path.join(dir, "..data"));
+    assert.equal(checks, 1);
+    release();
+    await Promise.race([second, new Promise((_, reject) => {
+      deadline = setTimeout(() => reject(new Error("missed Secret rotation")), 3000);
+    })]);
+  } finally {
+    clearTimeout(deadline);
+    close();
+    await rm(dir, { recursive: true, force: true });
+  }
 }
