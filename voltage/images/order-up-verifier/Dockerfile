@@ -27,7 +27,7 @@ RUN rustup component add rustfmt clippy && mv "$(rustc --print sysroot)" /opt/ru
 FROM node:22-trixie-slim@sha256:154ba2f4d6fec323d28e4f4bb86bba4677f1223391a1979cf521304e03a98dfa AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash build-essential ca-certificates clang cmake curl ffmpeg git jq just \
-        libssl-dev openssh-client pkg-config procps protobuf-compiler python3 ruby sqlite3 unzip \
+        libssl-dev mold openssh-client pkg-config procps protobuf-compiler python3 ruby sqlite3 unzip \
     && rm -rf /var/lib/apt/lists/* \
     && npm install --global --prefix /opt/pnpm --ignore-scripts --no-audit --no-fund pnpm@11.4.0 \
     && groupadd --gid 10001 verifier \
@@ -38,7 +38,13 @@ RUN --mount=type=bind,source=voltage/images/order-up-verifier/install-tools.sh,t
 COPY --from=toolchain /opt/rust /opt/rust
 COPY --chmod=0755 voltage/images/order-up-verifier/pnpm /usr/local/bin/pnpm
 COPY --chmod=0755 voltage/images/order-up-verifier/cargo-deny /usr/local/bin/cargo-deny
-ENV HOME=/tmp ORDER_UP_DATA_DIR=/etc/order-up PATH=/opt/rust/bin:${PATH}
+ENV HOME=/tmp \
+    ORDER_UP_DATA_DIR=/etc/order-up \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
+    PATH=/opt/rust/bin:${PATH}
 WORKDIR /tmp
 USER 10001:10001
 
