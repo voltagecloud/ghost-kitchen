@@ -147,8 +147,26 @@ test("reload rebuilds work account providers from the mounted file and never tou
   const both = await reconcileManagedConfig(added, { env: { ...env, ...accountsEnv }, read: async (file) =>
     file === "/roster" ? JSON.stringify([agent]) : files(JSON.stringify({ version: 1, accounts: [account] }))(file) });
   assert.ok(both.agents.providers.frigg && both.agents.providers[providerId]);
+  // v2 accounts (Codex broker grant + Gemini) reconcile without leaking secrets.
+  const geminiId = `wa_${"e".repeat(26)}`;
+  const geminiProviderId = `wa-${"e".repeat(26)}`;
+  const geminiLogin = Buffer.from(JSON.stringify({ auth_method: "consumer", id_token_email: "alice@voltage.cloud", token: { access_token: "synthetic-gem" } })).toString("base64");
+  const codexGrantAccount = {
+    id: account.id, provider: "codex", alias: "Acme Broker",
+    grant: { url: "https://codex-refresh.buzz-sandbox-manager.svc.cluster.local:8443/oauth/token", ca_certificate: "-----BEGIN CERTIFICATE-----\nfixture", refresh_token: `${account.id}.${"f".repeat(32)}.seed` },
+  };
+  const v2 = await reconcileManagedConfig(start, {
+    env: accountsEnv,
+    read: files(JSON.stringify({ version: 2, accounts: [codexGrantAccount, { id: geminiId, provider: "gemini", alias: "Acme Gemini", login: geminiLogin }] })),
+  });
+  assert.equal(v2.agents.providers[providerId].extends, "codex");
+  assert.equal(v2.agents.providers[geminiProviderId].extends, "acp");
+  assert.equal(v2.agents.providers[geminiProviderId].label, "Personal assistant (Gemini · Acme Gemini)");
+  assert.equal(v2.agents.providers[geminiProviderId].options.auto_accept, false);
+  assert.equal(JSON.stringify(v2).includes(geminiLogin), false, "config.json never holds a Gemini login");
+  assert.equal(JSON.stringify(v2).includes(codexGrantAccount.grant.refresh_token), false, "config.json never holds a broker grant");
   // An invalid file keeps the current account providers; reload still succeeds.
-  for (const invalid of ['{"version":2,"accounts":[]}', "{bad", "x".repeat(64 * 1024 + 1)]) {
+  for (const invalid of ['{"version":3,"accounts":[]}', "{bad", "x".repeat(256 * 1024 + 1)]) {
     assert.deepEqual(await reconcileManagedConfig(added, { env: accountsEnv, read: files(invalid) }), added);
   }
   assert.deepEqual(await reconcileManagedConfig(added, { env: accountsEnv, read: async () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); } }), added);

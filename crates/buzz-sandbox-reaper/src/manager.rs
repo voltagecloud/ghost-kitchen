@@ -1424,6 +1424,18 @@ impl Manager {
                 .await,
         )
         .await;
+        // Direct-job Sandboxes carry job-event env + isolated pod options without
+        // a `job-bind-*` Secret, so an ordinary mention launch hits `config_differs`
+        // against the live job Sandbox. Recognize that already-live direct-job
+        // Sandbox as running cleanly so mentions/worker does not post a spurious
+        // SETTINGS_ADVISORY into the active job thread.
+        if response["code"].as_str() == Some("config_differs")
+            && self
+                .live_direct_job_sandbox(developer, owner, agent, start.scope())
+                .await
+        {
+            return serde_json::json!({"ok": true, "already_running": true});
+        }
         // An ordinary deploy never resumes an ended session. `recovery_interrupted`
         // means a recovery deleted the tombstone and stopped; recovering again
         // finishes it from the provider's recovery journal.
@@ -1444,6 +1456,58 @@ impl Manager {
                 .await,
         )
         .await
+    }
+
+    /// Whether a live, running direct-job Sandbox (`job-journal` volume) already
+    /// serves `(owner, agent, channel, thread)` in `developer.namespace`.
+    async fn live_direct_job_sandbox(
+        &self,
+        developer: &Developer,
+        owner: PublicKey,
+        agent: PublicKey,
+        scope: &serde_json::Value,
+    ) -> bool {
+        let (Some(channel), Some(root)) = (
+            scope["channel_id"].as_str().filter(|c| !c.is_empty()),
+            scope["thread_root"].as_str().filter(|r| !r.is_empty()),
+        ) else {
+            return false;
+        };
+        let agent_hex = agent.to_hex();
+        let owner_hex = owner.to_hex();
+        let api: kube::Api<kube::core::DynamicObject> = kube::Api::namespaced_with(
+            self.client.clone(),
+            &developer.namespace,
+            &buzz_backend_kubernetes::lifecycle::sandbox_resource(),
+        );
+        let Ok(list) = api
+            .list(&kube::api::ListParams::default().labels(&format!(
+                "sandbox.voltage.cloud/agent-pubkey={}",
+                &agent_hex[..32]
+            )))
+            .await
+        else {
+            return false;
+        };
+        list.items.iter().any(|sandbox| {
+            use buzz_backend_kubernetes::lifecycle::{self, Lifecycle, OperatingMode};
+            let has_job_journal = sandbox.data["spec"]["podTemplate"]["spec"]["volumes"]
+                .as_array()
+                .is_some_and(|volumes| {
+                    volumes
+                        .iter()
+                        .any(|volume| volume["name"].as_str() == Some("job-journal"))
+                });
+            has_job_journal
+                && sandbox.metadata.deletion_timestamp.is_none()
+                && Lifecycle::of(sandbox) == Lifecycle::Live
+                && OperatingMode::of(sandbox) == OperatingMode::Running
+                && lifecycle::annotation(sandbox, lifecycle::ANNOTATION_PUBKEY_FULL)
+                    == Some(agent_hex.as_str())
+                && lifecycle::annotation(sandbox, lifecycle::OWNER) == Some(owner_hex.as_str())
+                && lifecycle::annotation(sandbox, lifecycle::CHANNEL) == Some(channel)
+                && lifecycle::annotation(sandbox, lifecycle::THREAD) == Some(root)
+        })
     }
 
     /// Run one checked start launch for `agent` of `owner`: bind it to its

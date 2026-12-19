@@ -188,6 +188,11 @@ class BootstrapTests(unittest.TestCase):
                          ('refresh_token', 'bob.' + 'a' * 32 + '.seed')]:
             with self.assertRaises(profile.Refused):
                 profile.validate_codex_login({**login, key: bad}, 'alice')
+        routed = {**login, 'refresh_token': 'wa_' + 'a' * 26 + '.' + 'b' * 32 + '.seed'}
+        profile.validate_codex_login(routed, routed=True)
+        for bad in ['alice.' + 'b' * 32 + '.seed', 'wa_UPPER' + 'a' * 21 + '.' + 'b' * 32 + '.seed']:
+            with self.assertRaises(profile.Refused):
+                profile.validate_codex_login({**routed, 'refresh_token': bad}, routed=True)
 
 
 if __name__ == '__main__':

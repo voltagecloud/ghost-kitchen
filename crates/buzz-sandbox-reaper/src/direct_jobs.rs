@@ -1950,4 +1950,64 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn mention_launch_recognizes_live_direct_job_sandbox_without_config_differs() {
+        let f = TestFixture::new().await;
+        let channel_id = "11111111-2222-4333-8444-555555555555";
+        let thread_root = "b".repeat(64);
+        let (status, start) = f
+            .post(
+                "/v1/jobs/start",
+                Some(&f.token),
+                json!({
+                    "developer": "dev",
+                    "agent_pubkey": f.agent.public_key().to_hex(),
+                    "channel_id": channel_id,
+                    "thread_root": thread_root,
+                    "job_events": {
+                        "scope": {
+                            "kitchen": "kitchen-1",
+                            "run": "run-mention-check",
+                            "session": "session-mention-check",
+                            "attempt": "attempt-1",
+                            "project": "order-up"
+                        },
+                        "ingest_url": "http://order-up.buzz-paseo.svc.cluster.local:8741/api/v1/job-events",
+                        "ingest_token": "scoped-http-ingest-token"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "direct job start failed: {start}");
+
+        // Mentioning the agent in that active direct-job thread encounters the
+        // live job-journal Sandbox (whose isolated pod options + job env differ
+        // from an ordinary mention deploy) and treats it cleanly as already
+        // running rather than returning `config_differs` (which would post a
+        // spurious SETTINGS_ADVISORY into the job thread).
+        let mention = nostr::EventBuilder::new(nostr::Kind::Custom(9), "@agent status?")
+            .tags([
+                nostr::Tag::parse(["h", channel_id]).unwrap(),
+                nostr::Tag::parse(["e", &thread_root, "", "root"]).unwrap(),
+                nostr::Tag::public_key(f.agent.public_key()),
+            ])
+            .sign_with_keys(&f.owner)
+            .unwrap();
+        let reply = f
+            .manager
+            .start_mention(
+                f.owner.public_key(),
+                f.agent.public_key(),
+                "wss://relay.example.invalid",
+                &mention,
+                None,
+            )
+            .await;
+        assert_eq!(
+            reply["ok"], true,
+            "mention on live direct-job thread must succeed cleanly: {reply}"
+        );
+        assert_eq!(reply["already_running"], true);
+    }
 }

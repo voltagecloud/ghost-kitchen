@@ -1291,3 +1291,119 @@ async fn concurrent_revoke_during_codex_claim_cleans_up_broker_secret_and_fails(
         "broker Secret was orphaned after concurrent revoke"
     );
 }
+
+/// Finishing a sign-in preserves the owner's stored `model_policy`.
+#[tokio::test]
+async fn signin_mark_preserves_existing_model_policy() {
+    let f = fixture(Status::Pending).await;
+    let store = Store::load(f.client.clone(), NS, owner().public_key())
+        .await
+        .unwrap();
+    let policy = crate::model_policy::ModelPolicy::defaults();
+    Store::write_with_policy(
+        f.client.clone(),
+        NS,
+        owner().public_key(),
+        &store.revision,
+        store.accounts,
+        store.pool,
+        Some(policy.clone()),
+    )
+    .await
+    .unwrap();
+    let verified = r#"{"logged_in":true,"auth_method":"claude.ai","subscription_type":"max","email":"owner@example.invalid","inconclusive":false}"#;
+    start(&f.context(), &claude(), Flow::Browser).await.unwrap();
+    f.finish("Succeeded", Some(verified));
+    assert_eq!(
+        status(&f.context(), &claude()).await.unwrap()["state"],
+        "ready"
+    );
+    let updated = Store::load(f.client.clone(), NS, owner().public_key())
+        .await
+        .unwrap();
+    assert_eq!(updated.model_policy, Some(policy));
+}
+
+/// Renewing a legacy `at-` Codex account via unified browser sign-in preserves
+/// `model_policy` and clears `codex_worker` + legacy `token` so `Store::parse`
+/// accepts the upgraded broker-grant entry.
+#[tokio::test]
+async fn unified_codex_renew_preserves_model_policy_and_clears_legacy_worker() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    let mut f = fixture(Status::Ready).await;
+    let codex_id = format!("wa_{}", "m".repeat(26));
+    let codex_key = claude_key(&codex_id).unwrap();
+    let legacy_token = AccountToken::new(format!("at-{}", "9".repeat(24)));
+    let store = Store::load(f.client.clone(), NS, owner().public_key())
+        .await
+        .unwrap();
+    let mut accounts = store.accounts.clone();
+    accounts.push(Stored {
+        id: codex_id.clone(),
+        provider: CODEX.into(),
+        alias: "Codex".into(),
+        org: None,
+        status: Status::Ready,
+        created_at: 2,
+        gemini_login: None,
+        codex_worker: Some(crate::work_accounts::CodexWorker::Active(
+            legacy_token.clone(),
+        )),
+        codex_grant: None,
+        token: Some(legacy_token),
+        token_expires_at: None,
+    });
+    let policy = crate::model_policy::ModelPolicy::defaults();
+    Store::write_with_policy(
+        f.client.clone(),
+        NS,
+        owner().public_key(),
+        &store.revision,
+        accounts,
+        store.pool,
+        Some(policy.clone()),
+    )
+    .await
+    .unwrap();
+    f.codex_broker = Some(
+        WorkAccountCodexBroker::new(
+            f.client.clone(),
+            crate::codex_login::OAuth::local("http://127.0.0.1:1/oauth/token").unwrap(),
+            [NS.to_owned()],
+            "https://codex-refresh.buzz-sandbox-manager.svc.cluster.local:8443/oauth/token".into(),
+            "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n".into(),
+        )
+        .unwrap(),
+    );
+
+    start(&f.context(), &codex_id, Flow::Browser).await.unwrap();
+    {
+        let mut st = f.state.lock().unwrap();
+        let pod = st.bare_pods.get_mut(&signin_pod(codex_key)).unwrap();
+        pod["status"] = json!({"phase": "Running", "podIP": "10.0.0.11"});
+    }
+    let jwt = |claims: Value| format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()));
+    f.link.set_claim(ClaimedCredential::Codex {
+        tokens: crate::codex_login::Tokens {
+            id_token: jwt(json!({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-m"}})),
+            access_token: jwt(json!({"exp": 1_900_000_000i64})),
+            refresh_token: "rt-migrated".into(),
+            account_id: "acct-m".into(),
+        },
+        email: Some("migrated@voltage.cloud".into()),
+    });
+    let reply = status(&f.context(), &codex_id).await.unwrap();
+    assert_eq!(reply["state"], "ready");
+
+    let updated = Store::load(f.client.clone(), NS, owner().public_key())
+        .await
+        .unwrap();
+    assert_eq!(updated.model_policy, Some(policy));
+    let saved = updated.get(&codex_id).unwrap();
+    assert_eq!(saved.status, Status::Ready);
+    assert!(saved.codex_worker.is_none());
+    assert!(saved.token.is_none());
+    assert!(saved.codex_grant().is_some());
+}

@@ -1,9 +1,10 @@
 // Hosted work accounts: file validation, provider generation and the account
 // launcher with fake native CLIs. All tokens are synthetic.
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,25 +12,44 @@ import {
   LAUNCHER, MAX_WORK_ACCOUNTS_BYTES, NODE, displayAlias, launchedAccount, parseWorkAccounts, readWorkAccounts,
   workAccountLabel, workAccountsFile,
 } from "./usage/server/work-accounts.mjs";
-import { assistantPolicy, assistantProvider, withWorkAccounts, workAccountProviders } from "./assistant-providers.mjs";
+import { DISABLED_PASEO_TOOLS, assistantPolicy, assistantProvider, withWorkAccounts, workAccountProviders } from "./assistant-providers.mjs";
 import { EXIT_CONFIG, EXIT_REVOKED, EXIT_USAGE, runWorkAccount } from "./work-account-launch.mjs";
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const id = (letter) => `wa_${letter.repeat(26)}`;
 const claude = { id: id("a"), provider: "claude", alias: "Acme Claude", token: "sk-ant-oat01-synthetic-claude" };
 const codex = { id: id("b"), provider: "codex", alias: "Acme GPT", token: "at-synthetic-codex" };
+const codexGrant = {
+  id: id("d"),
+  provider: "codex",
+  alias: "Acme ChatGPT Broker",
+  grant: {
+    url: "https://codex-refresh.buzz-sandbox-manager.svc.cluster.local:8443/oauth/token",
+    ca_certificate: "-----BEGIN CERTIFICATE-----\nsynthetic-ca\n-----END CERTIFICATE-----\n",
+    refresh_token: `${id("d")}.${"f".repeat(32)}.seed`,
+  },
+};
+const geminiLoginPayload = (email = "alice@voltage.cloud", overrides = {}) => Buffer.from(JSON.stringify({
+  auth_method: "consumer",
+  id_token_email: email,
+  token: { access_token: "synthetic-gemini-access", refresh_token: "synthetic-gemini-refresh" },
+  ...overrides,
+})).toString("base64");
+const gemini = { id: id("e"), provider: "gemini", alias: "Acme Gemini", login: geminiLoginPayload() };
 const file = (accounts, version = 1) => JSON.stringify({ version, accounts });
 
-// Parsing: strict shape, bounded size, and no value in any error.
+// Parsing: strict shape (v1 and v2), bounded size, and no value in any error.
 assert.deepEqual(parseWorkAccounts(file([codex, claude])), [codex, claude], "file order is kept");
 assert.deepEqual(parseWorkAccounts(file([])), []);
+assert.deepEqual(parseWorkAccounts(file([claude, codexGrant, codex, gemini], 2)), [claude, codexGrant, codex, gemini], "v2 supports all 3 providers");
 for (const [row, text, message] of [
   ["not JSON", `{"version":1,"accounts":[{"token":"${claude.token}"`, /not valid JSON/],
-  ["unknown version", file([claude], 2), /unsupported version/],
+  ["unknown version", file([claude], 3), /unsupported version/],
   ["extra top-level key", JSON.stringify({ version: 1, accounts: [], extra: 1 }), /only version and accounts/],
   ["accounts not an array", JSON.stringify({ version: 1, accounts: {} }), /array of at most 32/],
   ["too many accounts", file(Array.from({ length: 33 }, () => codex)), /at most 32/],
-  ["unknown provider", file([{ ...claude, provider: "gemini" }]), /provider is not supported/],
+  ["gemini in v1", file([{ ...claude, provider: "gemini" }], 1), /provider is not supported/],
+  ["unknown provider v2", file([{ ...claude, provider: "unknown" }], 2), /provider is not supported/],
   ["bad id", file([{ ...claude, id: "wa_UPPER" }]), /id is invalid/],
   ["duplicate id", file([claude, { ...codex, id: claude.id }]), /id is duplicated/],
   ["extra account key", file([{ ...claude, extra: true }]), /only id, provider, alias and token/],
@@ -39,10 +59,21 @@ for (const [row, text, message] of [
   ["codex token prefix", file([{ ...codex, token: "sk-ant-oat01-x" }]), /not a valid ChatGPT token/],
   ["token whitespace", file([{ ...codex, token: "at-a b" }]), /token is not valid|not a valid ChatGPT token/],
   ["bare prefix", file([{ ...codex, token: "at-" }]), /not a valid ChatGPT token/],
+  ["v2 codex mixed grant and token", file([{ ...codexGrant, token: codex.token }], 2), /only id, provider, alias and grant/],
+  ["v2 codex grant wrong account id", file([{ ...codexGrant, grant: { ...codexGrant.grant, refresh_token: `${id("b")}.${"f".repeat(32)}.seed` } }], 2), /not a valid ChatGPT broker grant/],
+  ["v2 codex grant http url", file([{ ...codexGrant, grant: { ...codexGrant.grant, url: "http://broker.invalid/oauth/token" } }], 2), /not a valid ChatGPT broker grant/],
+  ["v2 codex grant wrong path", file([{ ...codexGrant, grant: { ...codexGrant.grant, url: "https://broker.invalid/other" } }], 2), /not a valid ChatGPT broker grant/],
+  ["v2 codex grant bad cert", file([{ ...codexGrant, grant: { ...codexGrant.grant, ca_certificate: "not-a-cert" } }], 2), /not a valid ChatGPT broker grant/],
+  ["v2 gemini bad base64", file([{ ...gemini, login: "not-base64!!!" }], 2), /not a valid Gemini sign-in/],
+  ["v2 gemini non-voltage email", file([{ ...gemini, login: geminiLoginPayload("alice@gmail.com") }], 2), /not a valid Gemini sign-in/],
+  ["v2 gemini non-consumer auth", file([{ ...gemini, login: geminiLoginPayload("alice@voltage.cloud", { auth_method: "adc" }) }], 2), /not a valid Gemini sign-in/],
+  ["v2 gemini empty token", file([{ ...gemini, login: geminiLoginPayload("alice@voltage.cloud", { token: {} }) }], 2), /not a valid Gemini sign-in/],
   ["oversized", `${file([claude])}${" ".repeat(MAX_WORK_ACCOUNTS_BYTES)}`, /exceeds/],
 ]) {
   assert.throws(() => parseWorkAccounts(text), (error) => message.test(error.message) &&
-    !error.message.includes(claude.token) && !error.message.includes(codex.token), row);
+    !error.message.includes(claude.token) && !error.message.includes(codex.token) &&
+    !error.message.includes(codexGrant.grant.refresh_token) && !error.message.includes(gemini.login) &&
+    !error.message.includes("alice@gmail.com"), row);
 }
 assert.equal(parseWorkAccounts(file([{ ...claude, alias: "😀".repeat(48) }]))[0].alias.length, 96, "aliases count code points");
 
@@ -58,20 +89,28 @@ assert.equal(workAccountLabel({ ...codex, alias: "Ops⁦" }), "Personal assistan
 
 // Provider generation: identical restrictions to the profile assistant.
 const policy = assistantPolicy({});
-const providers = workAccountProviders([codex, claude], policy);
-assert.deepEqual(Object.keys(providers), [`wa-${"b".repeat(26)}`, `wa-${"a".repeat(26)}`]);
-for (const account of [claude, codex]) {
+const providers = workAccountProviders([codex, claude, gemini], policy);
+assert.deepEqual(Object.keys(providers), [`wa-${"b".repeat(26)}`, `wa-${"a".repeat(26)}`, `wa-${"e".repeat(26)}`]);
+for (const account of [claude, codex, gemini]) {
   const entry = providers[`wa-${account.id.slice(3)}`];
   const { extends: base, label, command, env, ...restrictions } = entry;
   const { label: _profileLabel, env: profileEnv, ...profileRestrictions } = assistantProvider(account.provider, policy);
-  assert.equal(base, account.provider);
+  assert.equal(base, account.provider === "gemini" ? "acp" : account.provider);
   assert.equal(label, workAccountLabel(account));
   assert.deepEqual(command, [NODE, LAUNCHER, account.id, account.provider]);
   assert.deepEqual(restrictions, profileRestrictions);
   assert.deepEqual(env, { ...profileEnv, CLAUDE_CODE_OAUTH_TOKEN: "", CODEX_ACCESS_TOKEN: "" });
-  assert.equal(JSON.stringify(entry).includes(account.token), false);
+  assert.equal(JSON.stringify(entry).includes(account.token ?? account.login), false);
   assert.equal(launchedAccount({ command: command[0], args: command.slice(1) }, account.provider), account.id);
 }
+const geminiEntry = providers[`wa-${gemini.id.slice(3)}`];
+assert.equal(geminiEntry.label, "Personal assistant (Gemini · Acme Gemini)");
+assert.equal(geminiEntry.options.auto_accept, false);
+assert.deepEqual(geminiEntry.options.clientCapabilities, { terminal: false, fs: { readTextFile: false, writeTextFile: false } });
+assert.deepEqual(geminiEntry.paseoTools, { enabled: true, disabledTools: [...DISABLED_PASEO_TOOLS] });
+assert.equal(geminiEntry.env.GEMINI_API_KEY, "");
+assert.equal(geminiEntry.env.GOOGLE_API_KEY, "");
+assert.equal(geminiEntry.env.AGY_ADC_AUTH, "");
 assert.equal(launchedAccount({ command: NODE, args: [LAUNCHER, claude.id, "claude"] }, "codex"), null);
 
 // Replacing accounts removes only reserved account ids, never user providers.
@@ -145,10 +184,10 @@ setInterval(() => {}, 1000);
   // Refusals never start the CLI and never fall back to the profile token.
   for (const [row, argv, accounts, code] of [
     ["bad id", ["wa_bad", "claude", "exit"], file([claude]), EXIT_USAGE],
-    ["bad provider", [claude.id, "gemini", "exit"], file([claude]), EXIT_USAGE],
+    ["bad provider", [claude.id, "unknown", "exit"], file([claude]), EXIT_USAGE],
     ["missing account", [codex.id, "codex", "exit"], file([claude]), EXIT_CONFIG],
     ["provider mismatch", [claude.id, "codex", "exit"], file([claude]), EXIT_CONFIG],
-    ["invalid file", [claude.id, "claude", "exit"], file([claude], 2), EXIT_CONFIG],
+    ["invalid file", [claude.id, "claude", "exit"], file([claude], 3), EXIT_CONFIG],
     ["absent file", [claude.id, "claude", "exit"], null, EXIT_CONFIG],
   ]) {
     await rm(report, { force: true });
@@ -247,7 +286,141 @@ setInterval(() => {}, 1000);
   assert.equal(missing.status, EXIT_CONFIG);
   assert.match(missing.stderr, /is not configured/);
   assert.equal(missing.stdout, "", "nothing on the protocol stream");
-  console.log("PASS work account launcher: token isolation, refusals, signals, revocation and SIGKILL fallback");
+
+  // v2 Codex broker grant launcher: uses shared bootstrap, private CODEX_HOME, and cleans up.
+  const codexRoot = path.join(temporary, "paseo-codex");
+  const codexFake = path.join(temporary, "fake-codex.mjs");
+  await writeFile(codexFake, `#!${process.execPath}
+import { readFileSync, statSync, writeFileSync } from "node:fs";
+const [mode] = process.argv.slice(2);
+const authPath = process.env.CODEX_HOME + "/auth.json";
+const auth = JSON.parse(readFileSync(authPath, "utf8"));
+writeFileSync(process.env.FAKE_REPORT, JSON.stringify({
+  args: process.argv.slice(2),
+  codexHome: process.env.CODEX_HOME,
+  caCert: process.env.CODEX_CA_CERTIFICATE,
+  refreshUrl: process.env.CODEX_REFRESH_TOKEN_URL_OVERRIDE,
+  authMode: statSync(authPath).mode & 0o777,
+  accountId: auth.tokens.account_id,
+  cleared: ["CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY"].filter((k) => k in process.env),
+}));
+if (mode === "exit") process.exit(0);
+setInterval(() => {}, 1000);
+`);
+  await chmod(codexFake, 0o755);
+  const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "acct-broker" } };
+  const brokerReply = {
+    access_token: "synthetic-broker-access",
+    account_id: "acct-broker",
+    id_token: "e30." + Buffer.from(JSON.stringify(claims)).toString("base64url") + ".fake",
+    refresh_token: codexGrant.grant.refresh_token.replace(/\.seed$/, `.${randomUUID()}`),
+  };
+  await writeFile(accountsFile, file([codexGrant], 2));
+  await rm(report, { force: true });
+  const brokerRes = await run([codexGrant.id, "codex", "exit"], {
+    env: { ...env, HOME: temporary, GEMINI_API_KEY: "gem-key" },
+    binaries: { ...binaries, codex: codexFake },
+    exchange: async () => brokerReply,
+    codexRoot,
+  }).result;
+  assert.deepEqual(brokerRes, { code: 0 });
+  const brokerInfo = await reported();
+  assert.equal(brokerInfo.refreshUrl, codexGrant.grant.url);
+  assert.equal(brokerInfo.authMode, 0o600);
+  assert.equal(brokerInfo.accountId, "acct-broker");
+  assert.deepEqual(brokerInfo.cleared, []);
+  assert.deepEqual(await readdir(codexRoot), [], "temp CODEX_HOME removed on exit");
+
+  // Revoking a broker Codex work account stops the CLI and removes temp CODEX_HOME.
+  await rm(report, { force: true });
+  const brokerLive = run([codexGrant.id, "codex", "wait"], {
+    env: { ...env, HOME: temporary },
+    binaries: { ...binaries, codex: codexFake },
+    exchange: async () => brokerReply,
+    codexRoot,
+  });
+  await until(() => exists(report));
+  await writeFile(accountsFile, file([], 2));
+  assert.deepEqual(await brokerLive.result, { code: EXIT_REVOKED });
+  assert.deepEqual(await readdir(codexRoot), [], "temp CODEX_HOME removed on revoke");
+
+  // v2 Gemini launcher: private 0700 temp HOME, agy login --status check, env scrub, cleanup.
+  const geminiRoot = path.join(temporary, "paseo-gemini");
+  const geminiFake = path.join(temporary, "fake-agy.mjs");
+  await writeFile(geminiFake, `#!${process.execPath}
+import { readFileSync, statSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const tokenPath = process.env.HOME + "/.gemini/antigravity-cli/antigravity-oauth-token";
+const saved = JSON.parse(readFileSync(tokenPath, "utf8"));
+if (args[0] === "login" && args[1] === "--status") {
+  if (process.env.FAKE_AGY_STATUS === "wrong-email") {
+    console.log("Signed in as alice@gmail.com (Google OAuth).");
+    process.exit(0);
+  }
+  if (process.env.FAKE_AGY_STATUS === "fail") process.exit(1);
+  console.log("Signed in as " + saved.id_token_email + " (Google OAuth).");
+  process.exit(0);
+}
+writeFileSync(process.env.FAKE_REPORT, JSON.stringify({
+  args,
+  home: process.env.HOME,
+  homeMode: statSync(process.env.HOME).mode & 0o777,
+  tokenMode: statSync(tokenPath).mode & 0o777,
+  email: saved.id_token_email,
+  cleared: ["GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"].filter((k) => k in process.env),
+}));
+if (args.includes("--exit-now")) process.exit(0);
+if (args[0] === "acp") process.exit(0);
+setInterval(() => {}, 1000);
+`);
+  await chmod(geminiFake, 0o755);
+  await writeFile(accountsFile, file([gemini], 2));
+  await rm(report, { force: true });
+  const geminiEnv = {
+    ...env,
+    GEMINI_API_KEY: "gem-secret",
+    GOOGLE_API_KEY: "goog-secret",
+    AGY_ADC_AUTH: "1",
+  };
+  const gemRes = await run([gemini.id, "gemini"], {
+    env: geminiEnv,
+    binaries: { ...binaries, gemini: geminiFake },
+    geminiRoot,
+  }).result;
+  assert.deepEqual(gemRes, { code: 0 });
+  const gemInfo = await reported();
+  assert.deepEqual(gemInfo.args, ["acp", "--disable-telemetry"], "defaults to agy acp --disable-telemetry");
+  assert.equal(gemInfo.homeMode, 0o700);
+  assert.equal(gemInfo.tokenMode, 0o600);
+  assert.equal(gemInfo.email, "alice@voltage.cloud");
+  assert.deepEqual(gemInfo.cleared, []);
+  assert.deepEqual(await readdir(geminiRoot), [], "temp Gemini HOME removed on exit");
+
+  // Gemini refuses and cleans up if agy login --status does not match @voltage.cloud.
+  await rm(report, { force: true });
+  await writeFile(path.join(temporary, "fake-agy-wrong.mjs"), `#!${process.execPath}\nconsole.log("Signed in as alice@gmail.com (Google OAuth).");\n`);
+  await chmod(path.join(temporary, "fake-agy-wrong.mjs"), 0o755);
+  assert.deepEqual(await run([gemini.id, "gemini"], {
+    env: geminiEnv,
+    binaries: { ...binaries, gemini: path.join(temporary, "fake-agy-wrong.mjs") },
+    geminiRoot,
+  }).result, { code: EXIT_CONFIG });
+  assert.equal(await exists(report), false, "refused Gemini must not launch ACP");
+  assert.deepEqual(await readdir(geminiRoot), [], "refused Gemini cleans up temp HOME");
+
+  // Revoking a Gemini work account stops the CLI and cleans up temp HOME.
+  await rm(report, { force: true });
+  const gemLive = run([gemini.id, "gemini", "wait"], {
+    env: geminiEnv,
+    binaries: { ...binaries, gemini: geminiFake },
+    geminiRoot,
+  });
+  await until(() => exists(report));
+  await writeFile(accountsFile, file([], 2));
+  assert.deepEqual(await gemLive.result, { code: EXIT_REVOKED });
+  assert.deepEqual(await readdir(geminiRoot), [], "revoked Gemini cleans up temp HOME");
+
+  console.log("PASS work account launcher: Claude, Codex (token & broker grant), Gemini, refusals, signals, revocation and SIGKILL fallback");
 } finally {
   await rm(temporary, { recursive: true, force: true });
 }

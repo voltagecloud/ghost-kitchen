@@ -66,6 +66,7 @@ fn store(accounts: Vec<Stored>) -> Store {
     Store {
         accounts,
         pool: Pool::default(),
+        model_policy: None,
         revision: "1".into(),
     }
 }
@@ -187,11 +188,15 @@ async fn a_claude_delivery_scrubs_codex_settings_from_every_environment() {
         profile: "arn:aws:iam::000000000000:role/synthetic".into(),
         isolated: false,
         token: None,
+        model: None,
+        effort: None,
+        policy_active: false,
         admission: Admission {
             owner: owner().public_key(),
             route: route('a', CLAUDE),
             login: None,
             codex: None,
+            codex_grant: None,
             claude_token: None,
         },
     };
@@ -1384,7 +1389,7 @@ async fn a_deploy_rereads_its_registration_after_the_scan() {
     saved.save(client.clone(), NS).await.unwrap();
     assert_eq!(
         deploy_setting(&api, owner, agent, RELAY).await.unwrap(),
-        Some((Some(Setting::Default), Some(Setting::Default)))
+        Some((Some(Setting::Default), Some(Setting::Default), None))
     );
     let state = routed(
         vec![account('a', "codex", Status::Ready, None)],
@@ -1410,6 +1415,7 @@ async fn codex_admission_rechecks_the_worker_credential_after_sandbox_creation()
         route: route('a', CODEX),
         login: None,
         codex: Some(serde_json::from_value(json!("at-fixture")).unwrap()),
+        codex_grant: None,
         claude_token: None,
     };
     admission.admit(&client, NS).await.unwrap();
@@ -1649,4 +1655,189 @@ async fn selection_does_not_wait_for_a_slow_report() {
     assert_eq!(resolved(picked), id('a'));
     assert!(!refreshing.is_finished());
     refreshing.abort();
+}
+
+#[test]
+fn expired_claude_tokens_are_skipped_in_explicit_and_pool_selection() {
+    let mut expired = account('a', CLAUDE, Status::Ready, None);
+    expired.token = Some(AccountToken::new("sk-ant-oat01-expired".into()));
+    expired.token_expires_at = Some(1_000);
+    let mut fresh = account('b', CLAUDE, Status::Ready, None);
+    fresh.token = Some(AccountToken::new("sk-ant-oat01-fresh".into()));
+    fresh.token_expires_at = Some(2_000);
+    let s = store(vec![expired.clone(), fresh.clone()]);
+
+    // At t=1000 (now >= token_expires_at), explicit list skips 'a' and selects 'b'.
+    let picked = select_at(
+        &[entry('a', CLAUDE), entry('b', CLAUDE)],
+        &s,
+        &no_pool(),
+        Requester::Owner,
+        false,
+        |_| None,
+        |_| false,
+        1_000,
+    )
+    .expect("selects fresh account");
+    assert_eq!(picked.account, id('b'));
+
+    // Before expiry (t=999), 'a' is still selected.
+    let before = select_at(
+        &[entry('a', CLAUDE), entry('b', CLAUDE)],
+        &s,
+        &no_pool(),
+        Requester::Owner,
+        false,
+        |_| None,
+        |_| false,
+        999,
+    )
+    .expect("selects before expiry");
+    assert_eq!(before.account, id('a'));
+
+    // Pool selection skips expired account 'a' in tier 1 and picks 'b' in tier 2.
+    let pool = Pool {
+        tiers: vec![vec![id('a')], vec![id('b')]],
+    };
+    let pooling = Pooling {
+        pool: &pool,
+        fallback: Fallback::None,
+        compatible: &[CLAUDE, CODEX, GEMINI],
+        spread: 0,
+    };
+    let from_pool_picked = select_at(
+        &[Entry::Select(Default::default())],
+        &s,
+        &pooling,
+        Requester::Owner,
+        false,
+        |_| None,
+        |_| false,
+        1_000,
+    )
+    .expect("pool skips expired Claude");
+    assert_eq!(from_pool_picked.account, id('b'));
+
+    // If only an expired Claude account exists in explicit list, refuse with OnHold.
+    let err = select_at(
+        &[entry('a', CLAUDE)],
+        &store(vec![expired]),
+        &no_pool(),
+        Requester::Owner,
+        false,
+        |_| None,
+        |_| false,
+        1_000,
+    )
+    .unwrap_err();
+    assert_eq!(err.0, Refusal::OnHold);
+}
+
+#[tokio::test]
+async fn codex_broker_grant_and_model_policy_apply_model_and_effort() {
+    let state = Arc::new(Mutex::new(sandbox_fake::State::default()));
+    let client = sandbox_fake::client(&state);
+    let grant = CodexBrokerGrant {
+        url: "https://codex-refresh.buzz-sandbox-manager.svc.cluster.local:8443/oauth/token".into(),
+        ca_certificate: "-----BEGIN CERTIFICATE-----\nsynthetic\n-----END CERTIFICATE-----\n"
+            .into(),
+        refresh_token: format!("{}.{}.seed", id('b'), "a".repeat(32)),
+    };
+    assert!(grant.allowed(&id('b')));
+    assert!(!grant.allowed(&id('c')));
+    assert!(!format!("{grant:?}").contains(&grant.refresh_token));
+
+    let make_deploy = |cmd: &str| {
+        let mut agent_launch = launch();
+        agent_launch["launch"]["command"] = json!(cmd);
+        let mut req = buzz_backend_kubernetes::provider::parse(json!({
+            "op": "deploy",
+            "agent": agent_launch,
+            "provider_config": {"sandbox": {"channel_id": CHANNEL, "thread_root": "1".repeat(64)}},
+        }))
+        .unwrap();
+        let wire::Request::Deploy(deploy) = &mut req else {
+            unreachable!()
+        };
+        deploy.agent.env_vars.extend([
+            ("BUZZ_ACP_MODEL".to_owned(), "stale-model".to_owned()),
+            ("BUZZ_ACP_EFFORT_LEVEL".to_owned(), "low".to_owned()),
+        ]);
+        let target = Target::Managed {
+            client: client.clone(),
+            namespace: NS.into(),
+            agent: agent().public_key(),
+            owner: owner().public_key(),
+            defaults: serde_json::Map::new(),
+            env: BTreeMap::new(),
+            gate: None,
+        };
+        (req, target)
+    };
+
+    // Codex broker grant with deep ModelPolicy injects BUZZ_ROUTED_CODEX_GRANT + model + effort.
+    let policy = crate::model_policy::ModelPolicy::defaults();
+    let resolved = crate::model_policy::resolve_target(None, Some(&policy), Some("deep"), CODEX);
+    let delivery = Delivery::Codex {
+        key: "b".repeat(26),
+        service_account: "claude-runner".into(),
+        profile: "arn:aws:iam::000000000000:role/routed".into(),
+        credential: CodexCredential::Grant(grant.clone()),
+        model: resolved.model,
+        effort: resolved.effort,
+        policy_active: true,
+        admission: Admission {
+            owner: owner().public_key(),
+            route: route('b', CODEX),
+            login: None,
+            codex: None,
+            codex_grant: Some(grant.clone()),
+            claude_token: None,
+        },
+    };
+    let (mut req, mut target) = make_deploy("claude-agent-acp");
+    delivery.apply(&mut req, &mut target).unwrap();
+    let Target::Managed { env, .. } = target else {
+        unreachable!()
+    };
+    assert_eq!(env["BUZZ_ACP_MODEL"], "gpt-5.4");
+    assert_eq!(env["BUZZ_ACP_EFFORT_LEVEL"], "high");
+    assert_eq!(env[buzz_backend_kubernetes::CODEX_RUNNER], "1");
+    assert!(!env.contains_key(buzz_backend_kubernetes::CODEX_LAUNCH_TOKEN));
+    let decoded: CodexBrokerGrant =
+        serde_json::from_str(&env[buzz_backend_kubernetes::CODEX_LAUNCH_GRANT]).unwrap();
+    assert_eq!(decoded, grant);
+
+    // Explicit route override wins over policy model while policy effort still applies.
+    let explicit = crate::model_policy::resolve_target(
+        Some("claude-opus-4-7"),
+        Some(&policy),
+        Some("standard"),
+        CLAUDE,
+    );
+    let claude_delivery = Delivery::Claude {
+        key: "a".repeat(26),
+        service_account: "claude-runner".into(),
+        profile: "arn:aws:iam::000000000000:role/routed".into(),
+        isolated: false,
+        token: Some(AccountToken::new("sk-ant-oat01-synthetic".into())),
+        model: explicit.model,
+        effort: explicit.effort,
+        policy_active: true,
+        admission: Admission {
+            owner: owner().public_key(),
+            route: route('a', CLAUDE),
+            login: None,
+            codex: None,
+            codex_grant: None,
+            claude_token: Some(AccountToken::new("sk-ant-oat01-synthetic".into())),
+        },
+    };
+    let (mut req, mut target) = make_deploy("codex-acp");
+    claude_delivery.apply(&mut req, &mut target).unwrap();
+    let Target::Managed { env, .. } = target else {
+        unreachable!()
+    };
+    assert_eq!(env["BUZZ_ACP_MODEL"], "claude-opus-4-7");
+    assert_eq!(env["BUZZ_ACP_EFFORT_LEVEL"], "medium");
 }

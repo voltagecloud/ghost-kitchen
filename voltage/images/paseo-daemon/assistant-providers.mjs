@@ -97,23 +97,58 @@ function codexAssistant({ orderUpEnabled, shared }) {
   };
 }
 
-/** The personal assistant entry for `kind` ("claude" or "codex"), run with the profile token. */
+function geminiAssistant() {
+  // Runs pinned `agy acp --disable-telemetry` through work-account-launch.mjs
+  // under Paseo's generic ACP adapter (`extends: "acp"`, since Paseo 0.21.6
+  // validates `extends` against built-in IDs + `"acp"` while base
+  // `antigravity` stays disabled). `auto_accept: false` enforces agy's default
+  // ask-before-edit/shell approval prompts, and daemon FS/terminal
+  // capabilities stay disabled.
+  return {
+    enabled: true,
+    label: "Personal assistant (Gemini)",
+    env: {
+      ...blankSecrets(),
+      ORDER_UP_SERVER_API: "",
+      CLAUDE_CODE_OAUTH_TOKEN: "",
+      CODEX_ACCESS_TOKEN: "",
+      ANTHROPIC_API_KEY: "",
+      OPENAI_API_KEY: "",
+      CODEX_API_KEY: "",
+      GEMINI_API_KEY: "",
+      GOOGLE_API_KEY: "",
+      AGY_ADC_AUTH: "",
+      ANTIGRAVITY_OAUTH_TOKEN: "",
+    },
+    options: {
+      auto_accept: false,
+      supportsMcpServers: true,
+      clientCapabilities: { terminal: false, fs: { readTextFile: false, writeTextFile: false } },
+    },
+    paseoTools: { enabled: true, disabledTools: [...DISABLED_PASEO_TOOLS] },
+  };
+}
+
+/** The personal assistant entry for `kind` ("claude", "codex", or "gemini"). */
 export function assistantProvider(kind, policy) {
   if (kind === "claude") return claudeAssistant(policy);
   if (kind === "codex") return codexAssistant(policy);
+  if (kind === "gemini") return geminiAssistant(policy);
   throw new Error(`unknown assistant provider ${kind}`);
 }
 
 /**
  * The provider entry for one validated work account: its base assistant's
- * entry, derived from the built-in provider, launched through the account
- * launcher. The launcher sets the account's token; the environment overlay
- * blanks both profile tokens, so a failed launch can never use them.
+ * entry, derived from the built-in provider (or `"acp"` for Gemini work
+ * accounts while base `"antigravity"` stays disabled), launched through the
+ * account launcher. The launcher sets the account's credential; the
+ * environment overlay blanks all profile tokens, so a failed launch can never
+ * use them.
  */
 export function workAccountProvider(account, policy) {
   const base = assistantProvider(account.provider, policy);
   return {
-    extends: account.provider,
+    extends: account.provider === "gemini" ? "acp" : account.provider,
     ...base,
     label: workAccountLabel(account),
     command: [NODE, LAUNCHER, account.id, account.provider],

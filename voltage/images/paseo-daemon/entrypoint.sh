@@ -129,7 +129,8 @@ if (!gitToken && parse("GITHUB_READ_TOKEN_REPOSITORIES").length > 0) {
 
 // Built-in providers and the providers of bundled plugins start disabled.
 // Only the supported personal assistants and Buzz remote providers are enabled.
-// Keep antigravity reserved and disabled until its ACP permission policy is verified.
+// Base antigravity stays disabled so only explicit wa-* Gemini work accounts
+// run under approval-gated ACP mode.
 const reserved = ["acp", "claude", "codex", "copilot", "cursor", "opencode", "pi", "omp", "antigravity", "hoplite", "muse"];
 const providers = Object.fromEntries(reserved.map((id) => [id, { enabled: false }]));
 
@@ -266,7 +267,7 @@ const write = (target, content) => {
   renameSync(temporary, target);
 };
 // Deny rules win over any allow rule and apply to Grep and Glob as well.
-const credentialPaths = ["//tmp/paseo-codex/**", "//proc/**", "//sys/**", "//etc/**", "//run/**", "//var/run/**", "~/.paseo/**", "~/.claude/**", "~/.codex/**", "~/.codex-logs/**", "~/.config/**", "~/.git-credentials", "~/.ssh/**"];
+const credentialPaths = ["//tmp/paseo-codex/**", "//tmp/paseo-gemini/**", "//proc/**", "//sys/**", "//etc/**", "//run/**", "//var/run/**", "~/.paseo/**", "~/.claude/**", "~/.codex/**", "~/.codex-logs/**", "~/.gemini/**", "~/.config/**", "~/.git-credentials", "~/.ssh/**"];
 write(path.join(env.HOME, ".claude", "settings.json"), `${JSON.stringify({ permissions: {
   disableBypassPermissionsMode: "disable",
   deny: credentialPaths.map((pattern) => `Read(${pattern})`),

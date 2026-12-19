@@ -167,7 +167,7 @@ def validate_models(profile):
     require(len(json.dumps(profile).encode()) <= MAX_BYTES, 'Profile exceeds Secrets Manager size limit')
 
 
-def validate_codex_login(login, developer):
+def validate_codex_login(login, developer=None, *, routed=False):
     fields(login, {'url', 'ca_certificate', 'refresh_token'})
     require(isinstance(login['url'], str), 'Invalid ChatGPT broker URL')
     url = urlsplit(login['url'])
@@ -181,7 +181,9 @@ def validate_codex_login(login, developer):
             and certificate.startswith('-----BEGIN CERTIFICATE-----\n')
             and certificate.rstrip().endswith('-----END CERTIFICATE-----'), 'Invalid ChatGPT broker certificate')
     token(login['refresh_token'])
-    require(re.fullmatch(re.escape(developer) + r'\.[a-f0-9]{32}\.seed', login['refresh_token']),
+    pattern = (r'wa_[a-z2-7]{26}\.[a-f0-9]{32}\.seed' if routed
+               else re.escape(developer) + r'\.[a-f0-9]{32}\.seed')
+    require(re.fullmatch(pattern, login['refresh_token']),
             'Invalid ChatGPT broker credential')
 
 
@@ -453,14 +455,7 @@ def verified_profile(timeout=60):
     return profile, result['VersionId']
 
 
-def codex_runner_token(command, arguments):
-    """Take the selected generation's token before running any bootstrap helper."""
-    value = os.environ.pop('BUZZ_ROUTED_CODEX_TOKEN', None)
-    marker = os.environ.get('BUZZ_CODEX_SUBSCRIPTION_RUNNER')
-    if marker is None and value is None:
-        return None
-    require(marker == '1' and value and len(value) <= 8192 and re.fullmatch(r'at-[A-Za-z0-9._-]+', value),
-            'The Codex worker requires its enrolled workspace token')
+def _check_codex_runner_env(command, arguments):
     require(command == 'codex-acp' and not any(arg.split('=')[0] in ('--agent-command', '--agent-args')
                                              for arg in arguments),
             'The Codex worker requires the packaged Codex adapter')
@@ -469,6 +464,41 @@ def codex_runner_token(command, arguments):
         'BUZZ_ACP_AGENT_ARGS', 'BUZZ_ACP_SHARING_MANAGER', 'BUZZ_ACP_LAUNCH_PREFIX',
         'OPENAI_BASE_URL', 'CODEX_CONFIG')),
         'The Codex worker cannot use another provider or shared launch')
+
+
+def codex_runner_grant(command, arguments):
+    """Take a broker-backed Codex work account's grant before running any bootstrap helper."""
+    raw = os.environ.pop('BUZZ_ROUTED_CODEX_GRANT', None)
+    if raw is None:
+        return None
+    marker = os.environ.get('BUZZ_CODEX_SUBSCRIPTION_RUNNER')
+    require(marker == '1' and raw and len(raw.encode()) <= MAX_BYTES,
+            'The Codex worker requires its enrolled broker grant')
+    require(not os.environ.get('BUZZ_ROUTED_CODEX_TOKEN'),
+            'The Codex worker cannot mix a broker grant and a workspace token')
+    try:
+        grant = json.loads(raw)
+    except ValueError:
+        raise Refused('Invalid ChatGPT broker credential') from None
+    validate_codex_login(grant, routed=True)
+    _check_codex_runner_env(command, arguments)
+    return grant
+
+
+def codex_runner_token(command, arguments, *, has_grant=False):
+    """Take the selected generation's token before running any bootstrap helper."""
+    value = os.environ.pop('BUZZ_ROUTED_CODEX_TOKEN', None)
+    if has_grant:
+        require(value is None, 'The Codex worker cannot mix a broker grant and a workspace token')
+        return None
+    marker = os.environ.get('BUZZ_CODEX_SUBSCRIPTION_RUNNER')
+    if marker is None and value is None:
+        return None
+    require(not os.environ.get('BUZZ_ROUTED_CODEX_GRANT'),
+            'The Codex worker cannot mix a broker grant and a workspace token')
+    require(marker == '1' and value and len(value) <= 8192 and re.fullmatch(r'at-[A-Za-z0-9._-]+', value),
+            'The Codex worker requires its enrolled workspace token')
+    _check_codex_runner_env(command, arguments)
     return value
 
 
@@ -485,7 +515,8 @@ def claude_runner_token(command, arguments):
             and not any(arg.split('=')[0] in ('--agent-command', '--agent-args') for arg in arguments),
             'The Claude account runner runs only Claude Code')
     require(not any(os.environ.get(key) for key in (
-        'BUZZ_CODEX_SUBSCRIPTION_RUNNER', 'BUZZ_ROUTED_CODEX_TOKEN', 'BUZZ_ROUTED_GEMINI_LOGIN',
+        'BUZZ_CODEX_SUBSCRIPTION_RUNNER', 'BUZZ_ROUTED_CODEX_TOKEN', 'BUZZ_ROUTED_CODEX_GRANT',
+        'BUZZ_ROUTED_GEMINI_LOGIN',
         'BUZZ_ACP_AGENT_ARGS', 'BUZZ_ACP_LAUNCH_PREFIX', *CLAUDE_RUNNER_FORBIDDEN)),
         'The Claude account runner uses only its subscription sign-in')
     return value
@@ -544,7 +575,7 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
         child.stdout.close()
 
 
-def bootstrap(*, gemini, job_events=None, claude_token=None):
+def bootstrap(*, gemini, job_events=None, claude_token=None, codex_grant=None):
     # This value is bound to the selected Sandbox generation by the manager.
     # Remove it before any helpers run or the environment is copied.
     login = os.environ.pop('BUZZ_ROUTED_GEMINI_LOGIN', None)
@@ -610,7 +641,7 @@ def bootstrap(*, gemini, job_events=None, claude_token=None):
     step('writing credential files')
     for name, value in files.items():
         write_file(cred_dir / name, value)
-    env = configure_models(profile, env, gemini_login)
+    env = configure_models(profile, env, gemini_login, codex_grant=codex_grant)
     if job_events:
         start_job_git(profile, job_events)
     return env
@@ -629,7 +660,7 @@ def bootstrap_deny_only(profile, version, env, gemini_login, *, cred_dir=None):
     return configure_models(profile, env, gemini_login, sign=False)
 
 
-def configure_models(profile, env, gemini_login, sign=True):
+def configure_models(profile, env, gemini_login, sign=True, *, codex_grant=None):
     if 'openai_api_key' in profile['models']:
         step('signing in to Codex')
         env['OPENAI_API_KEY'] = profile['models']['openai_api_key']
@@ -640,7 +671,9 @@ def configure_models(profile, env, gemini_login, sign=True):
     if 'codex_access_token' in profile['models']:
         # A workspace access token: no refresh token, so concurrent Sandboxes share it safely.
         env['CODEX_ACCESS_TOKEN'] = profile['models']['codex_access_token']
-    if 'codex_login' in profile:
+    if codex_grant is not None:
+        configure_codex_login(codex_grant, env)
+    elif 'codex_login' in profile:
         configure_codex_login(profile['codex_login'], env)
     if 'anthropic_api_key' in profile['models']:
         env['ANTHROPIC_API_KEY'] = profile['models']['anthropic_api_key']
@@ -925,6 +958,7 @@ def main():
     if args.action == 'work':
         require('BUZZ_CODEX_SUBSCRIPTION_RUNNER' not in os.environ
                 and 'BUZZ_ROUTED_CODEX_TOKEN' not in os.environ
+                and 'BUZZ_ROUTED_CODEX_GRANT' not in os.environ
                 and 'BUZZ_ROUTED_CLAUDE_TOKEN' not in os.environ,
                 'Subscription account delivery requires a primary session')
         worker_events = {key: value for key, value in job_events.items()
@@ -952,18 +986,20 @@ def main():
         selector.add_argument('--agent-command')
         selection, remaining = selector.parse_known_args(arguments)
         command_name = selection.agent_command or os.environ.get('BUZZ_ACP_AGENT_COMMAND', '')
-        codex_token = codex_runner_token(command_name, arguments)
+        codex_grant = codex_runner_grant(command_name, arguments)
+        codex_token = codex_runner_token(command_name, arguments, has_grant=codex_grant is not None)
         claude_token = claude_runner_token(command_name, arguments)
         if os.environ.get('BUZZ_CLAUDE_SUBSCRIPTION_RUNNER') == '1':
             require(command_name == 'claude-agent-acp'
                     and not any(arg.split('=')[0] in ('--agent-command', '--agent-args') for arg in arguments),
                     'The Claude account runner runs only Claude Code')
         gemini = Path(command_name).name == 'agy'
-        env = (
-            bootstrap(gemini=gemini, job_events=job_events, claude_token=claude_token)
-            if claude_token is not None
-            else bootstrap(gemini=gemini, job_events=job_events)
-        )
+        bootstrap_kwargs = {'gemini': gemini, 'job_events': job_events}
+        if claude_token is not None:
+            bootstrap_kwargs['claude_token'] = claude_token
+        if codex_grant is not None:
+            bootstrap_kwargs['codex_grant'] = codex_grant
+        env = bootstrap(**bootstrap_kwargs)
         if gemini:
             from buzz_gemini import ACP, GOOGLE_ENV
 

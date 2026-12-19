@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { launch } from "./shared-login.mjs";
+import { checkedTokens, launch, parseGrant } from "./shared-login.mjs";
 import { spawnSync } from "node:child_process";
 import { reconcileWorkAccounts } from "./managed-config.mjs";
 import { EXIT_CONFIG, EXIT_REVOKED } from "./work-account-launch.mjs";
@@ -18,8 +19,9 @@ const reply = { access_token: "synthetic", account_id: "fixture",
   id_token: "e30." + Buffer.from(JSON.stringify(claims)).toString("base64url") + ".fake",
   refresh_token: grant.refresh_token.replace("seed", randomUUID()) };
 const logs = [];
+const python = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : spawnSync("sh", ["-c", "command -v python3"], { encoding: "utf8" }).stdout.trim();
 const options = { env, credentialsFile: path.join(dir, "codex-login.json"), binary: process.execPath, root, exchange: async () => reply, pollMs: 20,
-  graceMs: 100, log: (line) => logs.push(line) };
+  graceMs: 100, log: (line) => logs.push(line), python };
 const file = path.join(dir, "codex-login.json");
 const save = (value) => writeFile(file, JSON.stringify(value));
 try {
@@ -107,6 +109,13 @@ try {
   for (const secret of [grant.refresh_token, reply.refresh_token, "synthetic-secret"]) {
     assert.ok(!logs.join("").includes(secret));
   }
+  // Work-account refresh grants (`wa_<26>.<32hex>.seed`) validate cleanly through parseGrant & checkedTokens.
+  const waId = "wa_" + "a".repeat(26);
+  const waGrant = { ...grant, refresh_token: `${waId}.${"b".repeat(32)}.seed` };
+  assert.deepEqual(parseGrant(JSON.stringify(waGrant), { accountId: waId }), waGrant);
+  const waReply = { ...reply, refresh_token: waGrant.refresh_token.replace("seed", randomUUID()) };
+  assert.equal(checkedTokens(waGrant, waReply).refresh_token, waReply.refresh_token);
+  assert.throws(() => parseGrant(JSON.stringify(waGrant), { accountId: "wa_" + "c".repeat(26) }));
 } finally {
   await rm(dir, { recursive: true, force: true });
 }

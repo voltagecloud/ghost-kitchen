@@ -1009,13 +1009,14 @@ async fn update_account(
         }) {
             entry.alias = alias.to_owned();
         }
-        match Store::write(
+        match Store::write_with_policy(
             context.client.clone(),
             context.namespace,
             context.owner,
             &store.revision,
             accounts,
             store.pool.clone(),
+            store.model_policy.clone(),
         )
         .await
         {
@@ -1050,6 +1051,8 @@ async fn save_codex_grant(
 ) -> Result<bool, Value> {
     update_account(context, account, email, |entry| {
         entry.status = Status::Ready;
+        entry.codex_worker = None;
+        entry.token = None;
         entry.codex_grant = Some(grant.clone());
     })
     .await
@@ -1293,13 +1296,14 @@ async fn mark(
         if let Some(alias) = alias {
             entry.alias = alias;
         }
-        match Store::write(
+        match Store::write_with_policy(
             context.client.clone(),
             context.namespace,
             context.owner,
             &store.revision,
             accounts,
             store.pool.clone(),
+            store.model_policy.clone(),
         )
         .await
         {

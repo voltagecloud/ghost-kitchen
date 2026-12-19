@@ -130,6 +130,7 @@ impl Target {
         for name in [
             crate::GEMINI_LAUNCH_LOGIN,
             crate::CODEX_LAUNCH_TOKEN,
+            crate::CODEX_LAUNCH_GRANT,
             crate::CODEX_RUNNER,
             crate::CLAUDE_LAUNCH_TOKEN,
             crate::CLAUDE_RUNNER,
@@ -830,8 +831,8 @@ mod tests {
         let request = || -> wire::DeployRequest {
             serde_json::from_value(serde_json::json!({
                 "agent": {"relay_url": "wss://r", "private_key_nsec": "nsec1x",
-                    "launch": {"env": {crate::GEMINI_LAUNCH_LOGIN: "user-tier", crate::CODEX_LAUNCH_TOKEN:"x", crate::CODEX_RUNNER:"1"},
-                        "policy_env": {crate::GEMINI_LAUNCH_LOGIN: "default-tier", crate::CODEX_LAUNCH_TOKEN:"y", crate::CODEX_RUNNER:"1"}}},
+                    "launch": {"env": {crate::GEMINI_LAUNCH_LOGIN: "user-tier", crate::CODEX_LAUNCH_TOKEN:"x", crate::CODEX_LAUNCH_GRANT:"g", crate::CODEX_RUNNER:"1"},
+                        "policy_env": {crate::GEMINI_LAUNCH_LOGIN: "default-tier", crate::CODEX_LAUNCH_TOKEN:"y", crate::CODEX_LAUNCH_GRANT:"h", crate::CODEX_RUNNER:"1"}}},
                 "provider_config": {"gemini_account": "b".repeat(26), "codex_account": "a".repeat(26),
                     "sandbox": {"channel_id": uuid::Uuid::new_v4().to_string(),
                         "thread_root": "a".repeat(64)}}
@@ -844,7 +845,11 @@ mod tests {
         assert!(plain.provider_config.get("gemini_account").is_none());
         assert!(plain.provider_config.get("codex_account").is_none());
         let launch = plain.agent.launch.unwrap();
-        for key in [crate::CODEX_LAUNCH_TOKEN, crate::CODEX_RUNNER] {
+        for key in [
+            crate::CODEX_LAUNCH_TOKEN,
+            crate::CODEX_LAUNCH_GRANT,
+            crate::CODEX_RUNNER,
+        ] {
             assert!(!launch.env.contains_key(key));
             assert!(!launch.policy_env.contains_key(key));
         }
