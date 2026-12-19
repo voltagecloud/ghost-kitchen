@@ -4,8 +4,8 @@
 # rustls-tls-native-roots in the E2E build stage only so ephemeral cluster CA
 # certs verify cleanly without altering the repository Cargo.lock).
 
-ARG AGENT_BASE_IMAGE=buzz-agent:lab279-UZhNjy36
-ARG PASEO_BASE_IMAGE=paseo-daemon:lab259-388cc066
+ARG AGENT_BASE_IMAGE=buzz-agent:local
+ARG PASEO_BASE_IMAGE=paseo-daemon:local
 
 FROM scratch AS e2e-ca
 
@@ -82,7 +82,9 @@ COPY --chmod=0644 voltage/images/buzz-agent/buzz_env.py /usr/local/bin/buzz_env.
 COPY --chmod=0755 voltage/images/buzz-agent/account.py /usr/local/bin/buzz-agent-account
 COPY --chmod=0755 voltage/images/buzz-agent/job-git.py /usr/local/bin/buzz-job-git
 COPY --chmod=0755 voltage/images/buzz-agent/profile.py /usr/local/bin/buzz-agent-profile
+COPY --chmod=0644 voltage/images/buzz-agent/tool-isolation.py /usr/local/bin/tool_isolation.py
 COPY --chmod=0755 voltage/images/buzz-agent/tool-isolation.py /usr/local/bin/buzz-agent-tool-isolation
+RUN cd /usr/local/bin && python3 -B -c 'from tool_isolation import apply'
 COPY --chmod=0755 voltage/images/buzz-agent/cache.py /usr/local/bin/buzz-agent-cache
 COPY --chmod=0755 voltage/images/buzz-agent/checkpoint.py /usr/local/bin/buzz-agent-checkpoint
 COPY --chmod=0755 voltage/images/buzz-agent/heavy.py /usr/local/bin/buzz-heavy

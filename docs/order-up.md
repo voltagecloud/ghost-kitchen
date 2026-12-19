@@ -99,6 +99,13 @@ All UID, GID, mount, and socket constants come from `buzz_sdk::isolation`
   `fsGroup` `02700` grant storage, and UID `10001`/`10002` isolation on a disposable
   `k3d` cluster. See [deploy/local/k3d-e2e/README.md](../deploy/local/k3d-e2e/README.md).
 
+## Try a local kitchen
+
+Run the [k3d example](../deploy/local/k3d-e2e/README.md) to bind a thread,
+launch an isolated agent and compare a gated success with an ungated failure
+in Order Up Health. It uses temporary identities and needs no GitHub grant.
+The operator setup below covers repository verification separately.
+
 ## Agent handoff
 
 > Work from a new clone of `voltagecloud/ghost-kitchen` on `main`. Use Order Up
