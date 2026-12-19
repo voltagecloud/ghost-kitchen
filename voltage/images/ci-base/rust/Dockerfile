@@ -60,6 +60,7 @@ COPY --from=order-up-builder /out/order-up-verifier /usr/local/bin/order-up-veri
 
 ENV HOME=/tmp \
     ORDER_UP_DATA_DIR=/etc/order-up \
+    ORDER_UP_VERIFIER_MBX_SHIM_DIR=/usr/local/libexec/mbx \
     HELM_PLUGINS=/opt/helm/plugins \
     CARGO_INCREMENTAL=0 \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
