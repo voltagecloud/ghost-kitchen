@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { buildSwarmInvocation } from "./swarm-tools.mjs";
 
 const OWNER = "a".repeat(64);
@@ -80,4 +81,12 @@ test("rejects malformed manifests, unknown fields, bad rosters, and missing owne
     channel_id: CHANNEL, title: "x", workers: [{ persona: "Brokkr", roster_name: "BadUpper", brief: "hi" }],
   }), OWNER), /roster_name/);
   assert.throws(() => buildSwarmInvocation("swarm_cancel", ["--swarm-id", "not-uuid"], undefined, OWNER));
+});
+
+test("codex-config.toml forwards BUZZ_SANDBOX_MANAGER_PUBKEY to the buzz MCP server", () => {
+  const toml = readFileSync(new URL("./codex-config.toml", import.meta.url), "utf8");
+  const match = toml.match(/\[mcp_servers\.buzz\][\s\S]*?^env_vars\s*=\s*(\[[^\]]*\])/m);
+  assert.ok(match, "expected [mcp_servers.buzz] env_vars in codex-config.toml");
+  const vars = JSON.parse(match[1]);
+  assert.ok(vars.includes("BUZZ_SANDBOX_MANAGER_PUBKEY"));
 });
