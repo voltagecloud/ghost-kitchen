@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::mobile_launch::Registration;
-use crate::work_accounts::{hex, AccountToken, Store};
+use crate::work_accounts::{hex, AccountToken, CodexBrokerGrant, Store};
 
 /// Label on every thread pin Secret.
 pub(crate) const PIN_LABEL: &str = "buzz.voltage.cloud/work-pin";
@@ -325,6 +325,10 @@ impl Refusal {
 /// Check one entry against the owner's store. The account's org never
 /// gates a launch.
 fn check(route: &Route, store: &Store) -> Result<(), Refusal> {
+    check_at(route, store, nostr::Timestamp::now().as_secs())
+}
+
+fn check_at(route: &Route, store: &Store, now: u64) -> Result<(), Refusal> {
     let account = store.get(&route.account).ok_or(Refusal::Unknown)?;
     if account.provider != route.provider {
         return Err(Refusal::ProviderMismatch);
@@ -333,6 +337,7 @@ fn check(route: &Route, store: &Store) -> Result<(), Refusal> {
         Status::Revoked => Err(Refusal::Revoked),
         Status::OnHold => Err(Refusal::OnHold),
         Status::Pending => Err(Refusal::NotEnrolled),
+        Status::Ready if account.is_token_expired(now) => Err(Refusal::OnHold),
         Status::Ready => Ok(()),
     }
 }
@@ -372,6 +377,8 @@ struct Walk {
     /// An entry or pool account that the requester may use.
     considered: bool,
     busy: bool,
+    /// An account skipped because its time-limited Claude token expired.
+    expired: bool,
 }
 
 impl Walk {
@@ -391,6 +398,8 @@ impl Walk {
             Refusal::Busy
         } else if self.considered {
             Refusal::Exhausted(self.earliest)
+        } else if self.expired {
+            Refusal::OnHold
         } else {
             Refusal::PoolUnavailable
         }
@@ -399,7 +408,7 @@ impl Walk {
 
 /// Select from the owner's pool for `selector`: the first tier with a ready,
 /// matching account that is neither exhausted nor busy, and within it the
-/// free account the thread's spread key picks. Revoked, on-hold, and
+/// free account the thread's spread key picks. Revoked, on-hold, expired, and
 /// not-enrolled pool accounts are skipped: a pool is a preference, not a
 /// list of named accounts. A tier is passed when none of its matching
 /// accounts has capacity: each is exhausted, or a busy Claude runner, as a
@@ -418,6 +427,7 @@ fn from_pool(
     credential_isolation: bool,
     exhausted: &impl Fn(&str) -> Option<Option<u64>>,
     busy: &impl Fn(&Route) -> bool,
+    now: u64,
     walk: &mut Walk,
 ) -> Option<Route> {
     for tier in &pooling.pool.tiers {
@@ -427,6 +437,7 @@ fn from_pool(
                 continue;
             };
             if account.status != Status::Ready
+                || account.is_token_expired(now)
                 || selector
                     .provider
                     .as_deref()
@@ -462,16 +473,18 @@ fn from_pool(
 
 /// Select the first entry with quota. `exhausted` returns `Some(reset)` for
 /// an account marked exhausted; `busy` is true for a Claude account whose
-/// runner serves another thread. Only quota and a busy runner move selection
-/// on: any other failing account entry fails the launch, so a revoked first
-/// entry never falls through to the second. A selector entry selects from
-/// the owner's pool ([`from_pool`]). After the last entry, `fallback: pool`
-/// selects from the whole pool the same way. When a busy entry was skipped
-/// and no other entry is left, the launch is the retryable `Busy`.
+/// runner serves another thread. Only quota, a busy runner, and an expired
+/// Claude token move selection on: any other failing account entry fails the
+/// launch, so a revoked first entry never falls through to the second. A
+/// selector entry selects from the owner's pool ([`from_pool`]). After the
+/// last entry, `fallback: pool` selects from the whole pool the same way.
+/// When a busy entry was skipped and no other entry is left, the launch is
+/// the retryable `Busy`.
 ///
 /// A shared requester skips every entry [`serves`] refuses: Gemini always,
 /// Claude and Codex unless `credential_isolation`. If no other entry is
 /// left, the launch is refused.
+#[cfg(test)]
 pub(crate) fn select(
     routes: &[Entry],
     store: &Store,
@@ -480,6 +493,32 @@ pub(crate) fn select(
     credential_isolation: bool,
     exhausted: impl Fn(&str) -> Option<Option<u64>>,
     busy: impl Fn(&Route) -> bool,
+) -> Result<Route, (Refusal, Option<usize>)> {
+    select_at(
+        routes,
+        store,
+        pooling,
+        requester,
+        credential_isolation,
+        exhausted,
+        busy,
+        nostr::Timestamp::now().as_secs(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "select's inputs plus deterministic clock for expiry checks"
+)]
+pub(crate) fn select_at(
+    routes: &[Entry],
+    store: &Store,
+    pooling: &Pooling<'_>,
+    requester: Requester,
+    credential_isolation: bool,
+    exhausted: impl Fn(&str) -> Option<Option<u64>>,
+    busy: impl Fn(&Route) -> bool,
+    now: u64,
 ) -> Result<Route, (Refusal, Option<usize>)> {
     let mut walk = Walk::default();
     for (index, entry) in routes.iter().enumerate() {
@@ -494,6 +533,7 @@ pub(crate) fn select(
                     credential_isolation,
                     &exhausted,
                     &busy,
+                    now,
                     &mut walk,
                 );
                 match selected {
@@ -506,8 +546,16 @@ pub(crate) fn select(
             walk.skipped = true;
             continue;
         }
+        if store.get(&route.account).is_some_and(|account| {
+            account.provider == route.provider
+                && account.status == Status::Ready
+                && account.is_token_expired(now)
+        }) {
+            walk.expired = true;
+            continue;
+        }
         walk.considered = true;
-        check(route, store).map_err(|refusal| (refusal, Some(index + 1)))?;
+        check_at(route, store, now).map_err(|refusal| (refusal, Some(index + 1)))?;
         match exhausted(&route.account) {
             Some(reset) => walk.exhausted(reset),
             None if busy(route) => walk.busy = true,
@@ -523,6 +571,7 @@ pub(crate) fn select(
             credential_isolation,
             &exhausted,
             &busy,
+            now,
             &mut walk,
         ) {
             return Ok(route);
@@ -775,9 +824,9 @@ pub(crate) async fn resolve_binding(
         {
             return pinned(pin, &store, requester, policy.credential_isolation);
         }
-        check(&pin.route(), &store).map_err(|refusal| refusal.reply(None))?;
+        check_at(&pin.route(), &store, now).map_err(|refusal| refusal.reply(None))?;
         let busy = busy_accounts(client, namespace, policy, &store, &routes, &pooling, own).await?;
-        let route = select(
+        let route = select_at(
             &routes,
             &store,
             &pooling,
@@ -785,6 +834,7 @@ pub(crate) async fn resolve_binding(
             policy.credential_isolation,
             exhausted,
             |route| busy.contains(&route.account),
+            now,
         )
         .map_err(|(refusal, entry)| refusal.reply(entry))?;
         // Validate the saved launch and the destination before moving the pin.
@@ -812,7 +862,7 @@ pub(crate) async fn resolve_binding(
         *bound = crate::auto_routing::fence(client, namespace, saved).await?;
     }
     let busy = busy_accounts(client, namespace, policy, &store, &routes, &pooling, own).await?;
-    let route = select(
+    let route = select_at(
         &routes,
         &store,
         &pooling,
@@ -820,6 +870,7 @@ pub(crate) async fn resolve_binding(
         policy.credential_isolation,
         exhausted,
         |route| busy.contains(&route.account),
+        now,
     )
     .map_err(|(refusal, entry)| refusal.reply(entry))?;
     // Never strand a new thread on a provider this launch cannot run.
@@ -1064,6 +1115,15 @@ fn pinned(
     Ok(Some(Pinned { route }))
 }
 
+/// How a Codex work account authenticates in an agent pod: either a
+/// per-account refresh broker grant (`BUZZ_ROUTED_CODEX_GRANT`) or a legacy
+/// workspace access token (`BUZZ_ROUTED_CODEX_TOKEN`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CodexCredential {
+    Token(AccountToken),
+    Grant(CodexBrokerGrant),
+}
+
 /// How a routed launch reaches its account. Login values redact Debug.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Delivery {
@@ -1071,13 +1131,18 @@ pub(crate) enum Delivery {
         key: String,
         service_account: String,
         profile: String,
-        token: AccountToken,
+        credential: CodexCredential,
+        model: Option<String>,
+        effort: Option<String>,
+        policy_active: bool,
         admission: Admission,
     },
     Gemini {
         key: String,
         login: crate::work_accounts::GeminiLogin,
         model: Option<String>,
+        effort: Option<String>,
+        policy_active: bool,
         admission: Admission,
     },
     Claude {
@@ -1091,6 +1156,9 @@ pub(crate) enum Delivery {
         /// (`sk-ant-oat01-...`) via the pod's launch Secret without mounting
         /// a 1-pod EBS PVC or taking the `runner_busy` lock.
         token: Option<AccountToken>,
+        model: Option<String>,
+        effort: Option<String>,
+        policy_active: bool,
         admission: Admission,
     },
 }
@@ -1105,6 +1173,7 @@ pub(crate) struct Admission {
     route: Route,
     login: Option<crate::work_accounts::GeminiLogin>,
     codex: Option<AccountToken>,
+    codex_grant: Option<CodexBrokerGrant>,
     claude_token: Option<AccountToken>,
 }
 
@@ -1131,6 +1200,12 @@ impl Admission {
                 .get(&self.route.account)
                 .and_then(|a| a.worker_token())
                 != self.codex.as_ref()
+        {
+            return Err(refuse(Refusal::NotEnrolled));
+        }
+        if self.codex_grant.is_some()
+            && store.get(&self.route.account).and_then(|a| a.codex_grant())
+                != self.codex_grant.as_ref()
         {
             return Err(refuse(Refusal::NotEnrolled));
         }
@@ -1182,6 +1257,7 @@ const RUNNER_STRIPPED: &[&str] = &[
     "BUZZ_DEVELOPER_PROFILE_ARN",
     buzz_backend_kubernetes::CLAUDE_LAUNCH_TOKEN,
     buzz_backend_kubernetes::CLAUDE_RUNNER,
+    buzz_backend_kubernetes::CODEX_LAUNCH_GRANT,
 ];
 
 /// The subscription provider whose harness a launch command runs, if any.
@@ -1220,24 +1296,44 @@ pub(crate) fn compatible_providers(saved: &Registration) -> &'static [&'static s
 /// Environment variables that set a harness's model. A model saved for one
 /// provider never reaches another provider's harness.
 const MODEL_KEYS: &[&str] = &["BUZZ_ACP_MODEL", "ANTHROPIC_MODEL", "BUZZ_AGENT_MODEL"];
+/// Environment variable that sets ACP reasoning effort (`buzz-acp`).
+const EFFORT_KEY: &str = "BUZZ_ACP_EFFORT_LEVEL";
 
-/// The model a routed launch runs: the entry's model, then the worker's own
-/// model when the account's provider runs the worker's own harness, else
-/// the provider's default. Returns the model to set, if it is the entry's;
-/// every other model setting is then removed from `maps`. A worker moved to
-/// another provider's harness loses its model settings, so a model name of
-/// one provider never reaches another.
+/// The model a routed launch runs: explicit route/selector override, then
+/// owner `model_policy[level][provider]` when active, else the worker's own
+/// model when the account's provider runs the worker's own harness, else the
+/// provider's default. Scrubs stale model settings from `maps` whenever a
+/// policy/override applies or the harness switched providers.
 fn route_model(
-    entry: Option<&String>,
+    resolved: Option<&String>,
     own_harness: bool,
+    policy_active: bool,
     maps: &mut [&mut BTreeMap<String, String>],
 ) -> Option<String> {
-    if entry.is_some() || !own_harness {
+    if resolved.is_some() || !own_harness || policy_active {
         for map in maps.iter_mut() {
             map.retain(|name, _| !MODEL_KEYS.iter().any(|key| name.eq_ignore_ascii_case(key)));
         }
     }
-    entry.cloned()
+    resolved.cloned()
+}
+
+/// The reasoning effort a routed launch runs: `model_policy[level][provider]`
+/// when active, else the worker's own `BUZZ_ACP_EFFORT_LEVEL` on the same
+/// harness, else provider default. Scrubs stale effort settings when policy
+/// is active or switching providers.
+fn route_effort(
+    resolved: Option<&String>,
+    own_harness: bool,
+    policy_active: bool,
+    maps: &mut [&mut BTreeMap<String, String>],
+) -> Option<String> {
+    if resolved.is_some() || !own_harness || policy_active {
+        for map in maps.iter_mut() {
+            map.retain(|name, _| !name.eq_ignore_ascii_case(EFFORT_KEY));
+        }
+    }
+    resolved.cloned()
 }
 
 // Reconstruct the provider and its owner-only policy at the managed boundary.
@@ -1313,8 +1409,11 @@ impl Delivery {
             key,
             service_account,
             profile,
-            token,
-            admission,
+            credential,
+            model,
+            effort,
+            policy_active,
+            ..
         } = self
         {
             let launch = deploy
@@ -1336,10 +1435,15 @@ impl Delivery {
             for map in maps.iter_mut() {
                 strip_codex_overrides(map);
             }
-            if let Some(model) =
-                route_model(admission.route.model.as_ref(), harness == CODEX, &mut maps)
-            {
+            let resolved_model =
+                route_model(model.as_ref(), harness == CODEX, *policy_active, &mut maps);
+            let resolved_effort =
+                route_effort(effort.as_ref(), harness == CODEX, *policy_active, &mut maps);
+            if let Some(model) = resolved_model {
                 env.insert("BUZZ_ACP_MODEL".into(), model);
+            }
+            if let Some(effort) = resolved_effort {
+                env.insert(EFFORT_KEY.into(), effort);
             }
             defaults.insert("service_account".into(), service_account.clone().into());
             defaults.insert("codex_account".into(), key.clone().into());
@@ -1351,15 +1455,31 @@ impl Delivery {
             }
             env.insert("BUZZ_DEVELOPER_PROFILE_ARN".into(), profile.clone());
             env.insert(buzz_backend_kubernetes::CODEX_RUNNER.into(), "1".into());
-            env.insert(
-                buzz_backend_kubernetes::CODEX_LAUNCH_TOKEN.into(),
-                token.value().to_owned(),
-            );
+            match credential {
+                CodexCredential::Token(token) => {
+                    env.remove(buzz_backend_kubernetes::CODEX_LAUNCH_GRANT);
+                    env.insert(
+                        buzz_backend_kubernetes::CODEX_LAUNCH_TOKEN.into(),
+                        token.value().to_owned(),
+                    );
+                }
+                CodexCredential::Grant(grant) => {
+                    env.remove(buzz_backend_kubernetes::CODEX_LAUNCH_TOKEN);
+                    let payload =
+                        serde_json::to_string(grant).map_err(|_| Refusal::Store.reply(None))?;
+                    env.insert(buzz_backend_kubernetes::CODEX_LAUNCH_GRANT.into(), payload);
+                }
+            }
             env.insert("BUZZ_ACP_ACCOUNT_CONTINUATION".into(), "true".into());
             return Ok(());
         }
         if let Self::Gemini {
-            key, login, model, ..
+            key,
+            login,
+            model,
+            effort,
+            policy_active,
+            ..
         } = self
         {
             let launch = deploy
@@ -1391,15 +1511,30 @@ impl Delivery {
             strip(&mut deploy.agent.env_vars);
             env.remove("BUZZ_ACP_SHARING_MANAGER");
             // Gemini delivery always replaces the command, so only a model
-            // saved for agy itself stays without an entry model.
+            // saved for agy itself stays without an entry model or policy.
             let mut maps = [
                 &mut launch.env,
                 &mut launch.policy_env,
                 &mut deploy.agent.env_vars,
                 &mut *env,
             ];
-            if let Some(model) = route_model(model.as_ref(), harness == Some(GEMINI), &mut maps) {
+            let resolved_model = route_model(
+                model.as_ref(),
+                harness == Some(GEMINI),
+                *policy_active,
+                &mut maps,
+            );
+            let resolved_effort = route_effort(
+                effort.as_ref(),
+                harness == Some(GEMINI),
+                *policy_active,
+                &mut maps,
+            );
+            if let Some(model) = resolved_model {
                 env.insert("BUZZ_ACP_MODEL".into(), model);
+            }
+            if let Some(effort) = resolved_effort {
+                env.insert(EFFORT_KEY.into(), effort);
             }
             env.insert(
                 buzz_backend_kubernetes::GEMINI_LAUNCH_LOGIN.into(),
@@ -1421,7 +1556,10 @@ impl Delivery {
             profile,
             isolated,
             token,
-            admission,
+            model,
+            effort,
+            policy_active,
+            ..
         } = self
         else {
             unreachable!("Gemini delivery handled above");
@@ -1452,10 +1590,19 @@ impl Delivery {
                 });
             }
         }
-        if let Some(model) =
-            route_model(admission.route.model.as_ref(), harness == CLAUDE, &mut maps)
-        {
+        let resolved_model =
+            route_model(model.as_ref(), harness == CLAUDE, *policy_active, &mut maps);
+        let resolved_effort = route_effort(
+            effort.as_ref(),
+            harness == CLAUDE,
+            *policy_active,
+            &mut maps,
+        );
+        if let Some(model) = resolved_model {
             env.insert("BUZZ_ACP_MODEL".into(), model);
+        }
+        if let Some(effort) = resolved_effort {
+            env.insert(EFFORT_KEY.into(), effort);
         }
         let strip = |map: &mut BTreeMap<String, String>| {
             map.retain(|name, _| {
@@ -1776,15 +1923,25 @@ pub(crate) async fn deliver(
             .and_then(|account| account.gemini_login.clone())
             .ok_or_else(|| Refusal::NotEnrolled.reply(None))?;
         let key = claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
+        let policy_active = store.model_policy.is_some() || saved.level.is_some();
+        let resolved = crate::model_policy::resolve_target(
+            pinned.route.model.as_deref(),
+            store.model_policy.as_ref(),
+            saved.level.as_deref(),
+            GEMINI,
+        );
         return Ok(Delivery::Gemini {
             key: key.to_owned(),
             login: login.clone(),
-            model: pinned.route.model.clone(),
+            model: resolved.model,
+            effort: resolved.effort,
+            policy_active,
             admission: Admission {
                 owner: saved.owner,
                 route: pinned.route.clone(),
                 login: Some(login),
                 codex: None,
+                codex_grant: None,
                 claude_token: None,
             },
         });
@@ -1793,10 +1950,24 @@ pub(crate) async fn deliver(
         switchable(saved.payload["launch"]["command"].as_str())?;
         let store = Store::load(client.clone(), namespace, saved.owner).await?;
         check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
-        let token = store
+        let account = store
             .get(&pinned.route.account)
-            .and_then(|a| a.worker_token())
-            .ok_or_else(|| Refusal::NotEnrolled.reply(None))?;
+            .ok_or_else(|| Refusal::Unknown.reply(None))?;
+        let (credential, codex_token, codex_grant) = if let Some(grant) = account.codex_grant() {
+            (
+                CodexCredential::Grant(grant.clone()),
+                None,
+                Some(grant.clone()),
+            )
+        } else if let Some(token) = account.worker_token() {
+            (
+                CodexCredential::Token(token.clone()),
+                Some(token.clone()),
+                None,
+            )
+        } else {
+            return Err(Refusal::NotEnrolled.reply(None));
+        };
         // The existing runner IAM role can read only the model-free profile.
         // A Codex runner mounts no account volume.
         let runner = policy
@@ -1809,16 +1980,27 @@ pub(crate) async fn deliver(
             .ok_or_else(|| Refusal::Undeliverable.reply(None))?;
         let key = claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
         sync_routed_profile(&runner.store, profile).await?;
+        let policy_active = store.model_policy.is_some() || saved.level.is_some();
+        let resolved = crate::model_policy::resolve_target(
+            pinned.route.model.as_deref(),
+            store.model_policy.as_ref(),
+            saved.level.as_deref(),
+            CODEX,
+        );
         return Ok(Delivery::Codex {
             key: key.into(),
-            token: token.clone(),
+            credential,
+            model: resolved.model,
+            effort: resolved.effort,
+            policy_active,
             service_account: runner.service_account.clone(),
             profile: profile.routed.clone(),
             admission: Admission {
                 owner: saved.owner,
                 route: pinned.route.clone(),
                 login: None,
-                codex: Some(token.clone()),
+                codex: codex_token,
+                codex_grant,
                 claude_token: None,
             },
         });
@@ -1853,17 +2035,28 @@ pub(crate) async fn deliver(
         }
     }
     sync_routed_profile(&runner.store, profile).await?;
+    let policy_active = store.model_policy.is_some() || saved.level.is_some();
+    let resolved = crate::model_policy::resolve_target(
+        pinned.route.model.as_deref(),
+        store.model_policy.as_ref(),
+        saved.level.as_deref(),
+        CLAUDE,
+    );
     Ok(Delivery::Claude {
         key: key.to_owned(),
         service_account: runner.service_account.clone(),
         profile: profile.routed.clone(),
         isolated: policy.credential_isolation,
         token: token.clone(),
+        model: resolved.model,
+        effort: resolved.effort,
+        policy_active,
         admission: Admission {
             owner: saved.owner,
             route: pinned.route.clone(),
             login: None,
             codex: None,
+            codex_grant: None,
             claude_token: token,
         },
     })
@@ -2126,11 +2319,12 @@ pub(crate) async fn plan_provider_deploy(
             // not the snapshot.
             // The exact registration decides: the scan above can be older,
             // so a setting or list saved since then is never missed.
-            let (first, bound, mode) = match deploy_setting(&api, owner, agent, &relay).await? {
-                Some((automatic, mode)) => (false, automatic, mode),
-                None if bound.is_some() => return Err(Refusal::Store.reply(None)),
-                None => (true, None, None),
-            };
+            let (first, bound, mode, level) =
+                match deploy_setting(&api, owner, agent, &relay).await? {
+                    Some((automatic, mode, level)) => (false, automatic, mode, level),
+                    None if bound.is_some() => return Err(Refusal::Store.reply(None)),
+                    None => (true, None, None, None),
+                };
             let launch = deploy.agent.launch.as_ref().map_or(Value::Null, |launch| {
                 json!({"command": launch.command, "env": launch.env,
                     "policy_env": launch.policy_env})
@@ -2147,6 +2341,7 @@ pub(crate) async fn plan_provider_deploy(
                 policy: Default::default(),
                 automatic: bound,
                 cross_provider: bound.is_some(),
+                level,
                 mode,
             };
             let delivery = route_launch(
@@ -2179,6 +2374,7 @@ async fn deploy_setting(
     Option<(
         Option<crate::auto_routing::Setting>,
         Option<crate::auto_routing::Setting>,
+        Option<String>,
     )>,
     Value,
 > {
@@ -2206,7 +2402,7 @@ async fn deploy_setting(
     }
     let mode = crate::auto_routing::setting_of(&secret, &saved)
         .map_err(|()| Refusal::Store.reply(None))?;
-    Ok(Some((saved.automatic, mode)))
+    Ok(Some((saved.automatic, mode, saved.level)))
 }
 
 #[cfg(test)]

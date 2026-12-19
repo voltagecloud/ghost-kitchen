@@ -198,7 +198,8 @@ pub(crate) struct Stored {
     pub(crate) gemini_login: Option<GeminiLogin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_worker: Option<CodexWorker>,
-    /// Per-account K8s-CAS Codex broker grant (`wa_<26>.<32hex>.seed`).
+    /// Per-account K8s-CAS Codex broker grant (`wa_<26>.<32hex>.seed`) for
+    /// concurrent agent pods and Paseo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_grant: Option<CodexBrokerGrant>,
     /// The subscription token for the owner's hosted Paseo assistant. A
@@ -206,7 +207,8 @@ pub(crate) struct Stored {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) token: Option<AccountToken>,
     /// Unix seconds when a stored long-lived subscription token expires, if
-    /// known (for example 365 days after `claude setup-token`).
+    /// known (for example 365 days after `claude setup-token`). Selection
+    /// skips expired tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) token_expires_at: Option<u64>,
 }
@@ -224,7 +226,6 @@ impl Stored {
     }
 
     /// The per-account K8s-CAS Codex broker grant for a ready Codex account.
-    #[allow(dead_code)]
     pub(crate) fn codex_grant(&self) -> Option<&CodexBrokerGrant> {
         (self.provider == crate::routing::CODEX && self.status == Status::Ready)
             .then_some(self.codex_grant.as_ref())
@@ -266,6 +267,8 @@ pub(crate) struct Store {
     pub(crate) accounts: Vec<Stored>,
     /// The owner's priority tiers. Phase 3 selects from them.
     pub(crate) pool: Pool,
+    /// Optional owner-level cross-provider model and effort policy.
+    pub(crate) model_policy: Option<crate::model_policy::ModelPolicy>,
     pub(crate) revision: String,
 }
 
@@ -277,6 +280,8 @@ struct File {
     accounts: Vec<Stored>,
     #[serde(default, skip_serializing_if = "Pool::is_empty")]
     pool: Pool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_policy: Option<crate::model_policy::ModelPolicy>,
 }
 
 pub(crate) fn failed(code: &str) -> Value {
@@ -372,30 +377,25 @@ impl Store {
                         (_, _, None) => true,
                     }
                     && match (
-                        &account.codex_grant,
-                        account.provider.as_str(),
-                        account.status,
-                    ) {
-                        (Some(grant), "codex", Status::Ready | Status::OnHold) => {
-                            grant.allowed(&account.id)
-                        }
-                        (Some(_), _, _) => false,
-                        (None, _, _) => true,
-                    }
-                    && match (
                         &account.codex_worker,
+                        &account.codex_grant,
                         account.provider.as_str(),
                         account.status,
                     ) {
                         (
                             Some(CodexWorker::Active(token)),
+                            None,
                             "codex",
                             Status::Ready | Status::OnHold,
                         ) => token.allowed("codex"),
-                        (Some(CodexWorker::Revoked), "codex", Status::Revoked) => true,
-                        (Some(_), _, _) => false,
-                        (None, "codex", Status::Ready) => account.codex_grant.is_some(),
-                        (None, _, _) => true,
+                        (None, Some(grant), "codex", Status::Ready | Status::OnHold) => {
+                            grant.allowed(&account.id)
+                        }
+                        (Some(CodexWorker::Revoked), None, "codex", Status::Revoked) => true,
+                        (Some(_), _, _, _)
+                        | (_, Some(_), _, _)
+                        | (None, None, "codex", Status::Ready) => false,
+                        (None, None, _, _) => true,
                     }
                     && account.token.as_ref().is_none_or(|token| {
                         account.status != Status::Revoked && token.allowed(&account.provider)
@@ -404,10 +404,15 @@ impl Store {
                     && file.accounts[..index].iter().all(|a| a.id != account.id)
             })
             && file.pool.valid()
-            && pooled(&file.pool, &file.accounts);
+            && pooled(&file.pool, &file.accounts)
+            && file
+                .model_policy
+                .as_ref()
+                .is_none_or(crate::model_policy::ModelPolicy::valid);
         valid.then(|| Self {
             accounts: file.accounts,
             pool: file.pool,
+            model_policy: file.model_policy,
             revision: secret.metadata.resource_version.clone().unwrap_or_default(),
         })
     }
@@ -417,8 +422,10 @@ impl Store {
         self.accounts.iter().find(|account| account.id == id)
     }
 
-    /// Write `accounts` if the store is still at `revision`. The empty
-    /// revision creates the store and fails if one already exists.
+    /// Write `accounts` if the store is still at `revision`. Test-only helper
+    /// (production callers must use [`Self::write_with_policy`] so
+    /// `model_policy` is never silently dropped).
+    #[cfg(test)]
     pub(crate) async fn write(
         client: kube::Client,
         namespace: &str,
@@ -427,6 +434,20 @@ impl Store {
         accounts: Vec<Stored>,
         pool: Pool,
     ) -> Result<Self, Value> {
+        Self::write_with_policy(client, namespace, owner, revision, accounts, pool, None).await
+    }
+
+    /// Write `accounts`, `pool`, and optional `model_policy` if the store is
+    /// still at `revision`.
+    pub(crate) async fn write_with_policy(
+        client: kube::Client,
+        namespace: &str,
+        owner: PublicKey,
+        revision: &str,
+        accounts: Vec<Stored>,
+        pool: Pool,
+        model_policy: Option<crate::model_policy::ModelPolicy>,
+    ) -> Result<Self, Value> {
         let api: Api<Secret> = Api::namespaced(client, namespace);
         let name = store_name(owner);
         let text = serde_json::to_string(&File {
@@ -434,6 +455,7 @@ impl Store {
             owner,
             accounts: accounts.clone(),
             pool: pool.clone(),
+            model_policy: model_policy.clone(),
         })
         .map_err(|_| unavailable())?;
         let mut secret = Secret {
@@ -454,6 +476,7 @@ impl Store {
             Ok(written) => Ok(Self {
                 accounts,
                 pool,
+                model_policy,
                 revision: written.metadata.resource_version.unwrap_or_default(),
             }),
             Err(kube::Error::Api(error)) if error.code == 409 => {
@@ -465,8 +488,12 @@ impl Store {
 
     fn listed(&self, enabled: bool) -> Value {
         let accounts: Vec<Account> = self.accounts.iter().map(Stored::view).collect();
-        json!({"ok": true, "enabled": enabled, "revision": self.revision, "accounts": accounts,
-            "pool": self.pool})
+        let mut reply = json!({"ok": true, "enabled": enabled, "revision": self.revision, "accounts": accounts,
+            "pool": self.pool});
+        if let Some(policy) = &self.model_policy {
+            reply["model_policy"] = json!(policy);
+        }
+        reply
     }
 }
 
@@ -581,6 +608,23 @@ pub(crate) enum Request {
         #[serde(default)]
         attempt: Option<String>,
     },
+    /// Replace or clear the owner's cross-provider model and effort policy.
+    #[serde(rename = "set_model_policy")]
+    SetModelPolicy {
+        revision: String,
+        #[serde(default)]
+        policy: Option<crate::model_policy::ModelPolicy>,
+    },
+    /// Set or clear one persona's model-policy complexity level (`standard`,
+    /// `deep`, etc.).
+    #[serde(rename = "set_level")]
+    SetLevel {
+        agent: PublicKey,
+        relay: String,
+        revision: String,
+        #[serde(default)]
+        level: Option<String>,
+    },
     /// Write one authorization code to the browser-flow sign-in runner
     /// `attempt` names. The code is passed on once and never logged or
     /// stored.
@@ -661,7 +705,9 @@ impl Request {
             | Self::Discard { .. }
             | Self::Routing { .. }
             | Self::SetDefault { .. }
-            | Self::SetMode { .. } => true,
+            | Self::SetMode { .. }
+            | Self::SetModelPolicy { .. }
+            | Self::SetLevel { .. } => true,
             // A Gemini login is a credential: like `enroll`, owner-key only.
             Self::Revoke { .. }
             | Self::Pool { .. }
@@ -742,21 +788,37 @@ impl Request {
         let store = Store::load(client.clone(), namespace, owner).await?;
         // A stale revision whose stored value already equals the request is
         // that write's success, so a lost or failed reply is safe to retry.
-        let edit = |revision: &str, accounts: Vec<Stored>, pool: Pool| {
+        let edit = |revision: &str,
+                    accounts: Vec<Stored>,
+                    pool: Pool,
+                    model_policy: Option<crate::model_policy::ModelPolicy>| {
             let client = client.clone();
             let revision = revision.to_owned();
             let store = store.clone();
             async move {
                 if revision != store.revision {
-                    if accounts == store.accounts && pool == store.pool {
+                    if accounts == store.accounts
+                        && pool == store.pool
+                        && model_policy == store.model_policy
+                    {
                         return Ok(store);
                     }
                     return Err(failed("work_accounts_conflict"));
                 }
-                Store::write(client, namespace, owner, &revision, accounts, pool).await
+                Store::write_with_policy(
+                    client,
+                    namespace,
+                    owner,
+                    &revision,
+                    accounts,
+                    pool,
+                    model_policy,
+                )
+                .await
             }
         };
         let pool = store.pool.clone();
+        let model_policy = store.model_policy.clone();
         let mut accounts = store.accounts.clone();
         let updated = match self {
             Self::List { relay: None } => return Ok(store.listed(true)),
@@ -799,7 +861,7 @@ impl Request {
                     token: None,
                     token_expires_at: None,
                 });
-                edit(&revision, accounts, pool).await?
+                edit(&revision, accounts, pool, model_policy).await?
             }
             Self::Discard { revision, account } => {
                 let Some(index) = accounts.iter().position(|a| {
@@ -818,7 +880,7 @@ impl Request {
                     tier.retain(|id| id != &account);
                 }
                 pool.tiers.retain(|tier| !tier.is_empty());
-                edit(&revision, accounts, pool).await?
+                edit(&revision, accounts, pool, model_policy).await?
             }
             Self::EnrollGemini {
                 revision,
@@ -837,7 +899,7 @@ impl Request {
                 entry.status = Status::Ready;
                 entry.org = Some("voltage.cloud".into());
                 entry.gemini_login = Some(login);
-                edit(&revision, accounts, pool).await?
+                edit(&revision, accounts, pool, model_policy).await?
             }
             Self::EnableCodex { revision, account } => {
                 let entry = accounts
@@ -856,7 +918,7 @@ impl Request {
                 {
                     return Err(failed("invalid_work_accounts"));
                 }
-                edit(&revision, accounts, pool).await?
+                edit(&revision, accounts, pool, model_policy).await?
             }
             Self::SetToken {
                 revision,
@@ -883,7 +945,7 @@ impl Request {
                     entry.status = Status::Ready;
                 }
                 entry.token = token;
-                edit(&revision, accounts, pool).await?
+                edit(&revision, accounts, pool, model_policy).await?
             }
             Self::Rename {
                 revision,
@@ -896,7 +958,7 @@ impl Request {
                     .filter(|_| is_alias(&alias))
                     .ok_or_else(|| failed("invalid_work_accounts"))?;
                 entry.alias = alias;
-                edit(&revision, accounts, pool).await?
+                edit(&revision, accounts, pool, model_policy).await?
             }
             Self::Revoke { revision, account } => {
                 let entry = accounts
@@ -911,7 +973,7 @@ impl Request {
                 entry.codex_grant = None;
                 entry.token = None;
                 entry.token_expires_at = None;
-                edit(&revision, accounts, pool).await?
+                edit(&revision, accounts, pool, model_policy).await?
             }
             Self::Pool { revision, tiers } => {
                 // Every pooled account is this owner's and not revoked.
@@ -924,7 +986,41 @@ impl Request {
                 if !pool.valid() || !known {
                     return Err(failed("invalid_work_accounts"));
                 }
-                edit(&revision, accounts, pool).await?
+                edit(&revision, accounts, pool, model_policy).await?
+            }
+            Self::SetModelPolicy { revision, policy } => {
+                if !policy
+                    .as_ref()
+                    .is_none_or(crate::model_policy::ModelPolicy::valid)
+                {
+                    return Err(failed("invalid_work_accounts"));
+                }
+                edit(&revision, accounts, pool, policy).await?
+            }
+            Self::SetLevel {
+                agent,
+                relay,
+                revision,
+                level,
+            } => {
+                let relay = relay_endpoint(&relay).map_err(|_| failed("invalid_work_accounts"))?;
+                if revision.is_empty()
+                    || revision.len() > 256
+                    || !level
+                        .as_deref()
+                        .is_none_or(crate::model_policy::is_level_name)
+                {
+                    return Err(failed("invalid_work_accounts"));
+                }
+                let (secret, saved) = rewrite(
+                    &client,
+                    (namespace, owner, agent, &relay),
+                    &revision,
+                    |saved| saved.level == level,
+                    |saved| saved.level = level.clone(),
+                )
+                .await?;
+                return worker(&client, namespace, &secret, &saved).await;
             }
             Self::Read { agent, relay } => {
                 let relay = relay_endpoint(&relay).map_err(|_| failed("invalid_work_accounts"))?;
@@ -1310,10 +1406,14 @@ async fn worker(
     } else {
         (Vec::new(), false)
     };
-    Ok(json!({"ok": true, "agent": saved.agent,
+    let mut reply = json!({"ok": true, "agent": saved.agent,
         "revision": secret.metadata.resource_version, "routes": saved.routes,
         "policy": saved.policy, "compatible_providers": crate::routing::compatible_providers(saved),
-        "pins": pins, "pins_truncated": truncated}))
+        "pins": pins, "pins_truncated": truncated});
+    if let Some(level) = &saved.level {
+        reply["level"] = json!(level);
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]

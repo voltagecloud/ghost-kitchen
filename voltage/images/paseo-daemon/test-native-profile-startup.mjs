@@ -351,12 +351,23 @@ return {publicKey:createPublicKey(key).export({format:"der",type:"spki"}).subarr
   }
   // A file the daemon cannot validate does not stop it; it starts without
   // account providers, and paseo-agents-watch adds them once the file is valid.
-  await writeFile(accountsFile, JSON.stringify({ version: 2, accounts: [codexAccount] }));
+  await writeFile(accountsFile, JSON.stringify({ version: 3, accounts: [codexAccount] }));
   const unsupported = boot([brokkr], { BUZZ_PASEO_WORK_ACCOUNTS_FILE: accountsFile });
   assert.equal(unsupported.status, 0, unsupported.stderr);
   assert.match(unsupported.stderr, /ignored the work accounts file: .*unsupported version/);
   assert.equal(unsupported.stderr.includes(codexAccount.token), false);
   assert.equal(Object.keys((await readConfig()).agents.providers).some((id) => id.startsWith("wa-")), false);
+  // v2 Gemini work accounts enable only the wa-* provider while base antigravity stays disabled.
+  const geminiLogin = Buffer.from(JSON.stringify({ auth_method: "consumer", id_token_email: "alice@voltage.cloud", token: { access_token: "synthetic-gem" } })).toString("base64");
+  const geminiAccount = { id: `wa_${"e".repeat(26)}`, provider: "gemini", alias: "Acme Gemini", login: geminiLogin };
+  await writeFile(accountsFile, JSON.stringify({ version: 2, accounts: [claudeAccount, geminiAccount] }));
+  const v2Boot = boot([brokkr], { BUZZ_PASEO_WORK_ACCOUNTS_FILE: accountsFile });
+  assert.equal(v2Boot.status, 0, v2Boot.stderr);
+  const v2Config = await readConfig();
+  assert.deepEqual(v2Config.agents.providers.antigravity, { enabled: false }, "base antigravity stays disabled");
+  assert.equal(v2Config.agents.providers[`wa-${"e".repeat(26)}`].extends, "acp");
+  assert.equal(v2Config.agents.providers[`wa-${"e".repeat(26)}`].options.auto_accept, false);
+  assert.equal(JSON.stringify(v2Config).includes(geminiLogin), false);
   await writeFile(accountsFile, JSON.stringify({ version: 1, accounts: [claudeAccount] }));
 
   const orderUp = { ORDER_UP_API_TOKEN: "fixture-local-token", CODEX_ACCESS_TOKEN: "at-fixture", ORDER_UP_SERVER_API: "http://127.0.0.1:8741", CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-test-profile" };

@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  displayAlias, isSharedCodexLaunch, launchedAccount, NODE, readBounded, readWorkAccounts,
+  displayAlias, isSharedCodexLaunch, launchedAccount, LAUNCHER, NODE, readBounded, readWorkAccounts,
   SHARED_GRANT, SHARED_LAUNCHER, workAccountsFile,
 } from "./work-accounts.mjs";
 
@@ -207,6 +207,14 @@ export function createHostedUsageSource({
     killGraceMs: 7500,
     includeAccessToken: false,
   }),
+  readWorkGrant = ({ id, env: workEnv } = {}) => readRateLimits({
+    env: workEnv,
+    command: NODE,
+    args: [LAUNCHER, id, "codex", "app-server"],
+    gracefulStop: true,
+    killGraceMs: 7500,
+    includeAccessToken: false,
+  }),
   epoch = randomUUID(),
   readAccounts = () => readWorkAccounts(workAccountsFile(env)),
   readSharedGrant = () => readBounded(SHARED_GRANT, MAX_SHARED_GRANT_BYTES),
@@ -318,6 +326,9 @@ export function createHostedUsageSource({
       try { found = (await readAccounts()).find((entry) => entry.provider === "codex" && workKey(entry.id) === input?.account); }
       catch { return failed; }
       if (!found) return unavailable();
+      if (found.grant) {
+        try { return quotaReport(await readWorkGrant({ id: found.id, env })); } catch { return failed; }
+      }
       // Only this account's token replaces the profile token; the child's
       // environment allowlist drops everything else.
       try { return quotaReport(await read({ env: { ...env, CODEX_ACCESS_TOKEN: found.token } })); } catch { return failed; }

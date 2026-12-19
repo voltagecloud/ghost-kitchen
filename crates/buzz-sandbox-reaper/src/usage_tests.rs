@@ -90,6 +90,7 @@ fn targets_are_the_ready_accounts() {
             account("wa_gone", Status::Revoked),
         ],
         pool: Pool::default(),
+        model_policy: None,
         revision: "1".into(),
     };
     assert_eq!(

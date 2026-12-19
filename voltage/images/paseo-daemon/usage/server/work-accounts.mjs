@@ -13,8 +13,8 @@
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 
-/** Largest accepted file. The manager writes at most 32 short entries. */
-export const MAX_WORK_ACCOUNTS_BYTES = 64 * 1024;
+/** Largest accepted file. Up to 32 entries including PEM certs and OAuth JSON. */
+export const MAX_WORK_ACCOUNTS_BYTES = 256 * 1024;
 /** Most accounts the file may list. */
 export const MAX_WORK_ACCOUNTS = 32;
 /** Longest alias, in code points. */
@@ -23,6 +23,8 @@ export const MAX_ALIAS_CHARS = 48;
 const MAX_TOKEN_CHARS = 8192;
 /** The manager's account id. */
 export const ACCOUNT_ID = /^wa_[a-z2-7]{26}$/;
+/** Work-account Codex broker refresh grant seed. */
+export const BROKER_REFRESH_TOKEN = /^wa_[a-z2-7]{26}\.[a-f0-9]{32}\.seed$/;
 /**
  * The Paseo provider id of an account. This exact pattern is reserved: no
  * Buzz agent may take it, and reload replaces every provider that has it.
@@ -39,10 +41,53 @@ export const SHARED_LAUNCHER = "/usr/local/lib/paseo-buzz/shared-login.mjs";
 export const SHARED_GRANT = `${DEFAULT_CREDENTIALS_DIR}/codex-login.json`;
 
 const TOKEN_PREFIX = Object.freeze({ claude: "sk-ant-oat01-", codex: "at-" });
-export const WORK_ACCOUNT_PROVIDERS = Object.freeze(Object.keys(TOKEN_PREFIX));
-const BRAND = Object.freeze({ claude: "Claude", codex: "ChatGPT" });
+export const WORK_ACCOUNT_PROVIDERS = Object.freeze(["claude", "codex", "gemini"]);
+const BRAND = Object.freeze({ claude: "Claude", codex: "ChatGPT", gemini: "Gemini" });
+const GEMINI_EMAIL = /^[^@\s\p{Cc}]+@voltage\.cloud$/u;
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const exactKeys = (value, keys) => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+
+/** Validate a Codex broker grant `{url, ca_certificate, refresh_token}`. */
+export function isValidCodexGrant(grant, { accountId } = {}) {
+  if (!record(grant) || !exactKeys(grant, ["url", "ca_certificate", "refresh_token"])) return false;
+  if (typeof grant.url !== "string") return false;
+  let url;
+  try { url = new URL(grant.url); } catch { return false; }
+  if (url.protocol !== "https:" || url.pathname !== "/oauth/token" ||
+      url.username || url.password || url.search || url.hash) {
+    return false;
+  }
+  if (typeof grant.ca_certificate !== "string" || grant.ca_certificate.length > MAX_TOKEN_CHARS ||
+      !grant.ca_certificate.startsWith("-----BEGIN CERTIFICATE-----\n")) {
+    return false;
+  }
+  if (typeof grant.refresh_token !== "string" || grant.refresh_token.length > MAX_TOKEN_CHARS) return false;
+  if (accountId !== undefined) {
+    return BROKER_REFRESH_TOKEN.test(grant.refresh_token) && grant.refresh_token.startsWith(`${accountId}.`);
+  }
+  return /^[^.\s]+\.[a-f0-9]{32}\.seed$/.test(grant.refresh_token);
+}
+
+/**
+ * Validate and decode a base64-encoded Gemini (`agy`) sign-in payload.
+ * Returns the UTF-8 JSON text on success, or null when invalid.
+ */
+export function decodeGeminiLogin(login) {
+  if (typeof login !== "string" || !login.length || login.length > MAX_TOKEN_CHARS || /[\s\p{Cc}]/u.test(login)) {
+    return null;
+  }
+  const raw = Buffer.from(login, "base64");
+  if (!raw.length || raw.length > MAX_TOKEN_CHARS || raw.toString("base64") !== login) return null;
+  const text = raw.toString("utf8");
+  let saved;
+  try { saved = JSON.parse(text); } catch { return null; }
+  if (!record(saved) || saved.auth_method !== "consumer" ||
+      !record(saved.token) || Object.keys(saved.token).length === 0 ||
+      typeof saved.id_token_email !== "string" || !GEMINI_EMAIL.test(saved.id_token_email)) {
+    return null;
+  }
+  return text;
+}
 
 /** The Paseo provider id of account `id` (`wa_…` becomes `wa-…`). */
 export const providerIdFor = (id) => `wa-${id.slice(3)}`;
@@ -60,7 +105,7 @@ export function workAccountsFile(env = process.env) {
 }
 
 /**
- * Parse and validate the file's text. Returns `[{id, provider, alias, token}]`
+ * Parse and validate the file's text (v1 or v2). Returns validated entries
  * in file order. Throws an Error that names the first invalid field, never
  * its value; the caller then treats the whole file as invalid.
  */
@@ -74,28 +119,65 @@ export function parseWorkAccounts(text) {
   if (!record(data) || !exactKeys(data, ["version", "accounts"])) {
     throw new Error("the work accounts file must be an object with only version and accounts");
   }
-  if (data.version !== 1) throw new Error("the work accounts file has an unsupported version");
+  if (data.version !== 1 && data.version !== 2) throw new Error("the work accounts file has an unsupported version");
   if (!Array.isArray(data.accounts) || data.accounts.length > MAX_WORK_ACCOUNTS) {
     throw new Error(`accounts must be an array of at most ${MAX_WORK_ACCOUNTS} entries`);
   }
   const ids = new Set();
+  const validToken = (provider, token) =>
+    typeof token === "string" && token.startsWith(TOKEN_PREFIX[provider]) &&
+    token.length > TOKEN_PREFIX[provider].length && token.length <= MAX_TOKEN_CHARS && !/[\s\p{Cc}]/u.test(token);
   return data.accounts.map((account, index) => {
     const where = `accounts[${index}]`;
-    if (!record(account) || !exactKeys(account, ["id", "provider", "alias", "token"])) {
-      throw new Error(`${where} must have only id, provider, alias and token`);
-    }
-    const { id, provider, alias, token } = account;
+    if (!record(account)) throw new Error(`${where} must be an object`);
+    const { id, provider, alias } = account;
     if (typeof id !== "string" || !ACCOUNT_ID.test(id)) throw new Error(`${where}.id is invalid`);
     if (ids.has(id)) throw new Error(`${where}.id is duplicated`);
     ids.add(id);
-    if (!Object.hasOwn(TOKEN_PREFIX, provider)) throw new Error(`${where}.provider is not supported`);
     const length = typeof alias === "string" ? [...alias].length : 0;
     if (length < 1 || length > MAX_ALIAS_CHARS) throw new Error(`${where}.alias must have 1 to ${MAX_ALIAS_CHARS} characters`);
-    if (typeof token !== "string" || !token.startsWith(TOKEN_PREFIX[provider]) ||
-        token.length <= TOKEN_PREFIX[provider].length || token.length > MAX_TOKEN_CHARS || /[\s\p{Cc}]/u.test(token)) {
-      throw new Error(`${where}.token is not a valid ${BRAND[provider]} token`);
+    if (data.version === 1) {
+      if (!exactKeys(account, ["id", "provider", "alias", "token"])) {
+        throw new Error(`${where} must have only id, provider, alias and token`);
+      }
+      if (!Object.hasOwn(TOKEN_PREFIX, provider)) throw new Error(`${where}.provider is not supported`);
+      if (!validToken(provider, account.token)) throw new Error(`${where}.token is not a valid ${BRAND[provider]} token`);
+      return { id, provider, alias, token: account.token };
     }
-    return { id, provider, alias, token };
+    if (typeof provider !== "string" || !WORK_ACCOUNT_PROVIDERS.includes(provider)) {
+      throw new Error(`${where}.provider is not supported`);
+    }
+    if (provider === "claude") {
+      if (!exactKeys(account, ["id", "provider", "alias", "token"])) {
+        throw new Error(`${where} must have only id, provider, alias and token`);
+      }
+      if (!validToken(provider, account.token)) throw new Error(`${where}.token is not a valid ${BRAND[provider]} token`);
+      return { id, provider, alias, token: account.token };
+    }
+    if (provider === "codex") {
+      if (Object.hasOwn(account, "grant")) {
+        if (!exactKeys(account, ["id", "provider", "alias", "grant"])) {
+          throw new Error(`${where} must have only id, provider, alias and grant`);
+        }
+        if (!isValidCodexGrant(account.grant, { accountId: id })) {
+          throw new Error(`${where}.grant is not a valid ChatGPT broker grant`);
+        }
+        const { url, ca_certificate, refresh_token } = account.grant;
+        return { id, provider, alias, grant: { url, ca_certificate, refresh_token } };
+      }
+      if (!exactKeys(account, ["id", "provider", "alias", "token"])) {
+        throw new Error(`${where} must have only id, provider, alias and token or grant`);
+      }
+      if (!validToken(provider, account.token)) throw new Error(`${where}.token is not a valid ${BRAND[provider]} token`);
+      return { id, provider, alias, token: account.token };
+    }
+    if (!exactKeys(account, ["id", "provider", "alias", "login"])) {
+      throw new Error(`${where} must have only id, provider, alias and login`);
+    }
+    if (decodeGeminiLogin(account.login) === null) {
+      throw new Error(`${where}.login is not a valid Gemini sign-in`);
+    }
+    return { id, provider, alias, login: account.login };
   });
 }
 

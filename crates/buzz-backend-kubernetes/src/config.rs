@@ -75,7 +75,9 @@ pub const CLAUDE_ACCOUNT_CLAIM_PREFIX: &str = "claude-account-";
 pub const GEMINI_LAUNCH_LOGIN: &str = "BUZZ_ROUTED_GEMINI_LOGIN";
 /// The Codex token in a manager-authorized generation's launch Secret.
 pub const CODEX_LAUNCH_TOKEN: &str = "BUZZ_ROUTED_CODEX_TOKEN";
-/// The Codex runner must have both this marker and its generation's token.
+/// The Codex broker grant JSON in a manager-authorized generation's launch Secret.
+pub const CODEX_LAUNCH_GRANT: &str = "BUZZ_ROUTED_CODEX_GRANT";
+/// The Codex runner must have both this marker and its generation's token or broker grant.
 pub const CODEX_RUNNER: &str = "BUZZ_CODEX_SUBSCRIPTION_RUNNER";
 /// The Claude setup token in a manager-authorized generation's launch Secret.
 pub const CLAUDE_LAUNCH_TOKEN: &str = "BUZZ_ROUTED_CLAUDE_TOKEN";

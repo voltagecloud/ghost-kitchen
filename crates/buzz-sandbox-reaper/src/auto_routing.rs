@@ -261,9 +261,12 @@ fn connected(store: &Store) -> bool {
 /// only ready accounts whose provider `compatible` names. Empty tiers are
 /// dropped. Selection still skips exhausted and busy accounts at launch.
 pub(crate) fn auto_pool(store: &Store, compatible: &[&str]) -> Pool {
+    let now = nostr::Timestamp::now().as_secs();
     let usable = |id: &String| {
         store.get(id).is_some_and(|account| {
-            account.status == Status::Ready && compatible.contains(&account.provider.as_str())
+            account.status == Status::Ready
+                && !account.is_token_expired(now)
+                && compatible.contains(&account.provider.as_str())
         })
     };
     let tiers: Vec<Vec<String>> = if store.pool.is_empty() {

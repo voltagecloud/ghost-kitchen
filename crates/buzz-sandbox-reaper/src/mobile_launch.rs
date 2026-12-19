@@ -133,6 +133,10 @@ pub(crate) struct Registration {
     /// ([`crate::auto_routing::fence`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) cross_provider: bool,
+    /// Optional persona complexity level (`standard`, `deep`, etc.) resolved
+    /// against the owner's `ModelPolicy` on routed launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) level: Option<String>,
     /// The worker's setting: [`Self::automatic`], or `off` from the
     /// registration Secret's annotation
     /// ([`crate::auto_routing::MODE_ANNOTATION`]). `off` means what an older
@@ -164,6 +168,7 @@ impl Registration {
             policy: ListPolicy::default(),
             automatic: None,
             cross_provider: false,
+            level: None,
             mode: None,
         })
     }
@@ -172,6 +177,13 @@ impl Registration {
     /// setting, or 2 with either a valid list or an automatic setting.
     pub(crate) fn supported(&self) -> bool {
         use crate::auto_routing::Setting;
+        if !self
+            .level
+            .as_deref()
+            .is_none_or(crate::model_policy::is_level_name)
+        {
+            return false;
+        }
         let unrouted = self.routes.is_empty() && self.policy.is_default();
         match (self.version, self.automatic) {
             (1, None) => unrouted && !self.cross_provider,
@@ -255,11 +267,15 @@ impl Registration {
             // Only the direct owner edits the account list. An agent-signed
             // redeploy keeps it; an unreadable prior list is never dropped.
             // The automatic setting is the owner's too, and is kept.
-            let (routes, policy, automatic) =
-                match prior.as_ref().and_then(|s| s.data.as_ref()?.get(DATA_KEY)) {
-                    Some(data) => prior_routes(&data.0).ok_or_else(store_failed)?,
-                    None => (Vec::new(), ListPolicy::default(), None),
-                };
+            let PriorRegistration {
+                routes,
+                policy,
+                automatic,
+                level,
+            } = match prior.as_ref().and_then(|s| s.data.as_ref()?.get(DATA_KEY)) {
+                Some(data) => prior_routes(&data.0).ok_or_else(store_failed)?,
+                None => PriorRegistration::default(),
+            };
             let mut saved = Self {
                 version: 1,
                 owner: self.owner,
@@ -270,6 +286,7 @@ impl Registration {
                 policy: ListPolicy::default(),
                 automatic: None,
                 cross_provider: false,
+                level: level.or_else(|| self.level.clone()),
                 mode: None,
             };
             saved.set_routes(routes, policy);
@@ -323,9 +340,15 @@ impl Registration {
 /// The account list, policy and automatic setting in a stored
 /// registration's JSON, or None when any cannot be read. A registration
 /// without a list has an empty one and the default policy.
-fn prior_routes(
-    data: &[u8],
-) -> Option<(Vec<Entry>, ListPolicy, Option<crate::auto_routing::Setting>)> {
+#[derive(Default)]
+struct PriorRegistration {
+    routes: Vec<Entry>,
+    policy: ListPolicy,
+    automatic: Option<crate::auto_routing::Setting>,
+    level: Option<String>,
+}
+
+fn prior_routes(data: &[u8]) -> Option<PriorRegistration> {
     let value: Value = serde_json::from_slice(data).ok()?;
     let routes: Vec<Entry> = match value.get("routes") {
         None => Vec::new(),
@@ -339,7 +362,20 @@ fn prior_routes(
         None => None,
         Some(automatic) => serde_json::from_value(automatic.clone()).ok()?,
     };
-    routes_valid(&routes).then_some((routes, policy, automatic))
+    let level: Option<String> = match value.get("level") {
+        None => None,
+        Some(level) => serde_json::from_value(level.clone()).ok()?,
+    };
+    (routes_valid(&routes)
+        && level
+            .as_deref()
+            .is_none_or(crate::model_policy::is_level_name))
+    .then_some(PriorRegistration {
+        routes,
+        policy,
+        automatic,
+        level,
+    })
 }
 
 /// A verified owner mention, with its immutable channel and thread binding.
@@ -363,6 +399,12 @@ pub(crate) struct Start {
     /// Only a usage-limit continuation sets it; its failed request can be
     /// older than the harness's 15-minute default.
     replay_max_age: Option<u64>,
+}
+
+impl Start {
+    pub(crate) fn scope(&self) -> &Value {
+        &self.scope
+    }
 }
 
 /// The exact registration revision and route chosen before the continuation notice.
