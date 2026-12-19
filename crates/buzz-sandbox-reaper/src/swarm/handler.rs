@@ -264,7 +264,7 @@ async fn handle_create(
             .await
             {
                 Ok(true) => {
-                    let promoted = store::update_cas(
+                    let promoted = match store::update_cas(
                         &manager.cluster(),
                         &developer.namespace,
                         &create.swarm_id,
@@ -277,8 +277,10 @@ async fn handle_create(
                         },
                     )
                     .await
-                    .map(|(rec, _)| rec)
-                    .unwrap_or(existing.record);
+                    {
+                        Ok((rec, _)) => rec,
+                        Err(error) => return store_err(error),
+                    };
                     manager.swarm_coordinator().wake();
                     return json!({"ok": true, "swarm": promoted.to_detail_json()});
                 }
@@ -360,7 +362,7 @@ async fn handle_create(
             .await
             {
                 Ok(true) => {
-                    let admitted = store::update_cas(
+                    let admitted = match store::update_cas(
                         &manager.cluster(),
                         &developer.namespace,
                         &record.swarm_id,
@@ -373,19 +375,23 @@ async fn handle_create(
                         },
                     )
                     .await
-                    .map(|(rec, _)| rec)
-                    .unwrap_or(stored.record);
+                    {
+                        Ok((rec, _)) => rec,
+                        Err(error) => return store_err(error),
+                    };
                     manager.swarm_coordinator().wake();
                     json!({"ok": true, "swarm": admitted.to_detail_json()})
                 }
                 Ok(false) => {
                     // Pending reservation was evicted after lease expiry before
-                    // commit won CAS: delete the unpublished Secret (never
-                    // dispatched by the scheduler) and report capacity exceeded.
-                    store::delete_swarm_secret(
+                    // commit won CAS: delete only this exact unpublished Secret
+                    // (preconditioned on its observed uid/resourceVersion).
+                    let _ = store::delete_swarm_secret_preconditioned(
                         &manager.cluster(),
                         &developer.namespace,
                         &record.swarm_id,
+                        stored.secret.metadata.uid.clone(),
+                        stored.secret.metadata.resource_version.clone(),
                     )
                     .await;
                     store_err(StoreError::CapacityExceeded)
@@ -415,18 +421,23 @@ async fn handle_create(
                     .await
                     {
                         Ok(true) => {
-                            let promoted = store::update_cas(
+                            let promoted = match store::update_cas(
                                 &manager.cluster(),
                                 &developer.namespace,
                                 &record.swarm_id,
                                 |rec| {
+                                    if rec.admitted {
+                                        return Ok(false);
+                                    }
                                     rec.admitted = true;
                                     Ok(true)
                                 },
                             )
                             .await
-                            .map(|(rec, _)| rec)
-                            .unwrap_or(existing.record);
+                            {
+                                Ok((rec, _)) => rec,
+                                Err(error) => return store_err(error),
+                            };
                             manager.swarm_coordinator().wake();
                             json!({"ok": true, "swarm": promoted.to_detail_json()})
                         }

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use buzz_session_control::swarm::NotifyMode;
 use k8s_openapi::api::core::v1::Secret;
 use kube::{
-    api::{DeleteParams, ListParams, PostParams},
+    api::{DeleteParams, ListParams, PostParams, Preconditions},
     Api,
 };
 use nostr::{Event, PublicKey, Timestamp};
@@ -774,16 +774,76 @@ pub(crate) async fn is_owner_slot_held(
     Ok(index.entries.iter().any(|e| e.swarm_id == swarm_id))
 }
 
-/// Best-effort deletion of a newly created swarm Secret whose capacity
-/// reservation was lost after a long pause before publication.
-pub(crate) async fn delete_swarm_secret(client: &kube::Client, namespace: &str, swarm_id: &str) {
+/// Atomically retire an expired **pending** (`admitted == false`) reservation
+/// for `swarm_id` on the owner-index Secret via `resourceVersion` CAS.
+///
+/// Returns `Ok(true)` ONLY if the entry was absent or confirmed pending +
+/// expired and removed by this CAS write (so a racing creator's
+/// `commit_owner_slot` will see its token gone and fail closed). Returns
+/// `Ok(false)` if the slot was already admitted or is still within its lease.
+pub(crate) async fn retire_expired_pending_slot(
+    client: &kube::Client,
+    namespace: &str,
+    owner: PublicKey,
+    swarm_id: &str,
+    now: u64,
+) -> Result<bool, StoreError> {
     let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
-    let _ = api
-        .delete(
-            &SwarmRecord::secret_name(swarm_id),
-            &DeleteParams::default(),
-        )
-        .await;
+    let name = SwarmRecord::owner_index_secret_name(owner);
+    for _ in 0..MAX_CAS_RETRIES {
+        let Some(mut secret) = api.get_opt(&name).await.map_err(|_| StoreError::Api)? else {
+            return Ok(true);
+        };
+        let bytes = &secret
+            .data
+            .as_ref()
+            .and_then(|d| d.get(OWNER_INDEX_DATA_KEY))
+            .ok_or(StoreError::Corrupt)?
+            .0;
+        let mut index: OwnerSlotIndex =
+            serde_json::from_slice(bytes).map_err(|_| StoreError::Corrupt)?;
+        index.normalized_entries(0);
+        let Some(pos) = index.entries.iter().position(|e| e.swarm_id == swarm_id) else {
+            return Ok(true);
+        };
+        let entry = &index.entries[pos];
+        if entry.admitted || now.saturating_sub(entry.reserved_at) < SLOT_RESERVATION_LEASE_SECS {
+            return Ok(false);
+        }
+        index.entries.remove(pos);
+        let json = serde_json::to_string(&index).map_err(|_| StoreError::Corrupt)?;
+        secret.data = None;
+        secret.string_data = Some(BTreeMap::from([(OWNER_INDEX_DATA_KEY.into(), json)]));
+        match api.replace(&name, &PostParams::default(), &secret).await {
+            Ok(_) => return Ok(true),
+            Err(err) if is_reason(&err, "Conflict") => continue,
+            Err(_) => return Err(StoreError::Api),
+        }
+    }
+    Err(StoreError::Conflict)
+}
+
+/// Delete an unpublished swarm Secret fenced by its exact observed
+/// `uid` and `resourceVersion` preconditions so a Secret promoted to
+/// `admitted = true` after observation is NEVER deleted.
+pub(crate) async fn delete_swarm_secret_preconditioned(
+    client: &kube::Client,
+    namespace: &str,
+    swarm_id: &str,
+    uid: Option<String>,
+    resource_version: Option<String>,
+) -> bool {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let params = DeleteParams {
+        preconditions: Some(Preconditions {
+            uid,
+            resource_version,
+        }),
+        ..Default::default()
+    };
+    api.delete(&SwarmRecord::secret_name(swarm_id), &params)
+        .await
+        .is_ok()
 }
 
 /// Best-effort CAS removal of a finished or rolled-back `swarm_id` from the

@@ -2102,3 +2102,291 @@ async fn missing_generation_cancel_never_suspends_replacement_sandbox() {
         "gen-recovered-replacement"
     );
 }
+
+#[tokio::test]
+async fn admission_cleanup_paused_before_retire_never_deletes_committed_swarm() {
+    let cluster = sandbox_fake::Shared::default();
+    let manager = make_manager(&cluster);
+    let owner = owner_keys();
+    let brokkr = brokkr_keys();
+    register_persona(manager.cluster(), &owner, &brokkr).await;
+
+    let swarm_id = uuid::Uuid::new_v4().to_string();
+    let owner_pk = owner.public_key();
+    let brokkr_pk = brokkr.public_key();
+    let res = store::reserve_owner_slot(&manager.cluster(), NAMESPACE, owner_pk, &swarm_id, 4)
+        .await
+        .unwrap();
+
+    // Expire pending reservation timestamp and write an unpublished Secret
+    // (`admitted: false`, `created_at: 1`) so cleanup considers it expired.
+    {
+        let mut guard = cluster.lock().unwrap();
+        let idx_name = store::SwarmRecord::owner_index_secret_name(owner_pk);
+        let sec = guard.secrets.get_mut(&idx_name).unwrap();
+        let stale = json!({
+            "version": 1,
+            "owner": owner_pk.to_hex(),
+            "entries": [{
+                "swarm_id": swarm_id,
+                "reserved_at": 1,
+                "token": res.token,
+                "admitted": false
+            }]
+        });
+        use base64::Engine;
+        sec["data"]["slots.json"] =
+            json!(base64::engine::general_purpose::STANDARD.encode(stale.to_string()));
+    }
+    let trig = signed_trigger(&owner, CHANNEL, brokkr_pk, &swarm_id, "brokkr-1", "a");
+    let rec = store::SwarmRecord {
+        version: 1,
+        swarm_id: swarm_id.clone(),
+        owner: owner_pk,
+        requester: owner_pk,
+        relay_url: RELAY.into(),
+        channel_id: CHANNEL.into(),
+        parent_thread_root: None,
+        title: "Cleanup race".into(),
+        max_concurrency: 1,
+        notify_mode: NotifyMode::None,
+        worker_inactivity_seconds: Some(300),
+        initial_spec: None,
+        created_at: 1,
+        updated_at: 1,
+        state: SwarmState::Active,
+        admitted: false,
+        cancel_requested: false,
+        workers: vec![store::WorkerRecord {
+            roster_name: "brokkr-1".into(),
+            agent_pubkey: brokkr_pk,
+            thread_root: trig.id.to_hex(),
+            trigger: trig,
+            state: WorkerState::Queued,
+            attempts: 0,
+            retry_after: 0,
+            claim_id: None,
+            claim_expires_at: None,
+            stop_requested: false,
+            sandbox_name: None,
+            generation: None,
+            pod_uid: None,
+            last_error_code: None,
+            completion_event_id: None,
+            summary_excerpt: None,
+            started_at: None,
+            finished_at: None,
+            each_notified: false,
+            pending_each_event: None,
+        }],
+        parent_summary_event_id: None,
+        pending_summary_event: None,
+        parent_summary_attempts: 0,
+    };
+    let stored = store::create(&manager.cluster(), NAMESPACE, &rec)
+        .await
+        .unwrap();
+    let stale_uid = stored.secret.metadata.uid.clone();
+    let stale_rv = stored.secret.metadata.resource_version.clone();
+
+    // Pause cleanup RIGHT AFTER its pending-index read; let the creator finish
+    // commit_owner_slot + promote `admitted = true`; then resume cleanup!
+    let dev = manager.developers().next().unwrap();
+    let client_for_creator = manager.cluster();
+    let sid_clone = swarm_id.clone();
+    let tok_clone = res.token.clone();
+    let now = Timestamp::now().as_secs();
+    let result = super::scheduler::reconcile_unadmitted_swarm_with_hook(
+        &manager,
+        &dev,
+        stored,
+        now,
+        move || {
+            let client = client_for_creator.clone();
+            let sid = sid_clone.clone();
+            let tok = tok_clone.clone();
+            Box::pin(async move {
+                assert!(
+                    store::commit_owner_slot(&client, NAMESPACE, owner_pk, &sid, &tok)
+                        .await
+                        .unwrap()
+                );
+                let (promoted, _) = store::update_cas(&client, NAMESPACE, &sid, |r| {
+                    r.admitted = true;
+                    Ok(true)
+                })
+                .await
+                .unwrap();
+                assert!(promoted.admitted);
+            })
+        },
+    )
+    .await;
+
+    // Cleanup MUST preserve/promote the committed swarm and NEVER delete it.
+    assert!(result.is_some(), "cleanup must preserve committed swarm");
+    let still_present = store::get(&manager.cluster(), NAMESPACE, &swarm_id)
+        .await
+        .unwrap()
+        .expect("committed swarm Secret must still exist");
+    assert!(still_present.record.admitted);
+
+    // Even a direct preconditioned delete using the stale pre-promotion
+    // resourceVersion MUST be rejected by Kubernetes preconditions!
+    assert!(
+        !store::delete_swarm_secret_preconditioned(
+            &manager.cluster(),
+            NAMESPACE,
+            &swarm_id,
+            stale_uid,
+            stale_rv
+        )
+        .await
+    );
+    assert!(store::get(&manager.cluster(), NAMESPACE, &swarm_id)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn replacement_then_reconcile_then_cancel_never_suspends_replacement() {
+    let cluster = sandbox_fake::Shared::default();
+    let manager = make_manager(&cluster);
+    let owner = owner_keys();
+    let brokkr = brokkr_keys();
+    register_persona(manager.cluster(), &owner, &brokkr).await;
+
+    // Two workers in one swarm:
+    // - brokkr-1: Running with generation: None -> replaced -> reconcile -> cancel
+    // - brokkr-2: stranded Launching with generation: None -> replaced -> reconcile -> cancel
+    let swarm_id = uuid::Uuid::new_v4().to_string();
+    let create = SwarmRequest::Create(CreateRequest {
+        swarm_id: swarm_id.clone(),
+        relay_url: RELAY.into(),
+        channel_id: CHANNEL.into(),
+        parent_thread_root: None,
+        title: "Reconcile replacement safety".into(),
+        max_concurrency: 2,
+        notify_mode: NotifyMode::None,
+        worker_inactivity_seconds: Some(300),
+        workers: vec![
+            WorkerSpec {
+                roster_name: "brokkr-1".into(),
+                agent_pubkey: brokkr.public_key(),
+                trigger: signed_trigger(
+                    &owner,
+                    CHANNEL,
+                    brokkr.public_key(),
+                    &swarm_id,
+                    "brokkr-1",
+                    "running worker",
+                ),
+            },
+            WorkerSpec {
+                roster_name: "brokkr-2".into(),
+                agent_pubkey: brokkr.public_key(),
+                trigger: signed_trigger(
+                    &owner,
+                    CHANNEL,
+                    brokkr.public_key(),
+                    &swarm_id,
+                    "brokkr-2",
+                    "stranded launching worker",
+                ),
+            },
+        ],
+    });
+    assert_eq!(
+        send_swarm(&manager, &owner, "rr-create", create).await["ok"],
+        true
+    );
+    let permits = Arc::new(Semaphore::new(4));
+    run_once(&manager, &permits, false).await;
+
+    let launched = store::get(&manager.cluster(), NAMESPACE, &swarm_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let sb1 = launched.record.workers[0].sandbox_name.clone().unwrap();
+    let sb2 = launched.record.workers[1].sandbox_name.clone().unwrap();
+
+    // Clear recorded generations on both workers; set brokkr-2 back to stranded
+    // Launching with expired lease; replace both Sandboxes with recovered ones.
+    store::update_cas(&manager.cluster(), NAMESPACE, &swarm_id, |rec| {
+        rec.workers[0].generation = None;
+        rec.workers[1].state = WorkerState::Launching;
+        rec.workers[1].generation = None;
+        rec.workers[1].pod_uid = None;
+        rec.workers[1].claim_id = Some("stranded".into());
+        rec.workers[1].claim_expires_at = Some(1);
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    {
+        let mut guard = cluster.lock().unwrap();
+        for (sb_name, new_gen) in [(&sb1, "gen-repl-1"), (&sb2, "gen-repl-2")] {
+            let sb = guard.sandboxes.get_mut(sb_name).unwrap();
+            let anns = sb["metadata"]["annotations"].as_object_mut().unwrap();
+            anns.insert(
+                buzz_backend_kubernetes::lifecycle::GENERATION.into(),
+                json!(new_gen),
+            );
+            anns.insert(
+                buzz_backend_kubernetes::lifecycle::RECOVERED_FROM.into(),
+                json!("gen-orig"),
+            );
+            sb["spec"]["operatingMode"] = json!("Running");
+        }
+    }
+
+    // 1. Reconcile FIRST (before cancel): MUST NOT adopt or save replacement's
+    //    generation for either Running or stranded Launching workers!
+    run_once(&manager, &permits, false).await;
+    let after_reconcile = store::get(&manager.cluster(), NAMESPACE, &swarm_id)
+        .await
+        .unwrap()
+        .unwrap();
+    for w in &after_reconcile.record.workers {
+        assert_eq!(
+            w.state,
+            WorkerState::Failed,
+            "worker {} must be marked Failed(replaced), not adopted: {w:?}",
+            w.roster_name
+        );
+        assert_eq!(w.last_error_code.as_deref(), Some("replaced"));
+        assert_eq!(
+            w.generation, None,
+            "reconciler must NEVER save a replacement's generation on {}",
+            w.roster_name
+        );
+    }
+
+    // 2. Cancel + reconcile again: BOTH replacement Sandboxes MUST stay Running!
+    let cancel = send_swarm(
+        &manager,
+        &owner,
+        "rr-cancel",
+        SwarmRequest::Cancel {
+            swarm_id: swarm_id.clone(),
+            worker: None,
+        },
+    )
+    .await;
+    assert_eq!(cancel["ok"], true, "{cancel}");
+    run_once(&manager, &permits, false).await;
+
+    let guard = cluster.lock().unwrap();
+    for (sb_name, expected_gen) in [(&sb1, "gen-repl-1"), (&sb2, "gen-repl-2")] {
+        let sb = guard.sandboxes.get(sb_name).unwrap();
+        assert_eq!(
+            sb["spec"]["operatingMode"], "Running",
+            "replacement Sandbox {sb_name} must remain Running after reconcile + cancel"
+        );
+        assert_eq!(
+            sb["metadata"]["annotations"][buzz_backend_kubernetes::lifecycle::GENERATION],
+            expected_gen
+        );
+    }
+}

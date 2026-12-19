@@ -100,53 +100,14 @@ async fn reconcile_namespace(
     let now_for_admit = Timestamp::now().as_secs();
     let mut admitted_swarms = Vec::with_capacity(swarms.len());
     for stored in swarms {
-        let rec = stored.record;
-        if rec.admitted {
-            admitted_swarms.push(rec);
+        if stored.record.admitted {
+            admitted_swarms.push(stored.record);
             continue;
         }
-        // Unadmitted Secret: NEVER dispatch workers until the owner-index CAS
-        // has promoted it. Recover a crash between commit_owner_slot and
-        // flipping `rec.admitted = true`, or clean up abandoned secrets.
-        match store::is_owner_slot_admitted(
-            &manager.cluster(),
-            &developer.namespace,
-            rec.owner,
-            &rec.swarm_id,
-        )
-        .await
+        if let Some(promoted) =
+            reconcile_unadmitted_swarm(manager, developer, stored, now_for_admit).await
         {
-            Ok(true) => {
-                if let Ok((promoted, _)) = store::update_cas(
-                    &manager.cluster(),
-                    &developer.namespace,
-                    &rec.swarm_id,
-                    |r| {
-                        if r.admitted {
-                            return Ok(false);
-                        }
-                        r.admitted = true;
-                        Ok(true)
-                    },
-                )
-                .await
-                {
-                    admitted_swarms.push(promoted);
-                }
-            }
-            Ok(false) => {
-                if now_for_admit.saturating_sub(rec.created_at)
-                    >= store::SLOT_RESERVATION_LEASE_SECS
-                {
-                    store::delete_swarm_secret(
-                        &manager.cluster(),
-                        &developer.namespace,
-                        &rec.swarm_id,
-                    )
-                    .await;
-                }
-            }
-            Err(_) => {}
+            admitted_swarms.push(promoted);
         }
     }
 
@@ -262,6 +223,109 @@ async fn reconcile_namespace(
         });
     }
     while launches.join_next().await.is_some() {}
+}
+
+/// Reconcile an unadmitted (`admitted == false`) swarm Secret without ever
+/// deleting a swarm that its creator committed concurrently.
+async fn reconcile_unadmitted_swarm(
+    manager: &Manager,
+    developer: &Developer,
+    stored: store::StoredSwarm,
+    now: u64,
+) -> Option<SwarmRecord> {
+    reconcile_unadmitted_swarm_with_hook(manager, developer, stored, now, || Box::pin(async {}))
+        .await
+}
+
+/// Test-hookable implementation of [`reconcile_unadmitted_swarm`]: `after_pending_read`
+/// runs right after observing `is_owner_slot_admitted == false` and before
+/// retiring the pending slot via CAS + preconditioned Secret deletion.
+pub(super) async fn reconcile_unadmitted_swarm_with_hook<F>(
+    manager: &Manager,
+    developer: &Developer,
+    stored: store::StoredSwarm,
+    now: u64,
+    mut after_pending_read: F,
+) -> Option<SwarmRecord>
+where
+    F: FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+{
+    let rec = stored.record;
+    if rec.admitted {
+        return Some(rec);
+    }
+    let promote = |client: kube::Client, namespace: String, swarm_id: String| async move {
+        store::update_cas(&client, &namespace, &swarm_id, |r| {
+            if r.admitted {
+                return Ok(false);
+            }
+            r.admitted = true;
+            Ok(true)
+        })
+        .await
+        .ok()
+        .map(|(promoted, _)| promoted)
+    };
+    match store::is_owner_slot_admitted(
+        &manager.cluster(),
+        &developer.namespace,
+        rec.owner,
+        &rec.swarm_id,
+    )
+    .await
+    {
+        Ok(true) => promote(manager.cluster(), developer.namespace.clone(), rec.swarm_id).await,
+        Ok(false) => {
+            if now.saturating_sub(rec.created_at) < store::SLOT_RESERVATION_LEASE_SECS {
+                return None;
+            }
+            after_pending_read().await;
+            // Win a CAS write retiring the pending reservation BEFORE touching
+            // the unpublished Secret, and fence Secret deletion on its exact
+            // observed `(uid, resourceVersion)`.
+            match store::retire_expired_pending_slot(
+                &manager.cluster(),
+                &developer.namespace,
+                rec.owner,
+                &rec.swarm_id,
+                now,
+            )
+            .await
+            {
+                Ok(true) => {
+                    let _ = store::delete_swarm_secret_preconditioned(
+                        &manager.cluster(),
+                        &developer.namespace,
+                        &rec.swarm_id,
+                        stored.secret.metadata.uid,
+                        stored.secret.metadata.resource_version,
+                    )
+                    .await;
+                    None
+                }
+                Ok(false) => {
+                    // Creator won commit_owner_slot while cleanup was paused:
+                    // promote the record instead of deleting it!
+                    if matches!(
+                        store::is_owner_slot_admitted(
+                            &manager.cluster(),
+                            &developer.namespace,
+                            rec.owner,
+                            &rec.swarm_id,
+                        )
+                        .await,
+                        Ok(true)
+                    ) {
+                        promote(manager.cluster(), developer.namespace.clone(), rec.swarm_id).await
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            }
+        }
+        Err(_) => None,
+    }
 }
 
 pub(super) async fn snapshot_swarm_resources(
@@ -426,6 +490,50 @@ pub(super) fn classify_worker(
     }
 }
 
+/// Whether `sb` is provably the original un-recovered Sandbox created for this
+/// `(owner, swarm_id, roster_name)` worker.
+fn is_original_swarm_sandbox(
+    sb: &DynamicObject,
+    owner_hex: &str,
+    swarm: &SwarmRecord,
+    worker: &WorkerRecord,
+) -> bool {
+    annotation(sb, OWNER) == Some(owner_hex)
+        && annotation(sb, SWARM_ID) == Some(swarm.swarm_id.as_str())
+        && annotation(sb, SWARM_WORKER) == Some(worker.roster_name.as_str())
+        && annotation(sb, RECOVERED_FROM).is_none()
+}
+
+/// Whether `sb` matches `worker`'s known identity (generation and Pod UID when
+/// recorded, or original un-recovered swarm attribution when generation is not
+/// yet recorded). Prevents adopting or learning the generation of a same-name
+/// replacement Sandbox.
+fn sandbox_matches_worker_identity(
+    sb: &DynamicObject,
+    owner_hex: &str,
+    swarm: &SwarmRecord,
+    worker: &WorkerRecord,
+) -> bool {
+    if annotation(sb, OWNER) != Some(owner_hex) {
+        return false;
+    }
+    if let Some(expected_gen) = worker.generation.as_deref() {
+        if annotation(sb, GENERATION) != Some(expected_gen) {
+            return false;
+        }
+    } else if !is_original_swarm_sandbox(sb, owner_hex, swarm, worker) {
+        return false;
+    }
+    if let Some(expected_uid) = worker.pod_uid.as_deref() {
+        if let Some(actual_uid) = annotation(sb, INITIAL_POD) {
+            if actual_uid != expected_uid {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 enum LaunchingAction {
     Adopt {
         sandbox_name: String,
@@ -435,6 +543,7 @@ enum LaunchingAction {
     },
     Requeue,
     Abandon,
+    Replaced,
 }
 
 async fn reconcile_swarm_workers(
@@ -553,7 +662,15 @@ async fn reconcile_swarm_workers(
         //    restart or failed completion CAS).
         if worker.state == WorkerState::Launching {
             if let Some(sb) = sandboxes.get(&det_name) {
-                if annotation(sb, OWNER) == Some(owner_hex.as_str()) {
+                if !sandbox_matches_worker_identity(sb, &owner_hex, swarm, worker) {
+                    // A same-name replacement (e.g. carrying RECOVERED_FROM or
+                    // a different generation/Pod UID) exists: NEVER adopt it or
+                    // record its generation as this launch's!
+                    if worker.claim_expires_at.unwrap_or(0) <= now {
+                        launch_actions
+                            .insert(worker.roster_name.clone(), LaunchingAction::Replaced);
+                    }
+                } else {
                     let pod = pods.get(&det_name);
                     let obs = Observation::from_objects(sb, pod, now_utc, None);
                     let lc = lifecycle::classify(&obs, &owner_hex);
@@ -583,13 +700,9 @@ async fn reconcile_swarm_workers(
                             let pod_uid = annotation(sb, INITIAL_POD)
                                 .map(str::to_owned)
                                 .or_else(|| pod.and_then(|p| p.metadata.uid.clone()));
-                            let mut outcome = classify_worker(
-                                Some(sb),
-                                pod,
-                                &owner_hex,
-                                pod_uid.as_deref(),
-                                now_utc,
-                            );
+                            let expected_uid = worker.pod_uid.as_deref().or(pod_uid.as_deref());
+                            let mut outcome =
+                                classify_worker(Some(sb), pod, &owner_hex, expected_uid, now_utc);
                             if let Some(ref mut out) = outcome {
                                 if out.summary_excerpt.is_none()
                                     && out.state == WorkerState::Completed
@@ -632,9 +745,25 @@ async fn reconcile_swarm_workers(
         }
         let sandbox = sandboxes.get(&det_name);
         let pod = pods.get(&det_name);
-        if worker.generation.is_none() {
-            if let Some(gen) = sandbox.and_then(|sb| annotation(sb, GENERATION)) {
-                observed_generations.insert(worker.roster_name.clone(), gen.to_owned());
+        if let Some(sb) = sandbox {
+            if !sandbox_matches_worker_identity(sb, &owner_hex, swarm, worker) {
+                // Replacement Sandbox does not match this worker's identity:
+                // NEVER save its generation; mark original worker Replaced.
+                running_transitions.insert(
+                    worker.roster_name.clone(),
+                    WorkerOutcome {
+                        state: WorkerState::Failed,
+                        error_code: Some("replaced".into()),
+                        completion_event_id: None,
+                        summary_excerpt: None,
+                    },
+                );
+                continue;
+            }
+            if worker.generation.is_none() {
+                if let Some(gen) = annotation(sb, GENERATION) {
+                    observed_generations.insert(worker.roster_name.clone(), gen.to_owned());
+                }
             }
         }
         if let Some(mut outcome) =
@@ -726,6 +855,16 @@ async fn reconcile_swarm_workers(
                                     worker.claim_id = None;
                                     worker.claim_expires_at = None;
                                     worker.last_error_code = Some("launch_abandoned".into());
+                                    worker.finished_at = Some(now);
+                                    changed = true;
+                                }
+                            }
+                            LaunchingAction::Replaced => {
+                                if worker.claim_expires_at.unwrap_or(0) <= now {
+                                    worker.state = WorkerState::Failed;
+                                    worker.claim_id = None;
+                                    worker.claim_expires_at = None;
+                                    worker.last_error_code = Some("replaced".into());
                                     worker.finished_at = Some(now);
                                     changed = true;
                                 }
