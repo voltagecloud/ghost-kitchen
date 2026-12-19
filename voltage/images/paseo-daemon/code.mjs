@@ -114,9 +114,22 @@ try {
         : ["-C", directory, "show", "--no-ext-diff", "--no-textconv", args[0] ?? "HEAD", "--"],
       ...(action === "fetch" && args[0] ? [["-C", directory, "switch", "--detach", `refs/remotes/origin/${args[0]}`]] : [])];
     }
+    const safeGitConfig = {
+      GIT_CONFIG_COUNT: "3",
+      GIT_CONFIG_KEY_0: "core.symlinks",
+      GIT_CONFIG_VALUE_0: "false",
+      GIT_CONFIG_KEY_1: "core.fsmonitor",
+      GIT_CONFIG_VALUE_1: "false",
+      GIT_CONFIG_KEY_2: "core.hooksPath",
+      GIT_CONFIG_VALUE_2: "/dev/null",
+    };
     const deadline = Date.now() + 180000;
     for (const command of commands) {
-      const child = spawn("git", command, { detached: !inheritGroup, stdio: "inherit", env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" } });
+      const child = spawn("git", command, {
+        detached: !inheritGroup,
+        stdio: "inherit",
+        env: { ...process.env, ...safeGitConfig, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+      });
       const kill = () => { try { process.kill(inheritGroup ? child.pid : -child.pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") fail("cannot stop Git process group"); } };
       const timer = setTimeout(kill, Math.max(1, deadline - Date.now()));
       process.once("SIGTERM", kill); process.once("SIGINT", kill);

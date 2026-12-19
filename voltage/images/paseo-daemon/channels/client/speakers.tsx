@@ -7,6 +7,7 @@ import { z } from "zod";
 import { threadSpeaker } from "../shared/contracts";
 import { personColor } from "../shared/colors.mjs";
 import { createSpeakerCache, roleLabel, speakerItems, SPEAKER_KIND, SPEAKER_VERSION, unwrapped } from "../shared/speakers.mjs";
+import { safeMarkdown } from "../shared/thread-view.mjs";
 import { THREAD_KEY } from "../shared/handoffs.mjs";
 import { CHANNEL_KEY, PROVIDER } from "../shared/threads.mjs";
 
@@ -60,7 +61,7 @@ function speakerRow(client: PluginClientContext) {
               <Text style={{ color: colors.foregroundMuted }}> · {error}</Text>
             </Text>
           ) : null}
-          <Markdown>{unwrapped(text)}</Markdown>
+          <Markdown>{safeMarkdown(unwrapped(text))}</Markdown>
         </View>
       );
     }
@@ -77,7 +78,7 @@ function speakerRow(client: PluginClientContext) {
           </View>
         </View>
         {/* The signed content as written: leading indentation can be a code block. */}
-        <Markdown>{speaker.content}</Markdown>
+        <Markdown>{safeMarkdown(speaker.content)}</Markdown>
       </View>
     );
   };

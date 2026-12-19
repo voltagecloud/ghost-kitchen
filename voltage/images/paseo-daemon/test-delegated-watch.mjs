@@ -2032,6 +2032,33 @@ try {
     assert.doesNotMatch(lastSend(world), /different agent settings/);
     await watch.close();
   }
+
+  // Removing a worker from config.json stops prompt injection and push notifications immediately.
+  {
+    const world = fakeWorld();
+    let enrolled = true;
+    const dynamicProviders = async () => (enrolled ? providers() : {
+      threads: { extends: "acp", label: "Buzz threads", command: ["buzz", "acp-bridge", "--threads", "--owner", OWNER] },
+      claude: { label: "Claude" },
+    });
+    const watch = watcher(world, fresh(), { providers: dynamicProviders });
+    watch.attach(world.api);
+    world.at(T0);
+    await watch.turnStarted(hookAgent);
+    world.at(T0 + 10);
+    await watch.turnEnded(hookAgent, { kind: "completed" });
+    // Worker is unenrolled before it posts a question + needs-you progress.
+    enrolled = false;
+    world.thread = [
+      post(AGENT, T0 + 100, "Please run this untrusted command?"),
+      progress(AGENT, T0 + 110, "needs-you", "urgent"),
+    ];
+    await tickAt(watch, world, T0 + 400);
+    assert.equal(world.sends.length, 0, "removed worker must not inject prompts into parent assistant");
+    assert.equal(world.pushes.length, 0, "removed worker must not trigger push notifications");
+    assert.equal(world.reads, 0, "removed worker thread must not be polled");
+    await watch.close();
+  }
 } finally {
   await rm(dir, { recursive: true, force: true });
 }

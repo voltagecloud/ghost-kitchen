@@ -198,12 +198,24 @@ export function safeMarkdown(body) {
       fence = marker[1];
       return line;
     }
+    // Neutralize reference-style link definitions (`[id]: javascript:...`) whose
+    // target scheme is not http, https, mailto, or fragment.
+    const refDef = /^(\s{0,3}\[[^\]]+\]:\s*)(?:\\?<)?([^>\s]+)(>?.*)$/.exec(line);
+    if (refDef) {
+      const target = refDef[2].replace(/[\x00-\x20]/g, "");
+      if (!/^(https?:|mailto:|#)/i.test(target)) {
+        return `${refDef[1]}#`;
+      }
+    }
     // Split into code spans (kept) and text (escaped).
     return line.split(/(`+[^`]*`+)/).map((part, index) => {
       if (index % 2 === 1) return part;
       return part
         .replace(/</g, "\\<")
-        .replace(/\]\(\s*([^)\s]*)/g, (match, url) => (/^(https?:|mailto:|#)/i.test(url) ? match : "](#"));
+        .replace(/\]\(\s*(?:\\<)?([^)>]*?)(?:>)?(?=\s+["'(]|\)|$)/g, (match, url) => {
+          const clean = url.replace(/[\x00-\x20]/g, "");
+          return /^(https?:|mailto:|#)/i.test(clean) ? match : "](#";
+        });
     }).join("");
   }).join("\n");
 }

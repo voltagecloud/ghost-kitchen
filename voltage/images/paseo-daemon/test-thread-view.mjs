@@ -134,6 +134,10 @@ test("Markdown safety: no raw HTML or script links, code stays as written", () =
   assert.equal(safeMarkdown("[docs](https://example.com) and [mail](mailto:a@b.c)"), "[docs](https://example.com) and [mail](mailto:a@b.c)");
   assert.equal(safeMarkdown("use `a < b` here"), "use `a < b` here");
   assert.equal(safeMarkdown("```html\n<b>kept</b>\n```\n<b>x</b>"), "```html\n<b>kept</b>\n```\n\\<b>x\\</b>");
+  assert.ok(!safeMarkdown("[click][x]\n\n[x]: javascript:alert(1)").includes("javascript:"));
+  assert.ok(!safeMarkdown("[click](<javascript:alert(1)>)").includes("javascript:"));
+  assert.ok(!safeMarkdown("[click](java\tscript:alert(1))").includes("script:"));
+  assert.equal(safeMarkdown("[ref]: https://example.com/ok"), "[ref]: https://example.com/ok");
 });
 
 // WCAG relative luminance and contrast.
