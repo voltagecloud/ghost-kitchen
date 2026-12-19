@@ -71,14 +71,18 @@ pub enum TriggerDef {
         #[serde(default)]
         filter: Option<String>,
     },
-    /// Fires on a cron schedule.
+    /// Fires on a cron schedule, repeating interval, or one-shot timestamp.
     Schedule {
-        /// Cron expression (UTC). Mutually exclusive with `interval`.
+        /// Cron expression (UTC). Mutually exclusive with `interval` and `at`.
         #[serde(default)]
         cron: Option<String>,
-        /// Simple interval string (e.g. "1h", "30m"). Mutually exclusive with `cron`.
+        /// Simple interval string (e.g. "1h", "30m"). Mutually exclusive with `cron` and `at`.
         #[serde(default)]
         interval: Option<String>,
+        /// One-shot RFC 3339 UTC timestamp (e.g. `"2026-12-20T15:00:00Z"`).
+        /// Mutually exclusive with `cron` and `interval`.
+        #[serde(default)]
+        at: Option<String>,
     },
     /// Fires when HTTP POST arrives at `/hooks/{id}`.
     Webhook,
@@ -116,9 +120,14 @@ pub enum ActionDef {
         channel: Option<String>,
         /// Reply to the triggering message in its thread instead of posting a
         /// new top-level message. Only valid for message-based triggers, which
-        /// carry a triggering event to reply to.
+        /// carry a triggering event to reply to. Mutually exclusive with `reply_to`.
         #[serde(default)]
         reply_in_thread: bool,
+        /// Optional literal 64-character lowercase hex Nostr event ID to reply
+        /// to in-thread. Allowed on schedule, webhook, and message triggers.
+        /// Mutually exclusive with `reply_in_thread: true`.
+        #[serde(default)]
+        reply_to: Option<String>,
     },
     /// Send a direct message to a user.
     SendDm {
@@ -175,6 +184,23 @@ pub(crate) fn validate_approver_selector(from: &str) -> Result<(), WorkflowError
     } else {
         Err(WorkflowError::InvalidDefinition(
             "approval from must be a literal public key or explicit any".into(),
+        ))
+    }
+}
+
+/// Returns `true` when `id` is a literal 64-character lowercase hex Nostr event ID.
+pub(crate) fn is_valid_reply_to_event_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Require a literal 64-character lowercase hex Nostr event ID for `reply_to`.
+/// Runtime templates (`{{...}}`) and non-lowercase/malformed IDs are rejected.
+pub(crate) fn validate_reply_to_event_id(id: &str) -> Result<(), WorkflowError> {
+    if is_valid_reply_to_event_id(id) {
+        Ok(())
+    } else {
+        Err(WorkflowError::InvalidDefinition(
+            "reply_to must be a literal 64-character lowercase hex Nostr event ID".into(),
         ))
     }
 }
@@ -271,6 +297,8 @@ impl WorkflowDef {
         // `reply_in_thread` requires a triggering message to reply to. Schedule
         // and webhook triggers have none, so reject the combination at
         // definition time rather than failing silently at run time.
+        // Literal `reply_to` is allowed on any trigger (including schedule and
+        // webhook) but is mutually exclusive with `reply_in_thread: true`.
         let trigger_has_message = matches!(
             self.trigger,
             TriggerDef::MessagePosted { .. }
@@ -278,15 +306,28 @@ impl WorkflowDef {
                 | TriggerDef::DiffPosted { .. }
                 | TriggerDef::IntegrationEvent { .. }
         );
-        if !trigger_has_message {
-            for step in &self.steps {
-                if matches!(
-                    step.action,
-                    ActionDef::SendMessage {
-                        reply_in_thread: true,
-                        ..
+        for step in &self.steps {
+            if let ActionDef::SendMessage {
+                reply_in_thread,
+                reply_to,
+                ..
+            } = &step.action
+            {
+                if *reply_in_thread && reply_to.is_some() {
+                    return Err(WorkflowError::InvalidDefinition(format!(
+                        "step '{}': reply_in_thread and reply_to are mutually exclusive",
+                        step.id
+                    )));
+                }
+                if let Some(id) = reply_to {
+                    if !is_valid_reply_to_event_id(id) {
+                        return Err(WorkflowError::InvalidDefinition(format!(
+                            "step '{}': reply_to must be a literal 64-character lowercase hex Nostr event ID",
+                            step.id
+                        )));
                     }
-                ) {
+                }
+                if *reply_in_thread && !trigger_has_message {
                     return Err(WorkflowError::InvalidDefinition(format!(
                         "step '{}': reply_in_thread requires a message-based trigger \
                          (message_posted, reaction_added, or diff_posted); \
@@ -297,16 +338,20 @@ impl WorkflowDef {
             }
         }
 
-        if let TriggerDef::Schedule { cron, interval } = &self.trigger {
-            if cron.is_none() && interval.is_none() {
+        if let TriggerDef::Schedule { cron, interval, at } = &self.trigger {
+            let specified = usize::from(cron.is_some())
+                + usize::from(interval.is_some())
+                + usize::from(at.is_some());
+            if specified == 0 {
                 return Err(WorkflowError::InvalidDefinition(
-                    "schedule trigger requires either 'cron' or 'interval'".into(),
+                    "schedule trigger requires one of 'cron', 'interval', or 'at'".into(),
                 ));
             }
 
-            if cron.is_some() && interval.is_some() {
+            if specified > 1 {
                 return Err(WorkflowError::InvalidDefinition(
-                    "schedule trigger cannot specify both 'cron' and 'interval'; use one or the other".into(),
+                    "schedule trigger must specify exactly one of 'cron', 'interval', or 'at'"
+                        .into(),
                 ));
             }
 
@@ -327,6 +372,14 @@ impl WorkflowDef {
                         "interval must be at least 60s (cron loop ticks every 60 seconds)".into(),
                     ));
                 }
+            }
+
+            if let Some(ts) = at {
+                chrono::DateTime::parse_from_rfc3339(ts).map_err(|e| {
+                    WorkflowError::InvalidDefinition(format!(
+                        "invalid schedule 'at' timestamp '{ts}': expected RFC 3339 ({e})"
+                    ))
+                })?;
             }
         }
 
@@ -695,9 +748,10 @@ mod tests {
         let yaml = "name: Interval Schedule\ntrigger:\n  on: schedule\n  interval: 30m\nsteps:\n  - id: s1\n    action: send_message\n    text: tick\n";
         let (def, _) = parse_yaml(yaml).expect("parse failed");
         match &def.trigger {
-            TriggerDef::Schedule { cron, interval } => {
+            TriggerDef::Schedule { cron, interval, at } => {
                 assert!(cron.is_none());
                 assert_eq!(interval.as_deref(), Some("30m"));
+                assert!(at.is_none());
             }
             other => panic!("unexpected trigger: {other:?}"),
         }
@@ -1070,5 +1124,173 @@ mod tests {
             trigger,
             TriggerDef::DiffPosted { filter: Some(_) }
         ));
+    }
+
+    #[test]
+    fn parse_schedule_with_at_and_json_roundtrip() {
+        let yaml = concat!(
+            "name: One-Shot Check-in\n",
+            "trigger:\n",
+            "  on: schedule\n",
+            "  at: '2026-12-20T15:00:00Z'\n",
+            "steps:\n",
+            "  - id: s1\n",
+            "    action: send_message\n",
+            "    text: Checking in\n",
+        );
+        let (def, json) = parse_yaml(yaml).expect("one-shot at schedule should be valid");
+        match &def.trigger {
+            TriggerDef::Schedule { cron, interval, at } => {
+                assert!(cron.is_none());
+                assert!(interval.is_none());
+                assert_eq!(at.as_deref(), Some("2026-12-20T15:00:00Z"));
+            }
+            other => panic!("unexpected trigger: {other:?}"),
+        }
+        let reparsed: WorkflowDef = serde_json::from_str(&json).expect("json round-trip");
+        assert!(matches!(
+            reparsed.trigger,
+            TriggerDef::Schedule {
+                cron: None,
+                interval: None,
+                at: Some(ref ts),
+            } if ts == "2026-12-20T15:00:00Z"
+        ));
+    }
+
+    #[test]
+    fn validate_accepts_rfc3339_at_with_offset() {
+        let yaml = concat!(
+            "name: Offset At\n",
+            "trigger:\n",
+            "  on: schedule\n",
+            "  at: '2026-12-20T10:00:00-05:00'\n",
+            "steps:\n",
+            "  - id: s1\n",
+            "    action: send_message\n",
+            "    text: hi\n",
+        );
+        parse_yaml(yaml).expect("RFC 3339 timestamp with offset should be valid");
+    }
+
+    #[test]
+    fn validate_rejects_invalid_schedule_at_timestamps() {
+        for bad in [
+            "",
+            "not-a-timestamp",
+            "2026-12-20",
+            "2026-12-20 15:00:00",
+            "2026-13-45T99:99:99Z",
+            "{{trigger.timestamp}}",
+        ] {
+            let yaml = format!(
+                "name: Bad At\ntrigger:\n  on: schedule\n  at: '{bad}'\nsteps:\n  - id: s1\n    action: send_message\n    text: hi\n"
+            );
+            let err = parse_yaml(&yaml).unwrap_err();
+            assert!(
+                matches!(err, WorkflowError::InvalidDefinition(_)),
+                "expected InvalidDefinition for at='{bad}', got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_non_exclusive_schedule_fields() {
+        let cases = [
+            "  cron: '0 9 * * *'\n  interval: 1h\n",
+            "  cron: '0 9 * * *'\n  at: '2026-12-20T15:00:00Z'\n",
+            "  interval: 1h\n  at: '2026-12-20T15:00:00Z'\n",
+            "  cron: '0 9 * * *'\n  interval: 1h\n  at: '2026-12-20T15:00:00Z'\n",
+        ];
+        for fields in cases {
+            let yaml = format!(
+                "name: Multi Schedule\ntrigger:\n  on: schedule\n{fields}steps:\n  - id: s1\n    action: send_message\n    text: hi\n"
+            );
+            let err = parse_yaml(&yaml).unwrap_err();
+            assert!(
+                matches!(err, WorkflowError::InvalidDefinition(_)),
+                "expected InvalidDefinition for combined schedule fields:\n{fields}\ngot: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_accepts_literal_reply_to_on_schedule_webhook_and_message_triggers() {
+        let valid_id = "0123456789abcdef".repeat(4);
+        let triggers = [
+            "  on: schedule\n  at: '2026-12-20T15:00:00Z'\n",
+            "  on: schedule\n  cron: '0 9 * * *'\n",
+            "  on: webhook\n",
+            "  on: message_posted\n",
+        ];
+        for trigger in triggers {
+            let yaml = format!(
+                "name: Reply To\ntrigger:\n{trigger}steps:\n  - id: s1\n    action: send_message\n    text: hi\n    reply_to: '{valid_id}'\n"
+            );
+            let (def, json) =
+                parse_yaml(&yaml).unwrap_or_else(|e| panic!("expected valid for {trigger}: {e}"));
+            let reparsed: WorkflowDef = serde_json::from_str(&json).expect("json round-trip");
+            assert!(matches!(
+                &def.steps[0].action,
+                ActionDef::SendMessage {
+                    reply_in_thread: false,
+                    reply_to: Some(id),
+                    ..
+                } if id == &valid_id
+            ));
+            assert!(matches!(
+                &reparsed.steps[0].action,
+                ActionDef::SendMessage {
+                    reply_in_thread: false,
+                    reply_to: Some(id),
+                    ..
+                } if id == &valid_id
+            ));
+        }
+    }
+
+    #[test]
+    fn validate_rejects_reply_to_with_reply_in_thread_true() {
+        let valid_id = "ab".repeat(32);
+        let yaml = format!(
+            "name: Mutual Exclusion\ntrigger:\n  on: message_posted\nsteps:\n  - id: s1\n    action: send_message\n    text: hi\n    reply_in_thread: true\n    reply_to: '{valid_id}'\n"
+        );
+        let err = parse_yaml(&yaml).unwrap_err();
+        match &err {
+            WorkflowError::InvalidDefinition(msg) => {
+                assert!(
+                    msg.contains("mutually exclusive"),
+                    "expected mutually exclusive message, got: {msg}"
+                );
+            }
+            other => panic!("expected InvalidDefinition, got: {other}"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_invalid_reply_to_values() {
+        let uppercase = "AB".repeat(32);
+        let too_short = "ab".repeat(31);
+        let too_long = format!("{}a", "ab".repeat(32));
+        let non_hex = format!("{}g", "a".repeat(63));
+        let template_64 = format!("{{{{trigger.message_id}}}}{}", "a".repeat(42));
+        for bad in [
+            "",
+            "{{trigger.message_id}}",
+            template_64.as_str(),
+            uppercase.as_str(),
+            too_short.as_str(),
+            too_long.as_str(),
+            non_hex.as_str(),
+        ] {
+            let yaml = format!(
+                "name: Bad Reply To\ntrigger:\n  on: schedule\n  at: '2026-12-20T15:00:00Z'\nsteps:\n  - id: s1\n    action: send_message\n    text: hi\n    reply_to: '{bad}'\n"
+            );
+            let err = parse_yaml(&yaml).unwrap_err();
+            assert!(
+                matches!(err, WorkflowError::InvalidDefinition(_)),
+                "expected InvalidDefinition for reply_to='{bad}', got: {err}"
+            );
+        }
     }
 }

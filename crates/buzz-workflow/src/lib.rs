@@ -575,6 +575,7 @@ impl WorkflowEngine {
                 schema::TriggerDef::Schedule {
                     cron: Some(expr),
                     interval: None,
+                    at: None,
                 } => match cron_fire_instant(expr, now, 60, workflow.id) {
                     Some(instant) => (instant, "cron"),
                     None => continue,
@@ -582,6 +583,7 @@ impl WorkflowEngine {
                 schema::TriggerDef::Schedule {
                     cron: None,
                     interval: Some(dur),
+                    at: None,
                 } => {
                     // Cheap pre-filter: skip the claim attempt when the
                     // in-memory clock says we're clearly mid-interval. The
@@ -628,6 +630,37 @@ impl WorkflowEngine {
                         None => continue,
                     }
                 }
+                schema::TriggerDef::Schedule {
+                    cron: None,
+                    interval: None,
+                    at: Some(ts),
+                } => match evaluate_at_schedule(ts, now, workflow.id) {
+                    AtScheduleDecision::NotDue | AtScheduleDecision::Invalid => continue,
+                    AtScheduleDecision::Stale(at_dt) => {
+                        tracing::warn!(
+                            community_id = %community_id,
+                            workflow_id = %workflow.id,
+                            at = %at_dt,
+                            "Cron tick: one-shot 'at' schedule is >24h stale; \
+                             auto-disabling without firing"
+                        );
+                        if let Err(e) = self
+                            .db
+                            .set_workflow_enabled(community_id, workflow.id, false)
+                            .await
+                        {
+                            tracing::warn!(
+                                community_id = %community_id,
+                                workflow_id = %workflow.id,
+                                "Cron tick: failed to auto-disable stale one-shot 'at' workflow: {e}"
+                            );
+                        } else {
+                            self.invalidate_channel_workflows(community_id, channel_id);
+                        }
+                        continue;
+                    }
+                    AtScheduleDecision::Fire(at_dt) => (at_dt, "at"),
+                },
                 _ => continue, // Non-schedule triggers handled by on_event()
             };
 
@@ -656,7 +689,24 @@ impl WorkflowEngine {
                 .claim_scheduled_workflow_fire(community_id, workflow.id, scheduled_for)
                 .await
             {
-                Ok(Some(_)) => {}
+                Ok(Some(_)) => {
+                    if trigger_type == "at" {
+                        if let Err(e) = self
+                            .db
+                            .set_workflow_enabled(community_id, workflow.id, false)
+                            .await
+                        {
+                            tracing::warn!(
+                                community_id = %community_id,
+                                workflow_id = %workflow.id,
+                                "Cron tick: failed to auto-disable one-shot 'at' workflow \
+                                 after claim: {e}"
+                            );
+                        } else {
+                            self.invalidate_channel_workflows(community_id, channel_id);
+                        }
+                    }
+                }
                 Ok(None) => {
                     // Another pod (or an earlier tick this pod) already
                     // claimed this instant. Still advance the in-memory
@@ -802,6 +852,45 @@ fn should_warn_owner_denial(
         .entry((community_id, workflow_id))
         .or_insert(())
         .is_fresh()
+}
+
+/// Maximum age of a missed one-shot `at` schedule before it is considered
+/// stale and auto-disabled without firing.
+const ONE_SHOT_STALE_WINDOW: chrono::Duration = chrono::Duration::hours(24);
+
+/// Pure decision for a one-shot `at` schedule trigger at a given tick instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtScheduleDecision {
+    /// Target timestamp is still in the future (`now < at_dt`).
+    NotDue,
+    /// Target timestamp is due within the 24h catch-up window (`at_dt <= now <= at_dt + 24h`).
+    Fire(DateTime<Utc>),
+    /// Target timestamp is more than 24h in the past (`now - at_dt > 24h`).
+    Stale(DateTime<Utc>),
+    /// Stored timestamp failed RFC 3339 parsing.
+    Invalid,
+}
+
+/// Evaluate whether a one-shot `at` schedule should fire, wait, or be disabled
+/// as stale at `now`.
+fn evaluate_at_schedule(ts: &str, now: DateTime<Utc>, workflow_id: Uuid) -> AtScheduleDecision {
+    let at_dt = match chrono::DateTime::parse_from_rfc3339(ts) {
+        Ok(dt) => dt.with_timezone(&Utc),
+        Err(e) => {
+            tracing::warn!(
+                workflow_id = %workflow_id,
+                "Cron tick: invalid one-shot 'at' timestamp '{ts}': {e}"
+            );
+            return AtScheduleDecision::Invalid;
+        }
+    };
+    if now < at_dt {
+        return AtScheduleDecision::NotDue;
+    }
+    if now - at_dt > ONE_SHOT_STALE_WINDOW {
+        return AtScheduleDecision::Stale(at_dt);
+    }
+    AtScheduleDecision::Fire(at_dt)
 }
 
 /// Find the cron schedule instant that fired within the `window_secs`-wide
@@ -1505,6 +1594,7 @@ steps:
         let trigger = TriggerDef::Schedule {
             cron: Some("0 9 * * 1-5".to_owned()),
             interval: None,
+            at: None,
         };
         // Schedule triggers are fired by the cron loop, not by events.
         assert!(!trigger_matches_event(
@@ -1617,6 +1707,7 @@ steps:
         let sched_trigger = TriggerDef::Schedule {
             cron: None,
             interval: Some("1h".to_owned()),
+            at: None,
         };
         let webhook_trigger = TriggerDef::Webhook;
 
@@ -3174,5 +3265,288 @@ steps:
             "the stored run error keeps the diagnostic: {:?}",
             run.error_message
         );
+    }
+
+    #[test]
+    fn evaluate_at_schedule_handles_not_due_due_catchup_stale_and_invalid() {
+        let wf_id = Uuid::new_v4();
+        let at_str = "2026-12-20T15:00:00Z";
+        let at_dt = chrono::DateTime::parse_from_rfc3339(at_str)
+            .unwrap()
+            .with_timezone(&Utc);
+
+        assert_eq!(
+            evaluate_at_schedule(at_str, at_dt - chrono::Duration::seconds(1), wf_id),
+            AtScheduleDecision::NotDue
+        );
+        assert_eq!(
+            evaluate_at_schedule(at_str, at_dt, wf_id),
+            AtScheduleDecision::Fire(at_dt)
+        );
+        assert_eq!(
+            evaluate_at_schedule(at_str, at_dt + chrono::Duration::hours(24), wf_id),
+            AtScheduleDecision::Fire(at_dt)
+        );
+        assert_eq!(
+            evaluate_at_schedule(
+                at_str,
+                at_dt + chrono::Duration::hours(24) + chrono::Duration::seconds(1),
+                wf_id
+            ),
+            AtScheduleDecision::Stale(at_dt)
+        );
+        assert_eq!(
+            evaluate_at_schedule("not-a-timestamp", at_dt, wf_id),
+            AtScheduleDecision::Invalid
+        );
+        // RFC 3339 with non-UTC offset normalizes to the same UTC instant.
+        assert_eq!(
+            evaluate_at_schedule("2026-12-20T10:00:00-05:00", at_dt, wf_id),
+            AtScheduleDecision::Fire(at_dt)
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingSink(std::sync::Mutex<Vec<(String, Option<String>, bool)>>);
+
+    impl ActionSink for RecordingSink {
+        fn send_message(
+            &self,
+            _community: CommunityId,
+            _channel: &str,
+            text: &str,
+            authorship: crate::action_sink::MessageAuthorship<'_>,
+            _author: &str,
+            reply: Option<&str>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, ActionSinkError>> + Send + '_>,
+        > {
+            self.0.lock().unwrap().push((
+                text.to_owned(),
+                reply.map(str::to_owned),
+                authorship.is_scheduled_literal(),
+            ));
+            Box::pin(async { Ok(hex::encode([7; 32])) })
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn cron_tick_one_shot_at_fires_once_with_reply_to_and_auto_disables() {
+        let db = setup_db().await;
+        let creator = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let member = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let (community, channel_id) = setup_channel(&db, &creator, &member).await;
+
+        let at_dt = chrono::DateTime::parse_from_rfc3339("2026-12-20T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let reply_to = "0123456789abcdef".repeat(4);
+        let yaml = format!(
+            "name: one-shot-checkin\ntrigger:\n  on: schedule\n  at: '2026-12-20T15:00:00Z'\nsteps:\n  - id: checkin\n    action: send_message\n    text: '@worker thread check-in'\n    reply_to: '{reply_to}'\n"
+        );
+        let (_def, canonical) = WorkflowEngine::parse_yaml(&yaml).expect("parse one-shot yaml");
+        let wf_id = db
+            .create_workflow(
+                community,
+                Some(channel_id),
+                &member,
+                "one-shot-checkin",
+                &canonical,
+                &[11u8; 32],
+            )
+            .await
+            .expect("create workflow");
+
+        let sink = Arc::new(RecordingSink::default());
+        let engine = Arc::new(WorkflowEngine::new(db.clone(), WorkflowConfig::default()));
+        engine.set_action_sink(sink.clone());
+
+        // 1. Before `at`: does not fire and stays enabled.
+        engine.cron_tick(at_dt - chrono::Duration::seconds(1)).await;
+        assert_eq!(
+            db.list_workflow_runs(community, wf_id, 10)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(db.get_workflow(community, wf_id).await.unwrap().enabled);
+
+        // 2. At/after `at`: fires once, auto-disables, and delivers literal reply_to.
+        engine
+            .cron_tick(at_dt + chrono::Duration::seconds(30))
+            .await;
+        assert!(
+            !db.get_workflow(community, wf_id).await.unwrap().enabled,
+            "one-shot `at` workflow must be auto-disabled after winning claim"
+        );
+        let runs = db.list_workflow_runs(community, wf_id, 10).await.unwrap();
+        assert_eq!(runs.len(), 1, "one-shot `at` workflow must create one run");
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if !sink.0.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("spawned one-shot workflow run must call ActionSink");
+
+        {
+            let recorded = sink.0.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, "@worker thread check-in");
+            assert_eq!(recorded[0].1.as_deref(), Some(reply_to.as_str()));
+            assert!(
+                recorded[0].2,
+                "one-shot `at` with literal text and reply_to must have is_scheduled_literal=true"
+            );
+        }
+
+        // 3. Second tick does not fire again.
+        engine
+            .cron_tick(at_dt + chrono::Duration::seconds(90))
+            .await;
+        assert_eq!(
+            db.list_workflow_runs(community, wf_id, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 4. Even if re-enabled with the same `at` timestamp (simulating a
+        // transient disable failure), the durable claim blocks a second fire.
+        db.set_workflow_enabled(community, wf_id, true)
+            .await
+            .expect("re-enable workflow");
+        engine
+            .cron_tick(at_dt + chrono::Duration::seconds(120))
+            .await;
+        assert_eq!(
+            db.list_workflow_runs(community, wf_id, 10)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "durable claim must prevent second fire even if workflow remained enabled"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn cron_tick_one_shot_at_stale_over_24h_auto_disables_without_firing() {
+        let db = setup_db().await;
+        let creator = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let member = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let (community, channel_id) = setup_channel(&db, &creator, &member).await;
+
+        let at_dt = chrono::DateTime::parse_from_rfc3339("2026-12-20T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let yaml = "name: stale-one-shot\ntrigger:\n  on: schedule\n  at: '2026-12-20T15:00:00Z'\nsteps:\n  - id: s1\n    action: send_message\n    text: too late\n";
+        let (_def, canonical) = WorkflowEngine::parse_yaml(yaml).expect("parse stale yaml");
+        let wf_id = db
+            .create_workflow(
+                community,
+                Some(channel_id),
+                &member,
+                "stale-one-shot",
+                &canonical,
+                &[12u8; 32],
+            )
+            .await
+            .expect("create workflow");
+
+        let sink = Arc::new(RecordingSink::default());
+        let engine = Arc::new(WorkflowEngine::new(db.clone(), WorkflowConfig::default()));
+        engine.set_action_sink(sink.clone());
+
+        engine
+            .cron_tick(at_dt + chrono::Duration::hours(24) + chrono::Duration::seconds(1))
+            .await;
+
+        assert_eq!(
+            db.list_workflow_runs(community, wf_id, 10)
+                .await
+                .unwrap()
+                .len(),
+            0,
+            "stale (>24h) one-shot workflow must not fire"
+        );
+        assert!(
+            sink.0.lock().unwrap().is_empty(),
+            "stale one-shot workflow must not invoke ActionSink"
+        );
+        assert!(
+            !db.get_workflow(community, wf_id).await.unwrap().enabled,
+            "stale (>24h) one-shot workflow must be auto-disabled"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn cron_tick_one_shot_at_banned_owner_does_not_claim_or_disable() {
+        let db = setup_db().await;
+        let creator = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let member = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let (community, channel_id) = setup_channel(&db, &creator, &member).await;
+
+        let at_dt = chrono::DateTime::parse_from_rfc3339("2026-12-20T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let yaml = "name: banned-one-shot\ntrigger:\n  on: schedule\n  at: '2026-12-20T15:00:00Z'\nsteps:\n  - id: s1\n    action: send_message\n    text: check-in\n";
+        let (_def, canonical) = WorkflowEngine::parse_yaml(yaml).expect("parse yaml");
+        let wf_id = db
+            .create_workflow(
+                community,
+                Some(channel_id),
+                &member,
+                "banned-one-shot",
+                &canonical,
+                &[13u8; 32],
+            )
+            .await
+            .expect("create workflow");
+
+        let engine = Arc::new(WorkflowEngine::new(db.clone(), WorkflowConfig::default()));
+        db.ban_community_member(community, &member, &creator, None, None)
+            .await
+            .expect("ban owner");
+
+        engine
+            .cron_tick(at_dt + chrono::Duration::seconds(60))
+            .await;
+        assert_eq!(
+            db.list_workflow_runs(community, wf_id, 10)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(
+            db.get_workflow(community, wf_id).await.unwrap().enabled,
+            "banned owner check happens before claim/auto-disable"
+        );
+
+        assert!(db
+            .unban_community_member(community, &member, &creator)
+            .await
+            .expect("unban"));
+        engine
+            .cron_tick(at_dt + chrono::Duration::seconds(120))
+            .await;
+        assert_eq!(
+            db.list_workflow_runs(community, wf_id, 10)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "unbanned owner fires within 24h window"
+        );
+        assert!(!db.get_workflow(community, wf_id).await.unwrap().enabled);
     }
 }
