@@ -16,6 +16,7 @@
 #![warn(missing_docs)]
 
 pub mod agent_settings;
+pub mod swarm;
 pub mod work_accounts;
 
 use std::fmt;
@@ -69,6 +70,9 @@ pub enum Op {
     /// Bind a controller-signed scoped job grant and private journal PVC to one
     /// bound thread launch. Signed by the developer's configured job controller key.
     JobBind,
+    /// Manage routing-layer multi-worker swarms (create, append workers, status,
+    /// list, cancel). Signed by the owner or the owner's live delegated gateway.
+    Swarm,
 }
 
 impl Op {
@@ -85,6 +89,7 @@ impl Op {
             Op::AgentConfig => "agentconfig",
             Op::WorkAccounts => "workaccounts",
             Op::JobBind => "jobbind",
+            Op::Swarm => "swarm",
         }
     }
 
@@ -100,6 +105,7 @@ impl Op {
             Op::AgentConfig,
             Op::WorkAccounts,
             Op::JobBind,
+            Op::Swarm,
         ]
         .into_iter()
         .find(|op| op.as_str() == value)

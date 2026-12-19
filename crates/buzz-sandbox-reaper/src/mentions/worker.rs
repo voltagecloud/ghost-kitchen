@@ -299,6 +299,13 @@ fn eligible(
     shared: bool,
     gateways: Option<&GatewayAuthors>,
 ) -> bool {
+    // Swarm-managed root triggers are owned by the routing-layer Swarm
+    // Coordinator so bursts of duplicate persona workers never head-of-line
+    // block the single-slot mention inbox. Follow-up replies inside a worker
+    // thread carry `e` tags (no root `buzz-swarm` tag) and route normally.
+    if buzz_session_control::swarm::is_swarm_root_trigger(event) {
+        return false;
+    }
     if event.created_at.as_secs() < journal.state.activated
         || serde_json::to_vec(event).map_or(true, |v| v.len() > MAX_EVENT_BYTES)
     {

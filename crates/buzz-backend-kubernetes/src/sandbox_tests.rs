@@ -20,6 +20,7 @@ fn custom_image_is_inside_a_real_sandbox_with_a_downward_uid() {
         channel_id: uuid::Uuid::new_v4().to_string(),
         thread_root: "c".repeat(64),
         recovery: None,
+        swarm: None,
     };
     let fps = Fingerprints::new(&cfg, &BTreeMap::new());
     let new = NewSession {
@@ -113,6 +114,7 @@ fn session_env_requires_checkpoint_storage_unless_disabled() {
         channel_id: uuid::Uuid::new_v4().to_string(),
         thread_root: "c".repeat(64),
         recovery: None,
+        swarm: None,
     };
     let mut env = fixture_env();
     apply_session_env(&scope, &mut env).unwrap();
@@ -211,6 +213,7 @@ async fn live_controller_reuses_scopes_and_refuses_lost_workspaces() {
         channel_id: uuid::Uuid::new_v4().to_string(),
         thread_root: "a".repeat(64),
         recovery: None,
+        swarm: None,
     };
     let launch_env = || {
         let mut env = fixture_env();
@@ -301,6 +304,7 @@ async fn live_controller_reuses_scopes_and_refuses_lost_workspaces() {
         channel_id: scope.channel_id().to_owned(),
         thread_root: "b".repeat(64),
         recovery: None,
+        swarm: None,
     };
     let second = deploy(
         client.clone(),
@@ -366,6 +370,7 @@ async fn live_controller_reuses_scopes_and_refuses_lost_workspaces() {
         }),
         channel_id: second_scope.channel_id().to_owned(),
         thread_root: second_scope.scope_key().into_owned(),
+        swarm: None,
     };
     let refused = deploy(
         client.clone(),
@@ -426,6 +431,7 @@ async fn live_controller_reuses_scopes_and_refuses_lost_workspaces() {
         }),
         channel_id: second_scope.channel_id().to_owned(),
         thread_root: second_scope.scope_key().into_owned(),
+        swarm: None,
     };
     let no_checkpoint = deploy(
         client.clone(),
@@ -496,6 +502,7 @@ fn fake_scope_with(recovery: Option<RecoveryMode>) -> Options {
             mode,
             ended_before: None,
         }),
+        swarm: None,
     }
 }
 
@@ -1600,6 +1607,7 @@ fn direct_messages_have_one_isolated_workspace_and_owner_gated_conversation_env(
         channel_id: channel.clone(),
         thread_root: dm.scope_key().into_owned(),
         recovery: None,
+        swarm: None,
     };
     assert_ne!(dm.name(&identity), thread.name(&identity));
     let other = Options::DirectMessage {
@@ -1669,5 +1677,110 @@ fn a_pod_the_quota_refused_names_the_full_limit() {
         ),
     ] {
         assert!(pod_not_created(&unknown).starts_with("Sandbox controller has not created its Pod"));
+    }
+}
+
+#[test]
+fn swarm_metadata_preserves_fingerprint_and_propagates_to_bound_secret() {
+    let identity = fake_identity();
+    let cfg = fake_cfg();
+    let channel = uuid::Uuid::new_v4().to_string();
+    let swarm_id = uuid::Uuid::new_v4().to_string();
+    let parent = "f".repeat(64);
+    let root_a = "1".repeat(64);
+    let root_b = "2".repeat(64);
+    let swarm_a = Options::parse(&json!({"sandbox": {
+        "channel_id": channel,
+        "thread_root": root_a,
+        "swarm": {
+            "swarm_id": swarm_id,
+            "worker": "brokkr-1",
+            "parent_thread_root": parent,
+        }
+    }}))
+    .unwrap()
+    .unwrap();
+    let swarm_b = Options::parse(&json!({"sandbox": {
+        "channel_id": channel,
+        "thread_root": root_b,
+        "swarm": {
+            "swarm_id": swarm_id,
+            "worker": "brokkr-2",
+            "parent_thread_root": parent,
+        }
+    }}))
+    .unwrap()
+    .unwrap();
+    let plain_a = Options::parse(&json!({"sandbox": {
+        "channel_id": channel,
+        "thread_root": root_a,
+    }}))
+    .unwrap()
+    .unwrap();
+
+    // Duplicate persona Sandboxes get distinct deterministic names; non-swarm
+    // follow-up on worker A's thread targets the exact same Sandbox name.
+    assert_ne!(swarm_a.name(&identity), swarm_b.name(&identity));
+    assert_eq!(swarm_a.name(&identity), plain_a.name(&identity));
+
+    let mut env = fixture_env();
+    apply_session_env(&swarm_a, &mut env).unwrap();
+    let fps = Fingerprints::new(&cfg, &env);
+    let new = NewSession {
+        generation: "gen-swarm-1",
+        checkpointing: true,
+        restore: None,
+        restore_source: None,
+        recovered_from: None,
+    };
+    let sandbox = build(&identity, &cfg, &swarm_a, "owner", &new, &fps).unwrap();
+    assert_eq!(
+        sandbox.labels().get(LABEL_SWARM_ID).map(String::as_str),
+        Some(swarm_id.as_str())
+    );
+    assert_eq!(annotation(&sandbox, SWARM_ID), Some(swarm_id.as_str()));
+    assert_eq!(annotation(&sandbox, SWARM_WORKER), Some("brokkr-1"));
+    assert_eq!(
+        annotation(&sandbox, SWARM_PARENT_THREAD),
+        Some(parent.as_str())
+    );
+
+    // Non-swarm deploy on the same thread produces an identical fingerprint.
+    let mut plain_env = fixture_env();
+    apply_session_env(&plain_a, &mut plain_env).unwrap();
+    let plain_fps = Fingerprints::new(&cfg, &plain_env);
+    verify_live(&sandbox, &plain_fps).unwrap();
+
+    // Bound Secret receives BUZZ_SWARM_* post-fingerprint from Sandbox annotations.
+    let secret = bound_secret(
+        &identity,
+        &cfg,
+        &sandbox,
+        "gen-swarm-1",
+        &swarm_a.name(&identity),
+        "pod-uid-1",
+        env,
+    );
+    let data = secret.string_data.unwrap();
+    assert_eq!(
+        data.get(SWARM_ID_ENV).map(String::as_str),
+        Some(swarm_id.as_str())
+    );
+    assert_eq!(
+        data.get(SWARM_WORKER_ENV).map(String::as_str),
+        Some("brokkr-1")
+    );
+    assert_eq!(
+        data.get(SWARM_PARENT_THREAD_ENV).map(String::as_str),
+        Some(parent.as_str())
+    );
+
+    // Invalid swarm metadata is rejected at parse time.
+    for bad in [
+        json!({"sandbox":{"channel_id":channel,"thread_root":root_a,"swarm":{"swarm_id":"not-a-uuid","worker":"brokkr-1"}}}),
+        json!({"sandbox":{"channel_id":channel,"thread_root":root_a,"swarm":{"swarm_id":swarm_id,"worker":"BadUpper"}}}),
+        json!({"sandbox":{"channel_id":channel,"thread_root":root_a,"swarm":{"swarm_id":swarm_id,"worker":"brokkr-1","parent_thread_root":"short"}}}),
+    ] {
+        assert!(Options::parse(&bad).is_err(), "accepted invalid {bad}");
     }
 }

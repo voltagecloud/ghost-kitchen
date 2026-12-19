@@ -17,8 +17,9 @@ use crate::lifecycle::{
     annotation, is_checkpoint_key, owned_pod, sandbox_resource, EndedReason, Lifecycle,
     OperatingMode, BIND_TIMEOUT_SECS, CHANNEL, CHECKPOINT, CHECKPOINTING, CHECKPOINTING_DISABLED,
     CHECKPOINTING_ENABLED, CHECKPOINT_SOURCE, ENDED_AT, ENDED_REASON, GENERATION, INITIAL_POD,
-    LIFECYCLE, LIFECYCLE_ENDING, OWNER, RECOVERED_FROM, RESTORE_CHECKPOINT,
-    RESTORE_CHECKPOINT_SOURCE, SANDBOX_BINDING_VERSION, SESSION, THREAD,
+    LABEL_SWARM_ID, LIFECYCLE, LIFECYCLE_ENDING, OWNER, RECOVERED_FROM, RESTORE_CHECKPOINT,
+    RESTORE_CHECKPOINT_SOURCE, SANDBOX_BINDING_VERSION, SESSION, SWARM_ID, SWARM_PARENT_THREAD,
+    SWARM_WORKER, THREAD,
 };
 use chrono::{DateTime, Utc};
 use k8s_openapi::api::core::v1::{EnvVar, EnvVarSource, ObjectFieldSelector, Pod, Secret};
@@ -47,6 +48,11 @@ pub const RESTORE_KEY_ENV: &str = "BUZZ_CHECKPOINT_RESTORE_KEY";
 /// its handoff-return claims complete only for a final save (`receipt` or
 /// `quarantine`).
 pub const RESTORE_SOURCE_ENV: &str = "BUZZ_CHECKPOINT_RESTORE_SOURCE";
+/// Bound-Secret env keys populated post-fingerprint from Sandbox swarm annotations
+/// so non-swarm follow-ups on the worker thread keep identical fingerprints.
+pub const SWARM_ID_ENV: &str = "BUZZ_SWARM_ID";
+pub const SWARM_WORKER_ENV: &str = "BUZZ_SWARM_WORKER";
+pub const SWARM_PARENT_THREAD_ENV: &str = "BUZZ_SWARM_PARENT_THREAD";
 
 /// Job reporting settings bound to one launch attempt.
 pub(crate) const JOB_EVENT_PREFIX: &str = "BUZZ_JOB_EVENT_";
@@ -93,6 +99,16 @@ pub struct Recovery {
     pub ended_before: Option<i64>,
 }
 
+/// Optional swarm lineage attached to a thread-scoped Sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmMeta {
+    pub swarm_id: String,
+    pub worker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_root: Option<String>,
+}
+
 /// Immutable workspace scope plus an optional explicit recovery request.
 #[derive(Debug, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -106,6 +122,9 @@ pub enum Options {
         /// Explicit recovery of an ended workspace.
         #[serde(default)]
         recovery: Option<Recovery>,
+        /// Optional swarm lineage for routing-layer swarm workers.
+        #[serde(default)]
+        swarm: Option<SwarmMeta>,
     },
     /// An entire direct-message conversation, independent of message IDs.
     DirectMessage {
@@ -190,13 +209,47 @@ impl Options {
         {
             return Err("sandbox channel_id must be a canonical UUID".into());
         }
-        if let Self::Thread { thread_root, .. } = &options {
+        if let Self::Thread {
+            thread_root, swarm, ..
+        } = &options
+        {
             if thread_root.len() != 64
                 || !thread_root
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             {
                 return Err("sandbox thread_root must be a lowercase 64-character event ID".into());
+            }
+            if let Some(meta) = swarm {
+                if uuid::Uuid::parse_str(&meta.swarm_id)
+                    .map(|id| id.to_string())
+                    .ok()
+                    .as_deref()
+                    != Some(meta.swarm_id.as_str())
+                {
+                    return Err("sandbox swarm.swarm_id must be a canonical UUID".into());
+                }
+                let bytes = meta.worker.as_bytes();
+                let valid_worker = (1..=32).contains(&bytes.len())
+                    && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+                    && bytes.iter().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                    });
+                if !valid_worker {
+                    return Err("sandbox swarm.worker must be a valid roster name".into());
+                }
+                if let Some(parent) = &meta.parent_thread_root {
+                    if parent.len() != 64
+                        || !parent
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    {
+                        return Err(
+                            "sandbox swarm.parent_thread_root must be a lowercase 64-character event ID"
+                                .into(),
+                        );
+                    }
+                }
             }
         }
         Ok(Some(options))
@@ -275,6 +328,14 @@ fn build(
         naming::LABEL_BINDING_VERSION.into(),
         SANDBOX_BINDING_VERSION.into(),
     );
+    if let Options::Thread {
+        swarm: Some(meta), ..
+    } = scope
+    {
+        child
+            .labels_mut()
+            .insert(LABEL_SWARM_ID.into(), meta.swarm_id.clone());
+    }
     let annotations = child.metadata.annotations.get_or_insert_with(BTreeMap::new);
     annotations.extend([
         (OWNER.into(), owner.into()),
@@ -292,6 +353,16 @@ fn build(
             .into(),
         ),
     ]);
+    if let Options::Thread {
+        swarm: Some(meta), ..
+    } = scope
+    {
+        annotations.insert(SWARM_ID.into(), meta.swarm_id.clone());
+        annotations.insert(SWARM_WORKER.into(), meta.worker.clone());
+        if let Some(parent) = &meta.parent_thread_root {
+            annotations.insert(SWARM_PARENT_THREAD.into(), parent.clone());
+        }
+    }
     if let Some(journal) = &fingerprints.journal {
         annotations.insert(JOURNAL_PIN.into(), journal.intent());
     }
@@ -506,6 +577,7 @@ pub async fn deploy(
         Admission::default(),
     )
     .await
+    .map(|deployed| deployed.name)
 }
 
 #[derive(Default)]
@@ -515,8 +587,16 @@ pub(crate) struct Admission<'a> {
     pub journal: Option<Journal>,
 }
 
+/// Identity of the bound Sandbox generation returned directly by [`deploy_gated`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployedSandbox {
+    pub name: String,
+    pub generation: String,
+    pub pod_uid: String,
+}
+
 /// [`deploy`], running `gate` at the credential admission of the generation
-/// it binds.
+/// it binds and returning the exact bound Sandbox generation and Pod UID.
 pub(crate) async fn deploy_gated(
     client: Client,
     identity: &naming::AgentIdentity,
@@ -529,7 +609,7 @@ pub(crate) async fn deploy_gated(
         observer,
         journal,
     }: Admission<'_>,
-) -> Result<String, ProviderError> {
+) -> Result<DeployedSandbox, ProviderError> {
     if cfg.pod_options.active_deadline_seconds.is_none() {
         return Err("Sandbox requires pod_options.active_deadline_seconds".into());
     }
@@ -1023,7 +1103,7 @@ async fn bind(
     mut sandbox: DynamicObject,
     env: BTreeMap<String, String>,
     gate: Option<&crate::provider::CredentialGate>,
-) -> Result<String, ProviderError> {
+) -> Result<DeployedSandbox, ProviderError> {
     let identity = session.identity;
     let name = &session.name;
     let generation = annotation(&sandbox, GENERATION)
@@ -1141,7 +1221,13 @@ async fn bind(
                     })?;
                 Journal::check_ingest_secret(&ingest_secret, identity, sandbox_uid, token)?;
             }
-            return wait_for_start(&session.pods, &sandbox, name, uid).await;
+            return wait_for_start(&session.pods, &sandbox, name, uid)
+                .await
+                .map(|name| DeployedSandbox {
+                    name,
+                    generation: generation.clone(),
+                    pod_uid: uid.to_owned(),
+                });
         }
         if container_started(&child) {
             return Err(ProviderError::refused(
@@ -1263,6 +1349,17 @@ fn bound_secret(
             .unwrap_or_default()
             .into(),
     );
+    // Swarm lineage is copied from the Sandbox annotations post-fingerprint so
+    // non-swarm follow-ups on the worker thread keep matching fingerprints.
+    if let Some(swarm_id) = annotation(sandbox, SWARM_ID) {
+        env.insert(SWARM_ID_ENV.into(), swarm_id.into());
+    }
+    if let Some(worker) = annotation(sandbox, SWARM_WORKER) {
+        env.insert(SWARM_WORKER_ENV.into(), worker.into());
+    }
+    if let Some(parent) = annotation(sandbox, SWARM_PARENT_THREAD) {
+        env.insert(SWARM_PARENT_THREAD_ENV.into(), parent.into());
+    }
     let mut secret = pod::build_secret(identity, &cfg.namespace, generation, env);
     secret.labels_mut().insert(
         naming::LABEL_BINDING_VERSION.into(),
@@ -1436,6 +1533,33 @@ pub async fn stop_named(
     expected_agent: Option<&str>,
     expected_scope: Option<&Options>,
 ) -> Result<(String, StopState), ProviderError> {
+    stop_named_generation(
+        client,
+        namespace,
+        name,
+        owner,
+        expected_agent,
+        expected_scope,
+        None,
+    )
+    .await
+}
+
+/// Like [`stop_named`], additionally fencing against stopping a replacement
+/// Sandbox from a newer generation when `expected_generation` is `Some`.
+///
+/// If the live Sandbox carries a different `sandbox.voltage.cloud/generation`
+/// annotation, returns `Ok((name, StopState::Ended))` without modifying it so a
+/// delayed retry never suspends a recovered same-name worker.
+pub async fn stop_named_generation(
+    client: Client,
+    namespace: &str,
+    name: &str,
+    owner: &str,
+    expected_agent: Option<&str>,
+    expected_scope: Option<&Options>,
+    expected_generation: Option<&str>,
+) -> Result<(String, StopState), ProviderError> {
     let sandboxes = api(client, namespace);
     for attempt in 1..=STOP_ATTEMPTS {
         let Some(sandbox) = sandboxes
@@ -1466,6 +1590,11 @@ pub async fn stop_named(
                 ErrorCode::IdentityMismatch,
                 "Sandbox belongs to a different agent, owner, or thread",
             ));
+        }
+        if let Some(expected_gen) = expected_generation {
+            if annotation(&sandbox, GENERATION) != Some(expected_gen) {
+                return Ok((name.to_owned(), StopState::Ended));
+            }
         }
         match Lifecycle::of(&sandbox) {
             Lifecycle::Ended => return Ok((name.to_owned(), StopState::Ended)),

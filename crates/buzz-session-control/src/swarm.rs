@@ -1,0 +1,703 @@
+//! Routing-layer swarm control payloads carried inside [`crate::Op::Swarm`]
+//! (`docs/swarm-routing.md`).
+//!
+//! Swarms reuse registered persona templates and isolate each duplicate worker
+//! on its own channel thread root, with no new Nostr keys and no changes to
+//! `buzz-relay`.
+
+use std::collections::BTreeSet;
+
+use nostr::{Event, PublicKey};
+use serde::{Deserialize, Serialize};
+
+/// Tag marking a swarm-managed root message on the relay:
+/// `["buzz-swarm", "<swarm_id>", "<roster_name>"]`.
+pub const SWARM_TAG: &str = "buzz-swarm";
+/// Hard upper bound on total workers inside one swarm (across `Create` and
+/// `AddWorkers`).
+pub const MAX_WORKERS_HARD_CAP: usize = 32;
+/// Hard upper bound on workers submitted in a single `Create` or `AddWorkers`
+/// NIP-44 envelope (keeps payloads well below [`crate::MAX_PLAINTEXT_BYTES`]).
+pub const MAX_BATCH_WORKERS: usize = 16;
+/// Default per-swarm concurrent Sandbox limit when omitted by the caller.
+pub const DEFAULT_MAX_CONCURRENCY: u8 = 6;
+/// Hard upper bound on per-swarm concurrency.
+pub const MAX_CONCURRENCY_HARD_CAP: u8 = 16;
+/// Minimum worker inactivity timeout override, in seconds.
+pub const MIN_INACTIVITY_SECS: u64 = 120;
+/// Maximum worker inactivity timeout override, in seconds.
+pub const MAX_INACTIVITY_SECS: u64 = 3600;
+/// Default worker inactivity timeout for swarm workers, in seconds.
+pub const DEFAULT_INACTIVITY_SECS: u64 = 300;
+/// Maximum length of a swarm title, in UTF-8 bytes.
+pub const MAX_TITLE_BYTES: usize = 160;
+/// Maximum length of a worker roster handle, in ASCII bytes.
+pub const MAX_ROSTER_NAME_LEN: usize = 32;
+/// Maximum serialized byte size of one worker trigger event.
+pub const MAX_TRIGGER_EVENT_BYTES: usize = 60_000;
+
+fn default_concurrency() -> u8 {
+    DEFAULT_MAX_CONCURRENCY
+}
+
+/// How the Swarm Coordinator reports progress and completion to
+/// `parent_thread_root`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyMode {
+    /// Post one aggregated summary when every worker reaches a terminal state.
+    #[default]
+    All,
+    /// Post a one-line progress note as each worker finishes, plus the final
+    /// aggregated summary.
+    Each,
+    /// Do not post to `parent_thread_root`; callers inspect status or worker
+    /// threads directly.
+    None,
+}
+
+/// Maximum number of swarms returned by one `List` page.
+pub const MAX_LIST_LIMIT: usize = 50;
+
+/// Default number of swarms returned by one `List` page.
+pub const DEFAULT_LIST_LIMIT: usize = 20;
+
+/// Maximum serialized JSON byte size for one `List` reply (well below the
+/// 65,535-byte session-control plaintext limit).
+pub const MAX_LIST_RESPONSE_BYTES: usize = 48_000;
+
+/// Parse a `List` pagination cursor of the form `<created_at>:<swarm_id>`.
+pub fn parse_list_cursor(cursor: &str) -> Option<(u64, &str)> {
+    let (ts_raw, swarm_id) = cursor.split_once(':')?;
+    if ts_raw.is_empty() || !ts_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ts: u64 = ts_raw.parse().ok()?;
+    if !is_canonical_uuid(swarm_id) {
+        return None;
+    }
+    Some((ts, swarm_id))
+}
+
+/// Format a `List` pagination cursor from `(created_at, swarm_id)`.
+pub fn format_list_cursor(created_at: u64, swarm_id: &str) -> String {
+    format!("{created_at}:{swarm_id}")
+}
+
+/// One [`crate::Op::Swarm`] control action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    /// Create a new swarm and enqueue its initial workers.
+    Create(CreateRequest),
+    /// Append additional workers (including duplicate personas) to an active
+    /// swarm.
+    AddWorkers(AddWorkersRequest),
+    /// Read the durable state of one swarm.
+    Status {
+        /// Canonical lowercase hyphenated UUID of the swarm.
+        swarm_id: String,
+    },
+    /// List swarms owned by this developer (paginated).
+    List {
+        /// Optional canonical channel UUID filter.
+        #[serde(default)]
+        channel_id: Option<String>,
+        /// Optional canonical 64-hex parent thread root filter.
+        #[serde(default)]
+        parent_thread_root: Option<String>,
+        /// When true, return only active (non-terminal) swarms.
+        #[serde(default)]
+        active_only: bool,
+        /// Optional opaque cursor (`<created_at>:<swarm_id>`) from the prior page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        /// Optional maximum items to return (`1..=50`, default 20).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    /// Cancel queued workers and stop running Sandboxes for a whole swarm or
+    /// one named worker.
+    Cancel {
+        /// Canonical lowercase hyphenated UUID of the swarm.
+        swarm_id: String,
+        /// Optional roster handle to cancel; omit to cancel the entire swarm.
+        #[serde(default)]
+        worker: Option<String>,
+    },
+}
+
+/// Payload for [`Request::Create`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRequest {
+    /// Caller-chosen canonical lowercase hyphenated UUID.
+    pub swarm_id: String,
+    /// Relay WebSocket URL (`ws://` or `wss://`).
+    pub relay_url: String,
+    /// Canonical lowercase hyphenated channel UUID where worker threads live.
+    pub channel_id: String,
+    /// Optional canonical 64-hex parent thread root for fan-in summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_root: Option<String>,
+    /// Short human-readable title for the swarm.
+    pub title: String,
+    /// Maximum number of concurrent worker Sandboxes for this swarm.
+    #[serde(default = "default_concurrency")]
+    pub max_concurrency: u8,
+    /// Parent-thread notification mode.
+    #[serde(default)]
+    pub notify_mode: NotifyMode,
+    /// Optional worker inactivity timeout override (clamped to
+    /// `[MIN_INACTIVITY_SECS, MAX_INACTIVITY_SECS]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_inactivity_seconds: Option<u64>,
+    /// Initial worker tasks to fan out.
+    pub workers: Vec<WorkerSpec>,
+}
+
+/// Payload for [`Request::AddWorkers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddWorkersRequest {
+    /// Target active swarm's canonical UUID.
+    pub swarm_id: String,
+    /// Additional workers to append to the active swarm.
+    pub workers: Vec<WorkerSpec>,
+}
+
+/// One worker task inside a swarm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSpec {
+    /// Unique roster handle inside the swarm (e.g. `brokkr-1`, `brokkr-2`).
+    pub roster_name: String,
+    /// Target registered persona's public key.
+    pub agent_pubkey: PublicKey,
+    /// Signed channel root message (kind 9 or 40002) published to `channel_id`,
+    /// `p`-tagging `agent_pubkey` and carrying
+    /// `["buzz-swarm", "<swarm_id>", "<roster_name>"]`.
+    pub trigger: Event,
+}
+
+/// Why a swarm request failed structural validation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ValidationError {
+    /// Invalid swarm UUID.
+    #[error("swarm_id must be a canonical lowercase UUID")]
+    InvalidSwarmId,
+    /// Invalid channel UUID.
+    #[error("channel_id must be a canonical lowercase UUID")]
+    InvalidChannelId,
+    /// Invalid relay URL.
+    #[error("relay_url must be a valid ws:// or wss:// URL")]
+    InvalidRelayUrl,
+    /// Invalid parent thread root event ID.
+    #[error("parent_thread_root must be a lowercase 64-character hex event ID")]
+    InvalidParentThread,
+    /// Invalid title.
+    #[error("title must be 1..=160 trimmed UTF-8 bytes without control characters")]
+    InvalidTitle,
+    /// Invalid concurrency setting.
+    #[error("max_concurrency must be between 1 and {MAX_CONCURRENCY_HARD_CAP}")]
+    InvalidConcurrency,
+    /// Empty or oversized worker batch.
+    #[error("workers must contain between 1 and {MAX_BATCH_WORKERS} entries per request")]
+    InvalidWorkerCount,
+    /// Invalid roster handle.
+    #[error("worker roster_name must be 1..=32 lowercase [a-z0-9_-] starting with [a-z0-9]")]
+    InvalidRosterName,
+    /// Duplicate roster handle inside the batch.
+    #[error("duplicate worker roster_name in request")]
+    DuplicateRosterName,
+    /// Duplicate trigger event ID inside the batch.
+    #[error("duplicate worker trigger event ID in request")]
+    DuplicateTriggerId,
+    /// Trigger event failed signature, kind, size, or tag validation.
+    #[error("worker trigger event is invalid: {0}")]
+    InvalidTrigger(&'static str),
+    /// Invalid pagination cursor.
+    #[error("cursor must have the form <unix_seconds>:<canonical_swarm_uuid>")]
+    InvalidCursor,
+    /// Invalid pagination limit.
+    #[error("limit must be between 1 and {MAX_LIST_LIMIT}")]
+    InvalidLimit,
+}
+
+/// Whether `value` is a canonical lowercase hyphenated UUID (`8-4-4-4-12`).
+pub fn is_canonical_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, b)| match idx {
+        8 | 13 | 18 | 23 => *b == b'-',
+        _ => b.is_ascii_digit() || (b'a'..=b'f').contains(b),
+    })
+}
+
+/// Whether `value` is a lowercase 64-character hex identifier (event ID or pubkey).
+pub fn is_hex_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `value` is a valid worker roster name: 1..=32 ASCII bytes, starting
+/// with `[a-z0-9]`, containing only `[a-z0-9_-]`.
+pub fn is_roster_name(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=MAX_ROSTER_NAME_LEN).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+/// Whether `title` is a valid swarm title.
+pub fn is_valid_title(title: &str) -> bool {
+    !title.is_empty()
+        && title.len() <= MAX_TITLE_BYTES
+        && title.trim() == title
+        && !title.chars().any(char::is_control)
+}
+
+/// Whether `relay_url` is a valid `ws://` or `wss://` endpoint.
+pub fn is_valid_relay_url(relay_url: &str) -> bool {
+    url::Url::parse(relay_url)
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "ws" | "wss") && u.host_str().is_some())
+}
+
+/// Clamp an optional worker inactivity override into the safe range.
+pub fn clamp_inactivity_seconds(value: Option<u64>) -> u64 {
+    value
+        .unwrap_or(DEFAULT_INACTIVITY_SECS)
+        .clamp(MIN_INACTIVITY_SECS, MAX_INACTIVITY_SECS)
+}
+
+/// Extract `(swarm_id, roster_name)` from a valid root `buzz-swarm` trigger event.
+///
+/// Returns `Some((swarm_id, roster_name))` only when `event` is a top-level
+/// channel message (kind 9 or 40002, no `e` tags) carrying exactly one
+/// well-formed `["buzz-swarm", "<uuid>", "<roster_name>"]` tag.
+///
+/// Shared with the mention listener so root swarm triggers bypass the
+/// single-slot `buzz-mention-inbox-*` while follow-up replies (which carry `e`
+/// tags and no `buzz-swarm` tag) continue routing normally.
+pub fn swarm_root_tag(event: &Event) -> Option<(&str, &str)> {
+    let kind = event.kind.as_u16();
+    if kind != 9 && kind != 40002 {
+        return None;
+    }
+    if event
+        .tags
+        .iter()
+        .any(|tag| tag.as_slice().first().map(String::as_str) == Some("e"))
+    {
+        return None;
+    }
+    let mut found = None;
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.first().map(String::as_str) == Some(SWARM_TAG) {
+            if found.is_some() || slice.len() != 3 {
+                return None;
+            }
+            let swarm_id = slice[1].as_str();
+            let roster = slice[2].as_str();
+            if !is_canonical_uuid(swarm_id) || !is_roster_name(roster) {
+                return None;
+            }
+            found = Some((swarm_id, roster));
+        }
+    }
+    found
+}
+
+/// Whether `event` is a swarm-managed root trigger message.
+pub fn is_swarm_root_trigger(event: &Event) -> bool {
+    swarm_root_tag(event).is_some()
+}
+
+/// Validate a batch of [`WorkerSpec`] entries against `(swarm_id, channel_id)`.
+pub fn validate_worker_batch(
+    swarm_id: &str,
+    channel_id: &str,
+    workers: &[WorkerSpec],
+) -> Result<(), ValidationError> {
+    if !is_canonical_uuid(swarm_id) {
+        return Err(ValidationError::InvalidSwarmId);
+    }
+    if !is_canonical_uuid(channel_id) {
+        return Err(ValidationError::InvalidChannelId);
+    }
+    if workers.is_empty() || workers.len() > MAX_BATCH_WORKERS {
+        return Err(ValidationError::InvalidWorkerCount);
+    }
+    let mut seen_rosters = BTreeSet::new();
+    let mut seen_triggers = BTreeSet::new();
+    for worker in workers {
+        if !is_roster_name(&worker.roster_name) {
+            return Err(ValidationError::InvalidRosterName);
+        }
+        if !seen_rosters.insert(worker.roster_name.as_str()) {
+            return Err(ValidationError::DuplicateRosterName);
+        }
+        if !seen_triggers.insert(worker.trigger.id) {
+            return Err(ValidationError::DuplicateTriggerId);
+        }
+        validate_worker_trigger(swarm_id, channel_id, worker)?;
+    }
+    Ok(())
+}
+
+fn validate_worker_trigger(
+    swarm_id: &str,
+    channel_id: &str,
+    worker: &WorkerSpec,
+) -> Result<(), ValidationError> {
+    let event = &worker.trigger;
+    let kind = event.kind.as_u16();
+    if kind != 9 && kind != 40002 {
+        return Err(ValidationError::InvalidTrigger(
+            "trigger must be kind 9 or 40002",
+        ));
+    }
+    let bytes = serde_json::to_vec(event)
+        .map_err(|_| ValidationError::InvalidTrigger("trigger could not be serialized"))?;
+    if bytes.len() > MAX_TRIGGER_EVENT_BYTES {
+        return Err(ValidationError::InvalidTrigger(
+            "trigger exceeds 60,000 bytes",
+        ));
+    }
+    if event.verify().is_err() {
+        return Err(ValidationError::InvalidTrigger(
+            "trigger signature is invalid",
+        ));
+    }
+    let channels: Vec<&str> = event
+        .tags
+        .iter()
+        .filter_map(|tag| match tag.as_slice() {
+            [k, v, ..] if k == "h" => Some(v.as_str()),
+            _ => None,
+        })
+        .collect();
+    if channels != [channel_id] {
+        return Err(ValidationError::InvalidTrigger(
+            "trigger must carry exactly one h tag matching channel_id",
+        ));
+    }
+    let agent_hex = worker.agent_pubkey.to_hex();
+    let addressed = event.tags.iter().any(|tag| match tag.as_slice() {
+        [k, v, ..] if k == "p" => v == &agent_hex,
+        _ => false,
+    });
+    if !addressed {
+        return Err(ValidationError::InvalidTrigger(
+            "trigger must p-tag worker agent_pubkey",
+        ));
+    }
+    let Some((tag_swarm, tag_roster)) = swarm_root_tag(event) else {
+        return Err(ValidationError::InvalidTrigger(
+            "trigger must be a root message carrying one buzz-swarm tag",
+        ));
+    };
+    if tag_swarm != swarm_id || tag_roster != worker.roster_name {
+        return Err(ValidationError::InvalidTrigger(
+            "trigger buzz-swarm tag must match swarm_id and roster_name",
+        ));
+    }
+    Ok(())
+}
+
+impl CreateRequest {
+    /// Validate all structural fields and signed worker triggers.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !is_canonical_uuid(&self.swarm_id) {
+            return Err(ValidationError::InvalidSwarmId);
+        }
+        if !is_valid_relay_url(&self.relay_url) {
+            return Err(ValidationError::InvalidRelayUrl);
+        }
+        if !is_canonical_uuid(&self.channel_id) {
+            return Err(ValidationError::InvalidChannelId);
+        }
+        if let Some(parent) = &self.parent_thread_root {
+            if !is_hex_id(parent) {
+                return Err(ValidationError::InvalidParentThread);
+            }
+        }
+        if !is_valid_title(&self.title) {
+            return Err(ValidationError::InvalidTitle);
+        }
+        if self.max_concurrency == 0 || self.max_concurrency > MAX_CONCURRENCY_HARD_CAP {
+            return Err(ValidationError::InvalidConcurrency);
+        }
+        validate_worker_batch(&self.swarm_id, &self.channel_id, &self.workers)
+    }
+}
+
+impl AddWorkersRequest {
+    /// Validate the request against the existing swarm's `channel_id`.
+    pub fn validate(&self, channel_id: &str) -> Result<(), ValidationError> {
+        validate_worker_batch(&self.swarm_id, channel_id, &self.workers)
+    }
+}
+
+impl Request {
+    /// Whether an enrolled hosted Paseo gateway may invoke this action.
+    ///
+    /// All swarm operations (`Create`, `AddWorkers`, `Status`, `List`, `Cancel`)
+    /// are permitted for the owner's live delegated gateway; per-worker
+    /// registration and private-worker boundaries are enforced by the manager.
+    pub fn gateway_may(&self) -> bool {
+        true
+    }
+
+    /// Validate structural fields that do not require stored swarm state.
+    pub fn validate_shape(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::Create(create) => create.validate(),
+            Self::AddWorkers(add) => {
+                if !is_canonical_uuid(&add.swarm_id) {
+                    return Err(ValidationError::InvalidSwarmId);
+                }
+                if add.workers.is_empty() || add.workers.len() > MAX_BATCH_WORKERS {
+                    return Err(ValidationError::InvalidWorkerCount);
+                }
+                let mut seen_rosters = BTreeSet::new();
+                let mut seen_triggers = BTreeSet::new();
+                for worker in &add.workers {
+                    if !is_roster_name(&worker.roster_name) {
+                        return Err(ValidationError::InvalidRosterName);
+                    }
+                    if !seen_rosters.insert(worker.roster_name.as_str()) {
+                        return Err(ValidationError::DuplicateRosterName);
+                    }
+                    if !seen_triggers.insert(worker.trigger.id) {
+                        return Err(ValidationError::DuplicateTriggerId);
+                    }
+                }
+                Ok(())
+            }
+            Self::Status { swarm_id } => {
+                if !is_canonical_uuid(swarm_id) {
+                    return Err(ValidationError::InvalidSwarmId);
+                }
+                Ok(())
+            }
+            Self::List {
+                channel_id,
+                parent_thread_root,
+                cursor,
+                limit,
+                ..
+            } => {
+                if let Some(ch) = channel_id {
+                    if !is_canonical_uuid(ch) {
+                        return Err(ValidationError::InvalidChannelId);
+                    }
+                }
+                if let Some(parent) = parent_thread_root {
+                    if !is_hex_id(parent) {
+                        return Err(ValidationError::InvalidParentThread);
+                    }
+                }
+                if let Some(cur) = cursor {
+                    if parse_list_cursor(cur).is_none() {
+                        return Err(ValidationError::InvalidCursor);
+                    }
+                }
+                if let Some(lim) = limit {
+                    if *lim == 0 || *lim > MAX_LIST_LIMIT {
+                        return Err(ValidationError::InvalidLimit);
+                    }
+                }
+                Ok(())
+            }
+            Self::Cancel { swarm_id, worker } => {
+                if !is_canonical_uuid(swarm_id) {
+                    return Err(ValidationError::InvalidSwarmId);
+                }
+                if let Some(roster) = worker {
+                    if !is_roster_name(roster) {
+                        return Err(ValidationError::InvalidRosterName);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    const SWARM_ID: &str = "11111111-2222-4333-8444-555555555555";
+    const CHANNEL_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+    fn signed_trigger(
+        signer: &Keys,
+        channel: &str,
+        agent: PublicKey,
+        swarm_id: &str,
+        roster: &str,
+        content: &str,
+    ) -> Event {
+        EventBuilder::new(Kind::Custom(9), content)
+            .tag(Tag::parse(["h", channel]).unwrap())
+            .tag(Tag::public_key(agent))
+            .tag(Tag::parse([SWARM_TAG, swarm_id, roster]).unwrap())
+            .sign_with_keys(signer)
+            .unwrap()
+    }
+
+    #[test]
+    fn duplicate_persona_workers_with_unique_triggers_validate() {
+        let owner = Keys::generate();
+        let brokkr = Keys::generate().public_key();
+        let req = CreateRequest {
+            swarm_id: SWARM_ID.into(),
+            relay_url: "wss://relay.example.invalid".into(),
+            channel_id: CHANNEL_ID.into(),
+            parent_thread_root: Some("a".repeat(64)),
+            title: "Parallel module fixes".into(),
+            max_concurrency: 4,
+            notify_mode: NotifyMode::All,
+            worker_inactivity_seconds: Some(300),
+            workers: vec![
+                WorkerSpec {
+                    roster_name: "brokkr-1".into(),
+                    agent_pubkey: brokkr,
+                    trigger: signed_trigger(
+                        &owner, CHANNEL_ID, brokkr, SWARM_ID, "brokkr-1", "task 1",
+                    ),
+                },
+                WorkerSpec {
+                    roster_name: "brokkr-2".into(),
+                    agent_pubkey: brokkr,
+                    trigger: signed_trigger(
+                        &owner, CHANNEL_ID, brokkr, SWARM_ID, "brokkr-2", "task 2",
+                    ),
+                },
+            ],
+        };
+        assert_eq!(req.validate(), Ok(()));
+        assert!(is_swarm_root_trigger(&req.workers[0].trigger));
+    }
+
+    #[test]
+    fn rejects_duplicate_roster_and_reply_triggers() {
+        let owner = Keys::generate();
+        let brokkr = Keys::generate().public_key();
+        let t1 = signed_trigger(&owner, CHANNEL_ID, brokkr, SWARM_ID, "brokkr-1", "task 1");
+        let t2 = signed_trigger(&owner, CHANNEL_ID, brokkr, SWARM_ID, "brokkr-1", "task 2");
+        assert_eq!(
+            validate_worker_batch(
+                SWARM_ID,
+                CHANNEL_ID,
+                &[
+                    WorkerSpec {
+                        roster_name: "brokkr-1".into(),
+                        agent_pubkey: brokkr,
+                        trigger: t1,
+                    },
+                    WorkerSpec {
+                        roster_name: "brokkr-1".into(),
+                        agent_pubkey: brokkr,
+                        trigger: t2,
+                    },
+                ],
+            ),
+            Err(ValidationError::DuplicateRosterName)
+        );
+
+        let reply = EventBuilder::new(Kind::Custom(9), "follow up")
+            .tag(Tag::parse(["h", CHANNEL_ID]).unwrap())
+            .tag(Tag::public_key(brokkr))
+            .tag(Tag::parse(["e", &"b".repeat(64), "", "root"]).unwrap())
+            .tag(Tag::parse([SWARM_TAG, SWARM_ID, "brokkr-3"]).unwrap())
+            .sign_with_keys(&owner)
+            .unwrap();
+        assert!(!is_swarm_root_trigger(&reply));
+        assert!(matches!(
+            validate_worker_batch(
+                SWARM_ID,
+                CHANNEL_ID,
+                &[WorkerSpec {
+                    roster_name: "brokkr-3".into(),
+                    agent_pubkey: brokkr,
+                    trigger: reply,
+                }],
+            ),
+            Err(ValidationError::InvalidTrigger(_))
+        ));
+    }
+
+    #[test]
+    fn add_workers_and_roster_checks() {
+        let owner = Keys::generate();
+        let brokkr = Keys::generate().public_key();
+        let add = AddWorkersRequest {
+            swarm_id: SWARM_ID.into(),
+            workers: vec![WorkerSpec {
+                roster_name: "brokkr-3".into(),
+                agent_pubkey: brokkr,
+                trigger: signed_trigger(&owner, CHANNEL_ID, brokkr, SWARM_ID, "brokkr-3", "task 3"),
+            }],
+        };
+        assert_eq!(add.validate(CHANNEL_ID), Ok(()));
+        assert!(!is_roster_name("Brokkr-1"));
+        assert!(!is_roster_name("-brokkr"));
+        assert!(is_roster_name("brokkr_1-a"));
+        assert_eq!(clamp_inactivity_seconds(Some(10)), MIN_INACTIVITY_SECS);
+        assert_eq!(clamp_inactivity_seconds(Some(99_999)), MAX_INACTIVITY_SECS);
+        assert_eq!(clamp_inactivity_seconds(None), DEFAULT_INACTIVITY_SECS);
+
+        let cur = format_list_cursor(1_700_000_000, "11111111-2222-4333-8444-555555555555");
+        assert_eq!(
+            parse_list_cursor(&cur),
+            Some((1_700_000_000, "11111111-2222-4333-8444-555555555555"))
+        );
+        assert_eq!(parse_list_cursor("bad-cursor"), None);
+        assert_eq!(parse_list_cursor("123:not-a-uuid"), None);
+
+        let good_list = Request::List {
+            channel_id: None,
+            parent_thread_root: None,
+            active_only: false,
+            cursor: Some(cur),
+            limit: Some(10),
+        };
+        assert!(good_list.validate_shape().is_ok());
+
+        let bad_limit = Request::List {
+            channel_id: None,
+            parent_thread_root: None,
+            active_only: false,
+            cursor: None,
+            limit: Some(MAX_LIST_LIMIT + 1),
+        };
+        assert_eq!(
+            bad_limit.validate_shape(),
+            Err(ValidationError::InvalidLimit)
+        );
+
+        let bad_cursor = Request::List {
+            channel_id: None,
+            parent_thread_root: None,
+            active_only: false,
+            cursor: Some("not-valid".into()),
+            limit: None,
+        };
+        assert_eq!(
+            bad_cursor.validate_shape(),
+            Err(ValidationError::InvalidCursor)
+        );
+    }
+}

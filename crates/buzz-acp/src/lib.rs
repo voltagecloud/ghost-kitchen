@@ -11970,6 +11970,7 @@ mod build_mcp_servers_tests {
             agent_owner: None,
             no_base_prompt: false,
             base_prompt_content: None,
+            swarm_context: None,
         }
     }
 
@@ -13372,6 +13373,7 @@ mod error_outcome_emission_tests {
             agent_owner: None,
             no_base_prompt: false,
             base_prompt_content: None,
+            swarm_context: None,
         }
     }
 

@@ -37,6 +37,14 @@ pub const OWNER: &str = "sandbox.voltage.cloud/owner-pubkey";
 pub const CHANNEL: &str = "sandbox.voltage.cloud/channel-id";
 /// Thread root the session is bound to.
 pub const THREAD: &str = "sandbox.voltage.cloud/thread-root";
+/// Label and annotation carrying the owning swarm UUID for swarm-dispatched workers.
+pub const LABEL_SWARM_ID: &str = "sandbox.voltage.cloud/swarm-id";
+/// Swarm UUID annotation on swarm-dispatched Sandboxes and Pods.
+pub const SWARM_ID: &str = "sandbox.voltage.cloud/swarm-id";
+/// Roster handle annotation (e.g. `brokkr-1`) on swarm-dispatched Sandboxes and Pods.
+pub const SWARM_WORKER: &str = "sandbox.voltage.cloud/swarm-worker";
+/// Optional parent thread root annotation for swarm fan-in reporting.
+pub const SWARM_PARENT_THREAD: &str = "sandbox.voltage.cloud/swarm-parent-thread";
 /// Session identifier (equal to the generation).
 pub const SESSION: &str = "sandbox.voltage.cloud/session-id";
 /// `enabled` when the session was launched with checkpoint-on-stop.

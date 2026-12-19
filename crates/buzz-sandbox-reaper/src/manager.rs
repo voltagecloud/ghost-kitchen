@@ -63,6 +63,8 @@ pub struct ManagerConfig {
     pub(crate) routing: crate::routing::Policy,
     /// Where deny-only profiles are written. Unset only in tests.
     deny_only_store: crate::routing::ProfileStore,
+    /// Safety bounds for always-on routing-layer swarms.
+    swarm_limits: crate::swarm::SwarmLimits,
 }
 
 /// One configured developer.
@@ -119,6 +121,9 @@ struct ConfigFile {
     #[serde(default)]
     #[allow(dead_code)]
     job_journal_storage_class: Option<String>,
+    /// Optional safety-limit overrides for routing-layer swarms.
+    #[serde(default)]
+    swarm_limits: crate::swarm::SwarmLimits,
 }
 
 #[derive(Deserialize)]
@@ -383,6 +388,11 @@ impl ManagerConfig {
         if !crate::paseo::is_relay_endpoint(&paseo_relay_endpoint) {
             return Err(ManagerConfigError::InvalidPaseoRelayEndpoint);
         }
+        if !file.swarm_limits.is_valid() {
+            return Err(ManagerConfigError::Malformed(
+                "swarm_limits contains out-of-range values".into(),
+            ));
+        }
         let private = file
             .private_workers
             .keys()
@@ -409,6 +419,7 @@ impl ManagerConfig {
                 private,
             },
             deny_only_store: crate::routing::ProfileStore::default(),
+            swarm_limits: file.swarm_limits,
         })
     }
 
@@ -579,6 +590,14 @@ pub enum Work {
         developer: Developer,
         request: crate::work_accounts::Request,
     },
+    /// Routing-layer swarm control (`Op::Swarm`). Signed by `owner` directly or
+    /// by `owner`'s verified live delegated gateway (`requester`).
+    Swarm {
+        owner: PublicKey,
+        requester: PublicKey,
+        developer: Developer,
+        request: buzz_session_control::swarm::Request,
+    },
     /// An owner-level operation signed by `key`, which is no configured
     /// owner. Admission found it in the gateway index as `owner`'s hosted
     /// gateway and checked it against [`gateway_may`]; the job confirms the
@@ -610,6 +629,10 @@ fn gateway_may(op: Op, payload: &serde_json::Value) -> Result<(), serde_json::Va
         // An invalid request is refused by `owner_work` as it is for the owner.
         Op::WorkAccounts => {
             serde_json::from_value::<crate::work_accounts::Request>(payload.clone())
+                .map_or(true, |request| request.gateway_may())
+        }
+        Op::Swarm => {
+            serde_json::from_value::<buzz_session_control::swarm::Request>(payload.clone())
                 .map_or(true, |request| request.gateway_may())
         }
         _ => false,
@@ -874,7 +897,7 @@ impl Work {
                             "error": "register an agent from your personal host first, so the manager can confirm this daemon's delegation"})
                     }
                 }
-                match manager.owner_work(op, &payload, owner, developer) {
+                match manager.owner_work(op, &payload, owner, key, developer) {
                     Ok(work) => {
                         let mut response = Box::pin(work.run(manager)).await;
                         // The pairing credentials belong to whichever daemon
@@ -889,6 +912,14 @@ impl Work {
                     }
                     Err(refused) => refused,
                 }
+            }
+            Work::Swarm {
+                owner,
+                requester,
+                developer,
+                request,
+            } => {
+                crate::swarm::handler::handle(manager, owner, requester, &developer, request).await
             }
             Work::Accounts {
                 owner,
@@ -1088,6 +1119,8 @@ pub struct Manager {
     gateways: crate::gateway_index::GatewayIndex,
     /// Reads an owner's live gateway delegations.
     delegations: Box<dyn crate::gateway_delegation::Delegations>,
+    /// Wakeup handle for the routing-layer swarm scheduler.
+    swarm: crate::swarm::Coordinator,
 }
 
 #[derive(Default)]
@@ -1361,21 +1394,63 @@ impl Manager {
         launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
         observer: Option<&dyn provider::BindObserver>,
     ) -> serde_json::Value {
+        self.run_managed_launch(developer, owner, agent, launch, None, observer)
+            .await
+            .0
+    }
+
+    /// Run one swarm worker launch with an optional inactivity timeout override
+    /// and bind observer, sharing the exact deny-only and controller job-binding
+    /// policy path with ordinary launches and returning the bound Sandbox's
+    /// exact generation and Pod UID directly from the provider operation.
+    pub(crate) async fn run_swarm_launch(
+        &self,
+        developer: &Developer,
+        owner: PublicKey,
+        agent: PublicKey,
+        launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
+        inactivity_seconds: Option<u64>,
+        observer: Option<&dyn provider::BindObserver>,
+    ) -> (serde_json::Value, Option<provider::DeployedSandbox>) {
+        self.run_managed_launch(
+            developer,
+            owner,
+            agent,
+            launch,
+            inactivity_seconds,
+            observer,
+        )
+        .await
+    }
+
+    async fn run_managed_launch(
+        &self,
+        developer: &Developer,
+        owner: PublicKey,
+        agent: PublicKey,
+        launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
+        inactivity_seconds: Option<u64>,
+        observer: Option<&dyn provider::BindObserver>,
+    ) -> (serde_json::Value, Option<provider::DeployedSandbox>) {
+        let mut defaults = self.defaults.clone();
+        if let Some(secs) = inactivity_seconds {
+            defaults.insert("inactivity_seconds".into(), secs.into());
+        }
         let mut target = Target::Managed {
             client: self.client.clone(),
             namespace: developer.namespace.clone(),
             agent,
             owner,
-            defaults: self.defaults.clone(),
+            defaults,
             env: self.shared_env(developer),
             gate: None,
         };
         let mut launch = match launch {
             Ok(launch) => launch,
-            Err(error) => return error,
+            Err(error) => return (error, None),
         };
         if let Err(error) = launch.bind(&mut target) {
-            return error;
+            return (error, None);
         }
         let list_hold = match crate::deny_only::enforce(
             self,
@@ -1386,22 +1461,35 @@ impl Manager {
         .await
         {
             Ok(hold) => hold,
-            Err(error) => return error,
+            Err(error) => return (error, None),
         };
         if let Err(error) = crate::job_binding::apply(developer, &launch.request, &mut target).await
         {
             drop(list_hold);
-            return error;
+            return (error, None);
         }
-        let response =
-            response_value(&provider::run_observed(launch.request, &target, observer).await);
+        let (raw_response, deployed) =
+            provider::run_observed_detailed(launch.request, &target, observer).await;
+        let response = response_value(&raw_response);
         drop(list_hold);
-        self.finish_start(developer, response).await
+        (self.finish_start(developer, response).await, deployed)
     }
 
     /// The manager's routing policy.
     pub(crate) fn routing(&self) -> &crate::routing::Policy {
         &self.config.routing
+    }
+
+    pub(crate) fn swarm_limits(&self) -> &crate::swarm::SwarmLimits {
+        &self.config.swarm_limits
+    }
+
+    pub(crate) fn swarm_coordinator(&self) -> &crate::swarm::Coordinator {
+        &self.swarm
+    }
+
+    pub(crate) fn developers(&self) -> impl Iterator<Item = Developer> + '_ {
+        self.config.developers()
     }
 
     /// Preserve a successful start and refresh its derived Paseo provider list.
@@ -1441,6 +1529,7 @@ impl Manager {
             // Without hosted daemons there is no gateway to find.
             gateways: crate::gateway_index::GatewayIndex::new(!enrollment_hosts_daemons),
             delegations: Box::new(crate::gateway_delegation::RelayDelegations),
+            swarm: crate::swarm::Coordinator::default(),
         }
     }
 
@@ -1526,7 +1615,7 @@ impl Manager {
         // job runs ([`Work::Gateway`]).
         let owner_level = matches!(
             op,
-            Op::Enroll | Op::Profile | Op::AgentConfig | Op::WorkAccounts
+            Op::Enroll | Op::Profile | Op::AgentConfig | Op::WorkAccounts | Op::Swarm
         );
         let work = if op == Op::JobBind {
             let Some(developer) = self.config.developer_by_job_controller(&opened.signer) else {
@@ -1587,7 +1676,7 @@ impl Manager {
                     )
                 }
                 Some(developer) if owner_level => {
-                    match self.owner_work(op, &opened.request.payload, owner, developer) {
+                    match self.owner_work(op, &opened.request.payload, owner, owner, developer) {
                         Ok(work) => work,
                         Err(response) => return answer(response),
                     }
@@ -1817,6 +1906,7 @@ impl Manager {
         op: Op,
         payload: &serde_json::Value,
         owner: PublicKey,
+        requester: PublicKey,
         developer: &Developer,
     ) -> Result<Work, serde_json::Value> {
         Ok(if op == Op::Enroll {
@@ -1872,6 +1962,23 @@ impl Manager {
                 developer: developer.clone(),
                 request,
             }
+        } else if op == Op::Swarm {
+            let request = match serde_json::from_value(payload.clone()) {
+                Ok(request) => request,
+                Err(_) => {
+                    return Err(serde_json::json!({
+                        "ok": false,
+                        "code": "swarm_invalid",
+                        "error": "invalid swarm request payload"
+                    }))
+                }
+            };
+            Work::Swarm {
+                owner,
+                requester,
+                developer: developer.clone(),
+                request,
+            }
         } else if op == Op::Profile {
             if *payload != serde_json::json!({}) {
                 return Err(refusal(
@@ -1894,13 +2001,19 @@ impl Manager {
     fn owner(&self, opened: &OpenedRequest) -> Result<PublicKey, (ErrorCode, &'static str)> {
         if matches!(
             opened.request.op,
-            Op::Enroll | Op::Profile | Op::Start | Op::AgentConfig | Op::WorkAccounts | Op::JobBind
+            Op::Enroll
+                | Op::Profile
+                | Op::Start
+                | Op::AgentConfig
+                | Op::WorkAccounts
+                | Op::JobBind
+                | Op::Swarm
         ) {
             // The profile is owner-level: an agent key's attestation is not enough.
             if opened.auth_tag.is_some() {
                 return Err((
                     ErrorCode::SignerMismatch,
-                    "enroll, profile, start, agentconfig, workaccounts and jobbind must be signed directly",
+                    "enroll, profile, start, agentconfig, workaccounts, jobbind and swarm must be signed directly",
                 ));
             }
             return Ok(opened.signer);

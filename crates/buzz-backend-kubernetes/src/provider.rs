@@ -5,7 +5,10 @@
 use crate::wire::{self, Request, Response};
 use crate::{client, cluster, config, env, identity, naming, reconcile, sandbox};
 
-pub use crate::sandbox::{stop_named, Options as SandboxOptions, StopState, RECOVERY_BUDGET_SECS};
+pub use crate::sandbox::{
+    stop_named, stop_named_generation, DeployedSandbox, Options as SandboxOptions, StopState,
+    SwarmMeta, RECOVERY_BUDGET_SECS,
+};
 
 /// The provider a shared-compute agent resolves to. Refused here as the
 /// spec's backstop: a mesh agent runs on the relay's compute, so deploying it
@@ -275,21 +278,31 @@ pub async fn run_observed(
     target: &Target,
     observer: Option<&dyn BindObserver>,
 ) -> Response {
+    run_observed_detailed(request, target, observer).await.0
+}
+
+/// Like [`run_observed`], additionally returning the bound Sandbox's exact
+/// generation and Pod UID when a Sandbox deploy succeeded.
+pub async fn run_observed_detailed(
+    request: Request,
+    target: &Target,
+    observer: Option<&dyn BindObserver>,
+) -> (Response, Option<DeployedSandbox>) {
     match request {
-        Request::Info => Response::info(),
+        Request::Info => (Response::info(), None),
         Request::Deploy(mut deploy) => match target.confine(&mut deploy) {
             Ok(()) => match deploy_agent(&deploy, target, observer).await {
-                Ok(agent_id) => Response::deployed(agent_id),
-                Err(e) => Response::failed(e),
+                Ok((agent_id, deployed)) => (Response::deployed(agent_id), deployed),
+                Err(e) => (Response::failed(e), None),
             },
-            Err(e) => Response::failed(e),
+            Err(e) => (Response::failed(e), None),
         },
         Request::Stop(mut stop) => match target.confine(&mut stop) {
             Ok(()) => match stop_session(&stop, target).await {
-                Ok((agent_id, state)) => Response::stopped(agent_id, state),
-                Err(e) => Response::failed(e),
+                Ok((agent_id, state)) => (Response::stopped(agent_id, state), None),
+                Err(e) => (Response::failed(e), None),
             },
-            Err(e) => Response::failed(e),
+            Err(e) => (Response::failed(e), None),
         },
     }
 }
@@ -344,7 +357,7 @@ async fn deploy_agent(
     request: &wire::DeployRequest,
     target: &Target,
     observer: Option<&dyn BindObserver>,
-) -> Result<String, wire::ProviderError> {
+) -> Result<(String, Option<DeployedSandbox>), wire::ProviderError> {
     let cfg = config::parse(&request.provider_config)?;
     let sandbox = sandbox::Options::parse(&request.provider_config)?;
     // Identity before any cluster contact: a malformed nsec is a refusal, not
@@ -374,7 +387,7 @@ async fn deploy_agent(
             Target::Kubeconfig => None,
         };
         let journal = crate::job_journal::Journal::resolve(target, &cfg, &scope, &env)?;
-        return sandbox::deploy_gated(
+        let deployed = sandbox::deploy_gated(
             client,
             &identity,
             &cfg,
@@ -387,10 +400,15 @@ async fn deploy_agent(
                 journal,
             },
         )
-        .await;
+        .await?;
+        let name = deployed.name.clone();
+        return Ok((name, Some(deployed)));
     }
     let substrate = cluster::Cluster::new(client, &cfg.namespace);
-    Ok(reconcile::deploy(&substrate, &identity, &cfg, env).await?)
+    Ok((
+        reconcile::deploy(&substrate, &identity, &cfg, env).await?,
+        None,
+    ))
 }
 
 #[cfg(test)]
