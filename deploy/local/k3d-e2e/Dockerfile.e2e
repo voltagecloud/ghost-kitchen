@@ -50,6 +50,7 @@ RUN --mount=type=cache,id=gk-e2e-cargo-reg,target=/usr/local/cargo/registry \
     && install -m 0755 -s target/release/examples/e2e_publish_listing /out/bin/e2e-publish-listing
 
 # Build pinned order-up-server + Paseo plugin from order-up-source.env.
+RUN apk add --no-cache jq
 RUN --mount=type=cache,id=gk-e2e-cargo-reg,target=/usr/local/cargo/registry \
     --mount=type=cache,id=gk-e2e-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=gk-e2e-ou-target,target=/tmp/ou-build/target \
