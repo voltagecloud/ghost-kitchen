@@ -189,7 +189,7 @@ replacements cover the same cases. Queue only a reviewed, ready PR.
 | Check | Entry point |
 | --- | --- |
 | Order Up quick | Rust formatting, dependency policy, Clippy, repository tests and PostgreSQL test discovery |
-| Order Up verification | Scoped Rust units, web and admin checks, Paseo packaging, image inputs and Helm packaging |
+| Order Up verification | Scoped Rust units, PostgreSQL tests, relay integration, web and admin checks, Paseo packaging, image inputs and Helm packaging |
 | GitHub Actions | `ghost-kitchen CI` reports `CI Result`, including PostgreSQL and live relay integration when selected |
 | Other Actions workflows | `ghost-kitchen Helm chart` renders fixtures and runs chart tests. `ghost-kitchen Order Up verifier` builds and smoke-tests an offline verifier on ARM64. |
 
@@ -199,8 +199,9 @@ subcharts with only the names and versions from `Chart.lock`. GitHub Actions
 downloads the real dependencies, repeats the packaging check and renders
 the chart. Only the test helper uses temporary subcharts.
 
-The offline verifier has no Docker socket or live database. Keep the
-service-backed suites on GitHub Actions until equivalent capacity exists.
+The local Nix runner starts [disposable archive services](../TESTING.md)
+on private loopback. Kubernetes runners supply their own sidecars. The
+offline verifier image alone has no Docker socket or live database.
 The optional runner variables are `GHOST_KITCHEN_RUST_TEST_RUNNER` and
 `GHOST_KITCHEN_IMAGE_RUNNER`. Use isolated runners for untrusted pull requests.
 The workflows do not publish images or deploy a cluster.

@@ -50,6 +50,11 @@ case "${ORDER_UP_TIER:-full}" in
     ;;
 esac
 
+if "$archive_mode" && [[ -f "$archive_file" ]]; then
+  source scripts/ci/local-services.sh
+  provision_local_services integration-full --archive-file "$archive_file"
+fi
+
 export PGHOST="${PGHOST:-localhost}"
 export PGPORT="${PGPORT:-5432}"
 export PGUSER="${PGUSER:-buzz}"
@@ -75,7 +80,9 @@ else
 fi
 
 extract_dir=""
-relay_pid_file="/tmp/buzz-relay.pid"
+relay_run_dir="$(mktemp -d "${TMPDIR:-/tmp}/buzz-ci-relay.XXXXXX")"
+export BUZZ_RELAY_RUN_DIR="$relay_run_dir"
+relay_pid_file="$relay_run_dir/buzz-relay.pid"
 
 stop_relay() {
   if [[ -f "$relay_pid_file" ]]; then
@@ -87,7 +94,9 @@ stop_relay() {
         kill -0 "$pid" 2>/dev/null || break
         sleep 1
       done
-      kill -9 "$pid" 2>/dev/null || true
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null || true
+      fi
     fi
     rm -f "$relay_pid_file"
   fi
@@ -97,7 +106,7 @@ cleanup() {
   local rc=$?
   stop_relay
   if [[ "$rc" -ne 0 ]]; then
-    for log_file in /tmp/buzz-relay-scheduler.log /tmp/buzz-relay.log; do
+    for log_file in "$relay_run_dir/buzz-relay-scheduler.log" "$relay_run_dir/buzz-relay.log"; do
       if [[ -s "$log_file" ]]; then
         echo "=== $log_file ===" >&2
         tail -n 200 "$log_file" >&2 || true
@@ -107,6 +116,7 @@ cleanup() {
   if [[ -n "$extract_dir" && -d "$extract_dir" ]]; then
     rm -rf "$extract_dir"
   fi
+  rm -rf "$relay_run_dir"
   return "$rc"
 }
 trap cleanup EXIT
@@ -206,13 +216,13 @@ env \
   BUZZ_RECONCILE_CHANNELS=true \
   BUZZ_GIT_PROBE_WRITERS=8 \
   SPROUT_REMINDER_SCHEDULER_INTERVAL_SECS=1 \
-  "${bin_dir}/buzz-relay" > /tmp/buzz-relay-scheduler.log 2>&1 &
+  "${bin_dir}/buzz-relay" > "$relay_run_dir/buzz-relay-scheduler.log" 2>&1 &
 echo $! > "$relay_pid_file"
 
 ready=false
 for _ in $(seq 1 60); do
   if ! kill -0 "$(cat "$relay_pid_file")" 2>/dev/null; then
-    cat /tmp/buzz-relay-scheduler.log >&2
+    cat "$relay_run_dir/buzz-relay-scheduler.log" >&2
     exit 1
   fi
   if [[ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/_readiness || true)" == "200" ]]; then
@@ -222,7 +232,7 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 if ! "$ready"; then
-  cat /tmp/buzz-relay-scheduler.log >&2
+  cat "$relay_run_dir/buzz-relay-scheduler.log" >&2
   exit 1
 fi
 

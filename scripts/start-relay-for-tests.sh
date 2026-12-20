@@ -23,6 +23,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
 
+relay_run_dir="${BUZZ_RELAY_RUN_DIR:-/tmp}"
 CARGO_PROFILE="${CARGO_PROFILE:-ci}"
 SKIP_BUILD=false
 EXTERNAL_SERVICES="${BUZZ_EXTERNAL_SERVICES:-0}"
@@ -240,16 +241,16 @@ nohup env \
   BUZZ_RECONCILE_CHANNELS=true \
   BUZZ_GIT_PROBE_WRITERS=8 \
   ${MEMBERSHIP_ENV[@]+"${MEMBERSHIP_ENV[@]}"} \
-  "${BINARY_DIR}/buzz-relay" > /tmp/buzz-relay.log 2>&1 &
-echo $! > /tmp/buzz-relay.pid
+  "${BINARY_DIR}/buzz-relay" > "$relay_run_dir/buzz-relay.log" 2>&1 &
+echo $! > "$relay_run_dir/buzz-relay.pid"
 
 # ── Poll readiness ───────────────────────────────────────────────────────────
 
 log "Waiting for relay readiness..."
 for attempt in $(seq 1 60); do
-  if ! kill -0 "$(cat /tmp/buzz-relay.pid)" 2>/dev/null; then
+  if ! kill -0 "$(cat "$relay_run_dir/buzz-relay.pid")" 2>/dev/null; then
     err "Relay process died"
-    cat /tmp/buzz-relay.log
+    cat "$relay_run_dir/buzz-relay.log"
     exit 1
   fi
   status_code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/_readiness || true)
@@ -262,5 +263,5 @@ for attempt in $(seq 1 60); do
 done
 
 err "Relay did not become ready within 60s"
-cat /tmp/buzz-relay.log
+cat "$relay_run_dir/buzz-relay.log"
 exit 1

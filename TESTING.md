@@ -54,14 +54,30 @@ without a known unit selection also runs the full suite. Review changes to
 [the relay filter](scripts/ci/relay-unit.filter) alongside the Cargo fallback
 in [run-tests.sh](scripts/run-tests.sh).
 
-The integration job still runs on GitHub. After building, provision disposable
+Order Up builds an archive with `bash scripts/ci/build-archive.sh full`.
+Run `bash scripts/ci/postgres.sh --archive buzz-db`, repeat with `other`,
+then run `bash scripts/ci/integration-full.sh --archive`. The integration
+stage drops and recreates its database and flushes its Redis instance.
+Use disposable services dedicated to the stage.
+
+On a Linux Order Up runner with `KITCHEN_BASE` set,
+each selected archive stage starts its own PostgreSQL 17 and Valkey.
+If Nix is missing, the stage stops before touching any host services.
+The runner waits for PostgreSQL to accept connections before creating the test database.
+The runner initializes PostgreSQL in UTC so date-only monthly partition
+bounds match the relay's UTC catalog checks on hosts in any time zone.
+Integration also starts Silo and creates the media bucket. Nix resolves
+the tools from the repository lock before the runner creates private
+user, network and PID namespaces. The host must allow unprivileged user
+namespaces and provide `unshare`, `ip`, Python 3 and Nextest. A supplied
+`PGHOST` or `KUBERNETES_SERVICE_HOST` selects runner-managed services instead.
+
+GitHub Actions also runs integration. After building, provision disposable
 PostgreSQL, Redis and object storage, apply the schema and seed the community.
 Run `integration.sh` with `git`, `attachments`, `quota`, `replay` and `workflow`.
 Run `scheduler` with the short-interval relay, stop it, reset the disposable
 services and start the regular relay for `relay`. See the
-[workflow](.github/workflows/ci.yml) for each step's environment. Keep these
-jobs off shared databases. The runner must own setup, reset and cleanup before
-enabling these stages in Order Up.
+[workflow](.github/workflows/ci.yml) for each step's environment.
 
 ### Review-proven test standards
 

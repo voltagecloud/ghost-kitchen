@@ -240,15 +240,13 @@ mod postgres_tests {
             .unwrap_or_default()
     }
 
-    /// Runs `bin/pgschema <command>` against `db`, which doubles as the plan
+    /// Runs `pgschema <command>` against `db`, which doubles as the plan
     /// database (`--plan-*`): that avoids the embedded-Postgres download and
     /// matches start-relay-for-tests.sh. Runs from the repository root, like
     /// every pgschema caller, so `.pgschemaignore` applies.
     fn pgschema(conn: &PgConn, db: &str, command: &[&str]) -> std::process::Output {
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let port = conn.port.to_string();
-        std::process::Command::new(repo_root.join("bin/pgschema"))
-            .current_dir(&repo_root)
+        crate::test_support::pgschema_command()
             .args(command)
             .args([
                 "--file",
@@ -275,7 +273,7 @@ mod postgres_tests {
                 db,
             ])
             .output()
-            .expect("run bin/pgschema (hermit env required)")
+            .expect("run pgschema")
     }
 
     /// Dated monthlies `schema/partitions/` declares, e.g. `events_p2026_01`.

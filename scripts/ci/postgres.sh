@@ -85,6 +85,8 @@ if "$archive_mode"; then
     echo "nextest archive not found: $archive_file" >&2
     exit 1
   fi
+  source scripts/ci/local-services.sh
+  provision_local_services postgres --archive-file "$archive_file" "$lane"
   export PGHOST="${PGHOST:-localhost}"
   export PGPORT="${PGPORT:-5432}"
   export PGUSER="${PGUSER:-buzz}"

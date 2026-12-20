@@ -9,9 +9,10 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import database_scope
+import local_services
 
 
 class DatabaseScope(unittest.TestCase):
@@ -167,7 +168,7 @@ sys.exit(int(os.environ.get('FAIL_CARGO', 0)))
         path.chmod(0o755)
         return path
 
-    def stage(self, script, *args, status=0, path_override=None, **env):
+    def stage(self, script, *args, status=0, path_override=None, stderr_contains=None, **env):
         self.log.write_text("")
         path_val = path_override if path_override is not None else f"{self.root}:{os.environ['PATH']}"
         result = subprocess.run(
@@ -176,6 +177,8 @@ sys.exit(int(os.environ.get('FAIL_CARGO', 0)))
             text=True, capture_output=True,
         )
         self.assertEqual(result.returncode, status, result.stderr)
+        if stderr_contains is not None:
+            self.assertIn(stderr_contains, result.stderr)
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
     def test_scoped_unit(self):
@@ -323,6 +326,78 @@ with open({str(self.log)!r}, 'a') as out:
         # Missing archive fails fast when packages are affected.
         self.stage("postgres", "--archive", "buzz-db", status=1,
                    PACKAGES=packages, ORDER_UP_ARTIFACT_IN=str(self.root / "missing.tar.zst"))
+
+    def test_local_services_refuse_shared_namespaces(self):
+        for pid, interfaces in ((2, [(1, "lo")]), (1, [(1, "lo"), (2, "eth0")])):
+            with self.subTest(pid=pid, interfaces=interfaces), \
+                    patch("os.getpid", return_value=pid), \
+                    patch("socket.if_nameindex", return_value=interfaces), \
+                    patch("subprocess.run") as run:
+                with self.assertRaisesRegex(RuntimeError, "fresh PID and network"):
+                    local_services.main("postgres")
+                run.assert_not_called()
+
+    def test_local_archive_without_nix_stops_before_using_host_clients(self):
+        archive = self.root / "archive.tar.zst"
+        archive.touch()
+        clients = self.root / "clients"
+        clients.mkdir()
+        for tool in ("bash", "sh", "dirname", "mktemp", "rm"):
+            (clients / tool).symlink_to(shutil.which(tool))
+        for tool in ("cargo", "tar", "psql", "pg_isready", "redis-cli", "dropdb"):
+            self.stub(f"clients/{tool}", f"""#!/bin/sh
+echo '["{tool}"]' >> commands
+exit 42""")
+        for stage, args in (("postgres", ["buzz-db"]), ("integration-full", [])):
+            with self.subTest(stage=stage):
+                calls = self.stage(stage, "--archive", *args, status=1, path_override=str(clients),
+                                   stderr_contains="require Nix", KITCHEN_BASE="base",
+                                   PACKAGES="buzz-db", ORDER_UP_ARTIFACT_IN=str(archive))
+                self.assertEqual(calls, [])
+
+    def test_postgres_waits_for_connections_even_when_port_is_open(self):
+        process = Mock()
+        process.poll.return_value = None
+        responses = [subprocess.CompletedProcess([], code) for code in (2, 1, 0)]
+        with patch("subprocess.run", side_effect=responses) as probe, \
+                patch("socket.create_connection") as connect, patch("time.sleep"):
+            local_services.wait_for_service(process, "postgres", 5432)
+            connect.assert_not_called()
+            self.assertEqual(probe.call_count, 3)
+            probe.assert_called_with(["pg_isready", "-q", "-d", "postgres", "-t", "1"])
+
+    def test_postgres_rejecting_connections_times_out(self):
+        process = Mock()
+        process.poll.return_value = None
+        with patch("time.monotonic", side_effect=[0, 1, 31]), patch("time.sleep"), \
+                patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1)):
+            with self.assertRaisesRegex(TimeoutError, "postgres"):
+                local_services.wait_for_service(process, "postgres", 5432)
+
+    def test_local_archive_provisions_services_only_for_selected_stages(self):
+        archive = self.root / "archive with spaces.tar.zst"
+        archive.touch()
+        env = dict(KITCHEN_BASE="base", ORDER_UP_ARTIFACT_IN=str(archive), PACKAGES="buzz-db")
+        self.stub("nix", '#!/bin/sh\nexec cargo nix "$@"')
+        postgres, = self.stage("postgres", "--archive", "buzz-db", **env)
+        self.assertIn("nixpkgs#postgresql_17", postgres)
+        self.assertIn("nixpkgs#pgschema", postgres)
+        self.assertIn("nixpkgs#valkey", postgres)
+        self.assertNotIn("nixpkgs#silo", postgres)
+        self.assertEqual(postgres[-4:], ["postgres", "--archive-file", str(archive), "buzz-db"])
+        integration, = self.stage("integration-full", "--archive", **env)
+        self.assertIn("nixpkgs#silo", integration)
+        self.assertIn("nixpkgs#minio-client", integration)
+        self.assertEqual(integration[-3:], ["integration-full", "--archive-file", str(archive)])
+        for command in (postgres, integration):
+            for flag in ("--net", "--pid", "--kill-child"):
+                self.assertIn(flag, command)
+        for supplied in (dict(PGHOST="127.0.0.1"), dict(KUBERNETES_SERVICE_HOST="cluster")):
+            call, = self.stage("postgres", "--archive", "buzz-db", **env, **supplied)
+            self.assertEqual(call[0], "wrapper")
+        self.assertEqual(self.stage("postgres", "--archive", "buzz-db", **env,
+                                    ORDER_UP_TIER="scoped", ORDER_UP_PACKAGES="buzz-acp"), [])
+        self.stage("postgres", "--archive", "buzz-db", **env, FAIL_CARGO="9", status=9)
 
     def test_build_archive_full_scoped_and_mold(self):
         # Record RUSTFLAGS along with cargo argv.
@@ -480,16 +555,27 @@ with open({log_path!r}, 'a') as out:
         clean_stub("openssl", "#!/bin/sh\necho 0000000000000000000000000000000000000000000000000000000000000001")
         clean_stub("docker", "#!/bin/sh\necho 'docker must not be called' >&2\nexit 99")
         self.stub("scripts/start-relay-for-tests.sh", f"""#!/usr/bin/env python3
-import json, os, sys
+import json, os, pathlib, sys
+run_dir = pathlib.Path(os.environ['BUZZ_RELAY_RUN_DIR'])
+assert (run_dir / 'buzz-relay-scheduler.log').is_file()
+assert not (run_dir / 'buzz-relay.pid').exists()
 with open({log_path!r}, 'a') as out:
+    print(json.dumps(['relay-dir', str(run_dir)]), file=out)
     print(json.dumps(['start-relay', os.environ.get('BUZZ_EXTERNAL_SERVICES', ''), *sys.argv[1:]]), file=out)
 """)
 
+        shared_log = self.root / "buzz-relay-scheduler.log"
+        shared_log.write_text("another run")
         calls = self.stage(
             "integration-full", "--archive",
             path_override=str(clean),
             ORDER_UP_ARTIFACT_IN=str(archive),
+            TMPDIR=str(self.root),
         )
+        run_dir, = [Path(c[1]) for c in calls if c[0] == "relay-dir"]
+        self.assertEqual(run_dir.parent, self.root)
+        self.assertFalse(run_dir.exists())
+        self.assertEqual(shared_log.read_text(), "another run")
         tools_called = [c[0] for c in calls]
         self.assertIn("tar", tools_called)
         self.assertIn("pgschema", tools_called)

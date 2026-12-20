@@ -669,7 +669,7 @@ The owner signing key stays on the personal host. The hosted daemon signs only w
 **3. Routing, defaults, and personas**
 
 - **Pool order**: ordered tiers of accounts across providers. `pool` is gateway-allowed, matching `assign`.
-- **Defaults**: one row for each provider and level (`standard`, `deep`), with model and effort (`set_model_policy`).
+- **Defaults**: one row for each provider and level (`standard`, `deep`), with model and effort (`set_model_policy`). On the hosted daemon, Setup lists Codex and Claude Code models from `paseo provider models <provider> --json` (cached 5 minutes) and offers them in a dropdown with each model's efforts. A saved model that the provider does not list stays selectable and is marked "not offered". Gemini, personal hosts, and failed listings use a free-text model field.
 - **Agent accounts & personas**: hosted Setup renders **Agent accounts** (`HostedAgentAccounts`, with per-persona `level` via `set_level`, **Automatic** vs pinned account/provider, and last-used account) alongside pool and model defaults.
 
 **4. Workspaces and channel membership**
