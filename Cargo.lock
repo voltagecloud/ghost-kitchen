@@ -1488,6 +1488,7 @@ dependencies = [
  "base64 0.22.1",
  "buzz-cli",
  "buzz-core",
+ "buzz-sdk",
  "hex",
  "ignore",
  "image",

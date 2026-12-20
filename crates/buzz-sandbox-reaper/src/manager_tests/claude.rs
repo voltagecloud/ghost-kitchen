@@ -343,8 +343,17 @@ fn scheduled() -> Event {
         .unwrap()
 }
 
+fn assert_delegation(fixture: &Fixture) {
+    let env = fixture.launch_env(&fixture.sandbox());
+    assert!(Keys::parse(&env["BUZZ_CODER_SECRET"]).is_ok());
+    assert_eq!(
+        env["BUZZ_CODER_MANAGER"],
+        fixture.manager.keys().public_key().to_hex()
+    );
+}
+
 /// Assert that `sandbox` runs as the Claude account's runner: its volume,
-/// ServiceAccount, routed profile, no sub-agents, no sharing manager, and
+/// ServiceAccount, routed profile, no headless claims or sharing manager, and
 /// none of the request's model or sharing variables.
 fn assert_runner(fixture: &Fixture, sandbox: &Value) {
     let template = &sandbox["spec"]["podTemplate"];
@@ -406,6 +415,7 @@ async fn the_owners_own_requests_run_on_the_claude_runner() {
         let response = f.mention(&event, delegation.as_ref()).await;
         assert_eq!(response["ok"], true, "{label}: {response}");
         assert_runner(&f, &f.sandbox());
+        assert_delegation(&f);
     }
 }
 
@@ -424,6 +434,7 @@ async fn the_owners_agent_signed_deploy_runs_on_the_claude_runner() {
     let response = job.work.run(&f.manager).await;
     assert_eq!(response["ok"], true, "{response}");
     assert_runner(&f, &f.sandbox());
+    assert_delegation(&f);
 }
 
 /// An unrouted worker's deploy cannot name a Claude account volume itself.

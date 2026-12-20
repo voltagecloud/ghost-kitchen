@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 use crate::client::BuzzClient;
 use crate::error::CliError;
 
+pub mod coder;
+
 const MANAGER_CALL_BUDGET: Duration = Duration::from_secs(30);
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
@@ -233,7 +235,7 @@ pub(crate) async fn dispatch(cmd: SwarmCmd, client: &BuzzClient) -> Result<(), C
                     .await?;
             let mut specs = Vec::with_capacity(resolved.len());
             for (roster, agent_pk, brief) in resolved {
-                let trigger = publish_worker_trigger(
+                let trigger = worker_trigger(
                     client,
                     &run_spec.channel_id,
                     &swarm_id,
@@ -241,8 +243,8 @@ pub(crate) async fn dispatch(cmd: SwarmCmd, client: &BuzzClient) -> Result<(), C
                     &roster,
                     agent_pk,
                     &brief,
-                )
-                .await?;
+                )?;
+                publish(client, &trigger, &roster).await?;
                 specs.push(WorkerSpec {
                     roster_name: roster,
                     agent_pubkey: agent_pk,
@@ -336,7 +338,7 @@ pub(crate) async fn dispatch(cmd: SwarmCmd, client: &BuzzClient) -> Result<(), C
                     .await?;
             let mut specs = Vec::with_capacity(resolved.len());
             for (roster, agent_pk, brief) in resolved {
-                let trigger = publish_worker_trigger(
+                let trigger = worker_trigger(
                     client,
                     &channel_id,
                     &add_spec.swarm_id,
@@ -344,8 +346,8 @@ pub(crate) async fn dispatch(cmd: SwarmCmd, client: &BuzzClient) -> Result<(), C
                     &roster,
                     agent_pk,
                     &brief,
-                )
-                .await?;
+                )?;
+                publish(client, &trigger, &roster).await?;
                 specs.push(WorkerSpec {
                     roster_name: roster,
                     agent_pubkey: agent_pk,
@@ -782,7 +784,7 @@ async fn load_owner_persona_catalog(
     Ok(catalog)
 }
 
-async fn publish_worker_trigger(
+fn worker_trigger(
     client: &BuzzClient,
     channel_id: &str,
     swarm_id: &str,
@@ -793,13 +795,17 @@ async fn publish_worker_trigger(
 ) -> Result<Event, CliError> {
     let content = format!("[swarm: {title}] [{roster_name}]\n\n{brief}");
     let builder = EventBuilder::new(Kind::Custom(9), content)
+        .allow_self_tagging()
         .tag(Tag::parse(["h", channel_id]).map_err(|e| CliError::Other(e.to_string()))?)
         .tag(Tag::public_key(agent_pubkey))
         .tag(
             Tag::parse([SWARM_TAG, swarm_id, roster_name])
                 .map_err(|e| CliError::Other(e.to_string()))?,
         );
-    let event = client.sign_event(builder)?;
+    client.sign_event(builder)
+}
+
+async fn publish(client: &BuzzClient, event: &Event, roster_name: &str) -> Result<(), CliError> {
     let raw = client.submit_event(event.clone()).await?;
     let parsed: Value = serde_json::from_str(&raw)
         .map_err(|e| CliError::Other(format!("invalid relay write response: {e}")))?;
@@ -812,7 +818,7 @@ async fn publish_worker_trigger(
             "relay rejected worker trigger for {roster_name}: {msg}"
         )));
     }
-    Ok(event)
+    Ok(())
 }
 
 async fn send_manager_swarm(
@@ -824,7 +830,18 @@ async fn send_manager_swarm(
     let payload_value =
         serde_json::to_value(payload).map_err(|e| CliError::Other(format!("encode swarm: {e}")))?;
     let request = Envelope::new(Op::Swarm, uuid::Uuid::new_v4().to_string(), payload_value);
-    let event = build_request(client.keys(), &manager, None, &request, Timestamp::now())
+    send_control(client, relay_ws, manager, request, None, Timestamp::now()).await
+}
+
+async fn send_control(
+    client: &BuzzClient,
+    relay_ws: &str,
+    manager: PublicKey,
+    request: Envelope,
+    auth: Option<&str>,
+    now: Timestamp,
+) -> Result<Value, CliError> {
+    let event = build_request(client.keys(), &manager, auth, &request, now)
         .map_err(|e| CliError::Other(format!("failed to encrypt swarm request: {e}")))?;
 
     let response = tokio::time::timeout(MANAGER_CALL_BUDGET, async {

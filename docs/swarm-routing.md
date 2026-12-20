@@ -1,26 +1,27 @@
 # Routing-layer swarms
 
-Routing-layer swarms let a developer, script, or hosted Paseo Personal Assistant
+Routing-layer swarms let a developer, script, hosted Paseo Personal Assistant, or managed coder
 fan out multiple concurrent Sandboxes — including **duplicate instances of the
 same registered persona** (for example `brokkr-1`, `brokkr-2`, `brokkr-3`) —
 directly from the Ghost Kitchen request routing layer (`buzz-sandbox-reaper`).
 
 Ordinary mentions and single-agent `create_agent` calls stay single-agent by
 default to save tokens. Swarms are always on in `buzz-sandbox-reaper` (no
-feature flag is required) and run whenever explicitly requested via `buzz swarm`
-or the Paseo Personal Assistant's `swarm_create` / `swarm_add` tools.
+feature flag is required) and run whenever explicitly requested via `buzz swarm`,
+the Paseo Personal Assistant's `swarm_create` / `swarm_add` tools, or the coder's `buzz-swarm` MCP server.
 
 ## How it works
 
 1. Each worker reuses an existing registered persona template
-   (`buzz-mobile-launch-*` Secret). No new Nostr keys are minted and
+   (`buzz-mobile-launch-*` Secret) and its existing Nostr identity.
    `buzz-relay` requires no changes.
-2. The caller (owner key or live delegated Paseo gateway key) publishes one
+2. The caller (owner, live delegated Paseo gateway or managed coder) publishes one
    signed root message per worker in the target channel, addressing the persona's
    `p` tag and carrying `["buzz-swarm", "<swarm_id>", "<roster_name>"]`.
 3. The caller sends an encrypted `kind: 24210` `Op::Swarm` (`create` or
    `add_workers`) envelope to the Sandbox Manager (`BUZZ_SANDBOX_MANAGER_PUBKEY`
-   or relay NIP-11 `sandbox_manager`).
+   or relay NIP-11 `sandbox_manager`). Managed coders use the scoped
+   `Op::Delegate` envelope described below.
 4. `buzz-sandbox-reaper` persists CAS-protected swarm state in a namespaced
    Secret (`buzz-swarm-<swarm_id>`), reserves per-owner capacity atomically via
    `buzz-swarm-owner-<owner_prefix>`, ignores root `buzz-swarm` triggers in the
@@ -62,6 +63,42 @@ Swarms are keyed by their own fresh `swarm_id` UUID, never 1:1 by
 - **Concurrent swarms per conversation:** A Paseo PA conversation or channel
   thread can launch multiple independent swarms concurrently; the scheduler
   distributes launch slots fairly round-robin across active swarms.
+
+## Delegation from a coder
+
+A direct Order Up job, a controller-bound job, or an owner-started account-routed
+thread can use the provider-side `buzz-swarm` MCP server. The parent stays
+responsible for integration and the Order Up result. Each delegated worker gets
+a separate thread in the same channel, its own account selection and isolated
+tools. It does not inherit the job journal, ingest token or checkout. Put only
+channel-safe information in briefs and follow-ups.
+
+| Tool | Example arguments | Result |
+| --- | --- | --- |
+| `personas` | `{}` | Remote persona names and public keys, including your own key under `self` |
+| `spawn` | `{"title":"Parser checks","tasks":[{"persona":"Tyr","brief":"Review the parser at revision abc123 and report issues."}]}` | Swarm ID, roster names and worker links |
+| `status` | `{"swarm_id":"<id>"}` | State of each worker |
+| `message` | `{"swarm_id":"<id>","worker":"tyr-1","message":"Check empty input too."}` | Relay receipt for the running worker |
+| `status` | `{"swarm_id":"<id>","worker":"tyr-1"}` | Recent signed replies from that worker thread |
+| `cancel` | `{"swarm_id":"<id>","worker":"tyr-1"}` | Stop one worker, or omit `worker` to stop the whole swarm |
+
+Use the returned roster names. Repeat a persona in a batch for independent
+workers. Check status after an uncertain launch before repeating a task.
+Workers can queue while accounts are busy. A relay receipt only confirms posting.
+
+The manager provisions an ephemeral signing key in the parent Pod's immutable
+launch Secret. The harness seals it for the MCP process. An agent-attested
+`Op::Delegate` request carries a second signature from this key. The manager
+checks the active Pod, owner, agent, relay, channel and thread before dispatch.
+The Pod can manage only swarms created with its key. It cannot enumerate owner
+swarms. The worker accepts the exact approved root and follow-ups signed by
+both the parent persona and that Pod, even for duplicate personas. Worker Pods,
+private workers, deny-only sessions and DMs receive no delegation tool.
+Owner and gateway control remains available after the parent Pod exits.
+
+Deploy matching manager and agent images and start a fresh session. Existing
+Pods retain their original tools. The separate `enable_subagents` option
+controls headless Kubernetes claims and stays off for jobs and routed accounts.
 
 ## CLI examples
 

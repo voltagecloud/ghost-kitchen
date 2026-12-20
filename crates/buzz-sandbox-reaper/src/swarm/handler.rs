@@ -54,12 +54,23 @@ pub(crate) async fn handle(
     developer: &Developer,
     request: SwarmRequest,
 ) -> Value {
+    dispatch(manager, owner, requester, developer, request, None).await
+}
+
+pub(super) async fn dispatch(
+    manager: &Manager,
+    owner: PublicKey,
+    requester: PublicKey,
+    developer: &Developer,
+    request: SwarmRequest,
+    coder: Option<PublicKey>,
+) -> Value {
     if let Err(validation) = request.validate_shape() {
         return err("swarm_invalid", &validation.to_string());
     }
     match request {
         SwarmRequest::Create(create) => {
-            handle_create(manager, owner, requester, developer, create).await
+            handle_create(manager, owner, requester, developer, create, coder).await
         }
         SwarmRequest::AddWorkers(add) => {
             handle_add_workers(manager, owner, requester, developer, add).await
@@ -222,6 +233,7 @@ async fn handle_create(
     requester: PublicKey,
     developer: &Developer,
     create: CreateRequest,
+    coder: Option<PublicKey>,
 ) -> Value {
     let limits = manager.swarm_limits();
     if create.workers.len() > limits.max_workers_per_swarm {
@@ -243,7 +255,9 @@ async fn handle_create(
     // Idempotent replay check before charging active-swarm limits.
     match store::get(&manager.cluster(), &developer.namespace, &create.swarm_id).await {
         Ok(Some(existing)) if existing.record.owner == owner => {
-            if !matches_existing_create(&existing.record, &expected_spec) {
+            if existing.record.coder != coder
+                || !matches_existing_create(&existing.record, &expected_spec)
+            {
                 return err(
                     "swarm_exists",
                     "swarm_id already exists with a different specification",
@@ -327,6 +341,7 @@ async fn handle_create(
         swarm_id: create.swarm_id.clone(),
         owner,
         requester,
+        coder,
         relay_url: relay,
         channel_id: create.channel_id,
         parent_thread_root: create.parent_thread_root,
@@ -402,7 +417,9 @@ async fn handle_create(
         Err(StoreError::AlreadyExists) => {
             match store::get(&manager.cluster(), &developer.namespace, &record.swarm_id).await {
                 Ok(Some(existing)) if existing.record.owner == owner => {
-                    if !matches_existing_create(&existing.record, &expected_spec) {
+                    if existing.record.coder != coder
+                        || !matches_existing_create(&existing.record, &expected_spec)
+                    {
                         return err(
                             "swarm_exists",
                             "swarm_id already exists with a different specification",

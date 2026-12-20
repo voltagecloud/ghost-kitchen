@@ -353,7 +353,11 @@ pub(super) async fn snapshot_swarm_resources(
     Ok((sandboxes, pods))
 }
 
-fn deterministic_sandbox_name(channel_id: &str, thread_root: &str, agent: PublicKey) -> String {
+pub(super) fn deterministic_sandbox_name(
+    channel_id: &str,
+    thread_root: &str,
+    agent: PublicKey,
+) -> String {
     SandboxOptions::Thread {
         channel_id: channel_id.to_owned(),
         thread_root: thread_root.to_owned(),
@@ -1112,7 +1116,7 @@ async fn launch_worker(
                     swarm.owner,
                     worker.agent_pubkey,
                     launch,
-                    swarm.worker_inactivity_seconds,
+                    swarm,
                     Some(&observer),
                 )
                 .await

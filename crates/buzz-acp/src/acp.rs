@@ -638,6 +638,11 @@ impl AcpClient {
                 _ => None,
             };
         cmd.envs(launch_env.iter().cloned());
+        cmd.env_remove("BUZZ_CODER_SECRET");
+        if std::env::var_os("BUZZ_CODER_VERIFY").is_some() {
+            cmd.env_remove("BUZZ_PRIVATE_KEY");
+            cmd.env_remove("BUZZ_AUTH_TAG");
+        }
         cmd.env_remove(launch::PREFIX_ENV);
         crate::job_env::remove_private_settings(&mut cmd);
         let claude_thinking_summaries = standard_adapter == Some(StandardAdapterKind::Claude)

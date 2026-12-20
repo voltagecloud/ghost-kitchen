@@ -9,6 +9,7 @@ mod account_limit;
 mod acp;
 mod activity;
 mod checkpoint;
+mod coder;
 mod config;
 mod deny_only;
 mod edit_routing;
@@ -598,6 +599,7 @@ mod inbound_author_gate {
     }
 
     pub(crate) struct InboundAuthorGate {
+        pub(super) coder_parent: Option<crate::coder::Parent>,
         agent_pubkey_hex: String,
         relay_self: Option<String>,
         // None means no authoritative NIP-11 result yet, including at startup.
@@ -622,6 +624,7 @@ mod inbound_author_gate {
             Self {
                 agent_pubkey_hex: agent_pubkey_hex.to_string(),
                 relay_self,
+                coder_parent: None,
                 refreshed_generation: completed.then_some(0),
                 sharing: None,
                 gateways: None,
@@ -800,6 +803,12 @@ mod inbound_author_gate {
             }
         }
 
+        pub(super) fn coder_message(&self, event: &nostr::Event) -> bool {
+            self.coder_parent
+                .as_ref()
+                .is_some_and(|parent| parent.accepts(event))
+        }
+
         /// Admit live owner-delegated gateways in strict owner mode.
         pub(crate) fn enable_gateways(
             &mut self,
@@ -824,6 +833,13 @@ mod inbound_author_gate {
             channel_info: &pool::ChannelInfoResolver,
             rest_client: &relay::RestClient,
         ) -> Result<Option<AuthorizedListenerEvent>, crate::sharing::Error> {
+            if matches!(respond_to, RespondTo::Owner) && self.coder_message(&buzz_event.event) {
+                return Ok(Some(AuthorizedListenerEvent {
+                    effective_author: buzz_event.event.pubkey.to_hex(),
+                    buzz_event,
+                    returned: None,
+                }));
+            }
             if self.sharing.is_none() {
                 return Ok(self
                     .authorize_listener_event(
@@ -3778,6 +3794,7 @@ async fn run_harness(
     )?;
     prompt_context.gateways = gateway_access.clone();
     let ctx = Arc::new(prompt_context);
+    author_gate_ctx.coder_parent = coder::Parent::from_config(config);
     author_gate_ctx.enable_sharing(ctx.sharing.clone());
     author_gate_ctx.enable_gateways(ctx.gateways.clone());
     author_gate_ctx.enable_deny_only(Some(Arc::new(deny_only::DenyOnly::new(
@@ -4386,7 +4403,7 @@ async fn run_harness(
                                 continue;
                             }
 
-                            if config.ignore_self && buzz_event.event.pubkey.to_hex() == pubkey_hex {
+                            if config.ignore_self && buzz_event.event.pubkey.to_hex() == pubkey_hex && !author_gate_ctx.coder_message(&buzz_event.event) {
                                 tracing::debug!(channel_id = %buzz_event.channel_id, "dropping self-authored event");
                                 continue;
                             }
@@ -7795,6 +7812,7 @@ fn mcp_servers_with_env(
 ) -> Vec<McpServer> {
     let mut servers: Vec<McpServer> = buzz_mcp_server(config, &lookup).into_iter().collect();
     servers.extend(lific_mcp_server(config, &lookup));
+    servers.extend(coder::server(config, &lookup));
     servers
 }
 
@@ -7913,6 +7931,17 @@ fn buzz_mcp_server(config: &Config, lookup: &impl Fn(&str) -> Option<String>) ->
             let forwarded =
                 forwarded_mcp_env(lookup("BUZZ_ACP_MCP_FORWARD_ENV").as_deref(), &env, lookup);
             env.extend(forwarded);
+            env.retain(|var| var.name != "BUZZ_CODER_SECRET");
+            if lookup("BUZZ_CODER_VERIFY").is_some() {
+                // A delegated worker can reply through the harness, but its
+                // checkout must never receive the persona signing key.
+                env.retain(|var| {
+                    !matches!(
+                        var.name.as_str(),
+                        "BUZZ_PRIVATE_KEY" | "BUZZ_AUTH_TAG" | "NOSTR_PRIVATE_KEY"
+                    )
+                });
+            }
             env
         },
     })

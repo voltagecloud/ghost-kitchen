@@ -73,6 +73,8 @@ pub enum Op {
     /// Manage routing-layer multi-worker swarms (create, append workers, status,
     /// list, cancel). Signed by the owner or the owner's live delegated gateway.
     Swarm,
+    /// A live managed coder controls its own child workers only.
+    Delegate,
 }
 
 impl Op {
@@ -90,6 +92,7 @@ impl Op {
             Op::WorkAccounts => "workaccounts",
             Op::JobBind => "jobbind",
             Op::Swarm => "swarm",
+            Op::Delegate => "delegate",
         }
     }
 
@@ -106,6 +109,7 @@ impl Op {
             Op::WorkAccounts,
             Op::JobBind,
             Op::Swarm,
+            Op::Delegate,
         ]
         .into_iter()
         .find(|op| op.as_str() == value)

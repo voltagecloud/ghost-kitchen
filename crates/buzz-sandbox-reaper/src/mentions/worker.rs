@@ -303,7 +303,10 @@ fn eligible(
     // Coordinator so bursts of duplicate persona workers never head-of-line
     // block the single-slot mention inbox. Follow-up replies inside a worker
     // thread carry `e` tags (no root `buzz-swarm` tag) and route normally.
-    if buzz_session_control::swarm::is_swarm_root_trigger(event) {
+    // Signed coder follow-ups only go to their already-running worker.
+    if buzz_session_control::swarm::is_swarm_root_trigger(event)
+        || event.tags.iter().any(|t| t.as_slice()[0] == "buzz-coder")
+    {
         return false;
     }
     if event.created_at.as_secs() < journal.state.activated
