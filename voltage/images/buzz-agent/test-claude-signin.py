@@ -435,11 +435,19 @@ def test_escape_sequences_never_become_cells():
     screen.feed('f\x1b]8;;' + 'u' * (signin.MAX_PENDING + 10))
     screen.feed('u' * 50 + '\x07g')
     require(screen.lines() == ['fg'], repr(screen.lines()))
+    # Its ST may itself be split across reads.
+    screen = signin.Screen()
+    for chunk in ('f\x1b]52;c;' + 'x' * (signin.MAX_PENDING + 10), '\x1b', '\\g'):
+        screen.feed(chunk)
+    require(screen.lines() == ['fg'], repr(screen.lines()))
 
 
 def test_no_token_on_the_screen_stores_nothing():
     require(signin.extract_claude_setup_token('sk-ant-oat01-' + 'a' * 40, ['no token here']) is None,
             'stripped output was used despite a screen')
+    token = 'sk-ant-oat01-' + 'a' * 40
+    require(signin.extract_claude_setup_token('', ['   ' + token + '  ']) == token, 'an indented token was refused')
+    require(signin.extract_claude_setup_token('', [token + ' > code']) is None, 'a token sharing its line was accepted')
 
 
 def test_only_anthropic_https_authorize_urls_are_relayed():

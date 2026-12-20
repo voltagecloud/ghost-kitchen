@@ -626,8 +626,11 @@ class Screen:
     def feed(self, text):
         if self.discarding:
             # Drop an over-long sequence until it ends (BEL, ST or a final byte).
+            text, self.pending = self.pending + text, ''
             ends = [i for i in (text.find('\x07'), text.find('\x1b\\')) if i >= 0]
             if not ends:
+                # Keep a trailing ESC: it may begin an ST split across reads.
+                self.pending = '\x1b' if text.endswith('\x1b') else ''
                 return
             cut = min(ends)
             text = text[cut + (1 if text[cut] == '\x07' else 2):]
@@ -677,11 +680,13 @@ def extract_claude_setup_token(text, screen_lines=None):
     if screen_lines is not None:
         # Never fall back to stripped output: if the screen holds no token,
         # stripped output is exactly what yields a truncated one.
+        # Claude Code renders the token as its own text element, so it fills
+        # a line by itself. Anything else on the line means the screen
+        # drifted, and a partial match could be a truncated or padded token.
         for line in screen_lines:
-            match = CLAUDE_SETUP_TOKEN.search(line)
-            if match:
-                token = match.group(0)
-                return token if len(token) <= MAX_TOKEN_BYTES else None
+            candidate = line.strip()
+            if CLAUDE_SETUP_TOKEN.fullmatch(candidate):
+                return candidate if len(candidate) <= MAX_TOKEN_BYTES else None
         return None
     plain = ESCAPES.sub('', text)
     # Rejoin soft-wrapped lines only if needed; 512-col PTY keeps tokens intact.
