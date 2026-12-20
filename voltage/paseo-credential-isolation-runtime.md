@@ -98,7 +98,12 @@ tools served from the tools container. `CLAUDE_CODE_SHELL` points at
 `BUZZ_TOOLS_CLAUDE_BASH=shim` after verifying the pinned Claude Code honours
 the shim (see gaps).
 
-**Codex.** `profile.py` writes `[features] shell_tool=false, unified_exec=false,
+**Codex.** For broker and API key logins, `profile.py` sets `CODEX_HOME` to
+`/home/agent-provider/.codex` under tool isolation. A private directory there
+keeps login files outside the shared workspace even when the workspace and its
+shadow mounts share a filesystem. The directory is mode `0700`.
+
+`profile.py` writes `[features] shell_tool=false, unified_exec=false,
 apply_patch_freeform=false` and `[shell_environment_policy] inherit="none"` into
 `config.toml` when `BUZZ_TOOLS_SOCKET` is set. Evidence: all three feature names
 are present in the `@openai/codex` 0.169.0 binary installed in the Sandbox, and

@@ -247,7 +247,7 @@ def configure_codex_login(login, env):
                 'Invalid ChatGPT broker response')
     except (KeyError, ValueError, TypeError, OSError, IndexError, ssl.SSLError):
         raise Refused('Shared ChatGPT login unavailable; enroll again if it was disconnected or interrupted') from None
-    directory = Path('/home/agent/.codex')
+    directory = buzz_env.provider_home(env) / '.codex'
     write_file(directory / 'config.toml', codex_config(os.environ))
     write_file(directory / 'auth.json', json.dumps({
         'auth_mode': 'chatgpt', 'OPENAI_API_KEY': None,
@@ -256,10 +256,10 @@ def configure_codex_login(login, env):
     }))
     # Keep public roots as well as the private broker CA: Codex uses this
     # bundle for its upstream HTTPS connections too. Under tool isolation keep
-    # it inside the provider-private `.codex` mount so tools cannot alter it.
+    # it in the private provider home alongside the login.
     system_ca = ssl.get_default_verify_paths().cafile
     roots = Path(system_ca).read_text() if system_ca else ''
-    ca_dir = directory if os.environ.get('BUZZ_TOOLS_SOCKET') else DIRECTORY
+    ca_dir = directory if buzz_env.is_isolated(env) else DIRECTORY
     certificate_file = ca_dir / 'codex-ca.pem'
     write_file(certificate_file, roots + '\n' + login['ca_certificate'])
     env.update(CODEX_HOME=str(directory), CODEX_CONFIG='{"cli_auth_credentials_store":"file"}',
@@ -664,7 +664,7 @@ def configure_models(profile, env, gemini_login, sign=True, *, codex_grant=None)
     if 'openai_api_key' in profile['models']:
         step('signing in to Codex')
         env['OPENAI_API_KEY'] = profile['models']['openai_api_key']
-        env['CODEX_HOME'] = '/home/agent/.codex'
+        env['CODEX_HOME'] = str(buzz_env.provider_home(env) / '.codex')
         env['CODEX_CONFIG'] = '{"cli_auth_credentials_store":"file"}'
         write_file(Path(env['CODEX_HOME']) / 'config.toml', codex_config(os.environ))
         command('codex', 'login', '--with-api-key', input=profile['models']['openai_api_key']+'\n', env=env)
