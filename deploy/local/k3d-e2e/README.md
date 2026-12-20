@@ -12,6 +12,14 @@ account, GitHub token, hosted cluster or existing relay is needed. Worker
 observations carry no PR verification or merge authority. See
 [repository enrollment](../../../docs/order-up.md) for that separate setup.
 
+> **Looking for the full Personal Assistant handoffs and team-coordination suite?**
+> Run [handoffs/README.md](handoffs/README.md) (`bash deploy/local/k3d-e2e/handoffs/run-handoffs.sh`)
+> to exercise live Paseo PA wakeups, Order Up coding and review-only PR runs,
+> early pod crash recovery, question escalation, lead-coder `buzz-swarm`
+> delegation, and PA-initiated `swarm_create` fan-in wakeups across 10
+> scenarios. Use `run.sh` on this page for the smaller two-command `buzz-heavy`
+> observation demo.
+
 ## Prepare the images
 
 Run from the repository root on Linux with a local Docker daemon at
