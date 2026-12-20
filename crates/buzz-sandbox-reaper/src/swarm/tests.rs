@@ -1276,6 +1276,11 @@ async fn create_replay_capacity_race_and_add_replay_after_finish() {
 
 #[tokio::test]
 async fn fan_in_persists_signed_events_before_send_for_exact_replay() {
+    check_fan_in(None).await;
+    check_fan_in(Some(Keys::generate().public_key())).await;
+}
+
+async fn check_fan_in(coder: Option<PublicKey>) {
     let cluster = sandbox_fake::Shared::default();
     let manager = make_manager(&cluster);
     let owner = owner_keys();
@@ -1312,6 +1317,7 @@ async fn fan_in_persists_signed_events_before_send_for_exact_replay() {
     );
     let dev = manager.developers().next().unwrap();
     let (finished, _) = store::update_cas(&manager.cluster(), NAMESPACE, &swarm_id, |rec| {
+        rec.coder = coder;
         rec.workers[0].state = WorkerState::Completed;
         rec.workers[0].finished_at = Some(200);
         rec.workers[0].summary_excerpt = Some("done".into());
@@ -1382,6 +1388,15 @@ async fn fan_in_persists_signed_events_before_send_for_exact_replay() {
     .await
     .unwrap();
     assert_eq!(ev_sum_1.id, ev_sum_2.id);
+    for event in [ev_each_1, ev_sum_1] {
+        event.verify().unwrap();
+        let mentions: Vec<_> = event.tags.public_keys().copied().collect();
+        if coder.is_some() {
+            assert!(mentions.is_empty());
+        } else {
+            assert_eq!(mentions, [owner.public_key()]);
+        }
+    }
 }
 
 #[tokio::test]

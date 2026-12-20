@@ -91,6 +91,7 @@ class BootstrapTests(unittest.TestCase):
         self.login = {'url': f'https://localhost:{self.server.server_port}/oauth/token',
                       'ca_certificate': self.ca, 'refresh_token': self.cookie}
         self.files = {}
+        self.write_file = profile.write_file
         self.writer = patch.object(profile, 'write_file', side_effect=lambda path, text: self.files.__setitem__(str(path), text))
         self.writer.start()
         self.addCleanup(self.writer.stop)
@@ -105,6 +106,33 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(env['CODEX_REFRESH_TOKEN_URL_OVERRIDE'], self.login['url'])
         self.assertIn(self.ca, self.files[env['CODEX_CA_CERTIFICATE']])
         self.assertNotIn('upstream-refresh-secret', json.dumps(self.files))
+
+    def test_isolated_worker_uses_a_private_directory_under_provider_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = Path(tmp)
+            env = {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}
+            directory = provider / '.codex'
+            with patch.dict(os.environ, env), patch.object(profile.buzz_env, 'PROVIDER_HOME', provider):
+                def write_private(path, contents):
+                    self.assertEqual(path.parent, directory)
+                    self.write_file(path, contents)
+
+                profile.write_file.side_effect = write_private
+                profile.configure_codex_login(self.login, env)
+            self.assertEqual(env['CODEX_HOME'], str(directory))
+            self.assertEqual(env['CODEX_CA_CERTIFICATE'], str(directory / 'codex-ca.pem'))
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            for name in ('auth.json', 'config.toml', 'codex-ca.pem'):
+                self.assertEqual((directory / name).stat().st_mode & 0o777, 0o600)
+            self.assertIn('shell_tool = false', (directory / 'config.toml').read_text())
+
+    def test_isolated_api_key_login_uses_the_same_provider_home(self):
+        env = {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}
+        with patch.dict(os.environ, env), patch.object(profile, 'command') as command:
+            profile.configure_models({'models': {'openai_api_key': 'fixture'}}, env, None, sign=False)
+        self.assertEqual(command.call_args.kwargs['env']['CODEX_HOME'], '/home/agent-provider/.codex')
+        self.assertEqual(list(self.files), ['/home/agent-provider/.codex/config.toml'])
+        self.assertEqual(env['BUZZ_ACP_MCP_FORWARD_ENV'], 'BUZZ_TOOLS_SOCKET')
 
     def test_a_revoked_grant_stops_boot_before_any_credential_file_is_written(self):
         type(self).status = 401
