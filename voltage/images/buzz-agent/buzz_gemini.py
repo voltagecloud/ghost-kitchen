@@ -15,7 +15,8 @@ GIT_IDENTITY = ('GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GI
 
 
 def runtime_env(env):
-    return GOOGLE_ENV | {key: env[key] for key in GIT_IDENTITY if key in env}
+    home = '/home/agent-provider' if env.get('BUZZ_TOOLS_SOCKET') else GOOGLE_ENV['HOME']
+    return GOOGLE_ENV | {'HOME': home} | {key: env[key] for key in GIT_IDENTITY if key in env}
 
 
 if __name__ == '__main__':
