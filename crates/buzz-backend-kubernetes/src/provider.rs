@@ -154,7 +154,9 @@ impl Target {
         };
         // The harness starts job reporting when it sees a socket setting.
         // Clear every request tier so reporting stays off unless the manager opts in.
-        let keep = |key: &String, _: &mut String| !key.starts_with(sandbox::JOB_EVENT_PREFIX);
+        let keep = |key: &String, _: &mut String| {
+            !key.starts_with(sandbox::JOB_EVENT_PREFIX) && !key.starts_with("BUZZ_CODER_")
+        };
         request.agent.env_vars.retain(keep);
         let user_env = if let Some(launch) = &mut request.agent.launch {
             launch.env.retain(keep);

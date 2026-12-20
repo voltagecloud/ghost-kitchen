@@ -447,7 +447,22 @@ impl Fingerprints {
         env: &BTreeMap<String, String>,
         journal: Option<Journal>,
     ) -> Self {
-        let keys = || env.keys().cloned();
+        // Coder delegation is bound to the first Pod's immutable Secret.
+        // A follow-up on a worker thread or a pre-upgrade parent can reuse
+        // that Pod without changing its role or granting it a new key.
+        let keys = || {
+            env.keys()
+                .filter(|name| {
+                    !matches!(
+                        name.as_str(),
+                        "BUZZ_CODER_MANAGER"
+                            | "BUZZ_CODER_SECRET"
+                            | "BUZZ_CODER_PARENT"
+                            | "BUZZ_CODER_VERIFY"
+                    )
+                })
+                .cloned()
+        };
         let mut template = pod::intent_template(cfg, keys());
         template.job_journal = journal.as_ref().map(Journal::intent);
         let current = template.fingerprint();
@@ -1001,10 +1016,36 @@ async fn recover(
         restore_source,
         recovered_from: Some(&previous),
     };
+    // A usage-limit continuation or an owner follow-up carries the thread
+    // scope alone. Retain worker lineage across a replacement Pod so that
+    // recovery cannot promote a worker into a new delegating parent.
+    let recovered_scope = match (session.scope, annotation(&tombstone, SWARM_ID)) {
+        (
+            Options::Thread {
+                channel_id,
+                thread_root,
+                swarm: None,
+                ..
+            },
+            Some(id),
+        ) => Some(Options::Thread {
+            channel_id: channel_id.clone(),
+            thread_root: thread_root.clone(),
+            recovery: None,
+            swarm: Some(SwarmMeta {
+                swarm_id: id.to_owned(),
+                worker: annotation(&tombstone, SWARM_WORKER)
+                    .ok_or("missing swarm worker")?
+                    .to_owned(),
+                parent_thread_root: annotation(&tombstone, SWARM_PARENT_THREAD).map(str::to_owned),
+            }),
+        }),
+        _ => None,
+    };
     let desired = build(
         session.identity,
         cfg,
-        session.scope,
+        recovered_scope.as_ref().unwrap_or(session.scope),
         session.owner,
         &new,
         &session.fingerprints,
@@ -1370,6 +1411,8 @@ fn bound_secret(
     // Swarm lineage is copied from the Sandbox annotations post-fingerprint so
     // non-swarm follow-ups on the worker thread keep matching fingerprints.
     if let Some(swarm_id) = annotation(sandbox, SWARM_ID) {
+        env.remove("BUZZ_CODER_SECRET");
+        env.remove("BUZZ_CODER_MANAGER");
         env.insert(SWARM_ID_ENV.into(), swarm_id.into());
     }
     if let Some(worker) = annotation(sandbox, SWARM_WORKER) {

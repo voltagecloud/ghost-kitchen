@@ -767,6 +767,7 @@ async fn handle_start(
         enforce_job_pod_options(defaults);
     }
 
+    crate::swarm::coder::enable(&state.manager, &launch.request, &mut target, false);
     let response = provider::run(launch.request, &target).await;
     match response {
         ProviderResponse::Deploy(deployed) => {
@@ -1326,6 +1327,145 @@ mod tests {
 
         let (status, _) = f.post("/v1/jobs/start", None, json!({})).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn direct_job_delegates_a_swarm_without_giving_a_persona_owner_rights() {
+        use crate::manager::Admission;
+        use buzz_session_control::{
+            build_request,
+            swarm::{
+                CreateRequest, Delegation, NotifyMode, Request as Swarm, WorkerSpec, SWARM_TAG,
+            },
+            Op, Request, KIND,
+        };
+        use nostr::{EventBuilder, Kind, Tag};
+
+        let f = TestFixture::new().await;
+        let channel = Uuid::new_v4().to_string();
+        let root = "ba".repeat(32);
+        let agent = f.agent.public_key();
+        let (status,reply)=f.post("/v1/jobs/start",Some(&f.token),json!({
+            "developer":"dev","agent_pubkey":agent,"channel_id":channel,"thread_root":root,
+            "env":{"BUZZ_CODER_SECRET":"attacker","BUZZ_CODER_PARENT":"attacker"},
+            "job_events":{"scope":{"kitchen":"k","run":"r","session":"s","attempt":"a","project":"p"},
+                "ingest_url":"https://order.example.invalid/events","ingest_token":"observer-only"}
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let name = reply["sandbox_name"].as_str().unwrap();
+        let credential = |sandbox: &str| {
+            let state = f.state.lock().unwrap();
+            let spec = &state.sandboxes[sandbox]["spec"]["podTemplate"]["spec"];
+            let name = spec["containers"][0]["envFrom"][0]["secretRef"]["name"]
+                .as_str()
+                .unwrap();
+            state.secrets[name]["data"].clone()
+        };
+        let data = credential(name);
+        assert!(data.get("BUZZ_CODER_PARENT").is_none());
+        let signer = Keys::parse(&decode_secret_val(&data["BUZZ_CODER_SECRET"])).unwrap();
+        let auth = decode_secret_val(&data["BUZZ_AUTH_TAG"]);
+        let id = Uuid::new_v4().to_string();
+        let trigger = EventBuilder::new(Kind::Custom(9), "review")
+            .allow_self_tagging()
+            .tag(Tag::parse(["h", &channel]).unwrap())
+            .tag(Tag::public_key(agent))
+            .tag(Tag::parse([SWARM_TAG, &id, "review-1"]).unwrap())
+            .sign_with_keys(&f.agent)
+            .unwrap();
+        let create = Swarm::Create(CreateRequest {
+            swarm_id: id.clone(),
+            relay_url: "wss://relay.example.invalid".into(),
+            channel_id: channel.clone(),
+            parent_thread_root: Some(root.clone()),
+            title: "Review".into(),
+            max_concurrency: 1,
+            notify_mode: NotifyMode::None,
+            worker_inactivity_seconds: None,
+            workers: vec![WorkerSpec {
+                roster_name: "review-1".into(),
+                agent_pubkey: agent,
+                trigger,
+            }],
+        });
+        let send = async |key: &Keys, request: Swarm| {
+            let payload = Delegation {
+                channel_id: channel.clone(),
+                thread_root: root.clone(),
+                request,
+            };
+            let proof =
+                EventBuilder::new(Kind::Custom(KIND), serde_json::to_string(&payload).unwrap())
+                    .sign_with_keys(key)
+                    .unwrap();
+            let envelope = Request::new(Op::Delegate, proof.id.to_hex(), json!(proof));
+            let event = build_request(
+                &f.agent,
+                &f.manager.keys().public_key(),
+                Some(&auth),
+                &envelope,
+                proof.created_at,
+            )
+            .unwrap();
+            match f.manager.admit(&event, Timestamp::now()) {
+                Admission::Start { job, .. } => {
+                    let response = job.work.run(&f.manager).await;
+                    f.manager
+                        .complete(&job.key, response.clone(), Timestamp::now());
+                    response
+                }
+                Admission::Done { response, .. } => response,
+                _ => panic!("unexpected admission"),
+            }
+        };
+        assert_eq!(
+            send(&Keys::generate(), create.clone()).await["code"],
+            "delegation_denied"
+        );
+        let mut wrong = create.clone();
+        if let Swarm::Create(c) = &mut wrong {
+            c.parent_thread_root = Some("a".repeat(64));
+        }
+        assert_eq!(send(&signer, wrong).await["code"], "delegation_denied");
+        let accepted = send(&signer, create).await;
+        assert_eq!(accepted["ok"], true, "{accepted}");
+        crate::swarm::scheduler::run_once(
+            &f.manager,
+            &Arc::new(tokio::sync::Semaphore::new(2)),
+            false,
+        )
+        .await;
+        let status = send(
+            &signer,
+            Swarm::Status {
+                swarm_id: id.clone(),
+            },
+        )
+        .await;
+        let worker = &status["swarm"]["workers"][0];
+        assert_eq!(worker["state"], "running", "{status}");
+        let child = credential(worker["sandbox_name"].as_str().unwrap());
+        assert_eq!(
+            decode_secret_val(&child["BUZZ_CODER_VERIFY"]),
+            signer.public_key().to_hex()
+        );
+        assert_eq!(
+            decode_secret_val(&child["BUZZ_CODER_PARENT"]),
+            agent.to_hex()
+        );
+        assert!(child.get("BUZZ_CODER_SECRET").is_none());
+        assert!(child.get("BUZZ_JOB_EVENT_SCOPE").is_none());
+        f.state.lock().unwrap().sandboxes.get_mut(name).unwrap()["metadata"]["annotations"]
+            [buzz_backend_kubernetes::lifecycle::LIFECYCLE] = json!("ending");
+        let denied = send(
+            &signer,
+            Swarm::Cancel {
+                swarm_id: id,
+                worker: None,
+            },
+        )
+        .await;
+        assert_eq!(denied["code"], "delegation_denied", "{denied}");
     }
 
     #[tokio::test]

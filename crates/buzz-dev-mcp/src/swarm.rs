@@ -1,0 +1,159 @@
+//! Provider-only MCP personality. It deliberately exposes no shell, generic
+//! relay operations or path parameters, and never connects to the tools socket.
+use super::*;
+use buzz_cli::CoderSwarm;
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Task {
+    /// Registered persona name or public key. Repeating a persona is allowed.
+    persona: String,
+    /// Self-contained task and expected result, at most 8192 bytes.
+    brief: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Spawn {
+    title: String,
+    /// One to eight workers, up to 24000 bytes of briefs in total.
+    tasks: Vec<Task>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    swarm_id: String,
+    /// Roster name returned by spawn, e.g. brokkr-2.
+    worker: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Message {
+    swarm_id: String,
+    worker: String,
+    message: String,
+}
+
+#[derive(Clone)]
+struct Swarm {
+    client: Arc<CoderSwarm>,
+    tool_router: ToolRouter<Self>,
+}
+
+fn result(value: Result<serde_json::Value, String>) -> Result<String, ErrorData> {
+    value
+        .map(|v| v.to_string())
+        .map_err(|msg| ErrorData::invalid_request(msg, None))
+}
+
+#[tool_router]
+impl Swarm {
+    #[tool(
+        description = "Look up your owner's remote Buzz personas by name and find your own public key for duplicate workers. The manager checks registration and account availability at launch."
+    )]
+    async fn personas(&self) -> Result<String, ErrorData> {
+        result(self.client.personas().await)
+    }
+
+    #[tool(
+        description = "Delegate independent tasks to registered Buzz personas. Each gets its own routed Sandbox and thread in this channel. Share only channel-safe information. Return the swarm ID and roster."
+    )]
+    async fn spawn(&self, Parameters(p): Parameters<Spawn>) -> Result<String, ErrorData> {
+        result(
+            self.client
+                .spawn(
+                    p.title,
+                    p.tasks.into_iter().map(|t| (t.persona, t.brief)).collect(),
+                )
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Check your swarm. Include a worker roster name to read its recent signed replies, even before it exits."
+    )]
+    async fn status(&self, Parameters(p): Parameters<Target>) -> Result<String, ErrorData> {
+        result(self.client.worker(p.swarm_id, p.worker, None).await)
+    }
+
+    #[tool(
+        description = "Send a follow-up in a running Buzz worker's thread. Read its replies with status."
+    )]
+    async fn message(&self, Parameters(p): Parameters<Message>) -> Result<String, ErrorData> {
+        result(
+            self.client
+                .worker(p.swarm_id, Some(p.worker), Some(p.message))
+                .await,
+        )
+    }
+
+    #[tool(description = "Cancel one worker by roster name or your whole swarm if omitted.")]
+    async fn cancel(&self, Parameters(p): Parameters<Target>) -> Result<String, ErrorData> {
+        result(self.client.cancel(p.swarm_id, p.worker).await)
+    }
+}
+
+#[tool_handler(router=self.tool_router)]
+impl ServerHandler for Swarm {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+            rmcp::model::Implementation::new("buzz-swarm", env!("CARGO_PKG_VERSION")),
+        )
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    /// Answer or blocker for the parent. Up to 8192 bytes.
+    message: String,
+}
+
+#[derive(Clone)]
+struct Worker {
+    client: Arc<buzz_cli::WorkerReply>,
+    tool_router: ToolRouter<Self>,
+}
+
+#[tool_router]
+impl Worker {
+    #[tool(
+        description = "Publish a signed answer, blocker or final result in your assigned worker thread for the parent to read. Return the event ID."
+    )]
+    async fn reply(&self, Parameters(p): Parameters<Reply>) -> Result<String, ErrorData> {
+        result(self.client.reply(p.message).await)
+    }
+}
+
+#[tool_handler(router=self.tool_router)]
+impl ServerHandler for Worker {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+            rmcp::model::Implementation::new("buzz-swarm-reply", env!("CARGO_PKG_VERSION")),
+        )
+    }
+}
+
+pub(super) async fn serve(worker: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if worker {
+        let server = Worker {
+            client: Arc::new(
+                buzz_cli::WorkerReply::from_env().ok_or("missing managed worker context")?,
+            ),
+            tool_router: Worker::tool_router(),
+        };
+        server.serve(stdio()).await?.waiting().await?;
+        return Ok(());
+    }
+    let client = CoderSwarm::from_env().ok_or("missing managed swarm context")?;
+    let server = Swarm {
+        client: Arc::new(client),
+        tool_router: Swarm::tool_router(),
+    };
+    server.serve(stdio()).await?.waiting().await?;
+    Ok(())
+}

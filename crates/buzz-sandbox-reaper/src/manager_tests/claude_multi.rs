@@ -261,6 +261,7 @@ async fn an_out_of_credits_codex_workspace_continues_on_the_owners_claude_accoun
     let root = mention(&owner());
     assert_eq!(f.mention(&root, None).await["ok"], true);
     assert_eq!(f.pins().await[&root.id.to_hex()].account, codex_id());
+    assert_delegation(&f);
     let runner = f.end_session();
     // The stop record `buzz-acp` writes for that error, on the runner Pod
     // the manager labelled with the Codex account.
@@ -296,6 +297,9 @@ async fn an_out_of_credits_codex_workspace_continues_on_the_owners_claude_accoun
     );
     let sandbox = f.sandbox();
     assert_runner(&f, &sandbox);
+    // The synthetic stopped Pod lacks a ServiceAccount. The continuation
+    // cannot prove a full owner start and must not gain delegation.
+    assert!(!f.launch_env(&sandbox).contains_key("BUZZ_CODER_SECRET"));
     assert_eq!(
         f.launch_env(&sandbox)["BUZZ_ACP_AGENT_COMMAND"],
         "claude-agent-acp"

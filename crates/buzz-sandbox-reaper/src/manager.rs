@@ -590,6 +590,12 @@ pub enum Work {
         developer: Developer,
         request: crate::work_accounts::Request,
     },
+    /// An agent-attested request with a second signature from its live Pod.
+    Delegate {
+        developer: Developer,
+        agent: PublicKey,
+        proof: nostr::Event,
+    },
     /// Routing-layer swarm control (`Op::Swarm`). Signed by `owner` directly or
     /// by `owner`'s verified live delegated gateway (`requester`).
     Swarm {
@@ -730,7 +736,7 @@ impl Work {
                         return error;
                     }
                 }
-                if let Some(delivery) = delivery {
+                if let Some(delivery) = &delivery {
                     if let Err(error) = delivery.apply(&mut request, &mut target) {
                         return error;
                     }
@@ -753,6 +759,7 @@ impl Work {
                     drop(enforce_outcome.hold);
                     return error;
                 }
+                crate::swarm::coder::enable(manager, &request, &mut target, delivery.is_some());
                 let mut response = response_value(&provider::run(request, &target).await);
                 drop(enforce_outcome.hold);
                 if response["ok"] == true && enforce_outcome.allow_registration_save {
@@ -824,6 +831,12 @@ impl Work {
                     drop(list_hold);
                     return error;
                 }
+                crate::swarm::coder::enable(
+                    manager,
+                    &launch.request,
+                    &mut target,
+                    launch.owner_started && launch.delivery.is_some(),
+                );
                 let response = response_value(&provider::run(launch.request, &target).await);
                 drop(list_hold);
                 manager.finish_start(&developer, response).await
@@ -920,6 +933,11 @@ impl Work {
                     Err(refused) => refused,
                 }
             }
+            Work::Delegate {
+                developer,
+                agent,
+                proof,
+            } => crate::swarm::coder::handle(manager, &developer, agent, proof).await,
             Work::Swarm {
                 owner,
                 requester,
@@ -1570,18 +1588,11 @@ impl Manager {
         owner: PublicKey,
         agent: PublicKey,
         launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
-        inactivity_seconds: Option<u64>,
+        swarm: &crate::swarm::store::SwarmRecord,
         observer: Option<&dyn provider::BindObserver>,
     ) -> (serde_json::Value, Option<provider::DeployedSandbox>) {
-        self.run_managed_launch(
-            developer,
-            owner,
-            agent,
-            launch,
-            inactivity_seconds,
-            observer,
-        )
-        .await
+        self.run_managed_launch(developer, owner, agent, launch, Some(swarm), observer)
+            .await
     }
 
     async fn run_managed_launch(
@@ -1590,11 +1601,11 @@ impl Manager {
         owner: PublicKey,
         agent: PublicKey,
         launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
-        inactivity_seconds: Option<u64>,
+        swarm: Option<&crate::swarm::store::SwarmRecord>,
         observer: Option<&dyn provider::BindObserver>,
     ) -> (serde_json::Value, Option<provider::DeployedSandbox>) {
         let mut defaults = self.defaults.clone();
-        if let Some(secs) = inactivity_seconds {
+        if let Some(secs) = swarm.and_then(|s| s.worker_inactivity_seconds) {
             defaults.insert("inactivity_seconds".into(), secs.into());
         }
         let mut target = Target::Managed {
@@ -1630,6 +1641,22 @@ impl Manager {
         {
             drop(list_hold);
             return (error, None);
+        }
+        if let Some(swarm) = swarm {
+            if let Some(key) = swarm.coder {
+                if let Err(error) =
+                    crate::swarm::coder::configure_worker(&mut target, key, swarm.requester)
+                {
+                    return (error, None);
+                }
+            }
+        } else {
+            crate::swarm::coder::enable(
+                self,
+                &launch.request,
+                &mut target,
+                launch.owner_started && launch.delivery.is_some(),
+            );
         }
         let (raw_response, deployed) =
             provider::run_observed_detailed(launch.request, &target, observer).await;
@@ -1847,7 +1874,26 @@ impl Manager {
                     }
                 }
                 Some(developer) => {
-                    if op == Op::Admit {
+                    if op == Op::Delegate {
+                        let Ok(proof) =
+                            serde_json::from_value::<nostr::Event>(opened.request.payload.clone())
+                        else {
+                            return refused(ErrorCode::SignerMismatch, "invalid coder proof");
+                        };
+                        if proof.created_at != opened.created_at
+                            || proof.id.to_hex() != opened.request.request_id
+                            || proof.kind.as_u16() != buzz_session_control::KIND
+                            || proof.verify().is_err()
+                            || self.private_worker(opened.signer).is_some()
+                        {
+                            return refused(ErrorCode::SignerMismatch, "invalid coder proof");
+                        }
+                        Work::Delegate {
+                            developer: developer.clone(),
+                            agent: opened.signer,
+                            proof,
+                        }
+                    } else if op == Op::Admit {
                         if self.private_worker(opened.signer).is_some() || !self.config.shared_tasks
                         {
                             return answer(

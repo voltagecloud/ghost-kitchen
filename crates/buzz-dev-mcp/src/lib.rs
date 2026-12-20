@@ -21,6 +21,7 @@ mod rg;
 mod shell;
 mod shim;
 mod str_replace;
+mod swarm;
 mod todo;
 mod tree;
 mod view_image;
@@ -154,6 +155,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "rg" => std::process::exit(rg::run(std::env::args().skip(1).collect())),
         "tree" => std::process::exit(tree::run(std::env::args().skip(1).collect())),
         _ => {}
+    }
+
+    let role = std::env::args().nth(1);
+    if cmd == "buzz-dev-mcp" && matches!(role.as_deref(), Some("--swarm" | "--swarm-reply")) {
+        env_file::load()?;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(swarm::serve(role.as_deref() == Some("--swarm-reply")));
     }
 
     // Tool-container personalities (Unix only): the bridge server, the exec

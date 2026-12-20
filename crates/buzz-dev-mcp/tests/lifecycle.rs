@@ -309,3 +309,142 @@ async fn malformed_env_file_stops_startup_without_quoting_it() {
     assert!(stderr.contains("BUZZ_ACP_MCP_ENV_FILE"), "{stderr}");
     assert!(!stderr.contains("synthetic-secret-content"), "{stderr}");
 }
+
+#[tokio::test]
+async fn swarm_provider_uses_sealed_credentials_and_has_no_generic_tools() {
+    use nostr::Keys;
+    let agent = Keys::generate();
+    let owner = Keys::generate();
+    let auth = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sealed.json");
+    let input = json!([
+        {"name":"BUZZ_CODER_CHANNEL","value":"11111111-2222-4333-8444-555555555555"},
+        {"name":"BUZZ_CODER_THREAD","value":"a".repeat(64)},
+        {"name":"BUZZ_CODER_SECRET","value":Keys::generate().secret_key().to_secret_hex()},
+        {"name":"BUZZ_CODER_MANAGER","value":Keys::generate().public_key().to_hex()},
+        {"name":"BUZZ_PRIVATE_KEY","value":agent.secret_key().to_secret_hex()},
+        {"name":"BUZZ_AUTH_TAG","value":auth}
+    ]);
+    std::fs::write(&file, input.to_string()).unwrap();
+    let mut server = Server::start_with(None, |cmd| {
+        cmd.arg("--swarm")
+            .env_clear()
+            .env("BUZZ_ACP_MCP_ENV_FILE", &file)
+            .env("BUZZ_RELAY_URL", "ws://127.0.0.1:1")
+            .env("BUZZ_TOOLS_SOCKET", "/absent");
+    });
+    let reply = server
+        .request(
+            1,
+            "initialize",
+            json!({"protocolVersion":"2025-11-25","capabilities":{},
+        "clientInfo":{"name":"coder","version":"1"}}),
+        )
+        .await;
+    assert_eq!(reply["result"]["serverInfo"]["name"], "buzz-swarm");
+    server
+        .input
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    let reply = server.request(2, "tools/list", json!({})).await;
+    let mut names: Vec<_> = reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["cancel", "message", "personas", "spawn", "status"]);
+    let rejected = server
+        .request(
+            3,
+            "tools/call",
+            json!({"name":"spawn","arguments":{"channel_id":"override","tasks":[],"title":"test"}}),
+        )
+        .await;
+    assert!(rejected.get("error").is_some() || rejected["result"]["isError"] == true);
+    server.child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn swarm_worker_can_only_reply_in_its_assigned_thread() {
+    use axum::{routing::post, Json, Router};
+    use nostr::{Event, Keys};
+    let agent = Keys::generate();
+    let owner = Keys::generate();
+    let auth = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap();
+    let channel = "11111111-2222-4333-8444-555555555555";
+    let root = "b".repeat(64);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("worker.json");
+    let input = json!([
+        {"name":"BUZZ_CODER_CHANNEL","value":channel},
+        {"name":"BUZZ_CODER_THREAD","value":root},
+        {"name":"BUZZ_CODER_VERIFY","value":Keys::generate().public_key().to_hex()},
+        {"name":"BUZZ_PRIVATE_KEY","value":agent.secret_key().to_secret_hex()},
+        {"name":"BUZZ_AUTH_TAG","value":auth}
+    ]);
+    std::fs::write(&file, input.to_string()).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = format!("ws://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/events",
+        post(move |Json(event): Json<Event>| {
+            let tx = tx.clone();
+            async move {
+                tx.send(event).await.unwrap();
+                Json(json!({"accepted":true}))
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut server = Server::start_with(None, |cmd| {
+        cmd.arg("--swarm-reply")
+            .env_clear()
+            .env("BUZZ_ACP_MCP_ENV_FILE", &file)
+            .env("BUZZ_RELAY_URL", relay)
+            .env("BUZZ_TOOLS_SOCKET", "/absent");
+    });
+    let initialized = server.request(1, "initialize",json!({
+        "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"worker","version":"1"}
+    })).await;
+    assert_eq!(
+        initialized["result"]["serverInfo"]["name"],
+        "buzz-swarm-reply"
+    );
+    server
+        .input
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    let tools = server.request(2, "tools/list", json!({})).await;
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(tools["result"]["tools"][0]["name"], "reply");
+    let rejected = server.request(3, "tools/call",json!({"name":"reply","arguments":{"thread_root":"a".repeat(64),"message":"elsewhere"}})).await;
+    assert!(rejected.get("error").is_some() || rejected["result"]["isError"] == true);
+    let sent = server
+        .request(
+            4,
+            "tools/call",
+            json!({"name":"reply","arguments":{"message":"tests passed"}}),
+        )
+        .await;
+    let event = rx.try_recv().expect("signed result posted before receipt");
+    event.verify().unwrap();
+    assert_eq!(event.pubkey, agent.public_key());
+    assert_eq!(event.content, "tests passed");
+    assert!(event.tags.iter().any(|t| t.as_slice() == ["h", channel]));
+    assert_eq!(
+        buzz_core::nip10::parse_thread_markers(&event.tags).resolve(),
+        Some((root.clone(), root))
+    );
+    assert!(sent["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(&event.id.to_hex()));
+    server.child.kill().await.unwrap();
+    task.abort();
+}

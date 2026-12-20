@@ -6,6 +6,7 @@
 //! or quota contention, and posts an idempotent fan-in summary back to the
 //! parent thread when workers finish.
 
+pub(crate) mod coder;
 pub(crate) mod handler;
 pub(crate) mod scheduler;
 pub(crate) mod store;

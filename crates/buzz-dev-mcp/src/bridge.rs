@@ -473,6 +473,10 @@ async fn open(
     tokio::net::unix::OwnedWriteHalf,
 )> {
     restrict_job_env(&mut header.env, mount, false)?;
+    if std::env::var_os("BUZZ_CODER_VERIFY").is_some() {
+        header.env.remove("BUZZ_PRIVATE_KEY");
+        header.env.remove("BUZZ_AUTH_TAG");
+    }
     let stream = connect_with_retry(socket).await?;
     let (r, mut w) = stream.into_split();
     let mut line = serde_json::to_vec(&header).map_err(io::Error::other)?;

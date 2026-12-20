@@ -111,6 +111,9 @@ pub(crate) struct SwarmRecord {
     pub swarm_id: String,
     pub owner: PublicKey,
     pub requester: PublicKey,
+    /// The parent Pod's public delegation key, absent for owner/gateway swarms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coder: Option<PublicKey>,
     pub relay_url: String,
     pub channel_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

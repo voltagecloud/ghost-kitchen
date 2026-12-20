@@ -533,6 +533,135 @@ impl Request {
     }
 }
 
+/// Content of the Pod's signed proof inside an agent-attested Delegate request.
+/// One persona can run in many Pods, each with separate delegation authority.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delegation {
+    /// The parent's bound channel.
+    pub channel_id: String,
+    /// The parent's bound thread.
+    pub thread_root: String,
+    /// A scoped coordinator operation.
+    pub request: Request,
+}
+
+/// A direct channel reply, using the same NIP-10 markers as the SDK and relay.
+pub fn thread_reply(
+    channel: &str,
+    root: &str,
+    text: &str,
+) -> Result<nostr::EventBuilder, ValidationError> {
+    let id = nostr::EventId::from_hex(root).map_err(|_| ValidationError::InvalidParentThread)?;
+    let thread = buzz_sdk::ThreadRef {
+        root_event_id: id,
+        parent_event_id: id,
+    };
+    buzz_sdk::build_message(
+        channel
+            .parse()
+            .map_err(|_| ValidationError::InvalidChannelId)?,
+        text,
+        Some(&thread),
+        &[],
+        false,
+        &[],
+        &[],
+    )
+    .map_err(|_| ValidationError::InvalidTrigger("invalid worker reply"))
+}
+
+/// The roster view and final summary must agree on what the worker said.
+/// With duplicate personas a parent's follow-up also bears the worker key.
+pub fn is_worker_reply(event: &Event, agent: PublicKey, channel: &str, root: &str) -> bool {
+    event.pubkey == agent
+        && matches!(event.kind.as_u16(), 9 | 40002)
+        && !buzz_sdk::progress::is_marked(event)
+        && !event.tags.iter().any(|t| t.as_slice()[0] == "buzz-coder")
+        && event
+            .tags
+            .iter()
+            .filter(|tag| tag.as_slice()[0] == "h")
+            .map(|t| t.as_slice())
+            .eq([["h", channel].as_slice()])
+        && buzz_core::nip10::parse_thread_markers(&event.tags)
+            .resolve()
+            .is_some_and(|(thread, _)| thread == root)
+        && event.verify().is_ok()
+}
+
+/// Signed follow-up restricted to a single worker's thread. The outer event
+/// bears the persona's identity. The inner proof identifies the parent Pod.
+pub fn worker_message(
+    key: &nostr::Keys,
+    channel: &str,
+    root: &str,
+    agent: PublicKey,
+    text: &str,
+) -> Result<nostr::EventBuilder, ValidationError> {
+    use nostr::Tag;
+    let bad = |_| ValidationError::InvalidTrigger("invalid message tag");
+    let builder = thread_reply(channel, root, text)?.tag(Tag::public_key(agent));
+    let proof = builder
+        .clone()
+        .sign_with_keys(key)
+        .map_err(|_| ValidationError::InvalidTrigger("could not sign worker message"))?;
+    let encoded = serde_json::to_string(&proof)
+        .map_err(|_| ValidationError::InvalidTrigger("invalid message"))?;
+    Ok(builder
+        .custom_created_at(proof.created_at)
+        .tag(Tag::parse(["buzz-coder", &encoded]).map_err(bad)?))
+}
+
+/// Verify a parent Pod's signature over the exact message and routing tags.
+/// The outer signature and the parent persona are checked by the caller.
+pub fn verified_message(
+    event: &Event,
+    key: PublicKey,
+    channel: &str,
+    root: &str,
+    agent: PublicKey,
+) -> bool {
+    let mut tags = event
+        .tags
+        .iter()
+        .map(|t| t.as_slice())
+        .filter(|t| t.first().is_none_or(|s| s != "auth"));
+    let Some([marker, raw]) = tags.nth(3) else {
+        return false;
+    };
+    if marker != "buzz-coder" || tags.next().is_some() || raw.len() > 65535 {
+        return false;
+    }
+    let Ok(proof) = serde_json::from_str::<Event>(raw) else {
+        return false;
+    };
+    let agent_hex = agent.to_hex();
+    let expected = [
+        vec!["h", channel],
+        vec!["e", root, "", "reply"],
+        vec!["p", agent_hex.as_str()],
+    ];
+    proof.pubkey == key
+        && proof.created_at == event.created_at
+        && proof.kind.as_u16() == 9
+        && proof.kind == event.kind
+        && proof.content == event.content
+        && proof.tags.len() == 3
+        && proof
+            .tags
+            .iter()
+            .zip(&expected)
+            .all(|(t, v)| t.as_slice() == v.as_slice())
+        && event
+            .tags
+            .iter()
+            .filter(|t| t.as_slice()[0] != "auth")
+            .take(3)
+            .eq(proof.tags.iter())
+        && proof.verify().is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

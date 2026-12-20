@@ -1680,6 +1680,22 @@ fn a_pod_the_quota_refused_names_the_full_limit() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn swarm_worker_recovery_preserves_its_role_without_new_launch_metadata() {
+    let ended = Ended::new().await;
+    let id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut state = ended.state.lock().unwrap();
+        let annotations =
+            &mut state.sandboxes.get_mut(&ended.name).unwrap()["metadata"]["annotations"];
+        annotations[SWARM_ID] = json!(id);
+        annotations[SWARM_WORKER] = json!("review-1");
+    }
+    ended.deploy(Some(RecoveryMode::Checkpoint)).await.unwrap();
+    assert_eq!(secret_env(&ended.state, SWARM_ID_ENV), [id]);
+    assert_eq!(secret_env(&ended.state, SWARM_WORKER_ENV), ["review-1"]);
+}
+
 #[test]
 fn swarm_metadata_preserves_fingerprint_and_propagates_to_bound_secret() {
     let identity = fake_identity();
@@ -1725,6 +1741,8 @@ fn swarm_metadata_preserves_fingerprint_and_propagates_to_bound_secret() {
 
     let mut env = fixture_env();
     apply_session_env(&swarm_a, &mut env).unwrap();
+    env.insert("BUZZ_CODER_PARENT".into(), "parent".into());
+    env.insert("BUZZ_CODER_VERIFY".into(), "verifier".into());
     let fps = Fingerprints::new(&cfg, &env);
     let new = NewSession {
         generation: "gen-swarm-1",
@@ -1750,8 +1768,12 @@ fn swarm_metadata_preserves_fingerprint_and_propagates_to_bound_secret() {
     apply_session_env(&plain_a, &mut plain_env).unwrap();
     let plain_fps = Fingerprints::new(&cfg, &plain_env);
     verify_live(&sandbox, &plain_fps).unwrap();
+    plain_env.insert("BUZZ_CODER_MANAGER".into(), "manager".into());
+    plain_env.insert("BUZZ_CODER_SECRET".into(), "fresh".into());
+    verify_live(&sandbox, &Fingerprints::new(&cfg, &plain_env)).unwrap();
 
-    // Bound Secret receives BUZZ_SWARM_* post-fingerprint from Sandbox annotations.
+    // A retry cannot replace the worker role with a parent grant.
+    env.insert("BUZZ_CODER_SECRET".into(), "fresh".into());
     let secret = bound_secret(
         &identity,
         &cfg,
@@ -1762,6 +1784,8 @@ fn swarm_metadata_preserves_fingerprint_and_propagates_to_bound_secret() {
         env,
     );
     let data = secret.string_data.unwrap();
+    assert_eq!(data["BUZZ_CODER_VERIFY"], "verifier");
+    assert!(!data.contains_key("BUZZ_CODER_SECRET"));
     assert_eq!(
         data.get(SWARM_ID_ENV).map(String::as_str),
         Some(swarm_id.as_str())

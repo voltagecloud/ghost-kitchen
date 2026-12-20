@@ -1,4 +1,5 @@
 pub mod agent_management;
+pub use commands::swarm::coder::{CoderSwarm, WorkerReply};
 mod bridge_admission;
 mod client;
 mod commands;

@@ -353,7 +353,11 @@ pub(super) async fn snapshot_swarm_resources(
     Ok((sandboxes, pods))
 }
 
-fn deterministic_sandbox_name(channel_id: &str, thread_root: &str, agent: PublicKey) -> String {
+pub(super) fn deterministic_sandbox_name(
+    channel_id: &str,
+    thread_root: &str,
+    agent: PublicKey,
+) -> String {
     SandboxOptions::Thread {
         channel_id: channel_id.to_owned(),
         thread_root: thread_root.to_owned(),
@@ -1112,7 +1116,7 @@ async fn launch_worker(
                     swarm.owner,
                     worker.agent_pubkey,
                     launch,
-                    swarm.worker_inactivity_seconds,
+                    swarm,
                     Some(&observer),
                 )
                 .await
@@ -1392,11 +1396,19 @@ async fn fetch_latest_worker_reply(
         "authors": [worker.agent_pubkey.to_hex()],
         "#h": [swarm.channel_id],
         "#e": [worker.thread_root],
-        "limit": 4
+        "limit": 32
     });
     let events = crate::shared_tasks::query(&identity, filter).await.ok()?;
     let latest = events
         .into_iter()
+        .filter(|event| {
+            buzz_session_control::swarm::is_worker_reply(
+                event,
+                worker.agent_pubkey,
+                &swarm.channel_id,
+                &worker.thread_root,
+            )
+        })
         .max_by_key(|ev| (ev.created_at.as_secs(), ev.id))?;
     let excerpt: String = latest
         .content
