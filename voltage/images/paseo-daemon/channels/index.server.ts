@@ -24,6 +24,7 @@ import { createThreadControl } from "./server/thread-control.mjs";
 import { lificAccess, lificDraft, lificFixture, lificIntake } from "./shared/contracts";
 import { createLificIntake, intakeConfig } from "./server/lific-intake.mjs";
 import { createDelegatedWatch } from "./server/delegated-watch.mjs";
+import { createSwarmWatch } from "./server/swarm-watch.mjs";
 
 const log = (message = "") => console.error(`buzz-channels: ${message}`);
 
@@ -89,6 +90,8 @@ export default function contribute(server: PluginServerContext) {
   const interval = Number(process.env.BUZZ_PASEO_WATCH_INTERVAL_MS);
   const delegated = createDelegatedWatch({ owner, notifications: server.notifications, log,
     ...(Number.isFinite(interval) && interval >= 1000 ? { intervalMs: interval } : {}) });
+  const swarms = createSwarmWatch({ owner, notifications: server.notifications, log,
+    ...(Number.isFinite(interval) && interval >= 1000 ? { intervalMs: interval } : {}) });
   const threads = createThreads({ owner, startupReceiptLookup: delegated.startupReceiptLookup });
   // Paseo 0.19 hands its API to handlers, not to the plugin's start: the
   // first app subscription or thread open starts the watcher.
@@ -97,7 +100,9 @@ export default function contribute(server: PluginServerContext) {
     stateFile: path.join(process.env.PASEO_HOME ?? path.join(process.env.HOME ?? "", ".paseo"), "buzz-thread-watch.json"),
   });
   const stopDelegated = delegated.register(server);
+  const stopSwarms = swarms.register(server);
   delegated.start();
+  swarms.start();
   const feed = createActivity({ owner, log });
   const inbox = createInbox({ owner, log, notifications: server.notifications });
   server.handle(inboxItems, (_input, context) => {
@@ -151,11 +156,12 @@ export default function contribute(server: PluginServerContext) {
     stopHandoffs();
     stopWorkerChat();
     stopDelegated();
+    stopSwarms();
     // The watcher stops first, so the helpers threads.close() stops count as no failed import.
     const watching = watch.close();
     threads.close();
     speakers.close();
     controls.close();
-    await Promise.all([watching, feed.close(), inbox.close(), actions.close(), delegated.close()]);
+    await Promise.all([watching, feed.close(), inbox.close(), actions.close(), delegated.close(), swarms.close()]);
   };
 }

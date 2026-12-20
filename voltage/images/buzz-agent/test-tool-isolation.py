@@ -248,6 +248,40 @@ class CodexSettings(unittest.TestCase):
         self.assertTrue(hasattr(profile, 'is_provider_private_mount'))
         self.assertFalse(profile.is_provider_private_mount(Path('/home/agent')))
 
+    def test_isolated_gemini_uses_provider_home(self):
+        import base64
+        from unittest.mock import patch
+        profile = load('agent_profile', 'profile.py')
+        buzz_gemini = load('buzz_gemini', 'buzz_gemini.py')
+        self.assertEqual(buzz_gemini.runtime_env({})['HOME'], '/home/agent')
+        self.assertEqual(
+            buzz_gemini.runtime_env({'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'})['HOME'],
+            '/home/agent-provider',
+        )
+        encoded = base64.b64encode(json.dumps({
+            'token': {'access_token': 'synthetic'},
+            'id_token_email': 'dev@voltage.cloud',
+            'auth_method': 'consumer',
+        }).encode()).decode()
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = Path(tmp)
+            seen = {}
+
+            def fake_run(cmd, *, env, **kwargs):
+                seen['cmd'] = cmd
+                seen['env'] = env
+                return subprocess.CompletedProcess(cmd, 0, 'Signed in as dev@voltage.cloud (Google OAuth).\n', '')
+
+            with patch.dict(os.environ, {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}), \
+                 patch.object(profile.buzz_env, 'PROVIDER_HOME', provider), \
+                 patch.dict(sys.modules, {'buzz_gemini': buzz_gemini}), \
+                 patch.object(profile.subprocess, 'run', side_effect=fake_run):
+                profile.configure_gemini(encoded)
+            token_file = provider / '.gemini/antigravity-cli/antigravity-oauth-token'
+            self.assertTrue(token_file.is_file())
+            self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(seen['env']['HOME'], str(provider))
+
 
 class JobEnvironment(unittest.TestCase):
     socket = {'BUZZ_JOB_EVENT_SOCKET': '/fixture/events.sock'}

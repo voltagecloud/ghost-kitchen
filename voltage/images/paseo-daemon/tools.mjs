@@ -2,7 +2,9 @@
 // The model gets structured Buzz operations, never the gateway or Git token.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { appendFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { approvedIntake, createLificIntake, hostedConfig, hostedReader, intakeConfig } from "./channels/server/lific-intake.mjs";
 import { buildMemoryInvocation, isMemoryOperation, MEMORY_NEEDS_TEXT, MEMORY_READ_OPS, MEMORY_WRITE_OPS } from "./memory-tools.mjs";
@@ -505,6 +507,25 @@ if (lificConfig?.hosted) {
   }
 }
 const server = new Server({ name: "buzz-personal-assistant", version: "1.0.0" }, { capabilities: { tools: {} } });
+const watchUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+async function recordSwarmWatch(outputText) {
+  const parent = (process.env.PASEO_AGENT_ID ?? "").trim();
+  if (!watchUuid.test(parent)) return;
+  let parsed;
+  try { parsed = JSON.parse(String(outputText ?? "").trim()); } catch { return; }
+  const detail = parsed && typeof parsed === "object" && parsed.swarm && typeof parsed.swarm === "object" ? parsed.swarm : parsed;
+  if (!detail || typeof detail !== "object" || !watchUuid.test(detail.swarm_id ?? "")) return;
+  const paseoHome = process.env.PASEO_HOME || (process.env.HOME ? path.join(process.env.HOME, ".paseo") : "");
+  if (!paseoHome) return;
+  const line = `${JSON.stringify({
+    swarm_id: detail.swarm_id.toLowerCase(),
+    parent: parent.toLowerCase(),
+    title: typeof detail.title === "string" ? detail.title.slice(0, 160) : "Swarm",
+    worker_count: Array.isArray(detail.workers) ? detail.workers.length : 0,
+    at: Math.floor(Date.now() / 1000),
+  })}\n`;
+  await appendFile(path.join(paseoHome, "buzz-swarm-watch-queue.jsonl"), line, { mode: 0o600 }).catch(() => {});
+}
 server.setRequestHandler("tools/list", async () => ({ tools }));
 server.setRequestHandler("tools/call", async (request, ctx) => {
   const signal = ctx?.mcpReq?.signal ?? ctx?.signal;
@@ -538,6 +559,9 @@ server.setRequestHandler("tools/call", async (request, ctx) => {
     }
     if (children.size >= 4) throw new Error("too many concurrent tool operations; retry after a current operation finishes");
     const text = await execute(invocation(request.params.name, request.params.arguments), signal);
+    if (request.params.name === "buzz_write" && ["swarm_create", "swarm_add"].includes(request.params.arguments?.operation)) {
+      await recordSwarmWatch(text);
+    }
     return { content: [{ type: "text", text: text || "Operation completed." }] };
   } catch (error) {
     return { isError: true, content: [{ type: "text", text: redact(String(error.message)).slice(0, 4096) }] };

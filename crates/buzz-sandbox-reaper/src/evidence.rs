@@ -136,7 +136,13 @@ impl S3Store {
             .timeout_config(timeouts)
             .load()
             .await;
-        Self::from_client(aws_sdk_s3::Client::new(&shared), bucket)
+        let mut s3_cfg = aws_sdk_s3::config::Builder::from(&shared);
+        if std::env::var_os("AWS_ENDPOINT_URL").is_some()
+            || std::env::var_os("AWS_ENDPOINT_URL_S3").is_some()
+        {
+            s3_cfg = s3_cfg.force_path_style(true);
+        }
+        Self::from_client(aws_sdk_s3::Client::from_conf(s3_cfg.build()), bucket)
     }
 
     fn from_client(client: aws_sdk_s3::Client, bucket: &str) -> Self {

@@ -205,16 +205,19 @@ def configure_gemini(value):
     from buzz_gemini import AGY, GOOGLE_ENV
 
     step('checking the Gemini account')
-    write_file(ANTIGRAVITY_TOKEN, antigravity_sign_in(value))
+    home = buzz_env.provider_home()
+    token_path = home / '.gemini/antigravity-cli/antigravity-oauth-token'
+    write_file(token_path, antigravity_sign_in(value))
+    gemini_env = GOOGLE_ENV | {'HOME': str(home)}
     try:
-        result = subprocess.run([AGY, 'login', '--status'], env=GOOGLE_ENV, capture_output=True,
+        result = subprocess.run([AGY, 'login', '--status'], env=gemini_env, capture_output=True,
                                 text=True, timeout=60, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         result = None
     signed_in = (result is not None and result.returncode == 0
                  and AGY_SIGNED_IN.fullmatch(result.stdout.strip()[:256]))
     if not (signed_in and signed_in[2] in GEMINI_DOMAINS):
-        ANTIGRAVITY_TOKEN.unlink(missing_ok=True)
+        token_path.unlink(missing_ok=True)
         raise Refused('Gemini sign-in is not an approved Workspace account; enroll again with a work account')
 
 

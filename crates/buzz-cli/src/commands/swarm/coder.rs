@@ -110,7 +110,12 @@ impl CoderSwarm {
             request,
         };
         let content = serde_json::to_string(&body).map_err(|_| invalid())?;
+        // Include a unique per-call nonce tag so rapid back-to-back calls
+        // (such as polling multiple workers' status within the same second)
+        // produce distinct event IDs and never collide on request_id.
+        let nonce = uuid::Uuid::new_v4().to_string();
         let proof = EventBuilder::new(Kind::Custom(KIND), content)
+            .tag(Tag::parse(["nonce", &nonce]).map_err(|_| invalid())?)
             .sign_with_keys(&self.signer)
             .map_err(|_| invalid())?;
         let now = proof.created_at;
@@ -331,6 +336,7 @@ mod tests {
         owner: PublicKey,
         channel: String,
         events: Arc<Mutex<Vec<Event>>>,
+        request_ids: Arc<Mutex<std::collections::BTreeSet<String>>>,
     }
 
     async fn control(State(relay): State<Relay>, ws: WebSocketUpgrade) -> axum::response::Response {
@@ -359,6 +365,14 @@ mod tests {
                         proof.verify().unwrap();
                         assert_eq!(proof.pubkey, relay.parent);
                         assert_eq!(proof.id.to_hex(), opened.request.request_id);
+                        assert!(
+                            relay
+                                .request_ids
+                                .lock()
+                                .unwrap()
+                                .insert(opened.request.request_id.clone()),
+                            "duplicate Op::Delegate request_id within the same second"
+                        );
                         let scope: Delegation = serde_json::from_str(&proof.content).unwrap();
                         assert_eq!(scope.channel_id, relay.channel);
                         assert_eq!(scope.thread_root, "a".repeat(64));
@@ -409,6 +423,7 @@ mod tests {
             persona: keys.public_key(),
             channel: uuid::Uuid::new_v4().to_string(),
             events: Arc::default(),
+            request_ids: Arc::default(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = CoderSwarm {
