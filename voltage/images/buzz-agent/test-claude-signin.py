@@ -545,6 +545,18 @@ def test_a_code_is_written_once():
     os.close(write)
 
 
+def test_enter_is_a_separate_write_after_a_pause():
+    calls = []
+    signin.submit_code(7, 'A' * 90 + '#' + 'B' * 43,
+                       write=lambda fd, data: calls.append(('write', fd, data)),
+                       pause=lambda seconds: calls.append(('pause', seconds)))
+    require(calls == [('write', 7, ('A' * 90 + '#' + 'B' * 43).encode('ascii')),
+                      ('pause', signin.PASTE_SETTLE_SECONDS),
+                      ('write', 7, b'\r')],
+            'Enter was not sent on its own after the code: ' + repr(calls))
+    require(signin.PASTE_SETTLE_SECONDS > 0, 'there is no pause before Enter')
+
+
 def test_an_abandoned_browser_signin_writes_no_result():
     _, config, claude = fixture('claude.ai')
     (config.parent / 'staging' / 'hang').write_text('')
