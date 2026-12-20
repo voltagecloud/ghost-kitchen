@@ -3,8 +3,8 @@ import { View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsInput, SettingsRow, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import {
-  defaultModelPolicy, hostedProviders, hostedSetModelPolicy, modelEfforts, modelPolicy,
-  type HostedAccounts, type HostedProvider, type LevelSpec, type ModelEffort, type ModelPolicy, type ProviderTarget,
+  defaultModelPolicy, hostedProviderModels, hostedProviders, hostedSetModelPolicy, modelEfforts, modelPolicy,
+  type HostedAccounts, type HostedProvider, type LevelSpec, type ModelPolicy, type ProviderModel, type ProviderModels, type ProviderTarget,
 } from "../shared/hosted-accounts";
 import { Announce, message, type Notice } from "./hosted-accounts";
 
@@ -27,6 +27,32 @@ function cloneLevelSpec(spec?: LevelSpec): LevelSpec {
   if (spec?.codex !== undefined) copy.codex = cloneTarget(spec.codex);
   if (spec?.gemini !== undefined) copy.gemini = cloneTarget(spec.gemini);
   return copy;
+}
+
+type Option = { value: string; label: string };
+
+/**
+ * Model choices from the provider's listing: "Provider default", each listed
+ * model with its description, and a saved model the provider no longer
+ * offers, so it stays visible and can be changed.
+ */
+export function modelOptions(models: readonly ProviderModel[], saved: string | undefined, providerName: string): Option[] {
+  const options: Option[] = [{ value: "", label: "Provider default" }];
+  if (saved && !models.some(m => m.id === saved)) options.push({ value: saved, label: `${saved} (not offered by this ${providerName})` });
+  for (const m of models) options.push({ value: m.id, label: m.description ? `${m.id} · ${m.description}` : m.id });
+  return options;
+}
+
+/**
+ * Effort choices: the selected model's reported efforts when known, else the
+ * fixed set. A saved effort outside that set stays visible and selectable.
+ */
+export function effortOptions(model: ProviderModel | undefined, saved: string | undefined): Option[] {
+  const efforts: readonly string[] = model?.efforts?.length ? model.efforts : modelEfforts;
+  const options: Option[] = [{ value: "", label: "Provider default" }];
+  if (saved && !efforts.includes(saved)) options.push({ value: saved, label: `${saved} (not offered by this model)` });
+  for (const e of efforts) options.push({ value: e, label: e === model?.default_effort ? `${e} (model default)` : e });
+  return options;
 }
 
 /**
@@ -57,9 +83,18 @@ export function ModelPolicyEditor({ accounts, targetRevision, locked, perform, a
   perform: Perform; active: { current: boolean }; onUpdated: (store: HostedAccounts) => void;
 }) {
   const savePolicy = useRpc(hostedSetModelPolicy);
+  const listModels = useRpc(hostedProviderModels);
+  // Null until the listing arrives or when it fails: every model is then free text.
+  const [catalog, setCatalog] = useState<ProviderModels | null>(null);
   const [draft, setDraft] = useState<ModelPolicy>(() => clonePolicy(accounts.model_policy));
   const [generation, setGeneration] = useState(0);
   const [notice, setNotice] = useState<Notice>(null);
+
+  useEffect(() => {
+    let current = true;
+    listModels({ targetRevision }).then(models => { if (current) setCatalog(models); }, () => {});
+    return () => { current = false; };
+  }, [targetRevision]);
 
   useEffect(() => {
     setDraft(clonePolicy(accounts.model_policy));
@@ -103,22 +138,29 @@ export function ModelPolicyEditor({ accounts, targetRevision, locked, perform, a
       <SettingsRow label={`${levelLabel} level`} />
       {hostedProviders.map(([provider, providerName]) => {
         const target = draft.levels[level]?.[provider];
+        const listed = catalog?.[provider]?.length ? catalog[provider] : null;
         return <View key={`${level}-${provider}`}>
-          <SettingsInput
-            key={`model-${level}-${provider}-${generation}`}
-            label={`${levelLabel} · ${providerName} model`}
-            initialValue={target?.model ?? ""}
-            disabled={locked}
-            onChangeText={(value: string) => updateTarget(level, provider, { model: value.trim() || undefined })}
-          />
-          <SettingsSelect<ModelEffort | "">
+          {listed
+            ? <SettingsSelect<string>
+              label={`${levelLabel} · ${providerName} model`}
+              value={target?.model ?? ""}
+              disabled={locked}
+              options={modelOptions(listed, target?.model, providerName)}
+              onValueChange={value => updateTarget(level, provider, { model: value || undefined })}
+            />
+            : <SettingsInput
+              key={`model-${level}-${provider}-${generation}`}
+              label={`${levelLabel} · ${providerName} model`}
+              hint={catalog ? `This host cannot list ${providerName} models. Enter a model ID.` : undefined}
+              initialValue={target?.model ?? ""}
+              disabled={locked}
+              onChangeText={(value: string) => updateTarget(level, provider, { model: value.trim() || undefined })}
+            />}
+          <SettingsSelect<string>
             label={`${levelLabel} · ${providerName} effort`}
-            value={(target?.effort as ModelEffort | undefined) ?? ""}
+            value={target?.effort ?? ""}
             disabled={locked}
-            options={[
-              { value: "", label: "Provider default" },
-              ...modelEfforts.map(e => ({ value: e, label: e })),
-            ]}
+            options={effortOptions(listed?.find(m => m.id === target?.model), target?.effort)}
             onValueChange={value => updateTarget(level, provider, { effort: value || undefined })}
           />
         </View>;
