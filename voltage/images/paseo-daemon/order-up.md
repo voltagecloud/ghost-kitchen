@@ -7,6 +7,26 @@ OrderUp can run as an opt-in **sibling container** inside a developer's `paseo-d
 - **`paseo-daemon` container (PA + Paseo server):** keeps `automountServiceAccountToken: false` and has **no** Kubernetes token. It connects to `order-up-server` over pod-local loopback (`http://127.0.0.1:8741`) via the bundled OrderUp Paseo plugin (`/opt/paseo-buzz/order-up`) and scoped MCP tools (`order_up_read` / `order_up_write` in `tools.mjs`).
 - **`order-up` sibling container:** mounts a projected ServiceAccount token scoped **strictly** to the developer's own `buzz-agent-staging-<developer>` namespace (no Secrets, no exec/attach/port-forward, no cluster-admin). It uses a **read-only GitHub App** (`GITHUB_READ_TOKEN_FILE`) for Git and API reads. Remote Ghost Kitchen Sandboxes perform signed commits, branch pushes, draft PR creation, and controller-authorized open-PR revisions (`BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION`).
 
+## Finish an existing pull request from chat
+
+Find the original run that produced the draft in the Order Up board. Use
+`order_up_read` with `run_pr` and its run UUID to confirm the PR URL, stage and
+full commit SHA. A later task asking a worker to merge the PR has a different
+run UUID and cannot supply that evidence.
+
+Pass the original run UUID and full SHA as the two positional arguments to
+`order_up_write`. The controller checks the target and its policy again.
+
+| Operation | Controller behavior |
+| --- | --- |
+| `resume_pr` | Repeats verification and independent review once on a retained draft after a malformed review response. Keeps the same coding attempt. |
+| `publish_pr` | Queues publication for a verified run or promotes a reviewed draft. The target's review comment policy still applies. |
+| `merge_pr` | Submits the reviewed commit to the Land Queue. Report the result after checking the queue and PR. |
+
+These actions require a controller with the corresponding PR operations.
+An older controller rejects the request. Report the blocker in chat and
+keep the original run. Coding workers have no merge credentials.
+
 ## Direct Ghost Kitchen job control and telemetry
 
 OrderUp can launch and stop isolated Ghost Kitchen Sandboxes directly through

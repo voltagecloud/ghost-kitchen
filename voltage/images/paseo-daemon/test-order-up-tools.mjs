@@ -34,6 +34,11 @@ const mockServer = http.createServer((req, res) => {
       submissionIdHeader: req.headers["x-order-up-submission-id"],
       body,
     });
+    if (req.method === "GET" && req.url === "/api/v1/runs/22222222-2222-4222-8222-222222222222") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ run: { id: req.url.split("/").at(-1), head: "b".repeat(40), instructions: "private" } }));
+      return;
+    }
     if (req.url === "/api/v1/summary") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, leaked_token_must_be_redacted: apiToken }));
@@ -253,6 +258,23 @@ try {
     assert.ok(requests.at(-1).submissionIdHeader?.length >= 8);
 
     const runId = "22222222-2222-4222-8222-222222222222";
+    const head = "b".repeat(40);
+    const result = await call("order_up_read", "run_pr", [runId]);
+    assert.deepEqual(JSON.parse(result.content[0].text), { id: runId, head });
+    for (const action of ["publish_pr", "merge_pr", "resume_pr"]) {
+      assert.ok(!(await call("order_up_write", action, [runId, head])).isError);
+      const req = requests.at(-1);
+      assert.equal(req.url, "/api/v1/rpc");
+      assert.equal(req.method, "POST");
+      assert.equal(req.tokenHeader, apiToken);
+      assert.deepEqual(req.body, { action, run_id: runId, head });
+      const count = requests.length;
+      for (const args of [[], [runId], ["124", head], [runId, "abcd"], [runId, head, "force"]]) {
+        assert.ok((await call("order_up_write", action, args)).isError);
+      }
+      assert.ok((await call("order_up_write", action, [runId, head], '{"owner":"someone"}')).isError);
+      assert.equal(requests.length, count);
+    }
     const rep = await call("order_up_write", "reply_question", [runId], JSON.stringify({ question_id: "q-1", attempt: 1, answer: "Use strict mode" }));
     assert.ok(!rep.isError);
     assert.equal(requests.at(-1).url, `/api/v1/runs/${runId}/reply`);
