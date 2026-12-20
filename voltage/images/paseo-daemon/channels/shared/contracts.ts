@@ -149,7 +149,7 @@ export type ChannelMember = z.infer<typeof channelMember>;
 /** The channel's members, for mentions with the bridge's exactly-one-member rule. */
 export const channelMembers = defineRpc({
   name: "channel.members",
-  input: z.object({ channel: uuid }),
+  input: z.object({ channel: uuid, fresh: z.boolean().optional() }),
   output: z.object({ members: z.array(channelMember) }),
 });
 

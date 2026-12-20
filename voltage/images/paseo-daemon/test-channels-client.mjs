@@ -50,7 +50,7 @@ const host = {
     }`,
 };
 await build({
-  stdin: { contents: 'export {default} from "./channels/index.client.tsx"; export {IntakeForm, contributeLificIntake} from "./channels/client/lific-intake.tsx";',
+  stdin: { contents: 'export {contributeMentions} from "./channels/client/mentions.tsx"; export {default} from "./channels/index.client.tsx"; export {IntakeForm, contributeLificIntake} from "./channels/client/lific-intake.tsx";',
     resolveDir: fileURLToPath(new URL(".", import.meta.url)), loader: "tsx" },
   outfile: output, bundle: true, platform: "node", format: "cjs", jsx: "automatic",
   nodePaths: [join(prefix, "node_modules")],
@@ -1015,6 +1015,89 @@ test("personal attachments keep reference links in one Markdown document on repl
     assert.equal(markdown, provider === "buzz-threads" ? text : "[Source][ref]\n\n[ref]: https://example.org");
     await act(() => card.unmount());
   }
+});
+
+test("a Buzz selection reads past another tab's roster and checks live cwd and mapping without a render", async (t) => {
+  const { createThreads } = await import("./channels/server/threads.mjs");
+  const { PROVIDER } = await import("./channels/shared/threads.mjs");
+  const sam = { pubkey: hex(10), name: "Sam", role: "member" };
+  let rows = [sam], profiles, snapshot = activity;
+  const result = data => ({ code: 0, stdout: JSON.stringify(data), stderr: "" });
+  const threads = createThreads({ owner: hex(1), exec: async (_, args) => {
+    if (args[2] === "channels") return result(rows);
+    assert.equal(args[2], "users");
+    if (profiles) {
+      profiles.started.resolve();
+      await profiles.release.promise;
+    }
+    return result([sam]);
+  } });
+  const agent = globalThis.taskAgent = { provider: PROVIDER, workspaceId: "ws", hostId: "host", cwd: quiet.path, metadata: {} };
+  let current = agent;
+  globalThis.paseoHost = { agents: { ref: () => ({ current: () => current }) } };
+  const edits = [];
+  globalThis.mentionComposers = () => [{
+    context: "agent", prompt: "@s", agent: { provider: PROVIDER, metadata: {} },
+    setPrompt: text => edits.push(text), focus() {},
+  }];
+  let Component, view;
+  const cleanup = load(output).contributeMentions({
+    addComposerItem: start,
+    addComposerPillItem(item) { Component = item.Component; return () => {}; },
+    composers: globalThis.mentionComposers,
+    rpc(contract, input) {
+      if (contract.name === "channel.role") return { role: "member" };
+      assert.equal(contract.name, "channel.members");
+      return threads.members(contract.input.parse(input));
+    },
+  }, () => activity, () => snapshot);
+  t.after(async () => {
+    await act(() => view?.unmount());
+    cleanup();
+    threads.close();
+    delete globalThis.mentionComposers;
+    delete globalThis.taskAgent;
+    delete globalThis.paseoHost;
+  });
+  await act(async () => {
+    view = create(React.createElement(Component, {
+      agentId: "one", workspaceId: "ws", host: { id: "host" }, layout: { compact: false },
+    }));
+  });
+  const press = () => view.root.findByType("ComposerPill").props.onPress();
+  await act(press);
+  assert.deepEqual(edits, ["@Sam "]);
+  for (const change of [
+    () => { current = { ...agent, cwd: payments.path }; },
+    () => { snapshot = { ...activity, channels: [{ ...payments, path: quiet.path }] }; },
+    () => { current = null; },
+    () => { snapshot = { ...activity, status: "stale" }; },
+  ]) {
+    profiles = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+    await act(async () => {
+      const pending = press();
+      await profiles.started.promise;
+      change();
+      profiles.release.resolve();
+      await pending;
+    });
+    assert.equal(edits.length, 1);
+    current = agent;
+    snapshot = activity;
+  }
+
+  profiles = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+  const first = threads.members({ channel: quiet.channel });
+  await profiles.started.promise;
+  assert.equal(threads.members({ channel: quiet.channel }), first, "ordinary readers share work");
+  rows = [];
+  let pending;
+  await act(async () => { pending = press(); });
+  profiles.release.resolve();
+  await act(async () => { await pending; });
+  assert.deepEqual((await first).members, [sam]);
+  assert.equal(edits.length, 1, "the second tab must not insert the departed member");
+  assert.equal(view.root.findAllByType("ComposerPill").length, 0);
 });
 
 test("mention pills follow the posting session, recheck identity and edit only its trailing token", async (t) => {

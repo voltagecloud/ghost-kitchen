@@ -98,7 +98,7 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
     let cooldown: ReturnType<typeof setTimeout> | undefined;
     let pending: Promise<Roster> | null = null;
     let last: Roster = { channel, members: null, options: [], error: null };
-    const read = async () => {
+    const read = async (fresh: boolean) => {
       clearTimeout(cooldown);
       cooldown = undefined;
       try {
@@ -106,7 +106,7 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
           const { role } = await client.rpc(channelViewerRole, { channel });
           if (!role || role === "guest" || stopped) throw new Error("Cannot verify posting permission");
         }
-        const { members } = await client.rpc(channelMembers, { channel });
+        const { members } = await client.rpc(channelMembers, fresh ? { channel, fresh } : { channel });
         last = { channel, members, options: mentionOptions(members), error: null };
       } catch (error) {
         last = pills ? { channel, members: null, options: [], error: describe(error) } : { ...last, error: describe(error) };
@@ -120,8 +120,8 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       }
       return last;
     };
-    const start = () => {
-      const run = read();
+    const start = (fresh = false) => {
+      const run = read(fresh);
       pending = run;
       void run.then(() => { if (pending === run) pending = null; });
       return run;
@@ -135,7 +135,7 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       /** A read that began after this call: a read already running is awaited, never joined. */
       async confirm() {
         while (pending) await pending;
-        return stopped ? last : start();
+        return stopped ? last : start(true);
       },
       want(next: boolean) {
         wanted = next;
@@ -209,13 +209,14 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
     const channel = route?.channel ?? (recorded === undefined && activity?.status === "live"
       ? channelOf(activity, agent.cwd)?.channel : recorded);
     if (typeof channel !== "string" || !channel) return null;
-    return <Matches key={JSON.stringify([host.id, workspaceId, agentId, channel, recorded, route?.root])}
-      agentId={agentId} channel={channel} binding={JSON.stringify([recorded, metadata[THREAD_KEY]])}
+    const mappedCwd = recorded === undefined && !route ? agent.cwd : undefined;
+    return <Matches key={JSON.stringify([host.id, workspaceId, agentId, channel, recorded, route?.root, mappedCwd])}
+      agentId={agentId} workspaceId={workspaceId} hostId={host.id} mappedCwd={mappedCwd} channel={channel} binding={JSON.stringify([recorded, metadata[THREAD_KEY]])}
       prompt={composer.prompt} compact={layout.compact} />;
   }
 
-  function Matches({ channel, agentId, workspaceId, hostId, binding, prompt, compact, privateChat = false }: {
-    channel: string; agentId: string; workspaceId?: string; hostId?: string; binding: string; prompt: string; compact: boolean;
+  function Matches({ channel, agentId, workspaceId, hostId, mappedCwd, binding, prompt, compact, privateChat = false }: {
+    channel: string; agentId: string; workspaceId: string; hostId: string; mappedCwd?: string; binding: string; prompt: string; compact: boolean;
     privateChat?: boolean;
   }) {
     const members = useMembers(channel, true);
@@ -236,21 +237,27 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       selecting.current = false;
       return () => { active.current = null; };
     }, [draft]);
-    // The composer's agent has no working directory, so a private press reads the live agent and workspace
-    // through Paseo and maps them again by the latest activity; the original host, workspace and channel must still hold.
-    const privateStillMapped = (provider: string, liveMetadata: Record<string, unknown>) => {
-      if (!workspaceId || !hostId || !isPersonalProvider(provider)) return false;
+    // The composer lacks cwd. Recheck path-based bindings from the live agent
+    // and activity store even if React has not rendered the change yet.
+    const stillBound = (provider: string, liveMetadata: Record<string, unknown>) => {
+      if (!privateChat) {
+        if (provider !== PROVIDER || JSON.stringify([liveMetadata[CHANNEL_KEY], liveMetadata[THREAD_KEY]]) !== binding) return false;
+        if (mappedCwd === undefined) return true; // Recorded routes take precedence over cwd.
+      } else if (!isPersonalProvider(provider)) return false;
       const agentRef = paseo.agents.ref(agentId);
-      const workspaceRef = paseo.workspaces.ref(workspaceId);
       const agent = agentRef.current() as Record<string, any> | null;
-      const workspace = workspaceRef.current() as Record<string, any> | null;
-      if (!agent || !workspace) return false;
-      if ((agent.hostId ?? hostId) !== hostId || (workspace.hostId ?? hostId) !== hostId) return false;
-      if ((agent.workspaceId ?? agentRef.workspaceId) !== workspaceId || workspace.background || workspace.archivingAt) return false;
-      const agentMetadata = agent.metadata ?? {};
-      if ([liveMetadata, agentMetadata].some((record) => record[CHANNEL_KEY] !== undefined || record[THREAD_KEY] !== undefined)) return false;
+      if (!agent || agent.provider !== provider || (agent.hostId ?? hostId) !== hostId ||
+          (agent.workspaceId ?? agentRef.workspaceId) !== workspaceId) return false;
+      if ([liveMetadata, agent.metadata ?? {}].some((record) => record[CHANNEL_KEY] !== undefined || record[THREAD_KEY] !== undefined)) return false;
       const cwd = agent.cwd ?? agentRef.cwd;
-      if (agent.provider !== provider || JSON.stringify(["private", agent.provider, cwd]) !== binding) return false;
+      if (!privateChat) {
+        const snapshot = readActivity();
+        return cwd === mappedCwd && snapshot?.status === "live" && channelOf(snapshot, cwd)?.channel === channel;
+      }
+      if (JSON.stringify(["private", provider, cwd]) !== binding) return false;
+      const workspaceRef = paseo.workspaces.ref(workspaceId);
+      const workspace = workspaceRef.current() as Record<string, any> | null;
+      if (!workspace || (workspace.hostId ?? hostId) !== hostId || workspace.background || workspace.archivingAt) return false;
       const directory = workspace.directory ?? workspace.workspaceDirectory ?? workspaceRef.directory;
       return privateChannelOf(readActivity(), directory ?? undefined, cwd ?? undefined)?.channel === channel;
     };
@@ -272,11 +279,7 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       const live = liveComposers[0];
       if (liveComposers.length !== 1 || live.context !== "agent" || live.prompt !== prompt) return;
       const liveMetadata = live.agent.metadata ?? {};
-      const bound = privateChat
-        ? privateStillMapped(live.agent.provider, liveMetadata)
-        : live.agent.provider === PROVIDER &&
-          JSON.stringify([liveMetadata[CHANNEL_KEY], liveMetadata[THREAD_KEY]]) === binding;
-      if (!bound) return;
+      if (!stillBound(live.agent.provider, liveMetadata)) return;
       const next = completeMention(prompt, current);
       if (next === null) return;
       live.setPrompt(next);
