@@ -173,16 +173,27 @@ pub(crate) struct Timing {
     /// none of them replies or types in the thread. Then the prompt ends
     /// with a note, and later replies still arrive in the session.
     pub mention_wait: Duration,
+    /// Single-agent mode: how long a prompt waits for worker pickup
+    /// (`turn_started` telemetry, an agent reply, or a manager failure notice)
+    /// before failing the turn so Paseo and Order Up do not hang indefinitely
+    /// if a Sandbox Pod crashes before connecting.
+    pub startup_wait: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
+        let startup_wait_secs = std::env::var("BUZZ_ACP_STARTUP_WAIT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|s| s.clamp(5, 3600))
+            .unwrap_or(180);
         Self {
             no_telemetry_grace: Duration::from_secs(15),
             cancel_wait: Duration::from_secs(15),
             turn_silence: Duration::from_secs(120),
             live_reply_delay: Duration::from_secs(3),
             mention_wait: Duration::from_secs(600),
+            startup_wait: Duration::from_secs(startup_wait_secs),
         }
     }
 }
@@ -1527,6 +1538,7 @@ impl<R: BridgeRelay> Bridge<R> {
                 }
                 let threads = self.scope.agent.is_none();
                 let mention_wait = self.timing.mention_wait;
+                let startup_wait = self.timing.startup_wait;
                 let Some(state) = self.current(&session, generation) else {
                     return Ok(());
                 };
@@ -1539,8 +1551,11 @@ impl<R: BridgeRelay> Bridge<R> {
                                 // No agent was mentioned: the message is
                                 // posted, and nothing is owed an answer.
                                 done = true;
-                            } else if threads && pending.fallback_deadline.is_none() {
-                                pending.wait_deadline = Some(Instant::now() + mention_wait);
+                            } else if pending.turn_id.is_none()
+                                && pending.fallback_deadline.is_none()
+                            {
+                                let wait = if threads { mention_wait } else { startup_wait };
+                                pending.wait_deadline = Some(Instant::now() + wait);
                             }
                         }
                         if done {
@@ -1701,6 +1716,7 @@ impl<R: BridgeRelay> Bridge<R> {
                         if triggering.contains(prompt) && pending.turn_id.is_none() {
                             pending.turn_id = Some(turn_id.clone());
                             pending.fallback_deadline = None;
+                            pending.wait_deadline = None;
                             pickups.push(worker_marker(
                                 &session.id,
                                 prompt,
@@ -1982,6 +1998,7 @@ impl<R: BridgeRelay> Bridge<R> {
             // the grace period passes with no turn_started to bind the turn.
             if after_prompt && pending.cancel.is_none() && pending.fallback_deadline.is_none() {
                 pending.fallback_deadline = Some(Instant::now() + grace);
+                pending.wait_deadline = None;
             }
         }
         if streamed_contains(&session.streamed, &event.content) {
@@ -2066,17 +2083,26 @@ impl<R: BridgeRelay> Bridge<R> {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return Ok(());
         };
+        let is_sandbox_failed = event.tags.iter().any(|tag| {
+            tag.as_slice()
+                .first()
+                .is_some_and(|name| name == "buzz-sandbox-failed")
+        });
         let trigger = buzz_core::nip10::parse_thread_markers(&event.tags)
             .resolve()
             .map(|(_, parent)| parent);
-        let for_pending = session
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.event_id.is_some() && p.event_id == trigger);
-        let stale = trigger
-            .as_deref()
-            .and_then(|id| EventId::from_hex(id).ok())
-            .is_some_and(|id| session.own_events.contains(&id));
+        let for_pending = session.pending.as_ref().is_some_and(|p| {
+            (p.event_id.is_some() && p.event_id == trigger)
+                || (is_sandbox_failed
+                    && trigger.is_some()
+                    && trigger == session.root
+                    && p.created_at.is_none_or(|t| event.created_at >= t))
+        });
+        let stale = !is_sandbox_failed
+            && trigger
+                .as_deref()
+                .and_then(|id| EventId::from_hex(id).ok())
+                .is_some_and(|id| session.own_events.contains(&id));
         if !for_pending && (stale || session.pending.is_some()) {
             return Ok(());
         }
@@ -2090,6 +2116,9 @@ impl<R: BridgeRelay> Bridge<R> {
         session.ended = Some(event.content.chars().take(ENDED_REASON_CHARS).collect());
         self.show_ended(session_id).await?;
         if for_pending {
+            if is_sandbox_failed {
+                return self.fail(session_id, &event.content).await;
+            }
             return self.finish(session_id, "end_turn").await;
         }
         Ok(())
@@ -2193,13 +2222,21 @@ impl<R: BridgeRelay> Bridge<R> {
                     self.finish(&session_id, "end_turn").await?;
                 }
                 Expiry::MentionWait => {
-                    let notice = self.unanswered_notice(&session_id);
-                    self.send(wire::session_update(
-                        &session_id,
-                        wire::agent_text_chunk(&notice),
-                    ))
-                    .await?;
-                    self.finish(&session_id, "end_turn").await?;
+                    if self.scope.agent.is_some() {
+                        let message = format!(
+                            "worker did not pick up the prompt within {}s (sandbox pod may have failed at startup; check the thread in Buzz).",
+                            self.timing.startup_wait.as_secs()
+                        );
+                        self.fail(&session_id, &message).await?;
+                    } else {
+                        let notice = self.unanswered_notice(&session_id);
+                        self.send(wire::session_update(
+                            &session_id,
+                            wire::agent_text_chunk(&notice),
+                        ))
+                        .await?;
+                        self.finish(&session_id, "end_turn").await?;
+                    }
                 }
                 Expiry::Silence => {
                     let message = format!(

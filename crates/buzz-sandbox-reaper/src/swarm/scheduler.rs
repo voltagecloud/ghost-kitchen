@@ -447,6 +447,22 @@ pub(super) fn classify_worker(
                 })
             }
         }
+        LifecycleState::Failed {
+            exit_code: failed_code,
+            reason,
+            ..
+        } => {
+            let code = failed_code
+                .map(|c| format!("exit_{c}"))
+                .or(reason)
+                .unwrap_or_else(|| "pod_failed".into());
+            Some(WorkerOutcome {
+                state: WorkerState::Failed,
+                error_code: Some(code),
+                completion_event_id: None,
+                summary_excerpt: None,
+            })
+        }
         LifecycleState::Ended { .. } => {
             let reason = annotation(sandbox, ENDED_REASON).unwrap_or("completed");
             if reason == EndedReason::Completed.as_str() && exit_code == 0 {

@@ -47,6 +47,8 @@ pub const SWARM_WORKER: &str = "sandbox.voltage.cloud/swarm-worker";
 pub const SWARM_PARENT_THREAD: &str = "sandbox.voltage.cloud/swarm-parent-thread";
 /// Session identifier (equal to the generation).
 pub const SESSION: &str = "sandbox.voltage.cloud/session-id";
+/// Controller job session UUID (for example Order Up `coding_sessions.session`).
+pub const JOB_SESSION: &str = "sandbox.voltage.cloud/job-session-id";
 /// `enabled` when the session was launched with checkpoint-on-stop.
 pub const CHECKPOINTING: &str = "sandbox.voltage.cloud/checkpointing";
 /// Checkpoint key a recovered session restores from on first start.
@@ -111,6 +113,9 @@ pub const AGENT_CONTAINER: &str = "agent";
 
 /// Age after which an unbound Sandbox or a never-started bound Pod is abandoned.
 pub const BIND_TIMEOUT_SECS: i64 = 1200;
+/// Grace before a bound Pod stuck in a fatal waiting reason (for example
+/// `ImagePullBackOff` or `CrashLoopBackOff`) is tombstoned as failed.
+pub const FATAL_START_GRACE_SECS: i64 = 60;
 /// How long a bound session's Pod may be absent before the session is lost.
 pub const LOST_GRACE_SECS: i64 = 60;
 /// Hold before a completed session without a checkpoint is tombstoned.
@@ -201,6 +206,7 @@ impl Lifecycle {
 pub enum EndedReason {
     Stopped,
     Completed,
+    Failed,
     Replaced,
     Lost,
     BindingFailed,
@@ -213,6 +219,7 @@ impl EndedReason {
         match self {
             Self::Stopped => "stopped",
             Self::Completed => "completed",
+            Self::Failed => "failed",
             Self::Replaced => "replaced",
             Self::Lost => "lost",
             Self::BindingFailed => "binding-failed",
@@ -225,6 +232,7 @@ impl EndedReason {
         [
             Self::Stopped,
             Self::Completed,
+            Self::Failed,
             Self::Replaced,
             Self::Lost,
             Self::BindingFailed,
@@ -235,14 +243,35 @@ impl EndedReason {
     }
 }
 
+/// Waiting reasons that indicate a Sandbox Pod cannot start without intervention.
+pub fn is_fatal_waiting_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "CrashLoopBackOff"
+            | "ImagePullBackOff"
+            | "ErrImagePull"
+            | "CreateContainerConfigError"
+            | "CreateContainerError"
+            | "InvalidImageName"
+    )
+}
+
 /// Agent container progress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Container {
     /// No running or terminated state has ever been reported.
     NeverStarted,
+    /// Waiting in a fatal startup error state (for example `ImagePullBackOff`).
+    WaitingFatal {
+        reason: String,
+    },
     Running,
     Terminated {
         finished_at: Option<DateTime<Utc>>,
+        /// Exit code reported by kubelet (`Some(0)` for a clean exit).
+        exit_code: Option<i32>,
+        /// Optional termination reason (for example `Error` or `OOMKilled`).
+        reason: Option<String>,
         /// Raw termination message (bounded by the kubelet to 4 KiB).
         message: Option<String>,
     },
@@ -263,17 +292,19 @@ pub struct PodObservation {
 impl PodObservation {
     /// Observe a Pod against its Sandbox.
     pub fn from_pod(pod: &Pod, sandbox: &DynamicObject) -> Self {
-        let state = pod
+        let agent_status = pod
             .status
             .as_ref()
             .and_then(|s| s.container_statuses.as_ref())
-            .and_then(|containers| containers.iter().find(|c| c.name == AGENT_CONTAINER))
-            .and_then(|c| c.state.as_ref());
+            .and_then(|containers| containers.iter().find(|c| c.name == AGENT_CONTAINER));
+        let state = agent_status.and_then(|c| c.state.as_ref());
         let container = match state {
             Some(state) if state.terminated.is_some() => {
                 let terminated = state.terminated.as_ref();
                 Container::Terminated {
                     finished_at: terminated.and_then(|t| t.finished_at.as_ref()).map(|t| t.0),
+                    exit_code: terminated.map(|t| t.exit_code),
+                    reason: terminated.and_then(|t| t.reason.clone()),
                     // A failed final save may leave an older harness receipt.
                     // Only a successful exit attests a fully drained workspace.
                     message: terminated
@@ -282,7 +313,50 @@ impl PodObservation {
                 }
             }
             Some(state) if state.running.is_some() => Container::Running,
-            _ => Container::NeverStarted,
+            Some(state)
+                if state
+                    .waiting
+                    .as_ref()
+                    .and_then(|w| w.reason.as_deref())
+                    .is_some_and(is_fatal_waiting_reason) =>
+            {
+                let reason = state
+                    .waiting
+                    .as_ref()
+                    .and_then(|w| w.reason.clone())
+                    .unwrap_or_else(|| "CrashLoopBackOff".into());
+                Container::WaitingFatal { reason }
+            }
+            _ => {
+                // Also surface fatal waiting/termination states on init containers
+                // (for example the native `tools` sidecar failing before `agent` starts).
+                let init_fatal =
+                    pod.status
+                        .as_ref()
+                        .and_then(|s| s.init_container_statuses.as_ref())
+                        .and_then(|inits| {
+                            inits.iter().find_map(|c| {
+                                let st = c.state.as_ref()?;
+                                if let Some(w) = &st.waiting {
+                                    if w.reason.as_deref().is_some_and(is_fatal_waiting_reason) {
+                                        return w.reason.clone();
+                                    }
+                                }
+                                if let Some(t) = &st.terminated {
+                                    if t.exit_code != 0 {
+                                        return Some(t.reason.clone().unwrap_or_else(|| {
+                                            format!("InitExit{}", t.exit_code)
+                                        }));
+                                    }
+                                }
+                                None
+                            })
+                        });
+                match init_fatal {
+                    Some(reason) => Container::WaitingFatal { reason },
+                    None => Container::NeverStarted,
+                }
+            }
         };
         Self {
             uid: pod.metadata.uid.clone().unwrap_or_default(),
@@ -403,10 +477,16 @@ pub enum State {
     Ending {
         reason: EndedReason,
     },
-    /// The bound container exited.
+    /// The bound container exited cleanly (`exit_code == 0`).
     Completed {
         finished_at: Option<DateTime<Utc>>,
         message: Option<String>,
+    },
+    /// The bound container exited non-zero or failed to start in a fatal waiting state.
+    Failed {
+        exit_code: Option<i32>,
+        finished_at: Option<DateTime<Utc>>,
+        reason: Option<String>,
     },
     /// The controller replaced the first Pod.
     Replaced,
@@ -494,10 +574,32 @@ pub fn classify(observation: &Observation, expected_owner: &str) -> State {
         Container::NeverStarted => State::BindingIncomplete {
             expired: at_least(o.now, pod.created, BIND_TIMEOUT_SECS),
         },
+        Container::WaitingFatal { reason } => {
+            if at_least(o.now, pod.created, FATAL_START_GRACE_SECS) {
+                State::Failed {
+                    exit_code: None,
+                    finished_at: None,
+                    reason: Some(reason.clone()),
+                }
+            } else {
+                State::BindingIncomplete { expired: false }
+            }
+        }
         Container::Running => State::Active,
+        Container::Terminated {
+            exit_code: Some(code),
+            finished_at,
+            reason,
+            ..
+        } if *code != 0 => State::Failed {
+            exit_code: Some(*code),
+            finished_at: *finished_at,
+            reason: reason.clone(),
+        },
         Container::Terminated {
             finished_at,
             message,
+            ..
         } => State::Completed {
             finished_at: *finished_at,
             message: message.clone(),
