@@ -697,6 +697,37 @@ def extract_claude_setup_token(text, screen_lines=None):
     return token if len(token) <= MAX_TOKEN_BYTES else None
 
 
+# What Claude Code shows when it refuses the pasted code. It then offers a
+# retry and keeps running, so without this the runner waits out its limit.
+CLAUDE_CODE_REFUSED = ('oauth error', "code wasn't accepted", 'invalid code',
+                       'failed to exchange authorization code')
+# Drawn below the token in the same frame: once visible, the token row is complete.
+CLAUDE_TOKEN_SHOWN = 'store this token securely'
+
+
+def claude_screen_outcome(lines):
+    """('token', token), ('refused', None) or (None, None) for the screen
+    after the code was written."""
+    plain = [' '.join(line.split()) for line in lines]
+    lower = [line.lower() for line in plain]
+    for at, line in enumerate(plain):
+        if CLAUDE_SETUP_TOKEN.fullmatch(line) and any(CLAUDE_TOKEN_SHOWN in later for later in lower[at + 1:]):
+            return ('token', line) if len(line) <= MAX_TOKEN_BYTES else ('refused', None)
+    if any(phrase in line for line in lower for phrase in CLAUDE_CODE_REFUSED):
+        return 'refused', None
+    return None, None
+
+
+SECRET_LIKE = re.compile(r'[A-Za-z0-9_#~.-]{20,}')
+
+
+def redacted_screen(lines, limit=12):
+    """The last non-empty screen lines with anything token- or code-shaped
+    removed, for a diagnostic log line. Never includes a credential."""
+    shown = [' '.join(line.split()) for line in lines if line.strip()][-limit:]
+    return [SECRET_LIKE.sub('<redacted>', line)[:160] for line in shown]
+
+
 def extract_codex_result(scratch):
     """Verify `auth.json` from `codex login --device-auth` in memory only."""
     raw = bounded_read_file(os.path.join(scratch, 'auth.json'), MAX_AUTH_FILE_BYTES)
@@ -924,6 +955,8 @@ class UnifiedLogin:
         self.post_code_output = ''
         # Claude's token is read from the rendered screen (see Screen).
         self.screen = Screen() if provider == 'claude' else None
+        # Set from the screen once the code is written (see claude_screen_outcome).
+        self.outcome, self.screen_token = None, None
         self.decoder = codecs.getincrementaldecoder('utf-8')('replace')
         self.url = None
         self.user_code = None
@@ -1008,6 +1041,8 @@ class UnifiedLogin:
                 if self.provider == 'claude':
                     # Only claude setup-token prints its token after the code.
                     self.post_code_output = (self.post_code_output + text)[-MAX_OUTPUT_BYTES:]
+                    if self.outcome is None and self.screen is not None:
+                        self.outcome, self.screen_token = claude_screen_outcome(self.screen.lines())
                 return
             self.output = (self.output + text)[-MAX_OUTPUT_BYTES:]
             if self.url is None:
@@ -1073,6 +1108,14 @@ class UnifiedLogin:
                 self.exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
                 self._drain_fd()
                 break
+            with self.lock:
+                outcome = self.outcome
+            if outcome is not None:
+                # The screen settled it: don't wait for Claude Code to exit
+                # (it may wait on its own work, or offer a retry forever).
+                self.stop()
+                self.exit_code = 0 if outcome == 'token' else 1
+                return True
         if self.pid is not None:
             try:
                 _, status = os.waitpid(self.pid, 0)
@@ -1199,9 +1242,24 @@ def unified_serve(port, digest, provider, binary=None, staging_root=None,
     deadline = time.monotonic() + seconds
     try:
         finished = login.run(deadline, cancelled)
+        if not finished and not cancelled.is_set() and provider == 'claude' and login.code_at:
+            # The code was written but the screen settled nothing in time:
+            # report it, with what Claude Code showed (credentials removed).
+            print(json.dumps({'signin': 'no_result',
+                              'screen': redacted_screen(login.take_screen_lines())}),
+                  file=sys.stderr, flush=True)
+            termination = {'failed': True, 'provider': provider, 'reason': 'no_result'}
         if finished and not cancelled.is_set():
             payload, reason = None, None
-            if login.exit_code != 0:
+            if provider == 'claude' and login.outcome == 'refused':
+                reason = 'code_refused'
+                print(json.dumps({'signin': 'code_refused',
+                                  'screen': redacted_screen(login.take_screen_lines())}),
+                      file=sys.stderr, flush=True)
+            elif provider == 'claude' and login.outcome == 'token':
+                payload = {'provider': 'claude', 'token': login.screen_token, 'email': None}
+                login.screen_token = None
+            elif login.exit_code != 0:
                 reason = 'failed'
             elif provider == 'claude':
                 token = extract_claude_setup_token(login.take_post_code_output(),
@@ -1230,6 +1288,7 @@ def unified_serve(port, digest, provider, binary=None, staging_root=None,
         vault.clear()
         login.take_post_code_output()
         login.take_screen_lines()
+        login.screen_token = None
         server.shutdown()
         server.server_close()
         scratch_dir.cleanup()
