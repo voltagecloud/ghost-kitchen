@@ -23,8 +23,12 @@ Pass the original run UUID and full SHA as the two positional arguments to
 | `publish_pr` | Queues publication for a verified run or promotes a reviewed draft. The target's review comment policy still applies. |
 | `merge_pr` | Submits the reviewed commit to the Land Queue. Report the result after checking the queue and PR. |
 
-These actions require a controller with the corresponding PR operations.
-An older controller rejects the request. Report the blocker in chat and
+All three actions require a forge target in review mode. Hosted controllers
+also require GitHub writes and required CI checks. The read-only example
+below rejects all three actions, including recovery. To submit a live merge,
+the controller must have `land_dry_run = false`.
+
+If an older controller rejects an action, report the blocker in chat and
 keep the original run. Coding workers have no merge credentials.
 
 ## Direct Ghost Kitchen job control and telemetry

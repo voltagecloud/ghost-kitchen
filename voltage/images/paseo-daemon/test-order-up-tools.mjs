@@ -39,6 +39,11 @@ const mockServer = http.createServer((req, res) => {
       res.end(JSON.stringify({ run: { id: req.url.split("/").at(-1), head: "b".repeat(40), instructions: "private" } }));
       return;
     }
+    if (req.method === "GET" && req.url === "/api/v1/runs/33333333-3333-4333-8333-333333333333") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ run: { id: "22222222-2222-4222-8222-222222222222" } }));
+      return;
+    }
     if (req.url === "/api/v1/summary") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, leaked_token_must_be_redacted: apiToken }));
@@ -106,6 +111,11 @@ const mockServer = http.createServer((req, res) => {
       return;
     }
     if (req.method === "POST" && req.url === "/api/v1/rpc") {
+      if (body?.head === "d".repeat(40)) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Unknown inbox action: " + body.action, token: apiToken }));
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, action: body?.action }));
       return;
@@ -261,6 +271,15 @@ try {
     const head = "b".repeat(40);
     const result = await call("order_up_read", "run_pr", [runId]);
     assert.deepEqual(JSON.parse(result.content[0].text), { id: runId, head });
+    const mismatch = await call("order_up_read", "run_pr", ["33333333-3333-4333-8333-333333333333"]);
+    assert.ok(mismatch.isError);
+    assert.match(mismatch.content[0].text, /unexpected Order Up run/);
+    const before = requests.length;
+    const unsupported = await call("order_up_write", "publish_pr", [runId, "d".repeat(40)]);
+    assert.ok(unsupported.isError);
+    assert.match(unsupported.content[0].text, /HTTP 400.*Unknown inbox action/);
+    assert.ok(!unsupported.content[0].text.includes(apiToken));
+    assert.equal(requests.length, before + 1, "a refusal must not dispatch a fallback job");
     for (const action of ["publish_pr", "merge_pr", "resume_pr"]) {
       assert.ok(!(await call("order_up_write", action, [runId, head])).isError);
       const req = requests.at(-1);
