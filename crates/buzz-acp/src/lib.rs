@@ -599,7 +599,7 @@ mod inbound_author_gate {
     }
 
     pub(crate) struct InboundAuthorGate {
-        pub(super) coder_parent: Option<crate::coder::Parent>,
+        pub(super) coder_parent: Option<std::sync::Arc<crate::coder::Parent>>,
         agent_pubkey_hex: String,
         relay_self: Option<String>,
         // None means no authoritative NIP-11 result yet, including at startup.
@@ -3597,7 +3597,7 @@ async fn run_harness(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let coder_parent = coder::Parent::from_config(config);
+    let coder_parent = coder::Parent::from_config(config).map(Arc::new);
     // A worker can wait for an account or concurrency slot longer than the
     // ordinary mention window. Its binding admits only this task's thread.
     let replay_age = if coder_parent.is_some() {
@@ -3798,6 +3798,7 @@ async fn run_harness(
         SessionMode::Conversation,
     )?;
     prompt_context.gateways = gateway_access.clone();
+    prompt_context.coder_parent = coder_parent.clone();
     let ctx = Arc::new(prompt_context);
     author_gate_ctx.coder_parent = coder_parent;
     author_gate_ctx.enable_sharing(ctx.sharing.clone());

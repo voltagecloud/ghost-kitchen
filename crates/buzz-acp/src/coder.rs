@@ -64,7 +64,7 @@ pub(super) struct Parent {
 
 impl Parent {
     pub(super) fn from_config(config: &Config) -> Option<Self> {
-        if config.deny_only {
+        if config.deny_only || !matches!(config.respond_to, crate::config::RespondTo::Owner) {
             return None;
         }
         let BoundSession::Thread {
@@ -168,6 +168,81 @@ mod tests {
             .sign_with_keys(&persona)
             .unwrap();
         assert!(!parent.accepts(&edited));
+    }
+
+    #[tokio::test]
+    async fn queued_worker_rechecks_the_parent_without_granting_owner_identity() {
+        use crate::pool::{dispatch_refusal_with_requester, tests::make_prompt_context_no_owner};
+        use crate::queue::{BatchEvent, FlushBatch};
+
+        let mut ctx = make_prompt_context_no_owner();
+        ctx.agent_owner_pubkey = Some(Keys::generate().public_key());
+        let agent = ctx.agent_keys.public_key();
+        let persona = Keys::generate();
+        let signer = Keys::generate();
+        let channel_id = uuid::Uuid::new_v4();
+        let channel = channel_id.to_string();
+        let id = uuid::Uuid::new_v4().to_string();
+        let trigger = EventBuilder::new(Kind::Custom(9), "task")
+            .tag(Tag::parse(["h", &channel]).unwrap())
+            .tag(Tag::public_key(agent))
+            .tag(Tag::parse([SWARM_TAG, &id, "worker-1"]).unwrap())
+            .sign_with_keys(&persona)
+            .unwrap();
+        let root = trigger.id.to_hex();
+        let send = |key: &Keys, thread: &str| {
+            worker_message(key, &channel, thread, agent, "help")
+                .unwrap()
+                .sign_with_keys(&persona)
+                .unwrap()
+        };
+        let followup = send(&signer, &root);
+        let queued = |event| BatchEvent {
+            event,
+            prompt_tag: "@mention".into(),
+            received_at: std::time::Instant::now(),
+            edit: None,
+        };
+        let mut batch = FlushBatch {
+            channel_id,
+            scope: crate::scope::SessionScope::Thread {
+                channel_id,
+                root_event_id: root.clone(),
+            },
+            events: vec![
+                queued(trigger.clone()),
+                queued(send(&Keys::generate(), &root)),
+            ],
+            cancelled_events: vec![
+                queued(send(&signer, &"b".repeat(64))),
+                queued(followup.clone()),
+            ],
+            cancel_reason: None,
+        };
+        ctx.coder_parent = Some(std::sync::Arc::new(Parent {
+            persona: persona.public_key(),
+            key: signer.public_key(),
+            agent,
+            channel,
+            root,
+            swarm: SwarmContext {
+                swarm_id: id,
+                worker: "worker-1".into(),
+                parent_thread_root: None,
+            },
+        }));
+        let (denial, humans) = dispatch_refusal_with_requester(&ctx, &mut batch).await;
+        assert_eq!(denial, None);
+        assert!(humans.is_empty());
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].event.id, trigger.id);
+        assert_eq!(batch.cancelled_events.len(), 1);
+        assert_eq!(batch.cancelled_events[0].event.id, followup.id);
+
+        ctx.coder_parent = None;
+        assert!(crate::pool::dispatch_refusal(&ctx, &mut batch)
+            .await
+            .is_some());
     }
 
     #[test]
