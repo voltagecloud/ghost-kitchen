@@ -388,9 +388,29 @@ pub(crate) fn desired_state_schema_sql() -> String {
     out
 }
 
+/// Nextest remaps the manifest directory when it extracts a test archive.
+fn repo_root() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into())
+        .join("../..")
+}
+
+/// Run from the workspace root so the same .pgschemaignore applies as in CI.
+pub(crate) fn pgschema_command() -> std::process::Command {
+    let root = repo_root();
+    let bin = std::env::var_os("PGSCHEMA_BIN")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| root.join("bin/pgschema"));
+    let mut cmd = std::process::Command::new(bin);
+    cmd.current_dir(root);
+    cmd
+}
+
 /// `schema/` at the workspace root.
 pub(crate) fn desired_state_schema_dir() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema")
+    repo_root().join("schema")
 }
 
 /// Rewrite every `ON DELETE CASCADE`, `SET NULL` and `SET DEFAULT` foreign key

@@ -481,17 +481,12 @@ async fn apply_pgschema_to_existing_database(pool: &PgPool) {
         .fetch_one(pool)
         .await
         .unwrap();
-    // Run from the repository root, like every pgschema caller, so
-    // `.pgschemaignore` applies.
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let schema_file = repo_root.join("schema/schema.sql");
-    let output = std::process::Command::new(repo_root.join("bin/pgschema"))
-        .current_dir(&repo_root)
+    let output = crate::test_support::pgschema_command()
         .args([
             "apply",
             "--auto-approve",
             "--file",
-            schema_file.to_str().unwrap(),
+            "schema/schema.sql",
             "--host",
             &host,
             "--port",
