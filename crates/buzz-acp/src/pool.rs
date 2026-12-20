@@ -956,6 +956,8 @@ pub struct PromptContext {
     /// Live owner-delegated gateways, set only in strict owner mode. A queued
     /// gateway turn is rechecked against it at dispatch.
     pub(crate) gateways: Option<Arc<crate::gateway::GatewayAccess>>,
+    /// Immutable parent binding used by both worker ingress and queued dispatch.
+    pub(crate) coder_parent: Option<Arc<crate::coder::Parent>>,
     /// Posts progress summaries in public workspaces; `None` without an
     /// owner and NIP-OA `auth` tag.
     pub(crate) progress: Option<Arc<crate::progress::Reporter>>,
@@ -2552,6 +2554,7 @@ pub async fn run_prompt_task(
     // it here even when it was admitted before.
     let requires_admission = ctx.sharing.is_some()
         || ctx.gateways.is_some()
+        || ctx.coder_parent.is_some()
         || batch.as_ref().is_some_and(|pending| {
             pending
                 .events
@@ -5338,6 +5341,15 @@ pub(crate) async fn dispatch_admission_with_requester(
 ) -> (DispatchAdmission, Option<nostr::PublicKey>) {
     if Some(event.pubkey) == ctx.agent_owner_pubkey {
         return (DispatchAdmission::Allowed, Some(event.pubkey));
+    }
+    // Recheck the assigned root or signed follow-up at dispatch. The parent
+    // persona can direct this worker but does not represent a human requester.
+    if ctx
+        .coder_parent
+        .as_ref()
+        .is_some_and(|parent| parent.accepts(event))
+    {
+        return (DispatchAdmission::Allowed, None);
     }
     let mut gateway_error = None;
     if let Some(gateways) = &ctx.gateways {
@@ -11168,6 +11180,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             shared_memory_enabled: false,
             sharing: None,
             gateways: None,
+            coder_parent: None,
             progress: None,
             callback_scope: None,
             transcript_secrets: Default::default(),

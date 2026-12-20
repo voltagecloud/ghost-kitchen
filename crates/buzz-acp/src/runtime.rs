@@ -198,6 +198,7 @@ fn make_prompt_context(
         shared_memory_enabled: config.shared_memory_enabled,
         sharing,
         gateways: None,
+        coder_parent: None,
         transcript_secrets: std::sync::Arc::new(transcript_secrets),
         transcript_tasks: Default::default(),
         harness_name: crate::config::normalize_agent_command_identity(&config.agent_command),
