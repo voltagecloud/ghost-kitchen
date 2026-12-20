@@ -191,6 +191,8 @@ COPY --from=builder /out/buzz-job-receiver /usr/local/bin/buzz-job-receiver
 RUN ln -s ghost-kitchen /usr/local/bin/buzz
 COPY --from=order-up-dist /out/bin/ /usr/local/bin/
 COPY --from=order-up-dist /out/plugin/ /opt/paseo-buzz/order-up/
+RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-order-up-card.mjs,target=/tmp/patch-order-up-card.mjs \
+    node /tmp/patch-order-up-card.mjs
 COPY --chmod=0755 voltage/images/paseo-daemon/order-up-start.sh /usr/local/bin/order-up-start
 COPY --chmod=0644 voltage/images/paseo-daemon/check-order-up-agents.mjs /usr/local/lib/paseo-buzz/
 COPY --from=via-builder /out/via /opt/agent-tools/via

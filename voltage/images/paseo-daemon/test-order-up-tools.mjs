@@ -15,6 +15,18 @@ const originProof = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789a
 const requests = [];
 let cluster = { configured: true, snapshot: { sandboxes: [{ lifecycle: "ended" }] } };
 
+const runId = "22222222-2222-4222-8222-222222222222";
+const agentId = "11111111-1111-4111-8111-111111111111";
+function waiting(id) {
+  return {
+    run_id: id, title: "Task " + id, stage: "needs_you", attempt: 1,
+    binding: { owner: "tee8z", conversation_agent_id: agentId, paseo_server_id: "srv_test", run_id: id },
+    pending_question: { status: "pending", run_id: id, attempt: 1, question_id: "q-1", prompt: "Use strict mode?" },
+  };
+}
+let runs = [waiting(runId)];
+let detailStatus = 200;
+let replyStatus = 200;
 const mockServer = http.createServer((req, res) => {
   const chunks = [];
   req.on("data", (chunk) => chunks.push(chunk));
@@ -42,6 +54,15 @@ const mockServer = http.createServer((req, res) => {
     if (req.method === "GET" && req.url === "/api/v1/runs/33333333-3333-4333-8333-333333333333") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ run: { id: "22222222-2222-4222-8222-222222222222" } }));
+      return;
+    }
+    if (req.url === `/api/v1/paseo/threads/runs?server_id=srv_test&conversation_agent_id=${agentId}&limit=200`) {
+      res.end(JSON.stringify({ runs }));
+      return;
+    }
+    if (req.url.startsWith(`/api/v1/paseo/threads/runs/${runId}?`)) {
+      res.writeHead(detailStatus);
+      res.end(JSON.stringify(runs[0]));
       return;
     }
     if (req.url === "/api/v1/summary") {
@@ -106,6 +127,11 @@ const mockServer = http.createServer((req, res) => {
       return;
     }
     if (req.method === "POST" && req.url === "/api/v1/runs/22222222-2222-4222-8222-222222222222/reply") {
+      if (replyStatus === 409) {
+        res.writeHead(409);
+        res.end("Question superseded");
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, release_approval: false, question_id: body?.question_id }));
       return;
@@ -165,6 +191,13 @@ async function withClient(extraEnv, fn) {
 }
 
 try {
+  await withClient({ ORDER_UP_SERVER_API: baseUrl, ORDER_UP_ORIGIN_CONTEXT: "", ORDER_UP_ORIGIN_PROOF: "" }, async client => {
+    const unbound = await client.callTool({ name: "order_up_write", arguments: {
+      operation: "reply_question", arguments: [runId], text: JSON.stringify({ question_id: "q-1", attempt: 1, answer: "yes" }),
+    } });
+    assert.equal(unbound.isError, true);
+    assert.equal(requests.length, 0);
+  });
   // Non-loopback or credentialed URLs must silently keep order_up tools disabled.
   for (const badUrl of ["", "https://127.0.0.1:8741", "http://example.com:8741", "http://user:pass@127.0.0.1:8741", "http://127.0.0.1:8741/sub"]) {
     await withClient({ ORDER_UP_SERVER_API: badUrl }, async (client) => {
@@ -267,7 +300,6 @@ try {
     assert.equal(requests.at(-1).originProofHeader, originProof);
     assert.ok(requests.at(-1).submissionIdHeader?.length >= 8);
 
-    const runId = "22222222-2222-4222-8222-222222222222";
     const head = "b".repeat(40);
     const result = await call("order_up_read", "run_pr", [runId]);
     assert.deepEqual(JSON.parse(result.content[0].text), { id: runId, head });
@@ -296,11 +328,60 @@ try {
       assert.ok((await call("order_up_write", action, [runId, head], '{"owner":"someone"}')).isError);
       assert.equal(requests.length, count);
     }
-    const rep = await call("order_up_write", "reply_question", [runId], JSON.stringify({ question_id: "q-1", attempt: 1, answer: "Use strict mode" }));
-    assert.ok(!rep.isError);
+
+    const pending = async () => JSON.parse((await call("order_up_read", "pending_questions")).content[0].text);
+    const reply = () => call("order_up_write", "reply_question", [runId],
+      JSON.stringify({ question_id: "q-1", attempt: 1, answer: "Use strict mode" }));
+    const posts = () => requests.filter(r => r.url.endsWith("/reply")).length;
+    runs = [{ ...waiting(runId), stage: "coding", pending_question: null }];
+    assert.match((await pending()).guidance, /normal chat/);
+    runs = [waiting(runId), waiting(agentId)];
+    const ambiguous = await pending();
+    assert.match(ambiguous.guidance, /Ask which task/);
+    assert.deepEqual(ambiguous.questions.map(q => q.run_id), [runId, agentId]);
+    runs = [waiting(runId)];
+    const unique = await pending();
+    // An unrelated status request while a question is pending remains read-only.
+    assert.ok(!(await call("order_up_read", "summary")).isError);
+    assert.equal(requests.at(-1).url, "/api/v1/summary");
+    assert.equal(posts(), 0);
+    assert.deepEqual(unique.questions, [{ run_id: runId, title: "Task " + runId, question_id: "q-1", attempt: 1, prompt: "Use strict mode?" }]);
+    // The card can change between reading and submitting.
+    for (const change of [
+      run => run.binding.conversation_agent_id = "elsewhere",
+      run => run.binding.paseo_server_id = "elsewhere",
+      run => run.binding.owner = "another",
+      run => run.pending_question.question_id = "q-2",
+      run => run.pending_question.status = "answered",
+      run => run.attempt = run.pending_question.attempt = 2,
+      run => run.stage = "cancelled",
+    ]) {
+      runs = [waiting(runId)];
+      change(runs[0]);
+      assert.equal((await reply()).isError, true);
+    }
+    runs = [waiting(runId)];
+    detailStatus = 503;
+    assert.equal((await reply()).isError, true);
+    detailStatus = 200;
+    assert.equal(posts(), 0);
+    const rep = await reply();
+    assert.ok(!rep.isError, rep.content[0].text);
+    assert.equal(JSON.parse(rep.content[0].text).release_approval, false);
+    assert.equal(posts(), 1);
     assert.equal(requests.at(-1).url, `/api/v1/runs/${runId}/reply`);
     assert.deepEqual(requests.at(-1).body, { question_id: "q-1", attempt: 1, answer: "Use strict mode" });
 
+    runs[0].pending_question.status = "answered";
+    assert.equal((await reply()).isError, true);
+    assert.equal(posts(), 1);
+    // A race after preflight must surface the conflict without a retry.
+    runs = [waiting(runId)];
+    replyStatus = 409;
+    const conflict = await reply();
+    assert.equal(conflict.isError, true);
+    assert.match(conflict.content[0].text, /409/);
+    assert.equal(posts(), 2);
     assert.ok(!(await call("order_up_write", "cancel_run", [runId])).isError);
     assert.deepEqual(requests.at(-1).body, { action: "cancel", run_id: runId });
 

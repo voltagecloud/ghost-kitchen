@@ -31,6 +31,28 @@ the controller must have `land_dry_run = false`.
 If an older controller rejects an action, report the blocker in chat and
 keep the original run. Coding workers have no merge credentials.
 
+## Answering a worker in chat
+
+A waiting task displays its question in the conversation where it started.
+Type the answer in the usual chat box. Include the task name if several
+workers are waiting. You can still talk to the assistant about other things.
+
+The assistant interprets the message and checks `order_up_read pending_questions`
+before routing feedback. It asks which task when the answer is ambiguous.
+The scoped `reply_question` tool rechecks the owner, server, conversation,
+run, question and attempt against the current snapshot. Order Up rejects
+duplicates and stale answers at write time. After a delivery error, check the
+task before retrying. An answer never grants merge or release approval.
+
+The hosted image patches the pinned plugin during packaging. When changing
+the pin, run the card test with the extracted archive and a test prefix
+containing esbuild, React, react-test-renderer and Zod.
+
+```sh
+ORDER_UP_PLUGIN_DIR=/path/to/order-up/plugin PASEO_TEST_PREFIX=/path/to/test-prefix \
+  node --test voltage/images/paseo-daemon/test-order-up-card.mjs
+```
+
 ## Direct Ghost Kitchen job control and telemetry
 
 OrderUp can launch and stop isolated Ghost Kitchen Sandboxes directly through
