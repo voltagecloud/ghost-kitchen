@@ -25,6 +25,7 @@ unverifiable sign-in leaves the account's current login untouched.
 """
 import argparse
 import base64
+import codecs
 import getpass
 import hashlib
 import hmac
@@ -403,7 +404,10 @@ def codex_user_code(text):
 
 
 def asks_for_code(text, provider='claude'):
-    plain = ESCAPES.sub('', text).lower()
+    # Claude Code's full-screen renderer (`setup-token`) positions each word
+    # with a cursor escape instead of printing spaces, so an escape counts as
+    # a word break here.
+    plain = ' '.join(ESCAPES.sub(' ', text).lower().split())
     if provider == 'claude':
         return CODE_PROMPT in plain
     if provider == 'gemini':
@@ -509,8 +513,181 @@ def bounded_command_stdout(argv, env, limit=MAX_STATUS_BYTES, timeout=STATUS_SEC
     return code, output.decode('utf-8', 'replace')
 
 
-def extract_claude_setup_token(text):
-    """Extract a `claude setup-token` (`sk-ant-oat01-...`) from PTY output."""
+# CSI: parameter bytes 0x30-0x3F, intermediates 0x20-0x2F, final 0x40-0x7E.
+CSI = re.compile(r'\x1b\[([0-?]*)[ -/]*([@-~])')
+# OSC: ended by BEL or ST.
+OSC = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
+# ESC with intermediates, such as a character set designation (`\x1b(B`).
+ESC_SEQUENCE = re.compile(r'\x1b[ -/]+[0-~]')
+MAX_PENDING = 8192
+
+
+class Screen:
+    """The cells a terminal would show after `feed`, kept in memory only.
+
+    Claude Code's renderer redraws only cells that change and jumps over
+    unchanged ones with cursor escapes, so a line can be read correctly only
+    from the screen it leaves behind, not from its output with escapes removed.
+    An escape sequence split across reads waits in `pending` until it ends;
+    one longer than MAX_PENDING is dropped, never drawn. Bounded to MAX_ROWS
+    by the PTY's width.
+    """
+
+    MAX_ROWS = 512
+    MAX_COLUMNS = UNIFIED_COLUMNS
+
+    def __init__(self, rows=ROWS):
+        self.height = rows
+        self.cells = {}
+        self.row = self.col = self.bottom = 0
+        self.saved = (0, 0)
+        self.pending = ''
+        self.discarding = False
+
+    def _top(self):
+        return max(0, self.bottom - self.height + 1)
+
+    def _move(self, row, col):
+        self.row = min(max(0, row), self.MAX_ROWS - 1)
+        self.col = min(max(0, col), self.MAX_COLUMNS)
+        self.bottom = max(self.bottom, self.row)
+
+    def _put(self, char):
+        if self.col < self.MAX_COLUMNS:
+            self.cells.setdefault(self.row, {})[self.col] = char
+        self._move(self.row, self.col + 1)
+
+    def _erase_line(self, mode):
+        line = self.cells.get(self.row, {})
+        for col in list(line):
+            if mode == 2 or (mode == 0 and col >= self.col) or (mode == 1 and col <= self.col):
+                del line[col]
+
+    def _csi(self, params, final):
+        if params[:1] in ('<', '=', '>', '?') and final not in 'hl':
+            return  # private sequences do not move the cursor
+        fields = params.lstrip('<=>?').split(';') if params else []
+        args = [int(f) if f.isdigit() else 0 for f in fields]
+        n = args[0] if args and args[0] else 1
+        if final == 'G':
+            self._move(self.row, n - 1)
+        elif final in 'Hf':
+            col = args[1] if len(args) > 1 and args[1] else 1
+            self._move(self._top() + n - 1, col - 1)
+        elif final == 'C':
+            self._move(self.row, self.col + n)
+        elif final == 'D':
+            self._move(self.row, self.col - n)
+        elif final == 'A':
+            self._move(self.row - n, self.col)
+        elif final == 'B':
+            self._move(self.row + n, self.col)
+        elif final == 'E':
+            self._move(self.row + n, 0)
+        elif final == 'F':
+            self._move(self.row - n, 0)
+        elif final == 'K':
+            self._erase_line(args[0] if args else 0)
+        elif final == 'J':
+            mode = args[0] if args else 0
+            for row in list(self.cells):
+                if mode == 2 or (mode == 0 and row > self.row) or (mode == 1 and row < self.row):
+                    del self.cells[row]
+            if mode != 2:
+                self._erase_line(mode)
+
+    def _escape(self, text, at):
+        """Handle the escape at `at`. Returns the index after it, or None if
+        it is incomplete (the caller keeps the rest in `pending`)."""
+        if at + 1 >= len(text):
+            return None
+        kind = text[at + 1]
+        if kind == ']':
+            match = OSC.match(text, at)
+            return match.end() if match else None
+        if kind == '[':
+            match = CSI.match(text, at)
+            if match:
+                self._csi(match.group(1), match.group(2))
+                return match.end()
+            # Incomplete only if every byte so far could still be a CSI.
+            return None if re.fullmatch(r'\x1b\[[0-?]*[ -/]*', text[at:]) else at + 2
+        if ' ' <= kind <= '/':
+            match = ESC_SEQUENCE.match(text, at)
+            if match:
+                return match.end()
+            return None if re.fullmatch(r'\x1b[ -/]+', text[at:]) else at + 2
+        if kind == '7':
+            self.saved = (self.row, self.col)
+        elif kind == '8':
+            self._move(*self.saved)
+        return at + 2
+
+    def feed(self, text):
+        if self.discarding:
+            # Drop an over-long sequence until it ends (BEL, ST or a final byte).
+            text, self.pending = self.pending + text, ''
+            ends = [i for i in (text.find('\x07'), text.find('\x1b\\')) if i >= 0]
+            if not ends:
+                # Keep a trailing ESC: it may begin an ST split across reads.
+                self.pending = '\x1b' if text.endswith('\x1b') else ''
+                return
+            cut = min(ends)
+            text = text[cut + (1 if text[cut] == '\x07' else 2):]
+            self.discarding = False
+        text, self.pending = self.pending + text, ''
+        at = 0
+        while at < len(text):
+            char = text[at]
+            if char == '\x1b':
+                after = self._escape(text, at)
+                if after is None:
+                    rest = text[at:]
+                    if len(rest) > MAX_PENDING:
+                        self.discarding = rest[1:2] == ']'
+                    else:
+                        self.pending = rest
+                    return
+                at = after
+                continue
+            if char == '\r':
+                self._move(self.row, 0)
+            elif char == '\n':
+                self._move(self.row + 1, self.col)
+            elif char == '\b':
+                self._move(self.row, self.col - 1)
+            elif char >= ' ':
+                self._put(char)
+            at += 1
+
+    def lines(self):
+        out = []
+        for row in sorted(self.cells):
+            line = self.cells[row]
+            if line:
+                width = max(line) + 1
+                out.append(''.join(line.get(col, ' ') for col in range(width)))
+        return out
+
+
+def extract_claude_setup_token(text, screen_lines=None):
+    """Extract a `claude setup-token` (`sk-ant-oat01-...`) from PTY output.
+
+    With `screen_lines` (the unified flow), read only the rendered screen:
+    escape-stripped output can drop the token's characters that the renderer
+    skipped because the screen already showed them.
+    """
+    if screen_lines is not None:
+        # Never fall back to stripped output: if the screen holds no token,
+        # stripped output is exactly what yields a truncated one.
+        # Claude Code renders the token as its own text element, so it fills
+        # a line by itself. Anything else on the line means the screen
+        # drifted, and a partial match could be a truncated or padded token.
+        for line in screen_lines:
+            candidate = line.strip()
+            if CLAUDE_SETUP_TOKEN.fullmatch(candidate):
+                return candidate if len(candidate) <= MAX_TOKEN_BYTES else None
+        return None
     plain = ESCAPES.sub('', text)
     # Rejoin soft-wrapped lines only if needed; 512-col PTY keeps tokens intact.
     match = CLAUDE_SETUP_TOKEN.search(plain)
@@ -745,6 +922,9 @@ class UnifiedLogin:
         self.lock = threading.Lock()
         self.output = ''
         self.post_code_output = ''
+        # Claude's token is read from the rendered screen (see Screen).
+        self.screen = Screen() if provider == 'claude' else None
+        self.decoder = codecs.getincrementaldecoder('utf-8')('replace')
         self.url = None
         self.user_code = None
         self.prompted = False
@@ -784,12 +964,22 @@ class UnifiedLogin:
             self.ready_to_claim = True
             self.output = ''
             self.post_code_output = ''
+            if self.screen is not None:
+                self.screen = Screen()
 
     def take_post_code_output(self):
         with self.lock:
             text = self.post_code_output
             self.post_code_output = ''
             return text
+
+    def take_screen_lines(self):
+        """The rendered screen's lines, once; the screen is then cleared."""
+        with self.lock:
+            if self.screen is None:
+                return []
+            lines, self.screen = self.screen.lines(), Screen()
+            return lines
 
     def state(self):
         with self.lock:
@@ -808,8 +998,12 @@ class UnifiedLogin:
                     'url': self.url, 'needs_code': self.prompted}
 
     def read(self, data):
-        text = data.decode('utf-8', 'replace')
+        # A multibyte character split across reads must not become
+        # replacement characters, which would shift the screen.
+        text = self.decoder.decode(data)
         with self.lock:
+            if self.screen is not None:
+                self.screen.feed(text)
             if self.code_written:
                 if self.provider == 'claude':
                     # Only claude setup-token prints its token after the code.
@@ -1010,7 +1204,8 @@ def unified_serve(port, digest, provider, binary=None, staging_root=None,
             if login.exit_code != 0:
                 reason = 'failed'
             elif provider == 'claude':
-                token = extract_claude_setup_token(login.take_post_code_output())
+                token = extract_claude_setup_token(login.take_post_code_output(),
+                                                   login.take_screen_lines())
                 if token is None:
                     reason = 'not_subscription'
                 else:
@@ -1034,6 +1229,7 @@ def unified_serve(port, digest, provider, binary=None, staging_root=None,
     finally:
         vault.clear()
         login.take_post_code_output()
+        login.take_screen_lines()
         server.shutdown()
         server.server_close()
         scratch_dir.cleanup()
