@@ -21,7 +21,8 @@ use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use buzz_backend_kubernetes::lifecycle::{
-    annotation, sandbox_resource, CHANNEL, INITIAL_POD, LABEL_MANAGED_BY, MANAGED_BY, OWNER, THREAD,
+    annotation, sandbox_resource, CHANNEL, INITIAL_POD, JOB_SESSION, LABEL_MANAGED_BY, MANAGED_BY,
+    OWNER, THREAD,
 };
 use buzz_backend_kubernetes::provider::{self, stop_named, SandboxOptions, StopState, Target};
 use buzz_backend_kubernetes::wire::{Request as ProviderRequest, Response as ProviderResponse};
@@ -777,6 +778,33 @@ async fn handle_start(
                 &developer.namespace,
                 &sandbox_resource(),
             );
+            // Record the controller's job session UUID on the Sandbox so
+            // Kubernetes observers (such as Order Up) can correlate pod
+            // failures and tombstones immediately without waiting on ACP timeouts.
+            if !req.job_events.scope.session.is_empty() {
+                let patch = json!({
+                    "metadata": {
+                        "annotations": {
+                            JOB_SESSION: req.job_events.scope.session,
+                        }
+                    }
+                });
+                if let Err(err) = sandboxes
+                    .patch(
+                        &sandbox_name,
+                        &kube::api::PatchParams::default(),
+                        &kube::api::Patch::Merge(&patch),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        namespace = %developer.namespace,
+                        sandbox = %sandbox_name,
+                        %err,
+                        "failed to stamp job-session-id annotation on direct-job Sandbox"
+                    );
+                }
+            }
             let pod_uid = sandboxes
                 .get_opt(&sandbox_name)
                 .await
