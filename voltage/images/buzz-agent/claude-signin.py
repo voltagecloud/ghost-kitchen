@@ -216,6 +216,19 @@ def browser_status(config_dir, claude='claude'):
 LOGIN_FILES = ('.claude.json', '.credentials.json')
 
 
+
+# Claude Code reads a long burst of input as a paste and keeps a carriage
+# return inside the burst as part of the pasted text, so the code is never
+# submitted. Enter goes in a separate write after a short pause.
+PASTE_SETTLE_SECONDS = 0.5
+
+
+def submit_code(fd, code, write=os.write, pause=time.sleep):
+    """Type `code` into the terminal at `fd`, then press Enter."""
+    write(fd, code.encode('ascii'))
+    pause(PASTE_SETTLE_SECONDS)
+    write(fd, b'\r')
+
 class Commit:
     """The one decision between a cancel and the login reaching the account
     volume. A control-port cancel and the renames in `promote` take the same
@@ -895,7 +908,7 @@ class Login:
             self.code_written = True
             self.code_at = time.monotonic()
             self.output = ''
-        os.write(self.fd, code.encode('ascii') + b'\r')
+        submit_code(self.fd, code)
         return True
 
     def run(self, deadline, cancelled=None):
@@ -1061,7 +1074,7 @@ class UnifiedLogin:
             self.code_written = True
             self.code_at = time.monotonic()
             self.output = ''
-        os.write(self.fd, code.encode('ascii') + b'\r')
+        submit_code(self.fd, code)
         return True
 
     def _drain_fd(self):
