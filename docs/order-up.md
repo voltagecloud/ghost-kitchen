@@ -53,7 +53,7 @@ flowchart LR
 - `POST /v1/jobs/start` enforces `tool_isolation: true` and `enable_subagents: false`,
   strips untrusted `BUZZ_JOB_EVENT_*` and reserved keys from caller `env`, and starts
   the Sandbox in one atomic call. This disables headless Kubernetes claims.
-- A managed job can [delegate to Buzz workers](swarm-routing.md#delegation-from-a-coder)
+- A managed job can [delegate to Buzz workers](recovery-and-worker-delegation.md#delegating-to-workers-from-a-coder) (tools: [swarm-routing](swarm-routing.md#delegation-from-a-coder))
   through the `buzz-swarm` MCP server. Workers run in separate threads in the
   same channel. The parent keeps the job checkout, reporting credentials and
   responsibility for the final result.

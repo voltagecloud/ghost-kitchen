@@ -517,6 +517,8 @@ A stop record from a Sandbox is not trusted alone. Before the manager marks the 
 
 ### Usage limit during a thread
 
+For how this differs from a mention recovery, with a diagram, see [recovery and worker delegation](recovery-and-worker-delegation.md#usage-limit-continuation).
+
 A session cannot move between accounts or providers. When a session stops with `limit: "usage_limit"` or `limit: "out_of_credits"`, the manager does these steps. A stop with `limit: "account_on_hold"` fails the thread with the reason and does not continue.
 
 1. Mark the account exhausted as described above. The mark applies to all of the owner's workers.

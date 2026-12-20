@@ -25,6 +25,7 @@ relay deployment guide is the [chart README](../deploy/charts/buzz/README.md).
 |---|---|
 | [remote-agents.md](remote-agents.md) | The provider protocol, lifecycle invariants, Kubernetes binding, and relay transport for Sandbox sessions |
 | [server-mention-launch.md](server-mention-launch.md) | How a channel mention starts or restores an agent's Sandbox |
+| [recovery-and-worker-delegation.md](recovery-and-worker-delegation.md) | A guide to restoring ended threads (mention, client and usage-limit recovery) and to delegating from a coder through `buzz-swarm` |
 | [swarm-routing.md](swarm-routing.md) | Routing-layer multi-worker swarms with duplicate personas, dynamic worker additions, and parent-thread fan-in |
 | [agent-gateway-key.md](agent-gateway-key.md) | Gateway keys: how a Paseo daemon acts for its owner |
 | [hosted-channel-management.md](hosted-channel-management.md) | Grant permissions that let the hosted daemon create channels and manage members for its owner |

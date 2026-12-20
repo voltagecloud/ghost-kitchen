@@ -46,6 +46,8 @@ The feature is disabled by default in the manager.
 Encrypted control requests (`deploy`, `stop`, `recover`) remain supported.
 Concurrent control-request and mention launches converge through the provider's existing thread identity.
 
+See the [recovery and worker delegation guide](recovery-and-worker-delegation.md#recovering-an-ended-thread) for the full rule, examples and retry steps.
+
 ## Durability and limits
 
 Each registration has a separate `buzz-mention-inbox-*` Secret.
@@ -139,4 +141,4 @@ These tests do not establish real-cluster or model-runtime behavior.
 | `inbox_lease_unavailable` | Check for another manager replica. After a crash, allow up to six minutes for takeover. |
 | `mention_capacity_exceeded` | Inspect backlog size and registration count without printing Secret contents. Escalate before changing or deleting the journal. |
 | `mention_relay_failed` | Check relay connectivity and the agent's channel membership. |
-| Ended-session reply | The session could not be restored: no checkpoint, a concurrent recovery, a session that ended after (or within 60s before) the mention, a shared-task mention, or a scheduled workflow prompt. Mention the agent in a new channel thread, or have the owner mention it in the thread again. |
+| Ended-session reply | The session could not be restored: no checkpoint, a concurrent recovery, a session that ended after the mention, or within 60 seconds before it (the end must be strictly earlier than `created_at - 60s`, so exactly 60 is refused), a shared-task mention, or a scheduled workflow prompt. Mention the agent in a new channel thread, or have the owner mention it in the thread again. |
