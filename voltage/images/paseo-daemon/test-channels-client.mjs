@@ -1140,8 +1140,12 @@ test("mention pills in personal assistant chats insert references only, for the 
   const agent = globalThis.taskAgent = {
     hostId: "host", workspaceId: "ws", provider: "codex", cwd: payments.path, metadata: {},
   };
+  // Paseo's public reads, as `usePaseo()` gives them. The composer's own agent has no `cwd` (Paseo 0.21.6).
+  Object.defineProperty(globalThis.paseoHost.workspaces, "ref", { value: (id) => ({ current: () => globalThis.paseoHost.workspaces[id] ?? null }) });
+  globalThis.paseoHost.agents = { ref: () => ({ current: () => globalThis.taskAgent }) };
   const composer = {
-    context: "agent", agent, prompt: "ask @", setPrompt: text => edits.push(text), focus: options => focuses.push(options),
+    context: "agent", prompt: "ask @", setPrompt: text => edits.push(text), focus: options => focuses.push(options),
+    get agent() { return { provider: agent.provider, metadata: agent.metadata }; },
   };
   let agentId = "one";
   globalThis.mentionComposers = (query) => { assert.deepEqual(query, { agentId }); return [composer]; };
@@ -1291,7 +1295,55 @@ test("mention pills in personal assistant chats insert references only, for the 
   assert.equal(edits.length, base, "the working directory changed since the pill rendered");
   agent.cwd = payments.path;
 
+  // A workspace or mapping that moves while the press awaits, with no cwd on the composer's agent, edits nothing.
+  agentId = "fresh-6";
+  await render("@al");
+  const movedWorkspace = choices()[0];
+  wait = Promise.withResolvers();
+  let inFlight;
+  await act(async () => { inFlight = movedWorkspace.onPress(); });
+  workspace.directory = "/elsewhere";
+  await act(async () => { wait.resolve(); await inFlight; });
+  assert.equal(edits.length, base, "the workspace moved before React committed");
+  wait = undefined;
+  workspace.directory = payments.path;
+  agentId = "fresh-7";
+  await render("@al");
+  const remapped = choices()[0];
+  wait = Promise.withResolvers();
+  await act(async () => { inFlight = remapped.onPress(); });
+  await app.publish("channels.activity", { ...activity, channels: [{ ...payments, channel: quiet.channel }] });
+  await act(async () => { wait.resolve(); await inFlight; });
+  assert.equal(edits.length, base, "the path now maps to another channel");
+  wait = undefined;
+  await app.publish("channels.activity", activity);
+  agentId = "fresh-8";
+  await render("@al");
+  const hostMoved = choices()[0];
+  workspace.hostId = "other";
+  await act(() => hostMoved.onPress());
+  assert.equal(edits.length, base, "the workspace is on another host");
+  workspace.hostId = "host";
+
+  // A press never accepts a permission or roster confirmed before it: a background read in flight is waited for, then repeated.
+  // Hold the roster's 30 s refresh timers, so the test fires one by hand.
+  const realSetTimeout = globalThis.setTimeout, held = [];
+  globalThis.setTimeout = (fn, ms, ...rest) => ms === 30_000 ? (held.push(fn), { unref() {} }) : realSetTimeout(fn, ms, ...rest);
+  agentId = "fresh-9";
+  await render("@al");
+  const early = choices()[0];
+  wait = Promise.withResolvers();
+  await act(async () => { held.splice(0).forEach((fn) => fn()); });
+  await act(async () => { inFlight = early.onPress(); });
+  role = "guest";
+  await act(async () => { wait.resolve(); await inFlight; });
+  assert.equal(edits.length, base, "the viewer became a guest while a background roster read ran");
+  role = "member";
+  wait = undefined;
+  globalThis.setTimeout = realSetTimeout;
+
   // A press queued in one tab never edits another tab's composer.
+  agentId = "cross-1";
   await render("@al");
   wait = Promise.withResolvers();
   const crossTab = choices()[0];

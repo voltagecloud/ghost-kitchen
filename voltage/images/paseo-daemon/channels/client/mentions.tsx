@@ -2,7 +2,7 @@
 // member picker from the channel's roster (`channel.members`).
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginComposerItemProps, PluginComposerPillItemProps } from "@getpaseo/plugin/client";
-import { useAgent, useComposer, useComposers, useWorkspace } from "@getpaseo/plugin/client";
+import { useAgent, useComposer, useComposers, usePaseo, useWorkspace } from "@getpaseo/plugin/client";
 import { Combobox, ComposerPill, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -79,7 +79,8 @@ function MentionPicker({ options, load, onSelect }: {
 }
 
 /** The composer item, bound to this client. */
-export function contributeMentions(client: PluginClientContext, useActivity: () => ActivitySnapshot | null) {
+export function contributeMentions(client: PluginClientContext, useActivity: () => ActivitySnapshot | null,
+  readActivity: () => ActivitySnapshot | null = () => null) {
   const pills = typeof client.addComposerPillItem === "function" && typeof useComposers === "function";
 
   /**
@@ -131,6 +132,11 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       latest: () => pending ?? Promise.resolve(last),
       refresh,
       retry: () => pending ?? (stopped ? Promise.resolve(last) : start()),
+      /** A read that began after this call: a read already running is awaited, never joined. */
+      async confirm() {
+        while (pending) await pending;
+        return stopped ? last : start();
+      },
       want(next: boolean) {
         wanted = next;
         if (next) void refresh();
@@ -166,6 +172,7 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       latest: () => reader.current?.latest() ?? idle(),
       refresh: () => reader.current?.refresh() ?? idle(),
       retry: () => reader.current?.retry() ?? idle(),
+      confirm: () => reader.current?.confirm() ?? idle(),
     };
   }
 
@@ -191,7 +198,7 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       const mapped = privateChannelOf(activity, directory ?? undefined, agent.cwd);
       if (!mapped) return null;
       return <Matches key={JSON.stringify(["private", host.id, workspaceId, agentId, agent.provider, agent.cwd, mapped.channel])}
-        agentId={agentId} channel={mapped.channel} binding={JSON.stringify(["private", agent.provider, agent.cwd])}
+        agentId={agentId} workspaceId={workspaceId} hostId={host.id} channel={mapped.channel} binding={JSON.stringify(["private", agent.provider, agent.cwd])}
         prompt={composer.prompt} compact={layout.compact} privateChat />;
     }
     if (metadata[CHANNEL_KEY] !== agent.metadata?.[CHANNEL_KEY] ||
@@ -207,11 +214,13 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       prompt={composer.prompt} compact={layout.compact} />;
   }
 
-  function Matches({ channel, agentId, binding, prompt, compact, privateChat = false }: {
-    channel: string; agentId: string; binding: string; prompt: string; compact: boolean; privateChat?: boolean;
+  function Matches({ channel, agentId, workspaceId, hostId, binding, prompt, compact, privateChat = false }: {
+    channel: string; agentId: string; workspaceId?: string; hostId?: string; binding: string; prompt: string; compact: boolean;
+    privateChat?: boolean;
   }) {
     const members = useMembers(channel, true);
-    const { retry } = members;
+    const { confirm } = members;
+    const paseo = usePaseo();
     // A private chat never gets `@Name`: only the key's reference, which wakes no one by itself.
     const shape = (list: MentionOption[]) => privateChat
       ? list.flatMap((item) => privateOption(item) ?? []) : list;
@@ -227,10 +236,30 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       selecting.current = false;
       return () => { active.current = null; };
     }, [draft]);
+    // The composer's agent has no working directory, so a private press reads the live agent and workspace
+    // through Paseo and maps them again by the latest activity; the original host, workspace and channel must still hold.
+    const privateStillMapped = (provider: string, liveMetadata: Record<string, unknown>) => {
+      if (!workspaceId || !hostId || !isPersonalProvider(provider)) return false;
+      const agentRef = paseo.agents.ref(agentId);
+      const workspaceRef = paseo.workspaces.ref(workspaceId);
+      const agent = agentRef.current() as Record<string, any> | null;
+      const workspace = workspaceRef.current() as Record<string, any> | null;
+      if (!agent || !workspace) return false;
+      if ((agent.hostId ?? hostId) !== hostId || (workspace.hostId ?? hostId) !== hostId) return false;
+      if ((agent.workspaceId ?? agentRef.workspaceId) !== workspaceId || workspace.background || workspace.archivingAt) return false;
+      const agentMetadata = agent.metadata ?? {};
+      if ([liveMetadata, agentMetadata].some((record) => record[CHANNEL_KEY] !== undefined || record[THREAD_KEY] !== undefined)) return false;
+      const cwd = agent.cwd ?? agentRef.cwd;
+      if (agent.provider !== provider || JSON.stringify(["private", agent.provider, cwd]) !== binding) return false;
+      const directory = workspace.directory ?? workspace.workspaceDirectory ?? workspaceRef.directory;
+      return privateChannelOf(readActivity(), directory ?? undefined, cwd ?? undefined)?.channel === channel;
+    };
     const choose = async (option: MentionOption) => {
       if (active.current !== draft || selecting.current) return;
       selecting.current = true;
-      const fresh = await retry();
+      // Wait out any read already running, then read again: a selection never accepts a permission or roster
+      // that was confirmed before the press.
+      const fresh = await confirm();
       if (active.current !== draft) return;
       selecting.current = false;
       const current = shape(fresh.options).find(item => item.id === option.id && item.text === option.text &&
@@ -244,8 +273,7 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       if (liveComposers.length !== 1 || live.context !== "agent" || live.prompt !== prompt) return;
       const liveMetadata = live.agent.metadata ?? {};
       const bound = privateChat
-        ? JSON.stringify(["private", live.agent.provider, live.agent.cwd ?? JSON.parse(binding)[2]]) === binding &&
-          isPersonalProvider(live.agent.provider) && liveMetadata[CHANNEL_KEY] === undefined && liveMetadata[THREAD_KEY] === undefined
+        ? privateStillMapped(live.agent.provider, liveMetadata)
         : live.agent.provider === PROVIDER &&
           JSON.stringify([liveMetadata[CHANNEL_KEY], liveMetadata[THREAD_KEY]]) === binding;
       if (!bound) return;

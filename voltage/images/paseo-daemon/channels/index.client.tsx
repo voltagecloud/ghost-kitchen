@@ -77,7 +77,7 @@ export function registerClient(client: PluginClientContext, useRead?: Parameters
       id: "buzz-channel-activity", title: "Ghost Kitchen thread status", icon: "MessagesSquare",
       Component: workspaceStatusItem(client, useActivity, useInbox),
     }),
-    contributeMentions(client, useActivity),
+    contributeMentions(client, useActivity, store.read),
     contributeHandoffs(client, useGoals),
     contributeSpeakers(client),
     contributeDownloads(client),

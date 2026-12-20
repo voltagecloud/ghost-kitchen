@@ -837,7 +837,8 @@ The chat's Paseo workspace must be a live workspace on the same host. Its direct
 A chat with a recorded Ghost Kitchen channel or thread, a missing or ambiguous mapping, or another provider shows nothing.
 A suggestion in a personal chat inserts the member's `nostr:npub1…` reference, never `@Name`, and only edits the draft: it posts, sends, wakes and notifies no one.
 The reference becomes a mention only if you later post it to the channel yourself.
-Choosing one checks permission, the roster, the chat's provider and working directory, and the live draft again.
+Choosing one waits for any roster read already running, then reads permission and the roster again, so a press never uses a check from before it.
+It then reads the live agent and workspace through Paseo (the composer's own agent has no working directory), maps them again from the latest activity, and requires the original host, workspace and channel, the chat's provider and working directory, and the live draft.
 A Gemini work account has the same provider id pattern, so it gets the same reference-only pills.
 Other providers stay unchanged. Each active list checks posting permission and reads the roster on opening and every 30 seconds.
 A change can take until the next refresh to appear. Selecting a pill checks permission, identity and the live draft again.
