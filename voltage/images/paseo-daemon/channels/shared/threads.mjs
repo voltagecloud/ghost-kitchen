@@ -215,6 +215,41 @@ export function channelOf(snapshot, directory) {
 }
 
 /**
+ * Whether `provider` is a native personal assistant: the profile's Claude or
+ * Codex, or a work account provider (usage/server/work-accounts.mjs
+ * WORK_ACCOUNT_PROVIDER_ID). Gemini work accounts share the account pattern;
+ * the plugin cannot tell them apart and offers them the same reference-only
+ * suggestions, which post nothing.
+ */
+export const isPersonalProvider = (provider) =>
+  typeof provider === "string" && /^(claude|codex|wa-[a-z2-7]{26})$/.test(provider);
+
+const trimSlashes = (directory) => (directory.length > 1 ? directory.replace(/\/+$/, "") : directory);
+
+/**
+ * The one channel a personal chat may take suggestions from, or null. The
+ * snapshot must be live, the Paseo workspace's directory and the agent's
+ * working directory must be the same string, and exactly one channel summary
+ * must have that path. A summary that says the viewer cannot post is no match.
+ */
+export function privateChannelOf(snapshot, directory, cwd) {
+  if (!snapshot || snapshot.status !== "live" || typeof directory !== "string" || typeof cwd !== "string") return null;
+  if (!directory || trimSlashes(directory) !== trimSlashes(cwd)) return null;
+  const path = trimSlashes(directory);
+  const found = snapshot.channels.filter((channel) => channel.path === path);
+  return found.length === 1 && found[0].canPost !== false && typeof found[0].channel === "string" ? found[0] : null;
+}
+
+/**
+ * A picker option for a private chat: always the `nostr:npub1…` reference of
+ * the member's key, never `@Name`, so the draft names a member by key and no
+ * later edit changes whom it refers to. Null for a key that is not hex.
+ */
+export function privateOption(option) {
+  return /^[0-9a-f]{64}$/.test(option.id) ? { ...option, text: memberUri(option.id) } : null;
+}
+
+/**
  * The text a composer control inserts for a mention into a composer holding
  * `prompt`. The control cannot see the cursor, so text in the prompt gets a
  * leading space: `@` right after a word (`hi@Bob`) is no mention.

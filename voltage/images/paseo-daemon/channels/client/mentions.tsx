@@ -2,12 +2,15 @@
 // member picker from the channel's roster (`channel.members`).
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginComposerItemProps, PluginComposerPillItemProps } from "@getpaseo/plugin/client";
-import { useAgent, useComposer, useComposers } from "@getpaseo/plugin/client";
+import { useAgent, useComposer, useComposers, useWorkspace } from "@getpaseo/plugin/client";
 import { Combobox, ComposerPill, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { channelMembers, channelViewerRole, type ActivitySnapshot, type ChannelMember } from "../shared/contracts";
-import { CHANNEL_KEY, PROVIDER, channelOf, completeMention, mentionOptions, mentionSuggestions, mentionText, typedMention } from "../shared/threads.mjs";
+import {
+  CHANNEL_KEY, PROVIDER, channelOf, completeMention, isPersonalProvider, mentionOptions, mentionSuggestions, mentionText,
+  privateChannelOf, privateOption, typedMention,
+} from "../shared/threads.mjs";
 import { THREAD_KEY } from "../shared/handoffs.mjs";
 import { routeOf } from "../shared/thread-view.mjs";
 
@@ -172,10 +175,25 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
     const composers = useComposers({ agentId });
     const agent = useAgent(agentId);
     const activity = useActivity();
+    // The Paseo workspace's own directory, only while it is this host's live workspace.
+    const directory = useWorkspace(workspaceId, (workspace) =>
+      workspace.hostId === host.id && !workspace.background && !workspace.archivingAt ? workspace.directory : null);
     const composer = composers[0];
-    if (composers.length !== 1 || composer.context !== "agent" || composer.agent.provider !== PROVIDER ||
-        agent?.provider !== PROVIDER || agent.hostId !== host.id || agent.workspaceId !== workspaceId) return null;
-    const metadata = composer.agent.metadata;
+    if (composers.length !== 1 || composer.context !== "agent" || !agent || composer.agent.provider !== agent.provider ||
+        agent.hostId !== host.id || agent.workspaceId !== workspaceId) return null;
+    const typed = typedMention(composer.prompt);
+    if (!typed || /[\\/]/.test(typed.query)) return null;
+    const metadata = composer.agent.metadata ?? {};
+    if (agent.provider !== PROVIDER) {
+      // A personal assistant chat has no recorded channel: a recorded one means another binding, so suggest nothing.
+      if (!isPersonalProvider(agent.provider) || [metadata, agent.metadata ?? {}].some((record) =>
+        record[CHANNEL_KEY] !== undefined || record[THREAD_KEY] !== undefined)) return null;
+      const mapped = privateChannelOf(activity, directory ?? undefined, agent.cwd);
+      if (!mapped) return null;
+      return <Matches key={JSON.stringify(["private", host.id, workspaceId, agentId, agent.provider, agent.cwd, mapped.channel])}
+        agentId={agentId} channel={mapped.channel} binding={JSON.stringify(["private", agent.provider, agent.cwd])}
+        prompt={composer.prompt} compact={layout.compact} privateChat />;
+    }
     if (metadata[CHANNEL_KEY] !== agent.metadata?.[CHANNEL_KEY] ||
         metadata[THREAD_KEY] !== agent.metadata?.[THREAD_KEY]) return null;
     const recorded = metadata[CHANNEL_KEY];
@@ -183,17 +201,21 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
     if (metadata[THREAD_KEY] !== undefined && !route) return null;
     const channel = route?.channel ?? (recorded === undefined && activity?.status === "live"
       ? channelOf(activity, agent.cwd)?.channel : recorded);
-    const typed = typedMention(composer.prompt);
-    if (typeof channel !== "string" || !channel || !typed || /[\\/]/.test(typed.query)) return null;
+    if (typeof channel !== "string" || !channel) return null;
     return <Matches key={JSON.stringify([host.id, workspaceId, agentId, channel, recorded, route?.root])}
       agentId={agentId} channel={channel} binding={JSON.stringify([recorded, metadata[THREAD_KEY]])}
       prompt={composer.prompt} compact={layout.compact} />;
   }
 
-  function Matches({ channel, agentId, binding, prompt, compact }: {
-    channel: string; agentId: string; binding: string; prompt: string; compact: boolean;
+  function Matches({ channel, agentId, binding, prompt, compact, privateChat = false }: {
+    channel: string; agentId: string; binding: string; prompt: string; compact: boolean; privateChat?: boolean;
   }) {
-    const { options, retry } = useMembers(channel, true);
+    const members = useMembers(channel, true);
+    const { retry } = members;
+    // A private chat never gets `@Name`: only the key's reference, which wakes no one by itself.
+    const shape = (list: MentionOption[]) => privateChat
+      ? list.flatMap((item) => privateOption(item) ?? []) : list;
+    const options = useMemo(() => shape(members.options), [members.options, privateChat]);
     const toast = useToast();
     // Invalidate retained press handlers on draft edits, tab changes and
     // unmount, including while a fresh permission and roster read runs.
@@ -211,7 +233,7 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       const fresh = await retry();
       if (active.current !== draft) return;
       selecting.current = false;
-      const current = fresh.options.find(item => item.id === option.id && item.text === option.text &&
+      const current = shape(fresh.options).find(item => item.id === option.id && item.text === option.text &&
         item.name === option.name && item.description === option.description);
       if (!current) {
         toast.error("Channel members changed or could not be verified. Choose again.");
@@ -219,9 +241,14 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       }
       const liveComposers = client.composers({ agentId });
       const live = liveComposers[0];
-      if (liveComposers.length !== 1 || live.context !== "agent" || live.prompt !== prompt ||
-          live.agent.provider !== PROVIDER ||
-          JSON.stringify([live.agent.metadata[CHANNEL_KEY], live.agent.metadata[THREAD_KEY]]) !== binding) return;
+      if (liveComposers.length !== 1 || live.context !== "agent" || live.prompt !== prompt) return;
+      const liveMetadata = live.agent.metadata ?? {};
+      const bound = privateChat
+        ? JSON.stringify(["private", live.agent.provider, live.agent.cwd ?? JSON.parse(binding)[2]]) === binding &&
+          isPersonalProvider(live.agent.provider) && liveMetadata[CHANNEL_KEY] === undefined && liveMetadata[THREAD_KEY] === undefined
+        : live.agent.provider === PROVIDER &&
+          JSON.stringify([liveMetadata[CHANNEL_KEY], liveMetadata[THREAD_KEY]]) === binding;
+      if (!bound) return;
       const next = completeMention(prompt, current);
       if (next === null) return;
       live.setPrompt(next);

@@ -1125,3 +1125,200 @@ test("mention pills follow the posting session, recheck identity and edit only i
   await render("@");
   assert.deepEqual(choices(), []);
 });
+
+test("mention pills in personal assistant chats insert references only, for the exactly mapped workspace", async (t) => {
+  const { CHANNEL_KEY, PROVIDER, memberUri, resolveMentions } = await import("./channels/shared/threads.mjs");
+  const { THREAD_KEY } = await import("./channels/shared/handoffs.mjs");
+  const account = `wa-${"a".repeat(26)}`;
+  const person = { pubkey: hex(10), name: "Sam", role: "member" };
+  const alice = { pubkey: hex(12), name: "Alice", role: "member" };
+  const bot = { pubkey: hex(11), name: "Scout", role: "bot" };
+  let members = [person, alice, bot], role = "member", wait;
+  const edits = [], focuses = [], calls = [], pills = new Map();
+  const workspace = { id: "ws", hostId: "host", directory: `${payments.path}/`, background: false, archivingAt: null };
+  globalThis.paseoHost = { workspaces: { ws: workspace } };
+  const agent = globalThis.taskAgent = {
+    hostId: "host", workspaceId: "ws", provider: "codex", cwd: payments.path, metadata: {},
+  };
+  const composer = {
+    context: "agent", agent, prompt: "ask @", setPrompt: text => edits.push(text), focus: options => focuses.push(options),
+  };
+  let agentId = "one";
+  globalThis.mentionComposers = (query) => { assert.deepEqual(query, { agentId }); return [composer]; };
+  const app = fixture({ pills, rpc: async (name, input) => {
+    calls.push([name, input.channel]);
+    if (name === "channel.role") return { role };
+    assert.equal(name, "channel.members");
+    if (wait) await wait.promise;
+    return { members };
+  } });
+  let view;
+  t.after(async () => {
+    await act(() => view?.unmount());
+    app.cleanup();
+    delete globalThis.taskAgent;
+    delete globalThis.paseoHost;
+    delete globalThis.mentionComposers;
+  });
+  let snapshot = activity;
+  app.publish("channels.activity", snapshot);
+  const { Component } = pills.get("buzz-mention-matches");
+  const render = async (prompt, compact = false) => {
+    composer.prompt = prompt;
+    const element = React.createElement(Component, { agentId, workspaceId: "ws", host: { id: "host" }, layout: { compact }, theme });
+    await act(async () => { if (view) view.update(element); else view = create(element); });
+  };
+  const choices = () => view.root.findAllByType("ComposerPill").map(node => node.props);
+  const sideEffects = () => calls.filter(([name]) => name !== "channel.role" && name !== "channel.members");
+
+  // Both base providers and an account alias, on a desktop and a compact layout, give references only.
+  for (const provider of ["codex", "claude", account]) {
+    agent.provider = provider;
+    agentId = `chat-${provider}`;
+    for (const compact of [false, true]) {
+      const before = edits.length;
+      await render("ask @s", compact);
+      assert.deepEqual(choices().map(p => p.label), ["@Sam", "@Scout · Agent"]);
+      await act(() => choices()[0].onPress());
+      assert.equal(edits.length, before + 1);
+      assert.equal(edits.at(-1), `ask ${memberUri(person.pubkey)} `, `${provider} inserts a reference, not @Sam`);
+      assert.ok(!edits.at(-1).includes("@"));
+      assert.deepEqual(resolveMentions(edits.at(-1), members).mentions.map(m => m.pubkey), [person.pubkey]);
+      assert.deepEqual(focuses.at(-1), { selection: { start: edits.at(-1).length, end: edits.at(-1).length } });
+    }
+  }
+  assert.equal(calls.every(([, channel]) => channel === payments.channel), true);
+  assert.deepEqual(sideEffects(), [], "autocomplete reads only the role and the roster");
+
+  // Only the final token completes; plain prose, paths and code stay alone.
+  for (const text of ["hi", "mail@sam", "ask @Sam ", "@src/file", "`@Sam`"]) {
+    await render(text);
+    assert.deepEqual(choices(), []);
+  }
+
+  // Wrong or missing mapping shows nothing.
+  const none = (label) => async () => { await render("@"); assert.deepEqual(choices(), [], label); };
+  agent.cwd = "/elsewhere/workspaces/payments";
+  await none("cwd differs from the mapped path")();
+  agent.cwd = payments.path;
+  workspace.directory = "/elsewhere";
+  await none("workspace directory differs")();
+  workspace.directory = payments.path;
+  await render("@");
+  assert.equal(choices().length, 3);
+  workspace.hostId = "other";
+  await none("workspace on another host")();
+  workspace.hostId = "host";
+  workspace.archivingAt = 1;
+  await none("archiving workspace")();
+  workspace.archivingAt = null;
+  workspace.background = true;
+  await none("background workspace")();
+  workspace.background = false;
+  await app.publish("channels.activity", { ...activity, channels: [quiet, agents] });
+  await none("no channel at the path")();
+  await app.publish("channels.activity", { ...activity, channels: [payments, { ...agents, path: payments.path }] });
+  await none("two channels at the path are ambiguous")();
+  await app.publish("channels.activity", { ...activity, channels: [{ ...payments, canPost: false }] });
+  await none("a channel the viewer cannot post to")();
+  await app.publish("channels.activity", { ...activity, status: "stale" });
+  await none("stale activity")();
+  await app.publish("channels.activity", activity);
+  agent.metadata = { [CHANNEL_KEY]: quiet.channel };
+  await none("a recorded channel on a personal chat")();
+  agent.metadata = { [THREAD_KEY]: `buzz://message?channel=${payments.channel}&id=${hex(1)}` };
+  await none("a recorded thread on a personal chat")();
+  agent.metadata = {};
+  for (const provider of ["gemini", "other", "claude-code", "wa-short"]) {
+    agent.provider = provider;
+    await none(`provider ${provider}`)();
+  }
+  agent.provider = "codex";
+  role = "guest";
+  await none("guest role")();
+  role = "member";
+  agent.workspaceId = "elsewhere";
+  await none("agent in another workspace")();
+  agent.workspaceId = "ws";
+  agent.hostId = "other";
+  await none("agent on another host")();
+  agent.hostId = "host";
+
+  // A selection rechecks identity, roster, permission and draft before editing.
+  agentId = "stale";
+  await render("@sa");
+  const base = edits.length;
+  const press = choices()[0];
+  members = [alice];
+  await act(() => press.onPress());
+  assert.equal(edits.length, base, "the member left the roster");
+  members = [person, alice, bot];
+  agentId = "fresh-1";
+  await render("@al");
+  const changedRole = choices()[0];
+  role = "guest";
+  await act(() => changedRole.onPress());
+  assert.equal(edits.length, base, "permission was withdrawn");
+  role = "member";
+  agentId = "fresh-2";
+  await render("@al");
+  const typedMore = choices()[0];
+  wait = Promise.withResolvers();
+  let pending;
+  await act(async () => { pending = typedMore.onPress(); });
+  await render("@ali");
+  await act(async () => { wait.resolve(); await pending; });
+  assert.equal(edits.length, base, "the draft changed while the roster loaded");
+  wait = undefined;
+  agentId = "fresh-3";
+  await render("@al");
+  const swapped = choices()[0];
+  composer.prompt = "a new draft before React renders";
+  await act(() => swapped.onPress());
+  assert.equal(edits.length, base, "live draft differs");
+  agentId = "fresh-4";
+  await render("@al");
+  const reprovided = choices()[0];
+  agent.provider = "claude";
+  await act(() => reprovided.onPress());
+  assert.equal(edits.length, base, "the provider changed since the pill rendered");
+  agent.provider = "codex";
+  agentId = "fresh-5";
+  await render("@al");
+  const moved = choices()[0];
+  agent.cwd = "/elsewhere/workspaces/payments";
+  await act(() => moved.onPress());
+  assert.equal(edits.length, base, "the working directory changed since the pill rendered");
+  agent.cwd = payments.path;
+
+  // A press queued in one tab never edits another tab's composer.
+  await render("@al");
+  wait = Promise.withResolvers();
+  const crossTab = choices()[0];
+  await act(async () => { pending = crossTab.onPress(); });
+  agentId = "other-tab";
+  composer.prompt = "@al";
+  await render("@al");
+  await act(async () => { wait.resolve(); await pending; });
+  await act(() => crossTab.onPress());
+  assert.equal(edits.length, base, "stale press from the previous tab");
+  wait = undefined;
+  assert.deepEqual(sideEffects(), [], "no step posted, sent, woke or notified");
+});
+
+test("the plugin does not offer personal chat suggestions where Buzz thread sessions already own them", async (t) => {
+  const { PROVIDER } = await import("./channels/shared/threads.mjs");
+  const pills = new Map();
+  globalThis.paseoHost = { workspaces: { ws: { id: "ws", hostId: "host", directory: quiet.path } } };
+  const agent = globalThis.taskAgent = { hostId: "host", workspaceId: "ws", provider: PROVIDER, cwd: quiet.path, metadata: {} };
+  const composer = { context: "agent", agent, prompt: "@", setPrompt() { throw new Error("no edit"); }, focus() {} };
+  globalThis.mentionComposers = () => [composer];
+  const app = fixture({ pills, rpc: async (name) => name === "channel.role" ? { role: "member" } : { members: [{ pubkey: hex(12), name: "Alice", role: "member" }] } });
+  let view;
+  t.after(async () => { await act(() => view?.unmount()); app.cleanup(); delete globalThis.taskAgent; delete globalThis.paseoHost; delete globalThis.mentionComposers; });
+  app.publish("channels.activity", activity);
+  await act(async () => { view = create(React.createElement(pills.get("buzz-mention-matches").Component,
+    { agentId: "a", workspaceId: "ws", host: { id: "host" }, layout: { compact: false }, theme })); });
+  // A thread session keeps its `@Name` text: only private chats are reference-only.
+  assert.equal(view.root.findAllByType("ComposerPill").length, 1);
+});

@@ -832,6 +832,13 @@ There is no cursor getter, so only the final token completes. The pill API cover
 
 A recorded thread or channel takes precedence over the working directory. Conflicting thread metadata suppresses suggestions.
 For an unbound thread session the working directory must exactly match a workspace path in live channel activity.
+Normal personal assistant chats (Codex, Claude and their work-account aliases) get the same pills in a workspace that maps to exactly one channel.
+The chat's Paseo workspace must be a live workspace on the same host. Its directory, the session's working directory and exactly one live channel path must be the same, and the channel must not say you cannot post.
+A chat with a recorded Ghost Kitchen channel or thread, a missing or ambiguous mapping, or another provider shows nothing.
+A suggestion in a personal chat inserts the member's `nostr:npub1…` reference, never `@Name`, and only edits the draft: it posts, sends, wakes and notifies no one.
+The reference becomes a mention only if you later post it to the channel yourself.
+Choosing one checks permission, the roster, the chat's provider and working directory, and the live draft again.
+A Gemini work account has the same provider id pattern, so it gets the same reference-only pills.
 Other providers stay unchanged. Each active list checks posting permission and reads the roster on opening and every 30 seconds.
 A change can take until the next refresh to appear. Selecting a pill checks permission, identity and the live draft again.
 Failed reads hide the pills. A changed draft or tab cancels the pending edit.
