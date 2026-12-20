@@ -38,6 +38,7 @@ mod mobile_launch;
 mod model_policy;
 mod paseo;
 mod plan;
+mod pod_failure_watch;
 mod private_workers;
 mod profile;
 mod reconcile;

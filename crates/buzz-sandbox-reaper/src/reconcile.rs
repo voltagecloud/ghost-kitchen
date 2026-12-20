@@ -65,7 +65,7 @@ const MAX_LIST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECEIPT_BYTES: usize = 4096;
 
 /// Every `state` label value, so a state that empties is reported as 0.
-pub const STATE_LABELS: [&str; 11] = [
+pub const STATE_LABELS: [&str; 12] = [
     "ignored",
     "binding",
     "bind_abandoned",
@@ -74,6 +74,7 @@ pub const STATE_LABELS: [&str; 11] = [
     "draining",
     "ending",
     "completed",
+    "failed",
     "replaced",
     "lost",
     "ended",
@@ -237,6 +238,7 @@ fn state_label(state: &State) -> &'static str {
         State::Draining => "draining",
         State::Ending { .. } => "ending",
         State::Completed { .. } => "completed",
+        State::Failed { .. } => "failed",
         State::Replaced => "replaced",
         State::Lost { .. } => "lost",
         State::Ended { .. } => "ended",
@@ -525,7 +527,7 @@ impl<S: CheckpointStore> Reconciler<S> {
                 return Err("checkpoint evidence is unavailable; defer reconciliation".into());
             }
             let hold_since = match state {
-                State::Completed { .. } => {
+                State::Completed { .. } | State::Failed { .. } => {
                     *memory.completed_since.entry(uid.clone()).or_insert(now)
                 }
                 _ => now,

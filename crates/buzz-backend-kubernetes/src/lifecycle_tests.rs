@@ -117,6 +117,8 @@ fn active_completed_and_replaced() {
     assert_eq!(classify_one(&bound(10, Container::Running)), State::Active);
     let terminated = Container::Terminated {
         finished_at: Some(t(5)),
+        exit_code: Some(0),
+        reason: Some("Completed".into()),
         message: Some("m".into()),
     };
     assert_eq!(
@@ -124,6 +126,42 @@ fn active_completed_and_replaced() {
         State::Completed {
             finished_at: Some(t(5)),
             message: Some("m".into())
+        }
+    );
+    let crashed = Container::Terminated {
+        finished_at: Some(t(6)),
+        exit_code: Some(1),
+        reason: Some("Error".into()),
+        message: None,
+    };
+    assert_eq!(
+        classify_one(&bound(10, crashed)),
+        State::Failed {
+            exit_code: Some(1),
+            finished_at: Some(t(6)),
+            reason: Some("Error".into()),
+        }
+    );
+    assert_eq!(
+        classify_one(&bound(
+            FATAL_START_GRACE_SECS - 1,
+            Container::WaitingFatal {
+                reason: "ImagePullBackOff".into(),
+            }
+        )),
+        State::BindingIncomplete { expired: false }
+    );
+    assert_eq!(
+        classify_one(&bound(
+            FATAL_START_GRACE_SECS,
+            Container::WaitingFatal {
+                reason: "ImagePullBackOff".into(),
+            }
+        )),
+        State::Failed {
+            exit_code: None,
+            finished_at: None,
+            reason: Some("ImagePullBackOff".into()),
         }
     );
     let replaced = Observation {
@@ -284,7 +322,11 @@ fn observation_reads_live_objects() {
     assert!(pod.owned);
     assert!(matches!(
         &pod.container,
-        Container::Terminated { message: Some(m), finished_at: Some(_) } if m == "{}"
+        Container::Terminated {
+            message: Some(m),
+            finished_at: Some(_),
+            ..
+        } if m == "{}"
     ));
     assert_eq!(classify_one(&observed), State::Draining);
 }
@@ -385,6 +427,7 @@ fn reasons_round_trip_and_checkpoint_markers_are_not_keys() {
     for reason in [
         EndedReason::Stopped,
         EndedReason::Completed,
+        EndedReason::Failed,
         EndedReason::Replaced,
         EndedReason::Lost,
         EndedReason::BindingFailed,

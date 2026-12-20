@@ -121,6 +121,7 @@ pub fn needs_evidence(state: &State) -> bool {
             | State::BindingIncomplete { expired: true }
             | State::Ending { .. }
             | State::Completed { .. }
+            | State::Failed { .. }
             | State::Replaced
             | State::Lost { confirmed: true }
     )
@@ -144,6 +145,33 @@ pub fn plan(
             tombstone(EndedReason::BindingFailed, evidence)
         }
         State::Ending { reason } => tombstone(*reason, evidence),
+        State::Failed { .. } => match evidence {
+            // A non-zero exit that still produced a verified receipt or
+            // quarantine archive (e.g., failed final save on spot reclaim)
+            // tombstones as `completed` so its workspace recovery path stays
+            // identical.
+            Evidence::Verified(_) | Evidence::Quarantined(_) => {
+                tombstone(EndedReason::Completed, evidence)
+            }
+            // If this generation already saved an earlier turn checkpoint
+            // (`Listed`), hold for 24h to preserve unsaved workspace changes
+            // after a failed final save before tombstoning as `completed`.
+            Evidence::Listed(_) => {
+                let until = hold_since + Duration::seconds(MISSING_CHECKPOINT_HOLD_SECS);
+                if now >= until {
+                    tombstone(EndedReason::Completed, evidence)
+                } else {
+                    Action::Hold { until }
+                }
+            }
+            // Early crash with no checkpoint saved by this generation
+            // (`Missing`, `Inherited`, `Unconfigured`): tombstone immediately
+            // as `failed` instead of entering the 24-hour hold.
+            Evidence::Missing
+            | Evidence::Inherited(_)
+            | Evidence::Unconfigured
+            | Evidence::Unavailable => tombstone(EndedReason::Failed, evidence),
+        },
         State::Replaced => tombstone(EndedReason::Replaced, evidence),
         State::Lost { confirmed: true } => tombstone(EndedReason::Lost, evidence),
         State::Completed { .. } => match evidence {
@@ -231,6 +259,56 @@ mod tests {
                 Action::None
             );
         }
+    }
+
+    #[test]
+    fn failed_pod_tombstones_as_failed_without_archive_and_completed_with_quarantine() {
+        let failed = State::Failed {
+            exit_code: Some(1),
+            finished_at: Some(t(5)),
+            reason: Some("Error".into()),
+        };
+        assert_eq!(
+            plan(&failed, &Evidence::Missing, t(5), t(5)),
+            Action::Tombstone {
+                reason: EndedReason::Failed,
+                checkpoint: CHECKPOINT_MISSING.into(),
+                source: None,
+                checkpoint_bytes: None,
+            }
+        );
+        assert_eq!(
+            plan(
+                &failed,
+                &Evidence::Quarantined(CheckpointObject::new(
+                    "dev/g/quarantine/q.tar.gz",
+                    Some(99)
+                )),
+                t(5),
+                t(5),
+            ),
+            Action::Tombstone {
+                reason: EndedReason::Completed,
+                checkpoint: "dev/g/quarantine/q.tar.gz".into(),
+                source: Some(CHECKPOINT_SOURCE_QUARANTINE),
+                checkpoint_bytes: Some(99),
+            }
+        );
+        assert_eq!(
+            plan(
+                &failed,
+                &Evidence::Listed(CheckpointObject::new("dev/g/turn1.tar.gz", Some(512))),
+                t(5),
+                t(5),
+            ),
+            Action::Hold {
+                until: t(5 + MISSING_CHECKPOINT_HOLD_SECS),
+            }
+        );
+        assert_eq!(
+            plan(&failed, &Evidence::Unavailable, t(5), t(5)),
+            Action::None
+        );
     }
 
     #[test]
@@ -381,6 +459,7 @@ mod tests {
         let reason = prop_oneof![
             Just(EndedReason::Stopped),
             Just(EndedReason::Completed),
+            Just(EndedReason::Failed),
             Just(EndedReason::Replaced),
             Just(EndedReason::Lost),
             Just(EndedReason::BindingFailed),
@@ -403,6 +482,11 @@ mod tests {
             (proptest::option::of(0i64..200_000)).prop_map(|at| State::Completed {
                 finished_at: at.map(t),
                 message: None,
+            }),
+            (proptest::option::of(1i32..255)).prop_map(|code| State::Failed {
+                exit_code: code,
+                finished_at: Some(t(1)),
+                reason: Some("Error".into()),
             }),
             Just(State::Replaced),
             any::<bool>().prop_map(|confirmed| State::Lost { confirmed }),

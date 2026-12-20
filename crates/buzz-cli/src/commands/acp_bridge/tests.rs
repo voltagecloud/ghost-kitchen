@@ -2451,3 +2451,74 @@ async fn crash_is_never_a_blank_success() {
         h.bridge.abort();
     }
 }
+
+#[tokio::test]
+async fn single_agent_startup_timeout_fails_prompt_instead_of_hanging() {
+    let ids = Ids::new();
+    let mut h = start(
+        &ids,
+        Timing {
+            startup_wait: Duration::from_millis(120),
+            ..Timing::default()
+        },
+    );
+    h.relay_tx.send(RelayInbound::Live).await.unwrap();
+    let (new, _) = h
+        .client
+        .request(1, "session/new", json!({"cwd": "/", "mcpServers": []}))
+        .await;
+    let session = new["result"]["sessionId"].as_str().unwrap();
+    h.client.send(prompt(2, session, "kickoff")).await;
+    let _root = recv(&mut h.submitted).await;
+    let (reply, _) = h.client.response(2).await;
+    assert_eq!(reply["error"]["code"], -32603, "expected error: {reply}");
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("did not pick up the prompt"),
+        "unexpected error: {message}"
+    );
+    h.bridge.abort();
+}
+
+#[tokio::test]
+async fn single_agent_sandbox_failed_notice_fails_pending_turn_immediately() {
+    let ids = Ids::new();
+    let channel = ids.channel;
+    let mut h = start(
+        &ids,
+        Timing {
+            startup_wait: Duration::from_secs(60),
+            ..Timing::default()
+        },
+    );
+    h.relay_tx.send(RelayInbound::Live).await.unwrap();
+    let (new, _) = h
+        .client
+        .request(1, "session/new", json!({"cwd": "/", "mcpServers": []}))
+        .await;
+    let session = new["result"]["sessionId"].as_str().unwrap();
+    h.client.send(prompt(2, session, "kickoff")).await;
+    let submitted = recv(&mut h.submitted).await;
+    let root = submitted.id.to_hex();
+
+    let notice = nostr::EventBuilder::new(
+        nostr::Kind::Custom(9),
+        "This thread's agent session ended without a saved checkpoint: Sandbox pod failed (Error (exit 1)). Start a new thread or retry.",
+    )
+    .tag(nostr::Tag::parse(["h", &channel.to_string()]).unwrap())
+    .tag(nostr::Tag::parse(["e", &root, "", "root"]).unwrap())
+    .tag(nostr::Tag::parse(["e", &root, "", "reply"]).unwrap())
+    .tag(nostr::Tag::parse(["buzz-sandbox-failed", "sb-tyr", "Error (exit 1)"]).unwrap())
+    .sign_with_keys(&ids.agent)
+    .unwrap();
+    h.inject(notice).await;
+
+    let (reply, _) = h.client.response(2).await;
+    assert_eq!(reply["error"]["code"], -32603, "expected error: {reply}");
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Sandbox pod failed"),
+        "unexpected error: {message}"
+    );
+    h.bridge.abort();
+}
