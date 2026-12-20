@@ -723,7 +723,7 @@ It is phase 1 of [Ghost Kitchen shared channels in Paseo](../../paseo-shared-cha
 | **Recently active** sidebar view | Workspaces grouped by attention and activity. Select it under **Settings → Sidebar → Sidebar view**. Expand **Older** to find quiet workspaces after seven days of inactivity. |
 | Workspace row status | The workspace's most urgent thread: its state and title, and `+N` more threads that need someone or run. When none does, its newest recent quiet thread as **Quiet**. Pressing it opens that thread in the native thread view: the workspace's session bound to it, else the thread as a session (`thread.open`). A row item has no client navigation, so the thread opens through the **Ghost Kitchen mentions** screen, which shows **Opening “title”…**, then the session, or the error with **Try again**. The rest of the row still opens the workspace |
 | **Ghost Kitchen mentions** screen | The standard view combines mentions from the inbox CLI with threads where an agent of yours, the daemon owner, waits on a decision by a fresh progress summary (24 hours). Another owner's agent waits on that owner, not on you. Those threads show under **Needs your attention** as `Sam's agent Scout is waiting on a decision`, with **Needs you** and **Open thread**, which opens the thread in the native thread view. They leave once the agents report another state. A mention of such a thread is one card with both lines. Progress summaries come only from public owners, so a private workspace's agents add no card; Paseo's own session attention still shows them |
-| **Mention a channel member** composer item | In a `buzz-threads` session with a recorded channel: a searchable member list, and suggestions for a trailing `@` token inside Paseo's sheets. See [Mention suggestions](#mention-suggestions) |
+| **Mention a channel member** composer item | In a `buzz-threads` session with a recorded channel: a searchable member list. On 0.21+, matching pills appear above the agent composer as you type. See [Mention suggestions](#mention-suggestions) |
 
 The plugin has no channel list screen or work board. A thread is a session in its workspace, opened from Ghost Kitchen mentions or the workspace row. OrderUp owns the work-status board.
 
@@ -823,35 +823,23 @@ When no `@` token ends the draft, **Mention a channel member** inserts at the cu
 The plugin cannot see the cursor, so the composer's member list always inserts a leading space when the draft has text.
 That can leave a double space after a draft that ends with one, but never joins the mention to a word (`hi@Bob` is not a mention).
 
-Where the suggestions show, with stock Paseo 0.19.1:
+Stock Paseo 0.21 introduced `addComposerPillItem` and `useComposers({ agentId })`.
+On a visible **Ghost Kitchen threads** agent tab, look above the composer for up to eight matches (three on compact layouts).
+Type more letters to narrow the list. Agents have an **Agent** label.
+Click, tap or use the host's keyboard activation on a focused pill. Focus returns to the end of the edited draft without sending.
+Paseo controls keyboard traversal and file suggestions. The plugin leaves Enter and native file search alone.
+There is no cursor getter, so only the final token completes. The pill API covers running agent tabs, excluding new-agent drafts.
 
-| Composer | Suggestions while you type | Member list |
-| --- | --- | --- |
-| Thread session composer, not compact, toolbar with room for plugin items | No. The toolbar clips the list. Paseo's own file search also opens on `@` in this composer. | **Mention a channel member** in the toolbar, with the keyboard or a pointer |
-| Thread session composer, not compact, toolbar without room | Only inside the sheet, for an `@` token typed before it opened. Paseo keeps the toolbar copy of the item mounted but hidden. | **Mention a channel member** in the features sheet, or in the model sheet when the controls fold |
-| Thread session composer, compact (a phone, or a narrow pane) | Only inside the model sheet, for an `@` token typed before it opened. Paseo mounts plugin items only there. | **Mention a channel member** in the model sheet |
+A recorded thread or channel takes precedence over the working directory. Conflicting thread metadata suppresses suggestions.
+For an unbound thread session the working directory must exactly match a workspace path in live channel activity.
+Other providers stay unchanged. Each active list checks posting permission and reads the roster on opening and every 30 seconds.
+A change can take until the next refresh to appear. Selecting a pill checks permission, identity and the live draft again.
+Failed reads hide the pills. A changed draft or tab cancels the pending edit.
 
-So suggestions follow typing only inside Paseo's sheets.
-In the desktop toolbar, Paseo clips the list, so use **Mention a channel member** there; it works with the keyboard and with a pointer.
-
-These limits come from where Paseo 0.19.1 mounts composer items:
-
-- `packages/app/src/composer/agent-controls/index.tsx` draws the toolbar in `<View style={styles.container} onLayout={handleLayout} testID="agent-controls-toolbar">`. `styles.container` sets `overflow: "hidden",` below the comment `// Clips pickers that run out of room.` The toolbar is about 28 px tall, so it clips the whole list above the item.
-- The same file mounts `PluginToolbarSlot` only when the composer is not compact (`{!isCompact ? (<PluginToolbarSlot … fits={!presentation.aggregateFeatures} … />) : null}`). A compact composer passes its plugin items to `CompactModelSheet` (`pluginItems={pluginItems}`). A toolbar without room shows them in its features sheet, or in the model sheet when the controls fold.
-- `plugin-toolbar-slot.tsx` keeps the items mounted when they do not fit (`const inline = fits && width > 0;`), but at opacity 0, hidden, without pointer events, and hidden from screen readers.
-- A sheet opens as a modal over the composer, and Paseo mounts its content only while it is open. So a sheet shows suggestions only for a token typed before it opened, and a tap on one completes that token. Its member list completes that token, or inserts at the cursor.
-- `PluginComposerItemProps` adds nothing to `PluginHostProps`, whose `layout` has only `compact` and `platform`. `layout.compact` is the device form factor (`useIsCompactFormFactor`), and the agent panel makes its composer compact when the pane is narrow. So the plugin cannot tell a toolbar from a sheet. It draws the list in both, and the toolbar hides it.
-- The plugin composer API (`useComposer`) has `prompt`, `setPrompt`, `insertText`, and `focus({ selection })`. It has no selection getter and no completion hook.
-
-To show suggestions in every thread session composer, Paseo needs a public composer completion API: a getter for the selection, and a completion slot that Paseo anchors to the text input, unclipped, at every layout.
-With these, a plugin could also complete an `@` token in the middle of a draft.
-
-Each composer reads the channel roster (`channel.members`) when it mounts and when its channel changes, and never after it unmounts.
-Other reads start only for the events in this table.
-Except where the table says *at once*, an event less than 30 seconds after the last read finished starts no read: the composer uses the last roster.
-While a trailing `@` token lasts, the next read starts 30 seconds after the last read finished.
-The composer item reads again when the draft starts to end with an `@` token, then every 30 seconds while it lasts, and when **Mention a channel member** opens; before the first good read, at once. A search typed while that read runs waits for it.
-A failed read keeps the last roster.
+**Mention a channel member** remains available for sessions with a recorded channel.
+On older apps without the pill API (including 0.19.1 and 0.20), use the toolbar picker or open the features or model sheet.
+The older toolbar clips inline suggestions. A sheet can complete a token typed before opening it.
+The legacy picker retains its last roster on read errors.
 
 ### Workspace row status
 

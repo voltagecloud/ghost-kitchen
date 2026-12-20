@@ -20,9 +20,10 @@ const host = {
   "react-native": 'export const Pressable = "Pressable", Text = "Text", TextInput = "TextInput", View = "View", ScrollView = "ScrollView";'
     + 'export const StyleSheet = { create: (styles) => styles }, Linking = {};'
     + 'export const Platform = { OS: "web", select: (options) => options.web ?? options.default };',
-  "@getpaseo/plugin/client": `export const ${["openExternalUrl", "useComposer", "useComposers"]
+  "@getpaseo/plugin/client": `export const ${["openExternalUrl", "useComposer"]
     .map((name) => `${name} = () => { throw new Error("Unexpected call to ${name}"); }`).join(", ")};
-    export const useAgent = (id, select) => select(globalThis.taskAgent);
+    export const useComposers = (query) => globalThis.mentionComposers(query);
+    export const useAgent = (id, select) => select ? select(globalThis.taskAgent) : globalThis.taskAgent;
     export const usePaseo = () => globalThis.paseoHost;
     // The host's live sessions and workspaces, as a test sets them in globalThis.paseoHost.
     export const useAgents = (query) => (globalThis.paseoHost?.agents ?? []).filter((agent) => !query.hosts || query.hosts.includes(agent.hostId ?? "host"))
@@ -70,7 +71,7 @@ const start = () => () => {};
  * panel the client opened and each RPC it called; `rpc(name, input)` answers
  * RPCs (by default it rejects).
  */
-function fixture({ rpc = async (name) => { throw new Error(`Unexpected RPC ${name}`); } } = {}) {
+function fixture({ pills, rpc = async (name) => { throw new Error(`Unexpected RPC ${name}`); } } = {}) {
   const transformers = new Map();
   const renderers = new Map(), screens = new Map(), sidebar = new Map(), badges = new Map(), views = new Map(), subscriptions = new Map();
   const newWorkspaceItems = new Map(), panels = new Map();
@@ -86,6 +87,7 @@ function fixture({ rpc = async (name) => { throw new Error(`Unexpected RPC ${nam
     addNewWorkspaceItem: register(newWorkspaceItems),
     addWorkspacePanel: register(panels),
     addComposerItem: start,
+    ...(pills ? { addComposerPillItem: register(pills), composers: globalThis.mentionComposers } : {}),
     openScreen: (input) => opened.push({ screen: input }),
     openPanel: (panel, options) => opened.push({ panel, options }),
     rpc: (contract, input) => { opened.push({ rpc: contract.name, input: contract.input.parse(input) }); return rpc(contract.name, input); },
@@ -1013,4 +1015,113 @@ test("personal attachments keep reference links in one Markdown document on repl
     assert.equal(markdown, provider === "buzz-threads" ? text : "[Source][ref]\n\n[ref]: https://example.org");
     await act(() => card.unmount());
   }
+});
+
+test("mention pills follow the posting session, recheck identity and edit only its trailing token", async (t) => {
+  const { CHANNEL_KEY, PROVIDER, resolveMentions } = await import("./channels/shared/threads.mjs");
+  const { THREAD_KEY } = await import("./channels/shared/handoffs.mjs");
+  const person = { pubkey: hex(10), name: "Sam", role: "member" };
+  const bot = { pubkey: hex(11), name: "Sam", role: "bot" };
+  const alice = { pubkey: hex(12), name: "Alice", role: "member" };
+  let members = [person, bot, alice], role = "member", wait;
+  const edits = [], focuses = [], reads = [], pills = new Map();
+  const agent = globalThis.taskAgent = {
+    hostId: "host", workspaceId: "ws", provider: PROVIDER, cwd: quiet.path,
+    metadata: { [CHANNEL_KEY]: payments.channel },
+  };
+  const composer = {
+    context: "agent", agent, prompt: "hi @",
+    setPrompt: text => edits.push(text), focus: options => focuses.push(options),
+  };
+  let agentId = "one";
+  globalThis.mentionComposers = (query) => {
+    assert.deepEqual(query, { agentId });
+    return [composer];
+  };
+  const app = fixture({ pills, rpc: async (name, { channel }) => {
+    if (name === "channel.role") return { role };
+    assert.equal(name, "channel.members");
+    reads.push(channel);
+    if (wait) await wait.promise;
+    return { members };
+  } });
+  let view;
+  t.after(async () => {
+    await act(() => view?.unmount());
+    app.cleanup();
+    delete globalThis.taskAgent;
+    delete globalThis.mentionComposers;
+  });
+  app.publish("channels.activity", activity);
+  const { Component } = pills.get("buzz-mention-matches");
+  const render = async (prompt, compact = false) => {
+    composer.prompt = prompt;
+    const element = React.createElement(Component, {
+      agentId, workspaceId: "ws", host: { id: "host" }, layout: { compact }, theme,
+    });
+    await act(async () => { if (view) view.update(element); else view = create(element); });
+  };
+  const choices = () => view.root.findAllByType("ComposerPill").map(node => node.props);
+  for (const text of ["hi", "mail@sam", "hi @Sam ", "@src/file", "`@Sam`"]) {
+    await render(text);
+    assert.deepEqual(choices(), []);
+  }
+  assert.deepEqual(reads, []);
+  await render("first\n@");
+  assert.deepEqual(reads, [payments.channel]);
+  assert.equal(choices().length, 3);
+  await render("first\n@AL");
+  assert.deepEqual(choices().map(p => p.title), ["Mention Alice"]);
+  await act(() => choices()[0].onPress());
+  assert.equal(edits[0], "first\n@Alice ");
+  assert.deepEqual(resolveMentions(edits[0], members).mentions.map(m => m.pubkey), [alice.pubkey]);
+  await render("first\n@s", true);
+  const agentChoice = choices().find(p => p.label.endsWith(" · Agent"));
+  assert.match(agentChoice.title, /0000000b.*agent/);
+  await act(() => agentChoice.onPress());
+  assert.match(edits[1], /^first\nnostr:npub1/);
+  assert.deepEqual(resolveMentions(edits[1], members).mentions.map(m => m.pubkey), [bot.pubkey]);
+  assert.deepEqual(focuses, edits.map(text => ({ selection: { start: text.length, end: text.length } })));
+
+  members = [person];
+  await act(() => choices()[0].onPress());
+  assert.equal(edits.length, 2, "collision disappeared, do not silently change insertion");
+  const old = choices()[0];
+  wait = Promise.withResolvers();
+  let pending;
+  await act(async () => { pending = old.onPress(); });
+  agentId = "two";
+  agent.metadata = {};
+  await render("@s");
+  assert.deepEqual(choices(), []);
+  assert.equal(reads.at(-1), quiet.channel);
+  await act(async () => { wait.resolve(); await pending; });
+  await act(() => old.onPress());
+  assert.equal(edits.length, 2);
+  assert.equal(choices()[0].label, "@Sam");
+  await render("@sa");
+  const stale = choices()[0];
+  wait = Promise.withResolvers();
+  await act(async () => { pending = stale.onPress(); });
+  await render("@sam");
+  await act(async () => { wait.resolve(); await pending; });
+  await act(() => stale.onPress());
+  assert.equal(edits.length, 2);
+  composer.prompt = "new draft before React renders";
+  await act(() => choices()[0].onPress());
+  assert.equal(edits.length, 2);
+  agent.cwd = "/elsewhere/workspaces/quiet";
+  await render("@");
+  assert.deepEqual(choices(), []);
+  agent.metadata = { [CHANNEL_KEY]: quiet.channel, [THREAD_KEY]: `buzz://message?channel=${payments.channel}&id=${hex(1)}` };
+  await render("@");
+  assert.deepEqual(choices(), []);
+  agent.metadata = { [CHANNEL_KEY]: payments.channel };
+  agent.provider = "other";
+  await render("@");
+  assert.deepEqual(choices(), []);
+  agent.provider = PROVIDER;
+  role = "guest";
+  await render("@");
+  assert.deepEqual(choices(), []);
 });

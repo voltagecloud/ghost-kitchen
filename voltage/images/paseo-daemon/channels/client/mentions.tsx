@@ -1,13 +1,15 @@
 // The composer's mention control for thread sessions: `@` suggestions and a
 // member picker from the channel's roster (`channel.members`).
 import type { PluginTheme } from "@getpaseo/plugin";
-import type { PluginClientContext, PluginComposerItemProps } from "@getpaseo/plugin/client";
-import { useComposer } from "@getpaseo/plugin/client";
-import { Combobox, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useRef, useState } from "react";
+import type { PluginClientContext, PluginComposerItemProps, PluginComposerPillItemProps } from "@getpaseo/plugin/client";
+import { useAgent, useComposer, useComposers } from "@getpaseo/plugin/client";
+import { Combobox, ComposerPill, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { channelMembers, type ChannelMember } from "../shared/contracts";
-import { CHANNEL_KEY, PROVIDER, completeMention, mentionOptions, mentionSuggestions, mentionText, typedMention } from "../shared/threads.mjs";
+import { channelMembers, channelViewerRole, type ActivitySnapshot, type ChannelMember } from "../shared/contracts";
+import { CHANNEL_KEY, PROVIDER, channelOf, completeMention, mentionOptions, mentionSuggestions, mentionText, typedMention } from "../shared/threads.mjs";
+import { THREAD_KEY } from "../shared/handoffs.mjs";
+import { routeOf } from "../shared/thread-view.mjs";
 
 const SHOWN_MEMBERS = 8;
 const ROSTER_REFRESH_MS = 30_000;
@@ -74,14 +76,16 @@ function MentionPicker({ options, load, onSelect }: {
 }
 
 /** The composer item, bound to this client. */
-export function contributeMentions(client: PluginClientContext) {
+export function contributeMentions(client: PluginClientContext, useActivity: () => ActivitySnapshot | null) {
+  const pills = typeof client.addComposerPillItem === "function" && typeof useComposers === "function";
+
   /**
    * Reads one channel's roster for one composer: once at the start, then only on
    * demand, and never sooner than 30 s after the last read settled. `refresh`
    * reads when that time is up; `want(true)` keeps a read every 30 s until
    * `want(false)`; `retry` reads at once; `latest` waits for a read that runs.
    * Each resolves to the roster after its read. One read runs at a time. A
-   * failed read keeps the last members and records its error. After `stop`,
+   * failed read clears modern controls and records its error. After `stop`,
    * nothing reads, publishes or waits.
    */
   function rosterReader(channel: string, publish: (roster: Roster) => void) {
@@ -94,10 +98,14 @@ export function contributeMentions(client: PluginClientContext) {
       clearTimeout(cooldown);
       cooldown = undefined;
       try {
+        if (pills) {
+          const { role } = await client.rpc(channelViewerRole, { channel });
+          if (!role || role === "guest" || stopped) throw new Error("Cannot verify posting permission");
+        }
         const { members } = await client.rpc(channelMembers, { channel });
         last = { channel, members, options: mentionOptions(members), error: null };
       } catch (error) {
-        last = { ...last, error: describe(error) };
+        last = pills ? { channel, members: null, options: [], error: describe(error) } : { ...last, error: describe(error) };
       }
       if (!stopped) {
         publish(last);
@@ -158,33 +166,82 @@ export function contributeMentions(client: PluginClientContext) {
     };
   }
 
-  /**
-   * `@` mentions in a thread session's composer, for sessions `thread.open` recorded a channel on.
-   *
-   * Inline suggestions show inside Paseo's sheets. Paseo 0.19.1 mounts composer
-   * items in the desktop toolbar when the composer is not compact and the toolbar has room. That
-   * toolbar (`agent-controls-toolbar`, about 28 px tall) sets `overflow: "hidden"` ("Clips
-   * pickers that run out of room."), so it clips the list above the item entirely. There, the
-   * manual picker (`MentionPicker`, with the keyboard or a pointer) is the way to mention.
-   * Paseo's own `@` file search also opens in that composer.
-   *
-   * A compact composer (a phone, or a narrow pane) mounts the items only inside its model sheet.
-   * A toolbar without room keeps them mounted but hidden and unreachable, and shows another copy
-   * in its features sheet, or in the model sheet when the controls fold. A sheet opens as a modal
-   * over the composer, so its list shows only for an `@` token typed before it opened, and a tap
-   * completes that token. In every layout the manual picker completes the token or inserts at the
-   * cursor.
-   *
-   * `PluginComposerItemProps` gives only `layout.compact` (the form factor) and
-   * `layout.platform`, so the plugin cannot tell the toolbar from a sheet. It draws the list in
-   * both; the toolbar only hides it. Typeahead in every layout needs a public composer
-   * completion API upstream: a selection getter and a completion slot that Paseo anchors to the
-   * text input, unclipped.
-   */
+  // Never infer a destination from the focused tab. A recorded thread wins
+  // over cwd (imported sessions can live outside their original workspace).
+  function MentionPills({ agentId, workspaceId, host, layout }: PluginComposerPillItemProps) {
+    const composers = useComposers({ agentId });
+    const agent = useAgent(agentId);
+    const activity = useActivity();
+    const composer = composers[0];
+    if (composers.length !== 1 || composer.context !== "agent" || composer.agent.provider !== PROVIDER ||
+        agent?.provider !== PROVIDER || agent.hostId !== host.id || agent.workspaceId !== workspaceId) return null;
+    const metadata = composer.agent.metadata;
+    if (metadata[CHANNEL_KEY] !== agent.metadata?.[CHANNEL_KEY] ||
+        metadata[THREAD_KEY] !== agent.metadata?.[THREAD_KEY]) return null;
+    const recorded = metadata[CHANNEL_KEY];
+    const route = routeOf(metadata);
+    if (metadata[THREAD_KEY] !== undefined && !route) return null;
+    const channel = route?.channel ?? (recorded === undefined && activity?.status === "live"
+      ? channelOf(activity, agent.cwd)?.channel : recorded);
+    const typed = typedMention(composer.prompt);
+    if (typeof channel !== "string" || !channel || !typed || /[\\/]/.test(typed.query)) return null;
+    return <Matches key={JSON.stringify([host.id, workspaceId, agentId, channel, recorded, route?.root])}
+      agentId={agentId} channel={channel} binding={JSON.stringify([recorded, metadata[THREAD_KEY]])}
+      prompt={composer.prompt} compact={layout.compact} />;
+  }
+
+  function Matches({ channel, agentId, binding, prompt, compact }: {
+    channel: string; agentId: string; binding: string; prompt: string; compact: boolean;
+  }) {
+    const { options, retry } = useMembers(channel, true);
+    const toast = useToast();
+    // Invalidate retained press handlers on draft edits, tab changes and
+    // unmount, including while a fresh permission and roster read runs.
+    const draft = useMemo(() => Symbol(), [prompt]);
+    const active = useRef<symbol | null>(null);
+    const selecting = useRef(false);
+    useLayoutEffect(() => {
+      active.current = draft;
+      selecting.current = false;
+      return () => { active.current = null; };
+    }, [draft]);
+    const choose = async (option: MentionOption) => {
+      if (active.current !== draft || selecting.current) return;
+      selecting.current = true;
+      const fresh = await retry();
+      if (active.current !== draft) return;
+      selecting.current = false;
+      const current = fresh.options.find(item => item.id === option.id && item.text === option.text &&
+        item.name === option.name && item.description === option.description);
+      if (!current) {
+        toast.error("Channel members changed or could not be verified. Choose again.");
+        return;
+      }
+      const liveComposers = client.composers({ agentId });
+      const live = liveComposers[0];
+      if (liveComposers.length !== 1 || live.context !== "agent" || live.prompt !== prompt ||
+          live.agent.provider !== PROVIDER ||
+          JSON.stringify([live.agent.metadata[CHANNEL_KEY], live.agent.metadata[THREAD_KEY]]) !== binding) return;
+      const next = completeMention(prompt, current);
+      if (next === null) return;
+      live.setPrompt(next);
+      await live.focus({ selection: { start: next.length, end: next.length } });
+    };
+    const matches = mentionSuggestions(options, typedMention(prompt), compact ? 3 : SHOWN_MEMBERS);
+    return <>{matches.map(option => (
+      <ComposerPill key={option.id} icon={option.description ? "Bot" : "User"}
+        label={`@${option.label}${option.description ? " · Agent" : ""}`}
+        title={`Mention ${option.label}${option.description ? ", agent" : ""}`}
+        onPress={() => choose(option).catch(error => toast.error(describe(error)))} />
+    ))}</>;
+  }
+
+  // Older hosts only have the toolbar and model sheet.
   function MentionItem({ theme }: PluginComposerItemProps) {
     const composer = useComposer();
     const channel = composer.agent.provider === PROVIDER ? composer.agent.metadata[CHANNEL_KEY] : undefined;
-    if (typeof channel !== "string") return null;
+    if (typeof channel !== "string" || (composer.agent.metadata[THREAD_KEY] !== undefined &&
+        !routeOf(composer.agent.metadata))) return null;
     return <MentionControl key={channel} channel={channel} theme={theme} composer={composer} />;
   }
 
@@ -192,7 +249,7 @@ export function contributeMentions(client: PluginClientContext) {
     channel: string; theme: PluginTheme; composer: ReturnType<typeof useComposer>;
   }) {
     const typed = typedMention(composer.prompt);
-    const { members, options, latest, refresh, retry } = useMembers(channel, typed !== null);
+    const { members, options, latest, refresh, retry } = useMembers(channel, !pills && typed !== null);
     const toast = useToast();
     const applyCompletion = async (next: string) => {
       composer.setPrompt(next);
@@ -207,11 +264,11 @@ export function contributeMentions(client: PluginClientContext) {
     };
     return (
       <View style={{ zIndex: typed ? 1 : undefined }}>
-        <MentionSuggestions theme={theme} options={mentionSuggestions(options, typed, SHOWN_MEMBERS)}
+        {!pills && <MentionSuggestions theme={theme} options={mentionSuggestions(options, typed, SHOWN_MEMBERS)}
           onSelect={(option) => {
             const next = completeMention(composer.prompt, option);
             if (next !== null) void applyCompletion(next).catch((error) => toast.error(describe(error)));
-          }} />
+          }} />}
         <MentionPicker options={options} load={load} onSelect={(option) => {
           const next = completeMention(composer.prompt, option);
           if (next !== null) return applyCompletion(next);
@@ -222,5 +279,9 @@ export function contributeMentions(client: PluginClientContext) {
     );
   }
 
-  return client.addComposerItem({ id: "buzz-mention", Component: MentionItem });
+  const removePicker = client.addComposerItem({ id: "buzz-mention", Component: MentionItem });
+  const removePills = pills ? client.addComposerPillItem({
+    id: "buzz-mention-matches", title: "Mention a channel member", Component: MentionPills,
+  }) : null;
+  return () => { removePills?.(); removePicker(); };
 }
