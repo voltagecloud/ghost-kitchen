@@ -7,3 +7,4 @@
 
 # Recorded terminal output: keep its bytes, including carriage returns.
 voltage/images/buzz-agent/claude-auth-login.fixture -text
+voltage/images/buzz-agent/claude-setup-token.fixture -text

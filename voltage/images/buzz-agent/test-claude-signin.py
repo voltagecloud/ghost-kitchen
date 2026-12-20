@@ -323,6 +323,22 @@ def test_the_authorize_url_and_prompt_from_recorded_login_output():
     require(login.url == url and login.prompted, 'chunked output parsed differently')
 
 
+SETUP_TOKEN = (HERE / 'claude-setup-token.fixture').read_bytes()
+
+
+def test_the_authorize_url_and_prompt_from_recorded_setup_token_output():
+    """Recorded `claude setup-token` output (Claude Code 2.1.325, 512 columns,
+    PKCE values replaced). The renderer places each prompt word with a cursor
+    escape (`\x1b[8G`) rather than a space."""
+    text = SETUP_TOKEN.decode()
+    require('\x1b[8Gcode' in text, 'the fixture lost its cursor-positioned prompt')
+    url = signin.authorize_url(text)
+    require(url is not None and url.startswith('https://claude.com/cai/oauth/authorize?code=true&'),
+            'no URL in the recorded setup-token output: %r' % (url,))
+    require(signin.asks_for_code(text), 'the cursor-positioned code prompt was not found')
+    require(not signin.asks_for_code(text.replace('Paste', 'Waste')), 'a different prompt matched')
+
+
 def test_only_anthropic_https_authorize_urls_are_relayed():
     for text in ('visit https://evil.example/oauth/authorize?x=1',
                  'visit http://claude.ai/oauth/authorize?x=1',

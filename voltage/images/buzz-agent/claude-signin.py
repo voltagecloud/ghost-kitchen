@@ -403,7 +403,10 @@ def codex_user_code(text):
 
 
 def asks_for_code(text, provider='claude'):
-    plain = ESCAPES.sub('', text).lower()
+    # Claude Code's full-screen renderer (`setup-token`) positions each word
+    # with a cursor escape instead of printing spaces, so an escape counts as
+    # a word break here.
+    plain = ' '.join(ESCAPES.sub(' ', text).lower().split())
     if provider == 'claude':
         return CODE_PROMPT in plain
     if provider == 'gemini':
