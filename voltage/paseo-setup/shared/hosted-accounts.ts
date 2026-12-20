@@ -52,6 +52,25 @@ export const modelPolicy = z.object({
 }).strict().refine(policy => policy.default_level in policy.levels, "Default level must be defined.");
 export type ModelPolicy = z.infer<typeof modelPolicy>;
 
+/**
+ * One model a provider offers, from the daemon's `paseo provider models`.
+ * `efforts` are the model's reasoning effort IDs when the provider reports them.
+ */
+export const providerModel = z.object({
+  id: modelString,
+  description: z.string().max(200).optional(),
+  efforts: z.array(effortString).max(16).optional(),
+  default_effort: effortString.optional(),
+}).strict();
+export type ProviderModel = z.infer<typeof providerModel>;
+/** Each provider's models, or null when they cannot be listed (enter the model as text). */
+export const providerModels = z.object({
+  codex: z.array(providerModel).max(64).nullable(),
+  claude: z.array(providerModel).max(64).nullable(),
+  gemini: z.array(providerModel).max(64).nullable(),
+}).strict();
+export type ProviderModels = z.infer<typeof providerModels>;
+
 export const defaultModelPolicy: ModelPolicy = {
   version: 1,
   default_level: "standard",
@@ -196,6 +215,8 @@ export const hostedPool = defineRpc({ name: "setup.work-accounts.pool",
   input: target.extend({ revision: revision.min(1), tiers: accountPool.shape.tiers }), output: hostedAccounts });
 export const hostedSetModelPolicy = defineRpc({ name: "setup.work-accounts.set-model-policy",
   input: target.extend({ revision, policy: modelPolicy.nullable() }), output: hostedAccounts });
+/** The models the hosted daemon's providers offer, for the model defaults editor. */
+export const hostedProviderModels = defineRpc({ name: "setup.work-accounts.provider-models", input: target, output: providerModels });
 export const hostedSetLevel = defineRpc({ name: "setup.work-accounts.set-level",
   input: target.extend({ agent: publicKey, revision: revision.min(1), level: levelName.nullable() }), output: workerAccounts });
 /** Authorize the saved workspace token for worker launches with the owner key (legacy compat). */

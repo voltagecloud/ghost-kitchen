@@ -2,7 +2,7 @@ import { registerInvitedTeams } from "./invited-team";
 import { registerBundleUpdates } from "./updates";
 import { registeredAgents, registeredList, registeredRead, registeredApply, registeredSummary } from "../shared/registered-settings";
 import { browserProviders, connectReply, providerConnect, providerConnectCancel, providerConnectCode, providerConnectStatus, providerRenew } from "../shared/provider-connect";
-import { claudeSignin, daemonCredentialPresence, delegationSummary, enableCodex, hostedAccounts, hostedConnect, hostedCredentialsStatus, hostedDiscard, hostedList, hostedPool, hostedRoster, rosterAccounts, hostedRename, hostedRevoke, hostedRouting, hostedSetCredentials, hostedSetDefault, hostedSetLevel, hostedSetMode, hostedSetModelPolicy, hostedSetToken, isAccountRoute, tokenRefusals, hostedSignin, hostedSigninCancel, hostedSigninStatus, routingPreview, routingRow, ownerDefault, workerAccounts, workerAssign, workerShow } from "../shared/hosted-accounts";
+import { claudeSignin, daemonCredentialPresence, delegationSummary, enableCodex, hostedAccounts, hostedConnect, hostedCredentialsStatus, hostedDiscard, hostedList, hostedPool, hostedRoster, rosterAccounts, hostedRename, hostedRevoke, hostedRouting, hostedSetCredentials, hostedSetDefault, hostedSetLevel, hostedSetMode, hostedSetModelPolicy, hostedProviderModels, hostedSetToken, isAccountRoute, tokenRefusals, hostedSignin, hostedSigninCancel, hostedSigninStatus, routingPreview, routingRow, ownerDefault, workerAccounts, workerAssign, workerShow } from "../shared/hosted-accounts";
 import { agentSettingsRead, agentSettingsSave, agentSettingsApply, agentSettingsSummary } from "../shared/agent-settings";
 import release from "../shared/release.json";
 import chatgptTarget from "../shared/chatgpt-target.json";
@@ -38,7 +38,8 @@ import { registerChannelMembers } from "./channel-members";
 import { registerChannelSettings } from "./channel-settings";
 import { createWorkspace, registerWorkspaces } from "./workspaces";
 import { registerNewWorkspace } from "./new-workspace";
-import { createSharedReconciler } from "./shared-workspaces";
+import { createSharedReconciler, paseoExec } from "./shared-workspaces";
+import { createProviderModels } from "./provider-models";
 import { registerAgents } from "./agents";
 import { classifyIdentityError, createIdentity, parsePrivateKey, readSavedKey } from "./identity";
 import { identityFailureCode, type IdentityFailure } from "../shared/identity";
@@ -978,6 +979,14 @@ export default function contribute(server: PluginServerContext) {
     accountsCall(hostedAccounts, ["pool"], { revision, tiers }, targetRevision, false));
   server.handle(hostedSetModelPolicy, ({ targetRevision, revision, policy }) =>
     accountsCall(hostedAccounts, ["set-model-policy"], { revision, policy }, targetRevision, false));
+  // Only the hosted daemon runs the same providers as hosted agents, so only it
+  // lists models. Elsewhere, and on any listing failure, Setup takes free text.
+  const providerModelList = createProviderModels(paseoExec);
+  server.handle(hostedProviderModels, async () => {
+    if (!hosted) return { codex: null, claude: null, gemini: null };
+    const [codex, claude, gemini] = await Promise.all((["codex", "claude", "gemini"] as const).map(providerModelList));
+    return { codex, claude, gemini };
+  });
   server.handle(hostedSetLevel, ({ targetRevision, agent, revision, level }) =>
     accountsCall(workerAccounts, ["--agent=" + agent, "set-level"], { revision, level }, targetRevision, false));
   server.handle(enableCodex, ({ targetRevision, revision, account }) => {

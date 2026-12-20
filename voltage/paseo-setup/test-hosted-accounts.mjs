@@ -1119,6 +1119,83 @@ test("ModelPolicyEditor preserves custom CLI levels, custom default_level, and o
   await view.unmount();
 });
 
+test("ModelPolicyEditor offers listed models and their efforts, keeps unlisted saved values, and falls back to text", async () => {
+  const fixture = rpc();
+  const stalePolicy = {
+    version: 1,
+    default_level: "standard",
+    levels: {
+      standard: { codex: { model: "gpt-5.4", effort: "medium" }, gemini: { model: "gemini-2.5-pro" } },
+      deep: { claude: { model: "claude-opus-5-5", effort: "max" } },
+    },
+  };
+  const view = await mount(AutomaticRouting, { targetRevision: "t", disabled: false });
+  const initialStore = store([account("a", { provider: "codex", alias: "Codex A", status: "ready" })], { model_policy: stalePolicy });
+  await fixture.answer("list", initialStore);
+  await fixture.answer("routing", preview([row()]));
+  await act(() => view.action("Edit model defaults").props.onPress());
+  assert.equal(view.field("Standard · Codex model").type, "SettingsInput", "free text until the listing arrives");
+  assert.deepEqual(fixture.last("provider-models").input, { targetRevision: "t" });
+  await fixture.answer("provider-models", {
+    codex: [
+      { id: "gpt-6.3-astra", description: "Our most capable and intuitive model.", efforts: ["low", "medium", "high", "xhigh"], default_effort: "medium" },
+      { id: "gpt-6-luna", efforts: [] },
+    ],
+    claude: [{ id: "claude-opus-5-5", description: "Most capable.", efforts: ["low", "high"] }],
+    gemini: null,
+  });
+
+  const codex = view.field("Standard · Codex model");
+  assert.equal(codex.type, "SettingsSelect");
+  assert.equal(codex.props.value, "gpt-5.4");
+  assert.deepEqual(codex.props.options, [
+    { value: "", label: "Provider default" },
+    { value: "gpt-5.4", label: "gpt-5.4 (not offered by this Codex)" },
+    { value: "gpt-6.3-astra", label: "gpt-6.3-astra · Our most capable and intuitive model." },
+    { value: "gpt-6-luna", label: "gpt-6-luna" },
+  ]);
+  // An unknown model's efforts are the fixed set.
+  assert.deepEqual(view.field("Standard · Codex effort").props.options.map(o => o.value), ["", "low", "medium", "high", "xhigh"]);
+  // Gemini has no listing: free text with a hint.
+  const gemini = view.field("Standard · Gemini model");
+  assert.equal(gemini.type, "SettingsInput");
+  assert.equal(gemini.props.initialValue, "gemini-2.5-pro");
+  assert.match(gemini.props.hint, /cannot list Gemini models/);
+  // A saved effort the model does not offer stays visible.
+  assert.deepEqual(view.field("Deep · Claude Code effort").props.options, [
+    { value: "", label: "Provider default" },
+    { value: "max", label: "max (not offered by this model)" },
+    { value: "low", label: "low" },
+    { value: "high", label: "high" },
+  ]);
+
+  await act(() => view.field("Standard · Codex model").props.onValueChange("gpt-6.3-astra"));
+  assert.deepEqual(view.field("Standard · Codex effort").props.options.map(o => o.label),
+    ["Provider default", "low", "medium (model default)", "high", "xhigh"]);
+  // A listed model without reported efforts keeps the fixed set.
+  await act(() => view.field("Deep · Codex model").props.onValueChange("gpt-6-luna"));
+  assert.deepEqual(view.field("Deep · Codex effort").props.options.map(o => o.value), ["", "low", "medium", "high", "xhigh"]);
+  await act(() => view.field("Deep · Claude Code effort").props.onValueChange("high"));
+  await act(() => view.action("Save model defaults").props.onPress());
+  const sent = fixture.last("set-model-policy").input.policy;
+  assert.deepEqual(sent.levels.standard, { codex: { model: "gpt-6.3-astra", effort: "medium" }, gemini: { model: "gemini-2.5-pro" } });
+  assert.deepEqual(sent.levels.deep, { claude: { model: "claude-opus-5-5", effort: "high" }, codex: { model: "gpt-6-luna" } });
+  await view.unmount();
+});
+
+test("ModelPolicyEditor keeps free-text models when the listing fails", async () => {
+  const fixture = rpc();
+  const view = await mount(AutomaticRouting, { targetRevision: "t", disabled: false });
+  await fixture.answer("list", store([account("a", { provider: "codex", alias: "Codex A", status: "ready" })]));
+  await fixture.answer("routing", preview([row()]));
+  await act(() => view.action("Edit model defaults").props.onPress());
+  await fixture.refuse("provider-models", "unavailable");
+  assert.equal(view.field("Standard · Codex model").type, "SettingsInput");
+  assert.equal(view.field("Standard · Codex model").props.hint, undefined);
+  assert.doesNotMatch(view.text(), /unavailable/);
+  await view.unmount();
+});
+
 test("Renew clears stale needs_signin liveMarks immediately and refreshes roster marks", async () => {
   mock.timers.enable({ apis: ["setTimeout"] });
   try {
