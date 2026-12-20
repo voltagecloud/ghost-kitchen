@@ -512,8 +512,137 @@ def bounded_command_stdout(argv, env, limit=MAX_STATUS_BYTES, timeout=STATUS_SEC
     return code, output.decode('utf-8', 'replace')
 
 
-def extract_claude_setup_token(text):
-    """Extract a `claude setup-token` (`sk-ant-oat01-...`) from PTY output."""
+CSI = re.compile(r'\x1b\[([0-9;?]*)[ -/]*([@-~])')
+OSC = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
+
+
+class Screen:
+    """The cells a terminal would show after `feed`, kept in memory only.
+
+    Claude Code's renderer redraws only cells that change and jumps over
+    unchanged ones with cursor escapes, so a line can be read correctly only
+    from the screen it leaves behind, not from its output with escapes removed.
+    Bounded: rows past MAX_ROWS and columns past MAX_COLUMNS are dropped.
+    """
+
+    MAX_ROWS = 512
+    MAX_COLUMNS = 4096
+
+    def __init__(self, rows=ROWS):
+        self.height = rows
+        self.cells = {}
+        self.row = self.col = self.bottom = 0
+        self.saved = (0, 0)
+        self.pending = ''
+
+    def _top(self):
+        return max(0, self.bottom - self.height + 1)
+
+    def _move(self, row, col):
+        self.row = min(max(0, row), self.MAX_ROWS - 1)
+        self.col = min(max(0, col), self.MAX_COLUMNS - 1)
+        self.bottom = max(self.bottom, self.row)
+
+    def _put(self, char):
+        line = self.cells.setdefault(self.row, {})
+        if self.col < self.MAX_COLUMNS:
+            line[self.col] = char
+        self._move(self.row, self.col + 1)
+
+    def _erase_line(self, mode):
+        line = self.cells.get(self.row, {})
+        for col in list(line):
+            if mode == 2 or (mode == 0 and col >= self.col) or (mode == 1 and col <= self.col):
+                del line[col]
+
+    def _csi(self, params, final):
+        args = [int(p) if p.isdigit() else 0 for p in params.lstrip('?').split(';')] if params else []
+        n = args[0] if args and args[0] else 1
+        if final == 'G':
+            self._move(self.row, n - 1)
+        elif final in 'Hf':
+            col = args[1] if len(args) > 1 and args[1] else 1
+            self._move(self._top() + n - 1, col - 1)
+        elif final == 'C':
+            self._move(self.row, self.col + n)
+        elif final == 'D':
+            self._move(self.row, self.col - n)
+        elif final == 'A':
+            self._move(self.row - n, self.col)
+        elif final == 'B':
+            self._move(self.row + n, self.col)
+        elif final == 'E':
+            self._move(self.row + n, 0)
+        elif final == 'F':
+            self._move(self.row - n, 0)
+        elif final == 'K':
+            self._erase_line(args[0] if args else 0)
+        elif final == 'J':
+            mode = args[0] if args else 0
+            for row in list(self.cells):
+                if mode == 2 or (mode == 0 and row > self.row) or (mode == 1 and row < self.row):
+                    del self.cells[row]
+            if mode != 2:
+                self._erase_line(mode)
+
+    def feed(self, text):
+        text, self.pending = self.pending + text, ''
+        at = 0
+        while at < len(text):
+            char = text[at]
+            if char == '\x1b':
+                osc = OSC.match(text, at)
+                csi = CSI.match(text, at)
+                if osc:
+                    at = osc.end()
+                elif csi:
+                    self._csi(csi.group(1), csi.group(2))
+                    at = csi.end()
+                elif at + 1 < len(text):
+                    if text[at + 1] == '7':
+                        self.saved = (self.row, self.col)
+                    elif text[at + 1] == '8':
+                        self._move(*self.saved)
+                    elif text[at + 1] in '[]' and len(text) - at < 64:
+                        self.pending = text[at:]  # a sequence split across reads
+                        return
+                    at += 2
+                else:
+                    self.pending = text[at:]
+                    return
+                continue
+            if char == '\r':
+                self._move(self.row, 0)
+            elif char == '\n':
+                self._move(self.row + 1, self.col)
+            elif char == '\b':
+                self._move(self.row, self.col - 1)
+            elif char >= ' ':
+                self._put(char)
+            at += 1
+
+    def lines(self):
+        out = []
+        for row in sorted(self.cells):
+            line = self.cells[row]
+            if line:
+                width = max(line) + 1
+                out.append(''.join(line.get(col, ' ') for col in range(width)))
+        return out
+
+
+def extract_claude_setup_token(text, screen_lines=None):
+    """Extract a `claude setup-token` (`sk-ant-oat01-...`) from PTY output.
+
+    Prefer the rendered screen: escape-stripped output can drop the token's
+    characters that the renderer skipped because the screen already showed
+    them. Fall back to the raw output only when no screen line holds a token.
+    """
+    for line in screen_lines or ():
+        match = CLAUDE_SETUP_TOKEN.search(line)
+        if match:
+            token = match.group(0)
+            return token if len(token) <= MAX_TOKEN_BYTES else None
     plain = ESCAPES.sub('', text)
     # Rejoin soft-wrapped lines only if needed; 512-col PTY keeps tokens intact.
     match = CLAUDE_SETUP_TOKEN.search(plain)
@@ -748,6 +877,8 @@ class UnifiedLogin:
         self.lock = threading.Lock()
         self.output = ''
         self.post_code_output = ''
+        # Claude's token is read from the rendered screen (see Screen).
+        self.screen = Screen() if provider == 'claude' else None
         self.url = None
         self.user_code = None
         self.prompted = False
@@ -787,12 +918,22 @@ class UnifiedLogin:
             self.ready_to_claim = True
             self.output = ''
             self.post_code_output = ''
+            if self.screen is not None:
+                self.screen = Screen()
 
     def take_post_code_output(self):
         with self.lock:
             text = self.post_code_output
             self.post_code_output = ''
             return text
+
+    def take_screen_lines(self):
+        """The rendered screen's lines, once; the screen is then cleared."""
+        with self.lock:
+            if self.screen is None:
+                return []
+            lines, self.screen = self.screen.lines(), Screen()
+            return lines
 
     def state(self):
         with self.lock:
@@ -813,6 +954,8 @@ class UnifiedLogin:
     def read(self, data):
         text = data.decode('utf-8', 'replace')
         with self.lock:
+            if self.screen is not None:
+                self.screen.feed(text)
             if self.code_written:
                 if self.provider == 'claude':
                     # Only claude setup-token prints its token after the code.
@@ -1013,7 +1156,8 @@ def unified_serve(port, digest, provider, binary=None, staging_root=None,
             if login.exit_code != 0:
                 reason = 'failed'
             elif provider == 'claude':
-                token = extract_claude_setup_token(login.take_post_code_output())
+                token = extract_claude_setup_token(login.take_post_code_output(),
+                                                   login.take_screen_lines())
                 if token is None:
                     reason = 'not_subscription'
                 else:
@@ -1037,6 +1181,7 @@ def unified_serve(port, digest, provider, binary=None, staging_root=None,
     finally:
         vault.clear()
         login.take_post_code_output()
+        login.take_screen_lines()
         server.shutdown()
         server.server_close()
         scratch_dir.cleanup()

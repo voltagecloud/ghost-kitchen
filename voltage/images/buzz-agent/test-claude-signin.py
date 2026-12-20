@@ -339,6 +339,62 @@ def test_the_authorize_url_and_prompt_from_recorded_setup_token_output():
     require(not signin.asks_for_code(text.replace('Paste', 'Waste')), 'a different prompt matched')
 
 
+def redraw(old, new, row):
+    """What a cell-diffing renderer sends to turn row `row` from `old` into
+    `new`: a jump to each changed run, never the unchanged cells."""
+    out, col = '\x1b[%dA' % row, 0
+    while col < len(new):
+        if col < len(old) and old[col] == new[col]:
+            col += 1
+            continue
+        start = col
+        while col < len(new) and not (col < len(old) and old[col] == new[col]):
+            col += 1
+        out += '\x1b[%dG' % (start + 1) + new[start:col]
+    if len(old) > len(new):
+        out += '\x1b[%dG\x1b[K' % (len(new) + 1)
+    return out + '\x1b[%dB\r' % row
+
+
+def test_a_setup_token_is_read_from_the_screen_not_the_skipped_output():
+    token = 'sk-ant-oat01-' + 'Ab3_' * 20 + 'Zz9-xY'
+    # The row that will hold the token first shows a line that shares some
+    # cells with it, then the pasted code; the token redraw skips the shared cells.
+    before = 'sk-ant-oat01-' + 'Ab3_' * 5 + 'Q' * 40 + ' > code#state'
+    pre = '\x1b[2J\x1b[H' + 'Paste code here if prompted >\r\n' + before + '\r\n\r\n'
+    post = redraw(before, token, 2)
+    stripped = signin.extract_claude_setup_token(post)
+    require(stripped != token, 'the fixture no longer drops skipped cells')
+    screen = signin.Screen()
+    for at in range(0, len(pre + post), 7):
+        screen.feed((pre + post)[at:at + 7])
+    require(signin.extract_claude_setup_token(post, screen.lines()) == token,
+            'the token was not rebuilt from the screen: %r' % screen.lines())
+    # A longer previous line must not leave characters after the token.
+    longer = token + 'TRAILINGjunk'
+    screen = signin.Screen()
+    screen.feed('\x1b[H' + longer + '\r\n' + redraw(longer, token, 1))
+    require(signin.extract_claude_setup_token('', screen.lines()) == token, 'trailing cells kept')
+
+
+def test_the_runner_feeds_all_claude_output_to_one_screen():
+    login = signin.UnifiedLogin.__new__(signin.UnifiedLogin)
+    login.provider, login.lock = 'claude', threading.Lock()
+    login.output = login.post_code_output = ''
+    login.url = login.user_code = None
+    login.prompted = login.code_written = login.ready_to_claim = False
+    login.screen = signin.Screen()
+    token = 'sk-ant-oat01-' + 'k' * 90
+    before = 'sk-ant-oat01-' + 'k' * 30 + 'm' * 60
+    login.read(('\x1b[H' + before + '\r\n').encode())
+    login.code_written = True
+    login.read(redraw(before, token, 1).encode())
+    lines = login.take_screen_lines()
+    require(signin.extract_claude_setup_token(login.take_post_code_output(), lines) == token,
+            'pre-code cells were not kept on the screen')
+    require(login.take_screen_lines() == [], 'the screen was not cleared after it was read')
+
+
 def test_only_anthropic_https_authorize_urls_are_relayed():
     for text in ('visit https://evil.example/oauth/authorize?x=1',
                  'visit http://claude.ai/oauth/authorize?x=1',
