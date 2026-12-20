@@ -15,26 +15,80 @@ pub struct CoderSwarm {
     root: String,
 }
 
+/// A worker can send its result only to its assigned thread.
+pub struct WorkerReply {
+    client: BuzzClient,
+    channel: String,
+    root: String,
+}
+
+fn bound_client() -> Option<(WorkerReply, PublicKey, String)> {
+    let get = |key| std::env::var(key).ok();
+    let auth = get("BUZZ_AUTH_TAG")?;
+    let keys = Keys::parse(&get("BUZZ_PRIVATE_KEY")?).ok()?;
+    let owner = buzz_sdk::nip_oa::verify_auth_tag(&auth, &keys.public_key()).ok()?;
+    let tag = buzz_sdk::nip_oa::parse_auth_tag(&auth).ok()?;
+    let client = BuzzClient::new(
+        crate::client::normalize_relay_url(&get("BUZZ_RELAY_URL")?),
+        keys,
+        Some(tag),
+        Some(auth.clone()),
+    )
+    .ok()?;
+    let channel = get("BUZZ_CODER_CHANNEL")?;
+    let root = get("BUZZ_CODER_THREAD")?;
+    if !is_canonical_uuid(&channel) || !is_hex_id(&root) {
+        return None;
+    }
+    Some((
+        WorkerReply {
+            client,
+            channel,
+            root,
+        },
+        owner,
+        auth,
+    ))
+}
+
+impl WorkerReply {
+    /// Load the worker binding supplied by the provider.
+    pub fn from_env() -> Option<Self> {
+        if std::env::var_os("BUZZ_CODER_SECRET").is_some() {
+            return None;
+        }
+        PublicKey::from_hex(&std::env::var("BUZZ_CODER_VERIFY").ok()?).ok()?;
+        Some(bound_client()?.0)
+    }
+
+    /// Post a signed result without exposing a general relay client.
+    pub async fn reply(&self, text: String) -> Result<Value, String> {
+        if text.trim().is_empty() || text.len() > 8192 {
+            return Err("Send a nonempty reply of at most 8192 bytes.".into());
+        }
+        let builder = buzz_session_control::swarm::thread_reply(&self.channel, &self.root, &text)
+            .map_err(|_| "Invalid worker reply".to_owned())?;
+        let event = self.client.sign_event(builder).map_err(report)?;
+        publish(&self.client, &event, "worker reply")
+            .await
+            .map_err(report)?;
+        Ok(json!({"sent":event.id}))
+    }
+}
+
 impl CoderSwarm {
     /// Read only trusted bootstrap values, never model-supplied tool inputs.
     pub fn from_env() -> Option<Self> {
         let get = |key| std::env::var(key).ok();
-        let auth = get("BUZZ_AUTH_TAG")?;
-        let keys = Keys::parse(&get("BUZZ_PRIVATE_KEY")?).ok()?;
-        let owner = buzz_sdk::nip_oa::verify_auth_tag(&auth, &keys.public_key()).ok()?;
-        let tag = buzz_sdk::nip_oa::parse_auth_tag(&auth).ok()?;
-        let client = BuzzClient::new(
-            crate::client::normalize_relay_url(&get("BUZZ_RELAY_URL")?),
-            keys,
-            Some(tag),
-            Some(auth.clone()),
-        )
-        .ok()?;
-        let channel = get("BUZZ_CODER_CHANNEL")?;
-        let root = get("BUZZ_CODER_THREAD")?;
-        if !is_canonical_uuid(&channel) || !is_hex_id(&root) {
-            return None;
-        }
+        let (
+            WorkerReply {
+                client,
+                channel,
+                root,
+            },
+            owner,
+            auth,
+        ) = bound_client()?;
         Some(Self {
             client,
             auth,
@@ -220,23 +274,17 @@ impl CoderSwarm {
             publish(&self.client, &event, &name).await?;
             return Ok(json!({"sent":event.id}));
         }
-        let raw = self.client.query(&json!({"kinds":[9,40002],"#h":[self.channel],"#e":[root],"authors":[agent],"limit":8})).await?;
+        let raw = self.client.query(&json!({"kinds":[9,40002],"#h":[self.channel],"#e":[root],"authors":[agent],"limit":32})).await?;
         let events: Vec<Event> = serde_json::from_str(&raw).map_err(|_| invalid())?;
         let mut replies = Vec::new();
-        for e in events.into_iter().take(8) {
-            if e.pubkey == agent
-                && e.verify().is_ok()
-                && matches!(e.kind.as_u16(), 9 | 40002)
-                && e.tags.iter().any(|t| t.as_slice() == ["h", &self.channel])
-                && e.tags.iter().any(
-                    |t| matches!(t.as_slice(),[a,b,_,mark,..] if a=="e" && b==root && mark=="root"),
-                )
-                && !e.tags.iter().any(|t| t.as_slice()[0] == "buzz-coder")
-            {
-                replies.push(
-                    json!({"id":e.id,"content":e.content.chars().take(8192).collect::<String>()}),
-                );
-            }
+        for e in events
+            .into_iter()
+            .filter(|e| buzz_session_control::swarm::is_worker_reply(e, agent, &self.channel, root))
+            .take(8)
+        {
+            replies.push(
+                json!({"id":e.id,"content":e.content.chars().take(8192).collect::<String>()}),
+            );
         }
         Ok(json!({"worker":entry,"replies":replies}))
     }
@@ -411,34 +459,56 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        let root = relay.events.lock().unwrap()[0].id.to_hex();
+        let worker = WorkerReply {
+            client: BuzzClient::new(
+                client.client.relay_url().to_owned(),
+                keys.clone(),
+                Some(buzz_sdk::nip_oa::parse_auth_tag(&client.auth).unwrap()),
+                Some(client.auth.clone()),
+            )
+            .unwrap(),
+            channel: relay.channel.clone(),
+            root: root.clone(),
+        };
+        let receipt = worker.reply("done".into()).await.unwrap();
         client
             .worker(id.clone(), Some(name.clone()), Some("more".into()))
             .await
             .unwrap();
         {
             let mut events = relay.events.lock().unwrap();
-            let root = events[0].id.to_hex();
+            assert_eq!(
+                buzz_core::nip10::parse_thread_markers(&events[2].tags).resolve(),
+                Some((root.clone(), root.clone()))
+            );
             assert!(verified_message(
-                &events[1],
+                &events[2],
                 relay.parent,
                 &relay.channel,
                 &root,
                 relay.persona
             ));
             let reply = |k: &Keys, thread: &str| {
-                EventBuilder::new(Kind::Custom(9), "done")
-                    .tag(Tag::parse(["h", &relay.channel]).unwrap())
-                    .tag(Tag::parse(["e", thread, "", "root"]).unwrap())
+                buzz_session_control::swarm::thread_reply(&relay.channel, thread, "unrelated")
+                    .unwrap()
                     .sign_with_keys(k)
                     .unwrap()
             };
             events.push(reply(&keys, &"b".repeat(64)));
             events.push(reply(&Keys::generate(), &root));
-            events.push(reply(&keys, &root));
+            events.push(
+                buzz_session_control::swarm::thread_reply(&relay.channel, &root, "Turn ended.")
+                    .unwrap()
+                    .tag(Tag::parse(["buzz-progress", "1"]).unwrap())
+                    .sign_with_keys(&keys)
+                    .unwrap(),
+            );
         }
         let status = client.worker(id, Some(name), None).await.unwrap();
         assert_eq!(status["replies"].as_array().unwrap().len(), 1);
         assert_eq!(status["replies"][0]["content"], "done");
+        assert_eq!(status["replies"][0]["id"], receipt["sent"]);
         server.abort();
     }
 }

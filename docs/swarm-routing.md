@@ -82,9 +82,12 @@ channel-safe information in briefs and follow-ups.
 | `status` | `{"swarm_id":"<id>","worker":"tyr-1"}` | Recent signed replies from that worker thread |
 | `cancel` | `{"swarm_id":"<id>","worker":"tyr-1"}` | Stop one worker, or omit `worker` to stop the whole swarm |
 
+A delegated worker gets only the `reply` tool. It takes `{"message":"<answer or blocker>"}` and posts a signed response in that worker's thread.
+The worker shell does not receive the persona signing key.
+
 Use the returned roster names. Repeat a persona in a batch for independent
 workers. Check status after an uncertain launch before repeating a task.
-Workers can queue while accounts are busy. A relay receipt only confirms posting.
+Workers can queue while accounts are busy. Delegated workers can replay their assigned thread from the approved brief for up to 24 hours. A relay receipt only confirms posting.
 
 The manager provisions an ephemeral signing key in the parent Pod's immutable
 launch Secret. The harness seals it for the MCP process. An agent-attested

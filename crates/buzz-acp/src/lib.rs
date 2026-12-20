@@ -3597,11 +3597,16 @@ async fn run_harness(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let startup_watermark = startup_watermark_with_floor(
-        now_unix,
-        config.replay_floor_unix,
-        config.replay_floor_max_age_secs,
-    );
+    let coder_parent = coder::Parent::from_config(config);
+    // A worker can wait for an account or concurrency slot longer than the
+    // ordinary mention window. Its binding admits only this task's thread.
+    let replay_age = if coder_parent.is_some() {
+        crate::config::MAX_REPLAY_FLOOR_AGE_SECS
+    } else {
+        config.replay_floor_max_age_secs
+    };
+    let startup_watermark =
+        startup_watermark_with_floor(now_unix, config.replay_floor_unix, replay_age);
     if let Some(floor) = config.replay_floor_unix {
         tracing::info!(
             floor,
@@ -3794,7 +3799,7 @@ async fn run_harness(
     )?;
     prompt_context.gateways = gateway_access.clone();
     let ctx = Arc::new(prompt_context);
-    author_gate_ctx.coder_parent = coder::Parent::from_config(config);
+    author_gate_ctx.coder_parent = coder_parent;
     author_gate_ctx.enable_sharing(ctx.sharing.clone());
     author_gate_ctx.enable_gateways(ctx.gateways.clone());
     author_gate_ctx.enable_deny_only(Some(Arc::new(deny_only::DenyOnly::new(

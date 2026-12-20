@@ -111,6 +111,9 @@ fn make_prompt_context(
     let can_delegate = mcp_servers
         .iter()
         .any(|s| s.name == "buzz-swarm" && s.args == ["--swarm"]);
+    let can_reply = mcp_servers
+        .iter()
+        .any(|s| s.name == "buzz-swarm" && s.args == ["--swarm-reply"]);
     let progress = crate::progress::Reporter::from_rest(&rest_client);
     Ok(PromptContext {
         callback_scope: crate::job_notifications::CallbackScope::from_config(
@@ -132,6 +135,9 @@ fn make_prompt_context(
             };
             if can_delegate {
                 team.get_or_insert_default().push_str("\n\nUse the buzz-swarm MCP tools to delegate independent tasks to other registered Buzz personas or duplicate workers. Use personas to find workers, then spawn with a focused brief and a distinct deliverable for each. Use status with its roster name for replies and message for follow-ups. Worker threads are visible to the channel. Keep credentials private. You own the final integration and job outcome.");
+            }
+            if can_reply {
+                team.get_or_insert_default().push_str("\n\nFor this delegated thread, use the buzz-swarm reply tool to publish each answer, blocker and final result. This supersedes the ordinary messages send instruction. Your shell has no Buzz signing key. Verify the receipt before finishing.");
             }
             if config.no_base_prompt {
                 if let Some(swarm) = &config.swarm_context {

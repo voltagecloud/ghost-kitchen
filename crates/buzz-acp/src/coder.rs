@@ -10,7 +10,7 @@ pub(super) fn server(
     config: &Config,
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Option<McpServer> {
-    if config.deny_only || config.swarm_context.is_some() {
+    if config.deny_only {
         return None;
     }
     let BoundSession::Thread {
@@ -20,9 +20,7 @@ pub(super) fn server(
     else {
         return None;
     };
-    let env = [
-        ("BUZZ_CODER_MANAGER", lookup("BUZZ_CODER_MANAGER")?),
-        ("BUZZ_CODER_SECRET", lookup("BUZZ_CODER_SECRET")?),
+    let mut vars = vec![
         ("BUZZ_CODER_CHANNEL", channel_id.to_string()),
         ("BUZZ_CODER_THREAD", thread_root.clone()),
         ("BUZZ_RELAY_URL", config.relay_url.clone()),
@@ -31,17 +29,26 @@ pub(super) fn server(
             config.keys.secret_key().to_bech32().ok()?,
         ),
         ("BUZZ_AUTH_TAG", lookup("BUZZ_AUTH_TAG")?),
-    ]
-    .into_iter()
-    .map(|(name, value)| EnvVar {
-        name: name.into(),
-        value,
-    })
-    .collect();
+    ];
+    let mode = if config.swarm_context.is_some() {
+        vars.push(("BUZZ_CODER_VERIFY", lookup("BUZZ_CODER_VERIFY")?));
+        "--swarm-reply"
+    } else {
+        vars.push(("BUZZ_CODER_MANAGER", lookup("BUZZ_CODER_MANAGER")?));
+        vars.push(("BUZZ_CODER_SECRET", lookup("BUZZ_CODER_SECRET")?));
+        "--swarm"
+    };
+    let env = vars
+        .into_iter()
+        .map(|(name, value)| EnvVar {
+            name: name.into(),
+            value,
+        })
+        .collect();
     Some(McpServer {
         name: "buzz-swarm".into(),
         command: "/usr/local/bin/buzz-dev-mcp".into(),
-        args: vec!["--swarm".into()],
+        args: vec![mode.into()],
         env,
     })
 }
@@ -139,7 +146,18 @@ mod tests {
                 .sign_with_keys(&persona)
                 .unwrap()
         };
-        assert!(parent.accepts(&send(&signer, &root)));
+        let channel_id = channel.parse().unwrap();
+        let incoming = crate::relay::BuzzEvent {
+            connection_generation: 0,
+            channel_id,
+            event: send(&signer, &root),
+        };
+        assert!(parent.accepts(&incoming.event));
+        let binding = BoundSession::Thread {
+            channel_id,
+            thread_root: root.clone(),
+        };
+        assert!(crate::bound_session_admits(Some(&binding), &incoming, None));
         assert!(!parent.accepts(&send(&Keys::generate(), &root)));
         assert!(!parent.accepts(&send(&signer, &"b".repeat(64))));
         let event = send(&signer, &root);
@@ -185,5 +203,20 @@ mod tests {
             parent_thread_root: None,
         });
         assert!(server(&config, &lookup).is_none());
+        let servers = crate::mcp_servers_with_env(&config, |key| match key {
+            "BUZZ_CODER_VERIFY" => Some("public".into()),
+            other => lookup(other),
+        });
+        let worker = servers.iter().find(|s| s.name == "buzz-swarm").unwrap();
+        assert_eq!(worker.args, ["--swarm-reply"]);
+        assert!(!worker.env.iter().any(|v| v.name == "BUZZ_CODER_SECRET"));
+        assert!(worker.env.iter().any(|v| v.name == "BUZZ_PRIVATE_KEY"));
+        assert!(servers
+            .iter()
+            .filter(|s| s.name != "buzz-swarm")
+            .all(|s| s.env.iter().all(|v| !matches!(
+                v.name.as_str(),
+                "BUZZ_PRIVATE_KEY" | "BUZZ_AUTH_TAG" | "BUZZ_CODER_SECRET"
+            ))));
     }
 }

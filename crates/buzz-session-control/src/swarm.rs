@@ -546,6 +546,50 @@ pub struct Delegation {
     pub request: Request,
 }
 
+/// A direct channel reply, using the same NIP-10 markers as the SDK and relay.
+pub fn thread_reply(
+    channel: &str,
+    root: &str,
+    text: &str,
+) -> Result<nostr::EventBuilder, ValidationError> {
+    let id = nostr::EventId::from_hex(root).map_err(|_| ValidationError::InvalidParentThread)?;
+    let thread = buzz_sdk::ThreadRef {
+        root_event_id: id,
+        parent_event_id: id,
+    };
+    buzz_sdk::build_message(
+        channel
+            .parse()
+            .map_err(|_| ValidationError::InvalidChannelId)?,
+        text,
+        Some(&thread),
+        &[],
+        false,
+        &[],
+        &[],
+    )
+    .map_err(|_| ValidationError::InvalidTrigger("invalid worker reply"))
+}
+
+/// The roster view and final summary must agree on what the worker said.
+/// With duplicate personas a parent's follow-up also bears the worker key.
+pub fn is_worker_reply(event: &Event, agent: PublicKey, channel: &str, root: &str) -> bool {
+    event.pubkey == agent
+        && matches!(event.kind.as_u16(), 9 | 40002)
+        && !buzz_sdk::progress::is_marked(event)
+        && !event.tags.iter().any(|t| t.as_slice()[0] == "buzz-coder")
+        && event
+            .tags
+            .iter()
+            .filter(|tag| tag.as_slice()[0] == "h")
+            .map(|t| t.as_slice())
+            .eq([["h", channel].as_slice()])
+        && buzz_core::nip10::parse_thread_markers(&event.tags)
+            .resolve()
+            .is_some_and(|(thread, _)| thread == root)
+        && event.verify().is_ok()
+}
+
 /// Signed follow-up restricted to a single worker's thread. The outer event
 /// bears the persona's identity. The inner proof identifies the parent Pod.
 pub fn worker_message(
@@ -555,16 +599,9 @@ pub fn worker_message(
     agent: PublicKey,
     text: &str,
 ) -> Result<nostr::EventBuilder, ValidationError> {
-    use nostr::{EventBuilder, Kind, Tag};
+    use nostr::Tag;
     let bad = |_| ValidationError::InvalidTrigger("invalid message tag");
-    let tags = [
-        Tag::parse(["h", channel]).map_err(bad)?,
-        Tag::parse(["e", root, "", "root"]).map_err(bad)?,
-        Tag::public_key(agent),
-    ];
-    let builder = EventBuilder::new(Kind::Custom(9), text)
-        .tags(tags)
-        .allow_self_tagging();
+    let builder = thread_reply(channel, root, text)?.tag(Tag::public_key(agent));
     let proof = builder
         .clone()
         .sign_with_keys(key)
@@ -602,7 +639,7 @@ pub fn verified_message(
     let agent_hex = agent.to_hex();
     let expected = [
         vec!["h", channel],
-        vec!["e", root, "", "root"],
+        vec!["e", root, "", "reply"],
         vec!["p", agent_hex.as_str()],
     ];
     proof.pubkey == key

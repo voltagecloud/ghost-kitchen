@@ -157,13 +157,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
-    if cmd == "buzz-dev-mcp" && std::env::args().nth(1).as_deref() == Some("--swarm") {
+    let role = std::env::args().nth(1);
+    if cmd == "buzz-dev-mcp" && matches!(role.as_deref(), Some("--swarm" | "--swarm-reply")) {
         env_file::load()?;
         let _ = rustls::crypto::ring::default_provider().install_default();
         return tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(swarm::serve());
+            .block_on(swarm::serve(role.as_deref() == Some("--swarm-reply")));
     }
 
     // Tool-container personalities (Unix only): the bridge server, the exec
