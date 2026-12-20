@@ -19,12 +19,50 @@ async function workers(env) {
       timeout: 8000, maxBuffer: 16384,
       env: { HOME: env.HOME, BUZZ_RELAY_URL: env.BUZZ_RELAY_URL, BUZZ_PRIVATE_KEY: env.BUZZ_PRIVATE_KEY },
     });
-  return JSON.parse(stdout).tokens;
+  const report = JSON.parse(stdout);
+  return { tokens: report.tokens, truncated: report.truncated === true };
 }
 
-export function summary(rows, accounts, worker, env) {
+const busy = error => [5, 6].includes(error?.errcode) || /database (table )?is (locked|busy)/i.test(String(error?.message));
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+/** Read the local ledger, retrying a few times while a writer holds the database. */
+export async function readLocal(readRows, env, { attempts = 4, delayMs = 100, wait = sleep, now = Date.now } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await readRows(env, now()); }
+    catch (error) {
+      if (!busy(error) || attempt >= Math.max(1, Math.trunc(attempts))) throw error;
+      await wait(delayMs * attempt);
+    }
+  }
+}
+
+/**
+ * Coalesce and briefly cache the worker CLI. A refresh storm makes one call per
+ * owner per `ttlMs`; concurrent calls share one. Failures are never cached.
+ */
+export function cachedWorkers(read, { ttlMs = 30000, now = Date.now } = {}) {
+  const entries = new Map();
+  return env => {
+    const owner = String(env.BUZZ_PASEO_OWNER ?? "");
+    const hit = entries.get(owner);
+    if (hit && (hit.pending || now() - hit.at < ttlMs)) return hit.promise;
+    const entry = { pending: true, at: 0, promise: null };
+    entry.promise = Promise.resolve().then(() => read(env)).then(
+      value => { entry.pending = false; entry.at = now(); return value; },
+      error => { if (entries.get(owner) === entry) entries.delete(owner); throw error; });
+    entries.set(owner, entry);
+    return entry.promise;
+  };
+}
+
+export function summary(rows, accounts, remote, env) {
+  // The worker count is a number (older callers), or the CLI's counts and whether it hit its part cap.
+  const worker = remote !== null && typeof remote === "object" ? remote.tokens : remote;
+  const truncated = remote !== null && typeof remote === "object" && remote.truncated === true;
   const details = [];
-  const totals = [worker];
+  // The headline is hosted turns only. A worker transcript can describe a turn the
+  // local ledger also holds, and nothing proves the two disjoint, so workers stay apart.
+  const totals = [];
   for (const [provider, brand] of Object.entries(brands)) {
     const entries = rows.filter(row => row.provider === provider);
     const subtotal = sum(entries.map(row => row.tokens));
@@ -48,15 +86,17 @@ export function summary(rows, accounts, worker, env) {
     if (remaining.size) details.push({ id: provider + "-other", label: brand + " · Unattributed",
       value: format(sum([...remaining.values()])) });
   }
-  details.push({ id: "workers", label: "Workers · Unattributed", value: format(worker) });
+  details.push({ id: "workers", label: "Workers · Unattributed · Not in total",
+    value: truncated ? (measured(worker) ? "At least " + format(worker) : "Not recorded") + " · Possibly truncated" : format(worker) });
   const total = format(sum(totals));
   details.unshift({ id: "total", label: "Recorded AI tokens · 24h", value: total });
-  details.push({ id: "coverage", label: "Partial coverage", value: "Local hosted turns + up to 128 worker transcript parts" });
+  details.push({ id: "coverage", label: "Partial coverage", value: "Total: local hosted turns only. Workers: up to 128 transcript parts, may overlap hosted turns" });
   return { status: "available", planLabel: total + " · Last 24h · Partial", windows: [], balances: [], details };
 }
 
 export function createRecordedSource({ env = process.env, readWorkers = workers,
-  readAccounts = () => readWorkAccounts(workAccountsFile(env)), readRows = recorded } = {}) {
+  readAccounts = () => readWorkAccounts(workAccountsFile(env)), readRows = recorded, workerCacheMs = 30000 } = {}) {
+  const readCached = cachedWorkers(readWorkers, { ttlMs: workerCacheMs });
   return {
     id: "buzz-hosted-tokens", label: "Recorded AI tokens · 24h",
     async discover(scope) {
@@ -64,7 +104,7 @@ export function createRecordedSource({ env = process.env, readWorkers = workers,
     },
     async fetch() {
       const [local, work, remote] = await Promise.allSettled([
-        Promise.resolve().then(() => readRows(env, Date.now())), readAccounts(), readWorkers(env),
+        readLocal(readRows, env), readAccounts(), readCached(env),
       ]);
       const report = summary(local.value ?? [], work.value ?? [], remote.value, env);
       for (const [id, result] of [["Hosted", local], ["Accounts", work], ["Workers", remote]]) {

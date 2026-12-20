@@ -1078,9 +1078,11 @@ No live account or remaining balance is claimed by the synthetic tests.
 ### Recorded AI tokens
 
 Open Usage on the personal host. The 24-hour report is a rolling snapshot,
-independent of quota windows, credits and resets. Its first row is the combined
-count. Add the ChatGPT, Claude, Gemini and unattributed worker rows to reconcile
-it. Account rows break down their provider subtotal. Missing measurements
+independent of quota windows, credits and resets. Its first row counts hosted
+turns recorded by the daemon. Add the ChatGPT, Claude and Gemini rows to
+reconcile it. The worker row is separate and never part of that count: a worker
+transcript can describe a turn the daemon also recorded, and nothing proves
+the two disjoint. Account rows break down their provider subtotal. Missing measurements
 display as “Not recorded”. The same report can be pinned and refreshed even
 while a quota request is cooling down.
 
@@ -1091,8 +1093,11 @@ write after two days. Codex thread high-water marks last for the life of the
 home. A replaced pod loses local coverage. There is no scan of conversations
 or credentials for historical counts.
 
-- Codex counts the last request on first observation, then positive differences
-  in the thread total. Earlier requests in the first turn can be missing.
+- Codex counts a thread this daemon started (`thread/start`) in full on first
+  observation, so every request of its first turn counts. A resumed, forked or
+  rewound thread counts only the last request on first observation; its earlier
+  history is never imported. Later observations add positive differences in the
+  thread total.
   Repeated or lower totals contribute nothing until the high-water mark is
   exceeded. Cached input is already included. An interval crossing an account
   change goes to Unattributed.
@@ -1105,7 +1110,10 @@ or credentials for historical counts.
 - `ghost-kitchen paseo recorded-usage --owner <owner-hex>` checks the live
   gateway grant and verified agent inventory. It reads up to 128 recent
   gateway-addressed NIP-AT parts (44201), verifies the signed encrypted
-  envelope and counts each agent/thread/turn once by end time. Only the
+  envelope and counts each turn once by agent, thread, turn id, sequence and
+  start and end time, so a reused turn id still counts as separate turns. When
+  the 128-part cap is reached the CLI reports `truncated: true`, and the worker
+  row reads “At least N · Possibly truncated”. Only the
   aggregate leaves the CLI. It uses the final prompt total or both input
   and output, without adding cache breakdowns. Older, missing and
   owner-only records are outside coverage. The transcript has no proven
@@ -1117,11 +1125,12 @@ or credentials for historical counts.
 ### Synthetic walkthrough and rollout
 
 Run the fixtures below against the patched 0.21.6 server. In the current
-and compatibility responses the example reads 1,000 tokens (500 ChatGPT,
-400 Claude, 100 workers). Profile and Studio each show 11% and the same reset.
+and compatibility responses the example reads 900 tokens (500 ChatGPT,
+400 Claude) plus a separate 100 for workers. Profile and Studio each show 11% and the same reset.
 Team shows 0%. All three remain separate. The Claude profile shows 429 and
 both work accounts show 403. Refresh the pinned token report and verify the
-same total. The daemon fixture feeds a native Codex notification through
+same total. The daemon reads the worker CLI at most once per owner every 30
+seconds and retries a busy ledger read a few times. The daemon fixture feeds a native Codex notification through
 completion twice and checks that the official client sees 123 tokens once.
 
 Build and pin the daemon image with its matching CLI, plugin and guarded

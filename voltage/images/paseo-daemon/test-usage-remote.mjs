@@ -109,12 +109,12 @@ try {
     assert.equal(reports.length, 7);
     assert.equal(new Set(reports.map(entry => entry.name)).size, 7);
     assert.deepEqual(reports.filter(r => r.name.startsWith("ChatGPT")).map(r => r.windows[0].usedPct).sort(), [0,11,11]);
-    assert.equal(reports.find(r => r.name.includes("Recorded AI")).details[0].value, "1,000");
+    assert.equal(reports.find(r => r.name.includes("Recorded AI")).details[0].value, "900");
     assert.equal(reports.filter(r => r.name.startsWith("Claude") && r.status === "unavailable").length, 2);
     assert.equal(reports.filter(r => r.status === "error").length, 1);
   }
   const pinned = current.find(r => r.sourceId === "buzz-hosted-tokens");
-  assert.equal((await list({ reportIds:[pinned.id], forceRefresh:true })).updates[0].report.details[0].value, "1,000");
+  assert.equal((await list({ reportIds:[pinned.id], forceRefresh:true })).updates[0].report.details[0].value, "900");
   // Simulate a previously visited session that duplicates the profile.
   const workId = accounts[0].id;
   accounts[0].token = all.CODEX_ACCESS_TOKEN;

@@ -223,7 +223,18 @@ console.log("PASS Codex 0.169.0 shape: credit balance, usage limit resets and li
   assert.equal(limited.status, "error"); assert.match(limited.error, /rate limited/);
   assert.equal(limited.retryAt, new Date(at + 300000).toISOString(), "a 429 without Retry-After waits five minutes");
   assert.equal((await claudeWith(new Response("", { status: 429, headers: { "retry-after": "900" } }))).retryAt, new Date(at + 900000).toISOString());
-  assert.equal((await claudeWith(new Response("", { status: 429, headers: { "retry-after": "99999" } }))).retryAt, new Date(at + 99999000).toISOString());
+  const waitFor = async header => (await claudeWith(new Response("", { status: 429, headers: { "retry-after": header } }))).retryAt;
+  const dayMs = 86400000;
+  assert.equal(await waitFor("3600"), new Date(at + 3600000).toISOString(), "an hour is honored");
+  assert.equal(await waitFor("86400"), new Date(at + dayMs).toISOString(), "exactly a day is honored");
+  assert.equal(await waitFor("99999"), new Date(at + dayMs).toISOString(), "longer than a day is capped at 24h");
+  for (const huge of ["1e12", "99999999999999999", String(Number.MAX_SAFE_INTEGER)]) {
+    assert.equal(await waitFor(huge), new Date(at + dayMs).toISOString(), "a huge delay is capped: " + huge);
+  }
+  assert.equal(await waitFor(new Date(at + 400 * dayMs).toUTCString()), new Date(at + dayMs).toISOString(), "a far-future date is capped");
+  assert.equal(await waitFor(new Date(at + 600000).toUTCString()), new Date(at + 600000).toISOString(), "a near date is honored");
+  assert.equal(await waitFor("30"), new Date(at + 300000).toISOString(), "a short delay keeps the five minute floor");
+  assert.equal(await waitFor("-5"), new Date(at + 300000).toISOString(), "a negative delay keeps the floor");
   for (const status of [500, 502, 503, 529]) {
     const report = await claudeWith(new Response("PRIVATE", { status }));
     assert.equal(report.status, "error"); assert.match(report.error, new RegExp(`unavailable \\(HTTP ${status}\\)`)); assert.equal(report.retryAt, undefined);

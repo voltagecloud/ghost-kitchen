@@ -38,8 +38,13 @@ patch("agent/providers/codex-app-server-agent.js", [
   ["this.latestUsage = toAgentUsage(parsed.tokenUsage);", `this.latestUsage = toAgentUsage(parsed.tokenUsage);
         this.hostedMeasurement = parsed.threadId && parsed.threadId === this.currentThreadId ? {
             provider: "codex", session: parsed.threadId,
-            tokens: parsed.tokenUsage?.total?.totalTokens, last: parsed.tokenUsage?.last?.totalTokens
+            tokens: parsed.tokenUsage?.total?.totalTokens, last: parsed.tokenUsage?.last?.totalTokens,
+            fresh: parsed.threadId === this.hostedFreshThreadId
         } : undefined;`],
+  // Only thread/start in this process makes a thread whose whole history is this daemon's own.
+  // Resume, fork and rewind never set it, so their older usage is never imported.
+  ["this.currentThreadId = threadId;\n        this.instructionSnapshot.recordNewThread(threadId);",
+   "this.currentThreadId = threadId;\n        this.hostedFreshThreadId = threadId;\n        this.instructionSnapshot.recordNewThread(threadId);"],
   ["usage: this.latestUsage,\n            });\n        }\n        this.clearForegroundTurn();",
    "usage: this.latestUsage, hostedMeasurement: this.hostedMeasurement,\n            });\n        }\n        this.clearForegroundTurn();"],
   ["clearForegroundTurnFields() {", "clearForegroundTurnFields() {\n        this.hostedMeasurement = undefined;"],

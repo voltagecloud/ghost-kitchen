@@ -9,10 +9,12 @@ const failed = (error, retryAt) => ({status:'error', error, ...(retryAt ? {retry
 // Claude Code reads usage only with user:profile; `claude setup-token` grants user:inference only.
 const scopeDetail = '403 · Reconnect with user:profile for quota.';
 // Like Paseo's stock collector: wait at least 5 minutes after a 429, honoring longer delays.
+// An upstream header is untrusted: never park a hosted account for more than a day.
+const maxRateLimitWaitMs = 86400000;
 const rateLimitWaitMs = (header, now) => {
   const seconds = Number(header); const at = Date.parse(header ?? '');
   const asked = header && Number.isFinite(seconds) ? seconds * 1000 : Number.isNaN(at) ? 0 : at - now;
-  return Math.min(8.64e15 - now, Math.max(300000, asked));
+  return Math.min(maxRateLimitWaitMs, Math.max(300000, asked));
 };
 // Daemon log only: the failure class and HTTP status, never a body or token.
 const note = (outcome) => console.warn(`buzz-hosted-claude usage: ${outcome}`);
