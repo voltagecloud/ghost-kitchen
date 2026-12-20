@@ -385,6 +385,7 @@ def test_the_runner_feeds_all_claude_output_to_one_screen():
     login.prompted = login.code_written = login.ready_to_claim = False
     login.screen = signin.Screen()
     login.decoder = signin.codecs.getincrementaldecoder('utf-8')('replace')
+    login.outcome = login.screen_token = None
     token = 'sk-ant-oat01-' + 'k' * 90
     before = 'sk-ant-oat01-' + 'k' * 30 + 'm' * 60
     login.read(('\x1b[H' + before + '\r\n').encode())
@@ -843,6 +844,97 @@ sys.stdout.flush()
     require(json.loads(term_text) == {'claimed': True, 'provider': 'claude'}, term_text)
     require(secret_token not in term_text, 'token leaked into termination log')
     require(not list(staging.iterdir()), 'scratch dir was not cleaned up')
+
+
+def _unified_claude_after_code(after_code, verify_seconds=None):
+    """Run the unified Claude runner against a fake `claude setup-token`
+    that prints `after_code` once the code arrives and then never exits.
+    Returns (claimed payload or None, termination dict or None, seconds)."""
+    root = Path(tempfile.mkdtemp(prefix='unified-claude-hang-'))
+    staging = root / 'staging'
+    staging.mkdir()
+    result_path = root / 'termination'
+    fake_claude = _write_exe(root / 'claude', f'''#!/usr/bin/env python3
+import sys, time
+sys.stdout.write('Open https://claude.com/cai/oauth/authorize?code=true&state=s\\n')
+sys.stdout.write('Paste code here if prompted > ')
+sys.stdout.flush()
+sys.stdin.readline()
+sys.stdout.write({after_code!r})
+sys.stdout.flush()
+time.sleep(600)
+''')
+    token = '2' * 64
+    digest = signin.hashlib.sha256(token.encode()).hexdigest()
+    port = free_port()
+    saved = signin.VERIFY_SECONDS
+    if verify_seconds is not None:
+        signin.VERIFY_SECONDS = verify_seconds
+    try:
+        server = threading.Thread(target=lambda: signin.unified_serve(
+            port, digest, 'claude', binary=fake_claude, staging_root=str(staging),
+            result_path=str(result_path), seconds=30, claim_seconds=10))
+        started = time.monotonic()
+        server.start()
+        wait_for(port, token, 'waiting_for_code')
+        call(port, token, 'POST', '/code', {'code': 'fixture-code#state'})
+        claimed = None
+        while server.is_alive() and time.monotonic() - started < 25:
+            try:
+                status, reply = call(port, token, 'GET', '/status')
+            except OSError:
+                break
+            if status == 200 and reply.get('state') == 'ready_to_claim':
+                claimed = call(port, token, 'POST', '/result', {})[1]
+                break
+            time.sleep(0.2)
+        server.join(25)
+        require(not server.is_alive(), 'the runner did not exit')
+        elapsed = time.monotonic() - started
+    finally:
+        signin.VERIFY_SECONDS = saved
+    text = result_path.read_text() if result_path.exists() else None
+    return claimed, (json.loads(text) if text else None), elapsed
+
+
+def test_a_token_on_screen_finishes_without_waiting_for_claude_to_exit():
+    secret = 'sk-ant-oat01-' + 'Hq3_' * 20
+    claimed, term, elapsed = _unified_claude_after_code(
+        'Long-lived authentication token created successfully!\r\n'
+        'Your OAuth token (valid for 1 year):\r\n\r\n' + secret + '\r\n\r\n'
+        "Store this token securely. You won't be able to see it again.\r\n")
+    require(claimed == {'provider': 'claude', 'token': secret, 'email': None}, repr(claimed))
+    require(term == {'claimed': True, 'provider': 'claude'}, repr(term))
+    require(elapsed < 15, 'waited for Claude Code to exit: %.1fs' % elapsed)
+
+
+def test_a_token_row_without_the_rest_of_its_frame_is_not_taken():
+    lines = ['Your OAuth token (valid for 1 year):', 'sk-ant-oat01-' + 'a' * 40]
+    require(signin.claude_screen_outcome(lines) == (None, None), 'a possibly partial row was taken')
+    require(signin.claude_screen_outcome(lines + ['Store this token securely.'])[0] == 'token', 'complete frame refused')
+
+
+def test_a_refused_code_fails_fast_with_a_reason():
+    claimed, term, elapsed = _unified_claude_after_code(
+        "OAuth error: That code wasn't accepted. It may be incomplete, expired, already used, "
+        'or from an earlier sign-in attempt. Press Enter to retry.\r\n')
+    require(claimed is None, 'a refused code produced a credential')
+    require(term == {'failed': True, 'provider': 'claude', 'reason': 'code_refused'}, repr(term))
+    require(elapsed < 15, 'waited out the limit after a refusal: %.1fs' % elapsed)
+
+
+def test_no_screen_result_reports_no_result():
+    claimed, term, _ = _unified_claude_after_code('working...\r\n', verify_seconds=2)
+    require(claimed is None, 'no screen result produced a credential')
+    require(term == {'failed': True, 'provider': 'claude', 'reason': 'no_result'}, repr(term))
+
+
+def test_the_redacted_screen_never_holds_a_code_or_token():
+    lines = ['  Paste code here if prompted > AbCdEfGhIjKlMnOpQrStUv#WxYz0123456789  ',
+             'sk-ant-oat01-' + 'z' * 60, 'OAuth error: That code was not accepted.']
+    shown = signin.redacted_screen(lines)
+    require(not any('AbCdEf' in l or 'zzzz' in l for l in shown), repr(shown))
+    require(shown[-1] == 'OAuth error: That code was not accepted.', repr(shown))
 
 
 def test_unified_codex_device_auth_and_validation():
