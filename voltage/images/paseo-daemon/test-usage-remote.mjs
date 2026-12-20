@@ -1,3 +1,6 @@
+import { NODE, LAUNCHER } from "./usage/server/work-accounts.mjs";
+import { createRecordedSource } from "./usage/server/summary.mjs";
+import { createHostedClaudeUsageSource, readClaudeUsage } from "./usage/server/claude.mjs";
 // Run against the supported published package, not a duplicate registry/handler:
 // node test-usage-remote.mjs /path/to/node_modules/@getpaseo/server
 import assert from "node:assert/strict";
@@ -74,6 +77,57 @@ try {
   registry.unregister(source.id);
   assert.equal((await list()).updates.length, 0);
   console.log("Paseo 0.21.6 remote usage: current/legacy protocol, host/native provider scoping and empty case passed");
+  // The current and compatibility clients must both retain all logins.
+  const accounts = ["a", "b", "c", "d"].map((ch, i) => ({
+    id: "wa_" + ch.repeat(26), alias: i % 2 ? "Studio" : "Team",
+    provider: i < 2 ? "codex" : "claude", token: "fixture-" + ch,
+  }));
+  const readAccounts = async () => accounts;
+  const all = { ...env, CLAUDE_CODE_OAUTH_TOKEN: "synthetic-profile", BUZZ_USAGE_EPOCH: "fixture" };
+  const codex = createHostedUsageSource({ env: all, readAccounts, read: async ({env}) => ({
+    rateLimits: {primary: {usedPercent: env.CODEX_ACCESS_TOKEN === "fixture-a" ? 0 : 11,
+      windowDurationMins: 300, resetsAt: 1800000000}},
+  }) });
+  const claude = createHostedClaudeUsageSource({ env: all, readAccounts, read: async ({token}) =>
+    readClaudeUsage({ token, fetchApi: async () => new Response("", {
+      status: token === "synthetic-profile" ? 429 : 403,
+    }) }) });
+  for (const collector of [codex, claude]) {
+    registry.register({ ...collector, discover: scope => collector.discover({ ...scope,
+      launch: {command: collector.provider, args: [], env: all} }) });
+  }
+  registry.register(createRecordedSource({ env: all, readAccounts, readWorkers: async () => 100,
+    readRows: () => [
+      { provider:"codex", account:"profile-fixture", tokens:500 },
+      { provider:"claude", account:"wa-" + "c".repeat(26), tokens:400 },
+    ] }));
+  const current = (await list({ forceRefresh:true })).updates;
+  const legacy = (await list({}, "provider.usage.list.request")).response.payload.providers;
+  assert.equal(new Set(legacy.map(entry => entry.providerId)).size, 7);
+  for (const reports of [current.map(entry => ({ ...entry.report, name:entry.sourceLabel })),
+    legacy.map(entry => ({ ...entry, name:entry.displayName }))]) {
+    assert.equal(reports.length, 7);
+    assert.equal(new Set(reports.map(entry => entry.name)).size, 7);
+    assert.deepEqual(reports.filter(r => r.name.startsWith("ChatGPT")).map(r => r.windows[0].usedPct).sort(), [0,11,11]);
+    assert.equal(reports.find(r => r.name.includes("Recorded AI")).details[0].value, "1,000");
+    assert.equal(reports.filter(r => r.name.startsWith("Claude") && r.status === "unavailable").length, 2);
+    assert.equal(reports.filter(r => r.status === "error").length, 1);
+  }
+  const pinned = current.find(r => r.sourceId === "buzz-hosted-tokens");
+  assert.equal((await list({ reportIds:[pinned.id], forceRefresh:true })).updates[0].report.details[0].value, "1,000");
+  // Simulate a previously visited session that duplicates the profile.
+  const workId = accounts[0].id;
+  accounts[0].token = all.CODEX_ACCESS_TOKEN;
+  registry.unregister(codex.id);
+  registry.register({ ...codex, discover: scope => codex.discover(scope.kind === "global"
+    ? { ...scope, launch: { command:"codex", args:[], env:all } }
+    : { ...scope, launch:{command:NODE, args:[LAUNCHER, workId, "codex"], env:{HOME:all.HOME}} }) });
+  const session = await list({agentId:"codex",forceRefresh:true});
+  assert.equal(session.updates.length, 1);
+  const after = (await list({forceRefresh:true})).updates.filter(r => r.sourceId === codex.id);
+  assert.equal(after.length, 2);
+  assert.ok(after.some(r => r.sourceLabel.includes("Profile + Work · Team")));
+  console.log("PASS desktop + legacy mobile synthetic profile, work, quotas, failures, pin and refresh");
 } finally {
   client.close(); await once(client, "close");
   await new Promise(resolve => server.close(resolve));

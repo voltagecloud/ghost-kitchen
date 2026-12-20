@@ -1053,7 +1053,7 @@ requests remain unavailable; they do not fall back to a different account.
 Claude Code reads usage only with the `user:profile` scope. A token from
 `claude setup-token` has only `user:inference`, so the endpoint may answer
 403; the dialog then names the scope. A 429 waits at least five minutes
-(`Retry-After` up to one hour), and Refresh does not call Anthropic during the
+(longer when required by `Retry-After`), and Refresh does not call Anthropic during the
 wait. Network failures, 5xx answers, other refusals and unreadable bodies
 each have a fixed message. The daemon log records the class and HTTP status,
 never the body or the token.
@@ -1075,18 +1075,78 @@ from surviving an account replacement, but pins must be selected again after
 plugin restart. Refresh uses stock Paseo report caching and retry behavior.
 No live account or remaining balance is claimed by the synthetic tests.
 
+### Recorded AI tokens
+
+Open Usage on the personal host. The 24-hour report is a rolling snapshot,
+independent of quota windows, credits and resets. Its first row is the combined
+count. Add the ChatGPT, Claude, Gemini and unattributed worker rows to reconcile
+it. Account rows break down their provider subtotal. Missing measurements
+display as “Not recorded”. The same report can be pinned and refreshed even
+while a quota request is cooling down.
+
+The daemon records completed native turns in an owner-specific SQLite file
+under `PASEO_HOME`. The file contains numeric counts, times, provider and
+account slots, and digests for deduplication. Turn rows expire on a subsequent
+write after two days. Codex thread high-water marks last for the life of the
+home. A replaced pod loses local coverage. There is no scan of conversations
+or credentials for historical counts.
+
+- Codex counts the last request on first observation, then positive differences
+  in the thread total. Earlier requests in the first turn can be missing.
+  Repeated or lower totals contribute nothing until the high-water mark is
+  exceeded. Cached input is already included. An interval crossing an account
+  change goes to Unattributed.
+- Claude counts result input, cache reads, cache creation and output once.
+  Gemini work sessions use ACP prompt totals. Context occupancy, cost,
+  formatted history and replay never contribute. Profile counts belong to
+  the current daemon launch. Older profile slots and removed work accounts
+  remain in their provider's unattributed subtotal. A profile is a launch
+  slot, not a persistent identity across logins.
+- `ghost-kitchen paseo recorded-usage --owner <owner-hex>` checks the live
+  gateway grant and verified agent inventory. It reads up to 128 recent
+  gateway-addressed NIP-AT parts (44201), verifies the signed encrypted
+  envelope and counts each agent/thread/turn once by end time. Only the
+  aggregate leaves the CLI. It uses the final prompt total or both input
+  and output, without adding cache breakdowns. Older, missing and
+  owner-only records are outside coverage. The transcript has no proven
+  provider or account. Today's routing and aliases cannot supply either.
+  The separate buzz-acp cumulative tracker emits owner-encrypted NIP-AM
+  deltas (44200). The gateway has no owner key. Never add these or the
+  bridge's replay to transcript totals.
+
+### Synthetic walkthrough and rollout
+
+Run the fixtures below against the patched 0.21.6 server. In the current
+and compatibility responses the example reads 1,000 tokens (500 ChatGPT,
+400 Claude, 100 workers). Profile and Studio each show 11% and the same reset.
+Team shows 0%. All three remain separate. The Claude profile shows 429 and
+both work accounts show 403. Refresh the pinned token report and verify the
+same total. The daemon fixture feeds a native Codex notification through
+completion twice and checks that the official client sees 123 tokens once.
+
+Build and pin the daemon image with its matching CLI, plugin and guarded
+Paseo patches together. No relay migration or additional grants are needed.
+Before rollout, verify a synthetic host in both desktop and mobile apps,
+including wrapping long aliases, pinning, and Refresh during cooldown.
+Protocol fixtures do not verify device rendering. Revert the image pin to
+roll back.
+
 Run the startup and collector regressions:
 
 ```sh
 node voltage/images/paseo-daemon/test-native-profile-startup.mjs
 node voltage/images/paseo-daemon/test-usage.mjs
+node voltage/images/paseo-daemon/test-recorded-usage.mjs
 ```
 
 For the remote protocol fixture, install the supported published server in an
 isolated temporary directory, then pass its package directory:
 
 ```sh
-npm install --prefix /tmp/paseo-usage-fixture --ignore-scripts --no-audit --no-fund @getpaseo/server@0.19.1
+npm install --prefix /tmp/paseo-usage-fixture --ignore-scripts --no-audit --no-fund @getpaseo/server@0.21.6
+node voltage/images/paseo-daemon/patch-hosted-usage-launch.mjs \
+  /tmp/paseo-usage-fixture/node_modules/@getpaseo/server/dist/server/server/plugins/index.js \
+  "$PWD/voltage/images/paseo-daemon/usage/server/ledger.mjs"
 node voltage/images/paseo-daemon/test-usage-remote.mjs /tmp/paseo-usage-fixture/node_modules/@getpaseo/server
 node voltage/images/paseo-daemon/test-usage-daemon.mjs /tmp/paseo-usage-fixture/node_modules/@getpaseo/server
 ```
@@ -1095,7 +1155,7 @@ This fixture compiles the production plugin with Paseo's compiler. It exercises
 the published registry and UsageSession over loopback WebSocket, including both
 request protocols, provider isolation and empty results. The daemon fixture also
 loads the production plugin in a real isolated daemon and uses the official client.
-Only the provider quota response and native client are synthetic. It verifies
+Provider responses and worker totals are synthetic. It verifies
 the usage-disabled rejection and re-enabling requests. Neither fixture exercises
 the desktop UI or a live authenticated provider.
 The native binary's generated schema and OpenAI's

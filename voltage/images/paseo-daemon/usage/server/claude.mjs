@@ -1,18 +1,18 @@
 // Same OAuth usage endpoint and beta as Paseo 0.19.1's native Claude collector.
 // The managed token stays here; no login-store discovery or credential forwarding.
-import { randomUUID } from 'node:crypto';
-import { displayAlias, launchedAccount, readWorkAccounts, workAccountsFile } from './work-accounts.mjs';
+import { randomUUID, createHash } from 'node:crypto';
+import { loginGroups, loginLabel, launchedAccount, readWorkAccounts, workAccountsFile } from './work-accounts.mjs';
 const empty = () => ({status:'unavailable', problem:{kind:'no_quota',detail:'Claude did not report quota for this hosted account.'}});
 const finite = n => typeof n === 'number' && Number.isFinite(n) && n >= 0;
 // Fixed public messages: upstream bodies and network errors never reach the client.
 const failed = (error, retryAt) => ({status:'error', error, ...(retryAt ? {retryAt:new Date(retryAt).toISOString()} : {})});
 // Claude Code reads usage only with user:profile; `claude setup-token` grants user:inference only.
-const scopeDetail = 'Anthropic denied usage to this hosted Claude token (HTTP 403). Tokens from `claude setup-token` carry only the inference scope; usage needs user:profile.';
-// Like Paseo's stock collector: wait at least 5 minutes after a 429, up to an hour.
+const scopeDetail = '403 · Reconnect with user:profile for quota.';
+// Like Paseo's stock collector: wait at least 5 minutes after a 429, honoring longer delays.
 const rateLimitWaitMs = (header, now) => {
   const seconds = Number(header); const at = Date.parse(header ?? '');
   const asked = header && Number.isFinite(seconds) ? seconds * 1000 : Number.isNaN(at) ? 0 : at - now;
-  return Math.min(3600000, Math.max(300000, asked));
+  return Math.min(8.64e15 - now, Math.max(300000, asked));
 };
 // Daemon log only: the failure class and HTTP status, never a body or token.
 const note = (outcome) => console.warn(`buzz-hosted-claude usage: ${outcome}`);
@@ -32,7 +32,7 @@ export async function readClaudeUsage({token, fetchApi = fetch, now = Date.now})
     if (response.status === 401) { note('HTTP 401'); return {status:'unavailable',problem:{kind:'rejected',status:response.status,refreshedBy:'claude'}}; }
     if (response.status === 429) {
       note('HTTP 429');
-      return failed('Claude usage is rate limited. Paseo retries after the wait.', now() + rateLimitWaitMs(response.headers.get('retry-after'), now()));
+      return failed('429 · Quota rate limited. Wait for retry.', now() + rateLimitWaitMs(response.headers.get('retry-after'), now()));
     }
     if (response.status >= 500) { note(`HTTP ${response.status}`); return failed(`The Anthropic usage service is unavailable (HTTP ${response.status}). Retry Refresh later.`); }
     if (!response.ok) { note(`HTTP ${response.status}`); return failed(`Anthropic refused the hosted Claude usage request (HTTP ${response.status}).`); }
@@ -90,12 +90,15 @@ export function createHostedClaudeUsageSource({env=process.env, read=readClaudeU
   };
   const workEntry = (entry) => ({
     key: workKey(entry.id),
-    label: `Hosted Claude · ${displayAlias(entry.alias, entry.id)}`,
+    label: `Claude · ${loginLabel({ work: [entry] })}`,
     harness: 'Claude Code',
     provider: 'claude',
     input: { account: workKey(entry.id) },
   });
-  const fetchFor = async (key, secret) => {
+  const fetchFor = async secret => {
+    // The same login may appear in both profile and work launch scopes.
+    const key = createHash("sha256").update(epoch).update(secret).digest("hex");
+    for (const [id, report] of limited) if (Date.parse(report.retryAt) <= now()) limited.delete(id);
     const last = limited.get(key);
     if (last && Date.parse(last.retryAt) > now()) return last;
     try { const report = await read({token:secret, now}); if (report?.retryAt) limited.set(key, report); else limited.delete(key); return report; }
@@ -106,14 +109,15 @@ export function createHostedClaudeUsageSource({env=process.env, read=readClaudeU
     async discover(scope) {
       if (scope.kind === 'global') {
         const results = [];
-        if (matchesProfile(scope)) results.push({key:account,harness:'Claude Code',provider:'claude',input:{account}});
-        for (const entry of await safeReadAccounts()) {
-          if (entry.provider === 'claude') results.push(workEntry(entry));
-        }
-        return results;
+        if (matchesProfile(scope)) results.push({key:account,label:'Claude · Profile',harness:'Claude Code',provider:'claude',input:{account}});
+        const groups = loginGroups("claude", await safeReadAccounts(), results.length > 0, token);
+        return groups.map(group => ({
+          ...(group.profile ? results[0] : workEntry(group.work[0])),
+          label: "Claude · " + loginLabel(group),
+        }));
       }
       if (scope.kind !== 'session') return [];
-      if (matchesProfile(scope)) return [{key:account,harness:'Claude Code',provider:'claude',input:{account}}];
+      if (matchesProfile(scope)) return [{key:account,label:'Claude · Profile',harness:'Claude Code',provider:'claude',input:{account}}];
       // A work account session: the account launcher, unchanged.
       const id = workAccount(scope);
       if (!id) return [];
@@ -121,11 +125,11 @@ export function createHostedClaudeUsageSource({env=process.env, read=readClaudeU
       return found ? [workEntry(found)] : [];
     },
     async fetch(input) {
-      if (input?.account===account) return token && !foreign(env) ? fetchFor(account, token) : empty();
+      if (input?.account===account) return token && !foreign(env) ? fetchFor(token) : empty();
       let found;
       try { found = (await readAccounts()).find(entry => entry.provider==='claude' && workKey(entry.id)===input?.account); }
       catch { return failed; }
-      return found ? fetchFor(input.account, found.token) : empty();
+      return found ? fetchFor(found.token) : empty();
     },
   };
 }

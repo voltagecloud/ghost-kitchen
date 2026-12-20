@@ -6,7 +6,7 @@ const env = { HOME: "/synthetic/home", CODEX_ACCESS_TOKEN: "at-synthetic-only" }
 const launch = { command: "codex", args: [], env };
 const scope = { kind: "global", launch };
 const snapshot = { rateLimits: { primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1800000000 }, credits: { balance: "12.5" } } };
-const expected = { status: "available", windows: [{ id: "codex:primary", label: "codex Session", summary: true, usedPct: 25, remainingPct: 75, durationSeconds: 18000, resetsAt: "2027-01-15T08:00:00.000Z" }], balances: [{ id: "codex:credits", label: "codex credits", unit: "credits", remaining: 12.5 }] };
+const expected = { status: "available", windows: [{ id: "codex:primary", label: "Session", summary: true, usedPct: 25, remainingPct: 75, durationSeconds: 18000, resetsAt: "2027-01-15T08:00:00.000Z" }], balances: [{ id: "codex:credits", label: "codex credits", unit: "credits", remaining: 12.5 }] };
 assert.deepEqual(quotaReport(snapshot), expected);
 for (const result of [null, {}, { rateLimits: {} }, { rateLimits: { primary: { usedPercent: null }, credits: { balance: "" } } }]) {
   assert.equal(quotaReport(result).status, "unavailable");
@@ -16,7 +16,7 @@ assert.equal(quotaReport({ rateLimits: { primary: { usedPercent: 101, resetsAt: 
 assert.equal(quotaReport({ rateLimitsByLimitId: { a: snapshot.rateLimits, b: snapshot.rateLimits } }).windows.length, 2);
 const source = createHostedUsageSource({ env, epoch: "fixture", read: async () => snapshot });
 const accounts = await source.discover(scope);
-assert.deepEqual(accounts, [{ key: "hosted-codex-fixture", harness: "Codex", provider: "codex", input: { account: "hosted-codex-fixture" } }]);
+assert.deepEqual(accounts, [{ key: "hosted-codex-fixture", label: "ChatGPT · Profile", harness: "Codex", provider: "codex", input: { account: "hosted-codex-fixture" } }]);
 assert.equal(JSON.stringify(accounts).includes(env.CODEX_ACCESS_TOKEN), false);
 assert.deepEqual(await source.fetch(accounts[0].input), expected);
 for (const bad of [
@@ -52,7 +52,7 @@ assert.equal(JSON.stringify(failure).includes("PRIVATE_FIXTURE_ERROR"), false);
   const seen = [];
   const work = createHostedUsageSource({ env: { HOME: env.HOME }, epoch: "fixture", readAccounts, read: async ({ env: child }) => { seen.push(child.CODEX_ACCESS_TOKEN); return snapshot; } });
   const [found] = await work.discover({ kind: "session", provider: "codex", launch: accountLaunch(codexId, "codex") });
-  assert.deepEqual(found, { key: `work-${codexId}-fixture`, label: "Hosted ChatGPT · Work GPT", harness: "Codex", provider: "codex", input: { account: `work-${codexId}-fixture` } });
+  assert.deepEqual(found, { key: `work-${codexId}-fixture`, label: "ChatGPT · Work · Work GPT · cccccc", harness: "Codex", provider: "codex", input: { account: `work-${codexId}-fixture` } });
   assert.deepEqual(await work.fetch(found.input), expected);
   accounts = [{ ...accounts[0], token: "at-rotated-codex-token" }, accounts[1]];
   await work.fetch(found.input);
@@ -77,7 +77,7 @@ assert.equal(JSON.stringify(failure).includes("PRIVATE_FIXTURE_ERROR"), false);
     read: async ({ token }) => { tokens.push(token); return { status: "available", windows: [], balances: [] }; } });
   const [claudeFound] = await claudeWork.discover({ kind: "session", provider: "claude", launch: accountLaunch(claudeId, "claude") });
   assert.equal(claudeFound.key, `work-${claudeId}-fixture`);
-  assert.equal(claudeFound.label, "Hosted Claude · Work Claude");
+  assert.equal(claudeFound.label, "Claude · Work · Work Claude · dddddd");
   assert.equal(JSON.stringify([found, claudeFound]).includes("token"), false, "no token in a discovered account");
   assert.equal((await claudeWork.fetch(claudeFound.input)).status, "available");
   assert.deepEqual(tokens, ["sk-ant-oat01-work-claude-token"]);
@@ -149,7 +149,7 @@ assert.deepEqual(await claude.discover({kind:'session',provider:'codex',launch:c
 assert.equal((await claude.fetch({account:'hosted-codex-fixture'})).status,'unavailable');
 for (const status of [401,403]) {
   const report=await readClaudeUsage({token:'synthetic',fetchApi:async()=>new Response('PRIVATE',{status})});
-  if (status === 403) { assert.equal(report.problem.kind,'no_quota'); assert.match(report.problem.detail,/HTTP 403.*setup-token.*user:profile/); }
+  if (status === 403) { assert.equal(report.problem.kind,'no_quota'); assert.match(report.problem.detail,/403.*user:profile/); }
   else { assert.equal(report.problem.kind,'rejected'); assert.equal(report.problem.status,401); assert.equal(report.problem.refreshedBy,'claude'); }
 }
 assert.equal((await readClaudeUsage({token:'synthetic',fetchApi:async()=>Response.json({})})).status,'unavailable');
@@ -194,7 +194,7 @@ const codex169 = (credits) => {
 };
 {
   const report = quotaReport(codex169({ hasCredits: false, unlimited: false, balance: null }));
-  assert.deepEqual(report.windows.map(w => [w.label, w.usedPct]), [["codex Session", 12], ["codex Weekly", 100]]);
+  assert.deepEqual(report.windows.map(w => [w.label, w.usedPct]), [["Session", 12], ["Weekly", 100]]);
   assert.deepEqual(report.balances, []);
   assert.deepEqual(report.details, [
     { id: "codex:credit-availability", label: "codex credits", value: "None" },
@@ -223,7 +223,7 @@ console.log("PASS Codex 0.169.0 shape: credit balance, usage limit resets and li
   assert.equal(limited.status, "error"); assert.match(limited.error, /rate limited/);
   assert.equal(limited.retryAt, new Date(at + 300000).toISOString(), "a 429 without Retry-After waits five minutes");
   assert.equal((await claudeWith(new Response("", { status: 429, headers: { "retry-after": "900" } }))).retryAt, new Date(at + 900000).toISOString());
-  assert.equal((await claudeWith(new Response("", { status: 429, headers: { "retry-after": "99999" } }))).retryAt, new Date(at + 3600000).toISOString());
+  assert.equal((await claudeWith(new Response("", { status: 429, headers: { "retry-after": "99999" } }))).retryAt, new Date(at + 99999000).toISOString());
   for (const status of [500, 502, 503, 529]) {
     const report = await claudeWith(new Response("PRIVATE", { status }));
     assert.equal(report.status, "error"); assert.match(report.error, new RegExp(`unavailable \\(HTTP ${status}\\)`)); assert.equal(report.retryAt, undefined);
@@ -260,19 +260,19 @@ console.log("PASS hosted Claude 429 wait, 5xx, refused, network and unreadable r
   // Base providers disabled (no scope.launch) still discover work accounts globally.
   const codexOnlyWork = createHostedUsageSource({ env: { HOME: env.HOME }, epoch: "fixture", readAccounts, readSharedGrant: async () => null, read: async () => snapshot });
   const globalCodex = await codexOnlyWork.discover({ kind: "global" });
-  assert.deepEqual(globalCodex, [{ key: `work-${codexId}-fixture`, label: "Hosted ChatGPT · Team ChatGPT", harness: "Codex", provider: "codex", input: { account: `work-${codexId}-fixture` } }]);
+  assert.deepEqual(globalCodex, [{ key: `work-${codexId}-fixture`, label: "ChatGPT · Work · Team ChatGPT · eeeeee", harness: "Codex", provider: "codex", input: { account: `work-${codexId}-fixture` } }]);
   const claudeOnlyWork = createHostedClaudeUsageSource({ env: { HOME: env.HOME }, epoch: "fixture", readAccounts, read: async () => ({ status: "available", windows: [], balances: [] }) });
   const globalClaude = await claudeOnlyWork.discover({ kind: "global" });
-  assert.deepEqual(globalClaude, [{ key: `work-${claudeId}-fixture`, label: "Hosted Claude · Team Claude", harness: "Claude Code", provider: "claude", input: { account: `work-${claudeId}-fixture` } }]);
+  assert.deepEqual(globalClaude, [{ key: `work-${claudeId}-fixture`, label: "Claude · Work · Team Claude · ffffff", harness: "Claude Code", provider: "claude", input: { account: `work-${claudeId}-fixture` } }]);
   // Session scope without matching launcher returns nothing even when work accounts exist.
   assert.deepEqual(await codexOnlyWork.discover({ kind: "session", provider: "codex", launch: { command: "codex", args: [], env: sessionEnv } }), []);
   assert.deepEqual(await claudeOnlyWork.discover({ kind: "session", provider: "claude", launch: { command: "claude", args: [], env: sessionEnv } }), []);
 
   // Invalid work-accounts.json never breaks profile discovery on global scope.
   const corruptProfile = createHostedUsageSource({ env, epoch: "fixture", readAccounts: async () => { throw Error("PRIVATE_WORK_ERROR"); }, readSharedGrant: async () => null, read: async () => snapshot });
-  assert.deepEqual(await corruptProfile.discover(scope), [{ key: "hosted-codex-fixture", harness: "Codex", provider: "codex", input: { account: "hosted-codex-fixture" } }]);
+  assert.deepEqual(await corruptProfile.discover(scope), [{ key: "hosted-codex-fixture", label: "ChatGPT · Profile", harness: "Codex", provider: "codex", input: { account: "hosted-codex-fixture" } }]);
   const corruptClaude = createHostedClaudeUsageSource({ env: both, epoch: "fixture", readAccounts: async () => { throw Error("PRIVATE_WORK_ERROR"); }, read: async () => ({ status: "available", windows: [], balances: [] }) });
-  assert.deepEqual(await corruptClaude.discover({ kind: "global", launch: claudeLaunch }), [{ key: "hosted-claude-fixture", harness: "Claude Code", provider: "claude", input: { account: "hosted-claude-fixture" } }]);
+  assert.deepEqual(await corruptClaude.discover({ kind: "global", launch: claudeLaunch }), [{ key: "hosted-claude-fixture", label: "Claude · Profile", harness: "Claude Code", provider: "claude", input: { account: "hosted-claude-fixture" } }]);
 
   // Shared ChatGPT login (codex-login.json + shared-login.mjs): global & session
   // discovery, grant-fingerprint rotation, removal invalidation, and tamper rejection.
