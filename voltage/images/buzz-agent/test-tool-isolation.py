@@ -26,6 +26,18 @@ class ToolIsolation(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         self.env = {'HOME': self.dir.name, 'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}
 
+    def test_isolated_review_stops_before_git_or_provider(self):
+        review = load('agent_review', 'review.py')
+        with patch.object(review.os.path, 'ismount', side_effect=lambda p: p == '/run/buzz-tools-observations'), \
+                patch.dict(os.environ, {'HOME': self.dir.name}), \
+                patch.object(review, 'run') as run:
+            with self.assertRaisesRegex(review.Refused, 'independent review to Order Up'):
+                review.main(['--base', 'origin/main', '--role', 'independent'])
+            self.assertFalse((Path(self.dir.name) / '.config' / 'buzz-agent').exists())
+            with self.assertRaisesRegex(review.Refused, 'independent review to Order Up'):
+                review.review(None)
+            run.assert_not_called()
+
     def test_managed_git_requires_the_pinned_controller_and_original_scope(self):
         profile = load('agent_profile', 'profile.py')
         owner = 'c' * 64
@@ -59,6 +71,12 @@ class ToolIsolation(unittest.TestCase):
             self.assertEqual(launch['repository'], 'org/project')
             self.assertEqual(launch['branch'], 'order-up/pa-12345678-12345678')
             self.assertIs(launch['allow_open_revision'], False)
+            self.assertNotIn('publish_policy', launch)
+            rules = dict(base='a' * 40, protected_paths=['AGENTS.md', 'scripts/'])
+            with patch.dict(os.environ, {'ORDER_UP_PUBLISH_POLICY': json.dumps(rules)}):
+                profile.start_job_git(record, events, policy)
+                settings = json.loads(spawn.return_value.stdin.write.call_args.args[0])
+                self.assertEqual(settings['publish_policy'], rules)
             self.assertNotIn('models', launch)
             self.assertNotIn('fixture-value', str(spawn.call_args))
             profile.start_job_git(record, dict(events, BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION='1'), policy)

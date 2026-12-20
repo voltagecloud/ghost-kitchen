@@ -96,12 +96,30 @@ with tempfile.TemporaryDirectory() as tmp:
     private = root / 'private'
     private.mkdir()
     forge = Local(private, dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                 publish_policy=dict(base=git(remote, 'rev-parse', 'main').decode().strip(),
+                                     protected_paths=['AGENTS.md', 'scripts/', 'Makefile']),
                  branch='order-up/pa-abcd-abcd', token='disposable-fixture', identity=dict(
                  name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
     forge.remote = remote
     forge.url = remote.as_uri()
     original = checkout(forge, root / 'first')
-    first = publish(forge, root / 'first', original)
+    # Tools cannot opt out by passing a different policy in the publish request.
+    work = root / 'first'
+    for name in ('AGENTS.md', 'nested/AGENTS.md', 'scripts/check', 'scripts', 'Makefile/child'):
+        path = work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('incorrect change')
+        git(work, 'add', name)
+        req = dict(action='publish', parent=original, message='docs: update',
+                   tree=git(work, 'write-tree').decode().strip(), body='', publish_policy={})
+        with patch.object(forge, 'git', wraps=forge.git) as calls:
+            refused(dispatch, forge, req, git(work, 'diff', '--cached', '--binary', 'HEAD'))
+            assert not any(c.args[0] in ('commit-tree', 'push') for c in calls.call_args_list)
+        git(work, 'reset', '--hard', 'HEAD')
+    assert not git(remote, 'branch', '--list', forge.branch)
+    (work / 'scripts-extra').write_text('allowed')
+    git(work, 'add', 'scripts-extra')
+    first = publish(forge, work, original)
     second = checkout(forge, root / 'second', 31)
     assert first['head'] == second
     # The draft endpoint can still show the old head after Git accepted the push.
@@ -190,6 +208,38 @@ with tempfile.TemporaryDirectory() as tmp:
                 dict(open_pr, head=dict(open_pr['head'], ref='main'))]:
         with patch.object(open_forge, 'api', side_effect=[bad, {'id': 23}]):
             refused(open_forge.pull, 31)
+
+    # Simulate a draft created with the previous helper. Staging a different
+    # file must not hide the protected edit. Restoring it must be possible.
+    old = checkout(new_draft_forge, root / 'legacy', 31)
+    (root / 'legacy' / 'AGENTS.md').write_text('unwanted')
+    git(root / 'legacy', 'add', 'AGENTS.md')
+    legacy = publish(new_draft_forge, root / 'legacy', old, 31)
+    repair = root / 'repair'
+    repair_dir = root / 'private-repair'
+    repair_dir.mkdir()
+    repair_forge = Local(repair_dir, dict(expires=int(time.time()) + 3600, repository='org/project',
+                         base='main', branch=new_draft_forge.branch, token='disposable-fixture',
+                         publish_policy=dict(base=original, protected_paths=['AGENTS.md'],
+                                             repair=dict(number=31, branch=new_draft_forge.branch, head=legacy['head'])),
+                         identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+    repair_forge.url, repair_forge.remote = remote.as_uri(), remote
+    parent = checkout(repair_forge, repair, 31)
+    assert parent == legacy['head']
+    (repair / 'docs.md').write_text('keep')
+    git(repair, 'add', 'docs.md')
+    refused(dispatch, repair_forge, dict(action='publish', pr=31, parent=parent,
+            tree=git(repair, 'write-tree').decode().strip(), message='docs: update', body=''),
+            git(repair, 'diff', '--cached', '--binary', 'HEAD'))
+    git(repair, 'rm', 'AGENTS.md')
+    for pr, moved in [(None, parent), (31, original)]:
+        with patch.object(repair_forge, 'pull', return_value=(repair_forge.branch, moved)), \
+                patch.object(repair_forge, 'fetch') as fetch:
+            refused(dispatch, repair_forge, dict(action='publish', pr=pr))
+            fetch.assert_not_called()
+    fixed = publish(repair_forge, repair, parent, 31)
+    assert not git(remote, 'diff', '--name-only', original, fixed['head'], '--', 'AGENTS.md')
+    assert git(remote, 'show', fixed['head'] + ':docs.md') == b'keep'
 
     forge.expires = 1
     refused(dispatch, forge, {'action': 'status'})

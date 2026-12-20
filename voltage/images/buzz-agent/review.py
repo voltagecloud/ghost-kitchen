@@ -252,7 +252,13 @@ def validate(value):
     return value
 
 
+def require_non_isolated():
+    if os.path.ismount('/run/buzz-tools-observations'):
+        raise Refused('local review unavailable in isolated jobs; leave independent review to Order Up')
+
+
 def review(args):
+    require_non_isolated()
     repo = Path(git(args.repo, 'rev-parse', '--show-toplevel').decode().strip())
     if git(repo, 'status', '--porcelain'):
         raise Refused('commit the local work before requesting review; no push is needed')
@@ -387,6 +393,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 1 <= args.timeout <= 1800 or len(args.focus) > 8000:
         raise Refused('timeout must be 1..1800 seconds and focus at most 8000 characters')
+    require_non_isolated()
     os.umask(0o077)
     contain()
     def interrupted(number, _frame):

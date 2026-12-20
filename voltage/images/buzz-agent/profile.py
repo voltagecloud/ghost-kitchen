@@ -560,6 +560,9 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
     settings = dict(repository=target['repository'], base=target['base'], expires=int(fields[len(expected):]),
                     branch=f'order-up/pa-{short}-{short}', identity=profile['git'], token=profile['github']['token'],
                     allow_open_revision=(allow_open == '1' or bool(target.get('allow_open_revision'))))
+    # Only launch settings can add pre-signing restrictions, never a tools request.
+    if 'ORDER_UP_PUBLISH_POLICY' in os.environ:
+        settings['publish_policy'] = json.loads(os.environ['ORDER_UP_PUBLISH_POLICY'])
     mirror_dir = os.environ.get('BUZZ_GIT_MIRROR_DIR')
     if mirror_dir:
         settings['mirror_dir'] = mirror_dir
@@ -774,7 +777,7 @@ def install_sandbox_instructions(env, *, primary):
             "Tools run in an isolated container without vault, GitHub, or cluster credentials. Keep secrets, private vulnerability details, and raw customer data out of public channels and Git.",
         ]
         if os.path.ismount('/run/buzz-observations') and Path('/etc/buzz-agent/job-repositories.json').is_file():
-            sections.append("Use `buzz-job-git checkout` and `buzz-job-git publish` to work on the assigned repository branch.")
+            sections.append("Use `buzz-job-git checkout` and `buzz-job-git publish` to work on the assigned repository branch. Skip `buzz-subagent review` in this isolated shell. Order Up runs independent review separately.")
         if env.get(LIFIC_CONFIG_VARIABLE):
             sections.append(LIFIC_INSTRUCTIONS)
     else:

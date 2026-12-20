@@ -55,6 +55,24 @@ class Forge:
         self.base = settings['base']
         self.branch = settings['branch']
         self.token = settings['token']
+        self.policy_base = None
+        self.repair = None
+        if 'publish_policy' in settings:
+            policy = settings['publish_policy']
+            check(isinstance(policy, dict) and isinstance(policy.get('base'), str)
+                  and re.fullmatch(OID, policy['base']), 'invalid publish base')
+            rules = policy.get('protected_paths')
+            check(isinstance(rules, list) and 0 < len(rules) <= 128
+                  and all(isinstance(rule, str) and 0 < len(rule) <= 256 and rule.strip('/')
+                          for rule in rules), 'invalid protected path list')
+            self.repair = policy.get('repair')
+            if self.repair is not None:
+                check(isinstance(self.repair, dict) and type(self.repair.get('number')) is int
+                      and isinstance(self.repair.get('branch'), str) and re.fullmatch(BRANCH, self.repair['branch'])
+                      and isinstance(self.repair.get('head'), str) and re.fullmatch(OID, self.repair['head']),
+                      'invalid draft repair settings')
+            self.policy_base = policy['base']
+            self.protected = {rule.rstrip('/').encode() for rule in rules}
         allow_open = settings.get('allow_open_revision', False)
         check(type(allow_open) is bool, 'invalid allow_open_revision setting')
         self.allow_open_revision = allow_open
@@ -178,6 +196,9 @@ class Forge:
         number = req.get('pr')
         branch, parent = self.pull(number) if number is not None else (self.branch, None)
         action = req['action']
+        if action == 'publish' and self.repair is not None:
+            check(number == self.repair['number'] and branch == self.repair['branch']
+                  and parent == self.repair['head'], 'expected the original rejected draft and head')
         info = dict(branch=branch, repository=self.repo, base=self.base)
         if number is not None:
             info.update(pr_url=f'https://github.com/{self.repo}/pull/{number}', head=parent)
@@ -221,6 +242,22 @@ class Forge:
             current = self.pull(number)
         check(current == (branch, signed), 'draft head did not match push')
 
+    def check_policy(self, head, tree):
+        if self.policy_base is None:
+            return
+        # A draft checkout is shallow. Compare the entire proposed tree to the
+        # controller base so a follow-up can restore a previously rejected edit.
+        if head != self.policy_base:
+            self.git('fetch', '--quiet', '--depth=1', '--no-tags', self.url, self.policy_base, remote=True)
+        changed = self.git('diff-tree', '--no-renames', '--name-only', '-r', '-z', self.policy_base, tree)
+        for path in changed.split(b'\0'):
+            if not path:
+                continue
+            if path.endswith(b'/AGENTS.md') or path == b'AGENTS.md':
+                raise Refused('protected AGENTS.md change; restore agent instructions to the Order Up base')
+            check(not any(path == rule or path.startswith(rule + b'/') for rule in self.protected),
+                  'protected policy change; compare the staged tree with the Order Up base')
+
     def commit(self, head, req, patch):
         message = req['message']
         check(isinstance(message, str) and 0 < len(message.strip()) <= 4096
@@ -234,6 +271,7 @@ class Forge:
         changed = self.git('diff-tree', '--no-renames', '--name-only', '-r', '-z', head, tree)
         check(changed and not any(p.lower().startswith((b'.github/workflows/', b'.gitmodules'))
                                   for p in changed.split(b'\0')), 'empty or restricted changes')
+        self.check_policy(head, tree)
         signer = self.git('var', 'GIT_COMMITTER_IDENT').decode().rsplit(' ', 2)[0]
         body = message.strip() + '\n\nSigned-off-by: ' + signer + '\n'
         return self.git('commit-tree', '-S', tree, '-p', head, data=body.encode()).decode().strip()

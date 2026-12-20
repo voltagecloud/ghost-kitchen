@@ -98,7 +98,10 @@ The restore moves repositories into `/home/agent` without overwriting existing p
 A container restart with that marker skips the restore and keeps newer edits.
 After a successful save, the harness writes `{"version":1,"checkpoint":"<key>"}` to `/dev/termination-log` for the reaper.
 
-`buzz-subagent review` runs an independent static review of committed local work without publishing it.
+In an isolated Order Up job, leave independent review to Order Up. The tools
+container has no provider login. Local review exits before starting a provider.
+
+In other sessions, `buzz-subagent review` runs an independent static review of committed local work without publishing it.
 Quality, security, and independent roles use fresh Codex or Claude sessions in separate checkouts.
 Codex uses bounded MCP file reads, disables shell tools, and retains read-only sandbox enforcement.
 Claude exposes only `Read`, `Grep`, and `Glob`, with external MCP servers disabled.
@@ -385,6 +388,15 @@ An operator can install a root-owned `/etc/buzz-agent/job-repositories.json` in 
 ```
 
 The manager verifies the grant and creates the isolated observation mount. Profile startup checks the controller, project and scope of the managed job. A process in the provider container accepts requests on a separate Unix socket on that mount until the grant expires. It receives the profile Git identity and GitHub token over a pipe. It only runs Git inside a new private bare repository. Tools cannot supply a remote, Git command, provider path or signer.
+
+For ordinary direct jobs, Order Up sends the base commit and protected paths in
+`ORDER_UP_PUBLISH_POLICY`. Before signing, the helper compares the entire proposed
+tree to that base, including earlier draft commits and both sides of renames.
+If it refuses an edit, restore protected files to the base and restage the intended
+changes. For a rejected draft, the helper also checks the PR number, branch and
+head before publishing the repair. Older controllers and maintenance tasks omit
+this extra check. The controller still applies its own task policy after fetching
+the candidate.
 
 Run these commands from the tools shell. For an existing pull request, pass
 `--pr NUMBER` to both commands. By default, the PR must be an open,
