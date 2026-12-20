@@ -46,6 +46,28 @@ try {
   const paseoHome = process.env.PASEO_HOME || path.join(process.env.HOME, '.paseo');
   await mkdir(paseoHome, { recursive: true });
   if (scenario === 'profile') {
+    // Feed the installed adapter and manager a synthetic native completion.
+    // No provider, relay, or account files are contacted.
+    process.env.BUZZ_PASEO_OWNER = "a".repeat(64);
+    process.env.BUZZ_USAGE_EPOCH = "fixture";
+    const { CodexAppServerAgentSession } = await load("agent/providers/codex-app-server-agent.js");
+    const { AgentManager } = await load("agent/agent-manager.js");
+    let completed;
+    const adapter = Object.assign(Object.create(CodexAppServerAgentSession.prototype), {
+      currentThreadId: "thread", getSubAgentCallIdForThread: () => null, completePendingRootCompactions() {},
+      settleStreamRetry() {}, notifySubscribers() {}, clearForegroundTurn() {},
+      emitEvent(event) { completed = event; },
+    });
+    adapter.handleTokenUsageUpdatedNotification({threadId:"thread", tokenUsage:{
+      total:{totalTokens:1100}, last:{totalTokens:123,inputTokens:100,cachedInputTokens:90,outputTokens:23},
+    }});
+    adapter.handleTurnCompletedNotification({threadId:"thread",status:"completed"});
+    const manager = { dispatchStreamEventByType() {}, timeline:{stampTurnMetrics() {}}, logger:console };
+    const params = {agent:{id:"one",provider:"codex",config:{}}, event:completed, eventTurnId:"one"};
+    await AgentManager.prototype.recordStreamEvent.call(manager, params);
+    await AgentManager.prototype.recordStreamEvent.call(manager, params);
+    await AgentManager.prototype.recordStreamEvent.call(manager, { ...params, options:{fromHistory:true} });
+    await writeFile(entry,(await readFile(entry,'utf8')).replace('createRecordedSource()', 'createRecordedSource({readWorkers:async()=>null})'));
     await writeFile(entry,(await readFile(entry,'utf8')).replace('createHostedUsageSource()', 'createHostedUsageSource({read: async () => ({rateLimits:{primary:{usedPercent:42,windowDurationMins:300},credits:{hasCredits:true}}})})'));
     await writeFile(entry,(await readFile(entry,'utf8')).replace('createHostedClaudeUsageSource()', "createHostedClaudeUsageSource({read: async () => ({status:'unavailable',problem:{kind:'rejected',status:403,refreshedBy:'claude'}})})"));
     await writeFile(path.join(paseoHome, 'config.json'), JSON.stringify({
@@ -73,6 +95,7 @@ try {
     client = new DaemonClient({url:`ws://127.0.0.1:${target.port}/ws`,clientId:'test-usage-daemon',appVersion:'0.21.6'});
     await client.connect();
     const reports = await client.listUsageReports();
+    assert.equal(reports.reports.find(r => r.sourceId === "buzz-hosted-tokens")?.report?.details?.[0].value, "123");
     const report=reports.reports.find(r=>r.sourceId==='buzz-hosted-codex');
     assert.equal(report?.report?.windows?.[0]?.usedPct,42);
     assert.equal(report.report.details[0].value,'Available');
@@ -150,11 +173,13 @@ try {
     const workClaudeReport = reports.reports.find(r => r.sourceId === 'buzz-hosted-claude' && r.id.startsWith(`buzz-hosted-claude:work-${claudeWorkId}-`));
     assert.equal(sharedReport?.report?.windows?.[0]?.usedPct, 18);
     assert.notEqual(sharedReport?.defaultEnabled, false);
+    assert.equal(sharedReport.sourceLabel, "ChatGPT · Profile");
+    assert.equal(workCodexReport.sourceLabel, "ChatGPT · Work · Work GPT · aaaaaa");
     assert.equal(workCodexReport?.report?.windows?.[0]?.usedPct, 31);
-    assert.equal(workCodexReport?.account?.label, 'Hosted ChatGPT · Work GPT');
+    assert.equal(workCodexReport?.account?.label, 'ChatGPT · Work · Work GPT · aaaaaa');
     assert.notEqual(workCodexReport?.defaultEnabled, false);
     assert.equal(workClaudeReport?.report?.windows?.[0]?.usedPct, 22);
-    assert.equal(workClaudeReport?.account?.label, 'Hosted Claude · Work Claude');
+    assert.equal(workClaudeReport?.account?.label, 'Claude · Work · Work Claude · bbbbbb');
     assert.notEqual(workClaudeReport?.defaultEnabled, false, 'work Claude account stays enabled even when base claude provider is disabled');
     console.log('PASS full Paseo0.21.6 daemon/plugin/official-client shared ChatGPT + global work-accounts usage flow');
   }

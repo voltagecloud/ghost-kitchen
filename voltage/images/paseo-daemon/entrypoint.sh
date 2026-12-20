@@ -332,4 +332,5 @@ node /usr/local/lib/paseo-buzz/agents-watch.mjs </dev/null >/dev/null &
 # rather than duplicate plugin-injected agent tools; the OrderUp plugin still
 # injects trusted origin proofs and renders live run cards in-thread.
 export ORDER_UP_PASEO_AGENT_TOOLS=0
+export BUZZ_USAGE_EPOCH="$(node -p 'crypto.randomUUID()')"
 exec /usr/bin/tini -- /usr/local/bin/paseo-docker-entrypoint

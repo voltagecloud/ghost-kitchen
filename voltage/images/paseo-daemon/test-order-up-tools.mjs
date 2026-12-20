@@ -287,8 +287,6 @@ try {
       assert.equal(req.method, "POST");
       assert.equal(req.tokenHeader, apiToken);
       assert.deepEqual(req.body, { action, run_id: runId, head });
-      assert.equal(req.originContextHeader, action === "resume_pr" ? originContext : undefined);
-      assert.equal(req.originProofHeader, action === "resume_pr" ? originProof : undefined);
       const count = requests.length;
       for (const args of [[], [runId], ["124", head], [runId, "abcd"], [runId, head, "force"]]) {
         assert.ok((await call("order_up_write", action, args)).isError);

@@ -259,3 +259,26 @@ export function isSharedCodexLaunch(launch) {
   return launch?.command === NODE && Array.isArray(launch?.args) &&
     launch.args.length === 1 && launch.args[0] === SHARED_LAUNCHER;
 }
+
+// Only identical, nonempty access tokens in the same provider prove a
+// shared login. Broker grants and different tokens stay separate.
+export function loginGroups(provider, accounts, profile, profileToken) {
+  const groups = profile ? [{ profile: true, work: [] }] : [];
+  const seen = new Map();
+  if (profile && profileToken) seen.set(profileToken, groups[0]);
+  for (const entry of accounts.filter(a => a.provider === provider)) {
+    let group = entry.token && seen.get(entry.token);
+    if (!group) {
+      group = { profile: false, work: [] };
+      groups.push(group);
+      if (entry.token) seen.set(entry.token, group);
+    }
+    group.work.push(entry);
+  }
+  return groups;
+}
+
+export function loginLabel(group) {
+  const labels = group.work.map(a => displayAlias(a.alias, a.id) + " · " + a.id.slice(-6));
+  return [group.profile && "Profile", labels.length && "Work · " + labels.join(" / ")].filter(Boolean).join(" + ");
+}

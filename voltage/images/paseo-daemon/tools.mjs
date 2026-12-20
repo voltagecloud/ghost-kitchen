@@ -423,11 +423,6 @@ async function executeOrderUp(name, input, signal) {
       }
       reqPath = "/api/v1/rpc";
       body = { action: operation, run_id: args[0], head: args[1] };
-      // The daemon signs the requesting conversation. A model cannot name a destination.
-      if (operation === "resume_pr" && orderUpOriginContext && orderUpOriginProof) {
-        extraHeaders["X-Order-Up-Origin-Context"] = orderUpOriginContext;
-        extraHeaders["X-Order-Up-Origin-Proof"] = orderUpOriginProof;
-      }
     } else if (operation === "cancel_run" || operation === "retry_run") {
       if (args.length !== 1 || !uuidPattern.test(args[0]) || text !== undefined) {
         throw new Error(`${operation} requires arguments: [<run-uuid>]`);
