@@ -1445,13 +1445,12 @@ async fn publish_as_identity(identity: &Identity, event: Event) -> Result<(), ()
 
 fn build_parent_reply(
     identity: &Identity,
-    channel_id: &str,
+    swarm: &SwarmRecord,
     parent_root: &str,
-    mention_pubkey: PublicKey,
     text: String,
 ) -> Result<Event, ()> {
-    let tags = [
-        vec!["h", channel_id],
+    let mut tags = [
+        vec!["h", swarm.channel_id.as_str()],
         vec!["e", parent_root, "", "root"],
         vec!["e", parent_root, "", "reply"],
     ]
@@ -1459,9 +1458,13 @@ fn build_parent_reply(
     .map(Tag::parse)
     .collect::<Result<Vec<_>, _>>()
     .map_err(|_| ())?;
+    // A mention would ask the parent persona to start a new shared task.
+    // Coders read worker replies via status. Keep the signed thread updates.
+    if swarm.coder.is_none() {
+        tags.push(Tag::public_key(swarm.requester));
+    }
     EventBuilder::new(Kind::Custom(9), text)
         .tags(tags)
-        .tag(Tag::public_key(mention_pubkey))
         .sign_with_keys(&identity.keys)
         .map_err(|_| ())
 }
@@ -1523,14 +1526,7 @@ pub(super) async fn ensure_pending_each_event(
         "[{}] {:?} in swarm `{}` — {} (buzz://message?channel={}&id={})",
         worker.roster_name, worker.state, swarm.title, detail, swarm.channel_id, worker.thread_root
     );
-    let signed = build_parent_reply(
-        identity,
-        &swarm.channel_id,
-        parent_root,
-        swarm.requester,
-        text,
-    )
-    .ok()?;
+    let signed = build_parent_reply(identity, swarm, parent_root, text).ok()?;
     let (updated, _) = store::update_cas(
         &manager.cluster(),
         &developer.namespace,
@@ -1579,14 +1575,7 @@ pub(super) async fn ensure_pending_summary_event(
         return Some((swarm.clone(), existing));
     }
     let summary_text = format_fan_in_summary(swarm);
-    let signed = build_parent_reply(
-        identity,
-        &swarm.channel_id,
-        parent_root,
-        swarm.requester,
-        summary_text,
-    )
-    .ok()?;
+    let signed = build_parent_reply(identity, swarm, parent_root, summary_text).ok()?;
     let (updated, _) = store::update_cas(
         &manager.cluster(),
         &developer.namespace,
