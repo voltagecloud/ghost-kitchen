@@ -532,9 +532,11 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
     },
 
     /** The channel's members with the names `@Name` resolves against (`prepare_message`). */
-    members({ channel }) {
+    members({ channel, fresh }) {
       if (typeof channel !== "string" || !UUID.test(channel)) return Promise.reject(new Error("channel.members needs a channel UUID"));
       const lower = channel.toLowerCase();
+      // A selection cannot join another tab’s pre-press roster, even during profile enrichment.
+      if (fresh === true) return bounded(() => readMembers(lower));
       return shared(reading, lower, () => readMembers(lower));
     },
 
