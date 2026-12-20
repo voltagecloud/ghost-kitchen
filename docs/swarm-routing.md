@@ -50,6 +50,19 @@ the Paseo Personal Assistant's `swarm_create` / `swarm_add` tools, or the coder'
    (`--cursor <created_at>:<swarm_id>`, `--limit 1..=50`, 48 KB response cap)
    so long swarm histories stay within the 65,535-byte session-control reply
    envelope.
+10. When a hosted Paseo Personal Assistant starts or expands a swarm via
+    `swarm_create` / `swarm_add`, `buzz-channels` (`swarm-watch.mjs`) records
+    the originating PA session and polls for the coordinator's signed fan-in
+    summary (and terminal worker states), waking that PA thread automatically
+    when the swarm finishes.
+
+## Runnable k3d example
+
+Run [deploy/local/k3d-e2e/handoffs/README.md](../deploy/local/k3d-e2e/handoffs/README.md)
+(`bash deploy/local/k3d-e2e/handoffs/run-handoffs.sh`) to watch lead-coder
+`buzz-swarm` delegation (`T1`–`T5`) and PA-initiated `swarm_create` +
+`swarm-watch.mjs` fan-in wakeups (`T6`) execute live on a disposable `k3d`
+cluster.
 
 ## Dynamic expansion and multiple swarms
 

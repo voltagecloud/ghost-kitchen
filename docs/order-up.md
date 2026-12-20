@@ -98,17 +98,28 @@ All UID, GID, mount, and socket constants come from `buzz_sdk::isolation`
   `CronJob`) and `.Values.warmPool` (`SandboxTemplate` + `SandboxWarmPool`) in the
   [Helm chart](../deploy/charts/buzz/values.yaml), and pass `pod_options.git_mirror_claim`
   to prefetch deltas before GitHub fetch.
-- **Local end-to-end validation:** Run `bash deploy/local/k3d-e2e/run.sh` to validate
-  restricted Pod Security Admission (`pod-security.kubernetes.io/enforce=restricted`),
-  `fsGroup` `02700` grant storage, and UID `10001`/`10002` isolation on a disposable
-  `k3d` cluster. See [deploy/local/k3d-e2e/README.md](../deploy/local/k3d-e2e/README.md).
+- **Local end-to-end validation:**
+  - Run `bash deploy/local/k3d-e2e/run.sh` to validate restricted Pod Security
+    Admission (`pod-security.kubernetes.io/enforce=restricted`), `fsGroup`
+    `02700` grant storage, and UID `10001`/`10002` isolation on a disposable
+    `k3d` cluster. See [deploy/local/k3d-e2e/README.md](../deploy/local/k3d-e2e/README.md).
+  - Run `bash deploy/local/k3d-e2e/handoffs/run-handoffs.sh` to validate the
+    full Paseo Personal Assistant wiring: loopback `ORDER_UP_JOB_BIND_URL`,
+    `PASEO_HOST` + `PASEO_PASSWORD` wakeups (with `PASEO_HOME` unset on
+    `order-up-server`), read-only PR reviews (`kind="review"`),
+    `sandbox.voltage.cloud/job-session-id` fast crash detection, question
+    escalation, and lead-coder `buzz-swarm` coordination. See
+    [deploy/local/k3d-e2e/handoffs/README.md](../deploy/local/k3d-e2e/handoffs/README.md).
 
 ## Try a local kitchen
 
-Run the [k3d example](../deploy/local/k3d-e2e/README.md) to bind a thread,
-launch an isolated agent and compare a gated success with an ungated failure
-in Order Up Health. It uses temporary identities and needs no GitHub grant.
-The operator setup below covers repository verification separately.
+Run the [minimal k3d observation example](../deploy/local/k3d-e2e/README.md)
+to bind a thread, launch an isolated agent and compare a gated success with an
+ungated failure in Order Up Health, or run the
+[PA handoffs and team-coordination suite](../deploy/local/k3d-e2e/handoffs/README.md)
+to exercise all 10 live Paseo PA, Order Up, and `buzz-swarm` handoff paths.
+Both use temporary identities and need no GitHub grant. The operator setup
+below covers repository verification separately.
 
 ## Agent handoff
 
