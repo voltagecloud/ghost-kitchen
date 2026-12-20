@@ -384,6 +384,7 @@ def test_the_runner_feeds_all_claude_output_to_one_screen():
     login.url = login.user_code = None
     login.prompted = login.code_written = login.ready_to_claim = False
     login.screen = signin.Screen()
+    login.decoder = signin.codecs.getincrementaldecoder('utf-8')('replace')
     token = 'sk-ant-oat01-' + 'k' * 90
     before = 'sk-ant-oat01-' + 'k' * 30 + 'm' * 60
     login.read(('\x1b[H' + before + '\r\n').encode())
@@ -393,6 +394,52 @@ def test_the_runner_feeds_all_claude_output_to_one_screen():
     require(signin.extract_claude_setup_token(login.take_post_code_output(), lines) == token,
             'pre-code cells were not kept on the screen')
     require(login.take_screen_lines() == [], 'the screen was not cleared after it was read')
+
+
+def test_the_token_survives_a_read_split_at_every_point():
+    """The recorded setup-token screen, then a cell-diffed redraw of its URL
+    row into a token. Any split of the output into two reads, including
+    inside the URL's OSC 8 hyperlink, must give the same token."""
+    pre = SETUP_TOKEN.decode()
+    screen = signin.Screen()
+    screen.feed(pre)
+    row = next(r for r, line in screen.cells.items()
+               if 'https://' in ''.join(line.get(c, ' ') for c in range(max(line) + 1)))
+    old = ''.join(screen.cells[row].get(c, ' ') for c in range(max(screen.cells[row]) + 1))
+    token = 'sk-ant-oat01-' + ('xY_9-' * 19) + 'Ab'
+    post, col = '', 0
+    while col < len(token):
+        if col < len(old) and old[col] == token[col]:
+            col += 1
+            continue
+        start = col
+        while col < len(token) and not (col < len(old) and old[col] == token[col]):
+            col += 1
+        post += '\x1b]8;;\x07\x1b[%d;%dH' % (row + 1, start + 1) + token[start:col]
+    post += '\x1b[%d;%dH\x1b[K\x1b(B\x1b[>0q' % (row + 1, len(token) + 1)
+    whole = pre + post
+    for cut in range(1, len(whole)):
+        screen = signin.Screen()
+        screen.feed(whole[:cut])
+        screen.feed(whole[cut:])
+        got = signin.extract_claude_setup_token('', screen.lines())
+        require(got == token, 'split at %d gave %r' % (cut, got))
+
+
+def test_escape_sequences_never_become_cells():
+    screen = signin.Screen()
+    screen.feed('a\x1b(Bb\x1b[>0qc\x1b[38:2::1:2:3md\x1b]8;;http://x\x07e')
+    require(screen.lines() == ['abcde'], repr(screen.lines()))
+    # An unterminated OSC longer than the pending bound is dropped, not drawn.
+    screen = signin.Screen()
+    screen.feed('f\x1b]8;;' + 'u' * (signin.MAX_PENDING + 10))
+    screen.feed('u' * 50 + '\x07g')
+    require(screen.lines() == ['fg'], repr(screen.lines()))
+
+
+def test_no_token_on_the_screen_stores_nothing():
+    require(signin.extract_claude_setup_token('sk-ant-oat01-' + 'a' * 40, ['no token here']) is None,
+            'stripped output was used despite a screen')
 
 
 def test_only_anthropic_https_authorize_urls_are_relayed():
