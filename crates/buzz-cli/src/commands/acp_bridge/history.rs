@@ -82,8 +82,15 @@ pub(super) fn event_channel(event: &Event) -> Option<uuid::Uuid> {
     tag[1].parse().ok()
 }
 
+const STREAM_KINDS: [u32; 2] = [
+    buzz_core::kind::KIND_STREAM_MESSAGE,
+    buzz_core::kind::KIND_STREAM_MESSAGE_V2,
+];
+
 fn scoped(_scope: &Scope, event: &Event) -> bool {
-    event.kind.as_u16() == 9 && event.verify().is_ok() && event_channel(event).is_some()
+    STREAM_KINDS.contains(&u32::from(event.kind.as_u16()))
+        && event.verify().is_ok()
+        && event_channel(event).is_some()
 }
 
 fn root_for(scope: &Scope, event: &Event) -> bool {
@@ -577,7 +584,7 @@ pub(super) async fn load_events<R: BridgeRelay>(
     let root = root_event.id;
     let mut replay_bytes = root_event.content.len();
     let mut events = vec![root_event];
-    let mut filter = json!({"kinds": [9], "#h": [channel.to_string()], "#e": [root.to_hex()], "limit": QUERY_PAGE, "consistency":"strong"});
+    let mut filter = json!({"kinds": STREAM_KINDS, "#h": [channel.to_string()], "#e": [root.to_hex()], "limit": QUERY_PAGE, "consistency":"strong"});
     let mut previous = None;
     for _ in 0..=MAX_SCAN / QUERY_PAGE {
         let mut page = relay.query(filter.clone()).await?;

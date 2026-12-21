@@ -17,7 +17,7 @@ fn participant(scope: &Scope, root: &str, events: &[Event]) -> Option<PublicKey>
     let mut replied = false;
     for event in events {
         if event.pubkey == agent {
-            replied = true;
+            replied |= !thread_items::is_tagged(event);
         } else if !mine(event.pubkey) {
             return None;
         }

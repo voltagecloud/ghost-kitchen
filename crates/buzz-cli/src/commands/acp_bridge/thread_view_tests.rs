@@ -348,7 +348,12 @@ async fn follow_up_in_imported_worker_chat_uses_only_the_original_owned_worker()
     h.add([
         workspace(&owner, "business", team, 10),
         root.clone(),
-        reply,
+        EventBuilder::new(Kind::Custom(9), "working")
+            .tags(reply.tags.iter().cloned())
+            .tag(nostr::Tag::parse(["buzz-progress", "1", "working", ""]).unwrap())
+            .custom_created_at(Timestamp::from(start + 1))
+            .sign_with_keys(&worker)
+            .unwrap(),
         profile(&worker, "Atlas", Some(&owner)),
         profile(&teammate, "Sam", None),
     ]);
@@ -363,6 +368,13 @@ async fn follow_up_in_imported_worker_chat_uses_only_the_original_owned_worker()
         )
         .await;
     assert_eq!(loaded["result"], json!({}), "{loaded}");
+    // A signed progress report alone does not establish a conversation.
+    h.client.send(prompt(5, &id, "any update?")).await;
+    let sent = recv(&mut h.submitted).await;
+    assert!(tag(&sent, "p").is_empty());
+    h.client.response(5).await;
+    h.add([reply]);
+
     h.client
         .send(prompt(
             2,
@@ -398,7 +410,13 @@ async fn follow_up_in_imported_worker_chat_uses_only_the_original_owned_worker()
     assert_eq!(tag(&sent, "p")[0][1], other);
     h.client.response(3).await;
 
-    h.add([post(&teammate, team, Some(&root), "joining", now(), None)]);
+    // The live subscription also accepts V2. A V2 reply made while the
+    // bridge was disconnected must prevent an implicit mention on reload.
+    let joining = post(&teammate, team, Some(&root), "joining", now(), None);
+    h.add([EventBuilder::new(Kind::Custom(40002), joining.content)
+        .tags(joining.tags.to_vec())
+        .sign_with_keys(&teammate)
+        .unwrap()]);
     h.client.send(prompt(4, &id, "thanks")).await;
     let sent = recv(&mut h.submitted).await;
     assert!(tag(&sent, "p").is_empty());
