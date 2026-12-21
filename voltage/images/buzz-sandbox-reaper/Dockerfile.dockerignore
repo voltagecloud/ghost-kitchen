@@ -82,3 +82,4 @@ voltage/
 
 # Share the worker's pinned Codex version and package integrity.
 !voltage/images/buzz-agent/package-lock.json
+!voltage/images/buzz-sandbox-reaper/fetch-codex.mjs

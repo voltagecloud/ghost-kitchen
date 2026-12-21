@@ -175,7 +175,7 @@ async fn scheduler_uses_the_verified_worker_brief_and_leaves_the_parent_pin_alon
     let swarm_id = uuid::Uuid::new_v4().to_string();
     let trigger = EventBuilder::new(
         Kind::Custom(9),
-        "Use DocuSign to check whether a template exists",
+        "[swarm: Check Slack and DocuSign] [worker-1]\n\nUse DocuSign to check whether a template exists",
     )
     .tag(Tag::parse(["h", CHANNEL]).unwrap())
     .tag(Tag::public_key(agent().public_key()))
@@ -188,7 +188,7 @@ async fn scheduler_uses_the_verified_worker_brief_and_leaves_the_parent_pin_alon
         relay_url: RELAY.into(),
         channel_id: CHANNEL.into(),
         parent_thread_root: Some(parent.id.to_hex()),
-        title: "Template check".into(),
+        title: "Check Slack and DocuSign".into(),
         max_concurrency: 1,
         notify_mode: NotifyMode::None,
         worker_inactivity_seconds: Some(300),

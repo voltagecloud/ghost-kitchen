@@ -44,25 +44,14 @@ pub(crate) fn enable(
     {
         return;
     }
-    // Preserve the persona and team prompt. Only an eligible parent with
-    // owner authority can delegate. A worker never gets this instruction.
     if owner_signed
         && manager.routing().connectors.enabled(namespace)
         && !env.contains_key("BUZZ_JOB_EVENT_SCOPE")
     {
-        if let Some(launch) = &deploy.agent.launch {
-            const TEAM: &str = "BUZZ_ACP_TEAM_INSTRUCTIONS";
-            let current = launch
-                .env
-                .get(TEAM)
-                .or_else(|| launch.policy_env.get(TEAM))
-                .cloned()
-                .unwrap_or_default();
-            env.insert(
-                TEAM.into(),
-                format!("{current}\n\n{}", crate::connectors::HANDOFF),
-            );
-        }
+        env.insert(
+            "BUZZ_CODER_CONNECTOR_HELP".into(),
+            crate::connectors::HANDOFF.into(),
+        );
     }
     // The immutable launch Secret retains the original key on a repeated bind.
     env.insert(

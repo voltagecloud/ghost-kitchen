@@ -1123,8 +1123,16 @@ async fn launch_worker(
     );
     let (response, deployed) = match start {
         Ok(start) => {
+            // The CLI's worker_trigger prefixes every task with the same
+            // swarm title. Only this worker's brief determines its apps.
+            let header = format!("[swarm: {}] [{}]\n\n", swarm.title, worker.roster_name);
+            let brief = worker
+                .trigger
+                .content
+                .strip_prefix(&header)
+                .unwrap_or(&worker.trigger.content);
             let launch = start
-                .with_brief(&worker.trigger.content)
+                .with_brief(brief)
                 .request(manager.cluster(), &developer.namespace, manager.routing())
                 .await;
             manager

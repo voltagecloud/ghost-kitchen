@@ -30,21 +30,9 @@ FROM --platform=$BUILDPLATFORM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc
 ARG TARGETARCH
 WORKDIR /inventory
 COPY voltage/images/buzz-agent/package-lock.json ./
-RUN node --input-type=module <<'JS'
-import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
-const arch = { amd64: "x64", arm64: "arm64" }[process.env.TARGETARCH];
-const { packages } = JSON.parse(readFileSync("package-lock.json", "utf8"));
-const { resolved, integrity } = packages["node_modules/@openai/codex-linux-" + arch];
-const response = await fetch(resolved);
-if (!response.ok) throw new Error("Codex download failed");
-const data = Buffer.from(await response.arrayBuffer());
-if ("sha512-" + createHash("sha512").update(data).digest("base64") !== integrity) {
-    throw new Error("Codex integrity mismatch");
-}
-writeFileSync("codex.tgz", data);
-JS
-RUN tar -xzf codex.tgz --wildcards 'package/vendor/*/bin/codex' \
+COPY voltage/images/buzz-sandbox-reaper/fetch-codex.mjs ./
+RUN node fetch-codex.mjs \
+    && tar -xzf codex.tgz --wildcards 'package/vendor/*/bin/codex' \
     && cp package/vendor/*/bin/codex /inventory/codex
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab

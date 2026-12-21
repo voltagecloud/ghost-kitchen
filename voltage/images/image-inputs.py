@@ -32,7 +32,11 @@ IMAGES = {
         "packages": ["sprig"],
     },
     "reaper": {
-        "own": ["voltage/images/buzz-sandbox-reaper/**", SCCACHE_WRAPPER],
+        "own": [
+            "voltage/images/buzz-sandbox-reaper/**",
+            "voltage/images/buzz-agent/package-lock.json",
+            SCCACHE_WRAPPER,
+        ],
         "packages": ["buzz-sandbox-reaper"],
     },
     "paseo_daemon": {
