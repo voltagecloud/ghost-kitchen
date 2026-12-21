@@ -1139,3 +1139,27 @@ async fn a_queued_turn_is_refused_after_the_allowlist_changes() {
     assert!(queued.events.is_empty(), "unlisted requester is dropped");
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn duplicate_notice_does_not_claim_the_original_was_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let (client, event) = fixture(
+        "ws://127.0.0.1:1".into(),
+        Keys::generate().public_key(),
+        directory.path().into(),
+    );
+    client.refuse(&event, DUPLICATE).await.unwrap();
+    let mut outbox = notices::Outbox::new(directory.path().into());
+    let due = outbox
+        .next(Timestamp::now().as_secs() + 60)
+        .unwrap()
+        .unwrap();
+    let notice = due.record();
+    assert_eq!(notice.trigger, event.id);
+    notice.event.verify().unwrap();
+    assert!(notice
+        .event
+        .tags
+        .iter()
+        .any(|tag| tag.as_slice() == ["buzz-handoff-status", "unknown"]));
+}

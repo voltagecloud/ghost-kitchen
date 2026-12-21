@@ -596,6 +596,9 @@ impl Client {
                     if response["code"] == "shared_task_retry" {
                         return Err(Error);
                     }
+                    if response["code"] == "shared_handoff_duplicate" {
+                        return Ok(Admission::Refused(DUPLICATE.into()));
+                    }
                     let reason = response["error"]
                         .as_str()
                         .unwrap_or("task permission was refused");
@@ -609,6 +612,9 @@ impl Client {
     }
 
     pub(crate) async fn refuse(&self, trigger: &Event, reason: &str) -> Result<(), Error> {
+        if reason == DUPLICATE {
+            return self.notice(trigger, "unknown", DUPLICATE).await;
+        }
         self.notice(
             trigger,
             "refused",
@@ -780,3 +786,7 @@ impl Drop for NoticeWorker {
         self.0.abort();
     }
 }
+
+/// Keep the duplicate outcome through the listener and dispatch refusal paths.
+const DUPLICATE: &str =
+    "This handoff was already admitted. Original pickup unknown. Check the thread.";

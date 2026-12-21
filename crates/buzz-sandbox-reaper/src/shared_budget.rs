@@ -19,6 +19,8 @@ const DATA: &str = "admissions.json";
 /// compare-and-swap write still commits them with the budget while a
 /// manager that only knows `admissions.json` keeps reading its budgets.
 const DELIVERIES: &str = "deliveries.json";
+// A separate key keeps both strict v1 readers compatible on rollback.
+const HANDOFFS: &str = "handoffs.json";
 const MAX_TASKS: usize = 4096;
 /// Pending or delivered attributions kept per journal. Each is bounded by
 /// its budget's lifetime, like the budgets themselves.
@@ -33,6 +35,8 @@ const MAX_BYTES: usize = 900 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
+    #[error("handoff already admitted; original pickup unknown")]
+    Duplicate,
     #[error(transparent)]
     Refused(#[from] buzz_sdk::sharing::budget::Error),
     #[error("task admission storage unavailable; retry this task")]
@@ -66,9 +70,11 @@ struct Budgets {
     tasks: BTreeMap<String, Budget>,
 }
 
-/// Both records of the Secret.
+/// Records committed together in the Secret.
 struct Journal {
     budgets: Budgets,
+    /// Assignment digest to the first delivery key, in the same CAS.
+    handoffs: BTreeMap<String, String>,
     /// Keyed by [`delivery_key`]: (trigger event, target agent).
     deliveries: BTreeMap<String, Delivery>,
 }
@@ -96,6 +102,7 @@ fn load(prior: Option<&Secret>, relay: &str) -> Result<Journal, Error> {
                 tasks: BTreeMap::new(),
             },
             deliveries: BTreeMap::new(),
+            handoffs: BTreeMap::new(),
         });
     };
     if secret
@@ -128,6 +135,16 @@ fn load(prior: Option<&Secret>, relay: &str) -> Result<Journal, Error> {
         }
         None => BTreeMap::new(),
     };
+    let handoffs: BTreeMap<String, String> =
+        match secret.data.as_ref().and_then(|d| d.get(HANDOFFS)) {
+            Some(raw) if raw.0.len() > MAX_BYTES => return Err(Error::Capacity),
+            Some(raw) => serde_json::from_slice(&raw.0).map_err(|_| Error::Journal)?,
+            None => BTreeMap::new(),
+        };
+    if handoffs.len() > deliveries.len() || handoffs.values().any(|id| !deliveries.contains_key(id))
+    {
+        return Err(Error::Journal);
+    }
     if budgets.version != VERSION
         || budgets.relay != relay
         || budgets.tasks.len() > MAX_TASKS
@@ -137,6 +154,7 @@ fn load(prior: Option<&Secret>, relay: &str) -> Result<Journal, Error> {
     }
     Ok(Journal {
         budgets,
+        handoffs,
         deliveries,
     })
 }
@@ -161,6 +179,25 @@ pub(crate) async fn is_return(
     Ok(budget.admit(task, now).is_ok() && budget.is_return(task))
 }
 
+// Hash verified scope and ancestry, not a sender-supplied token, timestamp
+// or renewable session proof. All fields before the exact message are fixed width.
+fn assignment(task: &Task, content: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(task.scope.channel.as_bytes());
+    digest.update(task.scope.root.as_bytes());
+    digest.update(task.origin.request.as_bytes());
+    digest.update(task.origin.agent.as_bytes());
+    digest.update(task.origin.parent.as_bytes());
+    digest.update(task.requester.as_bytes());
+    digest.update(task.agent.as_bytes());
+    digest.update(content.as_bytes());
+    digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Persist an authorized task before either startup or harness delivery. The
 /// namespace comes from the initial agent's verified, configured owner.
 /// With `require_return`, a task the journal does not classify as a return
@@ -173,13 +210,15 @@ pub(crate) async fn admit(
     client: kube::Client,
     namespace: &str,
     relay: &str,
-    task: &Task,
+    (task, content): (&Task, &str),
     now: u64,
     require_return: bool,
     turn_running: bool,
 ) -> Result<Attribution, Error> {
     let (relay, name) = journal_name(relay)?;
     let api: Api<Secret> = Api::namespaced(client, namespace);
+    let assignment = task.handoff.then(|| assignment(task, content));
+    let delivery = delivery_key(task);
     for _ in 0..3 {
         let prior = api.get_opt(&name).await.map_err(|_| Error::Storage)?;
         let mut journal = load(prior.as_ref(), &relay)?;
@@ -190,6 +229,14 @@ pub(crate) async fn admit(
         journal
             .deliveries
             .retain(|_, delivery| now < delivery.expires);
+        journal
+            .handoffs
+            .retain(|_, id| journal.deliveries.contains_key(id));
+        if let Some(key) = &assignment {
+            if journal.handoffs.get(key).is_some_and(|id| id != &delivery) {
+                return Err(Error::Duplicate);
+            }
+        }
         let key = Budget::key(task);
         if !journal.budgets.tasks.contains_key(&key) {
             if journal.budgets.tasks.len() >= MAX_TASKS {
@@ -205,7 +252,12 @@ pub(crate) async fn admit(
         if require_return && !budget.is_return(task) {
             return Err(Error::NotReturn);
         }
-        let delivery = delivery_key(task);
+        // Returns retain their existing one-answer-per-parent semantics.
+        if let Some(key) = &assignment {
+            if !budget.is_return(task) {
+                journal.handoffs.insert(key.clone(), delivery.clone());
+            }
+        }
         let attribution = match journal.deliveries.get(&delivery) {
             Some(prior) => prior.attribution,
             None => {
@@ -221,7 +273,7 @@ pub(crate) async fn admit(
                     kind: Kind::classify(task, turn_running),
                 };
                 journal.deliveries.insert(
-                    delivery,
+                    delivery.clone(),
                     Delivery {
                         attribution,
                         expires: task
@@ -237,13 +289,19 @@ pub(crate) async fn admit(
             deliveries: journal.deliveries,
         })
         .map_err(|_| Error::Journal)?;
-        if body.len() > MAX_BYTES || deliveries.len() > MAX_BYTES {
+        let handoffs = serde_json::to_string(&journal.handoffs).map_err(|_| Error::Journal)?;
+        if body.len() > MAX_BYTES
+            || deliveries.len() > MAX_BYTES
+            || handoffs.len() > MAX_BYTES
+            || body.len() + deliveries.len() + handoffs.len() > 1024 * 1024
+        {
             return Err(Error::Capacity);
         }
         let mut secret = Secret {
             type_: Some("Opaque".into()),
             string_data: Some(BTreeMap::from([
                 (DATA.into(), body),
+                (HANDOFFS.into(), handoffs),
                 (DELIVERIES.into(), deliveries),
             ])),
             ..Default::default()

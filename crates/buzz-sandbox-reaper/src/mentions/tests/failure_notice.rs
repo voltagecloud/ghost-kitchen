@@ -133,3 +133,16 @@ fn an_exhausted_list_shows_the_earliest_reset() {
     let without = failure_notice(&identity, &event, "work_accounts_exhausted", None).unwrap();
     assert!(!without.content.contains("earliest reset"));
 }
+
+#[test]
+fn duplicate_is_terminal_but_original_pickup_is_unknown() {
+    let (identity, event) = fixture();
+    let code = "shared_handoff_duplicate";
+    assert!(gives_up(&json!({"code":code}), code, 1));
+    let notice = failure_notice(&identity, &event, code, None).unwrap();
+    notice.verify().unwrap();
+    assert!(notice
+        .tags
+        .iter()
+        .any(|tag| tag.as_slice() == ["buzz-handoff-status", "unknown"]));
+}
