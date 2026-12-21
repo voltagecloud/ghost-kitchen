@@ -31,6 +31,10 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS effects(
             resource TEXT PRIMARY KEY, run TEXT NOT NULL, owner TEXT NOT NULL,
             intent TEXT NOT NULL, created INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS controller(
+            id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER, delivering INTEGER);
+        INSERT OR IGNORE INTO controller VALUES(1,0,0);
+        CREATE TABLE IF NOT EXISTS reports(run TEXT PRIMARY KEY, status TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS active(id INTEGER PRIMARY KEY CHECK(id=1), run TEXT);
     """)
 
@@ -77,7 +81,7 @@ def plan(request, evidence):
                     and job["published"] is True):
                 published.add((image, job["digest"]))
                 if run["conclusion"] == "success":
-                    successful.add(image)
+                    successful.add((image, job["digest"]))
             elif run["conclusion"] != "success":
                 result["publication"] = "partial or failed"
 
@@ -106,8 +110,8 @@ def plan(request, evidence):
         return stop("publish", "Reconcile Actions and ECR before retry",
                     dispatch(sha, missing))
 
-    if not successful:
-        return stop("workflow failed", "Inspect failed checks before accepting partial results")
+    if not set(result["digests"].items()) <= successful:
+        return stop("workflow failed", "Require successful workflow evidence for each immutable digest")
     result["publication"] = "verified"
     if evidence.get("safe_cutover") is not True:
         return stop("cutover policy", "Require drain-before-start and compatible manager/agent pair")
@@ -156,39 +160,97 @@ def authorize(db, run, owner, expected):
         raise PermissionError("active owner approval required")
 
 
-def reconcile(db, principal, run, request, observe):
-    """Return an intent once. Call only within the trusted controller service."""
+def report(db, run):
+    row = db.execute("SELECT status FROM reports WHERE run=?", (run,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def record(db, status):
+    db.execute("INSERT OR REPLACE INTO reports VALUES(?,?)",
+               (status["run"], json.dumps(status)))
+    return status
+
+
+def reconcile(db, principal, run, request, observe, services=None):
+    """Reserve before reads. Only the current generation can enter delivery."""
     if db.isolation_level is None or db.in_transaction:
         raise RuntimeError("require dedicated transactional connection")
     if principal.kind != "release-controller":
         raise PermissionError("dedicated release identity required")
     expected = scope(run, request)
-    authorize(db, run, principal.owner, expected)
-    # Do not hold a write lock over network reads. Revocation must remain available.
-    evidence = observe()
     with db:
         db.execute("BEGIN IMMEDIATE")
         authorize(db, run, principal.owner, expected)
         active = db.execute("SELECT run FROM active").fetchone()
         if active and active[0] != run:
             raise RuntimeError("reconcile active staging release first")
-        status, intent = plan(request, evidence)
+        prior = report(db, run)
+        generation, busy = db.execute("SELECT generation, delivering FROM controller").fetchone()
+        if busy or (prior and prior["deployment"] == "failed"):
+            return prior, None
+        generation += 1
+        db.execute("UPDATE controller SET generation=?", (generation,))
+
+    status = dict(run=run, approver=principal.owner, publication="pending",
+                  deployment="pending", verification="pending", step="inventory",
+                  recovery="Refresh staging observations before retry")
+    intent = None
+    try:
+        status, intent = plan(request, observe())
         status.update(run=run, approver=principal.owner)
+        if intent and services is not None and "workflow" not in intent:
+            source, selector, base = services.read_staging_pin(intent["image"])
+            draft = prepare_pr(intent, source, selector)
+    except Exception:
+        if intent:
+            status.update(step="pin preparation " + intent["image"],
+                          recovery="Refresh staging base and selector then retry")
+        intent = None
+
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        authorize(db, run, principal.owner, expected)
+        if db.execute("SELECT generation FROM controller").fetchone()[0] != generation:
+            status.update(step="superseded", recovery="Read latest controller status",
+                          verification="pending")
+            return status, None
         if status["step"] == "complete":
             db.execute("DELETE FROM active WHERE run=?", (run,))
-        if intent:
-            resources = ([request["sha"] + ":" + image for image in request["images"]
-                          if image not in status["digests"]] if "workflow" in intent
-                         else [intent["image"] + ":" + intent["digest"]])
-            for key in resources:
-                if db.execute("SELECT 1 FROM effects WHERE resource=?", (key,)).fetchone():
-                    status["recovery"] = "Prior intent recorded. Reconcile external state, do not resend"
-                    return status, None
+        if intent or status["deployment"] == "failed":
             db.execute("INSERT OR IGNORE INTO active VALUES(1,?)", (run,))
-            db.executemany("INSERT INTO effects VALUES(?,?,?,?,?)", [
-                (key, run, principal.owner, json.dumps(intent), int(time.time()))
-                for key in resources])
-        return status, intent
+        if not intent:
+            return record(db, status), None
+        resources = ([request["sha"] + ":" + image for image in request["images"]
+                      if image not in status["digests"]] if "workflow" in intent
+                     else [intent["image"] + ":" + intent["digest"]])
+        for key in resources:
+            if db.execute("SELECT 1 FROM effects WHERE resource=?", (key,)).fetchone():
+                status["recovery"] = "Prior intent recorded. Reconcile external state, do not resend"
+                return record(db, status), None
+        db.executemany("INSERT INTO effects VALUES(?,?,?,?,?)", [
+            (key, run, principal.owner, json.dumps(intent), int(time.time()))
+            for key in resources])
+        if services is None:
+            return record(db, status), intent
+        db.execute("UPDATE controller SET delivering=1")
+        recovery = status["recovery"]
+        status["recovery"] = "Unconfirmed write. Inspect Actions or draft branch before recovery"
+        record(db, status)
+
+    # The durable delivery flag excludes new observations even across a crash.
+    try:
+        authorize(db, run, principal.owner, expected)
+        if "workflow" in intent:
+            services.dispatch(run, intent)
+        else:
+            services.open_draft(run, intent["repository"], base, draft)
+        status["recovery"] = recovery
+    except Exception:
+        # Never expose transport diagnostics or retry an ambiguous write.
+        pass
+    with db:
+        db.execute("UPDATE controller SET delivering=0")
+        return record(db, status), None
 
 
 def prepare_pr(intent, source, selector):
@@ -213,21 +275,33 @@ def prepare_pr(intent, source, selector):
 
 def advance(db, principal, run, request, services):
     """Single controller tick. External adapters must disable automatic write retries."""
-    status, intent = reconcile(db, principal, run, request, services.observe)
-    if intent is None:
-        return status
-    try:
-        if "workflow" in intent:
-            authorize(db, run, principal.owner, scope(run, request))
-            services.dispatch(run, intent)
-        else:
-            source, selector, base = services.read_staging_pin(intent["image"])
-            draft = prepare_pr(intent, source, selector)
-            authorize(db, run, principal.owner, scope(run, request))
-            services.open_draft(run, intent["repository"], base, draft)
-    except PermissionError:
-        raise
-    except Exception:
-        # Transport errors may contain credentials or follow a successful write.
-        status["recovery"] = "Unconfirmed write. Inspect Actions or draft branch before recovery"
-    return status
+    return reconcile(db, principal, run, request, services.observe, services)[0]
+
+
+def release_route(db, method, path, body, credentials, controller):
+    """Controller adapter. Authenticate the exact request including origin proof."""
+    prefix = "/api/v1/releases/ghost-kitchen/staging/"
+    run = path.removeprefix(prefix)
+    if not path.startswith(prefix) or str(UUID(run)) != run:
+        raise ValueError("invalid route")
+    if method not in ("GET", "POST") or (method == "GET" and body is not None):
+        raise ValueError("invalid request")
+    principal = controller.authenticate(credentials, method, path, body)
+    if principal.kind != "release-controller":
+        raise PermissionError("release identity required")
+    # The trusted feed verifies the signed human decision and current revocation.
+    approval = controller.verified_approval(run, principal.owner)
+    if (approval.run != run or approval.owner != principal.owner
+            or approval.revoked is not False or approval.expires <= time.time()):
+        raise PermissionError("active owner approval required")
+    expected = scope(run, approval.request)
+    if method == "GET":
+        authorize(db, run, principal.owner, expected)
+        return report(db, run)
+    if scope(run, body) != expected:
+        raise PermissionError("approval scope mismatch")
+    with db:
+        db.execute("INSERT OR IGNORE INTO approvals VALUES(?,?,?,?,0)",
+                   (run, principal.owner, expected, approval.expires))
+        authorize(db, run, principal.owner, expected)
+    return advance(db, principal, run, body, controller.services(run, expected))

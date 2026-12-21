@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 from staging import (AGENT, MANAGER, REPO, TARGETS, WORKFLOW, advance, initialize,
-                     plan, prepare_pr, reconcile, scope)
+                     plan, prepare_pr, reconcile, scope, release_route, report)
 
 SHA = "1f902b79c7aca3446672f7561d7eb93b565f7005"
 REQUEST = dict(repository=REPO, environment="staging", sha=SHA, images=[AGENT, MANAGER])
@@ -140,6 +140,11 @@ class Staging(unittest.TestCase):
         self.assertIsNone(action)
         self.assertEqual(status["deployment"], "failed")
         self.assertEqual(status["rollback"][MANAGER], OLD)
+        self.assertEqual(self.tick(fixture())[0]["deployment"], "failed")
+
+    def test_gates(self):
+        data = fixture()
+        manager = data["pins"][MANAGER]
         manager.update(failed=False, exclusive_writer=False)
         self.assertEqual(self.tick(data)[0]["step"], "manager ownership")
         manager.update(exclusive_writer=True)
@@ -148,6 +153,77 @@ class Staging(unittest.TestCase):
         manager["pr"]["gates_passed"] = True
         data["fresh_sandbox"] = OLD
         self.assertEqual(self.tick(data)[0]["step"], "fresh sandbox")
+
+    def test_delayed_observation(self):
+        old = fixture()
+        old["pins"][AGENT].update(current=OLD, pr=None)
+        failed = fixture()
+        failed["pins"][MANAGER]["failed"] = True
+        services = Mock()
+
+        def delayed():
+            other = sqlite3.connect(self.path)
+            try:
+                reconcile(other, OWNER, self.run_id, REQUEST, lambda: failed)
+            finally:
+                other.close()
+            return old
+
+        services.observe.side_effect = delayed
+        result = advance(self.db, OWNER, self.run_id, REQUEST, services)
+        self.assertEqual(result["step"], "superseded")
+        services.open_draft.assert_not_called()
+        self.assertEqual(self.tick(old)[0]["deployment"], "failed")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM effects").fetchone()[0], 0)
+
+    def test_mixed_attempts(self):
+        data = fixture()
+        run = data["runs"][0]
+        job = run["jobs"].pop(AGENT)
+        data["runs"].append(run | dict(id=2, conclusion="failure", jobs={AGENT: job}))
+        self.assertEqual(self.tick(data)[0]["step"], "workflow failed")
+        run["jobs"][AGENT] = job | dict(digest=OLD)
+        self.assertEqual(self.tick(data)[0]["step"], "workflow failed")
+
+    def test_preparation_retry(self):
+        data = fixture()
+        data["pins"][MANAGER].update(current=OLD, pr=None)
+        services = Mock()
+        services.observe.return_value = data
+        valid = ("pin " + OLD, "pin {digest}", SHA)
+        services.read_staging_pin.side_effect = [TimeoutError(), ("stale", *valid[1:]), valid, valid]
+        services.open_draft.side_effect = TimeoutError()
+        for _ in range(2):
+            result = advance(self.db, OWNER, self.run_id, REQUEST, services)
+            self.assertEqual(result["step"], "pin preparation " + MANAGER)
+            self.assertEqual(report(self.db, self.run_id), result)
+            services.open_draft.assert_not_called()
+        result = advance(self.db, OWNER, self.run_id, REQUEST, services)
+        self.assertIn("Unconfirmed", result["recovery"])
+        advance(self.db, OWNER, self.run_id, REQUEST, services)
+        services.open_draft.assert_called_once()
+
+    def test_route(self):
+        run = str(uuid4())
+        path = "/api/v1/releases/ghost-kitchen/staging/" + run
+        controller = Mock()
+        controller.authenticate.side_effect = lambda token, *_: (
+            OWNER if token == "fixture" else SimpleNamespace(kind="job"))
+        approval = SimpleNamespace(run=run, owner=OWNER.owner, request=REQUEST,
+                                   expires=int(time.time())+600, revoked=False)
+        controller.verified_approval.return_value = approval
+        services = controller.services.return_value
+        services.observe.side_effect = [unpublished(), fixture()]
+        with self.assertRaises(PermissionError):
+            release_route(self.db, "POST", path, REQUEST, "job", controller)
+        for step in ["publish", "complete"]:
+            status = release_route(self.db, "POST", path, REQUEST, "fixture", controller)
+            self.assertEqual(status["step"], step)
+            self.assertEqual(release_route(self.db, "GET", path, None, "fixture", controller), status)
+        services.dispatch.assert_called_once()
+        approval.revoked = True
+        with self.assertRaises(PermissionError):
+            release_route(self.db, "POST", path, REQUEST, "fixture", controller)
 
     def test_pins(self):
         data = fixture()

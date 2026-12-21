@@ -256,6 +256,16 @@ Git, a shell command or a different SHA.
 
 ### Controller and infrastructure requirements
 
+The server pin remains 3bf83f662f4120196271828a2b497d7f6b45536d.
+Keep this draft blocked until upstream registers both methods with
+`release_route` or its equivalent. Implement `authenticate` against the
+scoped client and signed origin, `verified_approval` against the live owner
+registry and `services(run, expected)` against the restricted broker.
+The route tests simulate these dependencies. They do not verify real signatures.
+Run the authenticated request through status against that server before
+changing the archive revision and checksum in
+`voltage/images/paseo-daemon/order-up-source.env`.
+
 Vendor the reviewed library in a trusted worker or port its contract, update
 the external server and repin the tested archive. Keep it disabled until the
 following adapters and gates are deployed and independently tested.
@@ -263,7 +273,7 @@ following adapters and gates are deployed and independently tested.
 - Use one durable controller ledger across developers. Call `initialize` once,
   then use a dedicated SQLite connection per tick on the same single host.
   For multiple hosts use equivalent serializable transactions in the controller
-  database. Only the authenticated approval service may insert an immutable
+  database. Only the controller consuming a verified approval may insert an immutable
   `approvals` record with run, owner, `scope(run, request)`, Unix expiry in
   seconds and revoked=0. Mirror revocation synchronously by setting revoked=1.
   Fail closed if approval freshness is unknown. Construct the principal from
@@ -314,6 +324,18 @@ following adapters and gates are deployed and independently tested.
   harnesses before relying on new status. Follow [shared channel rollout](shared-channel-agents.md#rollout).
 
 ### Recovery and fixture run
+
+A new observation supersedes older reads. Pin preparation failures are
+recorded before any claim and can be retried with a fresh base. Successful
+publication requires a matching successful run per image and digest. If a
+failed run alone produced a digest, keep it immutable and stop for gate
+reconciliation. Never republish it to clear the gate.
+
+A failed deployment freezes the active run even after later healthy reads.
+A crash during delivery leaves controller.delivering set. Before clearing
+either fence, an operator must quiesce workers, audit the report and claims,
+verify rollback or recovery and archive the failed report. Resume only with
+current authorization and a fresh inventory.
 
 The ledger reserves each effect before delivery. Never automatically resend
 after a timeout, crash or partial result. Refresh run attempts, immutable
