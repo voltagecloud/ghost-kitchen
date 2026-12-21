@@ -705,7 +705,13 @@ pub async fn get_ban(
     row.map(row_to_ban).transpose()
 }
 
-/// List currently-restricted members (active ban or timeout) for the queue.
+/// Hard upper bound on [`list_restricted`] to prevent an unbounded full-table
+/// dump from exhausting relay memory; callers needing full pagination should
+/// use [`list_restricted_page`].
+pub const MAX_LIST_RESTRICTED: i64 = 10_000;
+
+/// List currently-restricted members (active ban or timeout) for the queue,
+/// bounded by [`MAX_LIST_RESTRICTED`].
 pub async fn list_restricted(pool: &PgPool, community: CommunityId) -> Result<Vec<BanRecord>> {
     let rows = sqlx::query(
         r#"
@@ -719,10 +725,12 @@ pub async fn list_restricted(pool: &PgPool, community: CommunityId) -> Result<Ve
               (banned AND (ban_expires_at IS NULL OR ban_expires_at > now()))
               OR muted_until > now()
           )
-        ORDER BY updated_at DESC
+        ORDER BY updated_at DESC, pubkey DESC
+        LIMIT $2
         "#,
     )
     .bind(community.as_uuid())
+    .bind(MAX_LIST_RESTRICTED)
     .fetch_all(pool)
     .await?;
 

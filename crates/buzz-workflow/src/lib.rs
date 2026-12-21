@@ -42,6 +42,7 @@ pub use executor::ExecutionResult;
 pub use schema::{ActionDef, Step, TriggerDef, WorkflowDef};
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -72,14 +73,38 @@ impl Default for WorkflowConfig {
     }
 }
 
+/// Lock-free RAII single-flight guard ensuring at most one approval-recovery
+/// sweep runs at a time per [`WorkflowEngine`].
+pub(crate) struct ApprovalRecoveryGuard {
+    active: Arc<AtomicBool>,
+}
+
+impl ApprovalRecoveryGuard {
+    pub(crate) fn try_acquire(active: &Arc<AtomicBool>) -> Option<Self> {
+        active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for ApprovalRecoveryGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+
 /// The workflow engine. Clone is cheap (Arc-backed DB pool + semaphore).
 pub struct WorkflowEngine {
     pub(crate) db: Db,
     pub(crate) config: WorkflowConfig,
     /// Semaphore enforcing `config.max_concurrent` simultaneous workflow runs.
     pub(crate) run_semaphore: Arc<Semaphore>,
-    /// One recovery sweep per engine bounds dedicated lock connections and work.
-    pub(crate) approval_recovery: tokio::sync::Mutex<()>,
+    /// Lock-free single-flight flag ensuring at most one approval-recovery sweep
+    /// runs per engine at a time without blocking callers on a mutex.
+    pub(crate) approval_recovery_active: Arc<AtomicBool>,
     /// Bound long continuation workers independently of the short recovery sweep.
     pub(crate) approval_dispatch: Arc<Semaphore>,
     /// Last-fired timestamps for interval-triggered workflows, keyed by
@@ -112,6 +137,89 @@ pub struct WorkflowEngine {
     /// banned owner's workflow is denied on every matching event and every
     /// cron tick; this keeps that expected denial from flooding the log.
     pub(crate) ban_denial_warned: moka::sync::Cache<(CommunityId, Uuid), ()>,
+    #[cfg(test)]
+    pub(crate) post_cron_claim_hook: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) post_approval_claim_hook: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Cooperative scheduler driver shared by [`WorkflowEngine::run_loop_with_interval`]
+/// and unit tests. Signals `shutdown_flag` immediately when `shutdown` resolves
+/// without dropping an in-flight `cron_tick` future or aborting in-flight
+/// background approval recovery tasks, so any durable claim already committed
+/// completes run creation / worker handoff before exit.
+async fn run_cooperative_loop<F, SpawnRec, CronFn, CronFut>(
+    tick_interval: std::time::Duration,
+    shutdown: F,
+    mut spawn_recovery: SpawnRec,
+    mut run_cron: CronFn,
+) where
+    F: std::future::Future<Output = ()>,
+    SpawnRec: FnMut(&mut tokio::task::JoinSet<()>, Arc<AtomicBool>),
+    CronFn: FnMut(Arc<AtomicBool>) -> CronFut,
+    CronFut: std::future::Future<Output = ()>,
+{
+    let mut interval = tokio::time::interval(tick_interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate zero-delay first tick so the first pass runs
+    // after one full `tick_interval`, matching the prior `sleep` loop.
+    interval.tick().await;
+
+    let mut background = tokio::task::JoinSet::new();
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let mut shutdown_triggered = false;
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => {
+                shutdown_flag.store(true, Ordering::Release);
+                break;
+            }
+            Some(res) = background.join_next(), if !background.is_empty() => {
+                if let Err(err) = res {
+                    if !err.is_cancelled() {
+                        tracing::error!(error = %err, "WorkflowEngine background task panicked");
+                    }
+                }
+                continue;
+            }
+            _ = interval.tick() => {}
+        }
+
+        spawn_recovery(&mut background, Arc::clone(&shutdown_flag));
+
+        let cron_fut = run_cron(Arc::clone(&shutdown_flag));
+        tokio::pin!(cron_fut);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut shutdown, if !shutdown_triggered => {
+                    shutdown_triggered = true;
+                    shutdown_flag.store(true, Ordering::Release);
+                }
+                () = &mut cron_fut => break,
+            }
+        }
+        if shutdown_triggered {
+            break;
+        }
+    }
+
+    // Cooperative drain: `shutdown_flag` is set so any in-flight approval
+    // recovery sweep stops admitting new candidates while letting any
+    // already-committed claim complete worker handoff.
+    while let Some(res) = background.join_next().await {
+        if let Err(err) = res {
+            if !err.is_cancelled() {
+                tracing::error!(
+                    error = %err,
+                    "WorkflowEngine background task panicked during shutdown"
+                );
+            }
+        }
+    }
 }
 
 /// How often a banned owner's workflow denial is logged at WARN. Denials in
@@ -127,7 +235,7 @@ impl WorkflowEngine {
             db,
             config,
             run_semaphore,
-            approval_recovery: tokio::sync::Mutex::new(()),
+            approval_recovery_active: Arc::new(AtomicBool::new(false)),
             approval_dispatch: Arc::new(Semaphore::new(permits.min(4))),
             last_fired: DashMap::new(),
             action_sink: OnceLock::new(),
@@ -136,6 +244,10 @@ impl WorkflowEngine {
                 .time_to_live(std::time::Duration::from_secs(10))
                 .build(),
             ban_denial_warned: ban_denial_warn_cache(BAN_DENIAL_WARN_INTERVAL),
+            #[cfg(test)]
+            post_cron_claim_hook: OnceLock::new(),
+            #[cfg(test)]
+            post_approval_claim_hook: OnceLock::new(),
         }
     }
 
@@ -509,24 +621,106 @@ impl WorkflowEngine {
     /// `latest_scheduled_workflow_fire` so a process bounce cannot double-fire
     /// within an interval.
     pub async fn run(self: &Arc<Self>) {
-        tracing::info!("WorkflowEngine cron loop started (60s tick)");
+        self.run_until_shutdown(std::future::pending()).await;
+    }
 
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    /// Background loop for scheduled (cron/interval) triggers with cooperative
+    /// shutdown and supervised [`tokio::task::JoinSet`] approval recovery.
+    pub async fn run_until_shutdown<F>(self: &Arc<Self>, shutdown: F)
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        self.run_loop_with_interval(std::time::Duration::from_secs(60), shutdown)
+            .await;
+    }
 
-            let engine = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(error) = engine.recover_approvals().await {
-                    tracing::error!(error = %error.log_text(), "Approval recovery failed; retrying next tick");
+    /// Reap completed background recovery tasks and spawn a new approval-recovery
+    /// sweep if none is currently in flight. Returns `true` if a new sweep was
+    /// spawned, or `false` if one is already active.
+    pub(crate) fn spawn_approval_recovery_if_idle(
+        self: &Arc<Self>,
+        tasks: &mut tokio::task::JoinSet<()>,
+        shutdown: Arc<AtomicBool>,
+    ) -> bool {
+        while let Some(res) = tasks.try_join_next() {
+            if let Err(err) = res {
+                if !err.is_cancelled() {
+                    tracing::error!(error = %err, "WorkflowEngine approval recovery task panicked");
                 }
-            });
-            self.cron_tick(Utc::now()).await;
+            }
         }
+        if shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(guard) = ApprovalRecoveryGuard::try_acquire(&self.approval_recovery_active) else {
+            tracing::debug!("Approval recovery still in flight; skipping overlapping tick");
+            return false;
+        };
+        let engine = Arc::clone(self);
+        tasks.spawn(async move {
+            if let Err(error) = engine
+                .recover_approvals_with_guard_and_shutdown(guard, shutdown)
+                .await
+            {
+                tracing::error!(
+                    error = %error.log_text(),
+                    "Approval recovery failed; retrying next tick"
+                );
+            }
+        });
+        true
+    }
+
+    pub(crate) async fn run_loop_with_interval<F>(
+        self: &Arc<Self>,
+        tick_interval: std::time::Duration,
+        shutdown: F,
+    ) where
+        F: std::future::Future<Output = ()>,
+    {
+        tracing::info!(
+            tick_secs = tick_interval.as_secs(),
+            "WorkflowEngine cron loop started"
+        );
+        let engine_recovery = Arc::clone(self);
+        let engine_cron = Arc::clone(self);
+        run_cooperative_loop(
+            tick_interval,
+            shutdown,
+            move |background, shutdown_flag| {
+                engine_recovery.spawn_approval_recovery_if_idle(background, shutdown_flag);
+            },
+            move |shutdown_flag| {
+                let engine = Arc::clone(&engine_cron);
+                async move {
+                    engine
+                        .cron_tick_with_shutdown(Utc::now(), &shutdown_flag)
+                        .await;
+                }
+            },
+        )
+        .await;
     }
 
     /// One pass of the cron loop at `now`: fire every enabled schedule
     /// workflow that is due, then prune the interval clock.
+    #[cfg(test)]
     pub(crate) async fn cron_tick(self: &Arc<Self>, now: DateTime<Utc>) {
+        let shutdown = AtomicBool::new(false);
+        self.cron_tick_with_shutdown(now, &shutdown).await;
+    }
+
+    /// Cooperative shutdown-aware cron pass: stops admitting new workflows once
+    /// `shutdown` is set, but never drops an in-progress durable claim before
+    /// run creation and worker dispatch complete.
+    pub(crate) async fn cron_tick_with_shutdown(
+        self: &Arc<Self>,
+        now: DateTime<Utc>,
+        shutdown: &AtomicBool,
+    ) {
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
         let workflows = match self.db.list_all_enabled_workflows().await {
             Ok(wf) => wf,
             Err(e) => {
@@ -536,6 +730,9 @@ impl WorkflowEngine {
         };
 
         for workflow in &workflows {
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
             // The same workflow UUID may exist in another community; carry
             // the row's owning community through fire-tracking, run creation,
             // and execution so a fire/run never crosses tenants.
@@ -677,6 +874,10 @@ impl WorkflowEngine {
                 continue;
             }
 
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+
             // Durable at-most-once claim — the cross-pod fire boundary.
             // The loser receives `None` and skips BEFORE any run creation or
             // side effect. `community_id` is the workflow row's own
@@ -690,6 +891,10 @@ impl WorkflowEngine {
                 .await
             {
                 Ok(Some(_)) => {
+                    #[cfg(test)]
+                    if let Some(hook) = self.post_cron_claim_hook.get() {
+                        hook();
+                    }
                     if trigger_type == "at" {
                         if let Err(e) = self
                             .db
@@ -3548,5 +3753,294 @@ steps:
             "unbanned owner fires within 24h window"
         );
         assert!(!db.get_workflow(community, wf_id).await.unwrap().enabled);
+    }
+
+    #[tokio::test]
+    async fn approval_recovery_guard_is_single_flight_and_releases_on_drop_and_panic() {
+        let active = Arc::new(AtomicBool::new(false));
+        let guard =
+            ApprovalRecoveryGuard::try_acquire(&active).expect("first acquire must succeed");
+        assert!(active.load(Ordering::Acquire));
+        assert!(
+            ApprovalRecoveryGuard::try_acquire(&active).is_none(),
+            "second concurrent acquire must be skipped"
+        );
+        drop(guard);
+        assert!(!active.load(Ordering::Acquire));
+
+        // Guard held by a panicking JoinSet worker must release cleanly on unwind.
+        let mut set = tokio::task::JoinSet::new();
+        let panic_guard =
+            ApprovalRecoveryGuard::try_acquire(&active).expect("acquire before panic must succeed");
+        set.spawn(async move {
+            let _g = panic_guard;
+            panic!("simulated recovery panic");
+        });
+        let join_res = set.join_next().await.expect("task must finish");
+        assert!(join_res.is_err());
+        assert!(
+            !active.load(Ordering::Acquire),
+            "panic unwind must release single-flight flag"
+        );
+        assert!(
+            ApprovalRecoveryGuard::try_acquire(&active).is_some(),
+            "subsequent tick must be able to acquire after panic"
+        );
+    }
+
+    #[tokio::test]
+    async fn cooperative_loop_lets_committed_cron_claim_dispatch_and_skips_next_workflow() {
+        use std::sync::atomic::AtomicUsize;
+
+        let claimed = Arc::new(AtomicUsize::new(0));
+        let dispatched = Arc::new(AtomicUsize::new(0));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let shutdown_tx = Arc::new(std::sync::Mutex::new(Some(shutdown_tx)));
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let gate_rx = Arc::new(tokio::sync::Mutex::new(Some(gate_rx)));
+
+        let loop_handle = {
+            let claimed = Arc::clone(&claimed);
+            let dispatched = Arc::clone(&dispatched);
+            let shutdown_tx = Arc::clone(&shutdown_tx);
+            let gate_rx = Arc::clone(&gate_rx);
+            tokio::spawn(async move {
+                run_cooperative_loop(
+                    std::time::Duration::from_millis(5),
+                    async move {
+                        let _ = shutdown_rx.await;
+                    },
+                    |_bg, _flag| {},
+                    move |shutdown_flag| {
+                        let claimed = Arc::clone(&claimed);
+                        let dispatched = Arc::clone(&dispatched);
+                        let shutdown_tx = Arc::clone(&shutdown_tx);
+                        let gate_rx = Arc::clone(&gate_rx);
+                        async move {
+                            for idx in 0..2 {
+                                if shutdown_flag.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                // Simulate durable claim commit for workflow `idx`.
+                                claimed.fetch_add(1, Ordering::AcqRel);
+                                if idx == 0 {
+                                    if let Some(tx) = shutdown_tx.lock().unwrap().take() {
+                                        let _ = tx.send(());
+                                    }
+                                    // Yield across an await after shutdown was signaled so a
+                                    // non-cooperative `select!` would have dropped this future
+                                    // before dispatch.
+                                    if let Some(rx) = gate_rx.lock().await.take() {
+                                        let _ = rx.await;
+                                    }
+                                }
+                                dispatched.fetch_add(1, Ordering::AcqRel);
+                            }
+                        }
+                    },
+                )
+                .await;
+            })
+        };
+
+        // Wait until workflow 0 has committed its claim and signaled shutdown.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while claimed.load(Ordering::Acquire) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for claim"
+            );
+            tokio::task::yield_now().await;
+        }
+        // Let the scheduler observe the shutdown signal while dispatch is still pending.
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !loop_handle.is_finished(),
+            "loop must not exit while an in-flight committed claim is still dispatching"
+        );
+        let _ = gate_tx.send(());
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), loop_handle)
+            .await
+            .expect("loop should exit cooperatively")
+            .expect("loop task must not panic");
+
+        assert_eq!(
+            claimed.load(Ordering::Acquire),
+            1,
+            "second workflow must not be claimed after shutdown"
+        );
+        assert_eq!(
+            dispatched.load(Ordering::Acquire),
+            1,
+            "committed claim must finish dispatching before loop exits"
+        );
+    }
+
+    #[tokio::test]
+    async fn cooperative_loop_drains_committed_approval_claim_without_abort() {
+        use std::sync::atomic::AtomicUsize;
+
+        let active = Arc::new(AtomicBool::new(false));
+        let claimed = Arc::new(AtomicUsize::new(0));
+        let handed_off = Arc::new(AtomicUsize::new(0));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let shutdown_tx = Arc::new(std::sync::Mutex::new(Some(shutdown_tx)));
+        let (handoff_tx, handoff_rx) = tokio::sync::oneshot::channel::<()>();
+        let handoff_rx = Arc::new(tokio::sync::Mutex::new(Some(handoff_rx)));
+
+        let loop_handle = {
+            let active = Arc::clone(&active);
+            let claimed = Arc::clone(&claimed);
+            let handed_off = Arc::clone(&handed_off);
+            let shutdown_tx = Arc::clone(&shutdown_tx);
+            let handoff_rx = Arc::clone(&handoff_rx);
+            tokio::spawn(async move {
+                run_cooperative_loop(
+                    std::time::Duration::from_millis(5),
+                    async move {
+                        let _ = shutdown_rx.await;
+                    },
+                    move |bg, shutdown_flag| {
+                        let Some(guard) = ApprovalRecoveryGuard::try_acquire(&active) else {
+                            return;
+                        };
+                        let claimed = Arc::clone(&claimed);
+                        let handed_off = Arc::clone(&handed_off);
+                        let shutdown_tx = Arc::clone(&shutdown_tx);
+                        let handoff_rx = Arc::clone(&handoff_rx);
+                        bg.spawn(async move {
+                            let _guard = guard;
+                            for idx in 0..2 {
+                                if shutdown_flag.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                // Simulate durable approval claim commit on candidate 0.
+                                claimed.fetch_add(1, Ordering::AcqRel);
+                                if idx == 0 {
+                                    if let Some(tx) = shutdown_tx.lock().unwrap().take() {
+                                        let _ = tx.send(());
+                                    }
+                                    // Hold across an await before worker handoff; `abort_all()`
+                                    // would drop this task and leave the claim unstarted.
+                                    if let Some(rx) = handoff_rx.lock().await.take() {
+                                        let _ = rx.await;
+                                    }
+                                }
+                                handed_off.fetch_add(1, Ordering::AcqRel);
+                            }
+                        });
+                    },
+                    |_shutdown_flag| async {},
+                )
+                .await;
+            })
+        };
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while claimed.load(Ordering::Acquire) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for approval claim"
+            );
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !loop_handle.is_finished(),
+            "shutdown drain must wait for in-flight approval claim handoff instead of aborting"
+        );
+        let _ = handoff_tx.send(());
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), loop_handle)
+            .await
+            .expect("loop should exit after handoff")
+            .expect("loop task must not panic");
+
+        assert_eq!(
+            claimed.load(Ordering::Acquire),
+            1,
+            "second approval candidate must not be claimed after shutdown"
+        );
+        assert_eq!(
+            handed_off.load(Ordering::Acquire),
+            1,
+            "committed approval claim must complete worker handoff before exit"
+        );
+        assert!(
+            !active.load(Ordering::Acquire),
+            "single-flight guard must release on cooperative exit"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn cron_shutdown_after_claim_dispatches_claimed_workflow_and_skips_remaining() {
+        let db = setup_db().await;
+        let creator = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let member = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let (community, channel_id) = setup_channel(&db, &creator, &member).await;
+
+        let now = Utc::now();
+        let at_str = (now - chrono::Duration::seconds(30)).to_rfc3339();
+        let mut wf_ids = Vec::new();
+        for idx in 0..2 {
+            let yaml = format!(
+                "name: shutdown-one-shot-{idx}\ntrigger:\n  on: schedule\n  at: '{at_str}'\nsteps:\n  - id: s1\n    action: send_message\n    text: fire-{idx}\n"
+            );
+            let (_def, canonical) = WorkflowEngine::parse_yaml(&yaml).expect("parse yaml");
+            let wf_id = db
+                .create_workflow(
+                    community,
+                    Some(channel_id),
+                    &member,
+                    &format!("shutdown-one-shot-{idx}"),
+                    &canonical,
+                    &[20 + idx as u8; 32],
+                )
+                .await
+                .expect("create workflow");
+            wf_ids.push(wf_id);
+        }
+
+        let sink = Arc::new(RecordingSink::default());
+        let engine = Arc::new(WorkflowEngine::new(db.clone(), WorkflowConfig::default()));
+        engine.set_action_sink(sink.clone());
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let shutdown_tx = Arc::new(std::sync::Mutex::new(Some(shutdown_tx)));
+        engine
+            .post_cron_claim_hook
+            .set(Arc::new(move || {
+                if let Some(tx) = shutdown_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }))
+            .ok();
+
+        engine
+            .run_loop_with_interval(std::time::Duration::from_millis(10), async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+
+        // Exactly one workflow claimed and dispatched; the second was skipped
+        // cleanly because shutdown was signaled right after the first claim.
+        let mut fired_count = 0usize;
+        for wf_id in &wf_ids {
+            let runs = db.list_workflow_runs(community, *wf_id, 10).await.unwrap();
+            if !runs.is_empty() {
+                assert_eq!(runs.len(), 1);
+                fired_count += 1;
+            }
+        }
+        assert_eq!(
+            fired_count, 1,
+            "claimed workflow must finish creating/dispatching its run while remaining workflows stop"
+        );
     }
 }

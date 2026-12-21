@@ -1,20 +1,36 @@
 //! Durable approval dispatch. Decisions remain queued as waiting runs until a
 //! dispatcher owns the run's database session lock. Interrupted external work
 //! fails visibly instead of replaying effects whose outcome is unknown.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use buzz_db::workflow::{ApprovalStatus, RunStatus, WorkflowRunFailure};
 
-use crate::{executor, WorkflowEngine, WorkflowError};
+use crate::{executor, ApprovalRecoveryGuard, WorkflowEngine, WorkflowError};
 
 impl WorkflowEngine {
     /// Recover pending decisions and expire gates across active communities.
     /// Safe to call on every relay replica and after a relay restart.
     pub async fn recover_approvals(self: &Arc<Self>) -> Result<(), WorkflowError> {
-        let Ok(_dispatch) = self.approval_recovery.try_lock() else {
+        let Some(guard) = ApprovalRecoveryGuard::try_acquire(&self.approval_recovery_active) else {
             return Ok(());
         };
+        self.recover_approvals_with_guard_and_shutdown(guard, Arc::new(AtomicBool::new(false)))
+            .await
+    }
+
+    pub(crate) async fn recover_approvals_with_guard_and_shutdown(
+        self: &Arc<Self>,
+        _guard: ApprovalRecoveryGuard,
+        shutdown: Arc<AtomicBool>,
+    ) -> Result<(), WorkflowError> {
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
         for (community, candidate) in self.db.actionable_workflow_approvals().await? {
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
             let Some(mut lease) = self
                 .db
                 .try_lock_approval_run(community, candidate.run_id)
@@ -151,9 +167,16 @@ impl WorkflowEngine {
                                 .definition_hash
                         }
                     };
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
                     let Some(claim) = lease.claim(&approval, &revision).await? else {
                         continue;
                     };
+                    #[cfg(test)]
+                    if let Some(hook) = self.post_approval_claim_hook.get() {
+                        hook();
+                    }
                     let engine = Arc::clone(self);
                     tokio::spawn(async move {
                         let _capacity = (dispatch_permit, run_permit);

@@ -40,8 +40,8 @@ use tokio_util::sync::CancellationToken;
 struct BackgroundWorkers {
     tasks: tokio::task::JoinSet<()>,
     workers: HashMap<tokio::task::Id, (&'static str, bool)>,
-    cooperative_tasks: tokio::task::JoinSet<()>,
-    cooperative_workers: HashMap<tokio::task::Id, (&'static str, bool)>,
+    cooperative_tasks: tokio::task::JoinSet<bool>,
+    cooperative_workers: HashMap<tokio::task::Id, &'static str>,
     cooperative_cancels: Vec<CancellationToken>,
 }
 
@@ -77,26 +77,29 @@ impl BackgroundWorkers {
 
     /// Spawn a long-lived worker with cooperative shutdown: live panics and
     /// unexpected early exits are reported immediately during service, and on
-    /// shutdown `cancel` is triggered and the worker is joined cleanly (without
-    /// aborting) before non-cooperative workers are aborted.
+    /// shutdown (or early external cancellation of `cancel`) the worker is
+    /// joined cleanly without aborting and without false-positive exit alarms.
     fn spawn_cooperative<F>(&mut self, name: &'static str, cancel: CancellationToken, fut: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        let abort = self.cooperative_tasks.spawn(fut);
-        self.cooperative_workers.insert(abort.id(), (name, false));
+        let cancel_on_return = cancel.clone();
+        let abort = self.cooperative_tasks.spawn(async move {
+            fut.await;
+            cancel_on_return.is_cancelled()
+        });
+        self.cooperative_workers.insert(abort.id(), name);
         self.cooperative_cancels.push(cancel);
     }
 
-    fn report_join(
-        workers: &mut HashMap<tokio::task::Id, (&'static str, bool)>,
-        joined: Result<(tokio::task::Id, ()), tokio::task::JoinError>,
-        shutting_down: bool,
+    fn report_join_result(
+        name: &'static str,
+        expected_exit: bool,
+        joined: Result<(), tokio::task::JoinError>,
     ) {
         match joined {
-            Ok((id, ())) => {
-                let (name, finite) = workers.remove(&id).unwrap_or(("unknown", false));
-                if !shutting_down && !finite {
+            Ok(()) => {
+                if !expected_exit {
                     metrics::counter!(
                         "buzz_relay_background_worker_exits_total",
                         "worker" => name,
@@ -110,7 +113,6 @@ impl BackgroundWorkers {
                 }
             }
             Err(err) if err.is_panic() => {
-                let (name, _) = workers.remove(&err.id()).unwrap_or(("unknown", false));
                 metrics::counter!(
                     "buzz_relay_background_worker_exits_total",
                     "worker" => name,
@@ -123,8 +125,40 @@ impl BackgroundWorkers {
                     "background worker panicked"
                 );
             }
+            Err(_) => {}
+        }
+    }
+
+    fn report_worker_join(
+        workers: &mut HashMap<tokio::task::Id, (&'static str, bool)>,
+        joined: Result<(tokio::task::Id, ()), tokio::task::JoinError>,
+        shutting_down: bool,
+    ) {
+        match joined {
+            Ok((id, ())) => {
+                let (name, finite) = workers.remove(&id).unwrap_or(("unknown", false));
+                Self::report_join_result(name, shutting_down || finite, Ok(()));
+            }
             Err(err) => {
-                workers.remove(&err.id());
+                let (name, _) = workers.remove(&err.id()).unwrap_or(("unknown", false));
+                Self::report_join_result(name, shutting_down, Err(err));
+            }
+        }
+    }
+
+    fn report_cooperative_join(
+        workers: &mut HashMap<tokio::task::Id, &'static str>,
+        joined: Result<(tokio::task::Id, bool), tokio::task::JoinError>,
+        shutting_down: bool,
+    ) {
+        match joined {
+            Ok((id, cancelled_before_return)) => {
+                let name = workers.remove(&id).unwrap_or("unknown");
+                Self::report_join_result(name, cancelled_before_return, Ok(()));
+            }
+            Err(err) => {
+                let name = workers.remove(&err.id()).unwrap_or("unknown");
+                Self::report_join_result(name, shutting_down, Err(err));
             }
         }
     }
@@ -139,19 +173,19 @@ impl BackgroundWorkers {
                             cancel.cancel();
                         }
                         while let Some(joined) = self.cooperative_tasks.join_next_with_id().await {
-                            Self::report_join(&mut self.cooperative_workers, joined, true);
+                            Self::report_cooperative_join(&mut self.cooperative_workers, joined, true);
                         }
                         self.tasks.abort_all();
                         while let Some(joined) = self.tasks.join_next_with_id().await {
-                            Self::report_join(&mut self.workers, joined, true);
+                            Self::report_worker_join(&mut self.workers, joined, true);
                         }
                         return;
                     }
                     Some(result) = self.cooperative_tasks.join_next_with_id(), if !self.cooperative_tasks.is_empty() => {
-                        Self::report_join(&mut self.cooperative_workers, result, false);
+                        Self::report_cooperative_join(&mut self.cooperative_workers, result, false);
                     }
                     Some(result) = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
-                        Self::report_join(&mut self.workers, result, false);
+                        Self::report_worker_join(&mut self.workers, result, false);
                     }
                     else => return,
                 }
@@ -1353,9 +1387,18 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let action_sink = Arc::new(buzz_relay::workflow_sink::RelayActionSink::new(&state));
     workflow_engine.set_action_sink(action_sink);
 
-    // Start the cron loop AFTER the action sink is wired.
-    let wf_cron = Arc::clone(&workflow_engine);
-    workers.spawn("workflow_cron", async move { wf_cron.run().await });
+    // Start the cron loop AFTER the action sink is wired, supervising live
+    // panics/unexpected exits while retaining its cancellation token so
+    // graceful shutdown stops admitting new claims immediately before the
+    // listener drain and cooperatively joins in-flight claims before exit.
+    let wf_cron_cancel = CancellationToken::new();
+    {
+        let wf_cron = Arc::clone(&workflow_engine);
+        let cancel = wf_cron_cancel.clone();
+        workers.spawn_cooperative("workflow_cron", wf_cron_cancel.clone(), async move {
+            wf_cron.run_until_shutdown(cancel.cancelled()).await;
+        });
+    }
 
     // Ephemeral channel reaper — archives channels whose TTL deadline has passed.
     // Runs every 60s, matching the workflow cron loop pattern. The SQL UPDATE
@@ -1942,9 +1985,12 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         Arc::clone(&state),
         &jwks_refresh_cancel,
         &mut jwks_refresh_handle,
+        wf_cron_cancel.clone(),
     )
     .await;
-    // Always stop and join JWKS refresh even if `serve` returned early on a bind error.
+    // Immediately stop workflow scheduling and JWKS refresh even if `serve`
+    // returned early on a bind error, before awaiting JWKS teardown.
+    wf_cron_cancel.cancel();
     jwks_refresh_cancel.cancel();
     if let Some(h) = jwks_refresh_handle.take() {
         if let Err(e) = h.await {
@@ -1952,8 +1998,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         }
     }
     // Cancelling `workers_cancel` first cancels and cooperatively joins
-    // cooperative workers (like `reminder_scheduler`) so any in-flight claimed
-    // reminder finishes publishing/releasing before remaining workers abort.
+    // cooperative workers (`workflow_cron`, `reminder_scheduler`) so any
+    // in-flight claimed workflow or reminder finishes before remaining workers abort.
     workers_cancel.cancel();
     state.push_cancel.cancel();
     state.db.cancel_push_enqueue();
@@ -2445,12 +2491,42 @@ async fn run_periodic_until_cancelled<Tick, TickFuture>(
 /// teardown reaches those stages.
 const GRACEFUL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+async fn run_graceful_shutdown_sequence<Sig, Begin, ArmHard, HardHandle, Drain, DrainFut>(
+    signal: Sig,
+    wf_cron_cancel: CancellationToken,
+    grace: std::time::Duration,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    begin_shutdown: Begin,
+    arm_hard_exit: ArmHard,
+    drain_connections: Drain,
+) -> (HardHandle, usize)
+where
+    Sig: std::future::Future<Output = ()>,
+    Begin: FnOnce(),
+    ArmHard: FnOnce() -> HardHandle,
+    Drain: FnOnce() -> DrainFut,
+    DrainFut: std::future::Future<Output = usize>,
+{
+    signal.await;
+    begin_shutdown();
+    wf_cron_cancel.cancel();
+    info!("Shutdown signal received — readiness now returns 503");
+    // Grace period: let K8s stop routing new traffic before we close listeners.
+    tokio::time::sleep(grace).await;
+    info!("Starting graceful drain (30s timeout)");
+    let _ = shutdown_tx.send(true);
+    let hard_shutdown_abort = arm_hard_exit();
+    let closed = drain_connections().await;
+    (hard_shutdown_abort, closed)
+}
+
 async fn serve(
     router: axum::Router,
     health_router: axum::Router,
     state: Arc<AppState>,
     jwks_refresh_cancel: &CancellationToken,
     jwks_refresh_handle: &mut Option<tokio::task::JoinHandle<()>>,
+    wf_cron_cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let config = &state.config;
 
@@ -2534,31 +2610,36 @@ async fn serve(
     // observed `true`. This keeps the test off real ports and off wall-clock
     // sleeps. Not implemented here. This comment records the plan only.
     let shutdown_handle = tokio::spawn(async move {
-        shutdown_signal().await;
-        shutdown_state.begin_shutdown();
-        info!("Shutdown signal received — readiness now returns 503");
-        // 5s grace: let K8s stop routing new traffic before we close listeners.
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        info!("Starting graceful drain (30s timeout)");
-        let _ = tx.send(true);
-        // Keep the original process-level backstop alive while listener and
-        // upgraded-socket shutdown proceeds. The caller aborts it only after
-        // Axum and the owned jitter drain have both completed.
-        let hard_shutdown = tokio::spawn(async {
-            tokio::time::sleep(GRACEFUL_DRAIN_TIMEOUT).await;
-            tracing::error!("Drain timeout exceeded — forcing exit");
-            std::process::exit(1);
-        });
-        let hard_shutdown_abort = hard_shutdown.abort_handle();
-        // Stop accepting first, then close every live socket. Jitter off (the
-        // default) uses the original synchronous all-at-once drain; jitter on
-        // retains ownership of every delayed close until its 1012 frame has
-        // been flushed and acknowledged (or its send loop cancelled).
-        let closed = if drain_jitter_ms == 0 {
-            drain_conn_manager.drain_all()
-        } else {
-            drain_conn_manager.drain_all_jittered(drain_jitter_ms).await
-        };
+        let (hard_shutdown_abort, closed) = run_graceful_shutdown_sequence(
+            shutdown_signal(),
+            wf_cron_cancel,
+            std::time::Duration::from_secs(5),
+            tx,
+            || shutdown_state.begin_shutdown(),
+            || {
+                // Keep the original process-level backstop alive while listener and
+                // upgraded-socket shutdown proceeds. The caller aborts it only after
+                // Axum and the owned jitter drain have both completed.
+                let hard_shutdown = tokio::spawn(async {
+                    tokio::time::sleep(GRACEFUL_DRAIN_TIMEOUT).await;
+                    tracing::error!("Drain timeout exceeded — forcing exit");
+                    std::process::exit(1);
+                });
+                hard_shutdown.abort_handle()
+            },
+            || async move {
+                // Stop accepting first, then close every live socket. Jitter off (the
+                // default) uses the original synchronous all-at-once drain; jitter on
+                // retains ownership of every delayed close until its 1012 frame has
+                // been flushed and acknowledged (or its send loop cancelled).
+                if drain_jitter_ms == 0 {
+                    drain_conn_manager.drain_all()
+                } else {
+                    drain_conn_manager.drain_all_jittered(drain_jitter_ms).await
+                }
+            },
+        )
+        .await;
         info!(
             connections = closed,
             jitter_ms = drain_jitter_ms,
@@ -5659,6 +5740,84 @@ mod composition_tests {
             &captured[..captured.len().min(500)]
         );
     }
+
+    #[tokio::test]
+    async fn shutdown_cancels_workflow_scheduler_before_listener_drain_completes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<()>();
+        let (drain_started_tx, drain_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (drain_release_tx, drain_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (shutdown_tx, mut listener_rx) = tokio::sync::watch::channel(false);
+
+        let wf_cron_cancel = CancellationToken::new();
+        let readiness_marked = Arc::new(AtomicBool::new(false));
+        let readiness_for_task = Arc::clone(&readiness_marked);
+        let cancel_for_task = wf_cron_cancel.clone();
+
+        let handle = tokio::spawn(async move {
+            crate::run_graceful_shutdown_sequence(
+                async move {
+                    let _ = sig_rx.await;
+                },
+                cancel_for_task,
+                std::time::Duration::from_millis(25),
+                shutdown_tx,
+                move || {
+                    readiness_for_task.store(true, Ordering::Release);
+                },
+                || (),
+                move || async move {
+                    let _ = drain_started_tx.send(());
+                    let _ = drain_release_rx.await;
+                    3usize
+                },
+            )
+            .await
+        });
+
+        assert!(!wf_cron_cancel.is_cancelled());
+        let _ = sig_tx.send(());
+
+        // Workflow cancellation must fire immediately alongside readiness shutdown,
+        // before the grace period elapses and while listener drain is still open.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            wf_cron_cancel.cancelled(),
+        )
+        .await
+        .expect("workflow scheduler must receive cancellation immediately on shutdown signal");
+        assert!(readiness_marked.load(Ordering::Acquire));
+        assert!(
+            !*listener_rx.borrow(),
+            "workflow cancellation must precede listener close"
+        );
+        assert!(
+            !handle.is_finished(),
+            "shutdown task must still be running before drain finishes"
+        );
+
+        // Wait until graceful drain has started and is held open on `drain_release_rx`.
+        tokio::time::timeout(std::time::Duration::from_secs(2), drain_started_rx)
+            .await
+            .expect("drain should start after grace")
+            .expect("drain_started channel");
+        assert!(
+            *listener_rx.borrow_and_update(),
+            "listener shutdown watch must observe true once drain starts"
+        );
+        assert!(
+            !handle.is_finished(),
+            "drain must remain held open until released"
+        );
+
+        let _ = drain_release_tx.send(());
+        let (_, closed) = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("shutdown task must complete once drain releases")
+            .expect("shutdown task must not panic");
+        assert_eq!(closed, 3);
+    }
 }
 
 #[cfg(test)]
@@ -5920,6 +6079,109 @@ mod background_workers_tests {
         assert!(
             completed_cleanup.load(Ordering::SeqCst),
             "cooperative worker must finish its in-flight cleanup cleanly on shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_workers_supervisor_treats_early_cooperative_cancel_as_expected_exit() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _metrics_guard = metrics::set_default_local_recorder(&recorder);
+
+        let (exited_tx, exited_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut workers = BackgroundWorkers::new();
+        let early_cancel = CancellationToken::new();
+        let early_cancel_worker = early_cancel.clone();
+        workers.spawn_cooperative(
+            "early_cancelled_workflow",
+            early_cancel.clone(),
+            async move {
+                early_cancel_worker.cancelled().await;
+                let _ = exited_tx.send(());
+            },
+        );
+        workers.spawn("steady_worker", async move {
+            std::future::pending::<()>().await;
+        });
+
+        let shutdown = CancellationToken::new();
+        let supervisor = workers.spawn_supervisor(shutdown.clone());
+
+        // Cancel the cooperative worker before `workers_cancel` (mirrors
+        // `wf_cron_cancel` firing in `serve` before the listener drain ends).
+        early_cancel.cancel();
+        exited_rx.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        shutdown.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), supervisor)
+            .await
+            .expect("supervisor should finish promptly on shutdown")
+            .expect("supervisor should not panic");
+
+        let mut unexpected_exits = Vec::new();
+        for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+            let k = key.key();
+            if k.name() == "buzz_relay_background_worker_exits_total"
+                && k.labels()
+                    .any(|l| l.key() == "worker" && l.value() == "early_cancelled_workflow")
+            {
+                unexpected_exits.push((k.clone(), value));
+            }
+        }
+        assert!(
+            unexpected_exits.is_empty(),
+            "externally cancelled cooperative worker must not record an unexpected exit: {unexpected_exits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_workers_supervisor_reports_unexpected_cooperative_exit_cancelled_before_reap(
+    ) {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _metrics_guard = metrics::set_default_local_recorder(&recorder);
+
+        let (returned_tx, returned_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut workers = BackgroundWorkers::new();
+        let coop_cancel = CancellationToken::new();
+        workers.spawn_cooperative("unexpected_coop_exit", coop_cancel.clone(), async move {
+            let _ = returned_tx.send(());
+        });
+
+        // Wait for the cooperative worker to return without cancellation, then
+        // cancel both its token and supervisor shutdown before the supervisor
+        // starts reaping. The unexpected exit captured on return must still be
+        // reported.
+        returned_rx.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        coop_cancel.cancel();
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+
+        let supervisor = workers.spawn_supervisor(shutdown);
+        tokio::time::timeout(std::time::Duration::from_secs(2), supervisor)
+            .await
+            .expect("supervisor should finish promptly when pre-cancelled")
+            .expect("supervisor should not panic");
+
+        let mut exited_count = 0u64;
+        for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+            let k = key.key();
+            if k.name() == "buzz_relay_background_worker_exits_total"
+                && k.labels()
+                    .any(|l| l.key() == "worker" && l.value() == "unexpected_coop_exit")
+                && k.labels()
+                    .any(|l| l.key() == "outcome" && l.value() == "exited")
+            {
+                if let metrics_util::debugging::DebugValue::Counter(n) = value {
+                    exited_count += n;
+                }
+            }
+        }
+        assert_eq!(
+            exited_count, 1,
+            "unexpected cooperative exit before cancellation must still be reported"
         );
     }
 }
