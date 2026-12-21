@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  displayAlias, isSharedCodexLaunch, launchedAccount, LAUNCHER, NODE, readBounded, readWorkAccounts,
+  loginGroups, loginLabel, isSharedCodexLaunch, launchedAccount, LAUNCHER, NODE, readBounded, readWorkAccounts,
   SHARED_GRANT, SHARED_LAUNCHER, workAccountsFile,
 } from "./work-accounts.mjs";
 
@@ -149,7 +149,7 @@ export function quotaReport(result) {
       const duration = finite(minutes) && minutes > 0 ? minutes * 60 : undefined;
       const resetMs = finite(value.resetsAt) ? value.resetsAt * 1000 : NaN;
       windows.push({
-        id: `${id}:${slot}`, label: `${bucket.limitName || id} ${minutes === 300 ? "Session" : minutes === 10080 ? "Weekly" : duration ? `${minutes} min` : slot}`,
+        id: `${id}:${slot}`, label: `${id === "codex" && !bucket.limitName ? "" : (bucket.limitName || id) + " "}${minutes === 300 ? "Session" : minutes === 10080 ? "Weekly" : duration ? `${minutes} min` : slot}`,
         summary: id === "codex", usedPct: value.usedPercent,
         remainingPct: Math.max(0, 100 - value.usedPercent),
         ...(duration ? { durationSeconds: duration } : {}),
@@ -270,7 +270,7 @@ export function createHostedUsageSource({
   };
   const workEntry = (entry) => ({
     key: workKey(entry.id),
-    label: `Hosted ChatGPT · ${displayAlias(entry.alias, entry.id)}`,
+    label: `ChatGPT · ${loginLabel({ work: [entry] })}`,
     harness: "Codex",
     provider: "codex",
     input: { account: workKey(entry.id) },
@@ -282,21 +282,22 @@ export function createHostedUsageSource({
       if (scope.kind === "global") {
         const results = [];
         if (matches(scope)) {
-          results.push({ key: account, harness: "Codex", provider: "codex", input: { account } });
+          results.push({ key: account, label: "ChatGPT · Profile", harness: "Codex", provider: "codex", input: { account } });
         } else if (matchesShared(scope)) {
           const sharedKey = await safeSharedKey();
-          if (sharedKey) results.push({ key: sharedKey, harness: "Codex", provider: "codex", input: { account: sharedKey } });
+          if (sharedKey) results.push({ key: sharedKey, label: "ChatGPT · Profile", harness: "Codex", provider: "codex", input: { account: sharedKey } });
         }
-        for (const entry of await safeReadAccounts()) {
-          if (entry.provider === "codex") results.push(workEntry(entry));
-        }
-        return results;
+        const groups = loginGroups("codex", await safeReadAccounts(), results.length > 0, results[0]?.key === account ? env.CODEX_ACCESS_TOKEN : null);
+        return groups.map(group => ({
+          ...(group.profile ? results[0] : workEntry(group.work[0])),
+          label: "ChatGPT · " + loginLabel(group),
+        }));
       }
       if (scope.kind !== "session") return [];
-      if (matches(scope)) return [{ key: account, harness: "Codex", provider: "codex", input: { account } }];
+      if (matches(scope)) return [{ key: account, label: "ChatGPT · Profile", harness: "Codex", provider: "codex", input: { account } }];
       if (matchesShared(scope)) {
         const sharedKey = await safeSharedKey();
-        return sharedKey ? [{ key: sharedKey, harness: "Codex", provider: "codex", input: { account: sharedKey } }] : [];
+        return sharedKey ? [{ key: sharedKey, label: "ChatGPT · Profile", harness: "Codex", provider: "codex", input: { account: sharedKey } }] : [];
       }
       const id = workAccount(scope);
       if (!id) return [];

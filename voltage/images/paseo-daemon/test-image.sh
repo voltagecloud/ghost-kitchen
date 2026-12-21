@@ -21,7 +21,15 @@ docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
   --tmpfs /tmp \
   -v "$(cd "$(dirname "$0")" && pwd):/tmp/usage-tests:ro" --entrypoint node "$IMAGE" \
+  /tmp/usage-tests/test-recorded-usage.mjs
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /tmp \
+  -v "$(cd "$(dirname "$0")" && pwd):/tmp/usage-tests:ro" --entrypoint node "$IMAGE" \
   /tmp/usage-tests/test-usage-remote.mjs /usr/local/lib/node_modules/@getpaseo/server
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /tmp \
+  -v "$(cd "$(dirname "$0")" && pwd):/tmp/usage-tests:ro" --entrypoint node "$IMAGE" \
+  /tmp/usage-tests/test-usage-recovery.mjs /usr/local/lib/node_modules/@getpaseo/server
 
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
   --tmpfs /tmp \

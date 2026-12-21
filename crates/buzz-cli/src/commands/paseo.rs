@@ -23,6 +23,11 @@ pub(crate) enum PaseoCmd {
     },
     /// Read mentions in the owner's workspace channels.
     Inbox(inbox::InboxArgs),
+    /// Aggregate reported worker tokens addressed to this enrolled gateway.
+    RecordedUsage {
+        #[arg(long)]
+        owner: PublicKey,
+    },
     /// Verify pilot thread access or publish a replayable Lific receipt.
     Intake(intake::IntakeArgs),
     /// Look up the verified authors of thread messages for speaker labels.
@@ -388,6 +393,7 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
             channels::onboarding(client, gateway, manager).await
         }
         PaseoCmd::Inbox(args) => inbox::dispatch(args, client).await,
+        PaseoCmd::RecordedUsage { owner } => recorded_usage::show(client, owner).await,
         PaseoCmd::Intake(args) => intake::dispatch(args, client).await,
         PaseoCmd::Speakers(args) => speakers::dispatch(args, client).await,
         PaseoCmd::ThreadControl(args) => thread_control::dispatch(args, client).await,
@@ -980,6 +986,7 @@ mod gemini_login;
 mod inbox;
 mod intake;
 mod profile;
+mod recorded_usage;
 mod registered_settings;
 mod renewal;
 mod setup;
