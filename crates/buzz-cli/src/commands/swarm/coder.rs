@@ -172,6 +172,13 @@ impl CoderSwarm {
             .map_err(report)
     }
 
+    /// Ask about this persona's automatic routes without starting a worker.
+    pub async fn connector_access(&self) -> Result<Value, String> {
+        self.control(SwarmRequest::ConnectorAccess {})
+            .await
+            .map_err(report)
+    }
+
     /// List the same remote personas the owner CLI resolves by name.
     pub async fn personas(&self) -> Result<Value, String> {
         let catalog = load_owner_persona_catalog(&self.client, self.owner)
@@ -406,18 +413,23 @@ mod tests {
                         assert_eq!(scope.channel_id, relay.channel);
                         assert_eq!(scope.thread_root, "a".repeat(64));
                         scope.request.validate_shape().unwrap();
-                        let root = relay.events.lock().unwrap()[0].clone();
-                        let (id, name) =
-                            buzz_session_control::swarm::swarm_root_tag(&root).unwrap();
-                        match scope.request {
-                            SwarmRequest::Create(c) => assert_eq!(c.workers[0].trigger, root),
-                            SwarmRequest::Status { swarm_id } => assert_eq!(swarm_id, id),
-                            _ => panic!("unexpected operation"),
-                        }
-                        let status = json!({"ok":true,"swarm":{"swarm_id":id, "workers":[{
-                            "roster_name":name, "agent_pubkey":relay.persona, "thread_root":root.id,
-                            "state":"running", "stop_requested":false
-                        }]}});
+                        let status = if matches!(scope.request, SwarmRequest::ConnectorAccess {}) {
+                            assert!(relay.events.lock().unwrap().is_empty());
+                            json!({"ok":true,"status":"complete","verified_groups":[["HubSpot"]]})
+                        } else {
+                            let root = relay.events.lock().unwrap()[0].clone();
+                            let (id, name) =
+                                buzz_session_control::swarm::swarm_root_tag(&root).unwrap();
+                            match scope.request {
+                                SwarmRequest::Create(c) => assert_eq!(c.workers[0].trigger, root),
+                                SwarmRequest::Status { swarm_id } => assert_eq!(swarm_id, id),
+                                _ => panic!("unexpected operation"),
+                            }
+                            json!({"ok":true,"swarm":{"swarm_id":id, "workers":[{
+                                "roster_name":name, "agent_pubkey":relay.persona, "thread_root":root.id,
+                                "state":"running", "stop_requested":false
+                            }]}})
+                        };
                         let reply = build_reply(
                             &relay.manager,
                             &relay.persona,
@@ -575,6 +587,9 @@ mod tests {
             .spawn("Huge".into(), vec![task("\\".repeat(8000)); 3])
             .await
             .is_err());
+        assert!(relay.events.lock().unwrap().is_empty());
+        let access = client.connector_access().await.unwrap();
+        assert_eq!(access["verified_groups"], json!([["HubSpot"]]));
         assert!(relay.events.lock().unwrap().is_empty());
         let status = client
             .spawn("Review".into(), vec![task("check".into())])

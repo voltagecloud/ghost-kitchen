@@ -312,6 +312,12 @@ async fn malformed_env_file_stops_startup_without_quoting_it() {
 
 #[tokio::test]
 async fn swarm_provider_uses_sealed_credentials_and_has_no_generic_tools() {
+    for discovery in [false, true] {
+        assert_parent_tools(discovery).await;
+    }
+}
+
+async fn assert_parent_tools(discovery: bool) {
     use nostr::Keys;
     let agent = Keys::generate();
     let owner = Keys::generate();
@@ -333,6 +339,9 @@ async fn swarm_provider_uses_sealed_credentials_and_has_no_generic_tools() {
             .env("BUZZ_ACP_MCP_ENV_FILE", &file)
             .env("BUZZ_RELAY_URL", "ws://127.0.0.1:1")
             .env("BUZZ_TOOLS_SOCKET", "/absent");
+        if discovery {
+            cmd.env("BUZZ_CODER_CONNECTOR_ACCESS", "1");
+        }
     });
     let reply = server
         .request(
@@ -356,10 +365,13 @@ async fn swarm_provider_uses_sealed_credentials_and_has_no_generic_tools() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     names.sort();
-    assert_eq!(
-        names,
-        ["cancel", "handoff", "message", "personas", "spawn", "status"]
-    );
+    let mut expected = vec![
+        "cancel", "handoff", "message", "personas", "spawn", "status",
+    ];
+    if discovery {
+        expected.insert(1, "connector_access");
+    }
+    assert_eq!(names, expected);
     let rejected = server
         .request(
             3,

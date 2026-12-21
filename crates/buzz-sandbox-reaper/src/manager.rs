@@ -2359,7 +2359,7 @@ impl Manager {
             key,
             &task.scope.channel.to_string(),
             &root,
-            true,
+            crate::swarm::coder::ParentUse::Handoff,
         )
         .await
         .map_err(|err| {

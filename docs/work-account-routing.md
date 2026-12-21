@@ -128,6 +128,14 @@ A running thread keeps its account. Newly launched parents with delegation tools
 
 For a read-only pilot, start a new conversation and ask “Use Gmail to check whether you have a Gmail search tool. Do not open messages.” Verify the account selection and the agent's tool report separately. Confirm a general task still routes normally and a missing app produces a visible refusal.
 
+#### Questions about tools
+
+Ask “What plugins can you use?” or “Do you have access to HubSpot or DocuSign?” in an owner-started channel thread. The agent should inspect its local tools and call `buzz-swarm`'s `connector_access` tool for a fresh report, including when it is running on Claude. Asking about access does not require both apps on the same account. An action such as “Search HubSpot and send a DocuSign envelope” still needs both together.
+
+The tool checks the supported apps on this persona's ready, unexpired Codex accounts in the automatic pool, excluding quota holds. Each group in `verified_groups` contains apps verified together. Groups omit account names and identifiers. A complete check can find no apps. A partial check confirms the listed apps only. If no account is eligible or the check fails, report that limitation. Never infer that the owner has no connections from a local tool list. The check does not open records, start a worker, change a pin or verify permission to take an action.
+
+Deploy both the manager and agent images. The same namespace opt-in applies. Only a newly launched interactive parent with a live session grant can request the report. A follow-up on that parent can check again. Old running Pods keep their original tools. The manager declines inventory for custom lists and developer profiles. Jobs, shared requesters and delegated workers cannot query it. Tell the agent to recheck if it repeats a past answer.
+
 #### Settings
 
 - **Bound setting.** A worker that may route automatically stores its setting in its registration body: `"automatic": "auto"` or `"automatic": "default"` (follow the owner's default), with `"cross_provider": true`, as `version: 2` under the `v2` label. The manager binds a worker with `default` at its first automatic launch, and when the owner chooses `auto` or `default`. A binding that a manager with own-provider routing wrote has no `cross_provider`; the next automatic launch rewrites it with the marker before it pins. Older managers, including the deployed `446c61c5` and every manager with own-provider routing, refuse unknown body fields and refuse any agent-signed deploy while a `v2` registration in the namespace is unreadable. So after a rollback they refuse a bound worker instead of launching it on the developer profile. They also cannot assign or clear its list, so an older clear can never leave a stale setting behind.

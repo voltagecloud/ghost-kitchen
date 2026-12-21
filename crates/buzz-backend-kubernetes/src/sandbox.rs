@@ -1429,8 +1429,10 @@ fn bound_secret(
     // An opt-in handoff hint belongs to the parent Pod's immutable
     // delegation grant. Add it after fingerprinting so enabling it cannot
     // make an existing thread look like its owner's settings changed.
+    env.remove("BUZZ_CODER_CONNECTOR_ACCESS");
     if let Some(help) = env.remove("BUZZ_CODER_CONNECTOR_HELP") {
         if env.contains_key("BUZZ_CODER_MANAGER") && env.contains_key("BUZZ_CODER_SECRET") {
+            env.insert("BUZZ_CODER_CONNECTOR_ACCESS".into(), "1".into());
             let team = env.entry("BUZZ_ACP_TEAM_INSTRUCTIONS".into()).or_default();
             if !team.is_empty() {
                 team.push_str("\n\n");

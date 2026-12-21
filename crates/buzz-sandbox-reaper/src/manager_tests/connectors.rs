@@ -32,6 +32,130 @@ fn enable_connectors(f: &mut Fixture, apps: Result<crate::connectors::Apps, ()>)
     };
 }
 
+async fn ask(f: &Fixture, event: &Event, key: &Keys) -> Value {
+    use buzz_session_control::swarm::{Delegation, Request};
+    let scope = Delegation {
+        channel_id: CHANNEL.into(),
+        thread_root: event.id.to_hex(),
+        request: Request::ConnectorAccess {},
+    };
+    assert!(!scope.request.gateway_may());
+    let proof = EventBuilder::new(
+        Kind::Custom(buzz_session_control::KIND),
+        serde_json::to_string(&scope).unwrap(),
+    )
+    .sign_with_keys(key)
+    .unwrap();
+    let dev = f.manager.config().developer(&owner().public_key()).unwrap();
+    crate::swarm::coder::handle(&f.manager, dev, agent().public_key(), proof).await
+}
+
+#[tokio::test]
+async fn connector_access_requires_a_live_parent_and_does_not_repin_or_post() {
+    use crate::connectors::App::*;
+    let mut f = fixture(Value::Null).await;
+    let client = f.manager.cluster();
+    let store = Store::load(client.clone(), NAMESPACE, owner().public_key())
+        .await
+        .unwrap();
+    Store::write(
+        client.clone(),
+        NAMESPACE,
+        owner().public_key(),
+        &store.revision,
+        store.accounts,
+        Pool {
+            tiers: vec![vec![claude_id()], vec![codex_id()]],
+        },
+    )
+    .await
+    .unwrap();
+    enable_connectors(&mut f, Ok([Gmail, HubSpot].into()));
+    let event = connector_event(&owner(), "Do you have access to HubSpot or DocuSign?");
+    let response = f.mention(&event, None).await;
+    assert_eq!(response["ok"], true, "{response}");
+    assert_runner(&f, &f.sandbox());
+    let env = f.launch_env(&f.sandbox());
+    assert_eq!(env["BUZZ_CODER_CONNECTOR_ACCESS"], "1");
+    assert!(env["BUZZ_ACP_TEAM_INSTRUCTIONS"].contains("connector_access"));
+    let key = Keys::parse(&env["BUZZ_CODER_SECRET"]).unwrap();
+    let before = f.state.lock().unwrap().secrets.clone();
+    let answer = ask(&f, &event, &key).await;
+    assert_eq!(answer["status"], "complete", "{answer}");
+    assert_eq!(answer["verified_groups"], json!([["Gmail", "HubSpot"]]));
+    assert!(!answer.to_string().contains(&codex_id()));
+    assert_eq!(
+        ask(&f, &event, &Keys::generate()).await["code"],
+        "delegation_denied"
+    );
+    assert_eq!(
+        ask(&f, &connector_event(&owner(), "other"), &key).await["ok"],
+        false
+    );
+    assert!(before == f.state.lock().unwrap().secrets);
+    assert_eq!(f.state.lock().unwrap().sandboxes.len(), 1);
+    enable_connectors(&mut f, Ok([DocuSign].into()));
+    assert_eq!(
+        ask(&f, &event, &key).await["verified_groups"],
+        json!([["DocuSign"]])
+    );
+    enable_connectors(&mut f, Err(()));
+    assert_eq!(
+        ask(&f, &event, &key).await["code"],
+        "connector_access_unverified"
+    );
+    enable_connectors(&mut f, Ok(Default::default()));
+    let empty = ask(&f, &event, &key).await;
+    assert_eq!(empty["status"], "complete");
+    assert_eq!(empty["verified_groups"], json!([]));
+    let now = Timestamp::now().as_secs();
+    crate::marks::claim(
+        &client,
+        NAMESPACE,
+        owner().public_key(),
+        &codex_id(),
+        crate::marks::Mark {
+            limit: "usage_limit".into(),
+            until: now + 3600,
+        },
+        None,
+        "fixture",
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ask(&f, &event, &key).await["status"],
+        "no_eligible_codex_account"
+    );
+    f.manager.config.routing.connectors.namespaces.clear();
+    assert_eq!(ask(&f, &event, &key).await["ok"], false);
+}
+
+#[tokio::test]
+async fn connector_access_respects_owner_overrides_and_does_not_accept_an_account() {
+    use buzz_session_control::swarm::Request;
+    assert!(serde_json::from_value::<Request>(
+        json!({"action":"connector_access","account":"other"})
+    )
+    .is_err());
+    let mut f = fixture(json!([{"provider":"claude","account":claude_id()}])).await;
+    enable_connectors(&mut f, Ok([crate::connectors::App::Slack].into()));
+    let event = connector_event(&owner(), "Which plugins do you have?");
+    assert_eq!(f.mention(&event, None).await["ok"], true);
+    let key = Keys::parse(&f.launch_env(&f.sandbox())["BUZZ_CODER_SECRET"]).unwrap();
+    assert_eq!(
+        ask(&f, &event, &key).await["code"],
+        "connector_access_unverified"
+    );
+    let dev = f.manager.config().developer(&owner().public_key()).unwrap();
+    let owner = owner().public_key();
+    let result =
+        crate::swarm::handler::handle(&f.manager, owner, owner, dev, Request::ConnectorAccess {})
+            .await;
+    assert_eq!(result["ok"], false);
+}
+
 #[tokio::test]
 async fn connectors_route_an_owner_or_gateway_mention_to_codex_with_the_same_persona() {
     use crate::connectors::App::*;
@@ -239,6 +363,7 @@ async fn account_tiers_require_all_apps_on_one_login_and_honor_pool_exclusions()
                     "email" => [Gmail].into(),
                     "crm" => [HubSpot].into(),
                     "both" => [Gmail, HubSpot].into(),
+                    "unverified" => return Err(()),
                     _ => panic!("out of pool or exhausted"),
                 })
             })
@@ -261,10 +386,12 @@ async fn account_tiers_require_all_apps_on_one_login_and_honor_pool_exclusions()
     let email = seat('e', "email");
     let crm = seat('f', "crm");
     let both = seat('g', "both");
+    let unknown = seat('i', "unverified");
     let pool = Pool {
         tiers: vec![
             vec![email.id.clone(), crm.id.clone()],
             vec![both.id.clone()],
+            vec![unknown.id.clone()],
         ],
     };
     Store::write(
@@ -272,7 +399,7 @@ async fn account_tiers_require_all_apps_on_one_login_and_honor_pool_exclusions()
         NAMESPACE,
         owner().public_key(),
         &store.revision,
-        vec![seat('h', "excluded"), email, crm, both.clone()],
+        vec![seat('h', "excluded"), email, crm, both.clone(), unknown],
         pool,
     )
     .await
@@ -290,4 +417,24 @@ async fn account_tiers_require_all_apps_on_one_login_and_honor_pool_exclusions()
     .await
     .unwrap();
     assert_eq!(pins[0].account, both.id);
+    let key = Keys::parse(&f.launch_env(&f.sandbox())["BUZZ_CODER_SECRET"]).unwrap();
+    let now = Timestamp::now().as_secs();
+    crate::marks::claim(
+        &client,
+        NAMESPACE,
+        owner().public_key(),
+        &both.id,
+        crate::marks::Mark {
+            limit: "usage_limit".into(),
+            until: now + 3600,
+        },
+        None,
+        "fixture",
+        now,
+    )
+    .await
+    .unwrap();
+    let answer = ask(&f, &event, &key).await;
+    assert_eq!(answer["status"], "partial", "{answer}");
+    assert_eq!(answer["verified_groups"], json!([["Gmail"], ["HubSpot"]]));
 }

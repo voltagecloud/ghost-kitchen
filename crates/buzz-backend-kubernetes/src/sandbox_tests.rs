@@ -1789,6 +1789,7 @@ fn swarm_metadata_preserves_fingerprint_and_propagates_to_bound_secret() {
     let data = secret.string_data.unwrap();
     assert_eq!(data["BUZZ_CODER_VERIFY"], "verifier");
     assert!(!data.contains_key("BUZZ_CODER_CONNECTOR_HELP"));
+    assert!(!data.contains_key("BUZZ_CODER_CONNECTOR_ACCESS"));
     assert!(!data.contains_key("BUZZ_ACP_TEAM_INSTRUCTIONS"));
     assert!(!data.contains_key("BUZZ_CODER_SECRET"));
     assert_eq!(

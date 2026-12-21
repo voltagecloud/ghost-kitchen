@@ -69,6 +69,7 @@ pub(super) async fn dispatch(
         return err("swarm_invalid", &validation.to_string());
     }
     match request {
+        SwarmRequest::ConnectorAccess {} => err("delegation_denied", "requires a live parent"),
         SwarmRequest::Create(create) => {
             handle_create(manager, owner, requester, developer, create, coder).await
         }
