@@ -5,6 +5,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use buzz_core::dispatch::{DispatchRequest, DispatchResult};
 use buzz_session_control::{build_request, open_reply, Op, Request, Status, KIND};
 use buzz_ws_client::{NostrWsConnection, RelayMessage};
 use nostr::{Keys, PublicKey, Timestamp};
@@ -261,6 +262,35 @@ pub(crate) enum PaseoCmd {
     },
 }
 
+#[derive(serde::Deserialize)]
+struct DispatchAck {
+    accepted: bool,
+    event_id: String,
+    message: String,
+}
+
+#[derive(serde::Serialize)]
+struct DispatchDecision {
+    request: DispatchRequest,
+    caller: PublicKey,
+    result: DispatchResult,
+}
+
+impl DispatchDecision {
+    fn from_ack(event: &nostr::Event, request: DispatchRequest, raw: &str) -> Option<Self> {
+        let ack: DispatchAck = serde_json::from_str(raw).ok()?;
+        if !ack.accepted || ack.event_id != event.id.to_hex() {
+            return None;
+        }
+        let result = serde_json::from_str(&ack.message).ok()?;
+        request.accepts(&result).then_some(Self {
+            request,
+            caller: event.pubkey,
+            result,
+        })
+    }
+}
+
 pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(), CliError> {
     if client.auth_tag_owner_hex().is_some()
         && !matches!(
@@ -275,21 +305,15 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
     match command {
         PaseoCmd::OrderUp { request } => {
             let invalid = || CliError::Other("invalid dispatch decision".into());
-            let body: buzz_core::dispatch::DispatchRequest =
-                serde_json::from_str(&request).map_err(|_| invalid())?;
+            let body: DispatchRequest = serde_json::from_str(&request).map_err(|_| invalid())?;
             let event = client.sign_event(body.builder().map_err(|_| invalid())?)?;
             let raw = client
                 .post_json_once_authed("/events", &json!(event))
                 .await?;
-            let ack: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
-            if ack["accepted"] != true || ack["event_id"] != event.id.to_hex() {
-                return Err(invalid());
-            }
-            let result: Value = serde_json::from_str(ack["message"].as_str().ok_or_else(invalid)?)
-                .map_err(|_| invalid())?;
+            let decision = DispatchDecision::from_ack(&event, body, &raw).ok_or_else(invalid)?;
             println!(
                 "{}",
-                json!({"request":body,"caller":event.pubkey,"result":result})
+                serde_json::to_string(&decision).map_err(|_| invalid())?
             );
             Ok(())
         }

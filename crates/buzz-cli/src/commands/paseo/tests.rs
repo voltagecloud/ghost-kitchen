@@ -169,3 +169,50 @@ async fn pairing_uses_encrypted_owner_profile_and_only_valid_correlated_reply() 
         task.abort();
     }
 }
+
+#[test]
+fn dispatch_ack_must_match_the_signed_event_and_action() {
+    use buzz_core::dispatch::{DispatchAction, DispatchScope};
+    use nostr::EventId;
+    use uuid::Uuid;
+    let gateway = Keys::generate();
+    let request = DispatchRequest {
+        scope: DispatchScope {
+            community: Uuid::new_v4(),
+            destination: Uuid::new_v4(),
+            owner_key: Keys::generate().public_key(),
+            gateway: gateway.public_key(),
+            channel: Uuid::new_v4(),
+            owner: "operator".into(),
+            target: "demo".into(),
+            repository: "example/demo".into(),
+        },
+        root: EventId::from_byte_array([0; 32]),
+        handoff_id: EventId::from_byte_array([0; 32]),
+        nonce: Uuid::new_v4(),
+        delivery_id: None,
+        action: DispatchAction::Channel,
+    };
+    let event = request.builder().unwrap().sign_with_keys(&gateway).unwrap();
+    let decide = |accepted: bool, id: EventId, result: Value| {
+        let ack = json!({"accepted":accepted,"event_id":id,"message":result.to_string()});
+        DispatchDecision::from_ack(&event, request.clone(), &ack.to_string())
+    };
+    let allowed = json!({"allowed":true});
+    assert!(decide(false, event.id, allowed.clone()).is_none());
+    assert!(decide(true, request.root, allowed.clone()).is_none());
+    assert!(decide(true, event.id, json!(null)).is_none());
+    assert!(decide(
+        true,
+        event.id,
+        json!({"delivery_id":Uuid::new_v4(),"expires":123})
+    )
+    .is_none());
+    let decision = decide(true, event.id, allowed.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(decision).unwrap(),
+        json!({
+            "request":request,"caller":gateway.public_key(),"result":allowed
+        })
+    );
+}

@@ -3448,7 +3448,7 @@ async fn ingest_event_inner_operation(
         return Ok(IngestResult {
             event_id: event_id_hex,
             accepted: true,
-            message: decision.to_string(),
+            message: serde_json::to_string(&decision).map_err(|_| refused())?,
         });
     }
 
