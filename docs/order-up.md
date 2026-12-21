@@ -226,12 +226,18 @@ The workflows do not publish images or deploy a cluster.
 
 ## Ghost Kitchen staging releases (integration pending)
 
-The hosted tools send a scoped request. The [controller library](../deploy/order-up/staging.py)
-implements reconciliation and draft preparation. The pinned external
-`tee8z/order-up` server must integrate it before this works live. No release
+The [controller library](../deploy/order-up/staging.py) implements offline
+reconciliation and draft preparation. The pinned `tee8z/order-up` server
+lacks the release routes. Paseo hides both operations and rejects calls
+before sending any request by default. The MCP contract test opts in with
+`ORDER_UP_STAGING_RELEASES=1`, a local API token and a bound conversation
+against a mock controller. The flag grants no release authority. No release
 credentials or controller code belong in a coding Sandbox. Missing routes
 or authority must stop the request. Never fall back to enqueue, retry, job
 Git, a shell command or a different SHA.
+
+After the [integration requirements](#controller-and-infrastructure-requirements)
+are met, use the following procedure.
 
 1. Use the existing owner approval service to create a dedicated release UUID.
    Display the repo, full SHA, image set, staging, expiry and run to the owner.
@@ -276,9 +282,10 @@ can schedule ticks. Completed submissions return their recorded result.
 ### Controller and infrastructure requirements
 
 The server pin remains 3bf83f662f4120196271828a2b497d7f6b45536d.
-Keep this draft blocked until upstream registers both methods with
-`release_route` or its equivalent. Implement `authenticate` against the
-scoped client and signed origin, `verified_approval` against the live owner
+Keep live activation blocked. Do not pass `ORDER_UP_STAGING_RELEASES`
+through the hosted provider configuration until upstream registers both
+methods with `release_route` or its equivalent and the gates below pass.
+Review activation separately. Implement `authenticate` against the scoped client and signed origin, `verified_approval` against the live owner
 registry and `services(run, expected)` against the restricted broker.
 The route tests simulate these dependencies. They do not verify real signatures.
 Run the authenticated request through status against that server before
@@ -344,13 +351,21 @@ following adapters and gates are deployed and independently tested.
 
 ### Recovery and fixture run
 
+The first authorized reconciliation reserves staging before it reads
+external state. Other runs must wait for completion or an audited release
+of the reservation, including when a workflow or PR is already pending.
+Recheck a stored, approved origin on every resume and again before delivery.
+Require exclusive manager ownership for agent-only upgrades too.
+
 A new observation supersedes older reads. Pin preparation failures are
 recorded before any claim and can be retried with a fresh base. Successful
 publication requires a matching successful run per image and digest. If a
 failed run alone produced a digest, keep it immutable and stop for gate
 reconciliation. Never republish it to clear the gate.
 
-A failed deployment freezes the active run even after later healthy reads.
+Once a draft is claimed, require the matching merged PR, checks and rollback
+digest even if the target pin appears current. A failed deployment freezes
+the active run even after later healthy reads.
 A crash during delivery leaves controller.delivering set. Before clearing
 either fence, an operator must quiesce workers, audit the report and claims,
 verify rollback or recovery and archive the failed report. Resume only with

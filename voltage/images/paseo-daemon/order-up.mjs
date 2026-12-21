@@ -30,3 +30,23 @@ export function stagingRequest(operation, args, text) {
     body: { repository: "voltagecloud/ghost-kitchen", environment: "staging", sha, images: images.sort() },
   };
 }
+
+export function stagingStatus(raw, expectedRun, expectedOwner) {
+  const invalid = () => { throw new Error("Invalid staging status. Reconcile the same release UUID."); };
+  let status;
+  try { status = JSON.parse(raw); } catch { invalid(); }
+  const { run, approver, publication, deployment, verification, step, recovery, workflows, prs } = status ?? {};
+  const summary = value => typeof value === "string" && /^[a-zA-Z0-9 _.,/-]{1,160}$/.test(value);
+  const links = (values, pattern) => Array.isArray(values) &&
+    values.every(value => typeof value === "string" && pattern.test(value));
+  if (run !== expectedRun || approver !== expectedOwner ||
+      !["pending", "partial or failed", "verified"].includes(publication) ||
+      !["pending", "failed", "healthy"].includes(deployment) ||
+      !["pending", "verified"].includes(verification) ||
+      !summary(step) || !(recovery === null || summary(recovery)) ||
+      (verification === "verified") !== (step === "complete") ||
+      (step === "complete" && (publication !== "verified" || deployment !== "healthy" || recovery !== null)) ||
+      !links(workflows, /^https:\/\/github\.com\/voltagecloud\/ghost-kitchen\/actions\/runs\/[1-9][0-9]*$/) ||
+      !links(prs, /^https:\/\/github\.com\/voltagecloud\/(cd|voltage-terraform)\/pull\/[1-9][0-9]*$/)) invalid();
+  return JSON.stringify({ run, approver, publication, deployment, verification, step, recovery, workflows, prs });
+}

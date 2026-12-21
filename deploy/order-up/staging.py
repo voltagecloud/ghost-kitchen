@@ -54,7 +54,7 @@ def digest(value):
     return isinstance(value, str) and re.fullmatch("sha256:[0-9a-f]{64}", value)
 
 
-def plan(request, evidence):
+def plan(request, evidence, drafts=None):
     """Use only complete, fresh controller observations, never MCP input as evidence."""
     sha, images = request["sha"], request["images"]
     result = dict(publication="pending", deployment="pending", verification="pending",
@@ -67,6 +67,28 @@ def plan(request, evidence):
     if (evidence.get("complete") is not True or evidence.get("sha") != sha
             or evidence.get("repository") != REPO or evidence.get("environment") != "staging"):
         return stop("inventory", "Refresh Actions, staging ECR and infrastructure evidence")
+    # A failure on either side of a cutover stops all further writes, even
+    # if publication is incomplete or the other image is still rolling out.
+    drafts = drafts or {}
+    pins = evidence["pins"]
+    failed = []
+    for image in images:
+        pin = pins[image]
+        if image in drafts:
+            result["rollback"][image] = drafts[image]["previous"]
+        if pin["failed"] is True:
+            failed.append(image)
+    if failed:
+        result["deployment"] = "failed"
+        for image in images:
+            pin = pins[image]
+            pr = pin.get("pr")
+            if (pin.get("repository") == TARGETS[image] and pr and digest(pr.get("previous"))
+                    and pr.get("digest") == evidence["ecr"][image].get("digest")):
+                result["rollback"].setdefault(image, pr["previous"])
+        return stop("rollout " + failed[0], "Freeze further changes and review rollback pins")
+    if any(pins[image]["failed"] is not False for image in images):
+        return stop("inventory", "Refresh rollout failure evidence")
     published = set()
     successful = set()
     for run in evidence["runs"]:
@@ -122,11 +144,18 @@ def plan(request, evidence):
     for image, repo in TARGETS.items():
         if image not in images:
             continue
-        pin = evidence["pins"][image]
+        if image == AGENT and pins.get(MANAGER, {}).get("exclusive_writer") is not True:
+            return stop("manager ownership", "Confirm old writers stopped and one healthy writer")
+        pin = pins[image]
         target = result["digests"][image]
         if pin["repository"] != repo or not digest(pin["current"]):
             return stop("pin source " + image, "Refresh protected staging base")
         pr = pin["pr"]
+        if image in drafts:
+            claimed = drafts[image]
+            if (claimed["digest"] != target or pr is None
+                    or pr["previous"] != claimed["previous"]):
+                return stop("PR gates " + image, "Reconcile the recorded draft and rollback pin")
         if pr is not None:
             if type(pr["number"]) is not int or pr["digest"] != target or not digest(pr["previous"]):
                 return stop("pin conflict " + image, "Inspect existing staging PR")
@@ -136,14 +165,11 @@ def plan(request, evidence):
                 return stop("PR gates " + image, "Inspect checks, reviews and deployment approval")
             if pin["current"] != target:
                 return stop("pin drift " + image, "Reconcile merged PR with protected base")
-        elif pin["current"] != target and pin["failed"] is False:
+        elif pin["current"] != target:
             result["rollback"][image] = pin["current"]
             return stop("prepare " + image, "Review digest-only draft and rollback pin",
                         dict(repository=repo, environment="staging", image=image,
                              previous=pin["current"], digest=target))
-        if pin["failed"] is not False:
-            result["deployment"] = "failed"
-            return stop("rollout " + image, "Freeze further changes and review rollback pins")
         if pin["healthy"] is not True or pin["running"] != target:
             return stop("rollout " + image, "Check health and running digest before continuing")
         if image == MANAGER and pin["exclusive_writer"] is not True:
@@ -174,7 +200,7 @@ def record(db, status):
     return status
 
 
-def reconcile(db, principal, run, request, observe, services=None):
+def reconcile(db, principal, run, request, observe, services=None, *, verify=None):
     """Reserve before reads. Only the current generation can enter delivery."""
     if db.isolation_level is None or db.in_transaction:
         raise RuntimeError("require dedicated transactional connection")
@@ -184,22 +210,30 @@ def reconcile(db, principal, run, request, observe, services=None):
     with db:
         db.execute("BEGIN IMMEDIATE")
         authorize(db, run, principal.owner, expected)
+        prior = report(db, run)
+        if prior and (prior["deployment"] == "failed" or prior["step"] == "complete"):
+            return prior, None
         active = db.execute("SELECT run FROM active").fetchone()
         if active and active[0] != run:
             raise RuntimeError("reconcile active staging release first")
-        prior = report(db, run)
         generation, busy = db.execute("SELECT generation, delivering FROM controller").fetchone()
-        if busy or (prior and (prior["deployment"] == "failed" or prior["step"] == "complete")):
+        if busy:
             return prior, None
+        # Reserve staging before observing work recovered from an earlier worker.
+        db.execute("INSERT OR IGNORE INTO active VALUES(1,?)", (run,))
+        intents = (json.loads(row[0]) for row in db.execute(
+            "SELECT intent FROM effects WHERE run=?", (run,)))
+        drafts = {item["image"]: item for item in intents if "image" in item}
         generation += 1
         db.execute("UPDATE controller SET generation=?", (generation,))
 
     status = dict(run=run, approver=principal.owner, publication="pending",
+                  workflows=[], prs=[], rollback={k: v["previous"] for k, v in drafts.items()},
                   deployment="pending", verification="pending", step="inventory",
                   recovery="Refresh staging observations before retry")
     intent = None
     try:
-        status, intent = plan(request, observe())
+        status, intent = plan(request, observe(), drafts)
         status.update(run=run, approver=principal.owner)
         if intent and services is not None and "workflow" not in intent:
             source, selector, base = services.read_staging_pin(intent["image"])
@@ -217,10 +251,12 @@ def reconcile(db, principal, run, request, observe, services=None):
             status.update(step="superseded", recovery="Read latest controller status",
                           verification="pending")
             return status, None
+        if prior:
+            # Preserve history for recovery. Only this observation can satisfy a gate.
+            status["rollback"] = prior["rollback"] | status["rollback"]
+            status["prs"] = list(dict.fromkeys(prior["prs"] + status["prs"]))
         if status["step"] == "complete":
             db.execute("DELETE FROM active WHERE run=?", (run,))
-        if intent or status["deployment"] == "failed":
-            db.execute("INSERT OR IGNORE INTO active VALUES(1,?)", (run,))
         if not intent:
             return record(db, status), None
         resources = ([request["sha"] + ":" + image for image in request["images"]
@@ -243,6 +279,8 @@ def reconcile(db, principal, run, request, observe, services=None):
     # The durable delivery flag excludes new observations even across a crash.
     try:
         authorize(db, run, principal.owner, expected)
+        if verify:
+            verify()
         if "workflow" in intent:
             services.dispatch(run, intent)
         else:
@@ -276,9 +314,9 @@ def prepare_pr(intent, source, selector):
                 content="".join(lines))
 
 
-def advance(db, principal, run, request, services):
+def advance(db, principal, run, request, services, *, verify=None):
     """Single controller tick. External adapters must disable automatic write retries."""
-    return reconcile(db, principal, run, request, services.observe, services)[0]
+    return reconcile(db, principal, run, request, services.observe, services, verify=verify)[0]
 
 
 def release_route(db, method, path, body, credentials, controller):
@@ -334,8 +372,17 @@ def resume_release(db, run, controller):
     owner, expected = row
     from types import SimpleNamespace
     principal = SimpleNamespace(kind="release-controller", owner=owner)
-    approval = controller.verified_approval(run, owner)
-    if (approval.run != run or approval.owner != owner or approval.revoked is not False
-            or not approval.expires > time.time() or scope(run, approval.request) != expected):
-        raise PermissionError("inactive release")
-    return advance(db, principal, run, json.loads(expected), controller.services(run, expected))
+
+    def verify():
+        approval = controller.verified_approval(run, owner)
+        if (approval.run != run or approval.owner != owner or approval.revoked is not False
+                or not approval.expires > time.time() or scope(run, approval.request) != expected):
+            raise PermissionError("inactive release")
+        origins = db.execute("SELECT origin FROM submissions WHERE run=? AND owner=? AND scope=?",
+                             (run, owner, expected))
+        if not any(tuple(json.loads(row[0])) in approval.origins for row in origins):
+            raise PermissionError("no active submission origin")
+
+    verify()
+    return advance(db, principal, run, json.loads(expected), controller.services(run, expected),
+                   verify=verify)

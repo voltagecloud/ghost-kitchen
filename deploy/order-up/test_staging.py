@@ -142,6 +142,60 @@ class Staging(unittest.TestCase):
         self.assertEqual(status["rollback"][MANAGER], OLD)
         self.assertEqual(self.tick(fixture())[0]["deployment"], "failed")
 
+    def test_failure_precedes_other_work(self):
+        data = unpublished()
+        data["pins"][MANAGER]["failed"] = True
+        status, action = plan(REQUEST, data)
+        self.assertIsNone(action)
+        self.assertEqual(status["deployment"], "failed")
+        data = fixture()
+        data["pins"][MANAGER]["healthy"] = False
+        data["pins"][AGENT]["failed"] = True
+        status, action = self.tick(data)
+        self.assertIsNone(action)
+        self.assertEqual(status["rollback"], {MANAGER: OLD, AGENT: OLD})
+        self.assertEqual(self.tick(fixture())[0]["deployment"], "failed")
+
+    def test_agent_only_checks_manager(self):
+        data = fixture()
+        data["pins"][MANAGER]["exclusive_writer"] = False
+        for change in [{}, dict(current=OLD, pr=None)]:
+            data["pins"][AGENT].update(change)
+            status, action = plan(REQUEST | dict(images=[AGENT]), data)
+            self.assertIsNone(action)
+            self.assertEqual(status["step"], "manager ownership")
+
+    def test_reserved_until_completion_and_replay(self):
+        other = str(uuid4())
+        with self.db:
+            self.db.execute("INSERT INTO approvals VALUES(?,?,?,?,0)",
+                            (other, OWNER.owner, scope(other, REQUEST), int(time.time()) + 600))
+        data = fixture()
+        data["pins"][MANAGER]["pr"]["state"] = "open"
+        self.assertEqual(self.tick(data)[0]["step"], "PR gates " + MANAGER)
+        with self.assertRaises(RuntimeError):
+            reconcile(self.db, OWNER, other, REQUEST, unpublished)
+        result, _ = self.tick(fixture())
+        self.assertEqual(result["step"], "complete")
+        self.assertIsNotNone(reconcile(self.db, OWNER, other, REQUEST, unpublished)[1])
+        self.assertEqual(self.tick(unpublished()), (result, None))
+
+    def test_claimed_pin_requires_gated_pr(self):
+        data = fixture()
+        pin = data["pins"][MANAGER]
+        pin.update(current=OLD, pr=None)
+        self.assertIsNotNone(self.tick(data)[1])
+        pin["pr"] = fixture()["pins"][MANAGER]["pr"] | dict(state="open")
+        waiting, _ = self.tick(data)
+        pin.update(current=pin["running"], pr=None)
+        missing, action = self.tick(data)
+        self.assertIsNone(action)
+        self.assertEqual(missing["step"], "PR gates " + MANAGER)
+        self.assertEqual(missing["rollback"][MANAGER], OLD)
+        self.assertTrue(waiting["prs"])
+        self.assertEqual(missing["prs"], waiting["prs"])
+        self.assertEqual(self.tick(fixture())[0]["step"], "complete")
+
     def test_gates(self):
         data = fixture()
         manager = data["pins"][MANAGER]
@@ -244,6 +298,32 @@ class Staging(unittest.TestCase):
         approval.revoked = True
         with self.assertRaises(PermissionError):
             release_route(self.db, "POST", path, REQUEST, "fixture", controller)
+
+    def test_revoked_origin_on_resume_and_delivery(self):
+        origin = ("buzz", "agent", "thread", "event")
+        run = self.run_id
+        controller = Mock()
+        controller.authenticate.return_value = SimpleNamespace(
+            **vars(OWNER), origin=origin, direct=True, author=OWNER.owner)
+        approved = SimpleNamespace(run=run, owner=OWNER.owner, request=REQUEST, origins=[origin],
+                                   expires=int(time.time()) + 300, revoked=False)
+        controller.verified_approval.return_value = approved
+        services = controller.services.return_value
+        services.observe.return_value = unpublished() | dict(guard_installed=False)
+        release_route(self.db, "POST", "/api/v1/releases/ghost-kitchen/staging/" + run,
+                      REQUEST, "buzz", controller)
+        approved.origins.clear()
+        with self.assertRaises(PermissionError):
+            resume_release(self.db, run, controller)
+        approved.origins.append(origin)
+
+        def revoke_during_inventory():
+            approved.origins.clear()
+            return unpublished()
+
+        services.observe.side_effect = revoke_during_inventory
+        resume_release(self.db, run, controller)
+        services.dispatch.assert_not_called()
 
     def test_pins(self):
         data = fixture()

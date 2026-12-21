@@ -27,6 +27,10 @@ function waiting(id) {
 let runs = [waiting(runId)];
 let detailStatus = 200;
 let replyStatus = 200;
+const pendingRelease = { run: runId, approver: "tee8z", publication: "pending", deployment: "pending",
+  verification: "pending", step: "workflow guard", recovery: "Require reviewed expected_sha gate",
+  workflows: [], prs: [], private_log: "must not pass through" };
+let releaseStatus = pendingRelease;
 const mockServer = http.createServer((req, res) => {
   const chunks = [];
   req.on("data", (chunk) => chunks.push(chunk));
@@ -66,7 +70,8 @@ const mockServer = http.createServer((req, res) => {
       return;
     }
     if (req.url === `/api/v1/releases/ghost-kitchen/staging/${runId}`) {
-      res.end(JSON.stringify({ publication: "pending", deployment: "pending", verification: "pending" }));
+      if (releaseStatus === null) res.writeHead(204);
+      res.end(JSON.stringify(releaseStatus));
       return;
     }
     if (req.url === "/api/v1/summary") {
@@ -210,12 +215,34 @@ try {
     });
   }
 
-  await withClient({
+  const bound = {
     ORDER_UP_SERVER_API: baseUrl,
     ORDER_UP_API_TOKEN: apiToken,
     ORDER_UP_ORIGIN_CONTEXT: originContext,
     ORDER_UP_ORIGIN_PROOF: originProof,
-  }, async (client) => {
+  };
+  for (const env of [
+    { ...bound, ORDER_UP_STAGING_RELEASES: "" },
+    { ...bound, ORDER_UP_STAGING_RELEASES: "1", ORDER_UP_API_TOKEN: "" },
+    { ...bound, ORDER_UP_STAGING_RELEASES: "1", ORDER_UP_ORIGIN_PROOF: "" },
+  ]) {
+    await withClient(env, async client => {
+      const { tools } = await client.listTools();
+      for (const [name, operation, args] of [
+        ["order_up_read", "release_status", [runId]],
+        ["order_up_write", "release_staging", [runId, "b".repeat(40), "buzz-agent"]],
+      ]) {
+        const tool = tools.find(t => t.name === name);
+        assert.ok(!tool.inputSchema.properties.operation.enum.includes(operation));
+        assert.ok(!tool.description.includes(operation));
+        const result = await client.callTool({ name, arguments: { operation, arguments: args } });
+        assert.equal(result.isError, true);
+      }
+      assert.equal(requests.length, 0);
+    });
+  }
+
+  await withClient({ ...bound, ORDER_UP_STAGING_RELEASES: "1" }, async (client) => {
     const list = await client.listTools();
     assert.deepEqual(list.tools.map((t) => t.name), ["buzz_read", "buzz_write", "order_up_read", "order_up_write"]);
 
@@ -318,8 +345,22 @@ try {
     assert.equal(requests.at(-1).originProofHeader, originProof);
     assert.deepEqual(requests.at(-1).body, { repository: "voltagecloud/ghost-kitchen",
       environment: "staging", sha: head, images: ["buzz-agent", "buzz-sandbox-reaper"] });
-    assert.ok(!(await call("order_up_read", "release_status", [runId])).isError);
+    const status = await call("order_up_read", "release_status", [runId]);
+    assert.ok(!status.isError);
+    const { private_log, ...publicStatus } = pendingRelease;
+    assert.deepEqual(JSON.parse(status.content[0].text), publicStatus);
     assert.equal(requests.at(-1).method, "GET");
+    for (releaseStatus of [null, "OK", { ...pendingRelease, run: agentId },
+      { ...pendingRelease, approver: "other" }, { ...pendingRelease, step: "" },
+      { ...pendingRelease, verification: "verified" }, { ...pendingRelease, recovery: {} },
+      { ...pendingRelease, prs: ["https://example.org/pull/12"] }]) {
+      for (const error of [await call("order_up_read", "release_status", [runId]),
+        await call("order_up_write", "release_staging", release)]) {
+        assert.ok(error.isError);
+        assert.match(error.content[0].text, /Invalid staging status/);
+      }
+    }
+    releaseStatus = pendingRelease;
     const result = await call("order_up_read", "run_pr", [runId]);
     assert.deepEqual(JSON.parse(result.content[0].text), { id: runId, head });
     const mismatch = await call("order_up_read", "run_pr", ["33333333-3333-4333-8333-333333333333"]);
