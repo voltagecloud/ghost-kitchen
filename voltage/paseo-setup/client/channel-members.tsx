@@ -662,7 +662,7 @@ export function ChannelMembersView({
         <SettingsCard>
           <SettingsRow
             label={`Agents and gateways in ${name}`}
-            hint="Read-only here. Add, remove or share your own agents in Agents in channels; other owners manage theirs."
+            hint={delegated(data) ? `Read-only here. ${hostedAgentSharing} Other owners manage theirs.` : "Read-only here. Add, remove or share your own agents in Agents in channels; other owners manage theirs."}
           />
           {[...groups.yours, ...groups.others].map((entry) => (
             <SettingsRow key={entry.pubkey} label={personLabel(data, entry.pubkey)} hint={readOnlyHint(data, entry)} />

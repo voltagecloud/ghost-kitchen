@@ -81,3 +81,10 @@ For publication, supply the official helper archive so verification can compare 
 Private releases require a pinned install for each update. The plugin does not discover them automatically.
 Developers install with
 `BUZZ_SETUP_REPO=<private-repo> install.sh --tag buzz-cli-<first-12-hex> --revision <full-sha>`.
+
+## Phone-viewport check
+
+`test-channel-members-phone.mjs` drives the People in channels section at
+390x844 in headless Chromium against fixture data. It skips unless
+`PASEO_PHONE_PLAYWRIGHT` points to an installed `playwright-core` with
+`chromium-headless-shell`. Set `PASEO_PHONE_SHOTS` to keep screenshots.

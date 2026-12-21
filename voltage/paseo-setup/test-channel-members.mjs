@@ -814,7 +814,9 @@ test("hosted: a missing Manage channel members grant explains itself, stays unkn
   assert.equal(shown.select("Channel"), undefined);
   assert.match(shown.text, /does not include Manage channel members/);
   // The permission is explained before the owner is told to save a change.
-  assert.ok(shown.text.search(/lets this hosted daemon read who is in your channels/) < shown.text.search(PATH));
+  const explained = shown.text.search(/lets this hosted daemon read who is in your channels, add community members as regular members, and remove regular members/);
+  assert.ok(explained >= 0, "the permission explanation covers read, add and remove");
+  assert.ok(explained < shown.text.search(PATH), "explained before the owner is told to save");
   assert.match(shown.text, PATH);
   assert.match(shown.text, /save the change only if you want/);
   assert.match(shown.text, SHARING);
@@ -830,6 +832,13 @@ test("hosted: a missing Manage channel members grant explains itself, stays unkn
   assert.equal(h.state().unavailable, null);
   assert.ok(shown.select("Channel"));
   assert.match(shown.text, SHARING);
+  // The Agents and gateways card of a delegated roster names the personal host too.
+  h.controller.selectChannel(TEAM);
+  shown = render(h, { hosted: true });
+  const card = shown.nodes.find(({ props }) => props.label === "Agents and gateways in #team");
+  assert.ok(card, "the card renders for a channel with agents");
+  assert.match(card.props.hint, /enrolled personal host under Manage channels and agents → Agents in channels/);
+  assert.match(card.props.hint, /Manage channel members does not enable it/);
 });
 
 test("hosted: an inactive grant is not reported as a missing permission, and a transient failure keeps the generic retry", async () => {
