@@ -1408,6 +1408,9 @@ pub struct AppState {
     pub sub_registry: Arc<SubscriptionRegistry>,
     /// Live NIP-AR syncs this node serves.
     pub artifact_syncs: Arc<crate::handlers::artifact_sync::ArtifactSyncs>,
+    /// Bounded, cancellable `JoinSet` retry coordinator for failed live Redis publishes.
+    pub(crate) artifact_sync_publish_retries:
+        Arc<crate::handlers::artifact_sync::PublishRetryQueue>,
     /// Registry of active WebSocket connections.
     pub conn_manager: Arc<ConnectionManager>,
     /// Lifecycle cancellation for every long-lived socket, including huddle audio.
@@ -1769,6 +1772,19 @@ impl AppState {
         let (nip_fi_verifier, nip_fi_jwks_source) = build_nip_fi_components(&config);
         let shared_read_wait =
             db.pool().options().get_acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
+        let artifact_syncs = Arc::new(crate::handlers::artifact_sync::ArtifactSyncs::default());
+        let local_event_ids = Arc::new(
+            moka::sync::Cache::builder()
+                .max_capacity(10_000)
+                .time_to_live(std::time::Duration::from_secs(60))
+                .build(),
+        );
+        let artifact_sync_publish_retries =
+            Arc::new(crate::handlers::artifact_sync::PublishRetryQueue::new(
+                Arc::clone(&pubsub),
+                Arc::clone(&local_event_ids),
+                Arc::clone(&artifact_syncs),
+            ));
         let state = Self {
             config: Arc::new(config),
             db,
@@ -1779,7 +1795,8 @@ impl AppState {
             search: search_arc,
             search_slots: Arc::default(),
             sub_registry: Arc::new(SubscriptionRegistry::new()),
-            artifact_syncs: Arc::default(),
+            artifact_syncs,
+            artifact_sync_publish_retries,
             conn_manager: Arc::new(ConnectionManager::new()),
             community_connections: Arc::new(CommunityConnectionRegistry::new()),
             community_revalidator_cancel: CancellationToken::new(),
@@ -1793,12 +1810,7 @@ impl AppState {
             relay_keypair,
             huddle_liveness_generation: Uuid::new_v4(),
 
-            local_event_ids: Arc::new(
-                moka::sync::Cache::builder()
-                    .max_capacity(10_000)
-                    .time_to_live(std::time::Duration::from_secs(60))
-                    .build(),
-            ),
+            local_event_ids,
             membership_cache: Arc::new(
                 moka::sync::Cache::builder()
                     .max_capacity(10_000)
@@ -1952,6 +1964,7 @@ impl AppState {
     pub fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.push_cancel.cancel();
+        self.artifact_sync_publish_retries.cancel();
         self.db.cancel_push_enqueue();
     }
 

@@ -6,7 +6,7 @@ use std::{
     ffi::OsString,
     fs::{self, File},
     io::Read,
-    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -502,17 +502,15 @@ impl Producer {
             "expected an absolute .sock path in a private job directory"
         );
         // On a fresh Pod-local emptyDir (e.g. /run/buzz-job), create the private
-        // subdirectory once under umask 077 and clear any fsGroup setgid bit.
+        // subdirectory with mode 0700 (never grants group/other bits regardless of
+        // umask, avoiding any process-wide umask mutation) and clear any setgid bit.
         if !dir.try_exists()? {
             let parent = dir.parent().context("missing job parent directory")?;
             ensure!(
                 parent.canonicalize()? == parent,
                 "expected an absolute .sock path in a private job directory"
             );
-            let previous = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
-            let create_res = fs::create_dir(dir);
-            nix::sys::stat::umask(previous);
-            match create_res {
+            match fs::DirBuilder::new().mode(0o700).create(dir) {
                 Ok(()) => {
                     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
                 }
@@ -549,10 +547,9 @@ impl Producer {
             ensure!(m.file_type().is_socket(), "unexpected file at job socket");
             fs::remove_file(socket)?;
         }
-        let previous = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
-        let bind_res = UnixListener::bind(socket);
-        nix::sys::stat::umask(previous);
-        let listener = bind_res?;
+        // `dir` is verified above to be owned by our effective UID with mode 0700,
+        // so no other user can traverse into it before chmod 0600 completes.
+        let listener = UnixListener::bind(socket)?;
         fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
         Ok((
             Arc::new(Self {
