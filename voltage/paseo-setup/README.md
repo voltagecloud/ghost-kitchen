@@ -3,6 +3,32 @@
 This plugin runs on the developer's personal host. It manages the local
 identity and helps pair a client with a hosted daemon.
 
+## Install or update
+
+For Voltage, use the private installer on your personal host. It selects
+the reviewed release, checks the bundle checksum and source revision, and
+preserves your existing connection settings.
+
+1. Start Paseo 0.19.x through 0.21.x on an Apple Silicon Mac or Linux
+   (x86_64 or ARM64). Install Bash, `jq` and the GitHub CLI (`gh`).
+2. Sign in to GitHub in your browser and with `gh auth login`. Both need
+   read access to the private releases repository. If GitHub shows a 404,
+   check which account you used and ask your operator for access.
+3. Open [install.sh](https://github.com/voltagecloud/ghost-kitchen-releases/blob/main/install.sh),
+   choose **Download raw file**, then run the following from the download folder.
+
+   ```bash
+   bash install.sh
+   ```
+
+When the installer reports that Ghost Kitchen Setup is running, open it in
+Paseo. New users can [enroll their host](../onboarding.md#first-enrollment).
+For updates, download a fresh copy of the script and run it again.
+
+For other deployments, use [your operator’s bundle](../onboarding.md#other-deployments).
+
+## Prepare a deployment
+
 Operators must review the [trusted enrollment target](shared/chatgpt-target.json)
 and the corresponding CLI allowlist before distributing a build. The sample
 target is deliberately unreachable. Package the plugin with a compatible CLI
@@ -79,5 +105,6 @@ checks that the CLI was compiled for that target, that both executables match
 the platform, and that the helper version and notices are the approved ones.
 For publication, supply the official helper archive so verification can compare the executable byte for byte.
 Private releases require a pinned install for each update. The plugin does not discover them automatically.
-Developers install with
-`BUZZ_SETUP_REPO=<private-repo> install.sh --tag buzz-cli-<first-12-hex> --revision <full-sha>`.
+For other deployments, supply the matching installer with
+`BUZZ_SETUP_REPO=<private-repo>`, `--tag buzz-cli-<first-12-hex>` and
+`--revision <full-sha>`.

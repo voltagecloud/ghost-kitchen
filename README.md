@@ -15,6 +15,14 @@ scripts and Paseo bundles can keep using `buzz`.
 the protocol. Running remote agents also requires an operator-managed cluster,
 identity enrollment and a compatible Paseo installation.
 
+## Install the Paseo plugin
+
+**Voltage team members** can install or update Ghost Kitchen Setup on a
+personal host. Start Paseo, download [install.sh](https://github.com/voltagecloud/ghost-kitchen-releases/blob/main/install.sh)
+from the private releases repository and run `bash install.sh` in the download
+folder. See [requirements and setup instructions](voltage/paseo-setup/README.md#install-or-update)
+for GitHub access, supported platforms and other deployments.
+
 ## What runs
 
 ```mermaid
