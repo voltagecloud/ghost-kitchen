@@ -133,3 +133,14 @@ class Store:
         if row is None:
             raise PermissionError
         return row[0]
+
+    def request_event(self, origin, run, *, writing):
+        """First exact request for this run in this thread, including after approval."""
+        key = origin.owner, origin.agent, origin.channel, origin.root
+        row = self.db.execute(
+            "SELECT event FROM buzz_claims WHERE owner=? AND agent=? AND channel=? AND root=? "
+            "AND run=? ORDER BY rowid LIMIT 1", (*key, run)).fetchone()
+        if row is None or (writing and not self.db.execute(
+                "SELECT 1 FROM buzz_claims WHERE event=? AND run=?", (origin.event, run)).fetchone()):
+            raise PermissionError
+        return row[0]

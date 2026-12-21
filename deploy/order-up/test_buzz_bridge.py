@@ -1,3 +1,4 @@
+import importlib.util
 import hashlib
 import json
 import sqlite3
@@ -9,7 +10,7 @@ from uuid import uuid4
 from coincurve import PrivateKey
 
 import buzz_staging as buzz
-from buzz_bridge import Bridge
+from buzz_bridge import Bridge, StagingRoute
 from buzz_store import Store
 
 SHA = "a" * 40
@@ -122,7 +123,7 @@ class Conversation(Base):
         proof, method, path, body = self.ctl.calls[-1]
         self.assertEqual((method, path, body), ("POST", buzz.PATH + run, SCOPE))
         self.assertEqual(proof, dict(entry="buzz", owner=self.owner, agent=self.agent, channel=self.channel,
-                                     root=root, event=proof["event"], run=run))
+                                     root=root, event=proof["event"], request_event=root, run=run))
         self.assertTrue(buzz.handle(self.bridge, self.sign("Brokkr, staging status", root)))
         self.assertEqual(self.ctl.calls[-1][1:], ("GET", buzz.PATH + run, None))
         # Every reply goes to the origin channel and thread root, as the agent.
@@ -256,6 +257,90 @@ class DirectRequest(Base):
         for bad in ("", "x" * 5000, None):
             with self.assertRaises(ValueError):
                 self.bridge.reply_private(self.origin, bad)
+
+    def test_status_event_cannot_submit(self):
+        event = self.sign("Brokkr, staging status", self.root)
+        self.assertTrue(buzz.handle(self.bridge, event))
+        origin = buzz.verify(self.relay.get(event), event)
+        with self.assertRaises(PermissionError):
+            self.bridge.request(origin, "POST", buzz.PATH + self.run, SCOPE)
+
+
+@unittest.skipUnless(importlib.util.find_spec("staging"), "needs PR 140")
+class SharedRoute(Base):
+    def test_verified_origins_share_one_operation(self):
+        self.exercise_route(paseo_first=True)
+
+    def test_direct_approval_before_any_submission(self):
+        self.exercise_route(paseo_first=False)
+
+    def exercise_route(self, paseo_first):
+        import staging
+        import test_staging
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        db = sqlite3.connect(self.db.execute("PRAGMA database_list").fetchone()[2])
+        self.addCleanup(db.close)
+        staging.initialize(db)
+        controller = Mock()
+        controller.verified_approval.return_value = None
+        services = controller.services.return_value
+        services.observe.return_value = test_staging.unpublished()
+        credentials = {}
+
+        def issue(origin, proof, method, path, body):
+            token = object()
+            credentials[token] = (origin, method, path, body)
+            return token
+
+        def authenticate(token, method, path, body):
+            origin, *request = credentials.pop(token)
+            self.assertEqual(request, [method, path, body])
+            return SimpleNamespace(kind="release-controller", owner=self.owner,
+                                   author=self.owner, direct=True, origin=origin)
+
+        controller.authenticate.side_effect = authenticate
+        self.bridge.controller = StagingRoute(db, controller, issue)
+        root = self.sign("Brokkr, deploy Ghost Kitchen to staging.")
+        self.assertTrue(buzz.handle(self.bridge, root))
+        exact = EXACT.replace(SHA, test_staging.SHA)
+        first = self.sign(exact, root)
+        self.assertTrue(buzz.handle(self.bridge, first))
+        run = self.pending()
+        self.assertIn("Approve run " + run, self.sender.sent[-1][3])
+        path = buzz.PATH + run
+        paseo = ("paseo", self.agent, "conversation", "request")
+        direct = ("buzz", self.agent, self.channel + "/" + root, first)
+        approval = SimpleNamespace(run=run, owner=self.owner, request=test_staging.REQUEST,
+                                   origins=[paseo], expires=int(time.time()) + 300, revoked=False)
+        controller.verified_approval.return_value = approval
+        token = issue(paseo, None, "POST", path, approval.request)
+        if paseo_first:
+            staging.release_route(db, "POST", path, approval.request, token, controller)
+        # Same owner and scope alone are insufficient without the verified Buzz origin.
+        self.assertTrue(buzz.handle(self.bridge, self.sign(exact + ".", root)))
+        self.assertIn("Approve run " + run, self.sender.sent[-1][3])
+        self.assertEqual(controller.authenticate.call_count, int(paseo_first))
+        approval.origins.append(direct)
+        retry = self.sign(exact.replace("buzz-agent buzz-sandbox-reaper",
+                                        "buzz-sandbox-reaper buzz-agent"), root)
+        self.assertTrue(buzz.handle(self.bridge, retry))
+        self.assertFalse(buzz.handle(self.bridge, retry))
+        if not paseo_first:
+            self.assertIn(run, self.sender.sent[-1][3])
+            staging.release_route(db, "POST", path, approval.request, token, controller)
+        self.assertTrue(buzz.handle(self.bridge, self.sign("Brokkr, staging status", root)))
+        self.assertTrue(buzz.progress(self.bridge, run))
+        for message in self.sender.sent[-2:]:
+            self.assertEqual(message[:3], (self.agent, self.channel, root))
+            self.assertIn("Prior intent recorded", message[3])
+        self.assertEqual(set(self.db.execute("SELECT run,origin FROM submissions")),
+                         {(run, json.dumps(origin)) for origin in (direct, paseo)})
+        approval.revoked = True
+        self.assertTrue(buzz.progress(self.bridge, run))
+        self.assertEqual(self.sender.sent[-1][3], buzz.UNAVAILABLE)
+        services.dispatch.assert_called_once()
 
 
 if __name__ == "__main__":

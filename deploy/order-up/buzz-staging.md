@@ -3,7 +3,7 @@
 This is an **offline controller integration** for LDEV-160. Enable only after
 the external Order Up service implements the bindings below and the gates in
 [PR 140](https://github.com/voltagecloud/ghost-kitchen/pull/140) are available.
-Contract checked at 66370705ee67af157ab1b01c9b4033beeb587ea6. Main lacks the
+Contract checked at 7b87b35cba44efd2089eb939872e18bb2459846c. Main lacks the
 release route. No process subscribes to messages or deploys from this checkout.
 
 ## Simulated conversation
@@ -20,7 +20,7 @@ with the same mention each time. Example with a fictional SHA and run:
   before Unix time 1800000000, then repeat the exact request here.
 - Owner approves that exact run in the authenticated approval service and
   sends a fresh direct reply repeating the full command. An existing matching
-  active approval skips this step. Omit an image to request only the other one.
+  active approval covering this Buzz origin skips this step. Omit an image to request only the other one.
 - Brokkr — workflow running | publication pending | deployment pending |
   verification pending | Wait for completion and refresh digests |
   https://github.com/voltagecloud/ghost-kitchen/actions/runs/42
@@ -111,6 +111,31 @@ so the host implements only five narrow ports (signatures in the module docstrin
 Wired and tested here with fixtures: claim, binding, approval reuse, access/delivery checks, private
 reply, proof construction, replay, revoked/expired approvals, partial scope, thread isolation.
 
-Still pending, outside this repository: concrete `relay`, `directory`, `sender` adapters; the PR 140
-route behind `controller.call` accepting the Buzz origin proof; relay subscription calling `handle`;
-status callbacks calling `progress`; Paseo writing `approvals.scope` as `json.dumps(scope, sort_keys=True)`.
+## Shared staging route
+
+Pass `StagingRoute(db, controller, issue)` as the Bridge controller. It calls
+PR 140's `staging.release_route` for submissions and status. Use a dedicated
+transactional SQLite connection to the same database as Store. Initialize
+the controller schema with PR 140's `initialize`. Do not share Store's
+autocommit connection. The approval feed must return None for a pending
+decision and raise on service failure. The bridge reads verified decisions
+before the first POST. Only the route persists the approved submission.
+
+Register the pending run and exact scope from the trusted store with the
+owner approval service. Include the origin tuple
+`("buzz", agent_pubkey, channel_uuid + "/" + root_id, first_exact_event_id)`.
+The first exact event is scoped to this owner, agent, thread and run. A
+clarification or status message cannot stand in for it. A Paseo-only grant
+needs explicit authorization for this Buzz origin on the same UUID.
+
+The host's `issue(origin, proof, method, path, body)` must independently
+verify the stored signed request and current delivery (proof.event),
+binding both to the run and exact call with a scoped credential understood
+by controller.authenticate. Never accept a proof from a client. The route
+checks the live approval again. Fail closed if any binding is unavailable.
+
+Pending outside this change: PR 140 on main, the relay subscription,
+directory and atomic private sender, authenticated issuer and approval
+registry (including shared UUID allocation), controller services and
+progress callbacks. The optional tests use the actual route with fixture
+ports in both submission orders. They do not exercise a deployed service.

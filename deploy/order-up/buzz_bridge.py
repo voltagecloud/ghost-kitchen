@@ -13,6 +13,7 @@ Every method fails closed: a missing, mismatched or erroring port raises. No por
 reachable from a model, tool or job. The release principal lives only inside `controller`.
 """
 
+from dataclasses import replace
 import time
 from uuid import UUID
 
@@ -31,10 +32,18 @@ class Bridge:
         return self.store.claim(origin)
 
     def resolve(self, origin, scope):
-        return self.store.resolve(origin, scope)
+        release = self.store.resolve(origin, scope)
+        return self._current(origin, release)
+
+    def _current(self, origin, release):
+        # Before the first POST the route has not yet populated approvals.
+        if release.decision in ("pending", "approved") and isinstance(self.controller, StagingRoute):
+            event = self.store.request_event(origin, release.run, writing=False)
+            return self.controller.check_approval(origin, event, release)
+        return release
 
     def bound_release(self, origin):
-        return self.store.bound_release(origin)
+        return self._current(origin, self.store.bound_release(origin))
 
     def submission_event(self, run):
         return self.store.submission_event(run)
@@ -72,7 +81,7 @@ class Bridge:
         if method not in ("GET", "POST") or not self.store.claimed(origin):
             raise PermissionError
         self.access(origin)
-        release = self.store.bound_release(origin)
+        release = self.bound_release(origin)
         if (release.decision != "approved" or release.owner != origin.owner
                 or release.expires <= self.clock() or str(UUID(release.run)) != release.run
                 or path != bs.PATH + release.run
@@ -81,7 +90,44 @@ class Bridge:
             raise PermissionError
         proof = dict(entry="buzz", owner=origin.owner, agent=origin.agent, channel=origin.channel,
                      root=origin.root, event=origin.event, run=release.run)
+        proof["request_event"] = self.store.request_event(origin, release.run, writing=method == "POST")
         status = self.controller.call(proof, method, path, body)
         if not isinstance(status, dict):
             raise PermissionError
         return status
+
+
+class StagingRoute:
+    """Local PR 140 adapter. Host authenticates the signed ingress, never a JSON principal."""
+
+    def __init__(self, db, controller, issue):
+        if db.isolation_level is None or db.in_transaction:
+            raise RuntimeError("require dedicated transactional connection")
+        self.db, self.controller, self.issue = db, controller, issue
+
+    @staticmethod
+    def identity(agent, channel, root, event):
+        return ("buzz", agent, channel + "/" + root, event)
+
+    def check_approval(self, origin, event, release):
+        approval = self.controller.verified_approval(release.run, origin.owner)
+        if approval is None and release.decision == "pending":
+            return release
+        identity = self.identity(origin.agent, origin.channel, origin.root, event)
+        if (approval.run != release.run or approval.owner != origin.owner
+                or approval.request != release.scope or approval.revoked is not False
+                or type(approval.expires) is not int or approval.expires <= time.time()):
+            raise PermissionError
+        if identity not in approval.origins:
+            return replace(release, decision="pending", expires=min(release.expires, approval.expires))
+        return replace(release, decision="approved", expires=approval.expires)
+
+    def call(self, proof, method, path, body):
+        from staging import release_route
+
+        origin = self.identity(proof["agent"], proof["channel"], proof["root"],
+                               proof["request_event"])
+        credentials = self.issue(origin, proof, method, path, body)
+        if credentials is None:
+            raise PermissionError
+        return release_route(self.db, method, path, body, credentials, self.controller)
