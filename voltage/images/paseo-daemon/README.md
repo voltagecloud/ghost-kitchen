@@ -37,6 +37,15 @@ Its command is `work-account-launch.mjs <account id> <claude|codex>`. The launch
 The launcher checks credentials on mount changes and every 15 seconds as a fallback. Removing an account or changing its token stops its running sessions. Start a new conversation to use the new token.
 An invalid file keeps the current providers, and new sessions fail until the file is valid again. The `wa-` + 26-character ids are reserved for account providers.
 
+Opening a saved personal Codex or Claude chat with a specific model uses
+temporary command discovery when the agent is unloaded. Matching chats reuse
+the last command list for up to 30 seconds per provider client. Sending a
+message still starts or resumes the agent with its own tools and identity.
+Paseo checks once a minute for idle sessions. Personal Codex and Claude
+sessions with a saved handle become eligible after five idle minutes, subject
+to the usual pending work, permission, child agent and provider checks.
+Work-account providers and remote bridges retain the upstream timeout.
+
 To switch subscriptions, start a new conversation and select another personal assistant in the provider picker.
 Native conversation histories belong to their respective harnesses. Both assistants use the same owner-scoped relay memory and Ghost Kitchen delegation tools.
 Hosted deployments retain Claude and Codex history in the persistent home; their backup policy covers both harnesses.

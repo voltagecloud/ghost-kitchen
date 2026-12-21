@@ -151,6 +151,9 @@ RUN --mount=type=bind,source=voltage/images/paseo-daemon/unwrap-buzz-prompts.mjs
 COPY --chmod=0644 voltage/images/paseo-daemon/uploaded-files.mjs voltage/images/paseo-daemon/read-uploaded-document.py /usr/local/lib/paseo-buzz/
 RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-uploaded-files.mjs,target=/tmp/patch-uploaded-files.mjs \
     node /tmp/patch-uploaded-files.mjs
+# Keep browsing a saved chat from pinning another provider process.
+RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-hosted-runtime.mjs,target=/tmp/patch-hosted-runtime.mjs \
+    node /tmp/patch-hosted-runtime.mjs
 # Agents that follow each other must not notify each other forever.
 RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-finish-cycles.mjs,target=/tmp/patch-finish-cycles.mjs \
     node /tmp/patch-finish-cycles.mjs
