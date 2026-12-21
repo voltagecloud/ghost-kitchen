@@ -456,7 +456,10 @@ async fn publish_ref_state_with_echo_suppression<PubFn, PubFut, LocalFn, LocalFu
     let echo_key = (community, event_id.to_bytes());
     local_event_ids.insert(echo_key, ());
     if let Err(err) = publish().await {
-        local_event_ids.invalidate(&echo_key);
+        // Retain the TTL-bounded echo marker even on publish errors: Redis may
+        // have broadcast the event before dropping the reply, and local fan-out
+        // runs unconditionally below, so clearing the marker could allow a
+        // delayed echo to deliver the same event locally a second time.
         tracing::warn!(
             repo = %repo_name,
             event_id = %event_id,
@@ -504,16 +507,31 @@ pub(super) fn router() -> Router<Arc<AppState>> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// Mirror `handlers::event::fan_out_pubsub_event`'s echo-suppression gate.
+    fn receive_pubsub_echo(
+        cache: &moka::sync::Cache<(buzz_core::tenant::CommunityId, [u8; 32]), ()>,
+        community: buzz_core::tenant::CommunityId,
+        event_id: &nostr::EventId,
+        deliveries: &AtomicUsize,
+    ) {
+        let key = (community, event_id.to_bytes());
+        if cache.get(&key).is_some() {
+            cache.invalidate(&key);
+            return;
+        }
+        deliveries.fetch_add(1, Ordering::AcqRel);
+    }
 
     #[tokio::test]
-    async fn ref_state_fanout_marks_echo_on_success_and_clears_on_publish_error() {
+    async fn ref_state_fanout_suppresses_delayed_echo_even_on_lost_publish_reply() {
         let cache = moka::sync::Cache::new(16);
         let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
         let ok_id = nostr::EventId::from_slice(&[1u8; 32]).unwrap();
-        let err_id = nostr::EventId::from_slice(&[2u8; 32]).unwrap();
+        let lost_reply_id = nostr::EventId::from_slice(&[2u8; 32]).unwrap();
 
-        let local_called = AtomicBool::new(false);
+        let ok_deliveries = AtomicUsize::new(0);
         let marked_before_publish = AtomicBool::new(false);
         publish_ref_state_with_echo_suppression(
             &cache,
@@ -528,7 +546,7 @@ mod unit_tests {
                 Ok(())
             },
             || async {
-                local_called.store(true, Ordering::Release);
+                ok_deliveries.fetch_add(1, Ordering::AcqRel);
             },
         )
         .await;
@@ -536,31 +554,39 @@ mod unit_tests {
             marked_before_publish.load(Ordering::Acquire),
             "echo-suppression mark must be inserted before pubsub publish"
         );
-        assert!(local_called.load(Ordering::Acquire));
-        assert!(
-            cache.get(&(community, ok_id.to_bytes())).is_some(),
-            "successful cross-pod publish must retain echo-suppression entry"
+        receive_pubsub_echo(&cache, community, &ok_id, &ok_deliveries);
+        assert_eq!(
+            ok_deliveries.load(Ordering::Acquire),
+            1,
+            "local fanout + pubsub echo must deliver exactly once on success"
         );
 
-        let local_called_on_err = AtomicBool::new(false);
+        // Model Redis accepting PUBLISH and broadcasting the echo while the
+        // publisher connection drops before returning the subscriber count.
+        let lost_reply_deliveries = AtomicUsize::new(0);
         publish_ref_state_with_echo_suppression(
             &cache,
             community,
-            &err_id,
+            &lost_reply_id,
             "demo",
-            || async { Err("redis unavailable".to_string()) },
+            || async { Err("connection reset after publish".to_string()) },
             || async {
-                local_called_on_err.store(true, Ordering::Release);
+                lost_reply_deliveries.fetch_add(1, Ordering::AcqRel);
             },
         )
         .await;
-        assert!(
-            local_called_on_err.load(Ordering::Acquire),
-            "local fanout must still run when cross-pod publish fails"
+        assert_eq!(
+            lost_reply_deliveries.load(Ordering::Acquire),
+            1,
+            "local fanout must still run when publish returns an error"
         );
-        assert!(
-            cache.get(&(community, err_id.to_bytes())).is_none(),
-            "failed cross-pod publish must invalidate echo-suppression entry"
+        // Delayed echo arrives after publish returned Err; marker must still
+        // suppress the duplicate local delivery.
+        receive_pubsub_echo(&cache, community, &lost_reply_id, &lost_reply_deliveries);
+        assert_eq!(
+            lost_reply_deliveries.load(Ordering::Acquire),
+            1,
+            "delayed echo after lost publish reply must not duplicate local delivery"
         );
     }
 }
