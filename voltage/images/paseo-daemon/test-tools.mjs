@@ -13,6 +13,7 @@ await mkdir(path.join(process.env.HOME, "code/fixture/repository"), { recursive:
 const key = "a".repeat(64), owner = "c".repeat(64);
 const roster = "/tmp/records/agents.json";
 const { buzzProviders } = await import("/usr/local/lib/paseo-buzz/providers.mjs");
+const { recordAppliedWorkers } = await import("/usr/local/lib/paseo-buzz/channels/server/workspace-roster.mjs");
 await writeFile(roster, JSON.stringify([
   { id: "biz-casey", agent: "d".repeat(64), label: "Biz-Casey", notes: "x".repeat(100_000) },
   { id: "other-casey", agent: "e".repeat(64), label: "Other-Casey" },
@@ -21,6 +22,7 @@ await writeFile(roster, JSON.stringify([
 ]));
 const providers = buzzProviders(JSON.parse(await readFile(roster, "utf8")), owner, []);
 await writeFile("/tmp/records/config.json", JSON.stringify({ agents: { providers } }));
+recordAppliedWorkers("/tmp/records", providers);
 const client = new Client({ name: "buzz-tools-test", version: "1" });
 const transport = new StdioClientTransport({ command: process.execPath, args: ["/usr/local/lib/paseo-buzz/tools.mjs"], env: {
   ...process.env, PATH: `/tmp/mcp-bin:${process.env.PATH}`, BUZZ_PRIVATE_KEY: key, BUZZ_PASEO_OWNER: owner,

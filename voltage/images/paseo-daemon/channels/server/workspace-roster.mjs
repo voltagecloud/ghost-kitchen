@@ -1,4 +1,6 @@
 import { readFile } from "node:fs/promises";
+import { renameSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -8,13 +10,34 @@ export const directoryPattern = /^(?:[a-z0-9][a-z0-9._-]{0,63}|_[a-f0-9]{16})$/;
 export const workerArgs = (owner, directory) =>
   ["paseo", "workspace", "workers", "--owner", owner, "--directory", directory];
 
+const receipt = "workspace-worker-bindings.sha256";
+
+// config.json can be ahead of the live provider registry when a reload
+// fails. Record only a digest, without any provider environment or options.
+function revision(providers) {
+  const rows = Object.keys(providers).sort().flatMap(id => {
+    const entry = providers[id];
+    if (entry?.extends !== "acp" || entry.command?.[0] !== "buzz" || entry.command?.[1] !== "acp-bridge") return [];
+    return [[id, entry.label, entry.enabled !== false, entry.command]];
+  });
+  return createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+}
+
+export function recordAppliedWorkers(home, providers) {
+  const tmp = path.join(home, receipt + "." + randomUUID());
+  writeFileSync(tmp, revision(providers), { mode: 0o600, flag: "wx" });
+  renameSync(tmp, path.join(home, receipt));
+}
+
 async function bindings() {
   const home = process.env.PASEO_HOME || path.join(process.env.HOME, ".paseo");
   const [mount, config] = await Promise.all([
     readFile(process.env.BUZZ_PASEO_AGENTS_FILE ?? "/etc/paseo-buzz/agents/agents.json", "utf8"),
     readFile(path.join(home, "config.json"), "utf8"),
   ]);
-  return { roster: JSON.parse(mount), providers: JSON.parse(config).agents.providers };
+  const providers = JSON.parse(config).agents.providers;
+  if (await readFile(path.join(home, receipt), "utf8") !== revision(providers)) throw new Error();
+  return { roster: JSON.parse(mount), providers };
 }
 
 // Match by verified identity before looking at any names. Preserve ambiguity.

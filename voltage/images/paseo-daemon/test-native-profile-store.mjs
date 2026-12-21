@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { testProfileLookup } from "./test-profile-lookup.mjs";
 import { checkOnce, createAboutRefresher } from "./agents-watch.mjs";
 import { readAbouts } from "./managed-config.mjs";
+import { workspaceWorkers } from "./channels/server/workspace-roster.mjs";
 import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -256,6 +257,30 @@ try {
   assert.equal((await watch("")).outcome, "unchanged");
   assert.equal(idleCalls, 0);
   console.log("PASS: stock store discovery, ledger schema, concurrent UI writes/reload, failed reload retry, restart and removal with 1100 retired profiles");
+
+  // Simulate a registry rejection after persisting a replacement with the same ID.
+  process.env.BUZZ_PASEO_OWNER = owner;
+  await savePersistedConfigAsync(home, { daemon: { agentProfiles: [user] } });
+  await writeFile(process.env.BUZZ_PASEO_AGENTS_FILE, JSON.stringify(roster));
+  const registry = storeForHome();
+  await registry.reload();
+  const members = JSON.stringify({ directory: "sales", channel: "11111111-2222-4333-8444-555555555555",
+    agents: [{ pubkey: roster[0].agent, name: "Before" }, { pubkey: "d".repeat(64), name: "After" }] });
+  const lookup = async () => JSON.parse(await workspaceWorkers(members, ["sales"], owner)).workers;
+  assert.equal((await lookup())[0].name, "Before");
+  const unregister = registry.onApply(() => { throw new Error("registry refused replacement"); });
+  await writeFile(process.env.BUZZ_PASEO_AGENTS_FILE, JSON.stringify([{ ...roster[0], agent: "d".repeat(64) }]));
+  await assert.rejects(registry.reload());
+  assert.equal(loadPersistedConfig(home).agents.providers.frigg.command[3], "d".repeat(64));
+  assert.equal(registry.get().providers.frigg.command[3], roster[0].agent);
+  await assert.rejects(lookup, /Could not verify/);
+  unregister();
+  await registry.reload();
+  assert.equal((await lookup())[0].name, "After");
+  await writeFile(process.env.BUZZ_PASEO_AGENTS_FILE, JSON.stringify(roster));
+  await registry.reload();
+  assert.equal((await lookup())[0].name, "Before");
+  console.log("PASS: failed registry apply leaves workspace worker bindings unverified until retry");
 } finally {
   for (const key of envKeys) {
     if (savedEnv[key] === undefined) delete process.env[key];
