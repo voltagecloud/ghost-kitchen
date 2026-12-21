@@ -7,6 +7,12 @@ const directory = process.argv[2] ?? "/opt/paseo-buzz/order-up";
 if (existsSync(join(directory, "paseo-plugin.json"))) {
   const path = join(directory, "client/run-card.tsx");
   let card = readFileSync(path, "utf8");
+  // Recent plugins handle hosted replies natively. Retain the fallback for older pins.
+  const serverPath = join(directory, "server/paseo-threads.ts");
+  const server = readFileSync(serverPath, "utf8");
+  if (card.includes("resolveRunCardReplyUi") && server.includes("ORDER_UP_HOSTED_CHAT_REPLIES")) {
+    process.exit(0);
+  }
   function replace(pattern, replacement) {
     const next = card.replace(pattern, replacement);
     if (next === card) throw new Error("Order Up run card changed. Review the hosted composer patch.");
@@ -33,8 +39,6 @@ if (existsSync(join(directory, "paseo-plugin.json"))) {
   }
   // The entrypoint disables plugin agent tools. The wake message must name
   // the hosted MCP operations, or it directs the assistant to a missing tool.
-  const serverPath = join(directory, "server/paseo-threads.ts");
-  const server = readFileSync(serverPath, "utf8");
   const hosted = server.replace(
     "Ask the developer or call order_up_reply_question when answered.",
     "Wait for a clear owner answer in chat. Check order_up_read pending_questions, then use order_up_write reply_question once for this exact question.",
