@@ -768,7 +768,12 @@ async fn handle_start(
         enforce_job_pod_options(defaults);
     }
 
-    crate::swarm::coder::enable(&state.manager, &launch.request, &mut target, false);
+    crate::swarm::coder::enable(
+        &state.manager,
+        &launch.request,
+        &mut target,
+        launch.authority,
+    );
     let response = provider::run(launch.request, &target).await;
     match response {
         ProviderResponse::Deploy(deployed) => {

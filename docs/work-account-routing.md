@@ -134,7 +134,7 @@ Ask “What plugins can you use?” or “Do you have access to HubSpot or DocuS
 
 The tool checks the supported apps on this persona's ready, unexpired Codex accounts in the automatic pool, excluding quota holds. Each group in `verified_groups` contains apps verified together. Groups omit account names and identifiers. A complete check can find no apps. A partial check confirms the listed apps only. If no account is eligible or the check fails, report that limitation. Never infer that the owner has no connections from a local tool list. The check does not open records, start a worker, change a pin or verify permission to take an action.
 
-Deploy both the manager and agent images. The same namespace opt-in applies. Only a newly launched interactive parent with a live session grant can request the report. A follow-up on that parent can check again. Old running Pods keep their original tools. The manager declines inventory for custom lists and developer profiles. Jobs, shared requesters and delegated workers cannot query it. Tell the agent to recheck if it repeats a past answer.
+Deploy both the manager and agent images. The same namespace opt-in applies. Only a newly launched interactive parent with a live session grant can request the report. A follow-up on that parent can check again. Old running Pods keep their original tools. The manager declines inventory for custom lists and developer profiles. Scheduled workflows, jobs, shared requesters and delegated workers cannot query it. A quota continuation keeps the original profile but does not inherit an interactive grant. Use a new owner thread to check again. Tell the agent to recheck if it repeats a past answer.
 
 #### Settings
 

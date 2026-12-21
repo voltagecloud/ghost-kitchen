@@ -761,7 +761,12 @@ impl Work {
                     drop(enforce_outcome.hold);
                     return error;
                 }
-                crate::swarm::coder::enable(manager, &request, &mut target, delivery.is_some());
+                crate::swarm::coder::enable(
+                    manager,
+                    &request,
+                    &mut target,
+                    crate::mobile_launch::Authority::inherited(delivery.is_some()),
+                );
                 let mut response = response_value(&provider::run(request, &target).await);
                 drop(enforce_outcome.hold);
                 if response["ok"] == true && enforce_outcome.allow_registration_save {
@@ -837,7 +842,7 @@ impl Work {
                     manager,
                     &launch.request,
                     &mut target,
-                    launch.owner_started,
+                    launch.authority,
                 );
                 let response = response_value(&provider::run(launch.request, &target).await);
                 drop(list_hold);
@@ -1662,7 +1667,7 @@ impl Manager {
                 }
             }
         } else {
-            crate::swarm::coder::enable(self, &launch.request, &mut target, launch.owner_started);
+            crate::swarm::coder::enable(self, &launch.request, &mut target, launch.authority);
         }
         let (raw_response, deployed) =
             provider::run_observed_detailed(launch.request, &target, observer).await;

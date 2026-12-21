@@ -3,7 +3,7 @@
 use super::{handler, scheduler, store};
 use crate::{
     manager::{Developer, Manager},
-    mobile_launch::relay_endpoint,
+    mobile_launch::{relay_endpoint, Authority},
 };
 use buzz_backend_kubernetes::{
     lifecycle::{self as life, annotation},
@@ -20,7 +20,7 @@ pub(crate) fn enable(
     manager: &Manager,
     request: &wire::Request,
     target: &mut Target,
-    owner_signed: bool,
+    authority: Authority,
 ) {
     let wire::Request::Deploy(deploy) = request else {
         return;
@@ -40,18 +40,21 @@ pub(crate) fn enable(
     };
     if manager.private_worker(*agent).is_some()
         || env.contains_key(crate::deny_only::ENV)
-        || !(env.contains_key("BUZZ_JOB_EVENT_SCOPE") || owner_signed)
+        || !(env.contains_key("BUZZ_JOB_EVENT_SCOPE") || authority.full())
     {
         return;
     }
-    if owner_signed
+    if authority.full()
         && manager.routing().connectors.enabled(namespace)
         && !env.contains_key("BUZZ_JOB_EVENT_SCOPE")
     {
-        env.insert(
-            "BUZZ_CODER_CONNECTOR_HELP".into(),
-            crate::connectors::HANDOFF.into(),
-        );
+        let mut help = crate::connectors::HANDOFF.to_owned();
+        if authority == Authority::Interactive {
+            env.insert("BUZZ_CODER_CONNECTOR_ACCESS".into(), "1".into());
+            help.push_str("\n\n");
+            help.push_str(crate::connectors::DISCOVERY);
+        }
+        env.insert("BUZZ_CODER_CONNECTOR_HELP".into(), help);
     }
     // The immutable launch Secret retains the original key on a repeated bind.
     env.insert(

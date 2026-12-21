@@ -51,6 +51,21 @@ async fn ask(f: &Fixture, event: &Event, key: &Keys) -> Value {
 }
 
 #[tokio::test]
+async fn scheduled_gateway_keeps_delegation_without_interactive_discovery() {
+    let mut f = fixture(Value::Null).await;
+    enable_connectors(&mut f, Ok([crate::connectors::App::Gmail].into()));
+    let event = scheduled();
+    let gateway = delegation(Some(manager_keys().public_key()));
+    let response = f.mention(&event, Some(&gateway)).await;
+    assert_eq!(response["ok"], true, "{response}");
+    assert_delegation(&f);
+    let env = f.launch_env(&f.sandbox());
+    assert!(!env.contains_key("BUZZ_CODER_CONNECTOR_ACCESS"));
+    let key = Keys::parse(&env["BUZZ_CODER_SECRET"]).unwrap();
+    assert_eq!(ask(&f, &event, &key).await["code"], "delegation_denied");
+}
+
+#[tokio::test]
 async fn connector_access_requires_a_live_parent_and_does_not_repin_or_post() {
     use crate::connectors::App::*;
     let mut f = fixture(Value::Null).await;
