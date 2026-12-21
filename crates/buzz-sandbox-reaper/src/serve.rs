@@ -118,6 +118,26 @@ fn check_list_auth(shared_tasks: bool, auth_tag: Option<&Tag>) -> Result<()> {
     Ok(())
 }
 
+fn connector_namespaces<'a>(
+    setting: &str,
+    configured: impl Iterator<Item = &'a str>,
+) -> Result<std::collections::BTreeSet<String>> {
+    let owned: std::collections::BTreeSet<_> = configured.map(str::to_owned).collect();
+    if setting.trim() == "*" {
+        return Ok(owned);
+    }
+    let selected: std::collections::BTreeSet<_> = setting
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !selected.is_subset(&owned) {
+        anyhow::bail!("unknown connector routing namespace");
+    }
+    Ok(selected)
+}
+
 pub async fn serve(args: ServeArgs) -> Result<()> {
     let text = std::fs::read_to_string(&args.config)
         .with_context(|| format!("read config {}", args.config.display()))?;
@@ -180,16 +200,12 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
         let server = broker
             .as_ref()
             .context("connector routing requires the Codex work account broker")?;
-        let connectors =
-            crate::connectors::Routing::new(&namespaces, Arc::clone(&server.work_accounts));
-        if connectors
-            .namespaces
-            .iter()
-            .any(|ns| !owned_namespaces.iter().any(|(_, name)| name == ns))
-        {
-            anyhow::bail!("unknown connector routing namespace");
-        }
-        config.routing.connectors = connectors;
+        let selected = connector_namespaces(
+            &namespaces,
+            owned_namespaces.iter().map(|(_, name)| name.as_str()),
+        )?;
+        config.routing.connectors =
+            crate::connectors::Routing::new(selected, Arc::clone(&server.work_accounts));
     }
     let mut manager = Manager::new(keys, config, client, enrollment)
         .with_sandbox_defaults(defaults)

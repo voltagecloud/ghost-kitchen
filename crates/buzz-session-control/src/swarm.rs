@@ -88,6 +88,8 @@ pub fn format_list_cursor(created_at: u64, swarm_id: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    /// Read supported app names for this live parent through Op::Delegate only.
+    ConnectorAccess {},
     /// Create a new swarm and enqueue its initial workers.
     Create(CreateRequest),
     /// Append additional workers (including duplicate personas) to an active
@@ -450,16 +452,15 @@ impl AddWorkersRequest {
 impl Request {
     /// Whether an enrolled hosted Paseo gateway may invoke this action.
     ///
-    /// All swarm operations (`Create`, `AddWorkers`, `Status`, `List`, `Cancel`)
-    /// are permitted for the owner's live delegated gateway; per-worker
-    /// registration and private-worker boundaries are enforced by the manager.
+    /// A connector lookup requires the live parent's own binding proof.
     pub fn gateway_may(&self) -> bool {
-        true
+        !matches!(self, Self::ConnectorAccess {})
     }
 
     /// Validate structural fields that do not require stored swarm state.
     pub fn validate_shape(&self) -> Result<(), ValidationError> {
         match self {
+            Self::ConnectorAccess {} => Ok(()),
             Self::Create(create) => create.validate(),
             Self::AddWorkers(add) => {
                 if !is_canonical_uuid(&add.swarm_id) {

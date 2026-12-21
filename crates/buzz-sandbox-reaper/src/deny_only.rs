@@ -415,7 +415,7 @@ pub(crate) enum StartCaller {
 impl StartCaller {
     /// The caller of a checked owner or manager launch.
     pub(crate) fn of(launch: &crate::mobile_launch::Launch) -> Self {
-        if launch.owner_started {
+        if launch.authority.full() {
             Self::Owner
         } else {
             Self::Manager

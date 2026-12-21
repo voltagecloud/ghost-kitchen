@@ -3,7 +3,7 @@
 use super::{handler, scheduler, store};
 use crate::{
     manager::{Developer, Manager},
-    mobile_launch::relay_endpoint,
+    mobile_launch::{relay_endpoint, Authority},
 };
 use buzz_backend_kubernetes::{
     lifecycle::{self as life, annotation},
@@ -20,7 +20,7 @@ pub(crate) fn enable(
     manager: &Manager,
     request: &wire::Request,
     target: &mut Target,
-    owner_signed: bool,
+    authority: Authority,
 ) {
     let wire::Request::Deploy(deploy) = request else {
         return;
@@ -40,18 +40,21 @@ pub(crate) fn enable(
     };
     if manager.private_worker(*agent).is_some()
         || env.contains_key(crate::deny_only::ENV)
-        || !(env.contains_key("BUZZ_JOB_EVENT_SCOPE") || owner_signed)
+        || !(env.contains_key("BUZZ_JOB_EVENT_SCOPE") || authority.full())
     {
         return;
     }
-    if owner_signed
+    if authority.full()
         && manager.routing().connectors.enabled(namespace)
         && !env.contains_key("BUZZ_JOB_EVENT_SCOPE")
     {
-        env.insert(
-            "BUZZ_CODER_CONNECTOR_HELP".into(),
-            crate::connectors::HANDOFF.into(),
-        );
+        let mut help = crate::connectors::HANDOFF.to_owned();
+        if authority == Authority::Interactive {
+            env.insert("BUZZ_CODER_CONNECTOR_ACCESS".into(), "1".into());
+            help.push_str("\n\n");
+            help.push_str(crate::connectors::DISCOVERY);
+        }
+        env.insert("BUZZ_CODER_CONNECTOR_HELP".into(), help);
     }
     // The immutable launch Secret retains the original key on a repeated bind.
     env.insert(
@@ -89,6 +92,13 @@ fn denied() -> Value {
     json!({"ok":false,"code":"delegation_denied","error":"a live parent and its own worker scope are required"})
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParentUse {
+    Swarm,
+    Handoff,
+    ConnectorAccess,
+}
+
 pub(crate) async fn parent_relay(
     manager: &Manager,
     dev: &Developer,
@@ -96,7 +106,7 @@ pub(crate) async fn parent_relay(
     key: PublicKey,
     channel: &str,
     root: &str,
-    ordinary: bool,
+    purpose: ParentUse,
 ) -> Result<String, Value> {
     if !is_canonical_uuid(channel) || !is_hex_id(root) {
         return Err(denied());
@@ -150,7 +160,9 @@ pub(crate) async fn parent_relay(
     }
     let data = secret.data.ok_or_else(denied)?;
     let value = |name: &str| data.get(name).and_then(|b| std::str::from_utf8(&b.0).ok());
-    if (ordinary && data.contains_key("BUZZ_JOB_EVENT_SCOPE"))
+    if (purpose != ParentUse::Swarm && data.contains_key("BUZZ_JOB_EVENT_SCOPE"))
+        || (purpose == ParentUse::ConnectorAccess
+            && value("BUZZ_CODER_CONNECTOR_ACCESS") != Some("1"))
         || data.contains_key(crate::deny_only::ENV)
         || value("BUZZ_CODER_SECRET")
             .and_then(|s| Keys::parse(s).ok())
@@ -175,21 +187,35 @@ pub(crate) async fn handle(
     if scope.request.validate_shape().is_err() {
         return denied();
     }
-    let relay = match parent_relay(
-        manager,
-        dev,
-        agent,
-        proof.pubkey,
-        &scope.channel_id,
-        &scope.thread_root,
-        false,
-    )
-    .await
-    {
+    let purpose = if matches!(scope.request, Request::ConnectorAccess {}) {
+        ParentUse::ConnectorAccess
+    } else {
+        ParentUse::Swarm
+    };
+    let verify_parent = || {
+        parent_relay(
+            manager,
+            dev,
+            agent,
+            proof.pubkey,
+            &scope.channel_id,
+            &scope.thread_root,
+            purpose,
+        )
+    };
+    let relay = match verify_parent().await {
         Ok(url) => url,
         Err(err) => return err,
     };
     let workers = match &scope.request {
+        Request::ConnectorAccess {} => {
+            let answer = crate::connectors::access::report(manager, dev, agent, &relay).await;
+            // A lookup can span a Pod restart. Never release the result to a stale parent.
+            if verify_parent().await.as_ref().ok() != Some(&relay) {
+                return denied();
+            }
+            return answer;
+        }
         Request::Create(create)
             if create.channel_id == scope.channel_id
                 && create.parent_thread_root.as_ref() == Some(&scope.thread_root)

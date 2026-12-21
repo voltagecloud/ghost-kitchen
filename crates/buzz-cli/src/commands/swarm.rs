@@ -830,7 +830,16 @@ async fn send_manager_swarm(
     let payload_value =
         serde_json::to_value(payload).map_err(|e| CliError::Other(format!("encode swarm: {e}")))?;
     let request = Envelope::new(Op::Swarm, uuid::Uuid::new_v4().to_string(), payload_value);
-    send_control(client, relay_ws, manager, request, None, Timestamp::now()).await
+    send_control(
+        client,
+        relay_ws,
+        manager,
+        request,
+        None,
+        Timestamp::now(),
+        MANAGER_CALL_BUDGET,
+    )
+    .await
 }
 
 async fn send_control(
@@ -840,11 +849,12 @@ async fn send_control(
     request: Envelope,
     auth: Option<&str>,
     now: Timestamp,
+    budget: Duration,
 ) -> Result<Value, CliError> {
     let event = build_request(client.keys(), &manager, auth, &request, now)
         .map_err(|e| CliError::Other(format!("failed to encrypt swarm request: {e}")))?;
 
-    let response = tokio::time::timeout(MANAGER_CALL_BUDGET, async {
+    let response = tokio::time::timeout(budget, async {
         let mut ws =
             NostrWsConnection::connect_authenticated(relay_ws, client.keys(), client.auth_tag())
                 .await
@@ -866,7 +876,7 @@ async fn send_control(
         let (mut sent, mut accepted, mut done) = (false, false, None);
         for _ in 0..64 {
             match ws
-                .next_event(MANAGER_CALL_BUDGET)
+                .next_event(budget)
                 .await
                 .map_err(|e| CliError::Other(format!("swarm reply timeout: {e}")))?
             {
