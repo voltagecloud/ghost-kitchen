@@ -672,7 +672,7 @@ server.setRequestHandler("tools/call", async (request, ctx) => {
     if (children.size >= 4) throw new Error("too many concurrent tool operations; retry after a current operation finishes");
     const text = await execute(invocation(request.params.name, request.params.arguments), signal);
     if (request.params.name === "buzz_read" && request.params.arguments?.operation === "workspace_workers") {
-      return { content: [{ type: "text", text: redact(await workspaceWorkers(text, request.params.arguments.arguments)) }] };
+      return { content: [{ type: "text", text: redact(await workspaceWorkers(text, request.params.arguments.arguments, owner)) }] };
     }
     if (request.params.name === "buzz_write" && ["swarm_create", "swarm_add"].includes(request.params.arguments?.operation)) {
       await recordSwarmWatch(text);

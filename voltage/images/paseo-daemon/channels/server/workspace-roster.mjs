@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 const key = /^[0-9a-f]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -7,10 +8,17 @@ export const directoryPattern = /^(?:[a-z0-9][a-z0-9._-]{0,63}|_[a-f0-9]{16})$/;
 export const workerArgs = (owner, directory) =>
   ["paseo", "workspace", "workers", "--owner", owner, "--directory", directory];
 
-const mounted = () => readFile(process.env.BUZZ_PASEO_AGENTS_FILE ?? "/etc/paseo-buzz/agents/agents.json", "utf8");
+async function bindings() {
+  const home = process.env.PASEO_HOME || path.join(process.env.HOME, ".paseo");
+  const [mount, config] = await Promise.all([
+    readFile(process.env.BUZZ_PASEO_AGENTS_FILE ?? "/etc/paseo-buzz/agents/agents.json", "utf8"),
+    readFile(path.join(home, "config.json"), "utf8"),
+  ]);
+  return { roster: JSON.parse(mount), providers: JSON.parse(config).agents.providers };
+}
 
 // Match by verified identity before looking at any names. Preserve ambiguity.
-export async function workspaceWorkers(output, [directory, query], read = mounted) {
+export async function workspaceWorkers(output, [directory, query], owner, read = bindings) {
   try {
     const { directory: selected, channel, agents } = JSON.parse(output);
     if (selected !== directory || !uuid.test(channel) || !Array.isArray(agents)) throw new Error();
@@ -18,8 +26,8 @@ export async function workspaceWorkers(output, [directory, query], read = mounte
       if (!key.test(pubkey) || typeof name !== "string") throw new Error();
       return [pubkey, name];
     }));
-    const roster = JSON.parse(await read());
-    if (!Array.isArray(roster) || roster.length > 64) throw new Error();
+    const { roster, providers } = await read();
+    if (!key.test(owner) || !Array.isArray(roster) || roster.length > 64) throw new Error();
     const ids = new Set();
     const needle = query?.trim().toLowerCase() ?? "";
     const workers = [];
@@ -29,6 +37,12 @@ export async function workspaceWorkers(output, [directory, query], read = mounte
           ids.has(id) || (bound !== undefined && !uuid.test(bound))) throw new Error();
       ids.add(id);
       if (!verified.has(agent) || (bound && bound !== channel)) continue;
+      // A failed reload can leave a renamed provider ID bound to a different
+      // key. Never return a partial list that could turn a collision into a match.
+      const applied = Object.hasOwn(providers, id) && providers[id];
+      const expected = ["buzz", "acp-bridge", "--agent", agent, ...(bound ? ["--channel", bound] : []), "--owner", owner];
+      if (applied?.extends !== "acp" || applied.enabled === false || applied.label !== label ||
+          !isDeepStrictEqual(applied.command, expected)) throw new Error();
       const name = verified.get(agent);
       if (![label, name, id].some(value => value.toLowerCase().includes(needle))) continue;
       workers.push({ name, label, provider: id, model: "buzz" });
@@ -55,7 +69,7 @@ export function registerWorkspaceRoster(server, { home, owner, cli, read }) {
     try {
       const result = await cli(workerArgs(owner, directory), 2500);
       if (result.code !== 0) throw new Error();
-      const { workers } = JSON.parse(await workspaceWorkers(result.stdout, [directory], read));
+      const { workers } = JSON.parse(await workspaceWorkers(result.stdout, [directory], owner, read));
       // Exclude relay display names, free-form notes and arbitrary label text
       // from the system prompt. The scoped tool can look up other aliases.
       const labels = workers.map(({ label, provider }) =>

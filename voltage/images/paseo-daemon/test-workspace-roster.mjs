@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { buzzProviders } from "./providers.mjs";
 import { registerWorkspaceRoster, workspaceWorkers } from "./channels/server/workspace-roster.mjs";
 
 const owner = "a".repeat(64);
@@ -11,9 +12,13 @@ const members = (directory, agents) => JSON.stringify({ directory, channel,
 const request = { provider: "codex", purpose: "interactive", cwd: "/home/test/workspaces/business",
   tools: [{ name: "existing" }], appendSystemPrompt: ["Keep team limits."] };
 
-function hook(cli, entries = workers) {
+function bindings(roster) {
+  return { roster, providers: buzzProviders(roster, owner, []) };
+}
+
+function hook(cli, entries = workers, read = async () => bindings(entries)) {
   const server = { addHook(name, callback) { assert.equal(name, "agent.open.before"); return callback; } };
-  return registerWorkspaceRoster(server, { home: "/home/test", owner, cli, read: async () => JSON.stringify(entries) });
+  return registerWorkspaceRoster(server, { home: "/home/test", owner, cli, read });
 }
 
 test("an engineering roster does not shadow verified business workers on open or resume", async () => {
@@ -66,6 +71,22 @@ test("unsafe labels stay out of the prompt and oversized profiles are never clip
   const stdout = members("business", agents);
   const result = await hook(async () => ({ code: 0, stdout }), agents)({ request });
   assert.doesNotMatch(result.appendSystemPrompt.at(-1), /command/);
-  await assert.rejects(workspaceWorkers(stdout, ["business"], async () =>
-    JSON.stringify([{ ...workers[0], label: "x".repeat(9000) }])), /more specific name/);
+  await assert.rejects(workspaceWorkers(stdout, ["business"], owner, async () =>
+    bindings([{ ...workers[0], label: "x".repeat(9000) }])), /more specific name/);
+});
+
+test("a failed reload cannot send a lookup to a reassigned provider ID", async () => {
+  const roster = [workers[4], workers[5]];
+  const stdout = members("business", roster);
+  for (const edit of [
+    { agent: workers[4].agent }, { channel }, { label: "Stale" }, { id: "stale" },
+  ]) {
+    const providers = buzzProviders([roster[0], { ...roster[1], ...edit }], owner, []);
+    const read = async () => ({ roster, providers });
+    await assert.rejects(workspaceWorkers(stdout, ["business", "Robin West"], owner, read), /Could not verify/);
+    const result = await hook(async () => ({ code: 0, stdout }), roster, read)({ request });
+    assert.match(result.appendSystemPrompt.at(-1), /unverified/);
+    assert.doesNotMatch(result.appendSystemPrompt.at(-1), /Robin/);
+  }
+  await assert.rejects(workspaceWorkers(stdout, ["business"], "b".repeat(64), async () => bindings(roster)), /Could not verify/);
 });
