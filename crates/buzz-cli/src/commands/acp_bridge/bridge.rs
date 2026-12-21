@@ -174,7 +174,7 @@ pub(crate) struct Timing {
     /// with a note, and later replies still arrive in the session.
     pub mention_wait: Duration,
     /// Single-agent mode: how long a prompt waits for worker pickup
-    /// (`turn_started` telemetry, an agent reply, or a manager failure notice)
+    /// (prompt-bound start or liveness telemetry, an agent reply, or a manager failure notice)
     /// before failing the turn so Paseo and Order Up do not hang indefinitely
     /// if a Sandbox Pod crashes before connecting.
     pub startup_wait: Duration,
@@ -1661,10 +1661,15 @@ impl<R: BridgeRelay> Bridge<R> {
                 return false;
             };
             let owns = match &signal {
-                Signal::TurnStarted { triggering, .. } => pending
-                    .event_id
-                    .as_ref()
-                    .is_some_and(|id| triggering.contains(id)),
+                Signal::Liveness { turn_id, .. } if pending.turn_id.is_some() => {
+                    pending.turn_id.as_ref() == Some(turn_id)
+                }
+                Signal::TurnStarted { triggering, .. } | Signal::Liveness { triggering, .. } => {
+                    pending
+                        .event_id
+                        .as_ref()
+                        .is_some_and(|id| triggering.contains(id))
+                }
                 Signal::CancelResult { request_id, .. } => pending
                     .cancel
                     .as_ref()
@@ -1696,8 +1701,13 @@ impl<R: BridgeRelay> Bridge<R> {
     }
 
     async fn on_signal(&mut self, signal: Signal, channel: uuid::Uuid) -> Result<(), CliError> {
+        let liveness = matches!(signal, Signal::Liveness { .. });
         match signal {
             Signal::TurnStarted {
+                turn_id,
+                triggering,
+            }
+            | Signal::Liveness {
                 turn_id,
                 triggering,
             } => {
@@ -1725,6 +1735,9 @@ impl<R: BridgeRelay> Bridge<R> {
                             ));
                         }
                     }
+                }
+                if liveness {
+                    self.touch_turn(&turn_id, channel, true);
                 }
                 for update in pickups {
                     self.send(update).await?;
@@ -1791,10 +1804,6 @@ impl<R: BridgeRelay> Bridge<R> {
                 }
                 self.finish(&id, reason.as_deref().unwrap_or("end_turn"))
                     .await
-            }
-            Signal::Liveness { turn_id } => {
-                self.touch_turn(&turn_id, channel, true);
-                Ok(())
             }
             Signal::StopReason {
                 turn_id,
@@ -2224,7 +2233,7 @@ impl<R: BridgeRelay> Bridge<R> {
                 Expiry::MentionWait => {
                     if self.scope.agent.is_some() {
                         let message = format!(
-                            "worker did not pick up the prompt within {}s (sandbox pod may have failed at startup; check the thread in Buzz).",
+                            "Worker pickup unconfirmed after {}s. The worker may still be running. Check the Buzz thread before retrying.",
                             self.timing.startup_wait.as_secs()
                         );
                         self.fail(&session_id, &message).await?;
