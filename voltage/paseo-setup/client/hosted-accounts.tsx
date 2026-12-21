@@ -109,6 +109,10 @@ function RenameAccount({ account, name, locked, save }: {
   </>;
 }
 
+/** Shown with no ready subscription. It does not claim anything about those credentials. */
+export const noSubscriptionsHint =
+  " Agents on the Developer profile can use model credentials you enroll separately. Whether those credentials are present or valid is not checked here, so this does not mean your agents are unusable.";
+
 /**
  * Ghost Kitchen Setup → Accounts: the owner's hosted accounts across all 3
  * providers (Claude, ChatGPT/Codex, Gemini) with one-click inline sign-in,
@@ -224,7 +228,7 @@ export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, l
 
   return <>{store.enabled && <SettingsSection title="Accounts"><SettingsCard>
     <SettingsRow label={ready.length ? `Ready · ${ready.map(account => account.alias).join(", ")}` : "No subscriptions ready yet"}
-      hint="Sign in once to use Claude Code, Codex, or Gemini with both your routed agents and your hosted Paseo personal assistant. Hosted Gemini requires a Voltage Google account." />
+      hint={`Sign in once to use Claude Code, Codex, or Gemini with both your routed agents and your hosted Paseo personal assistant. Hosted Gemini requires a Voltage Google account.${ready.length ? "" : noSubscriptionsHint}`} />
     <SettingsSelect<HostedProvider> label="Provider" value={provider} disabled={locked}
       options={hostedProviders.map(([value, label]) => ({ value, label }))} onValueChange={setProvider} />
     <SettingsInput key={`alias-${generation}`} label="Account name" initialValue="" disabled={locked}

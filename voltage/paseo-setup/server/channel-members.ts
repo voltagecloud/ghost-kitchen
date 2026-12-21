@@ -6,6 +6,7 @@ import {
   channelMembersSetReport,
   channelMembersSnapshot,
   type ChannelMemberResult,
+  type ChannelMembersUnavailable,
 } from "../shared/channel-members";
 import type { ChannelAgentsHost } from "./channel-agents";
 
@@ -24,6 +25,13 @@ export function channelMembersFailure(stderr: string): string {
   if (stderr.includes("exceeded the exhaustive"))
     return "Your channels have too many members to read completely, so nothing is shown as confirmed.";
   return "Could not read your channels and their members from the relay. Who is in them is unknown; retry.";
+}
+
+/** The read failures the owner can fix, from the CLI's fixed messages. Anything else is transient or unknown. */
+export function channelMembersUnavailable(stderr: string): ChannelMembersUnavailable | null {
+  if (stderr.includes("does not include Manage channel members")) return "permission_missing";
+  if (stderr.includes("no active delegation")) return "delegation_inactive";
+  return null;
 }
 
 const unexpected = "The Ghost Kitchen CLI returned an unexpected result. Check that it supports this plugin.";
@@ -53,7 +61,11 @@ export function registerChannelMembers(server: PluginServerContext, host: Channe
       // failure here never hides the roster the read returns.
       await host.run(["paseo", "channel-members", "converge", ...acting], "", 2 * 60_000).catch(() => undefined);
       const { code, stdout, stderr } = await host.run(["paseo", "channel-members", "show", ...acting]);
-      if (code !== 0) throw new Error(channelMembersFailure(stderr));
+      if (code !== 0) {
+        const unavailable = channelMembersUnavailable(stderr);
+        if (unavailable) return { unavailable };
+        throw new Error(channelMembersFailure(stderr));
+      }
       let snapshot;
       try { snapshot = channelMembersSnapshot.parse(JSON.parse(stdout)); }
       catch { throw new Error(unexpected); }
