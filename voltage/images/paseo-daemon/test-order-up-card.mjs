@@ -12,7 +12,7 @@ const React = load("react");
 const { act, create } = load("react-test-renderer");
 const dir = mkdtempSync(join(tmpdir(), "order-up-card-"));
 after(() => rmSync(dir, { force: true, recursive: true }));
-for (const file of ["paseo-plugin.json", "client/run-card.tsx", "server/paseo-threads.ts", "shared/paseo-threads.ts", "server/order-up-http.ts"]) {
+for (const file of ["paseo-plugin.json", "client/run-card.tsx", "client/run-notice-label.ts", "server/paseo-threads.ts", "shared/paseo-threads.ts", "server/order-up-http.ts"]) {
   cpSync(join(process.env.ORDER_UP_PLUGIN_DIR, file), join(dir, file));
 }
 execFileSync(process.execPath, [join(import.meta.dirname, "patch-order-up-card.mjs"), dir]);
@@ -84,6 +84,13 @@ for (const platform of ["web", "ios", "android"]) {
     assert.deepEqual(tree.root.findAllByType("TextInput").map(n => n.props.value), ["existing chat draft"]);
     await act(async () => globalThis.updateCard({ snapshot: { ...globalThis.run, latest_seq: 6, stage: "coding", pending_question: null } }));
     assert.doesNotMatch(text(), /Answer in chat/);
+    const ready = { ...globalThis.run, stage: "pr_open", pending_question: null,
+      pr_url: "https://github.com/voltagecloud/ghost-kitchen/pull/123" };
+    await act(async () => globalThis.updateCard({ snapshot: { ...ready, latest_seq: 7, pr_is_draft: true } }));
+    assert.match(text(), /The draft PR is open for review/);
+    await act(async () => globalThis.updateCard({ snapshot: { ...ready, latest_seq: 8, pr_is_draft: false } }));
+    assert.match(text(), /The PR is open for review/);
+    assert.doesNotMatch(text(), /The draft PR is open for review/);
     await act(async () => tree.unmount());
   });
 }
