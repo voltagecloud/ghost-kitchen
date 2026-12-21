@@ -424,27 +424,7 @@ async fn set_default_branch(
                 .await
                 .map_err(backend)?;
             if inserted {
-                let community = auth.tenant.community();
-                state.mark_local_event(community, &stored.event.id);
-                if let Err(err) = state
-                    .pubsub
-                    .publish_event(&auth.tenant, buzz_pubsub::EventTopic::Global, &stored.event)
-                    .await
-                {
-                    state
-                        .local_event_ids
-                        .invalidate(&(community, stored.event.id.to_bytes()));
-                    tracing::warn!(
-                        owner = %owner,
-                        repo = %repo_name,
-                        error = %err,
-                        "failed to publish default-branch kind:30618 to pubsub"
-                    );
-                }
-                crate::handlers::event::fan_out_event_to_local_subscribers(
-                    &state, community, &stored,
-                )
-                .await;
+                publish_and_fan_out_ref_state(&state, &auth.tenant, repo_name, &stored).await;
             }
         }
         Ok::<(), Response>(())
@@ -460,6 +440,61 @@ async fn set_default_branch(
     Ok(Json(response))
 }
 
+async fn publish_ref_state_with_echo_suppression<PubFn, PubFut, LocalFn, LocalFut>(
+    local_event_ids: &moka::sync::Cache<(buzz_core::tenant::CommunityId, [u8; 32]), ()>,
+    community: buzz_core::tenant::CommunityId,
+    event_id: &nostr::EventId,
+    repo_name: &str,
+    publish: PubFn,
+    fan_out_local: LocalFn,
+) where
+    PubFn: FnOnce() -> PubFut,
+    PubFut: std::future::Future<Output = std::result::Result<(), String>>,
+    LocalFn: FnOnce() -> LocalFut,
+    LocalFut: std::future::Future<Output = ()>,
+{
+    let echo_key = (community, event_id.to_bytes());
+    local_event_ids.insert(echo_key, ());
+    if let Err(err) = publish().await {
+        // Retain the TTL-bounded echo marker even on publish errors: Redis may
+        // have broadcast the event before dropping the reply, and local fan-out
+        // runs unconditionally below, so clearing the marker could allow a
+        // delayed echo to deliver the same event locally a second time.
+        tracing::warn!(
+            repo = %repo_name,
+            event_id = %event_id,
+            error = %err,
+            "failed to publish kind:30618 default-branch ref state to pubsub"
+        );
+    }
+    fan_out_local().await;
+}
+
+async fn publish_and_fan_out_ref_state(
+    state: &Arc<AppState>,
+    tenant: &buzz_core::tenant::TenantContext,
+    repo_name: &str,
+    stored: &buzz_core::StoredEvent,
+) {
+    let community = tenant.community();
+    publish_ref_state_with_echo_suppression(
+        &state.local_event_ids,
+        community,
+        &stored.event.id,
+        repo_name,
+        || async {
+            state
+                .pubsub
+                .publish_event(tenant, buzz_pubsub::EventTopic::Global, &stored.event)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        },
+        || crate::handlers::event::fan_out_event_to_local_subscribers(state, community, stored),
+    )
+    .await;
+}
+
 pub(super) fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route(
@@ -467,6 +502,93 @@ pub(super) fn router() -> Router<Arc<AppState>> {
             get(get_default_branch).post(set_default_branch),
         )
         .layer(DefaultBodyLimit::max(4096))
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// Mirror `handlers::event::fan_out_pubsub_event`'s echo-suppression gate.
+    fn receive_pubsub_echo(
+        cache: &moka::sync::Cache<(buzz_core::tenant::CommunityId, [u8; 32]), ()>,
+        community: buzz_core::tenant::CommunityId,
+        event_id: &nostr::EventId,
+        deliveries: &AtomicUsize,
+    ) {
+        let key = (community, event_id.to_bytes());
+        if cache.get(&key).is_some() {
+            cache.invalidate(&key);
+            return;
+        }
+        deliveries.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[tokio::test]
+    async fn ref_state_fanout_suppresses_delayed_echo_even_on_lost_publish_reply() {
+        let cache = moka::sync::Cache::new(16);
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let ok_id = nostr::EventId::from_slice(&[1u8; 32]).unwrap();
+        let lost_reply_id = nostr::EventId::from_slice(&[2u8; 32]).unwrap();
+
+        let ok_deliveries = AtomicUsize::new(0);
+        let marked_before_publish = AtomicBool::new(false);
+        publish_ref_state_with_echo_suppression(
+            &cache,
+            community,
+            &ok_id,
+            "demo",
+            || async {
+                marked_before_publish.store(
+                    cache.get(&(community, ok_id.to_bytes())).is_some(),
+                    Ordering::Release,
+                );
+                Ok(())
+            },
+            || async {
+                ok_deliveries.fetch_add(1, Ordering::AcqRel);
+            },
+        )
+        .await;
+        assert!(
+            marked_before_publish.load(Ordering::Acquire),
+            "echo-suppression mark must be inserted before pubsub publish"
+        );
+        receive_pubsub_echo(&cache, community, &ok_id, &ok_deliveries);
+        assert_eq!(
+            ok_deliveries.load(Ordering::Acquire),
+            1,
+            "local fanout + pubsub echo must deliver exactly once on success"
+        );
+
+        // Model Redis accepting PUBLISH and broadcasting the echo while the
+        // publisher connection drops before returning the subscriber count.
+        let lost_reply_deliveries = AtomicUsize::new(0);
+        publish_ref_state_with_echo_suppression(
+            &cache,
+            community,
+            &lost_reply_id,
+            "demo",
+            || async { Err("connection reset after publish".to_string()) },
+            || async {
+                lost_reply_deliveries.fetch_add(1, Ordering::AcqRel);
+            },
+        )
+        .await;
+        assert_eq!(
+            lost_reply_deliveries.load(Ordering::Acquire),
+            1,
+            "local fanout must still run when publish returns an error"
+        );
+        // Delayed echo arrives after publish returned Err; marker must still
+        // suppress the duplicate local delivery.
+        receive_pubsub_echo(&cache, community, &lost_reply_id, &lost_reply_deliveries);
+        assert_eq!(
+            lost_reply_deliveries.load(Ordering::Acquire),
+            1,
+            "delayed echo after lost publish reply must not duplicate local delivery"
+        );
+    }
 }
 
 #[cfg(test)]
