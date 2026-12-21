@@ -91,8 +91,26 @@ PR 140's `approvals` table, one autocommit connection per thread.
 - The store never writes `approvals`. Only the authenticated approval service does.
 - `submission_event(run)` returns the first claimed event that bound the run, for `progress`.
 
-Pending, not in this change: `access`, `accepted`, `reply_private`, the PR 140 route behind
-`request`, relay subscription, and Paseo's use of the same `approvals` scope string
-(`json.dumps(scope, sort_keys=True)`) so approvals match across both clients.
+Test: `python3 -B -m unittest test_buzz_bridge test_buzz_store test_buzz_staging` (needs `coincurve`).
 
-Test: `python3 -B -m unittest test_buzz_store test_buzz_staging` (needs `coincurve`).
+## Bridge composition: `buzz_bridge.py`
+
+`Bridge(store, relay, directory, sender, controller)` supplies the remaining methods on top of `Store`,
+so the host implements only five narrow ports (signatures in the module docstring):
+`relay.get/delivered`, `directory.access`, `sender.send`, `controller.call`.
+
+- `accepted` returns only the relay's stored event for that ID. `access` also requires a live local
+  delivery to this agent (no shared history, forwards or other audiences) and a current directory
+  record that matches owner, agent, channel, human authentication, eligibility and a private channel.
+- `reply_private` rechecks access, then sends as the agent to the origin channel and root only.
+- `request` refuses unless the event was claimed for this exact origin, access holds, the bound
+  release is approved and unexpired, the path is the bound run's, and a POST body equals the bound
+  scope. It builds the origin proof itself (entry, owner, agent, channel, root, event, run) and hands
+  it to `controller.call`; a non-dict reply or any port error fails closed.
+
+Wired and tested here with fixtures: claim, binding, approval reuse, access/delivery checks, private
+reply, proof construction, replay, revoked/expired approvals, partial scope, thread isolation.
+
+Still pending, outside this repository: concrete `relay`, `directory`, `sender` adapters; the PR 140
+route behind `controller.call` accepting the Buzz origin proof; relay subscription calling `handle`;
+status callbacks calling `progress`; Paseo writing `approvals.scope` as `json.dumps(scope, sort_keys=True)`.

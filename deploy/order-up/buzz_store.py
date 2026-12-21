@@ -68,6 +68,12 @@ class Store:
                                int(self.clock())))
         return cur.rowcount == 1
 
+    def claimed(self, origin):
+        """True when this exact signed event was claimed for this owner, agent, channel and root."""
+        return self.db.execute("SELECT 1 FROM buzz_claims WHERE event=? AND owner=? AND agent=? AND "
+                               "channel=? AND root=?", (origin.event, origin.owner, origin.agent,
+                                                        origin.channel, origin.root)).fetchone() is not None
+
     def resolve(self, origin, scope):
         """Bind this thread to the one run for owner and canonical scope, creating it if needed.
 
