@@ -84,7 +84,12 @@ Developers install with
 
 ## Phone-viewport check
 
-`test-channel-members-phone.mjs` drives the People in channels section at
-390x844 in headless Chromium against fixture data. It skips unless
-`PASEO_PHONE_PLAYWRIGHT` points to an installed `playwright-core` with
-`chromium-headless-shell`. Set `PASEO_PHONE_SHOTS` to keep screenshots.
+`test-channel-members-phone.mjs` mounts the real Accounts, Routing & personas and
+People in channels sections at 390x844 in headless Chromium, hosted and personal.
+Paseo's host UI components are plain React DOM with the browser's own text layout
+(no forced wrapping or button size); the rpc is a disposable fixture that validates
+replies with the real contracts and records every non-read call. It checks fit and
+clipping, a successful Refresh after a simulated grant, unchanged seeded routes and
+zero writes. It skips unless `PASEO_PHONE_PLAYWRIGHT` points to an installed
+`playwright-core` with `chromium-headless-shell`; the test prefix also needs
+`react-dom`. Set `PASEO_PHONE_SHOTS` to keep screenshots.

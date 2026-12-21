@@ -413,7 +413,7 @@ test("on the hosted daemon, reads and applies act for the owner and grant refusa
   server.registerChannelMembers({ handle: (rpc, handler) => handlers.set(rpc.name, handler) }, {
     sync: async () => {}, revision: () => "hosted", ready: () => true, running: () => false,
     setBusy: () => {}, setJob: (job) => jobs.push(job),
-    run: async (args, input) => { runs.push({ args, input }); return reply; },
+    run: async (args, input) => { runs.push({ args, input }); return typeof reply === "function" ? reply(args) : reply; },
     owner: OWNER,
   });
   const read = await handlers.get("setup.channel-members.read")({ targetRevision: "hosted" });
@@ -429,19 +429,40 @@ test("on the hosted daemon, reads and applies act for the owner and grant refusa
   assert.deepEqual(runs[2].args, ["paseo", "channel-members", "set", `--owner=${OWNER}`]);
   assert.equal(jobs.at(-1).phase, "error");
 
-  reply = { code: 3, stdout: "", stderr: "auth: the owner's grant does not include Manage channel members SECRET-RELAY-TEXT" };
-  // A missing permission and an inactive grant come back as closed reasons, never raw text.
-  const missing = await handlers.get("setup.channel-members.read")({ targetRevision: "hosted" });
-  assert.deepEqual(missing, { unavailable: "permission_missing" });
-  assert.ok(!JSON.stringify(missing).includes("SECRET"));
-  reply = { code: 3, stdout: "", stderr: "the gateway has no active delegation SECRET-RELAY-TEXT" };
-  assert.deepEqual(await handlers.get("setup.channel-members.read")({ targetRevision: "hosted" }), { unavailable: "delegation_inactive" });
-  // Anything else stays a thrown, fixed-text transient failure.
+  // Expired and missing grants print the same show stderr; the delegation summary decides.
+  const shown = { code: 3, stdout: "", stderr: "auth: the owner's grant does not include Manage channel members SECRET-RELAY-TEXT" };
+  const summary = (value) => ({ code: 0, stdout: JSON.stringify(value), stderr: "" });
+  const readWith = async (delegation) => {
+    const before = runs.length;
+    reply = (args) => (args[1] === "delegation" ? delegation : args[2] === "show" ? shown : { code: 0, stdout: "", stderr: "" });
+    const outcome = await handlers.get("setup.channel-members.read")({ targetRevision: "hosted" }).catch((error) => error);
+    assert.ok(runs.slice(before).some(({ args }) => args.join(" ") === `paseo delegation --owner=${OWNER}`), "the delegation summary was read");
+    assert.ok(!JSON.stringify(outcome instanceof Error ? outcome.message : outcome).includes("SECRET"));
+    return outcome;
+  };
+  assert.deepEqual(await readWith(summary({ active: false, permissions: ["channel-members"], expires_at: 1 })), { unavailable: "delegation_inactive" });
+  assert.deepEqual(await readWith(summary({ active: false, permissions: [], expires_at: null })), { unavailable: "delegation_inactive" });
+  assert.deepEqual(await readWith(summary({ active: true, permissions: ["channel-create"], expires_at: null })), { unavailable: "permission_missing" });
+  // Inconclusive evidence is the generic retry: an active grant that has the permission, a failed or malformed summary.
+  for (const inconclusive of [
+    summary({ active: true, permissions: ["channel-members"], expires_at: null }),
+    { code: 1, stdout: "", stderr: "boom SECRET-RELAY-TEXT" },
+    { code: 0, stdout: "not json", stderr: "" },
+    summary({ active: "yes" }),
+  ]) {
+    const outcome = await readWith(inconclusive);
+    assert.ok(outcome instanceof Error && /Who is in them is unknown; retry/.test(outcome.message), JSON.stringify(inconclusive));
+  }
+  // Other failures never ask for the summary.
+  const before = runs.length;
   reply = { code: 3, stdout: "", stderr: "connection reset SECRET-RELAY-TEXT" };
   await assert.rejects(handlers.get("setup.channel-members.read")({ targetRevision: "hosted" }), (error) =>
     /Who is in them is unknown; retry/.test(error.message) && !error.message.includes("SECRET"));
-  assert.equal(server.channelMembersUnavailable("connection reset"), null);
-  assert.match(server.channelMembersFailure("the gateway has no active delegation"), /grant to this hosted daemon is not active/);
+  assert.ok(!runs.slice(before).some(({ args }) => args[1] === "delegation"));
+  assert.equal(await server.channelMembersUnavailable("connection reset", async () => { throw new Error("unused"); }), null);
+  // The apply path states no cause the CLI text cannot prove.
+  assert.doesNotMatch(server.channelMembersFailure("the gateway has no active delegation"), /not active|has not granted/);
+  assert.equal(server.channelMembersFailure("no active delegation"), server.channelMembersFailure("does not include Manage channel members"));
 });
 
 test("the review names each person by name and key, and removal needs a confirmation", async () => {
