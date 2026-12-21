@@ -389,6 +389,31 @@ try {
       assert.equal(requests.length, count);
     }
 
+    const edit = { body_sha256: "e".repeat(64), old_text: "Wait for #5", new_text: "Merged in #6" };
+    for (const [tool, operation, args, text, expected] of [
+      ["order_up_read", "draft_description", [runId, head], undefined, { head }],
+      ["order_up_write", "edit_draft_description", [runId, head], JSON.stringify(edit), { head, ...edit }],
+      ["order_up_write", "link_replacement", [runId, agentId, "2"], undefined, { replacement_run_id: agentId, attempt: 2 }],
+    ]) {
+      assert.ok(!(await call(tool, operation, args, text)).isError);
+      const req = requests.at(-1);
+      assert.equal(req.url, "/api/v1/rpc");
+      assert.equal(req.method, "POST");
+      assert.equal(req.originContextHeader, originContext);
+      assert.equal(req.originProofHeader, originProof);
+      assert.deepEqual(req.body, { action: operation, run_id: runId, ...expected });
+    }
+    const callsBefore = requests.length;
+    for (const args of [[runId, runId, "1"], [runId, agentId], [runId, agentId, "0"], [runId, agentId, "1.2"]]) {
+      assert.ok((await call("order_up_write", "link_replacement", args)).isError);
+    }
+    assert.ok((await call("order_up_read", "edit_draft_description", [runId, head], JSON.stringify(edit))).isError);
+    assert.ok((await call("order_up_read", "draft_description", [runId, head], "{}")).isError);
+    for (const bad of [{...edit, owner}, {...edit, body_sha256: "bad"}, {...edit, old_text: ""}]) {
+      assert.ok((await call("order_up_write", "edit_draft_description", [runId, head], JSON.stringify(bad))).isError);
+    }
+    assert.equal(requests.length, callsBefore);
+
     const pending = async () => JSON.parse((await call("order_up_read", "pending_questions")).content[0].text);
     const reply = () => call("order_up_write", "reply_question", [runId],
       JSON.stringify({ question_id: "q-1", attempt: 1, answer: "Use strict mode" }));

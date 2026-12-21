@@ -1,13 +1,14 @@
 // Run against the plugin from the pinned archive, before the hosted patch.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
 const load = createRequire(join(process.env.PASEO_TEST_PREFIX, "package.json"));
+process.env.ORDER_UP_HOSTED_CHAT_REPLIES = "1";
 const React = load("react");
 const { act, create } = load("react-test-renderer");
 const dir = mkdtempSync(join(tmpdir(), "order-up-card-"));
@@ -48,7 +49,7 @@ for (const platform of ["web", "ios", "android"]) {
         StyleSheet = { create: x => x }, Platform = { OS: "${platform}", select: x => x["${platform}"] };`,
       "@getpaseo/plugin": "export const defineRpc = x => x, defineSubscription = x => x;",
       "@getpaseo/plugin/client/ui": 'export const Icon = "Icon", TextInput = "TextInput";',
-      "@getpaseo/plugin/client": `const fetchSnapshot = async () => ({snapshot: globalThis.run});
+      "@getpaseo/plugin/client": `const fetchSnapshot = async () => ({snapshot: globalThis.run, hostedChatReplies: true});
         export const useRpc = () => fetchSnapshot, openExternalUrl = () => {},
           useSubscription = (_, args, callback) => { globalThis.updateCard = callback; };`,
     };
@@ -91,6 +92,12 @@ for (const platform of ["web", "ios", "android"]) {
     await act(async () => globalThis.updateCard({ snapshot: { ...ready, latest_seq: 8, pr_is_draft: false } }));
     assert.match(text(), /The PR is open for review/);
     assert.doesNotMatch(text(), /The draft PR is open for review/);
+    if (readFileSync(join(dir, "shared/paseo-threads.ts"), "utf8").includes("superseded_by")) {
+      await act(async () => globalThis.updateCard({ snapshot: { ...ready, latest_seq: 9, stage: "closed",
+        summary: "Superseded by PA-7.", superseded_by: "r7" } }));
+      assert.match(text(), /Superseded by PA-7/);
+      assert.doesNotMatch(text(), /Merged PR|Needs attention/);
+    }
     await act(async () => tree.unmount());
   });
 }

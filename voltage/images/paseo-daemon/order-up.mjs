@@ -50,3 +50,29 @@ export function stagingStatus(raw, expectedRun, expectedOwner) {
       !links(prs, /^https:\/\/github\.com\/voltagecloud\/(cd|voltage-terraform)\/pull\/[1-9][0-9]*$/)) invalid();
   return JSON.stringify({ run, approver, publication, deployment, verification, step, recovery, workflows, prs });
 }
+
+// The controller resolves the repository, PR and conversation from the bound runs.
+export function draftRequest(operation, args, text, uuidPattern) {
+  const [run_id, ref, attempt] = args;
+  if (!uuidPattern.test(run_id)) throw new Error("Expected a run UUID");
+  if (operation === "link_replacement") {
+    if (args.length !== 3 || text !== undefined || !uuidPattern.test(ref) || ref === run_id ||
+        !/^[1-9][0-9]*$/.test(attempt) || !Number.isSafeInteger(Number(attempt))) {
+      throw new Error("link_replacement requires [stopped run UUID, replacement run UUID, stopped attempt]");
+    }
+    return { action: operation, run_id, replacement_run_id: ref, attempt: Number(attempt) };
+  }
+  if (args.length !== 2 || !/^[0-9a-f]{40}$/.test(ref)) throw new Error("Expected a full lowercase commit SHA");
+  const request = { action: operation, run_id, head: ref };
+  if (operation === "draft_description" && text === undefined) return request;
+  if (operation !== "edit_draft_description" || !text) throw new Error("Unexpected draft action or text");
+  let edit;
+  try { edit = JSON.parse(text); } catch { throw new Error("Expected a JSON description edit"); }
+  if (!edit || typeof edit !== "object" || Object.keys(edit).length !== 3 ||
+      typeof edit.body_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(edit.body_sha256) ||
+      typeof edit.old_text !== "string" || !edit.old_text.trim() ||
+      typeof edit.new_text !== "string" || edit.old_text === edit.new_text) {
+    throw new Error("Expected body_sha256, unique old_text and different new_text");
+  }
+  return { ...request, body_sha256: edit.body_sha256, old_text: edit.old_text, new_text: edit.new_text };
+}
