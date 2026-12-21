@@ -1,6 +1,6 @@
 //! Read-only discovery for a verified live parent. Do not create or follow a
 //! thread pin. The question is what a new task for this persona could use.
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::BTreeSet;
 
 use buzz_session_control::work_accounts::Pool;
 use nostr::{PublicKey, Timestamp};
@@ -133,7 +133,7 @@ pub(crate) async fn report(
     agent: PublicKey,
     relay: &str,
 ) -> Value {
-    tokio::time::timeout(Duration::from_secs(15), lookup(manager, dev, agent, relay))
+    tokio::time::timeout(super::LOOKUP_TIMEOUT, lookup(manager, dev, agent, relay))
         .await.ok().flatten().unwrap_or_else(|| json!({
             "ok": false, "code": "connector_access_unverified",
             "error": "Could not verify routed app access. Check automatic routing and sign-in in Work accounts."

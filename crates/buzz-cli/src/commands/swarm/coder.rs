@@ -134,6 +134,13 @@ impl CoderSwarm {
                 publish(&self.client, &worker.trigger, &worker.roster_name).await?;
             }
         }
+        // Allow the manager's bounded app inventory to finish on a cold
+        // start. Keep the existing timeout for all other swarm operations.
+        let budget = if matches!(body.request, SwarmRequest::ConnectorAccess {}) {
+            Duration::from_secs(70)
+        } else {
+            MANAGER_CALL_BUDGET
+        };
         send_control(
             &self.client,
             &ws_relay_url(self.client.relay_url())?,
@@ -141,6 +148,7 @@ impl CoderSwarm {
             envelope,
             Some(&self.auth),
             now,
+            budget,
         )
         .await
     }

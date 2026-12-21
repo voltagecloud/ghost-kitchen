@@ -14,6 +14,9 @@ use crate::{
 pub(crate) mod access;
 mod codex;
 
+/// Includes queueing for the single probe slot and all eligible accounts.
+pub(crate) const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(55);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum App {
