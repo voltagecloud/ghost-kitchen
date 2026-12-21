@@ -266,6 +266,8 @@ async fn enabled_grant_lists_the_agent_before_a_deny_only_start() {
     assert_eq!(stored["models"]["anthropic_api_key"], "MODEL");
     // Its own checkpoint prefix, not the developer's.
     assert_eq!(f.launch_env()["BUZZ_CHECKPOINT_PREFIX"], "dev/deny-only/");
+    // A deny-only session never signs delegation.
+    assert!(!f.launch_env().contains_key("BUZZ_CODER_SECRET"));
 }
 
 async fn register(f: &Fixture) {
@@ -318,6 +320,14 @@ async fn owner_mention_and_start_run_full_when_shared() {
     assert_eq!(f.launch_env()["BUZZ_CHECKPOINT_PREFIX"], "dev/");
     assert!(!f.launch_env().contains_key(deny::ENV));
     assert_eq!(f.relay.list(), None, "a full start writes no list");
+    // A verified full-credential owner start signs delegation whether or not
+    // the session is routed to a work account.
+    let env = f.launch_env();
+    assert!(Keys::parse(&env["BUZZ_CODER_SECRET"]).is_ok());
+    assert_eq!(
+        env["BUZZ_CODER_MANAGER"],
+        f.manager.keys().public_key().to_hex()
+    );
 
     let f = fixture(true);
     register(&f).await;
@@ -518,6 +528,12 @@ async fn manager_launches_follow_the_grant_and_continuations_keep_their_profile(
         assert_eq!(
             f.service_accounts() == vec![Some(DENY_SA.to_owned())],
             deny_only,
+            "owner_started={owner_started}"
+        );
+        // Only the verified full owner start signs; a manager start does not.
+        assert_eq!(
+            f.launch_env().contains_key("BUZZ_CODER_SECRET"),
+            owner_started,
             "owner_started={owner_started}"
         );
     }

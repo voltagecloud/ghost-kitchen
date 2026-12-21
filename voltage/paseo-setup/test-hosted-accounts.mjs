@@ -591,6 +591,24 @@ const row = (patch) => ({ agent: AGENT, name: "Scout", revision: "9", setting: "
 const preview = (workers, patch = {}) => ({ default: "auto", default_revision: "", workers, workers_truncated: false, ...patch });
 const claudeStore = () => store([account("b", { provider: "claude", status: "ready" }), account("c", { provider: "claude", status: "ready" })]);
 
+test("hosted routing distinguishes missing subscriptions, shared agents and explicit overrides", async () => {
+  for (const [reason, explanation] of [
+    ["no_connected_account", /Eligible for automatic routing.*recommend connecting.*remote hosted instance.*Work accounts.*Add account.*sign-in/],
+    ["shared", /Ineligible for automatic routing.*delegate between your own shared agents/],
+    ["worker_off", /You set this agent to its developer profile/],
+  ]) {
+    const fixture = rpc();
+    const view = await mount(AutomaticRouting, { targetRevision: "t", disabled: false });
+    await fixture.answer("list", store([]));
+    await fixture.answer("routing", preview([row({ uses: "developer", accounts: [], provider: undefined,
+      setting: reason === "worker_off" ? "off" : "default", reason })]));
+    assert.match(view.text(), /Scout: developer profile/);
+    assert.match(view.text(), explanation);
+    if (reason !== "no_connected_account") assert.doesNotMatch(view.text(), /Add account|Recommended:/);
+    await view.unmount();
+  }
+});
+
 test("automatic routing shows the default, what each agent uses, and why", async () => {
   const fixture = rpc();
   const view = await mount(AutomaticRouting, { targetRevision: "t", disabled: false });
@@ -631,6 +649,10 @@ test("the owner sets the default and one agent's setting with their revisions", 
   await fixture.answer("routing", preview([row({ uses: "developer", accounts: [], provider: undefined, reason: "owner_off" })], { default: "off", default_revision: "5" }));
   assert.match(view.text(), /Default saved: Developer profile/);
   assert.match(view.text(), /Your default is the developer profile/);
+  // The developer profile is explained and a routed account is recommended
+  // without changing the saved assignment.
+  assert.match(view.text(), /Recommended: /);
+  assert.match(view.text(), /Nothing changes until you apply it|remote hosted instance/);
   // This agent opts in by itself.
   await act(() => view.field("Routing for Scout").props.onValueChange("auto"));
   assert.match(view.action("Apply to Scout").props.label, /Apply use all ready accounts to Scout/);
