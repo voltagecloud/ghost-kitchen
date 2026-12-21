@@ -574,30 +574,80 @@ async fn cmd_list_product_feedback(limit: u16) -> Result<i32> {
     Ok(0)
 }
 
+async fn visit_pages<T, C, F, Fut, CursorFn, VisitFn>(
+    page_size: i64,
+    mut fetch_page: F,
+    mut cursor_of: CursorFn,
+    mut visit_page: VisitFn,
+) -> Result<usize>
+where
+    C: Clone,
+    F: FnMut(i64, Option<C>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<T>>>,
+    CursorFn: FnMut(&T) -> C,
+    VisitFn: FnMut(&[T]),
+{
+    let page_size = page_size.max(1);
+    let mut total = 0usize;
+    let mut cursor: Option<C> = None;
+    loop {
+        let page = fetch_page(page_size, cursor.clone()).await?;
+        let fetched = page.len();
+        if let Some(last) = page.last() {
+            cursor = Some(cursor_of(last));
+        }
+        if fetched > 0 {
+            visit_page(&page);
+            total += fetched;
+        }
+        if (fetched as i64) < page_size {
+            break;
+        }
+    }
+    Ok(total)
+}
+
 async fn cmd_list_members() -> Result<i32> {
     let db = connect_db().await?;
     let tenant = resolve_admin_tenant(&db).await?;
-    let members = db.list_relay_members(tenant.community()).await?;
+    let community = tenant.community();
+    let mut printed_header = false;
+    let total = visit_pages(
+        buzz_db::relay_members::MAX_LIST_RELAY_MEMBERS,
+        |limit, cursor: Option<buzz_db::relay_members::RelayMemberCursor>| {
+            let db = db.clone();
+            async move {
+                Ok(db
+                    .list_relay_members_page(community, limit, cursor.as_ref())
+                    .await?)
+            }
+        },
+        buzz_db::relay_members::RelayMember::cursor,
+        |page| {
+            if !printed_header {
+                println!(
+                    "{:<66} {:<8} {:<66} created_at",
+                    "pubkey", "role", "added_by"
+                );
+                println!("{}", "-".repeat(160));
+                printed_header = true;
+            }
+            for m in page {
+                let added_by = m.added_by.as_deref().unwrap_or("-");
+                println!(
+                    "{:<66} {:<8} {:<66} {}",
+                    m.pubkey,
+                    m.role,
+                    added_by,
+                    m.created_at.format("%Y-%m-%dT%H:%M:%SZ")
+                );
+            }
+        },
+    )
+    .await?;
 
-    if members.is_empty() {
+    if total == 0 {
         println!("(no relay members)");
-        return Ok(0);
-    }
-
-    println!(
-        "{:<66} {:<8} {:<66} created_at",
-        "pubkey", "role", "added_by"
-    );
-    println!("{}", "-".repeat(160));
-    for m in &members {
-        let added_by = m.added_by.as_deref().unwrap_or("-");
-        println!(
-            "{:<66} {:<8} {:<66} {}",
-            m.pubkey,
-            m.role,
-            added_by,
-            m.created_at.format("%Y-%m-%dT%H:%M:%SZ")
-        );
     }
 
     Ok(0)
@@ -1085,5 +1135,45 @@ mod tests {
             assert_eq!(serde_json::to_value(outcome).unwrap(), name);
             assert_eq!(partition_audit_exit_code(outcome), code, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn visit_pages_walks_all_pages_across_tied_timestamps() {
+        let tied_ts = 1_780_000_000i64;
+        let dataset: Vec<(i64, String)> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(|suffix| (tied_ts, format!("{suffix:0>64}")))
+            .collect();
+
+        let mut seen = Vec::new();
+        let mut pages = 0usize;
+        let total = visit_pages(
+            2,
+            |limit, cursor: Option<(i64, String)>| {
+                let rows = dataset.clone();
+                async move {
+                    let filtered: Vec<(i64, String)> = rows
+                        .into_iter()
+                        .filter(|row| match &cursor {
+                            None => true,
+                            Some(cur) => row > cur,
+                        })
+                        .take(limit as usize)
+                        .collect();
+                    Ok(filtered)
+                }
+            },
+            Clone::clone,
+            |page| {
+                pages += 1;
+                seen.extend(page.iter().cloned());
+            },
+        )
+        .await
+        .expect("paginate");
+
+        assert_eq!(total, 5);
+        assert_eq!(pages, 3, "5 rows at page size 2 require 3 pages");
+        assert_eq!(seen, dataset);
     }
 }

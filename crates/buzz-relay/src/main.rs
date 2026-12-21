@@ -1195,9 +1195,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let action_sink = Arc::new(buzz_relay::workflow_sink::RelayActionSink::new(&state));
     workflow_engine.set_action_sink(action_sink);
 
-    // Start the cron loop AFTER the action sink is wired.
-    let wf_cron = Arc::clone(&workflow_engine);
-    tokio::spawn(async move { wf_cron.run().await });
+    // Start the cron loop AFTER the action sink is wired, retaining its
+    // cancellation token and join handle so shutdown drains in-flight claims
+    // cooperatively before the runtime exits.
+    let wf_cron_cancel = CancellationToken::new();
+    let wf_cron_handle = {
+        let wf_cron = Arc::clone(&workflow_engine);
+        let cancel = wf_cron_cancel.clone();
+        tokio::spawn(async move { wf_cron.run_until_shutdown(cancel.cancelled()).await })
+    };
 
     // Ephemeral channel reaper — archives channels whose TTL deadline has passed.
     // Runs every 60s, matching the workflow cron loop pattern. The SQL UPDATE
@@ -1749,14 +1755,19 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
-    serve(
+    let serve_result = serve(
         router,
         health_router,
         Arc::clone(&state),
         jwks_refresh_cancel,
         jwks_refresh_handle,
     )
-    .await?;
+    .await;
+    wf_cron_cancel.cancel();
+    if let Err(error) = wf_cron_handle.await {
+        tracing::warn!(%error, "workflow cron task failed during shutdown");
+    }
+    serve_result?;
     state.push_cancel.cancel();
     state.db.cancel_push_enqueue();
     state.db.join_push_enqueue().await;

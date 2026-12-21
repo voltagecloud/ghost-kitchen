@@ -30,6 +30,25 @@ pub struct RelayMember {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Stable keyset pagination cursor for [`list_relay_members_page`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RelayMemberCursor {
+    /// `created_at` of the last member in the previous page.
+    pub created_at: DateTime<Utc>,
+    /// `pubkey` tie-breaker of the last member in the previous page.
+    pub pubkey: String,
+}
+
+impl RelayMember {
+    /// Returns the keyset pagination cursor pointing at this member.
+    pub fn cursor(&self) -> RelayMemberCursor {
+        RelayMemberCursor {
+            created_at: self.created_at,
+            pubkey: self.pubkey.clone(),
+        }
+    }
+}
+
 /// Returns `true` if `pubkey` (64-char hex) is a member of `community`.
 pub async fn is_relay_member(pool: &PgPool, community: CommunityId, pubkey: &str) -> Result<bool> {
     let mut conn =
@@ -117,18 +136,19 @@ pub async fn get_relay_member(
     .map_err(crate::error::DbError::from)
 }
 
-/// Hard upper bound on [`list_relay_members`] and [`list_relay_members_limited`]
-/// to prevent an unbounded full-table dump from exhausting relay memory.
+/// Hard upper bound on [`list_relay_members`], [`list_relay_members_limited`],
+/// and [`list_relay_members_page`] to prevent an unbounded full-table dump from
+/// exhausting relay memory.
 pub const MAX_LIST_RELAY_MEMBERS: i64 = 10_000;
 
-/// Returns relay members of `community` ordered by `created_at` ascending,
-/// bounded by [`MAX_LIST_RELAY_MEMBERS`].
+/// Returns relay members of `community` ordered by `(created_at, pubkey)`
+/// ascending, bounded by [`MAX_LIST_RELAY_MEMBERS`].
 pub async fn list_relay_members(pool: &PgPool, community: CommunityId) -> Result<Vec<RelayMember>> {
     list_relay_members_limited(pool, community, MAX_LIST_RELAY_MEMBERS).await
 }
 
 /// Returns up to `limit` (clamped to `1..=MAX_LIST_RELAY_MEMBERS`) relay members
-/// of `community` ordered by `created_at` ascending.
+/// of `community` ordered by `(created_at, pubkey)` ascending.
 pub async fn list_relay_members_limited(
     pool: &PgPool,
     community: CommunityId,
@@ -138,6 +158,30 @@ pub async fn list_relay_members_limited(
         pool,
         community,
         limit.clamp(1, MAX_LIST_RELAY_MEMBERS),
+        None,
+        observability::WriterOperation::Authorization,
+    )
+    .await
+}
+
+/// Returns a deterministic keyset-paginated page of up to `limit` (clamped to
+/// `1..=MAX_LIST_RELAY_MEMBERS`) relay members of `community` ordered by
+/// `(created_at ASC, pubkey ASC)`.
+///
+/// Pass the [`RelayMember::cursor`] of the last returned row as `cursor` to
+/// fetch the next page. The `pubkey` tie-breaker keeps boundaries stable even
+/// when multiple members share an identical `created_at` timestamp.
+pub async fn list_relay_members_page(
+    pool: &PgPool,
+    community: CommunityId,
+    limit: i64,
+    cursor: Option<&RelayMemberCursor>,
+) -> Result<Vec<RelayMember>> {
+    list_relay_members_with_operation(
+        pool,
+        community,
+        limit.clamp(1, MAX_LIST_RELAY_MEMBERS),
+        cursor,
         observability::WriterOperation::Authorization,
     )
     .await
@@ -147,14 +191,23 @@ async fn list_relay_members_with_operation(
     pool: &PgPool,
     community: CommunityId,
     limit: i64,
+    cursor: Option<&RelayMemberCursor>,
     operation: observability::WriterOperation,
 ) -> Result<Vec<RelayMember>> {
+    let cursor_ts = cursor.map(|c| c.created_at);
+    let cursor_pk = cursor.map(|c| c.pubkey.as_str());
     let mut connection = observability::acquire_writer(pool, operation).await?;
     let rows = sqlx::query(
         "SELECT pubkey, role, added_by, created_at, updated_at \
-         FROM relay_members WHERE community_id = $1 ORDER BY created_at ASC LIMIT $2",
+         FROM relay_members \
+         WHERE community_id = $1 \
+           AND ($2::timestamptz IS NULL OR (created_at, pubkey) > ($2, $3::text)) \
+         ORDER BY created_at ASC, pubkey ASC \
+         LIMIT $4",
     )
     .bind(community.as_uuid())
+    .bind(cursor_ts)
+    .bind(cursor_pk)
     .bind(limit)
     .fetch_all(&mut *connection)
     .await?;
@@ -1288,10 +1341,23 @@ impl Db {
         get_relay_member(&self.pool, community, pubkey).await
     }
 
-    /// Returns all relay members of `community` ordered by `created_at` ascending.
+    /// Returns relay members of `community` ordered by `(created_at, pubkey)`
+    /// ascending, bounded by [`MAX_LIST_RELAY_MEMBERS`].
     #[datastore_span(name = "list_relay_members", system = "postgresql")]
     pub async fn list_relay_members(&self, community: CommunityId) -> Result<Vec<RelayMember>> {
         list_relay_members(&self.pool, community).await
+    }
+
+    /// Returns a keyset-paginated page of relay members of `community` ordered
+    /// by `(created_at ASC, pubkey ASC)`. See [`list_relay_members_page`].
+    #[datastore_span(name = "list_relay_members_page", system = "postgresql")]
+    pub async fn list_relay_members_page(
+        &self,
+        community: CommunityId,
+        limit: i64,
+        cursor: Option<&RelayMemberCursor>,
+    ) -> Result<Vec<RelayMember>> {
+        list_relay_members_page(&self.pool, community, limit, cursor).await
     }
 
     /// Adds a new relay member to `community`.
@@ -2779,5 +2845,59 @@ mod postgres_tests {
         ids.dedup();
         assert_eq!(ids.len(), lists.len(), "no list repeats an earlier id");
         assert_membership_list_matches(&pool, community, &keys, lists.last()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn list_relay_members_tie_breaker_and_pagination_across_tied_timestamps() {
+        let pool = setup_pool().await;
+        let keys = nostr::Keys::generate();
+        let community = make_test_community(&pool).await;
+        let pks = [
+            format!("{:064x}", 0x10u128),
+            format!("{:064x}", 0x20u128),
+            format!("{:064x}", 0x30u128),
+            format!("{:064x}", 0x40u128),
+        ];
+        // Insert out of lexicographical order, then tie all four `created_at`
+        // timestamps so ordering and pagination rely on the `pubkey ASC` tie-breaker.
+        for pk in [&pks[2], &pks[0], &pks[3], &pks[1]] {
+            let _ = add_relay_member(&pool, community, pk, "member", None, &keys)
+                .await
+                .expect("add member");
+        }
+        let tied = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        sqlx::query("UPDATE relay_members SET created_at = $1 WHERE community_id = $2")
+            .bind(tied)
+            .bind(community.as_uuid())
+            .execute(&pool)
+            .await
+            .expect("tie created_at");
+
+        let limited = list_relay_members_limited(&pool, community, 2)
+            .await
+            .expect("limited list");
+        let limited_pks: Vec<&str> = limited.iter().map(|m| m.pubkey.as_str()).collect();
+        assert_eq!(limited_pks, vec![pks[0].as_str(), pks[1].as_str()]);
+
+        let page1 = list_relay_members_page(&pool, community, 2, None)
+            .await
+            .expect("page 1");
+        assert_eq!(page1.len(), 2);
+        let c1 = page1.last().unwrap().cursor();
+        let page2 = list_relay_members_page(&pool, community, 2, Some(&c1))
+            .await
+            .expect("page 2");
+        assert_eq!(page2.len(), 2);
+        let c2 = page2.last().unwrap().cursor();
+        let page3 = list_relay_members_page(&pool, community, 2, Some(&c2))
+            .await
+            .expect("page 3");
+        assert!(page3.is_empty());
+
+        let combined: Vec<String> = page1.into_iter().chain(page2).map(|m| m.pubkey).collect();
+        assert_eq!(combined, pks.to_vec());
     }
 }
