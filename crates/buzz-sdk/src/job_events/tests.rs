@@ -795,3 +795,422 @@ fn invalid_batch_never_persists_a_partial_observation() {
     assert_eq!(reopened.enqueue(&f.grant, "proj-a", body()).unwrap(), 2);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn pending_transmission_binds_exact_receipt_and_preserves_recovery_and_grant_rotation() {
+    let f = fixture();
+    let path = temp_journal();
+    let mut outbox = Outbox::open(&path).unwrap();
+    let seq_a = outbox.enqueue(&f.grant, "proj-a", body()).unwrap();
+    let seq_b = outbox.enqueue(&f.grant, "proj-b", body()).unwrap();
+
+    // First transmission pass: simulate lost reply (drop tx_a without retiring)
+    // and reopen journal from disk.
+    let first = outbox
+        .due_transmissions(&f.producer, &f.grant, NOW)
+        .unwrap();
+    assert_eq!(first.transmissions.len(), 2);
+    assert!(first.unbuildable.is_empty());
+    let attempt1_a_event = first.transmissions[0].event().clone();
+    let attempt1_b_tx = first.transmissions.into_iter().nth(1).unwrap();
+    assert_eq!(attempt1_b_tx.seq(), seq_b);
+    assert_eq!(attempt1_b_tx.project(), "proj-b");
+    assert_eq!(attempt1_b_tx.owner(), f.owner.public_key());
+
+    // Build an owner ack for attempt 1 of seq_a (simulating a late/stale receipt).
+    let (_, m1_a) = open_message(&f.owner, &attempt1_a_event, NOW).unwrap();
+    let stale_ack_a = build_ack(
+        &f.owner,
+        &f.grant,
+        &attempt1_a_event,
+        &m1_a,
+        Timestamp::from(NOW),
+    )
+    .unwrap();
+
+    // A receipt for seq_a/proj-a cannot confirm seq_b/proj-b's PendingTransmission;
+    // returning `(tx, NotBound)` leaves `tx` usable for its own matching receipt.
+    let (attempt1_b_tx, err) = *attempt1_b_tx
+        .confirm(&f.producer, &stale_ack_a, NOW)
+        .unwrap_err();
+    assert_eq!(err, JobEventError::NotBound);
+
+    // Stranger-forged ack cannot confirm attempt1_b_tx either.
+    let stranger = Keys::generate();
+    let forged = ScopeGrant::sign(
+        &stranger,
+        &f.producer.public_key(),
+        ("k1", "run1", "s1", "a1"),
+        &["proj-b"],
+        EXP,
+    )
+    .unwrap();
+    let (_, m1_b) = open_message(&f.owner, attempt1_b_tx.event(), NOW).unwrap();
+    let forged_ack_b = build_ack(
+        &stranger,
+        &forged,
+        attempt1_b_tx.event(),
+        &m1_b,
+        Timestamp::from(NOW),
+    )
+    .unwrap();
+    let (attempt1_b_tx, err) = *attempt1_b_tx
+        .confirm(&f.producer, &forged_ack_b, NOW)
+        .unwrap_err();
+    assert_eq!(err, JobEventError::NotBound);
+
+    // Genuine owner ack for attempt1_b_tx confirms and retires seq_b cleanly.
+    let genuine_ack_b = build_ack(
+        &f.owner,
+        &f.grant,
+        attempt1_b_tx.event(),
+        &m1_b,
+        Timestamp::from(NOW),
+    )
+    .unwrap();
+    let confirmed_b = attempt1_b_tx
+        .confirm(&f.producer, &genuine_ack_b, NOW)
+        .unwrap();
+    assert_eq!(confirmed_b.seq(), seq_b);
+    assert_eq!(confirmed_b.project(), "proj-b");
+    assert_eq!(confirmed_b.ack().seq, seq_b);
+    assert!(outbox.retire(confirmed_b).unwrap());
+
+    // Reopen journal after lost reply on seq_a: seq_a is still durably pending.
+    let mut reopened = Outbox::open(&path).unwrap();
+    assert_eq!(reopened.pending(), 1);
+
+    // Expired grant fails the pass without losing seq_a.
+    let expired_at = EXP + 1;
+    assert!(matches!(
+        reopened.due_transmissions(&f.producer, &f.grant, expired_at),
+        Err(OutboxError::Event(JobEventError::Expired))
+    ));
+    assert_eq!(Outbox::open(&path).unwrap().pending(), 1);
+
+    // Rotate to a renewed grant from the same owner and retry seq_a.
+    let renewed = ScopeGrant::sign(
+        &f.owner,
+        &f.producer.public_key(),
+        ("k1", "run1", "s1", "a1"),
+        &["proj-a", "proj-b"],
+        expired_at + 600,
+    )
+    .unwrap();
+    let retry = reopened
+        .due_transmissions(&f.producer, &renewed, expired_at)
+        .unwrap();
+    assert_eq!(retry.transmissions.len(), 1);
+    let attempt2_a_tx = retry.transmissions.into_iter().next().unwrap();
+    assert_eq!(attempt2_a_tx.seq(), seq_a);
+    assert_ne!(attempt2_a_tx.transmission_id(), attempt1_a_event.id);
+
+    // Old ack from attempt 1 (timestamp outside skew / expired grant) is rejected.
+    let (attempt2_a_tx, err) = *attempt2_a_tx
+        .confirm(&f.producer, &stale_ack_a, expired_at)
+        .unwrap_err();
+    assert!(
+        matches!(err, JobEventError::Stale | JobEventError::Expired),
+        "unexpected error: {err:?}"
+    );
+
+    // Even a fresh, live, owner-signed ack under the renewed grant that answers
+    // attempt 1's event ID instead of attempt 2's cannot confirm attempt 2.
+    let wrong_attempt_ack = build_ack(
+        &f.owner,
+        &renewed,
+        &attempt1_a_event,
+        &m1_a,
+        Timestamp::from(expired_at),
+    )
+    .unwrap();
+    let (attempt2_a_tx, err) = *attempt2_a_tx
+        .confirm(&f.producer, &wrong_attempt_ack, expired_at)
+        .unwrap_err();
+    assert_eq!(err, JobEventError::NotBound);
+
+    // Fresh ack answering attempt 2 under the renewed grant confirms and retires seq_a.
+    let (_, m2_a) = open_message(&f.owner, attempt2_a_tx.event(), expired_at).unwrap();
+    let fresh_ack_a = build_ack(
+        &f.owner,
+        &renewed,
+        attempt2_a_tx.event(),
+        &m2_a,
+        Timestamp::from(expired_at),
+    )
+    .unwrap();
+    let expected_id = attempt2_a_tx.transmission_id();
+    let confirmed_a = attempt2_a_tx
+        .confirm(&f.producer, &fresh_ack_a, expired_at)
+        .unwrap();
+    assert_eq!(confirmed_a.transmission_id(), expected_id);
+    assert!(reopened.retire(confirmed_a).unwrap());
+    assert_eq!(Outbox::open(&path).unwrap().pending(), 0);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn confirmed_retirement_rejects_independent_journal_and_reopened_handle() {
+    let f = fixture();
+    let path_a = temp_journal();
+    let path_b = temp_journal();
+
+    // Two independent journals enqueue identical `(project, seq = 0, body)`.
+    let mut outbox_a = Outbox::open(&path_a).unwrap();
+    let mut outbox_b = Outbox::open(&path_b).unwrap();
+    assert_eq!(outbox_a.enqueue(&f.grant, "proj-a", body()).unwrap(), 0);
+    assert_eq!(outbox_b.enqueue(&f.grant, "proj-a", body()).unwrap(), 0);
+
+    let tx_a = outbox_a
+        .due_transmissions(&f.producer, &f.grant, NOW)
+        .unwrap()
+        .transmissions
+        .into_iter()
+        .next()
+        .unwrap();
+    let (_, msg_a) = open_message(&f.owner, tx_a.event(), NOW).unwrap();
+    let ack_a = build_ack(
+        &f.owner,
+        &f.grant,
+        tx_a.event(),
+        &msg_a,
+        Timestamp::from(NOW),
+    )
+    .unwrap();
+    let confirmed_for_b = tx_a.confirm(&f.producer, &ack_a, NOW).unwrap();
+
+    // Journal A's valid confirmation MUST NOT retire Journal B's unacknowledged entry.
+    assert!(matches!(
+        outbox_b.retire(confirmed_for_b),
+        Err(OutboxError::Event(JobEventError::NotBound))
+    ));
+    assert_eq!(
+        Outbox::open(&path_b).unwrap().pending(),
+        1,
+        "journal B must keep its unacknowledged message"
+    );
+
+    // Receipts are bound to the issuing Outbox handle: reopening a new handle on
+    // `path_a` rejects the prior handle's receipt and recovers by replaying via
+    // `due_transmissions` on the reopened handle.
+    let tx_a2 = outbox_a
+        .due_transmissions(&f.producer, &f.grant, NOW + 10)
+        .unwrap()
+        .transmissions
+        .into_iter()
+        .next()
+        .unwrap();
+    let (_, msg_a2) = open_message(&f.owner, tx_a2.event(), NOW + 10).unwrap();
+    let ack_a2 = build_ack(
+        &f.owner,
+        &f.grant,
+        tx_a2.event(),
+        &msg_a2,
+        Timestamp::from(NOW + 10),
+    )
+    .unwrap();
+    let confirmed_from_old_handle = tx_a2.confirm(&f.producer, &ack_a2, NOW + 10).unwrap();
+    drop(outbox_a);
+
+    let mut reopened_a = Outbox::open(&path_a).unwrap();
+    assert!(matches!(
+        reopened_a.retire(confirmed_from_old_handle),
+        Err(OutboxError::Event(JobEventError::NotBound))
+    ));
+    assert_eq!(reopened_a.pending(), 1);
+
+    let tx_reopened = reopened_a
+        .due_transmissions(&f.producer, &f.grant, NOW + 30)
+        .unwrap()
+        .transmissions
+        .into_iter()
+        .next()
+        .unwrap();
+    let (_, msg_reopened) = open_message(&f.owner, tx_reopened.event(), NOW + 30).unwrap();
+    let ack_reopened = build_ack(
+        &f.owner,
+        &f.grant,
+        tx_reopened.event(),
+        &msg_reopened,
+        Timestamp::from(NOW + 30),
+    )
+    .unwrap();
+    let confirmed_reopened = tx_reopened
+        .confirm(&f.producer, &ack_reopened, NOW + 30)
+        .unwrap();
+    assert!(reopened_a.retire(confirmed_reopened).unwrap());
+    assert_eq!(Outbox::open(&path_a).unwrap().pending(), 0);
+
+    std::fs::remove_dir_all(path_a.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(path_b.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn outbox_journal_json_remains_compatible_with_previous_deny_unknown_fields_schema() {
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreviousBinaryEntry {
+        seq: u64,
+        project: String,
+        #[allow(dead_code)]
+        body: Body,
+        attempts: u32,
+        #[allow(dead_code)]
+        next_attempt_at: u64,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreviousBinaryJournal {
+        next_seq: u64,
+        pending: Vec<PreviousBinaryEntry>,
+    }
+
+    let f = fixture();
+    let path = temp_journal();
+    let mut outbox = Outbox::open(&path).unwrap();
+    let seq0 = outbox.enqueue(&f.grant, "proj-a", body()).unwrap();
+    let seq1 = outbox.enqueue(&f.grant, "proj-a", body()).unwrap();
+    assert_eq!((seq0, seq1), (0, 1));
+
+    let due = outbox
+        .due_transmissions(&f.producer, &f.grant, NOW)
+        .unwrap();
+    assert_eq!(due.transmissions.len(), 2);
+
+    // Retire seq 0 so journal on disk reflects enqueue + replay + retire.
+    let tx0 = due.transmissions.into_iter().next().unwrap();
+    let (_, msg0) = open_message(&f.owner, tx0.event(), NOW).unwrap();
+    let ack0 = build_ack(&f.owner, &f.grant, tx0.event(), &msg0, Timestamp::from(NOW)).unwrap();
+    let confirmed0 = tx0.confirm(&f.producer, &ack0, NOW).unwrap();
+    assert!(outbox.retire(confirmed0).unwrap());
+
+    // The previous binary's strict `#[serde(deny_unknown_fields)]` reader must
+    // still deserialize the populated journal file without error.
+    let bytes = std::fs::read(&path).unwrap();
+    let prev: PreviousBinaryJournal =
+        serde_json::from_slice(&bytes).expect("journal JSON must remain rollback-compatible");
+    assert_eq!(prev.next_seq, 2);
+    assert_eq!(prev.pending.len(), 1);
+    assert_eq!(prev.pending[0].seq, 1);
+    assert_eq!(prev.pending[0].project, "proj-a");
+    assert_eq!(prev.pending[0].attempts, 1);
+
+    // No sidecar files are created: removing only the journal file leaves the directory empty.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn path_reuse_and_atomic_replace_reject_prior_handle_receipt() {
+    let f = fixture();
+    let path_a = temp_journal();
+    let path_b = temp_journal();
+
+    // Journal A enqueues and confirms seq 0 at `path_a`.
+    let mut outbox_a = Outbox::open(&path_a).unwrap();
+    assert_eq!(outbox_a.enqueue(&f.grant, "proj-a", body()).unwrap(), 0);
+    let tx_a = outbox_a
+        .due_transmissions(&f.producer, &f.grant, NOW)
+        .unwrap()
+        .transmissions
+        .into_iter()
+        .next()
+        .unwrap();
+    let (_, msg_a) = open_message(&f.owner, tx_a.event(), NOW).unwrap();
+    let ack_a = build_ack(
+        &f.owner,
+        &f.grant,
+        tx_a.event(),
+        &msg_a,
+        Timestamp::from(NOW),
+    )
+    .unwrap();
+    let confirmed_a_reuse = tx_a.confirm(&f.producer, &ack_a, NOW).unwrap();
+
+    let tx_a2 = outbox_a
+        .due_transmissions(&f.producer, &f.grant, NOW + 10)
+        .unwrap()
+        .transmissions
+        .into_iter()
+        .next()
+        .unwrap();
+    let (_, msg_a2) = open_message(&f.owner, tx_a2.event(), NOW + 10).unwrap();
+    let ack_a2 = build_ack(
+        &f.owner,
+        &f.grant,
+        tx_a2.event(),
+        &msg_a2,
+        Timestamp::from(NOW + 10),
+    )
+    .unwrap();
+    let confirmed_a_replace = tx_a2.confirm(&f.producer, &ack_a2, NOW + 10).unwrap();
+    drop(outbox_a);
+
+    // Case 1: Delete and recreate fresh journal at the same path with identical entry.
+    std::fs::remove_file(&path_a).unwrap();
+    let mut reused = Outbox::open(&path_a).unwrap();
+    assert_eq!(reused.enqueue(&f.grant, "proj-a", body()).unwrap(), 0);
+    assert!(matches!(
+        reused.retire(confirmed_a_reuse),
+        Err(OutboxError::Event(JobEventError::NotBound))
+    ));
+    assert_eq!(reused.pending(), 1);
+    drop(reused);
+
+    // Case 2: Atomically replace `path_a` with byte-identical journal B.
+    let mut outbox_b = Outbox::open(&path_b).unwrap();
+    assert_eq!(outbox_b.enqueue(&f.grant, "proj-a", body()).unwrap(), 0);
+    let _ = outbox_b
+        .due_transmissions(&f.producer, &f.grant, NOW)
+        .unwrap();
+    drop(outbox_b);
+    std::fs::rename(&path_b, &path_a).unwrap();
+
+    let mut replaced = Outbox::open(&path_a).unwrap();
+    assert!(matches!(
+        replaced.retire(confirmed_a_replace),
+        Err(OutboxError::Event(JobEventError::NotBound))
+    ));
+    assert_eq!(replaced.pending(), 1);
+
+    std::fs::remove_dir_all(path_a.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(path_b.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_alias_preserves_symlink_across_atomic_writes() {
+    use std::os::unix::fs::symlink;
+
+    let f = fixture();
+    let real_path = temp_journal();
+    let alias_path = real_path.parent().unwrap().join("outbox-alias.json");
+    symlink(&real_path, &alias_path).unwrap();
+
+    let mut outbox = Outbox::open(&alias_path).unwrap();
+    assert_eq!(outbox.enqueue(&f.grant, "proj-a", body()).unwrap(), 0);
+    let tx = outbox
+        .due_transmissions(&f.producer, &f.grant, NOW)
+        .unwrap()
+        .transmissions
+        .into_iter()
+        .next()
+        .unwrap();
+    let (_, msg) = open_message(&f.owner, tx.event(), NOW).unwrap();
+    let ack = build_ack(&f.owner, &f.grant, tx.event(), &msg, Timestamp::from(NOW)).unwrap();
+    let confirmed = tx.confirm(&f.producer, &ack, NOW).unwrap();
+    assert!(outbox.retire(confirmed).unwrap());
+    assert_eq!(Outbox::open(&real_path).unwrap().pending(), 0);
+    assert!(
+        std::fs::symlink_metadata(&alias_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "journal writes must preserve the symlink alias"
+    );
+
+    std::fs::remove_file(&alias_path).unwrap();
+    std::fs::remove_file(&real_path).unwrap();
+    std::fs::remove_dir(real_path.parent().unwrap()).unwrap();
+}

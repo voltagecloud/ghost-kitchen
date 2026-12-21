@@ -70,6 +70,13 @@ pub struct SuccessfulSteerDelivery {
     pub session_id: String,
 }
 
+/// Exact task and in-flight lease generation targeted by an accepted native steer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SteerTarget {
+    pub task_id: tokio::task::Id,
+    pub lease_generation: Option<u64>,
+}
+
 pub struct TaskMeta {
     /// Dispatch time for terminal observer telemetry.
     pub dispatched: std::time::Instant,
@@ -83,6 +90,9 @@ pub struct TaskMeta {
     pub turn_id: String,
     /// Clone of batch for Queue mode panic recovery.
     pub recoverable_batch: Option<FlushBatch>,
+    /// Linear in-flight queue lease owned by this prompt task. `None` for
+    /// heartbeat tasks and legacy unit-test fixtures that bypass `flush_queue`.
+    pub in_flight_lease: Option<crate::queue::InFlightBatch>,
     pub(crate) handoff_completion: crate::sharing::completion::Slot,
     /// Control signal for the in-flight prompt task.
     /// `None` for heartbeat tasks (not controllable) and after signal is consumed.
@@ -1261,22 +1271,32 @@ impl AgentPool {
     /// and this call, or the channel was never in flight). This is
     /// semantically a soft no-op — the caller should release any withheld
     /// event and let normal dispatch handle delivery.
-    pub fn send_steer(
+    /// Send a non-cancelling steer request to the in-flight task owning `scope`.
+    /// Returns the exact task/generation targeted so the delayed steer ack can
+    /// avoid extending a replacement turn's deadline.
+    pub(crate) fn send_steer_with_target(
         &mut self,
         scope: &SessionScope,
         request: SteerRequest,
-    ) -> Result<(), SteerError> {
-        let meta = self
+    ) -> Result<SteerTarget, SteerError> {
+        let (task_id, meta) = self
             .task_map
-            .values_mut()
-            .find(|m| m.scope.as_ref() == Some(scope))
+            .iter_mut()
+            .find(|(_, m)| m.scope.as_ref() == Some(scope))
             .ok_or(SteerError::PromptCompleted)?;
+        let target = SteerTarget {
+            task_id: *task_id,
+            lease_generation: meta
+                .in_flight_lease
+                .as_ref()
+                .map(|lease| lease.generation()),
+        };
         let tx = meta
             .steer_tx
             .as_ref()
             .ok_or_else(|| SteerAdmissionReason::SenderAbsent.transport_refusal())?;
         match tx.try_send(request) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(target),
             // Capacity-1 mailbox already holds one in-flight steer write.
             // The refused request (including its oneshot ack) comes back
             // inside the error and is dropped here, exactly as before.
@@ -9259,6 +9279,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
     }
@@ -10524,6 +10545,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
                 control_tx: None,
                 steer_tx,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
     }
@@ -10542,7 +10564,9 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
     fn send_steer_reports_task_absent_when_no_task_in_flight() {
         let mut pool = AgentPool::from_slots(vec![]);
         let scope = conv(Uuid::nil());
-        let err = pool.send_steer(&scope, steer_request()).unwrap_err();
+        let err = pool
+            .send_steer_with_target(&scope, steer_request())
+            .unwrap_err();
         // Unchanged return shape: the separate task-absent branch keeps
         // PromptCompleted's release-and-normal-dispatch semantics.
         assert!(matches!(err, SteerError::PromptCompleted));
@@ -10558,7 +10582,9 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
         let scope = conv(Uuid::nil());
         // The existing seam inserts the in-flight task with steer_tx: None.
         mark_agent_busy(&mut pool, 0, scope.clone());
-        let err = pool.send_steer(&scope, steer_request()).unwrap_err();
+        let err = pool
+            .send_steer_with_target(&scope, steer_request())
+            .unwrap_err();
         assert!(matches!(&err, SteerError::Transport(msg) if msg == "sender_absent"));
         assert_eq!(
             err.admission_reason(),
@@ -10575,7 +10601,9 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
         // Fill the capacity-1 mailbox: one steer write already in flight.
         tx.try_send(steer_request())
             .expect("capacity-1 mailbox accepts the first in-flight steer");
-        let err = pool.send_steer(&scope, steer_request()).unwrap_err();
+        let err = pool
+            .send_steer_with_target(&scope, steer_request())
+            .unwrap_err();
         assert!(matches!(&err, SteerError::Transport(msg) if msg == "mailbox_full"));
         assert_eq!(
             err.admission_reason(),
@@ -10594,7 +10622,9 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
         let (tx, rx) = tokio::sync::mpsc::channel::<SteerRequest>(1);
         mark_agent_busy_with_steer_tx(&mut pool, scope.clone(), Some(tx));
         drop(rx); // read loop torn down before this request arrived
-        let err = pool.send_steer(&scope, steer_request()).unwrap_err();
+        let err = pool
+            .send_steer_with_target(&scope, steer_request())
+            .unwrap_err();
         assert!(matches!(&err, SteerError::Transport(msg) if msg == "mailbox_closed"));
         assert_eq!(
             err.admission_reason(),
@@ -10609,7 +10639,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
         let (tx, mut rx) = tokio::sync::mpsc::channel::<SteerRequest>(1);
         mark_agent_busy_with_steer_tx(&mut pool, scope.clone(), Some(tx));
         let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel::<SteerAck>();
-        pool.send_steer(
+        pool.send_steer_with_target(
             &scope,
             SteerRequest {
                 prompt_blocks: vec!["steer block".into()],
