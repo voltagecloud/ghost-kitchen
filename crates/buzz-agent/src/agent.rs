@@ -17,10 +17,32 @@ use crate::mcp::ResultBudget;
 use crate::permission::PermissionDecision;
 
 use crate::types::{
-    AgentError, CacheTotalState, ContentBlock, HistoryItem, PricingIdentity, ProviderStop,
-    SessionUsageBaseline, StopReason, ToolCall, ToolResult, ToolResultContent, TurnIOState,
-    TurnTotalState,
+    AgentError, CacheTotalState, ContentBlock, HistoryItem, LlmResponse, PricingIdentity,
+    ProviderStop, SessionUsageBaseline, StopReason, ToolCall, ToolDef, ToolResult,
+    ToolResultContent, TurnIOState, TurnTotalState,
 };
+
+#[derive(Default)]
+struct TurnLoopState {
+    handoff_attempts: usize,
+    round: u32,
+    stop_rejections: u32,
+    buzz_reply_call_seen: bool,
+    reply_nags: u32,
+    context_recoveries: u32,
+    max_tokens_recoveries: u32,
+}
+
+enum RoundOutcome {
+    Continue,
+    Stop(StopReason),
+}
+
+enum RoundCompletion {
+    Response(Box<LlmResponse>),
+    RetryRound,
+    Stop(StopReason),
+}
 use crate::wire::{self, WireSender};
 
 const ERROR_REFLECTION_SUFFIX: &str =
@@ -326,473 +348,323 @@ impl RunCtx<'_> {
             *self.original_task = Some(user_text.clone());
         }
         self.history.push(HistoryItem::User(user_text));
+        self.reset_turn_accumulators();
 
-        // Reset per-turn token accumulators for this prompt.
+        let mut turn = TurnLoopState::default();
+        loop {
+            match self.run_one_round(&mut turn).await? {
+                RoundOutcome::Continue => continue,
+                RoundOutcome::Stop(reason) => return Ok(reason),
+            }
+        }
+    }
+
+    fn reset_turn_accumulators(&mut self) {
         *self.turn_input_tokens = TurnIOState::Unseen;
         *self.turn_output_tokens = TurnIOState::Unseen;
         *self.turn_cached_input_tokens = CacheTotalState::Unseen;
         *self.turn_cache_write_tokens = CacheTotalState::Unseen;
         *self.turn_pricing_identity = None;
         *self.turn_total_state = TurnTotalState::Unseen;
-        // Per-turn handoff-attempt counter. Scoped here (not persisted in the
-        // session) so `BUZZ_AGENT_MAX_HANDOFFS` bounds compactions per
-        // `session/prompt` turn rather than per session lifetime. A
-        // long-lived session legitimately needs unbounded handoffs across
-        // prompts; the cap only exists to stop runaway within a single turn.
-        // The session-cumulative `handoff_count` (used in log lines) is not
-        // reset: it reflects total compactions since session start.
-        let mut handoff_attempts: usize = 0;
+    }
 
-        let mut round = 0u32;
-        // Per-prompt `_Stop` objection count. Bounded per prompt (not per
-        // session) so a stubborn exchange can't permanently disable the stop
-        // guard for a long-lived session; `max_rounds` still caps the loop.
-        let mut stop_rejections = 0u32;
-        // Reply-guard state for this prompt. `prompt()` *is* the turn, so
-        // locals here are per-turn by construction — same shape as
-        // `stop_rejections` above.
-        //
-        // Named for what it proves: a *recognized attempt* to publish, not a
-        // successful publish. See `is_buzz_reply_call`.
-        // Tracks whether a publish-shaped tool call was seen this turn, updated
-        // unconditionally (not gated on `require_reply`) so the silent-turn
-        // diagnostic has a turn-level view regardless of config.  A turn that
-        // ran read-only tools and then died at 3 tokens IS a silent death;
-        // only a genuine publish should suppress the WARN.
-        let mut buzz_reply_call_seen = false;
-        let mut reply_nags = 0u32;
-        // Per-`run()` reactive context-recovery budget. Per-turn, not
-        // per-session: a fresh prompt deserves a fresh chance to recover, and
-        // `max_rounds` defaults to 0 (unbounded) so it cannot bound this.
-        let mut context_recoveries = 0u32;
-        // Per-run output-truncation recovery budget. Unlike context recovery,
-        // these successful provider requests consume a real round and are not
-        // refunded; this counter only bounds the default-unlimited case.
-        let mut max_tokens_recoveries = 0u32;
-        loop {
-            if self.cfg.max_rounds > 0 && round >= self.cfg.max_rounds {
-                return Ok(StopReason::MaxTurnRequests);
+    async fn run_one_round(
+        &mut self,
+        turn: &mut TurnLoopState,
+    ) -> Result<RoundOutcome, AgentError> {
+        if self.cfg.max_rounds > 0 && turn.round >= self.cfg.max_rounds {
+            return Ok(RoundOutcome::Stop(StopReason::MaxTurnRequests));
+        }
+        if *self.cancel.borrow() {
+            return Ok(RoundOutcome::Stop(StopReason::Cancelled));
+        }
+        // Round boundary: fold in any steer messages queued since the last
+        // round. They land as user turns so the model incorporates them on
+        // its next request — the turn continues, it is not restarted.
+        self.drain_steers();
+        match self.maybe_handoff(&mut turn.handoff_attempts).await {
+            HandoffOutcome::Cancelled => return Ok(RoundOutcome::Stop(StopReason::Cancelled)),
+            // Context was just reset — clear frozen token/byte baselines so a
+            // stale over-threshold reading cannot re-fire handoff immediately.
+            HandoffOutcome::Performed => {
+                *self.last_request_input_tokens = None;
+                *self.last_request_history_bytes = None;
             }
-            if *self.cancel.borrow() {
-                return Ok(StopReason::Cancelled);
-            }
-            // Round boundary: fold in any steer messages queued since the last
-            // round. They land as user turns so the model incorporates them on
-            // its next request — the turn continues, it is not restarted. Drain
-            // non-blocking; an empty queue is the common case.
-            self.drain_steers();
-            match self.maybe_handoff(&mut handoff_attempts).await {
-                HandoffOutcome::Cancelled => return Ok(StopReason::Cancelled),
-                // Context was just reset — the prior request's token count no
-                // longer describes the (now much smaller) history. Clear both
-                // the token count and its byte baseline so a stale over-
-                // threshold reading can't immediately re-fire the handoff
-                // before the next response reports fresh usage.
-                HandoffOutcome::Performed => {
-                    *self.last_request_input_tokens = None;
-                    *self.last_request_history_bytes = None;
-                }
-                HandoffOutcome::Skipped => {
-                    truncate_history(self.history, self.cfg.max_history_bytes)
-                }
-            }
+            HandoffOutcome::Skipped => truncate_history(self.history, self.cfg.max_history_bytes),
+        }
 
-            let mut tools = self.mcp.tools();
-            // Inject the built-in load_skill tool when skills are available.
-            if !self.skills.is_empty() {
-                tools.push(builtin::load_skill_def());
-            }
-            round = round.saturating_add(1);
-            let response_result = tokio::select! {
-                biased;
-                _ = self.cancel.changed() => return Ok(StopReason::Cancelled),
-                r = self.llm.complete(self.cfg, self.system_prompt, self.history, &tools, self.effective_model)
-                        .instrument(tracing::info_span!("llm", session_id = %self.session_id)) => r,
-                _ = async {
-                    // Keepalive ticker: emit a lightweight session update every 30s
-                    // while waiting on the LLM provider. This resets the ACP harness
-                    // idle clock so long provider responses don't trigger timeout.
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-                    interval.tick().await; // first tick fires immediately — skip it
-                    loop {
-                        interval.tick().await;
-                        tracing::debug!("llm keepalive tick");
-                        wire::send(
-                            self.wire,
-                            wire::session_update(
-                                self.session_id,
-                                json!({
-                                    "sessionUpdate": "keepalive",
-                                }),
-                            ),
-                        )
-                        .await;
-                    }
-                } => unreachable!(),
-            };
-            let response = match response_result {
-                Ok(response) => response,
-                Err(AgentError::UnsupportedImageInput(detail)) => {
-                    let removed = replace_unsupported_images(self.history);
-                    if removed == 0 {
-                        return Err(AgentError::UnsupportedImageInput(detail));
-                    }
-                    tracing::warn!(
-                        model = self.effective_model,
-                        removed_images = removed,
-                        "provider rejected image input; removed images from history and continuing turn"
-                    );
-                    continue;
+        let mut tools = self.mcp.tools();
+        if !self.skills.is_empty() {
+            tools.push(builtin::load_skill_def());
+        }
+        turn.round = turn.round.saturating_add(1);
+        let response = match self.complete_round_with_keepalive(&tools, turn).await? {
+            RoundCompletion::Response(resp) => *resp,
+            RoundCompletion::RetryRound => return Ok(RoundOutcome::Continue),
+            RoundCompletion::Stop(reason) => return Ok(RoundOutcome::Stop(reason)),
+        };
+
+        self.record_round_usage(&response).await;
+        self.emit_round_chunks(turn.round, &response).await;
+
+        if response.stop == ProviderStop::MaxTokens {
+            return Ok(self.handle_max_tokens_response(response, turn));
+        }
+        if response.tool_calls.is_empty() {
+            return self.handle_no_tool_calls_response(response, turn).await;
+        }
+        Ok(self.handle_tool_calls_response(response, turn).await)
+    }
+
+    async fn complete_round_with_keepalive(
+        &mut self,
+        tools: &[ToolDef],
+        turn: &mut TurnLoopState,
+    ) -> Result<RoundCompletion, AgentError> {
+        let response_result = tokio::select! {
+            biased;
+            _ = self.cancel.changed() => return Ok(RoundCompletion::Stop(StopReason::Cancelled)),
+            r = self.llm.complete(self.cfg, self.system_prompt, self.history, tools, self.effective_model)
+                    .instrument(tracing::info_span!("llm", session_id = %self.session_id)) => r,
+            _ = async {
+                // Keepalive ticker: emit a lightweight session update every 30s
+                // while waiting on the LLM provider. This resets the ACP harness
+                // idle clock so long provider responses don't trigger timeout.
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    tracing::debug!("llm keepalive tick");
+                    wire::send(
+                        self.wire,
+                        wire::session_update(
+                            self.session_id,
+                            json!({
+                                "sessionUpdate": "keepalive",
+                            }),
+                        ),
+                    )
+                    .await;
                 }
-                // Reactive context recovery. A context-window 400 is the only
-                // ground-truth signal that history must shrink, and it arrives
-                // exactly when the proactive gate cannot act: a failed request
-                // reports no usage, so `last_request_input_tokens` stays frozen
-                // at the last SUCCESSFUL (sub-threshold) reading and
-                // `should_handoff()` returns false forever. Without this arm the
-                // error propagates out of `run()`, the in-memory session keeps
-                // the same oversized history, and every later prompt in that
-                // session fails the same way — a stick that persists across
-                // turns for the life of the session. (Restarting the agent DOES
-                // clear it: history lives only in the in-memory session map, so
-                // a restart is the manual workaround, not an exception to it.)
-                //
-                // Retried in-loop rather than returned so the recovered context
-                // continues the turn the user is waiting on.
-                Err(AgentError::LlmContextExceeded(e)) => {
-                    match self
-                        .recover_from_context_overflow(&mut context_recoveries)
-                        .await
-                    {
-                        ContextRecovery::Recovered => {
-                            // Refund the round the rejected request consumed.
-                            // `round` is incremented before `complete()`, so
-                            // without this a finite `max_rounds` is spent by a
-                            // request the provider refused to serve: the loop
-                            // would re-enter, hit the cap at the top, and return
-                            // `MaxTurnRequests` having destroyed history and
-                            // never asked the model again — a worse outcome than
-                            // the error it replaced.
-                            //
-                            // This cannot become an unbounded amnesty: refunds
-                            // happen only on a *successful* recovery, and
-                            // recoveries are independently capped by
-                            // `MAX_CONTEXT_RECOVERIES_PER_RUN`, so at most that
-                            // many rounds can ever be refunded in one turn. An
-                            // ordinary round is never refunded.
-                            round = round.saturating_sub(1);
-                            // Same reset as the proactive path (see
-                            // `HandoffOutcome::Performed` above): the frozen
-                            // token reading describes history that no longer
-                            // exists. Clearing it is what lets the gate work
-                            // again on later rounds.
-                            *self.last_request_input_tokens = None;
-                            *self.last_request_history_bytes = None;
-                            continue;
-                        }
-                        ContextRecovery::Cancelled => return Ok(StopReason::Cancelled),
-                        // No rescue left. Surface the provider's own error
-                        // rather than a synthetic one: it names the model and
-                        // the offending sizes, and a visible failure is the
-                        // point — the alternative is retrying forever.
-                        ContextRecovery::Exhausted => {
-                            return Err(AgentError::LlmContextExceeded(e))
-                        }
-                    }
+            } => unreachable!(),
+        };
+
+        match response_result {
+            Ok(response) => Ok(RoundCompletion::Response(Box::new(response))),
+            Err(AgentError::UnsupportedImageInput(detail)) => {
+                let removed = replace_unsupported_images(self.history);
+                if removed == 0 {
+                    return Err(AgentError::UnsupportedImageInput(detail));
                 }
-                Err(error) => return Err(error),
-            };
-            // Record provider-reported input usage so the next loop iteration's
-            // handoff gate can compare it against the token budget. We capture
-            // it together with the history byte size AT THIS MOMENT — which is
-            // exactly the history that was just sent to `complete()` (the
-            // assistant response is appended below, after this point). Pairing
-            // them lets the gate add a conservative estimate for any history
-            // appended before the next request. Uses `context_pressure_bytes`
-            // (the same measure the gate's `current_bytes` uses) so the
-            // `grown` delta is coherent — an image contributes its visual-
-            // token equivalent here, not its base64 length. Preserve both when
-            // a response omits usage (`None`) rather than clobbering — a
-            // one-off missing field shouldn't blind the gate or zero the
-            // growth baseline.
-            if response.input_tokens_overflowed {
-                // The Anthropic-style inclusive sum (input_tokens +
-                // cache_read_input_tokens + cache_creation_input_tokens)
-                // overflowed u64::MAX during parsing. Permanently poison the
-                // turn accumulator so wire emission omits this value and ACP
-                // marks the delta unreliable. Do NOT update
-                // last_request_input_tokens — freeze the context-gate
-                // baseline at its prior reading rather than poisoning it with
-                // a clamped value, exactly as the absent-usage path does.
-                *self.turn_input_tokens = TurnIOState::Poisoned;
-            } else if let Some(tokens) = response.input_tokens {
-                *self.last_request_input_tokens = Some(tokens);
-                *self.last_request_history_bytes = Some(
-                    self.history
-                        .iter()
-                        .map(HistoryItem::context_pressure_bytes)
-                        .sum(),
+                tracing::warn!(
+                    model = self.effective_model,
+                    removed_images = removed,
+                    "provider rejected image input; removed images from history and continuing turn"
                 );
-                // Accumulate per-turn input tokens for NIP-AM metric publishing.
-                // fold_round uses checked_add; overflow permanently poisons the
-                // turn accumulator (and, via merge_session, the session cumulative).
-                *self.turn_input_tokens = self.turn_input_tokens.fold_round(tokens);
+                Ok(RoundCompletion::RetryRound)
             }
-            // Accumulate per-turn output tokens for NIP-AM metric publishing.
-            if let Some(out) = response.output_tokens {
-                *self.turn_output_tokens = self.turn_output_tokens.fold_round(out);
-            }
-            // Fold the provider-reported total, cache subsets, and billing
-            // identity — only when this response was usage-bearing (had input
-            // or output tokens).  A response with no usage at all is not
-            // evidence of a missing cache field or total and must not poison
-            // either accumulator.
-            //
-            // `input_tokens_overflowed` counts as usage-bearing: the provider
-            // reported an input total (which overflowed) so cache fields and
-            // the total are meaningful and must be folded.
-            //
-            // D1: absent cache field on a usage-bearing round permanently
-            // poisons the turn accumulator.  Some(0) stays Exact(0) (explicit
-            // zero is distinct from absent).  Cache-read and cache-write are
-            // tracked separately from `turn_input_tokens` rather than
-            // subtracted from it: the input total must stay inclusive for the
-            // handoff gate, which cares how much context was sent, not cost.
-            //
-            // Shape assumption: documented OpenAI-compatible responses that carry
-            // `total_tokens` always co-report at least one of `prompt_tokens` /
-            // `completion_tokens`. A response that supplies only `total_tokens`
-            // with neither category is therefore not a supported shape and would
-            // be silently ignored here. If that shape is ever encountered, extend
-            // this gate rather than representing absent categories as zero.
-            if response.input_tokens.is_some()
-                || response.input_tokens_overflowed
-                || response.output_tokens.is_some()
-            {
-                *self.turn_total_state = self.turn_total_state.fold(response.total_tokens);
-                // Cache-read: the cache-served subset of input tokens.
-                *self.turn_cached_input_tokens = self
-                    .turn_cached_input_tokens
-                    .fold(response.cached_input_tokens);
-                // Cache-write: the cache-creation subset of input tokens.
-                *self.turn_cache_write_tokens = self
-                    .turn_cache_write_tokens
-                    .fold(response.cache_write_tokens);
-
-                // Derive billing identity for this round and fold it into the
-                // per-turn accumulator.  Rules (NIP-AM §pricingIdentity):
-                //
-                // 1. Attempt to derive identity from (base_url, request_model).
-                //    - base_url must canonically match an official allowlisted host.
-                //    - request_model must be Some (mesh-auto with unknown model
-                //      cannot prove identity).
-                // 2. Fold the round identity into the turn accumulator:
-                //    - Unseen (None): record this round's identity (or poison if None).
-                //    - Consistent: if it matches, keep; otherwise poison.
-                //    - Poisoned: stays poisoned forever this turn.
+            // Reactive context recovery on provider context-window 400.
+            Err(AgentError::LlmContextExceeded(e)) => {
+                match self
+                    .recover_from_context_overflow(&mut turn.context_recoveries)
+                    .await
                 {
-                    let round_identity: Option<PricingIdentity> =
-                        response.request_model.as_deref().and_then(|model| {
-                            pricing_authority(&self.cfg.base_url).map(|auth| PricingIdentity {
-                                authority: auth.to_string(),
-                                model: model.to_string(),
-                                cache_class: None, // no cache-class derivation yet
-                            })
-                        });
-
-                    *self.turn_pricing_identity =
-                        fold_pricing_identity(self.turn_pricing_identity.take(), round_identity);
+                    ContextRecovery::Recovered => {
+                        turn.round = turn.round.saturating_sub(1);
+                        *self.last_request_input_tokens = None;
+                        *self.last_request_history_bytes = None;
+                        Ok(RoundCompletion::RetryRound)
+                    }
+                    ContextRecovery::Cancelled => Ok(RoundCompletion::Stop(StopReason::Cancelled)),
+                    ContextRecovery::Exhausted => Err(AgentError::LlmContextExceeded(e)),
                 }
-
-                // Report what the turn has burned SO FAR, before running the
-                // next round. A turn is many provider round-trips over many
-                // minutes, and until this point the only report was the one
-                // `session/prompt` sends after the turn returns — so a turn
-                // that was cancelled, timed out, or whose process was killed
-                // reported nothing at all, and its tokens (already billed)
-                // existed only in this stack frame. Reporting per round bounds
-                // the loss to the single request in flight.
-                //
-                // Emitting more than one `usage_update` per turn is expected by
-                // the consumer: buzz-acp's UsageTracker advances its committed
-                // baseline only when the turn's metric is published, so every
-                // notification within a turn measures from the same frozen
-                // baseline and the last one seen is the turn's true total.
-                // goose behaves the same way, which is why the tracker was
-                // written to tolerate it.
-                self.emit_usage_update().await;
             }
+            Err(error) => Err(error),
+        }
+    }
 
-            // Stable per-kind message IDs for ACP v2 ContentChunk compliance.
-            // ACP v2 requires every ContentChunk to carry `messageId`; all chunks
-            // that belong to the same logical message must share the same ID, and
-            // IDs must be unique per message within the ACP session.
-            //
-            // A provider round produces at most one thought and one assistant
-            // message (the parsers collapse all provider output into one
-            // LlmResponse.reasoning string and one LlmResponse.text string).
-            // These are two *distinct* logical messages, so they get distinct IDs.
-            //
-            // `run_id` is a fresh random token per `session/prompt` invocation,
-            // so `<run_id>-thought-<round>` and `<run_id>-message-<round>` are
-            // unique within the ACP session even across multiple prompts.
-            //
-            // ACP v1 allows the field, so this is a backwards-safe addition.
-            let thought_msg_id = format!("{}-thought-{round}", self.run_id);
-            let message_msg_id = format!("{}-message-{round}", self.run_id);
-            if !response.reasoning.is_empty() {
-                wire::send(
-                    self.wire,
-                    wire::session_update(
-                        self.session_id,
-                        json!({
-                            "sessionUpdate": "agent_thought_chunk",
-                            "messageId": &thought_msg_id,
-                            "content": { "type": "text", "text": &response.reasoning }
-                        }),
-                    ),
-                )
-                .await;
-            }
-
-            if !response.text.is_empty() {
-                wire::send(
-                    self.wire,
-                    wire::session_update(
-                        self.session_id,
-                        json!({
-                            "sessionUpdate": "agent_message_chunk",
-                            "messageId": &message_msg_id,
-                            "content": { "type": "text", "text": &response.text }
-                        }),
-                    ),
-                )
-                .await;
-            }
-
-            // `max_tokens` describes a truncated assistant response, not turn
-            // completion. Never execute tool calls from it: although one may
-            // parse as valid, a later call (or surrounding instructions) may
-            // have been cut off. Replay only the text, with no tool calls, so
-            // the history remains valid without fabricated tool results; then
-            // add actionable user-role feedback and ask the model to continue.
-            if response.stop == ProviderStop::MaxTokens {
-                self.history.push(HistoryItem::Assistant {
-                    text: response.text,
-                    tool_calls: Vec::new(),
-                    reasoning_details: response.reasoning_details,
-                });
-                if max_tokens_recoveries >= self.cfg.max_token_recoveries {
-                    tracing::warn!(
-                        recoveries = max_tokens_recoveries,
-                        max_recoveries = self.cfg.max_token_recoveries,
-                        "provider repeatedly hit output token limit; recovery budget exhausted"
-                    );
-                    return Ok(StopReason::MaxTokens);
-                }
-                max_tokens_recoveries = max_tokens_recoveries.saturating_add(1);
-                tracing::warn!(
-                    recovery = max_tokens_recoveries,
-                    max_recoveries = self.cfg.max_token_recoveries,
-                    "provider hit output token limit; asking model to continue in smaller steps"
-                );
+    async fn record_round_usage(&mut self, response: &LlmResponse) {
+        if response.input_tokens_overflowed {
+            *self.turn_input_tokens = TurnIOState::Poisoned;
+        } else if let Some(tokens) = response.input_tokens {
+            *self.last_request_input_tokens = Some(tokens);
+            *self.last_request_history_bytes = Some(
                 self.history
-                    .push(HistoryItem::User(MAX_TOKENS_RECOVERY_MESSAGE.to_string()));
-                continue;
-            }
-
-            if response.tool_calls.is_empty() {
-                if response.stop == ProviderStop::ToolUse {
-                    return Err(AgentError::Llm(
-                        "provider: stop=tool_use but zero tool_calls".into(),
-                    ));
-                }
-                // Capture before response.text is moved into history.
-                let text_is_empty = response.text.trim().is_empty();
-                self.history.push(HistoryItem::Assistant {
-                    text: response.text,
-                    tool_calls: Vec::new(),
-                    reasoning_details: response.reasoning_details.clone(),
+                    .iter()
+                    .map(HistoryItem::context_pressure_bytes)
+                    .sum(),
+            );
+            *self.turn_input_tokens = self.turn_input_tokens.fold_round(tokens);
+        }
+        if let Some(out) = response.output_tokens {
+            *self.turn_output_tokens = self.turn_output_tokens.fold_round(out);
+        }
+        if response.input_tokens.is_some()
+            || response.input_tokens_overflowed
+            || response.output_tokens.is_some()
+        {
+            *self.turn_total_state = self.turn_total_state.fold(response.total_tokens);
+            *self.turn_cached_input_tokens = self
+                .turn_cached_input_tokens
+                .fold(response.cached_input_tokens);
+            *self.turn_cache_write_tokens = self
+                .turn_cache_write_tokens
+                .fold(response.cache_write_tokens);
+            let round_identity: Option<PricingIdentity> =
+                response.request_model.as_deref().and_then(|model| {
+                    pricing_authority(&self.cfg.base_url).map(|auth| PricingIdentity {
+                        authority: auth.to_string(),
+                        model: model.to_string(),
+                        cache_class: None,
+                    })
                 });
-                let stop = map_stop(response.stop);
-                // Diagnostic: warn when no publish was seen across the whole
-                // turn, the final response has no visible text, and the
-                // token count looks silent.  Two independent gates:
-                //   1. `!buzz_reply_call_seen` — no publish attempt in any
-                //      round (read-only tool calls do NOT suppress: a turn
-                //      that ran tools but never published then died at 3
-                //      tokens is still a silent death).
-                //   2. `text_is_empty` — model emitted no visible text
-                //      (a terse reply like "OK" is not silent).
-                //   3. token count or usage-absent check.
-                // Fires before the `_Stop` hook so the warning appears in
-                // the log even if the hook rejects the stop and the loop
-                // continues.  Does not alter control flow.
-                warn_if_silent_turn(
-                    buzz_reply_call_seen,
-                    text_is_empty,
-                    response.output_tokens,
-                    response.stop,
-                );
-                // Only gate genuine end_turn — don't override max_tokens/refusal.
-                if stop == StopReason::EndTurn {
-                    if stop_rejections >= self.cfg.stop_max_rejections {
-                        return Ok(stop);
-                    }
-                    let mut objections = self
-                        .mcp
-                        .call_hooks(
-                            "_Stop",
-                            &json!({}),
-                            self.cfg.hook_timeout,
-                            &self.cfg.hook_servers,
-                        )
-                        .await;
-                    // Reply guard shares this gate and this budget, so a round
-                    // carrying both a hook objection and a reply reminder costs
-                    // one rejection and delivers both texts.
-                    if self.cfg.require_reply
-                        && !buzz_reply_call_seen
-                        && reply_nags < MAX_REPLY_NAGS
-                    {
-                        reply_nags += 1;
-                        objections
-                            .push((REPLY_GUARD_SERVER.to_string(), REPLY_GUARD_NAG.to_string()));
-                    }
-                    if !objections.is_empty() {
-                        stop_rejections = stop_rejections.saturating_add(1);
-                        push_hook_outputs_as_tool_results(self.history, "_Stop", &objections);
-                        continue;
-                    }
-                }
-                return Ok(stop);
-            }
+            *self.turn_pricing_identity =
+                fold_pricing_identity(self.turn_pricing_identity.take(), round_identity);
+            self.emit_usage_update().await;
+        }
+    }
 
-            let mut calls = response.tool_calls;
-            if calls.len() > MAX_TOOL_CALLS_PER_TURN {
-                tracing::warn!(
-                    "capping tool_calls {} -> {MAX_TOOL_CALLS_PER_TURN}",
-                    calls.len()
-                );
-                calls.truncate(MAX_TOOL_CALLS_PER_TURN);
-            }
-            // Deliberately after truncation: a publish-shaped call that was
-            // discarded never runs, so it must not suppress the reminder.
-            // Updated unconditionally (not gated on `require_reply`) so the
-            // silent-turn diagnostic has a publish-aware turn-level signal
-            // regardless of config.
-            if !buzz_reply_call_seen {
-                buzz_reply_call_seen = calls.iter().any(|c| is_buzz_reply_call(c, self.mcp));
-            }
-            self.history.push(HistoryItem::Assistant {
-                text: response.text,
-                tool_calls: calls.clone(),
-                reasoning_details: response.reasoning_details,
-            });
+    async fn emit_round_chunks(&self, round: u32, response: &LlmResponse) {
+        let thought_msg_id = format!("{}-thought-{round}", self.run_id);
+        let message_msg_id = format!("{}-message-{round}", self.run_id);
+        if !response.reasoning.is_empty() {
+            wire::send(
+                self.wire,
+                wire::session_update(
+                    self.session_id,
+                    json!({
+                        "sessionUpdate": "agent_thought_chunk",
+                        "messageId": &thought_msg_id,
+                        "content": { "type": "text", "text": &response.reasoning }
+                    }),
+                ),
+            )
+            .await;
+        }
+        if !response.text.is_empty() {
+            wire::send(
+                self.wire,
+                wire::session_update(
+                    self.session_id,
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": &message_msg_id,
+                        "content": { "type": "text", "text": &response.text }
+                    }),
+                ),
+            )
+            .await;
+        }
+    }
 
-            if let Some(stop) = self.execute_calls(&calls).await {
-                return Ok(stop);
+    fn handle_max_tokens_response(
+        &mut self,
+        response: LlmResponse,
+        turn: &mut TurnLoopState,
+    ) -> RoundOutcome {
+        // `max_tokens` describes a truncated assistant response, not turn
+        // completion. Replay only the text, with no tool calls, then ask the
+        // model to continue in smaller steps while budget remains.
+        self.history.push(HistoryItem::Assistant {
+            text: response.text,
+            tool_calls: Vec::new(),
+            reasoning_details: response.reasoning_details,
+        });
+        if turn.max_tokens_recoveries >= self.cfg.max_token_recoveries {
+            tracing::warn!(
+                recoveries = turn.max_tokens_recoveries,
+                max_recoveries = self.cfg.max_token_recoveries,
+                "provider repeatedly hit output token limit; recovery budget exhausted"
+            );
+            return RoundOutcome::Stop(StopReason::MaxTokens);
+        }
+        turn.max_tokens_recoveries = turn.max_tokens_recoveries.saturating_add(1);
+        tracing::warn!(
+            recovery = turn.max_tokens_recoveries,
+            max_recoveries = self.cfg.max_token_recoveries,
+            "provider hit output token limit; asking model to continue in smaller steps"
+        );
+        self.history
+            .push(HistoryItem::User(MAX_TOKENS_RECOVERY_MESSAGE.to_string()));
+        RoundOutcome::Continue
+    }
+
+    async fn handle_no_tool_calls_response(
+        &mut self,
+        response: LlmResponse,
+        turn: &mut TurnLoopState,
+    ) -> Result<RoundOutcome, AgentError> {
+        if response.stop == ProviderStop::ToolUse {
+            return Err(AgentError::Llm(
+                "provider: stop=tool_use but zero tool_calls".into(),
+            ));
+        }
+        let text_is_empty = response.text.trim().is_empty();
+        self.history.push(HistoryItem::Assistant {
+            text: response.text,
+            tool_calls: Vec::new(),
+            reasoning_details: response.reasoning_details.clone(),
+        });
+        let stop = map_stop(response.stop);
+        warn_if_silent_turn(
+            turn.buzz_reply_call_seen,
+            text_is_empty,
+            response.output_tokens,
+            response.stop,
+        );
+        if stop == StopReason::EndTurn {
+            if turn.stop_rejections >= self.cfg.stop_max_rejections {
+                return Ok(RoundOutcome::Stop(stop));
             }
+            let mut objections = self
+                .mcp
+                .call_hooks(
+                    "_Stop",
+                    &json!({}),
+                    self.cfg.hook_timeout,
+                    &self.cfg.hook_servers,
+                )
+                .await;
+            if self.cfg.require_reply
+                && !turn.buzz_reply_call_seen
+                && turn.reply_nags < MAX_REPLY_NAGS
+            {
+                turn.reply_nags += 1;
+                objections.push((REPLY_GUARD_SERVER.to_string(), REPLY_GUARD_NAG.to_string()));
+            }
+            if !objections.is_empty() {
+                turn.stop_rejections = turn.stop_rejections.saturating_add(1);
+                push_hook_outputs_as_tool_results(self.history, "_Stop", &objections);
+                return Ok(RoundOutcome::Continue);
+            }
+        }
+        Ok(RoundOutcome::Stop(stop))
+    }
+
+    async fn handle_tool_calls_response(
+        &mut self,
+        response: LlmResponse,
+        turn: &mut TurnLoopState,
+    ) -> RoundOutcome {
+        let mut calls = response.tool_calls;
+        if calls.len() > MAX_TOOL_CALLS_PER_TURN {
+            tracing::warn!(
+                "capping tool_calls {} -> {MAX_TOOL_CALLS_PER_TURN}",
+                calls.len()
+            );
+            calls.truncate(MAX_TOOL_CALLS_PER_TURN);
+        }
+        if !turn.buzz_reply_call_seen {
+            turn.buzz_reply_call_seen = calls.iter().any(|c| is_buzz_reply_call(c, self.mcp));
+        }
+        self.history.push(HistoryItem::Assistant {
+            text: response.text,
+            tool_calls: calls.clone(),
+            reasoning_details: response.reasoning_details,
+        });
+        match self.execute_calls(&calls).await {
+            Some(stop) => RoundOutcome::Stop(stop),
+            None => RoundOutcome::Continue,
         }
     }
 
