@@ -29,7 +29,13 @@ pub(crate) fn enable(
     if scope["thread_root"].as_str().is_none() || scope.get("swarm").is_some() {
         return;
     }
-    let Target::Managed { agent, env, .. } = target else {
+    let Target::Managed {
+        agent,
+        env,
+        namespace,
+        ..
+    } = target
+    else {
         return;
     };
     if manager.private_worker(*agent).is_some()
@@ -37,6 +43,26 @@ pub(crate) fn enable(
         || !(env.contains_key("BUZZ_JOB_EVENT_SCOPE") || owner_signed)
     {
         return;
+    }
+    // Preserve the persona and team prompt. Only an eligible parent with
+    // owner authority can delegate. A worker never gets this instruction.
+    if owner_signed
+        && manager.routing().connectors.enabled(namespace)
+        && !env.contains_key("BUZZ_JOB_EVENT_SCOPE")
+    {
+        if let Some(launch) = &deploy.agent.launch {
+            const TEAM: &str = "BUZZ_ACP_TEAM_INSTRUCTIONS";
+            let current = launch
+                .env
+                .get(TEAM)
+                .or_else(|| launch.policy_env.get(TEAM))
+                .cloned()
+                .unwrap_or_default();
+            env.insert(
+                TEAM.into(),
+                format!("{current}\n\n{}", crate::connectors::HANDOFF),
+            );
+        }
     }
     // The immutable launch Secret retains the original key on a repeated bind.
     env.insert(

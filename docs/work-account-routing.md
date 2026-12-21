@@ -114,6 +114,20 @@ The automatic list is one selector over the owner's pool ([Pool](#pool)). An own
 
 This replaced automatic routing over the worker's own provider only (2026-12-19). That change let a Codex worker of an owner who connected only Claude accounts keep the developer profile, and it never rerouted a worker whose developer profile workspace was out of credits.
 
+#### Requests that name a connector
+
+An operator can set `BUZZ_CONNECTOR_ROUTING_NAMESPACES` on the Sandbox manager to a comma-separated list of configured owner namespaces. The default is empty. This requires the work account broker and the manager image with the worker's pinned Codex CLI.
+
+Start a new thread with a named agent on automatic routing. Ask it to **use** a connector by name, for example “Use Gmail and HubSpot to check the contact” or “Check Google Drive for the proposal.” Gmail, Google Drive, Slack, HubSpot, DocuSign and Grain are supported. Matching is a heuristic for explicit actions close to a service name. A general question about plugins or a request that just mentions email keeps ordinary routing. An owner or a live delegated gateway can make the request. A verified swarm brief can do the same for its own worker. Custom lists, shared requests, scheduled workflows and direct jobs keep their existing rules.
+
+The manager checks eligible Codex work accounts in the owner's pool in tier order. It asks the Codex app server for app metadata and requires every named app to be both enabled and accessible on one account. Normal quota and spread rules still apply. Legacy token-only accounts cannot prove access. The check uses a private memory-backed home, a short-lived broker login without refresh authority, a single subprocess slot and a 15-second total deadline. It starts no model turn and calls no app tools. App availability does not establish permission to perform a particular action. Connection and approval policies still apply.
+
+A missing match or an inconclusive check stops the launch with a message. Check the app connections in Codex and the account pool in Setup. Only the requested app identifiers are added to the thread pin. A quota move must satisfy those same requirements. A manager predating this change will refuse pins with the new field. Removing a namespace stops new connector routing and prevents new checks on its connector pins. Keep a compatible manager for those threads.
+
+A running thread keeps its account. Newly launched parents with delegation tools get instructions to use one same-persona worker for a channel-safe follow-up if the local connector is missing. The worker has its own thread in the same channel. The parent reads its reply and reports back. This handoff depends on the agent following its instructions. Existing Pods need a fresh thread to receive them. No access is granted to other personas.
+
+For a read-only pilot, start a new conversation and ask “Use Gmail to check whether you have a Gmail search tool. Do not open messages.” Verify the account selection and the agent's tool report separately. Confirm a general task still routes normally and a missing app produces a visible refusal.
+
 #### Settings
 
 - **Bound setting.** A worker that may route automatically stores its setting in its registration body: `"automatic": "auto"` or `"automatic": "default"` (follow the owner's default), with `"cross_provider": true`, as `version: 2` under the `v2` label. The manager binds a worker with `default` at its first automatic launch, and when the owner chooses `auto` or `default`. A binding that a manager with own-provider routing wrote has no `cross_provider`; the next automatic launch rewrites it with the marker before it pins. Older managers, including the deployed `446c61c5` and every manager with own-provider routing, refuse unknown body fields and refuse any agent-signed deploy while a `v2` registration in the namespace is unreadable. So after a rollback they refuse a bound worker instead of launching it on the developer profile. They also cannot assign or clear its list, so an older clear can never leave a stale setting behind.

@@ -1124,6 +1124,7 @@ async fn launch_worker(
     let (response, deployed) = match start {
         Ok(start) => {
             let launch = start
+                .with_brief(&worker.trigger.content)
                 .request(manager.cluster(), &developer.namespace, manager.routing())
                 .await;
             manager

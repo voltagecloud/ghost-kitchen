@@ -241,6 +241,7 @@ async fn assign_checks_accounts_revision_and_shows_differing_pins() {
         account: other.clone(),
         model: None,
         reason: "first_launch".into(),
+        apps: Default::default(),
         pinned_at: 1,
     };
     let name = crate::routing::pin_name(

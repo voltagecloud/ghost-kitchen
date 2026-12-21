@@ -79,3 +79,6 @@ script/
 .release/
 **/__pycache__/
 voltage/
+
+# Share the worker's pinned Codex version and package integrity.
+!voltage/images/buzz-agent/package-lock.json

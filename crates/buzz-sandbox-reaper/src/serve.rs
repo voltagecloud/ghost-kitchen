@@ -174,6 +174,23 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
         .owned_developers()
         .map(|(owner, dev)| (owner, dev.namespace.clone()))
         .collect();
+    let mut config = config;
+    let namespaces = std::env::var("BUZZ_CONNECTOR_ROUTING_NAMESPACES").unwrap_or_default();
+    if !namespaces.trim().is_empty() {
+        let server = broker
+            .as_ref()
+            .context("connector routing requires the Codex work account broker")?;
+        let connectors =
+            crate::connectors::Routing::new(&namespaces, Arc::clone(&server.work_accounts));
+        if connectors
+            .namespaces
+            .iter()
+            .any(|ns| !owned_namespaces.iter().any(|(_, name)| name == ns))
+        {
+            anyhow::bail!("unknown connector routing namespace");
+        }
+        config.routing.connectors = connectors;
+    }
     let mut manager = Manager::new(keys, config, client, enrollment)
         .with_sandbox_defaults(defaults)
         .with_list_relay(&args.relay_url, auth_tag.clone());

@@ -402,6 +402,38 @@ impl WorkAccountCodexBroker {
         }))
     }
 
+    /// A fresh, short-lived login for the manager's read-only app inventory.
+    /// Check the exact grant and namespace. Never give this process refresh
+    /// authority or interrupt a rotating-token exchange on a probe timeout.
+    pub(crate) async fn inventory_login(
+        &self,
+        namespace: &str,
+        account_id: &str,
+        grant: &CodexBrokerGrant,
+        now: i64,
+    ) -> Result<Tokens, Error> {
+        if !grant.allowed(account_id) {
+            return Err(Error::Unauthorized);
+        }
+        let _guard = self.lock_account(account_id).await?;
+        let (record, _) = self
+            .read_secret(namespace, account_id)
+            .await?
+            .ok_or(Error::Unauthorized)?;
+        if record.state != BrokerState::Ready
+            || !same_credential(&format!("{}.seed", record.credential), &grant.refresh_token)
+            || record.tokens.expiring(now)?
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(Tokens {
+            id_token: record.tokens.id_token.clone(),
+            access_token: record.tokens.access_token.clone(),
+            account_id: record.tokens.account_id.clone(),
+            refresh_token: String::new(),
+        })
+    }
+
     /// Obtain a valid `(access_token, chatgpt_account_id)` for manager-side
     /// usage probes (`crate::codex_usage`), rotating via K8s CAS if expiring.
     pub(crate) async fn valid_access_token(
@@ -546,6 +578,20 @@ mod tests {
             .unwrap()
             .secrets
             .contains_key(&secret_name(&id).unwrap()));
+
+        let inventory = broker.inventory_login(NS, &id, &grant, NOW).await.unwrap();
+        assert_eq!(inventory.account_id, "acct-1");
+        assert!(inventory.refresh_token.is_empty());
+        assert!(broker
+            .inventory_login(NS, &id, &grant, NOW + 1000)
+            .await
+            .is_err());
+        let mut changed = grant.clone();
+        changed.refresh_token = format!("{id}.{}.seed", "1".repeat(32));
+        assert!(broker
+            .inventory_login(NS, &id, &changed, NOW)
+            .await
+            .is_err());
 
         // Seed refresh when token is fresh does not hit OpenAI OAuth.
         let first = broker.refresh(&grant.refresh_token, NOW).await.unwrap();

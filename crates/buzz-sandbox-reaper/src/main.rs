@@ -23,6 +23,7 @@ mod codex_broker_k8s;
 mod codex_login;
 mod codex_usage;
 mod config;
+mod connectors;
 mod continuation;
 mod deny_only;
 mod direct_jobs;

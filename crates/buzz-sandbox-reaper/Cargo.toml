@@ -60,8 +60,9 @@ uuid = { workspace = true }
 # installed explicitly because the workspace unifies ring and aws-lc-rs.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
-[dev-dependencies]
 tempfile = "3"
+
+[dev-dependencies]
 buzz-backend-kubernetes = { path = "../buzz-backend-kubernetes", features = ["test-utils"] }
 # The relay provider's end-to-end tests run against this crate's fake relay
 # and the manager in process (serve::relay_provider_tests).
