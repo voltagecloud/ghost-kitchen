@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use buzz_session_control::work_accounts::is_model;
 use serde::{Deserialize, Serialize};
 
-use crate::routing::{CLAUDE, CODEX, GEMINI};
+use crate::routing::Provider;
 
 /// Schema version of [`ModelPolicy`].
 pub(crate) const MODEL_POLICY_VERSION: u32 = 1;
@@ -87,12 +87,11 @@ impl LevelSpec {
             && self.gemini.as_ref().is_none_or(ProviderTarget::valid)
     }
 
-    pub(crate) fn for_provider(&self, provider: &str) -> Option<&ProviderTarget> {
+    pub(crate) fn for_provider(&self, provider: Provider) -> Option<&ProviderTarget> {
         match provider {
-            CLAUDE => self.claude.as_ref(),
-            CODEX => self.codex.as_ref(),
-            GEMINI => self.gemini.as_ref(),
-            _ => None,
+            Provider::Claude => self.claude.as_ref(),
+            Provider::Codex => self.codex.as_ref(),
+            Provider::Gemini => self.gemini.as_ref(),
         }
     }
 }
@@ -165,7 +164,7 @@ impl ModelPolicy {
     pub(crate) fn resolve(
         &self,
         persona_level: Option<&str>,
-        selected_provider: &str,
+        selected_provider: Provider,
     ) -> Option<&ProviderTarget> {
         let level_name = persona_level
             .filter(|name| self.levels.contains_key(*name))
@@ -191,7 +190,7 @@ pub(crate) fn resolve_target(
     explicit_model: Option<&str>,
     owner_policy: Option<&ModelPolicy>,
     persona_level: Option<&str>,
-    selected_provider: &str,
+    selected_provider: Provider,
 ) -> ResolvedTarget {
     let policy_target = if let Some(policy) = owner_policy {
         policy.resolve(persona_level, selected_provider).cloned()
@@ -221,7 +220,7 @@ mod tests {
         assert_eq!(policy.version, 1);
         assert_eq!(policy.default_level, "standard");
         for level in [DEFAULT_LEVEL, DEEP_LEVEL] {
-            for provider in [CLAUDE, CODEX, GEMINI] {
+            for provider in Provider::ALL {
                 let target = policy
                     .resolve(Some(level), provider)
                     .expect("default target");
@@ -231,13 +230,13 @@ mod tests {
         }
         assert_eq!(
             policy
-                .resolve(Some("deep"), CLAUDE)
+                .resolve(Some("deep"), Provider::Claude)
                 .and_then(|t| t.effort.as_deref()),
             Some("high")
         );
         assert_eq!(
             policy
-                .resolve(Some("standard"), CLAUDE)
+                .resolve(Some("standard"), Provider::Claude)
                 .and_then(|t| t.effort.as_deref()),
             Some("medium")
         );
@@ -252,28 +251,28 @@ mod tests {
             Some("claude-opus-4-7"),
             Some(&policy),
             Some("standard"),
-            CLAUDE,
+            Provider::Claude,
         );
         assert_eq!(explicit.model.as_deref(), Some("claude-opus-4-7"));
         assert_eq!(explicit.effort.as_deref(), Some("medium"));
 
         // Persona level selects the matching tier from owner policy.
-        let deep = resolve_target(None, Some(&policy), Some("deep"), CODEX);
+        let deep = resolve_target(None, Some(&policy), Some("deep"), Provider::Codex);
         assert_eq!(deep.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(deep.effort.as_deref(), Some("high"));
 
         // Persona level without owner policy uses built-in defaults.
-        let persona_only = resolve_target(None, None, Some("deep"), GEMINI);
+        let persona_only = resolve_target(None, None, Some("deep"), Provider::Gemini);
         assert_eq!(persona_only.model.as_deref(), Some("gemini-2.5-pro"));
         assert_eq!(persona_only.effort.as_deref(), Some("high"));
 
         // Neither owner policy nor persona level leaves model/effort unset unless explicit.
         assert_eq!(
-            resolve_target(None, None, None, CLAUDE),
+            resolve_target(None, None, None, Provider::Claude),
             ResolvedTarget::default()
         );
         assert_eq!(
-            resolve_target(Some("claude-opus-4-6"), None, None, CLAUDE),
+            resolve_target(Some("claude-opus-4-6"), None, None, Provider::Claude),
             ResolvedTarget {
                 model: Some("claude-opus-4-6".into()),
                 effort: None,
@@ -281,7 +280,7 @@ mod tests {
         );
 
         // Unknown persona level falls back to policy default_level.
-        let fallback = resolve_target(None, Some(&policy), Some("unknown-level"), CLAUDE);
+        let fallback = resolve_target(None, Some(&policy), Some("unknown-level"), Provider::Claude);
         assert_eq!(fallback.model.as_deref(), Some("claude-sonnet-4-6"));
         assert_eq!(fallback.effort.as_deref(), Some("medium"));
     }

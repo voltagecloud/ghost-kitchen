@@ -46,7 +46,7 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::codex_broker_k8s::{self, WorkAccountCodexBroker};
-use crate::routing::{claude_key, ClaudeRunner, CLAUDE, CODEX, GEMINI};
+use crate::routing::{claude_key, ClaudeRunner, Provider};
 use crate::work_accounts::{
     default_alias, hex, AccountToken, CodexBrokerGrant, GeminiLogin, Store,
 };
@@ -404,7 +404,7 @@ pub(crate) struct Context<'a> {
 }
 
 fn browser_provider(provider: &str) -> bool {
-    matches!(provider, CLAUDE | CODEX | GEMINI)
+    Provider::parse(provider).is_some()
 }
 
 /// The owner's unrevoked account, by ID, as `(key, provider, store)`.
@@ -423,7 +423,7 @@ async fn account_key(
                 && if allow_all_providers {
                     browser_provider(&stored.provider)
                 } else {
-                    stored.provider == CLAUDE
+                    Provider::parse(&stored.provider) == Some(Provider::Claude)
                 }
         })
         .ok_or_else(|| failed("invalid_work_accounts"))?;
@@ -447,7 +447,10 @@ pub(crate) async fn start(
         .runner
         .ok_or_else(|| failed("work_account_claude_disabled"))?;
     let (key, provider, _) = account_key(context, account, flow == Flow::Browser).await?;
-    if flow == Flow::Browser && provider == CODEX && context.codex_broker.is_none() {
+    if flow == Flow::Browser
+        && Provider::parse(&provider) == Some(Provider::Codex)
+        && context.codex_broker.is_none()
+    {
         return Err(failed("work_account_codex_disabled"));
     }
     let pods: Api<Pod> = Api::namespaced(context.client.clone(), context.namespace);
@@ -789,7 +792,7 @@ fn attempt_of(pod: &Pod) -> Option<String> {
 /// as still starting.
 #[cfg(test)]
 pub(crate) fn progress_reply(account: &str, attempt: &str, progress: Progress) -> Value {
-    progress_reply_for(CLAUDE, account, attempt, progress)
+    progress_reply_for(Provider::Claude.as_str(), account, attempt, progress)
 }
 
 pub(crate) fn progress_reply_for(
@@ -802,7 +805,8 @@ pub(crate) fn progress_reply_for(
         .url
         .as_deref()
         .and_then(|url| authorize_url_for(provider, url));
-    let user_code = (provider == CODEX)
+    let is_codex = Provider::parse(provider) == Some(Provider::Codex);
+    let user_code = is_codex
         .then(|| {
             progress
                 .user_code
@@ -811,17 +815,17 @@ pub(crate) fn progress_reply_for(
                 .map(str::to_owned)
         })
         .flatten();
-    let state = match (provider, progress.state.as_str(), &url, &user_code) {
-        (CODEX, "waiting_for_browser", Some(_), Some(_)) => "waiting_for_browser",
-        (CODEX, "verifying" | "ready_to_claim", _, _) => "verifying",
-        (CODEX, _, _, _) => "starting",
-        (_, "waiting_for_browser", Some(_), _) => "waiting_for_browser",
-        (_, "waiting_for_code", Some(_), _) => "waiting_for_code",
-        (_, "verifying" | "ready_to_claim", _, _) => "verifying",
+    let state = match (is_codex, progress.state.as_str(), &url, &user_code) {
+        (true, "waiting_for_browser", Some(_), Some(_)) => "waiting_for_browser",
+        (true, "verifying" | "ready_to_claim", _, _) => "verifying",
+        (true, _, _, _) => "starting",
+        (false, "waiting_for_browser", Some(_), _) => "waiting_for_browser",
+        (false, "waiting_for_code", Some(_), _) => "waiting_for_code",
+        (false, "verifying" | "ready_to_claim", _, _) => "verifying",
         _ => "starting",
     };
     let mut reply = json!({"ok": true, "account": account, "attempt": attempt, "state": state,
-        "needs_code": provider != CODEX && state == "waiting_for_code" && progress.needs_code});
+        "needs_code": !is_codex && state == "waiting_for_code" && progress.needs_code});
     if let (Some(url), true) = (url, state.starts_with("waiting_for_")) {
         reply["url"] = url.into();
     }
@@ -887,9 +891,9 @@ async fn claim_and_persist(
                 "state": "verifying", "needs_code": false}));
         }
     };
-    let persisted = match (provider, &claimed) {
-        (CLAUDE, ClaimedCredential::Claude { token, email }) => {
-            if !is_subscription_token(CLAUDE, token) {
+    let persisted = match (Provider::parse(provider), &claimed) {
+        (Some(Provider::Claude), ClaimedCredential::Claude { token, email }) => {
+            if !is_subscription_token(Provider::Claude.as_str(), token) {
                 false
             } else {
                 let expires_at = nostr::Timestamp::now()
@@ -910,7 +914,7 @@ async fn claim_and_persist(
                 saved
             }
         }
-        (CODEX, ClaimedCredential::Codex { tokens, email }) => {
+        (Some(Provider::Codex), ClaimedCredential::Codex { tokens, email }) => {
             let broker = context
                 .codex_broker
                 .ok_or_else(|| failed("work_account_codex_disabled"))?;
@@ -934,7 +938,7 @@ async fn claim_and_persist(
                 }
             }
         }
-        (GEMINI, ClaimedCredential::Gemini { login, email }) => {
+        (Some(Provider::Gemini), ClaimedCredential::Gemini { login, email }) => {
             let login = GeminiLogin::new(login.clone());
             if !login.allowed() {
                 false
@@ -1451,15 +1455,10 @@ pub(crate) async fn mark_cleanup(client: &kube::Client, namespace: &str, reply: 
         return;
     };
     let label = |provider: &Value| {
-        if provider == CLAUDE {
-            Some(CLAUDE_ACCOUNT_LABEL)
-        } else if provider == CODEX {
-            Some(buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL)
-        } else if provider == GEMINI {
-            Some(buzz_backend_kubernetes::GEMINI_ACCOUNT_LABEL)
-        } else {
-            None
-        }
+        provider
+            .as_str()
+            .and_then(Provider::parse)
+            .map(Provider::account_label)
     };
     let revoked = |account: &Value| {
         account["status"] == json!(Status::Revoked) && label(&account["provider"]).is_some()

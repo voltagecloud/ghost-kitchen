@@ -2,7 +2,34 @@
 
 use std::collections::HashMap;
 
-use serde_json::Value;
+use serde::Deserialize;
+
+/// Typed Nostr event projection for NIP-MP project-home resolution.
+///
+/// Deserializes both full [`nostr::Event`] JSON and signature-omitted bridge
+/// `/query` payloads at the boundary, eliminating raw `serde_json::Value`
+/// probing inside project-home authority resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ProjectHomeEvent {
+    pub kind: u16,
+    pub pubkey: String,
+    #[serde(default)]
+    pub tags: Vec<Vec<String>>,
+}
+
+impl From<&nostr::Event> for ProjectHomeEvent {
+    fn from(event: &nostr::Event) -> Self {
+        Self {
+            kind: event.kind.as_u16(),
+            pubkey: event.pubkey.to_hex(),
+            tags: event
+                .tags
+                .iter()
+                .map(|tag| tag.as_slice().to_vec())
+                .collect(),
+        }
+    }
+}
 
 /// Project identity attached to a home channel in agent prompts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -22,8 +49,8 @@ pub struct PromptProjectInfo {
 /// to a live `kind:30617` whose first `buzz-channel` is `channel_id` and whose
 /// owner (or `maintainers`) authorizes the project signer. Ambiguity fails closed.
 pub fn pick_authoritative_project_home(
-    project_events: &[Value],
-    repo_events: &[Value],
+    project_events: &[ProjectHomeEvent],
+    repo_events: &[ProjectHomeEvent],
     channel_id: &str,
 ) -> Option<PromptProjectInfo> {
     let repos = authoritative_channel_repos(repo_events, channel_id);
@@ -33,22 +60,17 @@ pub fn pick_authoritative_project_home(
         }
         let mut project = parse_prompt_project(event)?;
         let signer = project.owner.as_str();
-        let authoritative_member = event
-            .get("tags")?
-            .as_array()?
-            .iter()
-            .filter_map(|tag| tag.as_array())
-            .filter(|tag| tag.first().and_then(Value::as_str) == Some("a"))
-            .filter_map(|tag| tag.get(1).and_then(Value::as_str))
-            .filter_map(parse_repo_coord)
-            .find(|(owner, id)| {
-                repos
-                    .get(&(owner.clone(), id.clone()))
-                    .is_some_and(|maintainers| {
-                        owner.eq_ignore_ascii_case(signer)
-                            || maintainers.iter().any(|m| m.eq_ignore_ascii_case(signer))
-                    })
-            })?;
+        let authoritative_member =
+            tag_values(event, "a")
+                .filter_map(parse_repo_coord)
+                .find(|(owner, id)| {
+                    repos
+                        .get(&(owner.clone(), id.clone()))
+                        .is_some_and(|maintainers| {
+                            owner.eq_ignore_ascii_case(signer)
+                                || maintainers.iter().any(|m| m.eq_ignore_ascii_case(signer))
+                        })
+                })?;
         project.default_repo_owner = Some(authoritative_member.0);
         project.default_repo_id = Some(authoritative_member.1);
         Some(project)
@@ -58,19 +80,19 @@ pub fn pick_authoritative_project_home(
 }
 
 fn authoritative_channel_repos(
-    events: &[Value],
+    events: &[ProjectHomeEvent],
     channel_id: &str,
 ) -> HashMap<(String, String), Vec<String>> {
     events
         .iter()
         .filter_map(|event| {
-            if event.get("kind").and_then(Value::as_u64) != Some(30617)
+            if event.kind != 30617
                 || event_is_unlisted(event)
                 || first_tag_value(event, "buzz-channel") != Some(channel_id)
             {
                 return None;
             }
-            let owner = event.get("pubkey")?.as_str()?.trim().to_ascii_lowercase();
+            let owner = event.pubkey.trim().to_ascii_lowercase();
             if owner.len() != 64 {
                 return None;
             }
@@ -86,45 +108,45 @@ fn authoritative_channel_repos(
         .collect()
 }
 
-fn first_tag_value<'a>(event: &'a Value, name: &'static str) -> Option<&'a str> {
+fn first_tag_value<'a>(event: &'a ProjectHomeEvent, name: &'static str) -> Option<&'a str> {
     tag_values(event, name).next()
 }
 
-fn tag_values<'a>(event: &'a Value, name: &'static str) -> impl Iterator<Item = &'a str> {
+fn tag_values<'a>(
+    event: &'a ProjectHomeEvent,
+    name: &'static str,
+) -> impl Iterator<Item = &'a str> {
     event
-        .get("tags")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_array)
-        .filter(move |tag| tag.first().and_then(Value::as_str) == Some(name))
-        .filter_map(|tag| tag.get(1).and_then(Value::as_str))
+        .tags
+        .iter()
+        .filter(move |tag| tag.first().map(String::as_str) == Some(name))
+        .filter_map(|tag| tag.get(1).map(String::as_str))
 }
 
-fn multi_tag_values<'a>(event: &'a Value, name: &'static str) -> impl Iterator<Item = &'a str> {
+fn multi_tag_values<'a>(
+    event: &'a ProjectHomeEvent,
+    name: &'static str,
+) -> impl Iterator<Item = &'a str> {
     event
-        .get("tags")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_array)
-        .filter(move |tag| tag.first().and_then(Value::as_str) == Some(name))
-        .flat_map(|tag| tag.iter().skip(1).filter_map(Value::as_str))
+        .tags
+        .iter()
+        .filter(move |tag| tag.first().map(String::as_str) == Some(name))
+        .flat_map(|tag| tag.iter().skip(1).map(String::as_str))
 }
 
-fn event_has_tag_value(event: &Value, name: &'static str, value: &str) -> bool {
+fn event_has_tag_value(event: &ProjectHomeEvent, name: &'static str, value: &str) -> bool {
     tag_values(event, name).any(|candidate| candidate == value)
 }
 
-fn event_is_unlisted(event: &Value) -> bool {
+fn event_is_unlisted(event: &ProjectHomeEvent) -> bool {
     event_has_tag_value(event, "buzz-visibility", "unlisted")
 }
 
-fn parse_prompt_project(event: &Value) -> Option<PromptProjectInfo> {
-    if event.get("kind").and_then(Value::as_u64) != Some(30621) {
+fn parse_prompt_project(event: &ProjectHomeEvent) -> Option<PromptProjectInfo> {
+    if event.kind != 30621 {
         return None;
     }
-    let owner = event.get("pubkey")?.as_str()?.trim().to_ascii_lowercase();
+    let owner = event.pubkey.trim().to_ascii_lowercase();
     if owner.len() != 64 {
         return None;
     }
@@ -161,20 +183,33 @@ fn parse_repo_coord(value: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     const CHANNEL_ID: &str = "11111111-1111-4111-8111-111111111111";
 
-    fn project(owner: &str, slug: &str, repo: &str) -> Value {
-        json!({"pubkey": owner, "kind": 30621, "tags": [
-            ["d", slug], ["name", slug], ["buzz-channel", CHANNEL_ID], ["a", repo]
-        ]})
+    fn project(owner: &str, slug: &str, repo: &str) -> ProjectHomeEvent {
+        ProjectHomeEvent {
+            pubkey: owner.into(),
+            kind: 30621,
+            tags: vec![
+                vec!["d".into(), slug.into()],
+                vec!["name".into(), slug.into()],
+                vec!["buzz-channel".into(), CHANNEL_ID.into()],
+                vec!["a".into(), repo.into()],
+            ],
+        }
     }
 
-    fn repo(owner: &str, id: &str, channel: &str, extra: Vec<Value>) -> Value {
-        let mut tags = vec![json!(["d", id]), json!(["buzz-channel", channel])];
+    fn repo(owner: &str, id: &str, channel: &str, extra: Vec<Vec<String>>) -> ProjectHomeEvent {
+        let mut tags = vec![
+            vec!["d".into(), id.into()],
+            vec!["buzz-channel".into(), channel.into()],
+        ];
         tags.extend(extra);
-        json!({"pubkey": owner, "kind": 30617, "tags": tags})
+        ProjectHomeEvent {
+            pubkey: owner.into(),
+            kind: 30617,
+            tags,
+        }
     }
 
     #[test]
@@ -221,7 +256,11 @@ mod tests {
                 &owner,
                 "game",
                 CHANNEL_ID,
-                vec![json!(["maintainers", "c".repeat(64), maintainer])],
+                vec![vec![
+                    "maintainers".into(),
+                    "c".repeat(64),
+                    maintainer.clone(),
+                ]],
             )],
             CHANNEL_ID,
         )
@@ -250,15 +289,48 @@ mod tests {
         let coord = format!("30617:{owner}:game");
         let other = "22222222-2222-4222-8222-222222222222";
         let mut announcement = repo(&owner, "game", other, vec![]);
-        announcement["tags"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!(["buzz-channel", CHANNEL_ID]));
+        announcement
+            .tags
+            .push(vec!["buzz-channel".into(), CHANNEL_ID.into()]);
         assert!(pick_authoritative_project_home(
             &[project(&owner, "game", &coord)],
             &[announcement],
             CHANNEL_ID
         )
         .is_none());
+    }
+
+    #[test]
+    fn accepts_signed_nostr_events_directly() {
+        let keys = nostr::Keys::generate();
+        let owner = keys.public_key().to_hex();
+        let coord = format!("30617:{owner}:game");
+        let project_event = nostr::EventBuilder::new(nostr::Kind::Custom(30621), "")
+            .tags([
+                nostr::Tag::parse(["d", "game"]).unwrap(),
+                nostr::Tag::parse(["name", "Game"]).unwrap(),
+                nostr::Tag::parse(["buzz-channel", CHANNEL_ID]).unwrap(),
+                nostr::Tag::parse(["a", &coord]).unwrap(),
+            ])
+            .sign_with_keys(&keys)
+            .unwrap();
+        let repo_event = nostr::EventBuilder::new(nostr::Kind::Custom(30617), "")
+            .tags([
+                nostr::Tag::parse(["d", "game"]).unwrap(),
+                nostr::Tag::parse(["buzz-channel", CHANNEL_ID]).unwrap(),
+            ])
+            .sign_with_keys(&keys)
+            .unwrap();
+
+        let home = pick_authoritative_project_home(
+            &[ProjectHomeEvent::from(&project_event)],
+            &[ProjectHomeEvent::from(&repo_event)],
+            CHANNEL_ID,
+        )
+        .unwrap();
+        assert_eq!(home.name, "Game");
+        assert_eq!(home.slug, "game");
+        assert_eq!(home.owner, owner);
+        assert_eq!(home.default_repo_id.as_deref(), Some("game"));
     }
 }

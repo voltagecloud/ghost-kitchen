@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 use crate::codex_broker_k8s::WorkAccountCodexBroker;
 use crate::codex_login::Error as BrokerError;
 use crate::marks::OUT_OF_CREDITS;
-use crate::routing::CODEX;
+use crate::routing::Provider;
 use crate::usage::{Report, Reported, Source, Target};
 
 const USAGE_ENDPOINT: &str = "https://chatgpt.com/backend-api/wham/usage";
@@ -235,7 +235,7 @@ impl CodexUsageSource {
     }
 
     async fn query(&self, owner: PublicKey, target: &Target) -> Option<Report> {
-        if target.provider != CODEX {
+        if Provider::parse(&target.provider) != Some(Provider::Codex) {
             return None;
         }
         let namespace = self.owners.get(&owner)?;
@@ -436,7 +436,7 @@ mod tests {
             CodexUsageSource::with_endpoint(broker, [(owner(), NS.to_owned())], &endpoint).unwrap();
         let target = Target {
             account: id.clone(),
-            provider: CODEX.into(),
+            provider: Provider::Codex.as_str().into(),
         };
 
         // 1. Available (even when Plus plan has credits.has_credits=false).

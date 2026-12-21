@@ -244,20 +244,109 @@ pub(super) async fn send(
     }
 }
 
+/// Unfinished invite or removal work persisted in the invite log for `converge`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum InvitePendingState {
+    #[default]
+    None,
+    /// An invite left a retryable gateway outcome.
+    Invited,
+    /// A removal or restriction of the person is not yet confirmed for every
+    /// gateway.
+    Removing,
+    /// A new invite was logged while a prior removal was still pending (before
+    /// the person add was confirmed). Removal still takes precedence on crash
+    /// recovery so recorded gateways are not stranded if the person add never
+    /// landed.
+    RemovingAndInvited,
+}
+
+impl InvitePendingState {
+    pub(super) const fn is_pending(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(super) const fn is_invited(self) -> bool {
+        matches!(self, Self::Invited)
+    }
+
+    /// Transition when recording invite intent before the person write lands.
+    /// Preserves an existing pending removal until the person write succeeds.
+    pub(super) const fn with_invite_started(self) -> Self {
+        match self {
+            Self::None | Self::Invited => Self::Invited,
+            Self::Removing | Self::RemovingAndInvited => Self::RemovingAndInvited,
+        }
+    }
+
+    /// Decode legacy v1 invite-log flags without losing an overlapping removal.
+    pub(super) const fn from_legacy_flags(pending_remove: bool, invite_pending: bool) -> Self {
+        match (pending_remove, invite_pending) {
+            (false, false) => Self::None,
+            (false, true) => Self::Invited,
+            (true, false) => Self::Removing,
+            (true, true) => Self::RemovingAndInvited,
+        }
+    }
+
+    pub(super) const fn to_legacy_flags(self) -> (bool, bool) {
+        match self {
+            Self::None => (false, false),
+            Self::Invited => (false, true),
+            Self::Removing => (true, false),
+            Self::RemovingAndInvited => (true, true),
+        }
+    }
+}
+
 /// What the host recorded for one person in one channel.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "WireEntry", into = "WireEntry")]
 pub(super) struct Entry {
     pub channel: Uuid,
     pub person: PublicKey,
     /// Gateway keys an invite added (or intended to add) for the person.
     pub gateways: Vec<PublicKey>,
-    /// A removal or restriction of the person is not yet confirmed for every
-    /// gateway.
+    /// Unfinished invite or removal work for `converge`.
+    pub pending: InvitePendingState,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireEntry {
+    channel: Uuid,
+    person: PublicKey,
+    gateways: Vec<PublicKey>,
     #[serde(default)]
-    pub pending_remove: bool,
-    /// An invite left a retryable gateway outcome.
+    pending_remove: bool,
     #[serde(default)]
-    pub invite_pending: bool,
+    invite_pending: bool,
+}
+
+impl From<WireEntry> for Entry {
+    fn from(wire: WireEntry) -> Self {
+        Self {
+            channel: wire.channel,
+            person: wire.person,
+            gateways: wire.gateways,
+            pending: InvitePendingState::from_legacy_flags(
+                wire.pending_remove,
+                wire.invite_pending,
+            ),
+        }
+    }
+}
+
+impl From<Entry> for WireEntry {
+    fn from(entry: Entry) -> Self {
+        let (pending_remove, invite_pending) = entry.pending.to_legacy_flags();
+        Self {
+            channel: entry.channel,
+            person: entry.person,
+            gateways: entry.gateways,
+            pending_remove,
+            invite_pending,
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -386,14 +475,13 @@ impl InviteLog {
                 channel,
                 person,
                 gateways: Vec::new(),
-                pending_remove: false,
-                invite_pending: false,
+                pending: InvitePendingState::None,
             });
         change(&mut entry);
         file.entries
             .retain(|e| !(e.channel == channel && e.person == person));
         // An unfinished invite is kept even before any gateway is recorded.
-        if !entry.gateways.is_empty() || entry.invite_pending {
+        if !entry.gateways.is_empty() || entry.pending.is_invited() {
             file.entries.push(entry.clone());
         }
         self.write(&file)?;
@@ -495,13 +583,17 @@ pub(super) async fn invite(
     if let Some(write) = person {
         // Intent first: once the person is added, a failed gateway lookup
         // leaves an unfinished invite on record for `converge` and a retry.
-        let was_pending = log
+        let previous_pending = log
             .entry(channel, invitee)?
-            .is_some_and(|entry| entry.invite_pending);
-        log.update(channel, invitee, |entry| entry.invite_pending = true)?;
+            .map_or(InvitePendingState::None, |entry| entry.pending);
+        log.update(channel, invitee, |entry| {
+            entry.pending = entry.pending.with_invite_started();
+        })?;
         let result = send(client, &before, channel, invitee, write).await;
         if let Err(error) = result {
-            log.update(channel, invitee, |entry| entry.invite_pending = was_pending)?;
+            log.update(channel, invitee, |entry| {
+                entry.pending = previous_pending;
+            })?;
             return Ok(person_failed(
                 channel,
                 invitee,
@@ -512,14 +604,15 @@ pub(super) async fn invite(
     }
     // Intent first: if the gateway lookup fails after the person was added,
     // the log still holds an unfinished invite for `converge` and a retry,
-    // even though no gateway is recorded yet.
-    log.update(channel, invitee, |entry| entry.invite_pending = true)?;
+    // even though no gateway is recorded yet. An explicit invite also
+    // supersedes any removal that had not converged.
+    log.update(channel, invitee, |entry| {
+        entry.pending = InvitePendingState::Invited;
+    })?;
     let judged = candidates(client, invitee, now).await?;
     let no_live_grant = !judged
         .iter()
         .any(|(_, verdict)| !matches!(verdict, Err(Status::Expired | Status::Revoked)));
-    // An explicit invite supersedes a removal that had not converged.
-    log.update(channel, invitee, |entry| entry.pending_remove = false)?;
     let record = |key: PublicKey| {
         log.update(channel, invitee, |entry| {
             if !entry.gateways.contains(&key) {
@@ -598,7 +691,11 @@ pub(super) async fn invite(
                 !judged_keys.contains(key) || after.role(channel, key).flatten().is_some()
             });
         }
-        entry.invite_pending = invite_pending;
+        entry.pending = if invite_pending {
+            InvitePendingState::Invited
+        } else {
+            InvitePendingState::None
+        };
     })?;
     let no_grant =
         no_live_grant.then(|| json!({"pubkey": null, "status": Status::NoLiveGrant, "ok": true}));
@@ -644,52 +741,53 @@ pub(super) async fn converge(
     let entries = log.entries()?;
     // Every hosted daemon polls, including gateways without membership grants.
     // Only an empty work queue can succeed without checking the live grant.
-    if !entries.iter().any(|e| e.pending_remove || e.invite_pending) {
+    if !entries.iter().any(|e| e.pending.is_pending()) {
         return Ok(json!({ "results": [] }));
     }
     let (owner, acting) = super::channel_members::acting(client, owner).await?;
     // Only read the roster when an invite may need finishing.
-    let roster = if entries
-        .iter()
-        .any(|e| !e.pending_remove && e.invite_pending)
-    {
+    let roster = if entries.iter().any(|e| e.pending.is_invited()) {
         Some(load(client, owner, acting).await?)
     } else {
         None
     };
     for entry in entries {
-        if entry.pending_remove {
-            let outcome = remove_gateways(client, owner, acting, log, entry.clone()).await?;
-            reports.push(json!({"channel_id": entry.channel, "person": entry.person,
-                                "removed": outcome}));
-        } else if entry.invite_pending {
-            // An unfinished invite is finished only for a person still in the
-            // channel. A person removed since (or never added) is not added
-            // back; their pending flag is dropped instead.
-            let present = roster
-                .as_ref()
-                .and_then(|roster| roster.role(entry.channel, &entry.person))
-                .is_some_and(|role| role.is_some());
-            if !present {
-                log.update(entry.channel, entry.person, |current| {
-                    current.invite_pending = false;
-                })?;
+        match entry.pending {
+            InvitePendingState::Removing | InvitePendingState::RemovingAndInvited => {
+                let outcome = remove_gateways(client, owner, acting, log, entry.clone()).await?;
                 reports.push(json!({"channel_id": entry.channel, "person": entry.person,
-                                    "skipped": "not_a_member"}));
-                continue;
+                                    "removed": outcome}));
             }
-            reports.push(
-                invite(
-                    client,
-                    owner,
-                    acting,
-                    log,
-                    entry.channel,
-                    entry.person,
-                    None,
-                )
-                .await?,
-            );
+            InvitePendingState::Invited => {
+                // An unfinished invite is finished only for a person still in the
+                // channel. A person removed since (or never added) is not added
+                // back; their pending flag is dropped instead.
+                let present = roster
+                    .as_ref()
+                    .and_then(|roster| roster.role(entry.channel, &entry.person))
+                    .is_some_and(|role| role.is_some());
+                if !present {
+                    log.update(entry.channel, entry.person, |current| {
+                        current.pending = InvitePendingState::None;
+                    })?;
+                    reports.push(json!({"channel_id": entry.channel, "person": entry.person,
+                                        "skipped": "not_a_member"}));
+                    continue;
+                }
+                reports.push(
+                    invite(
+                        client,
+                        owner,
+                        acting,
+                        log,
+                        entry.channel,
+                        entry.person,
+                        None,
+                    )
+                    .await?,
+                );
+            }
+            InvitePendingState::None => {}
         }
     }
     Ok(json!({ "results": reports }))
@@ -725,7 +823,7 @@ pub(super) async fn remove_gateways(
 ) -> Result<Vec<Value>, CliError> {
     // Mark pending under the lock, and act on the current logged gateways.
     let entry = log.update(entry.channel, entry.person, |current| {
-        current.pending_remove = true;
+        current.pending = InvitePendingState::Removing;
         for key in &entry.gateways {
             if !current.gateways.contains(key) {
                 current.gateways.push(*key);
@@ -773,7 +871,11 @@ pub(super) async fn remove_gateways(
         .collect();
     log.update(entry.channel, entry.person, |current| {
         current.gateways.retain(|key| !removed.contains(key));
-        current.pending_remove = !remaining.is_empty();
+        current.pending = if remaining.is_empty() {
+            InvitePendingState::None
+        } else {
+            InvitePendingState::Removing
+        };
     })?;
     Ok(rows)
 }

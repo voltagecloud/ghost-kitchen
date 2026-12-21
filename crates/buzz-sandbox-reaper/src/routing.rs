@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::mobile_launch::Registration;
+use crate::mobile_launch::{Registration, RegistrationRouting};
 use crate::work_accounts::{hex, AccountToken, CodexBrokerGrant, Store};
 
 /// Label on every thread pin Secret.
@@ -37,41 +37,106 @@ const PIN_KEY: &str = "pin.json";
 /// Pins read by one editor listing.
 const MAX_PIN_LIST: u32 = 200;
 
-/// The provider name of a Claude subscription account.
-pub(crate) const CLAUDE: &str = "claude";
-pub(crate) const GEMINI: &str = "gemini";
-/// The provider name of a Codex account.
-pub(crate) const CODEX: &str = "codex";
-
-/// Providers whose login a tool run by the agent can read today (same UID,
-/// forwarded MCP environment, readable account volume). A non-owner turn on
-/// one of them needs a runner that proves credential isolation.
-fn tool_readable_provider(provider: &str) -> bool {
-    matches!(provider, CLAUDE | CODEX)
+/// Supported routed work-account subscription providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Provider {
+    Claude,
+    Codex,
+    Gemini,
 }
 
-/// Providers whose accounts serve only the owner, whatever the runner.
-fn owner_only_provider(provider: &str) -> bool {
-    provider == GEMINI
+impl Provider {
+    /// Every supported subscription provider.
+    pub(crate) const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Gemini];
+
+    /// Parse a wire/stored provider identifier.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "gemini" => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase wire/storage spelling.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    /// Human-readable display name for thread notices.
+    pub(crate) const fn display_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Gemini => "Gemini",
+        }
+    }
+
+    /// Kubernetes label keying Pods/Sandboxes running on an account of this provider.
+    pub(crate) const fn account_label(self) -> &'static str {
+        match self {
+            Self::Claude => buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL,
+            Self::Codex => buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL,
+            Self::Gemini => buzz_backend_kubernetes::GEMINI_ACCOUNT_LABEL,
+        }
+    }
+
+    /// Providers whose login a tool run by the agent can read today (same UID,
+    /// forwarded MCP environment, readable account volume). A non-owner turn on
+    /// one of them needs a runner that proves credential isolation.
+    pub(crate) const fn tool_readable(self) -> bool {
+        match self {
+            Self::Claude | Self::Codex => true,
+            Self::Gemini => false,
+        }
+    }
+
+    /// Providers whose accounts serve only the owner, whatever the runner.
+    pub(crate) const fn owner_only(self) -> bool {
+        match self {
+            Self::Gemini => true,
+            Self::Claude | Self::Codex => false,
+        }
+    }
+
+    /// Providers a usage-limit continuation can move off.
+    pub(crate) const fn continues(self) -> bool {
+        match self {
+            Self::Claude | Self::Codex | Self::Gemini => true,
+        }
+    }
+
+    /// Whether `requester` may run on an entry of this provider. The owner always
+    /// may. A shared requester never uses Gemini, and uses Claude and Codex
+    /// only on a runner with `credential_isolation`.
+    pub(crate) const fn serves(self, requester: Requester, credential_isolation: bool) -> bool {
+        match requester {
+            Requester::Owner => true,
+            Requester::Shared => {
+                !self.owner_only() && (credential_isolation || !self.tool_readable())
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Whether `requester` may run on an entry of `provider`. The owner always
 /// may. A shared requester never uses Gemini, and uses Claude and Codex
 /// only on a runner with `credential_isolation`. The requester never picks
 /// the account: this only filters the owner's own list.
-pub(crate) fn serves(requester: Requester, provider: &str, credential_isolation: bool) -> bool {
-    match requester {
-        Requester::Owner => true,
-        Requester::Shared => {
-            !owner_only_provider(provider)
-                && (credential_isolation || !tool_readable_provider(provider))
-        }
-    }
-}
-
-/// Providers a usage-limit continuation can move off.
-fn continues(provider: &str) -> bool {
-    matches!(provider, CLAUDE | CODEX | GEMINI)
+pub(crate) fn serves(requester: Requester, provider: Provider, credential_isolation: bool) -> bool {
+    provider.serves(requester, credential_isolation)
 }
 
 /// The manager's routing switch, from its configuration. Routing is on
@@ -354,7 +419,7 @@ pub(crate) struct Pooling<'a> {
     pub(crate) fallback: Fallback,
     /// Providers this launch can start ([`compatible_providers`]). A pool
     /// account of any other provider is skipped.
-    pub(crate) compatible: &'a [&'a str],
+    pub(crate) compatible: &'a [Provider],
     /// Spreads new threads across the free accounts of a tier: the same
     /// thread always gets the same account of the same free set.
     pub(crate) spread: u64,
@@ -436,17 +501,20 @@ fn from_pool(
             let Some(account) = store.get(id) else {
                 continue;
             };
+            let Some(provider) = Provider::parse(&account.provider) else {
+                continue;
+            };
             if account.status != Status::Ready
                 || account.is_token_expired(now)
                 || selector
                     .provider
                     .as_deref()
-                    .is_some_and(|provider| provider != account.provider)
-                || !pooling.compatible.contains(&account.provider.as_str())
+                    .is_some_and(|wanted| wanted != account.provider)
+                || !pooling.compatible.contains(&provider)
             {
                 continue;
             }
-            if !serves(requester, &account.provider, credential_isolation) {
+            if !serves(requester, provider, credential_isolation) {
                 walk.skipped = true;
                 continue;
             }
@@ -542,7 +610,9 @@ pub(crate) fn select_at(
                 }
             }
         };
-        if !serves(requester, &route.provider, credential_isolation) {
+        if Provider::parse(&route.provider)
+            .is_some_and(|provider| !serves(requester, provider, credential_isolation))
+        {
             walk.skipped = true;
             continue;
         }
@@ -698,33 +768,38 @@ pub(crate) async fn resolve_binding(
         .as_str()
         .filter(|c| !c.is_empty())
         .zip(scope["thread_root"].as_str().filter(|r| !r.is_empty()));
-    // Automatic routing covers channel threads. A direct-message session of
-    // a worker without a custom list keeps the developer profile, as before,
-    // without reading any routing state; an explicit `auto`, like a custom
-    // list, needs a thread.
-    if saved.routes.is_empty() && thread.is_none() && saved.mode != Some(Setting::Auto) {
-        return Ok(None);
-    }
-    let (routes, loaded, auto_pool) = if saved.routes.is_empty() {
-        let effective = crate::auto_routing::effective(client, namespace, policy, saved).await?;
-        let unrouted = |store, live_only| {
-            unrouted(
-                client, namespace, saved, thread, store, requester, live_only, policy,
-            )
-        };
-        match effective {
-            Effective::Auto {
-                routes,
-                pool,
-                store,
-            } => (routes, Some(store), Some(pool)),
-            _ if expected.is_some() => return Err(Refusal::ContinuationChanged.reply(None)),
-            Effective::Disconnected(store) => return unrouted(Some(store), false).await,
-            Effective::Off => return unrouted(None, true).await,
-            Effective::Developer => return Ok(None),
+    let (routes, loaded, auto_pool, fallback) = match saved.routing() {
+        Some(RegistrationRouting::CustomListV2(custom)) => {
+            (custom.routes.to_vec(), None, None, custom.policy.fallback)
         }
-    } else {
-        (saved.routes.clone(), None, None)
+        Some(RegistrationRouting::UnroutedV1 | RegistrationRouting::AutomaticV2(_)) => {
+            // Automatic routing covers channel threads. A direct-message session of
+            // a worker without a custom list keeps the developer profile, as before,
+            // without reading any routing state; an explicit `auto`, like a custom
+            // list, needs a thread.
+            if thread.is_none() && saved.mode != Some(Setting::Auto) {
+                return Ok(None);
+            }
+            let effective =
+                crate::auto_routing::effective(client, namespace, policy, saved).await?;
+            let unrouted = |store, live_only| {
+                unrouted(
+                    client, namespace, saved, thread, store, requester, live_only, policy,
+                )
+            };
+            match effective {
+                Effective::Auto {
+                    routes,
+                    pool,
+                    store,
+                } => (routes, Some(store), Some(pool), Fallback::None),
+                _ if expected.is_some() => return Err(Refusal::ContinuationChanged.reply(None)),
+                Effective::Disconnected(store) => return unrouted(Some(store), false).await,
+                Effective::Off => return unrouted(None, true).await,
+                Effective::Developer => return Ok(None),
+            }
+        }
+        None => return Err(Refusal::Store.reply(None)),
     };
     let auto = loaded.is_some();
     if !policy.enabled {
@@ -748,11 +823,7 @@ pub(crate) async fn resolve_binding(
     let pool = auto_pool.unwrap_or_else(|| store.pool.clone());
     let pooling = Pooling {
         pool: &pool,
-        fallback: if auto {
-            Fallback::None
-        } else {
-            saved.policy.fallback
-        },
+        fallback,
         compatible: compatible_providers(saved),
         spread: spread(channel, root),
     };
@@ -818,10 +889,10 @@ pub(crate) async fn resolve_binding(
         // thread continues on the next eligible account of the list.
         // The move applies to every requester, within the owner's own list;
         // a requester the pin's provider does not serve is refused first.
-        if !continues(&pin.provider)
-            || !serves(requester, &pin.provider, policy.credential_isolation)
-            || exhausted(&pin.account).is_none()
-        {
+        let can_continue = Provider::parse(&pin.provider).is_some_and(|provider| {
+            provider.continues() && serves(requester, provider, policy.credential_isolation)
+        });
+        if !can_continue || exhausted(&pin.account).is_none() {
             return pinned(pin, &store, requester, policy.credential_isolation);
         }
         check_at(&pin.route(), &store, now).map_err(|refusal| refusal.reply(None))?;
@@ -875,7 +946,9 @@ pub(crate) async fn resolve_binding(
     .map_err(|(refusal, entry)| refusal.reply(entry))?;
     // Never strand a new thread on a provider this launch cannot run.
     // Direct deploys can change the command after the owner saved a list.
-    if !compatible_providers(saved).contains(&route.provider.as_str()) {
+    if !Provider::parse(&route.provider)
+        .is_some_and(|provider| compatible_providers(saved).contains(&provider))
+    {
         return Err(Refusal::ProviderMismatch.reply(None));
     }
     let mut pin = template.clone();
@@ -1108,7 +1181,9 @@ fn pinned(
     credential_isolation: bool,
 ) -> Result<Option<Pinned>, Value> {
     let route = pin.route();
-    if !serves(requester, &route.provider, credential_isolation) {
+    if Provider::parse(&route.provider)
+        .is_some_and(|provider| !serves(requester, provider, credential_isolation))
+    {
         return Err(Refusal::OwnerOnly.reply(None));
     }
     check(&route, store).map_err(|refusal| refusal.reply(None))?;
@@ -1264,31 +1339,31 @@ const RUNNER_STRIPPED: &[&str] = &[
 /// A routed launch of any of these harnesses can run on an account of any of
 /// these providers: delivery replaces the harness with the account's own
 /// ([`Delivery::apply`]), so a worker is never bound to one subscription.
-pub(crate) fn harness_provider(command: Option<&str>) -> Option<&'static str> {
+pub(crate) fn harness_provider(command: Option<&str>) -> Option<Provider> {
     match command.and_then(|cmd| cmd.rsplit('/').next()) {
-        Some("claude-agent-acp") => Some(CLAUDE),
-        Some("codex-acp" | "codex") => Some(CODEX),
-        Some("agy") => Some(GEMINI),
+        Some("claude-agent-acp") => Some(Provider::Claude),
+        Some("codex-acp" | "codex") => Some(Provider::Codex),
+        Some("agy") => Some(Provider::Gemini),
         _ => None,
     }
 }
 
 /// The harness provider of a command that a Claude or Codex delivery can
 /// replace, or the provider-mismatch refusal.
-fn switchable(command: Option<&str>) -> Result<&'static str, Value> {
+fn switchable(command: Option<&str>) -> Result<Provider, Value> {
     harness_provider(command).ok_or_else(|| Refusal::ProviderMismatch.reply(None))
 }
 
 /// Which account types this launch can use, independent of enrollment or quota.
 /// The order editor and first pin must agree with the checks in [`deliver`].
 /// The worker's own provider comes first.
-pub(crate) fn compatible_providers(saved: &Registration) -> &'static [&'static str] {
+pub(crate) fn compatible_providers(saved: &Registration) -> &'static [Provider] {
     let launch = &saved.payload["launch"];
     match harness_provider(launch["command"].as_str()) {
-        Some(CODEX) => &[CODEX, CLAUDE, GEMINI],
-        Some(CLAUDE) => &[CLAUDE, CODEX, GEMINI],
-        Some(_) => &[GEMINI, CLAUDE, CODEX],
-        None if launch.is_object() => &[GEMINI],
+        Some(Provider::Codex) => &[Provider::Codex, Provider::Claude, Provider::Gemini],
+        Some(Provider::Claude) => &[Provider::Claude, Provider::Codex, Provider::Gemini],
+        Some(Provider::Gemini) => &[Provider::Gemini, Provider::Claude, Provider::Codex],
+        None if launch.is_object() => &[Provider::Gemini],
         None => &[],
     }
 }
@@ -1435,10 +1510,18 @@ impl Delivery {
             for map in maps.iter_mut() {
                 strip_codex_overrides(map);
             }
-            let resolved_model =
-                route_model(model.as_ref(), harness == CODEX, *policy_active, &mut maps);
-            let resolved_effort =
-                route_effort(effort.as_ref(), harness == CODEX, *policy_active, &mut maps);
+            let resolved_model = route_model(
+                model.as_ref(),
+                harness == Provider::Codex,
+                *policy_active,
+                &mut maps,
+            );
+            let resolved_effort = route_effort(
+                effort.as_ref(),
+                harness == Provider::Codex,
+                *policy_active,
+                &mut maps,
+            );
             if let Some(model) = resolved_model {
                 env.insert("BUZZ_ACP_MODEL".into(), model);
             }
@@ -1520,13 +1603,13 @@ impl Delivery {
             ];
             let resolved_model = route_model(
                 model.as_ref(),
-                harness == Some(GEMINI),
+                harness == Some(Provider::Gemini),
                 *policy_active,
                 &mut maps,
             );
             let resolved_effort = route_effort(
                 effort.as_ref(),
-                harness == Some(GEMINI),
+                harness == Some(Provider::Gemini),
                 *policy_active,
                 &mut maps,
             );
@@ -1570,7 +1653,7 @@ impl Delivery {
             .as_mut()
             .ok_or_else(|| Refusal::ProviderMismatch.reply(None))?;
         let harness = switchable(launch.command.as_deref())?;
-        if harness != CLAUDE {
+        if harness != Provider::Claude {
             launch.command = Some("claude-agent-acp".into());
             launch.args.clear();
         }
@@ -1580,7 +1663,7 @@ impl Delivery {
             &mut deploy.agent.env_vars,
             &mut *env,
         ];
-        if harness == CODEX {
+        if harness == Provider::Codex {
             // The Codex harness's own settings stay off a Claude runner, at
             // every tier the Codex delivery scrubs.
             for map in maps.iter_mut() {
@@ -1590,11 +1673,15 @@ impl Delivery {
                 });
             }
         }
-        let resolved_model =
-            route_model(model.as_ref(), harness == CLAUDE, *policy_active, &mut maps);
+        let resolved_model = route_model(
+            model.as_ref(),
+            harness == Provider::Claude,
+            *policy_active,
+            &mut maps,
+        );
         let resolved_effort = route_effort(
             effort.as_ref(),
-            harness == CLAUDE,
+            harness == Provider::Claude,
             *policy_active,
             &mut maps,
         );
@@ -1878,7 +1965,7 @@ async fn busy_accounts(
         )
         .filter(|id| {
             store.get(id).is_some_and(|account| {
-                account.provider == CLAUDE && account.claude_token().is_none()
+                account.provider == Provider::Claude.as_str() && account.claude_token().is_none()
             })
         })
         .filter_map(|id| Some((id, claude_key(id)?)))
@@ -1912,154 +1999,161 @@ pub(crate) async fn deliver(
     scope: &Value,
     pinned: &Pinned,
 ) -> Result<Delivery, Value> {
-    if pinned.route.provider == GEMINI {
-        if !saved.payload["launch"].is_object() {
-            return Err(Refusal::Undeliverable.reply(None));
+    let provider = Provider::parse(&pinned.route.provider)
+        .ok_or_else(|| Refusal::Undeliverable.reply(None))?;
+    match provider {
+        Provider::Gemini => {
+            if !saved.payload["launch"].is_object() {
+                return Err(Refusal::Undeliverable.reply(None));
+            }
+            let store = Store::load(client.clone(), namespace, saved.owner).await?;
+            check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
+            let login = store
+                .get(&pinned.route.account)
+                .and_then(|account| account.gemini_login.clone())
+                .ok_or_else(|| Refusal::NotEnrolled.reply(None))?;
+            let key =
+                claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
+            let policy_active = store.model_policy.is_some() || saved.level.is_some();
+            let resolved = crate::model_policy::resolve_target(
+                pinned.route.model.as_deref(),
+                store.model_policy.as_ref(),
+                saved.level.as_deref(),
+                Provider::Gemini,
+            );
+            Ok(Delivery::Gemini {
+                key: key.to_owned(),
+                login: login.clone(),
+                model: resolved.model,
+                effort: resolved.effort,
+                policy_active,
+                admission: Admission {
+                    owner: saved.owner,
+                    route: pinned.route.clone(),
+                    login: Some(login),
+                    codex: None,
+                    codex_grant: None,
+                    claude_token: None,
+                },
+            })
         }
-        let store = Store::load(client.clone(), namespace, saved.owner).await?;
-        check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
-        let login = store
-            .get(&pinned.route.account)
-            .and_then(|account| account.gemini_login.clone())
-            .ok_or_else(|| Refusal::NotEnrolled.reply(None))?;
-        let key = claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
-        let policy_active = store.model_policy.is_some() || saved.level.is_some();
-        let resolved = crate::model_policy::resolve_target(
-            pinned.route.model.as_deref(),
-            store.model_policy.as_ref(),
-            saved.level.as_deref(),
-            GEMINI,
-        );
-        return Ok(Delivery::Gemini {
-            key: key.to_owned(),
-            login: login.clone(),
-            model: resolved.model,
-            effort: resolved.effort,
-            policy_active,
-            admission: Admission {
-                owner: saved.owner,
-                route: pinned.route.clone(),
-                login: Some(login),
-                codex: None,
-                codex_grant: None,
-                claude_token: None,
-            },
-        });
-    }
-    if pinned.route.provider == CODEX {
-        switchable(saved.payload["launch"]["command"].as_str())?;
-        let store = Store::load(client.clone(), namespace, saved.owner).await?;
-        check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
-        let account = store
-            .get(&pinned.route.account)
-            .ok_or_else(|| Refusal::Unknown.reply(None))?;
-        let (credential, codex_token, codex_grant) = if let Some(grant) = account.codex_grant() {
-            (
-                CodexCredential::Grant(grant.clone()),
-                None,
-                Some(grant.clone()),
-            )
-        } else if let Some(token) = account.worker_token() {
-            (
-                CodexCredential::Token(token.clone()),
-                Some(token.clone()),
-                None,
-            )
-        } else {
-            return Err(Refusal::NotEnrolled.reply(None));
-        };
-        // The existing runner IAM role can read only the model-free profile.
-        // A Codex runner mounts no account volume.
-        let runner = policy
-            .claude
-            .as_ref()
-            .ok_or_else(|| Refusal::Undeliverable.reply(None))?;
-        let profile = runner
-            .profiles
-            .get(&saved.owner)
-            .ok_or_else(|| Refusal::Undeliverable.reply(None))?;
-        let key = claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
-        sync_routed_profile(&runner.store, profile).await?;
-        let policy_active = store.model_policy.is_some() || saved.level.is_some();
-        let resolved = crate::model_policy::resolve_target(
-            pinned.route.model.as_deref(),
-            store.model_policy.as_ref(),
-            saved.level.as_deref(),
-            CODEX,
-        );
-        return Ok(Delivery::Codex {
-            key: key.into(),
-            credential,
-            model: resolved.model,
-            effort: resolved.effort,
-            policy_active,
-            service_account: runner.service_account.clone(),
-            profile: profile.routed.clone(),
-            admission: Admission {
-                owner: saved.owner,
-                route: pinned.route.clone(),
-                login: None,
-                codex: codex_token,
-                codex_grant,
-                claude_token: None,
-            },
-        });
-    }
-    if pinned.route.provider != CLAUDE {
-        return Err(Refusal::Undeliverable.reply(None));
-    }
-    let runner = policy
-        .claude
-        .as_ref()
-        .ok_or_else(|| Refusal::ClaudeDisabled.reply(None))?;
-    let profile = runner
-        .profiles
-        .get(&saved.owner)
-        .ok_or_else(|| Refusal::ClaudeDisabled.reply(None))?;
-    switchable(saved.payload["launch"]["command"].as_str())?;
-    let store = Store::load(client.clone(), namespace, saved.owner).await?;
-    check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
-    let key = claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
-    let token = store
-        .get(&pinned.route.account)
-        .and_then(|account| account.claude_token())
-        .cloned();
-    // Only legacy PVC-only Claude accounts (no setup token) require the 1-pod
-    // `runner_busy` lock. Setup-token Claude accounts share across unlimited
-    // concurrent pods via each pod's launch Secret.
-    if token.is_none() {
-        let channel = scope["channel_id"].as_str().unwrap_or_default();
-        let root = scope["thread_root"].as_str().unwrap_or_default();
-        if runner_busy(client, namespace, key, Some((saved.agent, channel, root))).await? {
-            return Err(Refusal::Busy.reply(None));
+        Provider::Codex => {
+            switchable(saved.payload["launch"]["command"].as_str())?;
+            let store = Store::load(client.clone(), namespace, saved.owner).await?;
+            check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
+            let account = store
+                .get(&pinned.route.account)
+                .ok_or_else(|| Refusal::Unknown.reply(None))?;
+            let (credential, codex_token, codex_grant) = if let Some(grant) = account.codex_grant()
+            {
+                (
+                    CodexCredential::Grant(grant.clone()),
+                    None,
+                    Some(grant.clone()),
+                )
+            } else if let Some(token) = account.worker_token() {
+                (
+                    CodexCredential::Token(token.clone()),
+                    Some(token.clone()),
+                    None,
+                )
+            } else {
+                return Err(Refusal::NotEnrolled.reply(None));
+            };
+            // The existing runner IAM role can read only the model-free profile.
+            // A Codex runner mounts no account volume.
+            let runner = policy
+                .claude
+                .as_ref()
+                .ok_or_else(|| Refusal::Undeliverable.reply(None))?;
+            let profile = runner
+                .profiles
+                .get(&saved.owner)
+                .ok_or_else(|| Refusal::Undeliverable.reply(None))?;
+            let key =
+                claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
+            sync_routed_profile(&runner.store, profile).await?;
+            let policy_active = store.model_policy.is_some() || saved.level.is_some();
+            let resolved = crate::model_policy::resolve_target(
+                pinned.route.model.as_deref(),
+                store.model_policy.as_ref(),
+                saved.level.as_deref(),
+                Provider::Codex,
+            );
+            Ok(Delivery::Codex {
+                key: key.into(),
+                credential,
+                model: resolved.model,
+                effort: resolved.effort,
+                policy_active,
+                service_account: runner.service_account.clone(),
+                profile: profile.routed.clone(),
+                admission: Admission {
+                    owner: saved.owner,
+                    route: pinned.route.clone(),
+                    login: None,
+                    codex: codex_token,
+                    codex_grant,
+                    claude_token: None,
+                },
+            })
+        }
+        Provider::Claude => {
+            let runner = policy
+                .claude
+                .as_ref()
+                .ok_or_else(|| Refusal::ClaudeDisabled.reply(None))?;
+            let profile = runner
+                .profiles
+                .get(&saved.owner)
+                .ok_or_else(|| Refusal::ClaudeDisabled.reply(None))?;
+            switchable(saved.payload["launch"]["command"].as_str())?;
+            let store = Store::load(client.clone(), namespace, saved.owner).await?;
+            check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
+            let key =
+                claude_key(&pinned.route.account).ok_or_else(|| Refusal::Unknown.reply(None))?;
+            let token = store
+                .get(&pinned.route.account)
+                .and_then(|account| account.claude_token())
+                .cloned();
+            // Only legacy PVC-only Claude accounts (no setup token) require the 1-pod
+            // `runner_busy` lock. Setup-token Claude accounts share across unlimited
+            // concurrent pods via each pod's launch Secret.
+            if token.is_none() {
+                let channel = scope["channel_id"].as_str().unwrap_or_default();
+                let root = scope["thread_root"].as_str().unwrap_or_default();
+                if runner_busy(client, namespace, key, Some((saved.agent, channel, root))).await? {
+                    return Err(Refusal::Busy.reply(None));
+                }
+            }
+            sync_routed_profile(&runner.store, profile).await?;
+            let policy_active = store.model_policy.is_some() || saved.level.is_some();
+            let resolved = crate::model_policy::resolve_target(
+                pinned.route.model.as_deref(),
+                store.model_policy.as_ref(),
+                saved.level.as_deref(),
+                Provider::Claude,
+            );
+            Ok(Delivery::Claude {
+                key: key.to_owned(),
+                service_account: runner.service_account.clone(),
+                profile: profile.routed.clone(),
+                isolated: policy.credential_isolation,
+                token: token.clone(),
+                model: resolved.model,
+                effort: resolved.effort,
+                policy_active,
+                admission: Admission {
+                    owner: saved.owner,
+                    route: pinned.route.clone(),
+                    login: None,
+                    codex: None,
+                    codex_grant: None,
+                    claude_token: token,
+                },
+            })
         }
     }
-    sync_routed_profile(&runner.store, profile).await?;
-    let policy_active = store.model_policy.is_some() || saved.level.is_some();
-    let resolved = crate::model_policy::resolve_target(
-        pinned.route.model.as_deref(),
-        store.model_policy.as_ref(),
-        saved.level.as_deref(),
-        CLAUDE,
-    );
-    Ok(Delivery::Claude {
-        key: key.to_owned(),
-        service_account: runner.service_account.clone(),
-        profile: profile.routed.clone(),
-        isolated: policy.credential_isolation,
-        token: token.clone(),
-        model: resolved.model,
-        effort: resolved.effort,
-        policy_active,
-        admission: Admission {
-            owner: saved.owner,
-            route: pinned.route.clone(),
-            login: None,
-            codex: None,
-            codex_grant: None,
-            claude_token: token,
-        },
-    })
 }
 
 /// Resolve and deliver in one step, as every launch path calls it. `None`
@@ -2109,10 +2203,11 @@ pub(crate) async fn thread_on_owner_subscription(
             .as_ref()
             .and_then(|data| data.get(PIN_KEY))
             .and_then(|data| serde_json::from_slice::<Pin>(&data.0).ok())
-            .is_none_or(|pin| {
-                owner_only_provider(&pin.provider)
-                    || (!credential_isolation
-                        && ((claude_enabled && pin.provider == CLAUDE) || pin.provider == CODEX))
+            .is_none_or(|pin| match Provider::parse(&pin.provider) {
+                Some(Provider::Gemini) => true,
+                Some(Provider::Claude) => !credential_isolation && claude_enabled,
+                Some(Provider::Codex) => !credential_isolation,
+                None => false,
             })),
         Err(_) => Err(()),
     }
@@ -2245,24 +2340,31 @@ pub(crate) async fn plan_provider_deploy(
         if saved.owner != owner || saved.agent != agent {
             continue;
         }
-        if !saved.supported()
-            || !crate::mobile_launch::labelled(secret, &saved)
+        let Some(routing) = saved.routing() else {
+            return Err(Refusal::Store.reply(None));
+        };
+        if !crate::mobile_launch::labelled(secret, &saved)
             || secret.metadata.name.as_deref()
                 != Some(&Registration::name(owner, agent, &saved.relay))
         {
             return Err(Refusal::Store.reply(None));
         }
-        if saved.routes.is_empty() {
-            // A bound automatic setting applies on its own relay spelling.
-            if saved.relay == relay {
-                bound = saved.automatic;
+        match routing {
+            RegistrationRouting::AutomaticV2(auto) => {
+                // A bound automatic setting applies on its own relay spelling.
+                if saved.relay == relay {
+                    bound = Some(auto.setting());
+                }
+                continue;
             }
-            continue;
+            RegistrationRouting::CustomListV2(_) => {
+                if saved.relay != relay {
+                    return Err(Refusal::RelayMismatch.reply(None));
+                }
+                routed = Some((saved, secret.metadata.resource_version.clone()));
+            }
+            RegistrationRouting::UnroutedV1 => return Err(Refusal::Store.reply(None)),
         }
-        if saved.relay != relay {
-            return Err(Refusal::RelayMismatch.reply(None));
-        }
-        routed = Some((saved, secret.metadata.resource_version.clone()));
     }
     match routed {
         Some((mut saved, scanned)) => {
@@ -2329,7 +2431,7 @@ pub(crate) async fn plan_provider_deploy(
                 json!({"command": launch.command, "env": launch.env,
                     "policy_env": launch.policy_env})
             });
-            let saved = Registration {
+            let mut saved = Registration {
                 version: 1,
                 owner,
                 agent,
@@ -2344,6 +2446,7 @@ pub(crate) async fn plan_provider_deploy(
                 level,
                 mode,
             };
+            saved.sync_version();
             let delivery = route_launch(
                 client,
                 namespace,
@@ -2391,18 +2494,24 @@ async fn deploy_setting(
         .and_then(|data| data.get(crate::mobile_launch::DATA_KEY))
         .and_then(|data| serde_json::from_slice(&data.0).ok())
         .ok_or_else(|| Refusal::Store.reply(None))?;
-    if !saved.supported()
-        || !crate::mobile_launch::labelled(&secret, &saved)
+    let Some(routing) = saved.routing() else {
+        return Err(Refusal::Store.reply(None));
+    };
+    if !crate::mobile_launch::labelled(&secret, &saved)
         || saved.owner != owner
         || saved.agent != agent
         || saved.relay != relay
-        || !saved.routes.is_empty()
     {
         return Err(Refusal::Store.reply(None));
     }
+    let automatic = match routing {
+        RegistrationRouting::UnroutedV1 => None,
+        RegistrationRouting::AutomaticV2(auto) => Some(auto.setting()),
+        RegistrationRouting::CustomListV2(_) => return Err(Refusal::Store.reply(None)),
+    };
     let mode = crate::auto_routing::setting_of(&secret, &saved)
         .map_err(|()| Refusal::Store.reply(None))?;
-    Ok(Some((saved.automatic, mode, saved.level)))
+    Ok(Some((automatic, mode, saved.level)))
 }
 
 #[cfg(test)]

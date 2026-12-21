@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 use crate::manager::{Developer, Manager};
 use crate::marks::{self, Mark};
 use crate::mobile_launch::{relay_endpoint, Registration, Start};
-use crate::routing::{Refusal, CLAUDE, CODEX, GEMINI};
+use crate::routing::{Provider, Refusal};
 use crate::work_accounts::Store;
 
 /// How often stopped runners are looked for. The reaper ends a completed
@@ -76,7 +76,7 @@ pub(crate) struct Stopped {
     /// The Pod's name, which is also its Sandbox's name.
     pub(crate) session: String,
     pub(crate) account: String,
-    pub(crate) provider: &'static str,
+    pub(crate) provider: Provider,
     pub(crate) agent: PublicKey,
     pub(crate) channel: String,
     pub(crate) root: String,
@@ -108,9 +108,9 @@ impl Stopped {
             labels.get(buzz_backend_kubernetes::GEMINI_ACCOUNT_LABEL),
             labels.get(buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL),
         ) {
-            (Some(key), None, None) => (CLAUDE, key),
-            (None, Some(key), None) => (GEMINI, key),
-            (None, None, Some(key)) => (CODEX, key),
+            (Some(key), None, None) => (Provider::Claude, key),
+            (None, Some(key), None) => (Provider::Gemini, key),
+            (None, None, Some(key)) => (Provider::Codex, key),
             _ => return None,
         };
         if !buzz_backend_kubernetes::is_claude_account_key(key) {
@@ -171,7 +171,7 @@ pub(crate) async fn run(manager: Arc<Manager>, relay: String, stop: Cancellation
                 }
             };
             for stopped in pods.iter().filter_map(Stopped::of) {
-                if stopped.provider == CLAUDE && manager.routing().claude.is_none() {
+                if stopped.provider == Provider::Claude && manager.routing().claude.is_none() {
                     continue;
                 }
                 let fresh = seen
@@ -251,13 +251,8 @@ pub(crate) enum Outcome {
 
 type Post<'a> = dyn Fn(String) -> BoxFuture<'a, ()> + Sync + 'a;
 
-fn provider_name(provider: &str) -> &str {
-    match provider {
-        CLAUDE => "Claude",
-        GEMINI => "Gemini",
-        CODEX => "Codex",
-        _ => provider,
-    }
+fn provider_name(provider: Provider) -> &'static str {
+    provider.display_name()
 }
 
 /// Continue one stopped runner's thread. `post` publishes the one notice.
@@ -373,7 +368,10 @@ pub(crate) async fn continue_thread(
     };
     let to = format!(
         "{} ({})",
-        provider_name(&continuation.pinned.route.provider),
+        match Provider::parse(&continuation.pinned.route.provider) {
+            Some(provider) => provider_name(provider),
+            None => continuation.pinned.route.provider.as_str(),
+        },
         alias(&continuation.pinned.route.account)
     );
     post(format!("{from} Continuing on {to}.")).await;

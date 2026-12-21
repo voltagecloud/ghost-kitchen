@@ -591,35 +591,102 @@ pub async fn cmd_remove_repo(
     submit_project(client, builder, None).await
 }
 
+/// Tri-state patch for an optional singleton metadata field on a project.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FieldPatch<T> {
+    #[default]
+    Keep,
+    Clear,
+    Set(T),
+}
+
+impl<T> FieldPatch<T> {
+    /// Build a `FieldPatch` from a CLI `(setter, clear_flag)` pair.
+    /// Rejects contradictory `(Some(_), true)` combinations as a usage error.
+    pub fn from_flags(value: Option<T>, clear: bool, field: &str) -> Result<Self, CliError> {
+        match (value, clear) {
+            (Some(_), true) => Err(CliError::Usage(format!(
+                "cannot specify both --{field} and --clear-{field}"
+            ))),
+            (Some(value), false) => Ok(Self::Set(value)),
+            (None, true) => Ok(Self::Clear),
+            (None, false) => Ok(Self::Keep),
+        }
+    }
+
+    pub const fn is_change(&self) -> bool {
+        !matches!(self, Self::Keep)
+    }
+
+    pub const fn value(&self) -> Option<&T> {
+        match self {
+            Self::Set(value) => Some(value),
+            Self::Keep | Self::Clear => None,
+        }
+    }
+}
+
+/// Typed patch of singleton metadata fields for `buzz projects update`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProjectUpdate<'a> {
+    pub name: FieldPatch<&'a str>,
+    pub description: FieldPatch<&'a str>,
+    pub channel: FieldPatch<&'a str>,
+    pub visibility: FieldPatch<&'a str>,
+}
+
+impl ProjectUpdate<'_> {
+    pub const fn has_mutation(&self) -> bool {
+        self.name.is_change()
+            || self.description.is_change()
+            || self.channel.is_change()
+            || self.visibility.is_change()
+    }
+}
+
+/// Apply `patch` to a project head's tags, stripping `auth` and replacing or
+/// clearing singleton metadata fields while preserving all other tags.
+fn apply_update_tags(head_tags: &[Tag], patch: &ProjectUpdate<'_>) -> Result<Vec<Tag>, CliError> {
+    let mut tags: Vec<Tag> = head_tags
+        .iter()
+        .filter(|t| match tag_name(t) {
+            Some("auth") => false,
+            Some("name") => !patch.name.is_change(),
+            Some("description") => !patch.description.is_change(),
+            Some("buzz-channel") => !patch.channel.is_change(),
+            Some("buzz-visibility") => !patch.visibility.is_change(),
+            _ => true,
+        })
+        .cloned()
+        .collect();
+
+    for (tag, field) in [
+        ("name", patch.name),
+        ("description", patch.description),
+        ("buzz-channel", patch.channel),
+        ("buzz-visibility", patch.visibility),
+    ] {
+        if let Some(value) = field.value() {
+            tags.push(make_tag(&[tag, value])?);
+        }
+    }
+
+    Ok(tags)
+}
+
 /// `buzz projects update`
 ///
 /// Requires at least one setter or clearer; a no-op call is a usage error.
-#[allow(clippy::too_many_arguments)]
 pub async fn cmd_update(
     client: &BuzzClient,
     slug: &str,
-    name: Option<&str>,
-    clear_name: bool,
-    description: Option<&str>,
-    clear_description: bool,
-    channel: Option<&str>,
-    clear_channel: bool,
-    visibility: Option<&str>,
-    clear_visibility: bool,
+    patch: ProjectUpdate<'_>,
 ) -> Result<(), CliError> {
     // Guard: at least one mutation required. The clap `ArgGroup` with
     // `required(true).multiple(true)` enforces this at parse time; this
     // runtime check is a defense-in-depth safety net for callers that invoke
     // `cmd_update` directly (e.g. tests and future programmatic callers).
-    let has_mutation = name.is_some()
-        || clear_name
-        || description.is_some()
-        || clear_description
-        || channel.is_some()
-        || clear_channel
-        || visibility.is_some()
-        || clear_visibility;
-    if !has_mutation {
+    if !patch.has_mutation() {
         return Err(CliError::Usage(
             "buzz projects update requires at least one of: \
              --name, --clear-name, --description, --clear-description, \
@@ -629,10 +696,10 @@ pub async fn cmd_update(
     }
 
     validate_project_slug(slug)?;
-    if let Some(ch) = channel {
+    if let FieldPatch::Set(ch) = patch.channel {
         crate::validate::validate_uuid(ch)?;
     }
-    if let Some(vis) = visibility {
+    if let FieldPatch::Set(vis) = patch.visibility {
         validate_visibility(vis)?;
     }
 
@@ -641,50 +708,7 @@ pub async fn cmd_update(
         .ok_or_else(|| CliError::NotFound(format!("project {slug:?} not found")))?;
     let next_ts = next_timestamp(&head, Timestamp::now())?;
 
-    // Build the new tag set. For each singleton metadata field:
-    //   - setter present: replace value (strip old, append new)
-    //   - clear flag set: drop the tag
-    //   - neither: keep existing
-    // Non-singleton / non-metadata tags (d, a, unknown) are preserved as-is.
-    let singleton_fields = ["name", "description", "buzz-channel", "buzz-visibility"];
-    let mut tags: Vec<Tag> = head
-        .tags
-        .iter()
-        .filter(|t| {
-            if tag_name(t) == Some("auth") {
-                return false;
-            }
-            // Drop singletons we're replacing or clearing.
-            if let Some(field) = tag_name(t) {
-                if singleton_fields.contains(&field) {
-                    let clear = match field {
-                        "name" => clear_name || name.is_some(),
-                        "description" => clear_description || description.is_some(),
-                        "buzz-channel" => clear_channel || channel.is_some(),
-                        "buzz-visibility" => clear_visibility || visibility.is_some(),
-                        _ => false,
-                    };
-                    return !clear;
-                }
-            }
-            true
-        })
-        .cloned()
-        .collect();
-
-    // Append new singleton values.
-    if let Some(n) = name {
-        tags.push(make_tag(&["name", n])?);
-    }
-    if let Some(d) = description {
-        tags.push(make_tag(&["description", d])?);
-    }
-    if let Some(ch) = channel {
-        tags.push(make_tag(&["buzz-channel", ch])?);
-    }
-    if let Some(vis) = visibility {
-        tags.push(make_tag(&["buzz-visibility", vis])?);
-    }
+    let tags = apply_update_tags(head.tags.as_slice(), &patch)?;
 
     let builder = build_project_with_tags(&head.content, tags)
         .map_err(|e| CliError::Other(format!("envelope validation failed: {e}")))?
@@ -865,19 +889,21 @@ pub async fn dispatch(cmd: crate::ProjectsCmd, client: &BuzzClient) -> Result<()
             visibility,
             clear_visibility,
         } => {
-            cmd_update(
-                client,
-                &slug,
-                name.as_deref(),
-                clear_name,
-                description.as_deref(),
-                clear_description,
-                channel.as_deref(),
-                clear_channel,
-                visibility.map(|v| v.as_str()),
-                clear_visibility,
-            )
-            .await
+            let patch = ProjectUpdate {
+                name: FieldPatch::from_flags(name.as_deref(), clear_name, "name")?,
+                description: FieldPatch::from_flags(
+                    description.as_deref(),
+                    clear_description,
+                    "description",
+                )?,
+                channel: FieldPatch::from_flags(channel.as_deref(), clear_channel, "channel")?,
+                visibility: FieldPatch::from_flags(
+                    visibility.map(|v| v.as_str()),
+                    clear_visibility,
+                    "visibility",
+                )?,
+            };
+            cmd_update(client, &slug, patch).await
         }
         ProjectsCmd::Delete { slug } => cmd_delete(client, &slug).await,
     }
@@ -1314,61 +1340,37 @@ mod tests {
         tags
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_update_tags(
-        head_tags: Vec<Tag>,
-        name: Option<&str>,
-        clear_name: bool,
-        description: Option<&str>,
-        clear_description: bool,
-        channel: Option<&str>,
-        clear_channel: bool,
-        visibility: Option<&str>,
-        clear_visibility: bool,
-    ) -> Vec<Tag> {
-        // Replicate the tag-mutation logic from cmd_update (sans relay I/O).
-        let singleton_fields = ["name", "description", "buzz-channel", "buzz-visibility"];
-        let mut tags: Vec<Tag> = head_tags
-            .iter()
-            .filter(|t| {
-                if tag_name(t) == Some("auth") {
-                    return false;
-                }
-                if let Some(field) = tag_name(t) {
-                    if singleton_fields.contains(&field) {
-                        let clear = match field {
-                            "name" => clear_name || name.is_some(),
-                            "description" => clear_description || description.is_some(),
-                            "buzz-channel" => clear_channel || channel.is_some(),
-                            "buzz-visibility" => clear_visibility || visibility.is_some(),
-                            _ => false,
-                        };
-                        return !clear;
-                    }
-                }
-                true
-            })
-            .cloned()
-            .collect();
-        if let Some(n) = name {
-            tags.push(make_test_tag(&["name", n]));
-        }
-        if let Some(d) = description {
-            tags.push(make_test_tag(&["description", d]));
-        }
-        if let Some(ch) = channel {
-            tags.push(make_test_tag(&["buzz-channel", ch]));
-        }
-        if let Some(vis) = visibility {
-            tags.push(make_test_tag(&["buzz-visibility", vis]));
-        }
-        tags
+    #[test]
+    fn field_patch_from_flags_covers_keep_clear_set_and_rejects_conflict() {
+        assert_eq!(
+            FieldPatch::<&str>::from_flags(None, false, "name").unwrap(),
+            FieldPatch::Keep
+        );
+        assert!(!FieldPatch::<&str>::Keep.is_change());
+        assert_eq!(FieldPatch::<&str>::Keep.value(), None);
+
+        assert_eq!(
+            FieldPatch::<&str>::from_flags(None, true, "name").unwrap(),
+            FieldPatch::Clear
+        );
+        assert!(FieldPatch::<&str>::Clear.is_change());
+        assert_eq!(FieldPatch::<&str>::Clear.value(), None);
+
+        assert_eq!(
+            FieldPatch::from_flags(Some("Alpha"), false, "name").unwrap(),
+            FieldPatch::Set("Alpha")
+        );
+        assert!(FieldPatch::Set("Alpha").is_change());
+        assert_eq!(FieldPatch::Set("Alpha").value(), Some(&"Alpha"));
+
+        let conflict = FieldPatch::from_flags(Some("Alpha"), true, "name").unwrap_err();
+        assert!(matches!(conflict, CliError::Usage(_)));
     }
 
     #[test]
     fn update_omission_preserves_existing_field() {
         let head = make_head_tags(&[make_test_tag(&["name", "Old Name"])]);
-        let result = apply_update_tags(head, None, false, None, false, None, false, None, false);
+        let result = apply_update_tags(&head, &ProjectUpdate::default()).unwrap();
         assert!(result.iter().any(|t| tag_value(t) == Some("Old Name")));
     }
 
@@ -1376,16 +1378,13 @@ mod tests {
     fn update_setter_replaces_existing_field() {
         let head = make_head_tags(&[make_test_tag(&["name", "Old Name"])]);
         let result = apply_update_tags(
-            head,
-            Some("New Name"),
-            false,
-            None,
-            false,
-            None,
-            false,
-            None,
-            false,
-        );
+            &head,
+            &ProjectUpdate {
+                name: FieldPatch::Set("New Name"),
+                ..ProjectUpdate::default()
+            },
+        )
+        .unwrap();
         assert!(result.iter().any(|t| tag_value(t) == Some("New Name")));
         assert!(!result.iter().any(|t| tag_value(t) == Some("Old Name")));
     }
@@ -1393,14 +1392,28 @@ mod tests {
     #[test]
     fn update_clear_drops_existing_field() {
         let head = make_head_tags(&[make_test_tag(&["name", "Old Name"])]);
-        let result = apply_update_tags(head, None, true, None, false, None, false, None, false);
+        let result = apply_update_tags(
+            &head,
+            &ProjectUpdate {
+                name: FieldPatch::Clear,
+                ..ProjectUpdate::default()
+            },
+        )
+        .unwrap();
         assert!(!result.iter().any(|t| tag_name(t) == Some("name")));
     }
 
     #[test]
     fn update_clear_visibility_drops_tag() {
         let head = make_head_tags(&[make_test_tag(&["buzz-visibility", "unlisted"])]);
-        let result = apply_update_tags(head, None, false, None, false, None, false, None, true);
+        let result = apply_update_tags(
+            &head,
+            &ProjectUpdate {
+                visibility: FieldPatch::Clear,
+                ..ProjectUpdate::default()
+            },
+        )
+        .unwrap();
         assert!(!result
             .iter()
             .any(|t| tag_name(t) == Some("buzz-visibility")));
@@ -1413,16 +1426,13 @@ mod tests {
         let uuid2 = "00000000-0000-0000-0000-000000000000";
         let head = make_head_tags(&[make_test_tag(&["buzz-channel", uuid1])]);
         let result = apply_update_tags(
-            head,
-            None,
-            false,
-            None,
-            false,
-            Some(uuid2),
-            false,
-            None,
-            false,
-        );
+            &head,
+            &ProjectUpdate {
+                channel: FieldPatch::Set(uuid2),
+                ..ProjectUpdate::default()
+            },
+        )
+        .unwrap();
         let channels: Vec<_> = result
             .iter()
             .filter(|t| tag_name(t) == Some("buzz-channel"))
@@ -1532,14 +1542,9 @@ mod tests {
         let client = crate::client::BuzzClient::new("http://127.0.0.1:9".into(), keys, None, None)
             .expect("client construction");
 
-        let err = cmd_update(
-            &client, "my-slug", None, false, // name / clear_name
-            None, false, // description / clear_description
-            None, false, // channel / clear_channel
-            None, false, // visibility / clear_visibility
-        )
-        .await
-        .expect_err("empty update must fail");
+        let err = cmd_update(&client, "my-slug", ProjectUpdate::default())
+            .await
+            .expect_err("empty update must fail");
 
         assert!(
             matches!(err, CliError::Usage(_)),

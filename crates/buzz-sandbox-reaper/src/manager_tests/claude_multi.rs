@@ -177,7 +177,7 @@ fn stopped(runner: &Runner, account: String, root: &Event, resets_at: Option<i64
         pod: runner.uid.clone(),
         session: runner.name.clone(),
         account,
-        provider: crate::routing::CLAUDE,
+        provider: crate::routing::Provider::Claude,
         agent: agent().public_key(),
         channel: CHANNEL.into(),
         root: root.id.to_hex(),
@@ -233,7 +233,7 @@ async fn codex_limit_continues_on_the_second_enrolled_workspace() {
         &root,
         Some(Timestamp::now().as_secs() as i64 + 3600),
     );
-    stop.provider = crate::routing::CODEX;
+    stop.provider = crate::routing::Provider::Codex;
     let (outcome, posted) = f.continue_thread(&stop).await;
     assert_eq!(outcome, Outcome::Continued, "{posted:?}");
     assert_eq!(posted.len(), 1);
@@ -510,7 +510,7 @@ async fn gemini_limit_keeps_the_pin_when_the_worker_cannot_run_claude() {
     );
     store.accounts.push(Stored {
         id: gemini.clone(),
-        provider: crate::routing::GEMINI.into(),
+        provider: crate::routing::Provider::Gemini.as_str().into(),
         alias: "Gemini A".into(),
         org: None,
         status: Status::Ready,
@@ -542,7 +542,7 @@ async fn gemini_limit_keeps_the_pin_when_the_worker_cannot_run_claude() {
     let pod = f.end_session();
     let tombstone = f.sandbox();
     let mut stop = stopped(&pod, gemini.clone(), &root, None);
-    stop.provider = crate::routing::GEMINI;
+    stop.provider = crate::routing::Provider::Gemini;
 
     let (outcome, notices) = f.continue_thread(&stop).await;
     assert_eq!(outcome, Outcome::Stopped);

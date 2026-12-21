@@ -1339,9 +1339,9 @@ pub(super) async fn set_with(
     let mut gateway_rows: Vec<Vec<Value>> = Vec::new();
     for (channel, key, desired) in &changes {
         let current = before.role(*channel, key).flatten();
-        let entry = log.entry(*channel, *key)?.filter(|entry| {
-            !entry.gateways.is_empty() || entry.invite_pending || entry.pending_remove
-        });
+        let entry = log
+            .entry(*channel, *key)?
+            .filter(|entry| !entry.gateways.is_empty() || entry.pending.is_pending());
         let mut rows = Vec::new();
         // A restriction changes the person's gateways first.
         let restrict =
@@ -1356,9 +1356,13 @@ pub(super) async fn set_with(
             // A removal ends any unfinished invite, so converge cannot add
             // the person back.
             if *desired == Desired::Absent
-                && entry.as_ref().is_some_and(|entry| entry.invite_pending)
+                && entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.pending.is_invited())
             {
-                log.update(*channel, *key, |current| current.invite_pending = false)?;
+                log.update(*channel, *key, |current| {
+                    current.pending = super::channel_invite::InvitePendingState::None;
+                })?;
             }
             if let Some(entry) = entry.clone().filter(|e| !e.gateways.is_empty()) {
                 rows = if *desired == Desired::Guest {
@@ -1370,7 +1374,9 @@ pub(super) async fn set_with(
                             follow_gateways(client, owner, acting, &entry, Desired::Guest).await?;
                         if rows.iter().any(|row| row["ok"] != true) {
                             // `converge` retries with the person's current role.
-                            log.update(*channel, *key, |entry| entry.invite_pending = true)?;
+                            log.update(*channel, *key, |entry| {
+                                entry.pending = super::channel_invite::InvitePendingState::Invited;
+                            })?;
                         }
                         rows
                     } else {
@@ -1413,7 +1419,11 @@ pub(super) async fn set_with(
         };
         if !restrict && *desired != Desired::Absent && !matches!(outcome, Outcome::Refused(_)) {
             let added = current.is_none() && matches!(outcome, Outcome::Sent(_, None));
-            if added || entry.as_ref().is_some_and(|entry| entry.invite_pending) {
+            if added
+                || entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.pending.is_invited())
+            {
                 let report =
                     invite(client, owner, acting, log, *channel, *key, Some(*desired)).await?;
                 rows = report["gateways"].as_array().cloned().unwrap_or_default();

@@ -37,7 +37,7 @@ use crate::acp::{
 };
 use crate::config::{compose_scoped_session_title, DedupMode, PermissionMode};
 use crate::observer;
-use crate::prompt_project::{pick_authoritative_project_home, PromptProjectInfo};
+use crate::prompt_project::{pick_authoritative_project_home, ProjectHomeEvent, PromptProjectInfo};
 use crate::queue::{
     CancelReason, ContextMessage, ConversationContext, FlushBatch, PromptChannelInfo,
     PromptProfile, PromptProfileLookup, ThreadTags,
@@ -4140,10 +4140,10 @@ pub(crate) async fn fetch_project_home_for_channel(
         .ok_or_else(|| ProjectLookupError("relay query failed or timed out after retry".into()))?;
         events.append(&mut page_events);
     }
-    let (projects, repos): (Vec<_>, Vec<_>) = events.into_iter().partition(|event| {
-        event.get("kind").and_then(serde_json::Value::as_u64)
-            == Some(buzz_core::kind::KIND_PROJECT as u64)
-    });
+    let (projects, repos): (Vec<ProjectHomeEvent>, Vec<ProjectHomeEvent>) = events
+        .into_iter()
+        .filter_map(|raw| serde_json::from_value::<ProjectHomeEvent>(raw).ok())
+        .partition(|event| event.kind == buzz_core::kind::KIND_PROJECT as u16);
     Ok(pick_authoritative_project_home(
         &projects,
         &repos,
