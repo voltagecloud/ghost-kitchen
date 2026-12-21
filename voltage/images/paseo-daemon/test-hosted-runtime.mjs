@@ -84,17 +84,48 @@ try {
 }
 assert.equal(launches.length, closed);
 
+// Swap providers while the old discovery is still running. Even two
+// identical drafts must not share the first client's pending promise.
+const started = Promise.withResolvers();
+const release = Promise.withResolvers();
+manager.clients.set("codex", {
+  async listCommands() {
+    started.resolve();
+    await release.promise;
+    return [{ ...command, name: "old" }];
+  },
+});
+const first = list("before");
+await started.promise;
+manager.clients.set("codex", { listCommands: async () => [{ ...command, name: "new" }] });
+const second = list("after");
+await new Promise(resolve => setImmediate(resolve));
+release.resolve();
+assert.equal((await first).commands[0].name, "old");
+assert.equal((await second).commands[0].name, "new");
+assert.equal((await list("cached")).commands[0].name, "new");
+
 const minute = 60_000;
 let now = 5 * minute - 1;
 let busy = true;
-const candidate = (agentId, provider, overrides = {}) => ({
-  agentId, provider, identity: {}, sessionId: agentId, lastActivityAt: 0,
-  isEligible: () => true, canStopRuntime: async () => true,
-  closeIfEligible: async revalidate => revalidate(), ...overrides,
-});
+const candidate = (agentId, provider, overrides = {}) => {
+  const agent = {
+    id: agentId, provider, session: {}, persistence: { sessionId: agentId },
+    owner: agentId === "owned" ? { kind: "daemon" } : undefined,
+    updatedAt: new Date(0),
+  };
+  const [runtime] = AgentManager.prototype.getRuntimeCleanupCandidates.call({
+    registry: {}, agents: new Map([[agentId, agent]]), runtimeCleanupIdentities: new WeakMap(),
+  });
+  return {
+    ...runtime, lastActivityAt: 0,
+    isEligible: () => true, canStopRuntime: async () => true,
+    closeIfEligible: async revalidate => revalidate(), ...overrides,
+  };
+};
 const runtimes = [
   candidate("cold", "codex"), candidate("other", "claude"),
-  candidate("bridge", "buzz-threads"), candidate("new", "codex", { sessionId: null }),
+  candidate("owned", "codex"), candidate("bridge", "buzz-threads"), candidate("new", "codex", { sessionId: null }),
   candidate("running", "claude", { isEligible: () => false }),
   candidate("waiting", "codex"), candidate("parent", "codex"),
   candidate("child", "codex", { parentAgentId: "parent", canStopRuntime: async () => !busy }),
@@ -119,6 +150,6 @@ assert.deepEqual(await sweep(), []);
 now += 5 * minute;
 assert.deepEqual(await sweep(), ["parent", "child"]);
 now = 60 * minute;
-assert.deepEqual(await sweep(), ["bridge"]);
+assert.deepEqual(await sweep(), ["owned", "bridge"]);
 await cleanup.close();
 console.log("Hosted native runtime policy passed");

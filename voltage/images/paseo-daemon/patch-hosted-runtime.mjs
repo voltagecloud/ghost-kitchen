@@ -13,6 +13,21 @@ function patch(file, before, after) {
   writeFileSync(path, source.replace(before, after));
 }
 
+// A client can be replaced while its probe is running. Paseo's in-flight
+// table otherwise coalesces across clients with the same draft config.
+const managerFile = "agent/agent-manager.js";
+patch(managerFile,
+  `const existing = this.draftCommandsInFlight.get(requestKey);
+        if (existing) {
+            return existing;`,
+  `const existing = this.draftCommandsInFlight.get(requestKey);
+        if (existing?.client === client) {
+            return existing.pending;`);
+patch(managerFile, "this.draftCommandsInFlight.get(requestKey) === pending",
+  "this.draftCommandsInFlight.get(requestKey)?.pending === pending");
+patch(managerFile, "this.draftCommandsInFlight.set(requestKey, pending);",
+  "this.draftCommandsInFlight.set(requestKey, { client, pending });");
+
 // Keep only the last matching catalog per provider client. Changing providers,
 // accounts, model or workspace cannot reuse a different draft's commands.
 // AgentManager coalesces concurrent probes and closes the session in finally.
@@ -59,8 +74,11 @@ patch("session.js", `            const agent = !stored?.archivedAt && (existing 
 
 // Change only the minimum wait. Keep Paseo's session handle, family, pending
 // work, provider safety checks and final revalidation inside the close lane.
+patch(managerFile, "parentAgentId: getParentAgentIdFromLabels(agent.labels) ?? undefined,",
+  `parentAgentId: getParentAgentIdFromLabels(agent.labels) ?? undefined,
+                hostedPersonal: !agent.owner && (agent.provider === "codex" || agent.provider === "claude"),`);
 patch("agent/idle-runtime-cleanup/index.js",
   "if (timestamp - idleSince < IDLE_PERIOD_MS)",
-  `const delay = runtime.provider === "codex" || runtime.provider === "claude"
+  `const delay = family.every(member => member.hostedPersonal)
                     ? 5 * 60000 : IDLE_PERIOD_MS;
                 if (timestamp - idleSince < delay)`);
