@@ -517,16 +517,30 @@ pub fn extract_auth_tag_json(event: &nostr::Event) -> Option<String> {
 /// Pure crypto verification — no API tokens, no JWT, no DB token lookups.
 #[tracing::instrument(skip_all, fields(event_id, conn_id))]
 pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state: Arc<AppState>) {
+    handle_auth_tracked(event, conn, state, None).await;
+}
+
+/// Handle a NIP-42 AUTH frame, optionally recording into `line_written` once
+/// the attempt settles its access line (logged or dropped over refusal budget).
+#[tracing::instrument(skip_all, fields(event_id, conn_id))]
+pub(crate) async fn handle_auth_tracked(
+    event: nostr::Event,
+    conn: Arc<ConnectionState>,
+    state: Arc<AppState>,
+    line_written: Option<&std::sync::atomic::AtomicBool>,
+) {
     let event_id_hex = event.id.to_hex();
     let (challenge, conn_id) = {
         match conn.auth_state_snapshot() {
             AuthState::Pending { challenge, .. } => (challenge, conn.conn_id),
             AuthState::Authenticated(_) => {
                 debug!(conn_id = %conn.conn_id, "AUTH received but already authenticated");
-                AuthAttempt::nip42(&conn, event.pubkey, false).log_after_decision(
-                    &conn,
-                    AuthResult::Denied(crate::access::AuthReason::AlreadyAuthenticated),
-                );
+                AuthAttempt::nip42(&conn, event.pubkey, false)
+                    .with_line_written(line_written)
+                    .log_after_decision(
+                        &conn,
+                        AuthResult::Denied(crate::access::AuthReason::AlreadyAuthenticated),
+                    );
                 crate::metrics::record_post_terminal_auth_frame(
                     AuthPostTerminalState::Authenticated,
                 );
@@ -539,10 +553,12 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             }
             AuthState::Failed => {
                 debug!(conn_id = %conn.conn_id, "AUTH received after failed auth");
-                AuthAttempt::nip42(&conn, event.pubkey, false).log_after_decision(
-                    &conn,
-                    AuthResult::Denied(crate::access::AuthReason::AlreadyFailed),
-                );
+                AuthAttempt::nip42(&conn, event.pubkey, false)
+                    .with_line_written(line_written)
+                    .log_after_decision(
+                        &conn,
+                        AuthResult::Denied(crate::access::AuthReason::AlreadyFailed),
+                    );
                 crate::metrics::record_post_terminal_auth_frame(AuthPostTerminalState::Failed);
                 conn.send(RelayMessage::ok(
                     &event_id_hex,
@@ -578,7 +594,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
     {
         Ok(mut auth_ctx) => {
             let pubkey = auth_ctx.pubkey;
-            let attempt = AuthAttempt::nip42(&conn, pubkey, true);
+            let attempt = AuthAttempt::nip42(&conn, pubkey, true).with_line_written(line_written);
 
             conn.community_control.prove_nip_fi_line(pubkey);
             let shadow = conn.community_control.nip_fi_shadow();
@@ -596,7 +612,10 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             if crate::nip_fi_session::enforce_nip_fi_key_pairing(
                 conn.nip_fi_assertion.as_ref(),
                 pubkey,
-                crate::nip_fi_session::PairingDenialTarget::Root(conn.as_ref()),
+                crate::nip_fi_session::PairingDenialTarget::Root {
+                    conn: conn.as_ref(),
+                    line_written,
+                },
             )
             .await
                 == crate::nip_fi_session::PairingOutcome::Denied
@@ -1026,6 +1045,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 return;
             }
             AuthAttempt::nip42(&conn, claimed_pubkey, false)
+                .with_line_written(line_written)
                 .log(AuthResult::Failed(crate::access::auth_error_code(&e)));
             if conn.nip_fi_assertion.is_some() {
                 deny_nip_fi_auth(&conn, nip42_denial_class(&e));
