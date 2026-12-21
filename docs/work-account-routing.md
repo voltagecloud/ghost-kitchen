@@ -116,7 +116,7 @@ This replaced automatic routing over the worker's own provider only (2026-12-19)
 
 #### Requests that name a connector
 
-An operator can set `BUZZ_CONNECTOR_ROUTING_NAMESPACES` on the Sandbox manager to a comma-separated list of configured owner namespaces. The default is empty. This requires the work account broker and the manager image with the worker's pinned Codex CLI.
+Set `BUZZ_CONNECTOR_ROUTING_NAMESPACES` to `"*"` on the Sandbox manager to enable connector routing for all configured owners and all their workspaces. The manager resolves the set at startup, including newly provisioned owners on the next config reload and restart. An explicit comma-separated list restricts rollout to those configured namespaces. An empty setting disables it. This requires the work account broker and the manager image with the worker's pinned Codex CLI.
 
 Start a new thread with a named agent on automatic routing. Ask it to **use** a connector by name, for example “Use Gmail and HubSpot to check the contact” or “Check Google Drive for the proposal.” Gmail, Google Drive, Slack, HubSpot, DocuSign and Grain are supported. Matching is a heuristic for explicit actions close to a service name. A general question about plugins or a request that just mentions email keeps ordinary routing. An owner or a live delegated gateway can make the request. A verified swarm brief can do the same for its own worker. Custom lists, shared requests, scheduled workflows and direct jobs keep their existing rules.
 

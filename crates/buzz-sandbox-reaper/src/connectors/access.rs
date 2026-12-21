@@ -85,15 +85,21 @@ async fn lookup(
     relay: &str,
 ) -> Option<Value> {
     let inventory = manager.routing().connectors.inventory.as_ref()?;
+    let deadline = tokio::time::Instant::now() + super::PROBE_BUDGET;
     let before = snapshot(manager, dev, agent, relay).await?;
     let mut routes = BTreeSet::<Apps>::new();
     let mut incomplete = false;
     for id in before.pool.tiers.iter().flatten() {
-        match inventory.list(&dev.namespace, before.store.get(id)?).await {
-            Ok(apps) => {
+        let probe = inventory.list(&dev.namespace, before.store.get(id)?);
+        match tokio::time::timeout_at(deadline, probe).await {
+            Ok(Ok(apps)) => {
                 routes.insert(apps);
             }
-            Err(()) => incomplete = true,
+            Ok(Err(())) => incomplete = true,
+            Err(_) => {
+                incomplete = true;
+                break;
+            }
         }
     }
     // The owner could have switched this persona off, changed the pool or

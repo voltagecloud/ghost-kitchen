@@ -364,6 +364,61 @@ async fn scheduler_uses_the_verified_worker_brief_and_leaves_the_parent_pin_alon
 }
 
 #[tokio::test]
+async fn a_slow_second_probe_keeps_verified_routes_and_marks_the_report_partial() {
+    use crate::connectors::{App, Apps, Inventory};
+    struct Slow;
+    impl Inventory for Slow {
+        fn list<'a>(
+            &'a self,
+            _: &'a str,
+            account: &'a Stored,
+        ) -> futures_util::future::BoxFuture<'a, Result<Apps, ()>> {
+            Box::pin(async move {
+                if account.alias == "slow" {
+                    std::future::pending().await
+                } else {
+                    Ok([App::Gmail].into())
+                }
+            })
+        }
+    }
+    let mut f = fixture(Value::Null).await;
+    enable_connectors(&mut f, Err(()));
+    f.manager.config.routing.connectors.inventory = Some(Arc::new(Slow));
+    let client = f.manager.cluster();
+    let store = Store::load(client.clone(), NAMESPACE, owner().public_key())
+        .await
+        .unwrap();
+    let fast = store.get(&codex_id()).unwrap().clone();
+    let slow = Stored {
+        id: format!("wa_{}", "s".repeat(26)),
+        alias: "slow".into(),
+        ..fast.clone()
+    };
+    let pool = Pool {
+        tiers: vec![vec![fast.id.clone(), slow.id.clone()]],
+    };
+    Store::write(
+        client,
+        NAMESPACE,
+        owner().public_key(),
+        &store.revision,
+        vec![fast, slow],
+        pool,
+    )
+    .await
+    .unwrap();
+    tokio::time::pause();
+    let event = connector_event(&owner(), "Use Gmail");
+    let response = f.mention(&event, None).await;
+    assert_eq!(response["ok"], true, "{response}");
+    let key = Keys::parse(&f.launch_env(&f.sandbox())["BUZZ_CODER_SECRET"]).unwrap();
+    let answer = ask(&f, &event, &key).await;
+    assert_eq!(answer["status"], "partial", "{answer}");
+    assert_eq!(answer["verified_groups"], json!([["Gmail"]]));
+}
+
+#[tokio::test]
 async fn account_tiers_require_all_apps_on_one_login_and_honor_pool_exclusions() {
     use crate::connectors::{App::*, Apps, Inventory};
     struct Seats;

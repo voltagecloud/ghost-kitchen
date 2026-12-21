@@ -16,6 +16,19 @@ use tokio_tungstenite::tungstenite::Message;
 /// The longest any exchange in these tests may take.
 const BOUND: Duration = Duration::from_secs(20);
 
+#[test]
+fn connector_rollout_expands_only_configured_owners() {
+    let select = |setting| connector_namespaces(setting, ["one", "two"].into_iter());
+    assert_eq!(select(" * ").unwrap(), ["one".into(), "two".into()].into());
+    assert_eq!(select("one, one").unwrap(), ["one".into()].into());
+    assert!(select("").unwrap().is_empty());
+    assert!(select("two, *").is_err());
+    assert!(select("three").is_err());
+    assert!(connector_namespaces("*", std::iter::empty())
+        .unwrap()
+        .is_empty());
+}
+
 /// An in-memory relay: every accepted EVENT is recorded and delivered to the
 /// connections whose subscription matches its kind and `p` tag.
 pub(super) struct FakeRelay {

@@ -17,6 +17,9 @@ mod codex;
 /// Includes queueing for the single probe slot and all eligible accounts.
 pub(crate) const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(55);
 
+// Leave time to recheck the account pool after a slow or queued probe.
+const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(50);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum App {
@@ -256,16 +259,11 @@ impl Eq for Routing {}
 
 impl Routing {
     pub(crate) fn new(
-        namespaces: &str,
+        namespaces: BTreeSet<String>,
         broker: Arc<crate::codex_broker_k8s::WorkAccountCodexBroker>,
     ) -> Self {
         Self {
-            namespaces: namespaces
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect(),
+            namespaces,
             inventory: Some(Arc::new(codex::Codex::new(broker))),
         }
     }
@@ -291,6 +289,7 @@ impl Routing {
             .ok_or(Refusal::Inventory)?;
         let mut unknown = false;
         let mut limited = None;
+        let deadline = tokio::time::Instant::now() + PROBE_BUDGET;
         for tier in &pool.tiers {
             let mut matches = Vec::new();
             for id in tier {
@@ -304,10 +303,12 @@ impl Routing {
                     limited = Some(reset.into_iter().chain(limited.flatten()).min());
                     continue;
                 }
-                match inventory.list(namespace, account).await {
-                    Ok(available) if required.is_subset(&available) => matches.push(id.clone()),
-                    Ok(_) => {}
-                    Err(()) => unknown = true,
+                match tokio::time::timeout_at(deadline, inventory.list(namespace, account)).await {
+                    Ok(Ok(available)) if required.is_subset(&available) => matches.push(id.clone()),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(())) => unknown = true,
+                    Err(_) if matches.is_empty() => return Err(Refusal::Inventory),
+                    Err(_) => break,
                 }
             }
             if !matches.is_empty() {
