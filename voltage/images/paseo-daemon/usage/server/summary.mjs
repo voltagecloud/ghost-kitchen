@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { promisify } from "node:util";
-import { pendingTurns, recorded } from "./ledger.mjs";
+import { coverageGap, pendingTurns, recorded } from "./ledger.mjs";
 import { SHARED_GRANT, loginGroups, loginLabel, providerIdFor, readWorkAccounts, workAccountsFile } from "./work-accounts.mjs";
 
 const brands = { codex: "ChatGPT", claude: "Claude", gemini: "Gemini" };
@@ -55,7 +55,7 @@ export function cachedWorkers(read, { ttlMs = 30000, now = Date.now } = {}) {
   };
 }
 
-export function summary(rows, accounts, remote, env, pending = 0) {
+export function summary(rows, accounts, remote, env, pending = 0, gap = null) {
   // The worker count is a number (older callers), or the CLI's counts and whether it hit its part cap.
   const worker = remote !== null && typeof remote === "object" ? remote.tokens : remote;
   const truncated = remote !== null && typeof remote === "object" && remote.truncated === true;
@@ -92,13 +92,16 @@ export function summary(rows, accounts, remote, env, pending = 0) {
   // A write the ledger could not make yet is queued for recovery. Say so: the total is then a lower bound.
   if (pending > 0) details.push({ id: "pending", label: "Recovery pending",
     value: `${pending} recorded ${pending === 1 ? "turn" : "turns"} not counted yet` });
+  // A turn the ledger could not keep at all (queue full or unwritable) is gone: the total stays a lower bound until its time leaves the 24h window.
+  if (gap) details.push({ id: "incomplete", label: "Incomplete coverage",
+    value: "Some hosted turns could not be recorded; the total is a lower bound until " + new Date(gap.to + 86400000).toISOString() });
   details.unshift({ id: "total", label: "Recorded AI tokens · 24h", value: total });
   details.push({ id: "coverage", label: "Partial coverage", value: "Total: local hosted turns only. Workers: up to 128 transcript parts, may overlap hosted turns" });
-  return { status: "available", planLabel: total + " · Last 24h · Partial" + (pending > 0 ? " · Recovery pending" : ""), windows: [], balances: [], details };
+  return { status: "available", planLabel: total + " · Last 24h · Partial" + (pending > 0 ? " · Recovery pending" : "") + (gap ? " · Incomplete coverage" : ""), windows: [], balances: [], details };
 }
 
 export function createRecordedSource({ env = process.env, readWorkers = workers,
-  readAccounts = () => readWorkAccounts(workAccountsFile(env)), readRows = recorded, readPending = pendingTurns, workerCacheMs = 30000 } = {}) {
+  readAccounts = () => readWorkAccounts(workAccountsFile(env)), readRows = recorded, readPending = pendingTurns, readGap = coverageGap, workerCacheMs = 30000, snapshotAttempts = 3 } = {}) {
   const readCached = cachedWorkers(readWorkers, { ttlMs: workerCacheMs });
   return {
     id: "buzz-hosted-tokens", label: "Recorded AI tokens · 24h",
@@ -106,13 +109,27 @@ export function createRecordedSource({ env = process.env, readWorkers = workers,
       return scope.kind === "global" ? [{ key: "day", input: {} }] : [];
     },
     async fetch() {
-      const [local, work, remote] = await Promise.allSettled([
-        readLocal(readRows, env), readAccounts(), readCached(env),
-      ]);
-      let pending = 0, pendingKnown = true;
-      try { pending = readPending(env); } catch { pendingKnown = false; }
-      const report = summary(local.value ?? [], work.value ?? [], remote.value, env, pending);
+      // The pending count and the rows must describe the same moment. Read the count before and after
+      // the rows (a drain in between would leave stale totals with no warning) and retry until they
+      // agree; if a drain keeps interleaving, report the larger count rather than a clean total.
+      const snapshot = async () => {
+        let before = 0, after = 0, known = true, rows;
+        for (let attempt = 1; ; attempt++) {
+          try { before = readPending(env); } catch { known = false; before = after = 0; }
+          rows = await readLocal(readRows, env);
+          if (!known) break;
+          try { after = readPending(env); } catch { known = false; break; }
+          if (before === after || attempt >= Math.max(1, snapshotAttempts)) break;
+        }
+        return { rows, pending: Math.max(before, after), pendingKnown: known };
+      };
+      const [local, work, remote] = await Promise.allSettled([snapshot(), readAccounts(), readCached(env)]);
+      const { rows = [], pending = 0, pendingKnown = true } = local.value ?? {};
+      let gap = null, gapKnown = true;
+      try { gap = readGap(env); } catch { gapKnown = false; }
+      const report = summary(rows, work.value ?? [], remote.value, env, pending, gap);
       if (!pendingKnown) report.details.push({ id: "Pending", label: "Recovery queue", value: "Unavailable" });
+      if (!gapKnown) report.details.push({ id: "Coverage", label: "Coverage", value: "Unavailable" });
       for (const [id, result] of [["Hosted", local], ["Accounts", work], ["Workers", remote]]) {
         if (result.status === "rejected") report.details.push({ id, label: id, value: "Unavailable" });
       }

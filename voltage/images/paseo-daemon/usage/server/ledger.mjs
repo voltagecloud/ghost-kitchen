@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
-import { appendFileSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 
 const valid = n => Number.isSafeInteger(n) && n >= 0;
 const digest = parts => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -22,10 +22,60 @@ function file(env) {
 // raw thread ids. Replay is idempotent (the turn key is unique in the
 // ledger), keeps each entry's original time and account, and runs in order
 // so a Codex thread's counter advances exactly as it did live.
+//
+// Everything is bounded. The spool never exceeds `maxSpoolBytes`; a completion
+// only stats it (no scan), a synchronous catch-up replays at most `syncBatch`
+// entries and backs off while the ledger stays blocked, and the background
+// timer replays `timerBatch` entries per pass until the backlog is gone. A turn
+// that cannot be kept at all (spool full or unwritable) is never silent: it
+// marks the affected time as incomplete coverage, which reports show until the
+// rolling window has moved past it.
 const spoolFile = env => { const path = file(env); return path && path.replace(/\.sqlite$/, ".pending.jsonl"); };
+const gapFile = env => { const path = file(env); return path && path.replace(/\.sqlite$/, ".gap.json"); };
+const maxSpoolBytes = 128 * 1024;
+const syncBatch = 16;
+const timerBatch = 100;
 const retryTimers = new Map();
 const retryDelayMs = attempt => Math.min(60000, 5000 * 2 ** Math.min(attempt, 4));
 const warn = message => console.warn("[hosted-usage] " + message);
+
+// Consecutive blocked catch-ups per spool: after the second, completions only
+// append (no replay attempt, no database wait) until the backoff has passed.
+const blocks = new Map();
+const blockedState = spool => { let state = blocks.get(spool); if (!state) blocks.set(spool, state = { count: 0, until: 0 }); return state; };
+const noteBlocked = spool => { const state = blockedState(spool); state.count++; state.until = state.count <= 1 ? 0 : Date.now() + Math.min(5000, 250 * 2 ** (state.count - 2)); };
+const noteClear = spool => blocks.delete(spool);
+
+// Turns whose measurement could not be kept at all. Persisted when the volume
+// allows and always held in memory, so reports surface it immediately.
+const gaps = new Map();
+function readGapFile(path) {
+  try {
+    const gap = JSON.parse(readFileSync(path, "utf8"));
+    return valid(gap?.from) && valid(gap?.to) && gap.from <= gap.to ? { from: gap.from, to: gap.to } : null;
+  } catch { return null; }
+}
+const joinGaps = parts => {
+  const known = parts.filter(Boolean);
+  return known.length ? { from: Math.min(...known.map(g => g.from)), to: Math.max(...known.map(g => g.to)) } : null;
+};
+function markGap(env, at, reason) {
+  const path = gapFile(env);
+  if (!path) return;
+  const before = joinGaps([gaps.get(path), readGapFile(path)]);
+  const next = joinGaps([before, { from: at, to: at }]);
+  gaps.set(path, next);
+  try { writeFileSync(path, JSON.stringify(next), { mode: 0o600 }); } catch { /* memory still reports it */ }
+  if (!before || before.to < at - 60000) warn(reason + "; usage coverage is incomplete");
+}
+
+/** The span of hosted turns that were lost, while it still affects the rolling 24h report; otherwise null. */
+export function coverageGap(env = process.env, now = Date.now()) {
+  const path = gapFile(env);
+  if (!path) return null;
+  const gap = joinGaps([gaps.get(path), readGapFile(path)]);
+  return gap && gap.to >= now - day ? gap : null;
+}
 
 function readSpool(path) {
   let text;
@@ -51,10 +101,36 @@ function writeSpool(path, lines) {
   renameSync(temp, path);
 }
 
-/** Readable entries still waiting to be counted. Unreadable lines are set aside, see `quarantine`. */
+/** Readable entries still waiting to be counted. Unreadable lines are set aside, see `drain`. */
 export function pendingTurns(env = process.env) {
   const path = spoolFile(env);
   return path ? readSpool(path).filter(item => item.entry).length : 0;
+}
+
+/** O(1): is anything queued? Any doubt counts as yes. */
+function hasBacklog(spool) {
+  try { return statSync(spool).size > 0; } catch (error) { return error.code !== "ENOENT"; }
+}
+
+function endsWithNewline(path, size) {
+  const fd = openSync(path, "r");
+  try {
+    const last = Buffer.alloc(1);
+    readSync(fd, last, 0, 1, size - 1);
+    return last[0] === 10;
+  } finally { closeSync(fd); }
+}
+
+/** Append to the spool in O(1). Returns false when the spool is full. */
+function enqueue(spool, entry) {
+  let size = 0;
+  try { size = statSync(spool).size; } catch (error) { if (error.code !== "ENOENT") throw error; }
+  // A torn last line (full disk, crash) must not swallow this entry: start it on a fresh line.
+  const prefix = size > 0 && !endsWithNewline(spool, size) ? "\n" : "";
+  const line = prefix + JSON.stringify(entry) + "\n";
+  if (size + Buffer.byteLength(line) > maxSpoolBytes) return false;
+  appendFileSync(spool, line, { mode: 0o600 });
+  return true;
 }
 
 // One transaction per entry. Replays of a landed entry change nothing.
@@ -67,6 +143,9 @@ function commit(path, entry, waitMs, clock) {
       CREATE TABLE IF NOT EXISTS counters (id TEXT PRIMARY KEY, high INTEGER, account TEXT);`);
     db.prepare("DELETE FROM turns WHERE at < ?").run(clock - 2 * day);
     if (db.prepare("SELECT 1 FROM turns WHERE id=?").get(entry.key)) { db.exec("ROLLBACK"); return; }
+    // Older than the ledger keeps rows: outside every window, so nothing is counted. A Codex
+    // counter still advances, or the next entry would count this expired usage as its own.
+    const expired = entry.at < clock - 2 * day;
     let count = entry.tokens;
     let attributed = entry.account;
     if (entry.provider === "codex") {
@@ -81,7 +160,7 @@ function commit(path, entry, waitMs, clock) {
       if (prior && prior.account !== entry.account) attributed = "unknown";
       db.prepare("INSERT OR REPLACE INTO counters VALUES(?,?,?)").run(entry.counter, entry.tokens, entry.account);
     }
-    db.prepare("INSERT INTO turns VALUES(?,?,?,?,?)").run(entry.key, entry.at, entry.provider, attributed, count);
+    if (!expired) db.prepare("INSERT INTO turns VALUES(?,?,?,?,?)").run(entry.key, entry.at, entry.provider, attributed, count);
     db.exec("COMMIT");
   } finally {
     db.close();
@@ -89,29 +168,39 @@ function commit(path, entry, waitMs, clock) {
 }
 
 /**
- * Replay the spool in order; stops at the first entry that still cannot be
- * written so later entries never overtake it. Returns how many readable entries remain blocked.
+ * Replay up to `batch` spool entries in order; stops at the first entry that
+ * still cannot be written so later entries never overtake it. `remaining` is
+ * how many readable entries are still queued, `progressed` whether any line left the spool.
  */
-function drain(env, clock, waitMs) {
+function drain(env, clock, waitMs, batch = timerBatch) {
   const path = file(env);
   const spool = spoolFile(env);
-  if (!path || !spool) return 0;
+  if (!path || !spool) return { remaining: 0, progressed: false };
   const items = readSpool(spool);
-  if (!items.length) return 0;
+  if (!items.length) return { remaining: 0, progressed: false };
   const finished = new Set();
   const bad = [];
-  let failure = null;
+  let tried = 0;
   for (const item of items) {
+    if (tried >= batch) break;
+    tried++;
     if (!item.entry) { bad.push(item.line); finished.add(item.line); continue; }
-    // Older than the ledger keeps rows: outside every window, nothing to count.
-    if (item.entry.at < clock - 2 * day) { finished.add(item.line); continue; }
-    try { commit(path, item.entry, waitMs, clock); finished.add(item.line); } catch (error) { failure = error; break; }
+    try { commit(path, item.entry, waitMs, clock); finished.add(item.line); } catch { break; }
   }
   // A line this process did not finish stays. Re-read just before rewriting so a
   // line appended meanwhile (by an overlapping daemon) is kept, not replaced.
   if (finished.size) {
     // Unreadable lines are kept apart for inspection; they are not retried and not reported as pending.
-    if (bad.length) appendFileSync(spool.replace(/\.pending\.jsonl$/, ".rejected.jsonl"), bad.join("\n") + "\n", { mode: 0o600 });
+    // Their turns are lost, so reports say the coverage is incomplete.
+    if (bad.length) {
+      markGap(env, clock, "an unreadable queued measurement was set aside");
+      const rejected = spool.replace(/\.pending\.jsonl$/, ".rejected.jsonl");
+      try {
+        let size = 0;
+        try { size = statSync(rejected).size; } catch { /* none yet */ }
+        if (size < maxSpoolBytes) appendFileSync(rejected, bad.join("\n") + "\n", { mode: 0o600 });
+      } catch { /* inspection copy only */ }
+    }
     const seen = new Set();
     writeSpool(spool, readSpool(spool).map(item => item.line).filter(line => {
       if (!finished.has(line) || seen.has(line)) return true;
@@ -119,19 +208,23 @@ function drain(env, clock, waitMs) {
       return false;
     }));
   }
-  return failure ? items.filter(item => item.entry && !finished.has(item.line)).length : 0;
+  const remaining = items.filter(item => item.entry && !finished.has(item.line)).length;
+  return { remaining, progressed: finished.size > 0 };
 }
 
-function scheduleRecovery(env, attempt = 0) {
+function scheduleRecovery(env, attempt = 0, delayMs = retryDelayMs(attempt)) {
   const spool = spoolFile(env);
   if (!spool || retryTimers.has(spool)) return;
   const timer = setTimeout(() => {
     retryTimers.delete(spool);
     try {
-      const remaining = drain(env, Date.now(), 250);
-      if (remaining > 0) scheduleRecovery(env, attempt + 1);
+      const { remaining, progressed } = drain(env, Date.now(), 250);
+      if (remaining > 0) {
+        // Progress keeps going at once, batch after batch. A blocked ledger backs off.
+        if (progressed) { noteClear(spool); scheduleRecovery(env, 0, 250); } else scheduleRecovery(env, attempt + 1);
+      } else noteClear(spool);
     } catch { scheduleRecovery(env, attempt + 1); }
-  }, retryDelayMs(attempt));
+  }, delayMs);
   timer.unref?.();
   retryTimers.set(spool, timer);
 }
@@ -139,7 +232,10 @@ function scheduleRecovery(env, attempt = 0) {
 /** At daemon start: count anything a previous process could not write. */
 export function recoverPending(env = process.env, clock = Date.now()) {
   try {
-    if (pendingTurns(env) > 0 && drain(env, clock, 250) > 0) scheduleRecovery(env);
+    const spool = spoolFile(env);
+    if (!spool || !hasBacklog(spool)) return;
+    const { remaining, progressed } = drain(env, clock, 250);
+    if (remaining > 0) scheduleRecovery(env, 0, progressed ? 250 : undefined);
   } catch { scheduleRecovery(env); }
 }
 
@@ -161,20 +257,28 @@ export function recordTurn(agent, turn, measurement, env = process.env, now = Da
   const entry = { key, at: now, provider, account, tokens };
   if (provider === "codex") Object.assign(entry, { counter: digest([provider, session]), last, fresh: fresh === true });
   const spool = spoolFile(env);
-  let waiting = 0;
-  try { waiting = pendingTurns(env); } catch { waiting = 1; }
+  let backedOff = false;
   try {
-    // Older entries first. While one is stuck, a new turn queues behind it
-    // after one short attempt instead of blocking the daemon for the full wait.
-    if (waiting > 0 && drain(env, Math.max(now, Date.now()), 100) > 0) throw new Error("older usage is still pending");
+    // Older entries first. While any wait, a new turn queues behind them. The
+    // check is a stat, the catch-up is short and bounded, and a blocked ledger
+    // is not retried on every completion.
+    if (hasBacklog(spool)) {
+      if (Date.now() < blockedState(spool).until) { backedOff = true; throw new Error("older usage is still pending"); }
+      const { remaining } = drain(env, Math.max(now, Date.now()), 100, syncBatch);
+      if (remaining > 0) throw new Error("older usage is still pending");
+    }
     commit(path, entry, writeWaitMs, now);
+    noteClear(spool);
     return;
   } catch (error) {
-    // Keep the measurement. If even that fails the caller logs it.
-    // A torn last line (full disk, crash) must not swallow this entry: start it on a fresh line.
-    let torn = false;
-    try { torn = !readFileSync(spool, "utf8").endsWith("\n") && statSync(spool).size > 0; } catch { /* no spool yet */ }
-    appendFileSync(spool, (torn ? "\n" : "") + JSON.stringify(entry) + "\n", { mode: 0o600 });
+    if (!backedOff) noteBlocked(spool);
+    // Keep the measurement. If even that fails, say the coverage is incomplete and let the caller log it.
+    let queued;
+    try { queued = enqueue(spool, entry); } catch (queueError) {
+      markGap(env, now, "a token measurement could not be written or queued");
+      throw queueError;
+    }
+    if (!queued) { markGap(env, now, "the usage recovery queue is full"); scheduleRecovery(env); return; }
     warn("a token measurement could not be written and was queued for recovery");
     scheduleRecovery(env);
   }
