@@ -36,6 +36,9 @@ use sha2::{Digest, Sha256};
 use crate::wire::{ErrorCode, ProviderError};
 use crate::{config::ProviderConfig, intent::Fingerprint, naming, pod};
 
+#[path = "brain.rs"]
+mod brain;
+
 #[path = "sandbox_start.rs"]
 mod startup;
 
@@ -291,6 +294,8 @@ fn session_pod(
     let spec = child.spec.as_mut().ok_or("agent Pod has no spec")?;
     if let Some(journal) = &fingerprints.journal {
         journal.mount(spec, generation)?;
+    } else if !cfg.pod_options.brain_reader_accounts.is_empty() {
+        brain::mount(spec, cfg.image.as_str());
     }
     spec.containers[0].termination_message_policy = Some("File".into());
     spec.containers[0]
@@ -465,6 +470,11 @@ impl Fingerprints {
         };
         let mut template = pod::intent_template(cfg, keys());
         template.job_journal = journal.as_ref().map(Journal::intent);
+        if journal.is_some() {
+            // Jobs never mount the reader. Enrolling an interactive session
+            // must not invalidate a running job on the same account.
+            template.pod_options.brain_reader_accounts.clear();
+        }
         let current = template.fingerprint();
         let legacy = if journal.is_some() {
             current.clone()

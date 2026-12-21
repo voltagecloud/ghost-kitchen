@@ -284,7 +284,7 @@ async fn thread_mode_joins_a_teammates_thread_and_waits_only_for_mentioned_agent
     assert_eq!(mentions(&reply), Vec::<String>::new());
     let (done, notes) = h.client.response(3).await;
     assert_eq!(done["result"]["stopReason"], "end_turn");
-    assert_eq!(texts(&notes), Vec::<String>::new());
+    assert!(texts(&notes)[0].contains("@mention"));
 
     // A teammate's live message arrives labelled, outside any prompt.
     h.inject(said(&brandon, team, Some(&root_id), "ok", now()))

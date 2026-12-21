@@ -184,6 +184,7 @@ impl Target {
             .and_then(serde_json::Value::as_object_mut)
         {
             options.remove("eks_irsa");
+            options.remove("brain_reader_accounts");
         }
         // Only the manager's routing selects an enrolled account volume.
         config.remove("claude_account");
@@ -743,7 +744,7 @@ mod tests {
         let mut request: wire::DeployRequest = serde_json::from_value(serde_json::json!({
             "agent": {"relay_url": "wss://r", "private_key_nsec": "nsec1x"},
             "provider_config": {"image": "attacker.invalid/x@sha256:00",
-                "pod_options":{"eks_irsa":{"region":"other","roles":{}}},
+                "pod_options":{"eks_irsa":{"region":"other","roles":{}},"brain_reader_accounts":["dev/runner"]},
                 "sandbox": {"channel_id": uuid::Uuid::new_v4().to_string(),
                     "thread_root": "a".repeat(64)}}
         }))
@@ -752,6 +753,9 @@ mod tests {
         assert_eq!(request.provider_config["image"], image);
         assert!(request.provider_config["pod_options"]
             .get("eks_irsa")
+            .is_none());
+        assert!(request.provider_config["pod_options"]
+            .get("brain_reader_accounts")
             .is_none());
         for field in MANAGED_FIELDS {
             let mut bad = defaults.clone();

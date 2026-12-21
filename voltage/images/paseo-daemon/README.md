@@ -428,7 +428,7 @@ An agent entry cannot use the id `buzz-threads`.
 | --- | --- |
 | **Import session → Show all**, provider **Ghost Kitchen threads** | Lists every thread of your workspace channels. Opening one replays it with each author labelled. |
 | New agent with **Ghost Kitchen threads** in a workspace | Its first message starts a thread in that workspace's channel. No agent is mentioned. |
-| A message without `@Name` | An ordinary reply. No agent is woken and the turn ends at once. |
+| A message without `@Name` | In a thread you or your gateway started with one of your agents, follow-ups keep addressing that agent after it replies. If anyone else has joined the conversation or been addressed, mention the agent explicitly. A plain post then ends with a reminder. |
 | A message with `@Name` of an agent | Wakes that agent, including a teammate's shared agent. The turn stays open until it replies. |
 | A message with a name that matches no member, or several | Fails. Nothing is posted. |
 

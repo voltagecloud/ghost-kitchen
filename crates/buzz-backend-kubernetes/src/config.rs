@@ -152,6 +152,10 @@ pub struct PodOptions {
     /// Mount a short-lived ServiceAccount token so an orchestrating agent can
     /// claim sub-agent Sandboxes (§Sub-agents). Off by default.
     pub enable_subagents: bool,
+    /// Operator opt-in to a read-only Brain mirror for routed sessions.
+    /// Entries are exact namespace/service-account pairs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub brain_reader_accounts: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     /// Run tools in a second container with its own UID that holds no model
     /// credential, reached over a Unix socket. See
@@ -502,6 +506,16 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
             return Err("invalid Codex account launch configuration".into());
         }
     }
+
+    // Keep unrelated sessions' fingerprints stable as the allowlist changes.
+    let routed = claude_account.is_some() || codex_account.is_some() || gemini_account.is_some();
+    pod_options.brain_reader_accounts.retain(|entry| {
+        routed
+            && service_account
+                .as_ref()
+                .is_some_and(|sa| entry == &format!("{namespace}/{sa}"))
+    });
+    pod_options.brain_reader_accounts.dedup();
 
     Ok(ProviderConfig {
         context: optional_string(cfg, "context")?,

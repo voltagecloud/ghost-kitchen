@@ -164,11 +164,10 @@ fn tools_container(cfg: &ProviderConfig, resources: &ResourceRequirements) -> Co
     }
 }
 
-/// Short-lived API credentials for claiming sub-agent Sandboxes. RBAC in the
-/// developer namespace limits the token to SandboxClaims there.
-fn subagent_token_volume() -> Volume {
+/// A short-lived API token. Only mount in the container that needs it.
+pub(super) fn workload_token_volume(name: &str) -> Volume {
     Volume {
-        name: SUBAGENT_TOKEN_VOLUME.to_string(),
+        name: name.to_string(),
         projected: Some(ProjectedVolumeSource {
             default_mode: Some(0o644),
             sources: Some(vec![
@@ -516,7 +515,7 @@ pub fn build_pod(
                     ..Default::default()
                 }];
                 if cfg.pod_options.enable_subagents {
-                    volumes.push(subagent_token_volume());
+                    volumes.push(workload_token_volume(SUBAGENT_TOKEN_VOLUME));
                 }
                 if mounts_claude_volume {
                     if let Some(key) = &cfg.claude_account {
