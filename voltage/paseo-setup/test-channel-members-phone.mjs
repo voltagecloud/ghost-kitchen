@@ -46,7 +46,7 @@ const accounts = { enabled: true, revision: "4", accounts: [{ id: `wa_${"b".repe
 const routes = {
   default: "auto", default_revision: "", workers_truncated: false,
   workers: [
-    { agent: SCOUT, name: "Scout", revision: "9", setting: "default", uses: "developer", accounts: [], reason: "no_ready_accounts", review: false },
+    { agent: SCOUT, name: "Scout", revision: "9", setting: "off", uses: "developer", accounts: [], reason: "worker_off", review: false },
     { agent: HELPER, name: "Helper", revision: "3", setting: "default", uses: "developer", accounts: [], reason: "cleared_list", review: true },
   ],
 };
@@ -147,6 +147,7 @@ async function fits(label) {
       const r = el.getBoundingClientRect();
       if (!r.width && !r.height) continue;
       if (r.left < -0.5 || r.right > width + 0.5) bad.push(`outside:${el.tagName}:${(el.textContent ?? "").slice(0, 30)}`);
+      if (el.clientHeight && el.scrollHeight > el.clientHeight + 1) bad.push(`vertical clipping:${el.tagName}:${el.textContent.slice(0, 30)}`);
       if (el.scrollWidth > el.clientWidth + 1 && el.clientWidth) bad.push(`clipped:${el.tagName}:${(el.textContent ?? "").slice(0, 30)}`);
     }
     return { bad, scroll: document.documentElement.scrollWidth, innerWidth: window.innerWidth, innerHeight: window.innerHeight };
@@ -185,6 +186,9 @@ test("phone viewport: hosted missing permission fits, a grant then a Refresh loa
     await page.getByText("does not include Manage channel members").waitFor();
     await page.getByText("Routing & personas").first().waitFor();
     const before = { fixture: await snapshotRoutes(), shown: await routingText() };
+    for (const worker of routes.workers) {
+      assert.ok(before.shown.includes(`${worker.name}: developer profile`), before.shown);
+    }
     let shown = await text();
     assert.match(shown, /No subscriptions ready yet/);
     assert.match(shown, /Developer profile can use model credentials you enroll separately/);
@@ -201,6 +205,12 @@ test("phone viewport: hosted missing permission fits, a grant then a Refresh loa
     shown = await text();
     assert.doesNotMatch(shown, /does not include Manage channel members/);
     assert.match(shown, /enrolled personal host under Manage channels and agents → Agents in channels/);
+    await page.getByLabel("Channel", { exact: true }).selectOption(TEAM);
+    const agents = page.locator(".card").filter({ hasText: "Agents and gateways in #team" });
+    await agents.waitFor();
+    assert.match(await agents.innerText(), /enrolled personal host under Manage channels and agents → Agents in channels/);
+    assert.match(await agents.innerText(), /Manage channel members does not enable it/);
+    assert.match(await agents.innerText(), /Scout/);
     await fits("hosted-after-refresh");
     await refresh();
     assert.deepEqual(await noWrites(), [], "no membership, routing, account or credential write");
@@ -218,7 +228,11 @@ test("phone viewport: an expired grant is told apart and Refresh recovers", { sk
     assert.match(shown, /renew the grant/);
     assert.doesNotMatch(shown, /Review permissions/);
     await fits("hosted-grant-expired");
-    await (await refresh()).scrollIntoViewIfNeeded();
+    await page.evaluate(() => { window.__fixture.granted = true; });
+    await (await refresh()).click();
+    await page.getByLabel("Channel", { exact: true }).waitFor();
+    assert.doesNotMatch(await text(), /renew the grant/);
+    await fits("hosted-renewed");
     assert.deepEqual(await noWrites(), []);
   } finally { await browser.close(); }
 });
