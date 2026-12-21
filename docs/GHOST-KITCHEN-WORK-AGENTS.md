@@ -23,7 +23,8 @@ Ask the operator to confirm the settings for each service in use.
 - **Direct job control and telemetry.** Order Up can call `buzz-sandbox-reaper serve`
   directly (`POST /v1/jobs/start` and `POST /v1/jobs/stop`) and receive telemetry on
   `POST /api/v1/job-events` without `buzz-job-receiver` or `Op::JobBind`. See
-  [Ghost Kitchen with Order Up](order-up.md) for the direct flow and Nostr fallback.
+  [Ghost Kitchen with Order Up](order-up.md) for the direct flow and the grant-only
+  NIP-JE relay path.
 - **Fleet visibility.** The source's `target_repositories` maps
   `ghost-kitchen` to `voltagecloud/ghost-kitchen`, and the caller's
   `allowed_repos` includes that repository. This controls which records

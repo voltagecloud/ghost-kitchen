@@ -1,6 +1,11 @@
 # Stage 7: agent person allowlist and guarded grant writes
 
-Status: design, for review before any code. Parent design:
+Status: historical design record. Stage 7 has since been implemented: see
+kind 30180 version 2 handling and its tests in
+[`agent_grant_tests.rs`](../crates/buzz-relay/src/handlers/agent_grant_tests.rs),
+[`agent_sharing_choice.rs`](../crates/buzz-relay/src/handlers/agent_sharing_choice.rs)
+and [`grant_v2.rs`](../crates/buzz-cli/src/commands/grant_v2.rs). The code is
+authoritative where it differs. Parent design:
 [paseo-shared-workspaces.md](paseo-shared-workspaces.md), stage 7 and
 [Default sharing of agents](paseo-shared-workspaces.md#default-sharing-of-agents).
 

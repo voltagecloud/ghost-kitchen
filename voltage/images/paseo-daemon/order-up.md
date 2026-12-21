@@ -68,13 +68,14 @@ start request:
 2. `buzz-acp` backs `/run/buzz-job` with a Pod-local in-memory `emptyDir`
    (`medium: Memory`, `sizeLimit: 4Mi`), auto-creates `0700` `/run/buzz-job/private`,
    and posts batched observations directly to OrderUp's `POST /api/v1/job-events`.
-3. This direct path eliminates `<!-- order-up-bind -->`, `Op::JobBind`,
+3. This direct path bypasses `<!-- order-up-bind -->`, `Op::JobBind`,
    `job-bind-*` Secrets, mention-launch, per-attempt `job-*` PVCs, `seed-job-*`
    Pods, `check-job-journal` initContainers, and the in-cluster `buzz-job-receiver`
    sidecar.
 
-When `BUZZ_JOB_EVENT_INGEST_URL` is unset, `buzz-acp` preserves signed NIP-JE
-delivery over the Nostr relay. If a deployment still runs `buzz-job-receiver`,
+When `BUZZ_JOB_EVENT_INGEST_URL` is unset, `buzz-acp` uses signed NIP-JE
+delivery over the Nostr relay instead. It never switches transports after a
+failed HTTP delivery. If a deployment still runs `buzz-job-receiver`,
 its `GrantStore` accepts Kubernetes `fsGroup` setgid (`02700`) directories.
 See [Ghost Kitchen with Order Up](../../../docs/order-up.md) for the end-to-end
 flowchart and UID `10001`/`10002` isolation table.

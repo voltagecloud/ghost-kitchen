@@ -248,10 +248,12 @@ harness to one job attempt and supply `BUZZ_JOB_EVENT_SOCKET`,
   directly to Order Up's `POST /api/v1/job-events` with `Authorization: Bearer`
   and exponential backoff (`1s` to `30s`), bypassing `Op::JobBind`,
   `job-bind-*` Secrets, mention-launch, and `buzz-job-receiver`.
-- **Nostr relay fallback:** Leave `BUZZ_JOB_EVENT_INGEST_URL` unset and supply
+- **Nostr relay path:** Leave `BUZZ_JOB_EVENT_INGEST_URL` unset and supply
   `BUZZ_JOB_EVENT_GRANT` (plus optional `BUZZ_JOB_EVENT_OWNER` for a controller
   key separate from the chat owner). The harness publishes signed NIP-JE events
   to the relay and retires each entry only on a matching signed owner receipt.
+  This is a launch-time choice: when the ingest URL is set, failed HTTP
+  deliveries are retried over HTTP and never sent through the relay.
 
 Reserve all `BUZZ_JOB_EVENT_*` settings against caller overrides. Keep signing
 keys and ingest tokens out of `tools` and helper subprocesses.

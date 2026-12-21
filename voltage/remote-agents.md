@@ -5,7 +5,9 @@
 Each developer pairs with a personal Paseo daemon. The daemon uses a revocable
 gateway key to post to Ghost Kitchen. The manager checks the signed request, owner and
 channel before creating a thread Sandbox. The harness posts results to the
-relay and saves recoverable state in object storage. See the
+relay and saves recoverable state in object storage. The
+[architecture overview](../docs/architecture-overview.md) traces a prompt
+through this path. See the
 [provider contract](../docs/remote-agents.md) for lifecycle and recovery.
 
 ## Before installing
@@ -81,8 +83,9 @@ never in `tools` (UID `10002`).
 `buzz-acp` auto-creates `0700` `/run/buzz-job/private` on startup.
 No per-attempt PVC, `seed-job-*` Pod, `check-job-journal` initContainer, or zone
 pinning is required.
-When `BUZZ_JOB_EVENT_INGEST_URL` is unset, `buzz-acp` preserves the signed NIP-JE
-Nostr relay path, and `buzz-job-receiver` accepts Kubernetes `fsGroup` setgid
+When `BUZZ_JOB_EVENT_INGEST_URL` is unset, `buzz-acp` uses the signed NIP-JE
+Nostr relay path instead. It does not switch to that path when HTTP delivery
+fails. `buzz-job-receiver` accepts Kubernetes `fsGroup` setgid
 (`02700`) directories in `GrantStore`.
 See [Ghost Kitchen with Order Up](../docs/order-up.md) for the full diagram and
 isolation table.

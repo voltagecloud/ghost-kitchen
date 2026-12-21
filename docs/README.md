@@ -1,8 +1,12 @@
-# Buzz specs and design notes
+# Ghost Kitchen specs and design notes
 
 This directory holds the relay's protocol specs and design records. Voltage's
 runbooks for its own deployment live in [`voltage/`](../voltage/), and the
 relay deployment guide is the [chart README](../deploy/charts/buzz/README.md).
+
+**Start here:** the [architecture overview](architecture-overview.md) shows
+the components, how a Paseo prompt reaches a Sandbox and returns, and how
+Order Up jobs differ.
 
 ## Relay operations and database
 
@@ -23,7 +27,8 @@ relay deployment guide is the [chart README](../deploy/charts/buzz/README.md).
 
 | Document | Covers |
 |---|---|
-| [remote-agents.md](remote-agents.md) | The provider protocol, lifecycle invariants, Kubernetes binding, and relay transport for Sandbox sessions |
+| [architecture-overview.md](architecture-overview.md) | Components, request routing, the Sandbox lifecycle, and Order Up job telemetry, with links to code |
+| [remote-agents.md](remote-agents.md) | The provider protocol, lifecycle invariants, Kubernetes binding, and relay transport for Sandbox sessions (draft spec; its Known Defects section is pinned to an older commit) |
 | [server-mention-launch.md](server-mention-launch.md) | How a channel mention starts or restores an agent's Sandbox |
 | [recovery-and-worker-delegation.md](recovery-and-worker-delegation.md) | A guide to restoring ended threads (mention, client and usage-limit recovery) and to delegating from a coder through `buzz-swarm` |
 | [swarm-routing.md](swarm-routing.md) | Routing-layer multi-worker swarms with duplicate personas, dynamic worker additions, and parent-thread fan-in |
@@ -33,6 +38,30 @@ relay deployment guide is the [chart README](../deploy/charts/buzz/README.md).
 | [work-account-routing.md](work-account-routing.md) | Named subscription accounts for Paseo hosts and hosted workers, with usage-aware selection |
 | [paseo-relay.md](paseo-relay.md) | The Paseo relay at `/ws`: routing, settings, upgrades |
 | [MCP_DRIVEN_HOOKS.md](MCP_DRIVEN_HOOKS.md) | Lifecycle hooks that MCP servers expose to `buzz-agent` |
+| [workflow-approvals.md](workflow-approvals.md) | Approval gates that pause a workflow until an authorized member decides |
+
+## Order Up and contributor handoff
+
+| Document | Covers |
+|---|---|
+| [order-up.md](order-up.md) | The Order Up target, direct job control and telemetry, and verification stages |
+| [GHOST-KITCHEN-WORK-AGENTS.md](GHOST-KITCHEN-WORK-AGENTS.md) | Starting worker tasks in a fresh checkout |
+
+## Design records in `voltage/`
+
+These record how Paseo sharing and isolation were designed. Records marked
+historical describe a plan; check the code and the guides above for current
+behavior.
+
+| Document | Status |
+|---|---|
+| [channel-agent-sharing.md](../voltage/channel-agent-sharing.md) | Live on `main` |
+| [paseo-shared-channels.md](../voltage/paseo-shared-channels.md) | Phases 1–4 on `main`; later phases partly open |
+| [paseo-credential-isolation.md](../voltage/paseo-credential-isolation.md), [paseo-credential-isolation-runtime.md](../voltage/paseo-credential-isolation-runtime.md) | Implemented behind `pod_options.tool_isolation`, off by default; forced on for Order Up direct jobs |
+| [paseo-shared-workspaces.md](../voltage/paseo-shared-workspaces.md) | Historical staged plan |
+| [paseo-agent-allowlist.md](../voltage/paseo-agent-allowlist.md) | Historical design for stage 7, since implemented |
+| [paseo-native-shared-conversation.md](../voltage/paseo-native-shared-conversation.md) | Historical proposal |
+| [paseo-public-workspaces.md](../voltage/paseo-public-workspaces.md) | Short guidance for shared-channel phase 6, which is still a design for review |
 
 ## Protocol specs (`nips/`)
 

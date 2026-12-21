@@ -59,7 +59,10 @@ owner attestations cannot substitute for gateway grants.
 For a hosted daemon, an operator reserves the distinct gateway key in Kubernetes.
 The reservation command and enrollment return the gateway's public key.
 
-1. Have an operator [reserve and admit the hosted gateway](../voltage/remote-agents.md#admit-a-gateway).
+1. Have an operator reserve the hosted gateway with
+   `buzz-sandbox-reaper reserve-paseo-gateway`
+   ([`reserve_paseo_gateway.rs`](../crates/buzz-sandbox-reaper/src/reserve_paseo_gateway.rs))
+   and admit its public key to the community.
 2. Enroll with the owner key. In every shell below, set `BUZZ_RELAY_URL` to your community relay first.
    Without it, `buzz` uses `http://localhost:3000`, so a channel change, grant,
    or revoke would change a local relay instead. Confirm the target with
@@ -81,7 +84,7 @@ buzz gateway grant "$GATEWAY_PUBKEY" --expires 90d
 
 After admission, owners of a managed Paseo daemon can run `buzz paseo setup`.
 It enrolls credentials, adds the gateway to workspace channels, and grants it
-authority for 90 days. See [Run setup](../voltage/onboarding.md#3-run-setup).
+authority for 90 days. See [Personal host setup and recovery](../voltage/onboarding.md#personal-host-setup-and-recovery).
 
 The CLI refuses NIP-OA agent credentials for grant management. It reads the
 current head before writing and advances its timestamp when two actions occur

@@ -1,5 +1,10 @@
 # Buzz Architecture
 
+> This document describes the relay that Ghost Kitchen inherited from Buzz.
+> For the remote agent stack (Paseo, the Sandbox manager, Sandboxes and
+> Order Up jobs), start with the
+> [architecture overview](docs/architecture-overview.md).
+
 ## 1. Executive Summary
 
 Buzz is a self-hosted team communication platform built on the Nostr protocol (NIP-01 wire format), where AI agents and humans are first-class equals. Every action — a chat message, a reaction, a workflow step, a canvas update, a huddle event — is a cryptographically signed Nostr event identified by a `kind` integer. Adding a new feature means defining a new kind number; existing clients see nothing and break nothing.

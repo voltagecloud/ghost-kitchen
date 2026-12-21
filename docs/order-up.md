@@ -8,17 +8,24 @@ identifies the project. The [stage manifest](../.order-up.toml) defines the chec
 
 Order Up can launch and stop isolated Ghost Kitchen Sandboxes directly through
 `buzz-sandbox-reaper serve` and receive job telemetry over direct HTTP.
-This path removes `<!-- order-up-bind -->`, `Op::JobBind`, `job-bind-*` Secrets,
-mention-launch, and the in-cluster `buzz-job-receiver` sidecar.
-When `BUZZ_JOB_EVENT_INGEST_URL` is unset, `buzz-acp` falls back to signed
-[NIP-JE](nips/NIP-JE.md) delivery over the Nostr relay.
+This path bypasses `<!-- order-up-bind -->`, `Op::JobBind`, `job-bind-*` Secrets,
+mention-launch, and the in-cluster `buzz-job-receiver` sidecar when the start
+request includes an ingest URL. The bind path remains supported, and grant-only
+jobs still need a NIP-JE receiver such as `buzz-job-receiver serve` to
+acknowledge their events.
+The start request selects the telemetry transport. With `ingest_url` and
+`ingest_token`, `buzz-acp` posts over HTTP only. With only `owner` and `grant`,
+it publishes signed [NIP-JE](nips/NIP-JE.md) events through the relay.
+The relay path is not a runtime fallback: failed HTTP deliveries are kept and
+retried over HTTP. See the
+[architecture overview](architecture-overview.md#job-telemetry-is-chosen-at-start-not-on-failure).
 
 ```mermaid
 flowchart LR
     OU["Order Up controller"]
     REAPER["buzz-sandbox-reaper serve"]
     INGEST["Order Up POST /api/v1/job-events"]
-    RELAY["Nostr relay (NIP-JE fallback)"]
+    RELAY["Nostr relay (NIP-JE, grant-only jobs)"]
 
     subgraph POD["Kubernetes Sandbox Pod (fsGroup 10001, OnRootMismatch)"]
         AGENT["agent container (UID 10001, HOME=/home/agent-provider) - buzz-acp, profile.py, job-git.py"]
@@ -39,7 +46,7 @@ flowchart LR
     OBS --> AGENT
     PRIV --> AGENT
     AGENT -->|"Direct HTTP batch POST (Bearer /run/buzz-job-ingest/token)"| INGEST
-    AGENT -.->|"When BUZZ_JOB_EVENT_INGEST_URL is unset"| RELAY
+    AGENT -.->|"Only when the start request has no ingest URL"| RELAY
 ```
 
 ### Direct control API and telemetry

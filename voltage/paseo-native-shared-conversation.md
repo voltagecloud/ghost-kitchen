@@ -1,6 +1,7 @@
 # Native shared conversation in Paseo: design proposal
 
-Status: prototype for review. Nothing here is deployed. Taylor approved
+Status: historical proposal, written as a prototype for review. When it was
+written nothing here was deployed; this file does not track later work. Taylor approved
 requiring client upgrades, so this design targets stock Paseo 0.21 and later
 on phone and desktop, with no legacy fallback and no separate channels UI.
 
