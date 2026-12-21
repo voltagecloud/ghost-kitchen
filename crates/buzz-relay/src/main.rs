@@ -1761,6 +1761,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         Arc::clone(&state),
         jwks_refresh_cancel,
         jwks_refresh_handle,
+        wf_cron_cancel.clone(),
     )
     .await;
     wf_cron_cancel.cancel();
@@ -2255,12 +2256,42 @@ async fn run_periodic_until_cancelled<Tick, TickFuture>(
 /// teardown reaches those stages.
 const GRACEFUL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+async fn run_graceful_shutdown_sequence<Sig, Begin, ArmHard, HardHandle, Drain, DrainFut>(
+    signal: Sig,
+    wf_cron_cancel: CancellationToken,
+    grace: std::time::Duration,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    begin_shutdown: Begin,
+    arm_hard_exit: ArmHard,
+    drain_connections: Drain,
+) -> (HardHandle, usize)
+where
+    Sig: std::future::Future<Output = ()>,
+    Begin: FnOnce(),
+    ArmHard: FnOnce() -> HardHandle,
+    Drain: FnOnce() -> DrainFut,
+    DrainFut: std::future::Future<Output = usize>,
+{
+    signal.await;
+    begin_shutdown();
+    wf_cron_cancel.cancel();
+    info!("Shutdown signal received — readiness now returns 503");
+    // Grace period: let K8s stop routing new traffic before we close listeners.
+    tokio::time::sleep(grace).await;
+    info!("Starting graceful drain (30s timeout)");
+    let _ = shutdown_tx.send(true);
+    let hard_shutdown_abort = arm_hard_exit();
+    let closed = drain_connections().await;
+    (hard_shutdown_abort, closed)
+}
+
 async fn serve(
     router: axum::Router,
     health_router: axum::Router,
     state: Arc<AppState>,
     jwks_refresh_cancel: CancellationToken,
     jwks_refresh_handle: Option<tokio::task::JoinHandle<()>>,
+    wf_cron_cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let config = &state.config;
 
@@ -2307,31 +2338,36 @@ async fn serve(
     // observed `true`. This keeps the test off real ports and off wall-clock
     // sleeps. Not implemented here. This comment records the plan only.
     let shutdown_handle = tokio::spawn(async move {
-        shutdown_signal().await;
-        shutdown_state.begin_shutdown();
-        info!("Shutdown signal received — readiness now returns 503");
-        // 5s grace: let K8s stop routing new traffic before we close listeners.
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        info!("Starting graceful drain (30s timeout)");
-        let _ = tx.send(true);
-        // Keep the original process-level backstop alive while listener and
-        // upgraded-socket shutdown proceeds. The caller aborts it only after
-        // Axum and the owned jitter drain have both completed.
-        let hard_shutdown = tokio::spawn(async {
-            tokio::time::sleep(GRACEFUL_DRAIN_TIMEOUT).await;
-            tracing::error!("Drain timeout exceeded — forcing exit");
-            std::process::exit(1);
-        });
-        let hard_shutdown_abort = hard_shutdown.abort_handle();
-        // Stop accepting first, then close every live socket. Jitter off (the
-        // default) uses the original synchronous all-at-once drain; jitter on
-        // retains ownership of every delayed close until its 1012 frame has
-        // been flushed and acknowledged (or its send loop cancelled).
-        let closed = if drain_jitter_ms == 0 {
-            drain_conn_manager.drain_all()
-        } else {
-            drain_conn_manager.drain_all_jittered(drain_jitter_ms).await
-        };
+        let (hard_shutdown_abort, closed) = run_graceful_shutdown_sequence(
+            shutdown_signal(),
+            wf_cron_cancel,
+            std::time::Duration::from_secs(5),
+            tx,
+            || shutdown_state.begin_shutdown(),
+            || {
+                // Keep the original process-level backstop alive while listener and
+                // upgraded-socket shutdown proceeds. The caller aborts it only after
+                // Axum and the owned jitter drain have both completed.
+                let hard_shutdown = tokio::spawn(async {
+                    tokio::time::sleep(GRACEFUL_DRAIN_TIMEOUT).await;
+                    tracing::error!("Drain timeout exceeded — forcing exit");
+                    std::process::exit(1);
+                });
+                hard_shutdown.abort_handle()
+            },
+            || async move {
+                // Stop accepting first, then close every live socket. Jitter off (the
+                // default) uses the original synchronous all-at-once drain; jitter on
+                // retains ownership of every delayed close until its 1012 frame has
+                // been flushed and acknowledged (or its send loop cancelled).
+                if drain_jitter_ms == 0 {
+                    drain_conn_manager.drain_all()
+                } else {
+                    drain_conn_manager.drain_all_jittered(drain_jitter_ms).await
+                }
+            },
+        )
+        .await;
         info!(
             connections = closed,
             jitter_ms = drain_jitter_ms,
@@ -5471,5 +5507,83 @@ mod composition_tests {
              Captured (first 500 chars):\n{}",
             &captured[..captured.len().min(500)]
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_workflow_scheduler_before_listener_drain_completes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<()>();
+        let (drain_started_tx, drain_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (drain_release_tx, drain_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (shutdown_tx, mut listener_rx) = tokio::sync::watch::channel(false);
+
+        let wf_cron_cancel = CancellationToken::new();
+        let readiness_marked = Arc::new(AtomicBool::new(false));
+        let readiness_for_task = Arc::clone(&readiness_marked);
+        let cancel_for_task = wf_cron_cancel.clone();
+
+        let handle = tokio::spawn(async move {
+            crate::run_graceful_shutdown_sequence(
+                async move {
+                    let _ = sig_rx.await;
+                },
+                cancel_for_task,
+                std::time::Duration::from_millis(25),
+                shutdown_tx,
+                move || {
+                    readiness_for_task.store(true, Ordering::Release);
+                },
+                || (),
+                move || async move {
+                    let _ = drain_started_tx.send(());
+                    let _ = drain_release_rx.await;
+                    3usize
+                },
+            )
+            .await
+        });
+
+        assert!(!wf_cron_cancel.is_cancelled());
+        let _ = sig_tx.send(());
+
+        // Workflow cancellation must fire immediately alongside readiness shutdown,
+        // before the grace period elapses and while listener drain is still open.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            wf_cron_cancel.cancelled(),
+        )
+        .await
+        .expect("workflow scheduler must receive cancellation immediately on shutdown signal");
+        assert!(readiness_marked.load(Ordering::Acquire));
+        assert!(
+            !*listener_rx.borrow(),
+            "workflow cancellation must precede listener close"
+        );
+        assert!(
+            !handle.is_finished(),
+            "shutdown task must still be running before drain finishes"
+        );
+
+        // Wait until graceful drain has started and is held open on `drain_release_rx`.
+        tokio::time::timeout(std::time::Duration::from_secs(2), drain_started_rx)
+            .await
+            .expect("drain should start after grace")
+            .expect("drain_started channel");
+        assert!(
+            *listener_rx.borrow_and_update(),
+            "listener shutdown watch must observe true once drain starts"
+        );
+        assert!(
+            !handle.is_finished(),
+            "drain must remain held open until released"
+        );
+
+        let _ = drain_release_tx.send(());
+        let (_, closed) = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("shutdown task must complete once drain releases")
+            .expect("shutdown task must not panic");
+        assert_eq!(closed, 3);
     }
 }
