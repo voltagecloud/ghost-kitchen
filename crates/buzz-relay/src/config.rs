@@ -1229,32 +1229,26 @@ impl Config {
             Err(_) => 2_000,
         };
         let push_gateway_timeout = Duration::from_millis(push_gateway_timeout_millis);
-        let operator_listener_timeout_millis = match std::env::var(
-            "BUZZ_OPERATOR_LISTENER_TIMEOUT_MS",
-        ) {
-            Ok(raw) => match raw
-                .parse::<u64>()
-                .ok()
-                .filter(|millis| (100..=10_000).contains(millis))
-            {
-                Some(millis) => millis,
-                None => {
-                    error!(
-                        value = %raw,
-                        "invalid BUZZ_OPERATOR_LISTENER_TIMEOUT_MS; using default 5000ms (expected integer in 100..=10000)"
-                    );
-                    5_000
+        let operator_listener_timeout_millis =
+            match std::env::var("BUZZ_OPERATOR_LISTENER_TIMEOUT_MS") {
+                Ok(raw) => raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|millis| (100..=10_000).contains(millis))
+                    .ok_or_else(|| {
+                        ConfigError::InvalidValue(
+                            "BUZZ_OPERATOR_LISTENER_TIMEOUT_MS must be an integer in 100..=10000"
+                                .to_string(),
+                        )
+                    })?,
+                Err(std::env::VarError::NotPresent) => 5_000,
+                Err(_) => {
+                    return Err(ConfigError::InvalidValue(
+                    "BUZZ_OPERATOR_LISTENER_TIMEOUT_MS must be valid UTF-8 integer in 100..=10000"
+                        .to_string(),
+                ));
                 }
-            },
-            Err(std::env::VarError::NotPresent) => 5_000,
-            Err(err) => {
-                error!(
-                    error = %err,
-                    "invalid BUZZ_OPERATOR_LISTENER_TIMEOUT_MS; using default 5000ms"
-                );
-                5_000
-            }
-        };
+            };
         let operator_listener_timeout = Duration::from_millis(operator_listener_timeout_millis);
 
         const MAX_POLICY_MARKDOWN_BYTES: usize = 256 * 1024;
@@ -3128,6 +3122,19 @@ mod tests {
             matches!(result, Err(ConfigError::InvalidValue(ref msg)) if msg.contains("BUZZ_GIT_REPO_PATH")),
             "expected InvalidValue mentioning BUZZ_GIT_REPO_PATH, got {result:?}"
         );
+    }
+    #[test]
+    fn operator_listener_timeout_rejects_invalid_values() {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        for bad in ["not-a-number", "0", "99", "10001"] {
+            std::env::set_var("BUZZ_OPERATOR_LISTENER_TIMEOUT_MS", bad);
+            let result = Config::from_env();
+            std::env::remove_var("BUZZ_OPERATOR_LISTENER_TIMEOUT_MS");
+            assert!(
+                matches!(result, Err(ConfigError::InvalidValue(ref msg)) if msg.contains("BUZZ_OPERATOR_LISTENER_TIMEOUT_MS")),
+                "expected InvalidValue for {bad:?}, got {result:?}"
+            );
+        }
     }
 }
 

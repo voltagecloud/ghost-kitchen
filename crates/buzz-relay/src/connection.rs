@@ -1051,23 +1051,19 @@ async fn send_loop_inner<S>(
     S: Sink<WsMessage> + Unpin,
     S::Error: std::error::Error + 'static,
 {
-    loop {
+    enum SendLoopExit {
+        Restart,
+        Cancelled(Option<WsMessage>),
+        Failed,
+    }
+
+    let exit = 'exit: loop {
         // Priority: drain all pending control frames before data.
         while let Ok(ctrl_msg) = ctrl_rx.try_recv() {
             match send_or_cancel(&mut ws_send, ctrl_msg.clone(), &cancel).await {
                 WriterStep::Completed => {}
-                WriterStep::Cancelled => {
-                    flush_terminal_frames(
-                        &mut ws_send,
-                        &mut terminal_ctrl_rx,
-                        &mut ctrl_rx,
-                        &disconnect_reason,
-                        Some(ctrl_msg),
-                    )
-                    .await;
-                    return;
-                }
-                WriterStep::Failed => return,
+                WriterStep::Cancelled => break 'exit SendLoopExit::Cancelled(Some(ctrl_msg)),
+                WriterStep::Failed => break 'exit SendLoopExit::Failed,
             }
         }
 
@@ -1081,56 +1077,31 @@ async fn send_loop_inner<S>(
                     tokio::time::timeout(
                         WS_TERMINAL_FLUSH_TIMEOUT,
                         ws_send.send(WsMessage::Close(Some(axum::extract::ws::CloseFrame {
-                        code: axum::extract::ws::close_code::RESTART,
-                        reason: axum::extract::ws::Utf8Bytes::from_static("relay restarting"),
+                            code: axum::extract::ws::close_code::RESTART,
+                            reason: axum::extract::ws::Utf8Bytes::from_static("relay restarting"),
                         }))),
                     ).await,
                     Ok(Ok(()))
                 );
                 let _ = restart.flushed.send(sent);
-                break;
+                break SendLoopExit::Restart;
             }
             _ = cancel.cancelled() => {
-                // Route FI terminal + ordinary control + Close through the shared
-                // bounded terminal path. flush_terminal_frames drains terminal_ctrl_rx
-                // first (denial before close), then ctrl_rx, then Close — all bounded
-                // by WS_TERMINAL_FLUSH_TIMEOUT. [FI-TRACE-TERMINAL-BOUNDED, Fix 8]
-                flush_terminal_frames(&mut ws_send, &mut terminal_ctrl_rx, &mut ctrl_rx, &disconnect_reason, None).await;
-                break;
+                break SendLoopExit::Cancelled(None);
             }
             Some(ctrl_msg) = ctrl_rx.recv() => {
                 match send_or_cancel(&mut ws_send, ctrl_msg.clone(), &cancel).await {
                     WriterStep::Completed => {}
-                    WriterStep::Cancelled => {
-                        flush_terminal_frames(
-                            &mut ws_send,
-                            &mut terminal_ctrl_rx,
-                            &mut ctrl_rx,
-                            &disconnect_reason,
-                            Some(ctrl_msg),
-                        )
-                        .await;
-                        break;
-                    }
-                    WriterStep::Failed => break,
+                    WriterStep::Cancelled => break SendLoopExit::Cancelled(Some(ctrl_msg)),
+                    WriterStep::Failed => break SendLoopExit::Failed,
                 }
             }
             Some(msg) = data_rx.recv() => {
                 let mut batched = 1usize;
                 match feed_or_cancel(&mut ws_send, msg, &cancel).await {
                     WriterStep::Completed => {}
-                    WriterStep::Cancelled => {
-                        flush_terminal_frames(
-                            &mut ws_send,
-                            &mut terminal_ctrl_rx,
-                            &mut ctrl_rx,
-                            &disconnect_reason,
-                            None,
-                        )
-                        .await;
-                        break;
-                    }
-                    WriterStep::Failed => break,
+                    WriterStep::Cancelled => break SendLoopExit::Cancelled(None),
+                    WriterStep::Failed => break SendLoopExit::Failed,
                 }
 
                 while batched < MAX_WS_SEND_BATCH {
@@ -1138,44 +1109,39 @@ async fn send_loop_inner<S>(
                         Ok(next) => {
                             match feed_or_cancel(&mut ws_send, next, &cancel).await {
                                 WriterStep::Completed => {}
-                                WriterStep::Cancelled => {
-                                    flush_terminal_frames(
-                                        &mut ws_send,
-                                        &mut terminal_ctrl_rx,
-                                        &mut ctrl_rx,
-                                        &disconnect_reason,
-                                        None,
-                                    )
-                                    .await;
-                                    return;
-                                }
-                                WriterStep::Failed => return,
+                                WriterStep::Cancelled => break 'exit SendLoopExit::Cancelled(None),
+                                WriterStep::Failed => break 'exit SendLoopExit::Failed,
                             }
                             batched += 1;
                         }
-                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                        | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
                     }
                 }
 
                 match flush_or_cancel(&mut ws_send, &cancel).await {
                     WriterStep::Completed => {}
-                    WriterStep::Cancelled => {
-                        flush_terminal_frames(
-                            &mut ws_send,
-                            &mut terminal_ctrl_rx,
-                            &mut ctrl_rx,
-                            &disconnect_reason,
-                            None,
-                        )
-                        .await;
-                        break;
-                    }
-                    WriterStep::Failed => break,
+                    WriterStep::Cancelled => break SendLoopExit::Cancelled(None),
+                    WriterStep::Failed => break SendLoopExit::Failed,
                 }
                 metrics::histogram!("buzz_ws_send_batch_size").record(batched as f64);
             }
         }
+    };
+
+    if let SendLoopExit::Cancelled(in_flight_ctrl) = exit {
+        // Single terminal exit path: drain terminal_ctrl_rx first (denial
+        // before close), then ctrl_rx (including any interrupted control
+        // frame), then Close — all bounded by WS_TERMINAL_FLUSH_TIMEOUT.
+        // [FI-TRACE-TERMINAL-BOUNDED, Fix 8]
+        flush_terminal_frames(
+            &mut ws_send,
+            &mut terminal_ctrl_rx,
+            &mut ctrl_rx,
+            &disconnect_reason,
+            in_flight_ctrl,
+        )
+        .await;
     }
 }
 
