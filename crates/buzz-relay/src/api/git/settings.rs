@@ -424,10 +424,25 @@ async fn set_default_branch(
                 .await
                 .map_err(backend)?;
             if inserted {
+                let community = auth.tenant.community();
+                state.mark_local_event(community, &stored.event.id);
+                if let Err(err) = state
+                    .pubsub
+                    .publish_event(&auth.tenant, buzz_pubsub::EventTopic::Global, &stored.event)
+                    .await
+                {
+                    state
+                        .local_event_ids
+                        .invalidate(&(community, stored.event.id.to_bytes()));
+                    tracing::warn!(
+                        owner = %owner,
+                        repo = %repo_name,
+                        error = %err,
+                        "failed to publish default-branch kind:30618 to pubsub"
+                    );
+                }
                 crate::handlers::event::fan_out_event_to_local_subscribers(
-                    &state,
-                    auth.tenant.community(),
-                    &stored,
+                    &state, community, &stored,
                 )
                 .await;
             }

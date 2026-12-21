@@ -25,6 +25,7 @@
 #![allow(dead_code)] // wired in by the push path in a follow-up commit
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use s3::creds::Credentials;
@@ -165,10 +166,65 @@ impl From<ProbeFailure> for StoreError {
     }
 }
 
+/// Maximum error response bytes buffered from a non-2xx S3 response in
+/// [`GitStore::get_limited`]. Bounds memory even when an upstream proxy or
+/// storage node returns an oversized error page.
+const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+
+/// Total request timeout (headers + body) for [`GitStore::get_limited`].
+/// Matches the 60-second presigned GET validity window so a stalled storage
+/// endpoint cannot hold a cache-population permit indefinitely.
+const DEFAULT_GET_LIMITED_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Build the HTTP client used by [`GitStore::get_limited`].
+///
+/// Disables HTTP redirects (`Policy::none()`) so a presigned GET can never be
+/// followed to a second origin (nor leak its signing query via `Referer`), and
+/// enforces a total request timeout covering headers and body streaming.
+fn build_get_http_client(timeout: Duration) -> Result<reqwest::Client, StoreError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|e| StoreError::Config(format!("failed to build git store HTTP client: {e}")))
+}
+
+/// Extract an exact allowlisted S3 XML `<Code>...</Code>` from a bounded error
+/// body without echoing arbitrary response text (which could reflect a
+/// presigned query or 64-hex signature into relay logs).
+fn extract_safe_s3_error_code(body: &[u8]) -> Option<&'static str> {
+    let text = std::str::from_utf8(body).ok()?;
+    let start = text.find("<Code>")? + "<Code>".len();
+    let end = text[start..].find("</Code>")?;
+    match text[start..start + end].trim() {
+        "AccessDenied" => Some("AccessDenied"),
+        "BadDigest" => Some("BadDigest"),
+        "ExpiredToken" => Some("ExpiredToken"),
+        "InternalError" => Some("InternalError"),
+        "InvalidAccessKeyId" => Some("InvalidAccessKeyId"),
+        "InvalidArgument" => Some("InvalidArgument"),
+        "InvalidBucketName" => Some("InvalidBucketName"),
+        "InvalidObjectState" => Some("InvalidObjectState"),
+        "InvalidRange" => Some("InvalidRange"),
+        "InvalidRequest" => Some("InvalidRequest"),
+        "InvalidToken" => Some("InvalidToken"),
+        "NoSuchBucket" => Some("NoSuchBucket"),
+        "NoSuchKey" => Some("NoSuchKey"),
+        "PreconditionFailed" => Some("PreconditionFailed"),
+        "RequestTimeTooSkewed" => Some("RequestTimeTooSkewed"),
+        "RequestTimeout" => Some("RequestTimeout"),
+        "ServiceUnavailable" => Some("ServiceUnavailable"),
+        "SignatureDoesNotMatch" => Some("SignatureDoesNotMatch"),
+        "SlowDown" => Some("SlowDown"),
+        _ => None,
+    }
+}
+
 /// Object-store client for git refs.
 #[derive(Clone)]
 pub struct GitStore {
     bucket: Arc<Bucket>,
+    http: reqwest::Client,
 }
 
 impl GitStore {
@@ -217,9 +273,17 @@ impl GitStore {
             buzz_media::config::S3AddressingStyle::Path => bucket.with_path_style(),
             buzz_media::config::S3AddressingStyle::Virtual => bucket,
         };
+        let http = build_get_http_client(DEFAULT_GET_LIMITED_TIMEOUT)?;
         Ok(Self {
             bucket: Arc::from(bucket),
+            http,
         })
+    }
+
+    #[cfg(test)]
+    fn with_get_timeout(mut self, timeout: Duration) -> Self {
+        self.http = build_get_http_client(timeout).expect("build test git store HTTP client");
+        self
     }
 
     /// Compute the hex SHA-256 of `bytes`. The content-addressed key.
@@ -407,42 +471,73 @@ impl GitStore {
         Ok(bytes)
     }
 
-    /// GET an object after rejecting bodies larger than `max_bytes`.
+    /// GET an object in a single S3 round trip, inspecting status and
+    /// `Content-Length` before buffering any body bytes and aborting
+    /// immediately if either a success body exceeds `max_bytes` or a non-2xx
+    /// error body exceeds [`MAX_ERROR_BODY_BYTES`].
     pub async fn get_limited(&self, key: &str, max_bytes: u64) -> Result<Bytes, StoreError> {
-        let (head, status) = self.bucket.head_object(key).await.map_err(|e| match e {
-            S3Error::HttpFailWithBody(404, _) => StoreError::NotFound(key.into()),
-            other => StoreError::Backend(other),
+        let url = self
+            .bucket
+            .presign_get(key, 60, None)
+            .await
+            .map_err(StoreError::Backend)?;
+        let mut resp = self.http.get(url).send().await.map_err(|e| {
+            StoreError::Backend(S3Error::Io(std::io::Error::other(e.without_url())))
         })?;
+        let status = resp.status().as_u16();
         if status == 404 {
             return Err(StoreError::NotFound(key.into()));
         }
         if !(200..300).contains(&status) {
+            let mut err_buf = Vec::new();
+            while err_buf.len() < MAX_ERROR_BODY_BYTES {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let remaining = MAX_ERROR_BODY_BYTES - err_buf.len();
+                        let take = chunk.len().min(remaining);
+                        err_buf.extend_from_slice(&chunk[..take]);
+                        if take < chunk.len() {
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            let diagnostic = extract_safe_s3_error_code(&err_buf)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("http status {status}"));
             return Err(StoreError::Backend(S3Error::HttpFailWithBody(
-                status,
-                "unexpected status".into(),
+                status, diagnostic,
             )));
         }
-        if let Some(content_length) = head.content_length {
-            let size = u64::try_from(content_length).unwrap_or(u64::MAX);
-            if size > max_bytes {
+        if let Some(content_length) = resp.content_length() {
+            if content_length > max_bytes {
                 return Err(StoreError::ObjectTooLarge {
                     key: key.into(),
-                    size,
+                    size: content_length,
                     max: max_bytes,
                 });
             }
         }
 
-        let bytes = self.get(key).await?;
-        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if size > max_bytes {
-            return Err(StoreError::ObjectTooLarge {
-                key: key.into(),
-                size,
-                max: max_bytes,
-            });
+        let mut buf = Vec::new();
+        let mut total: u64 = 0;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| StoreError::Backend(S3Error::Io(std::io::Error::other(e.without_url()))))?
+        {
+            total = total.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+            if total > max_bytes {
+                return Err(StoreError::ObjectTooLarge {
+                    key: key.into(),
+                    size: total,
+                    max: max_bytes,
+                });
+            }
+            buf.extend_from_slice(&chunk);
         }
-        Ok(bytes)
+        Ok(Bytes::from(buf))
     }
 
     /// GET the pointer object, returning its ETag and bytes *from the same
@@ -574,6 +669,21 @@ impl GitStore {
     ///    `put_pointer(IfMatch(...))` and assert `Won`. Tests that the token
     ///    is opaque and stable between read and CAS.
     pub async fn run_conformance_probe(&self, cfg: ProbeConfig) -> Result<ProbeReport, StoreError> {
+        let mut cleanup_keys = Vec::new();
+        let result = self
+            .run_conformance_probe_inner(cfg, &mut cleanup_keys)
+            .await;
+        for key in cleanup_keys {
+            let _ = self.bucket.delete_object(&key).await;
+        }
+        result
+    }
+
+    async fn run_conformance_probe_inner(
+        &self,
+        cfg: ProbeConfig,
+        cleanup_keys: &mut Vec<String>,
+    ) -> Result<ProbeReport, StoreError> {
         use std::sync::Arc;
         if cfg.race_width < 2 || cfg.race_rounds == 0 {
             return Err(ProbeFailure {
@@ -589,6 +699,7 @@ impl GitStore {
         }
         let nonce = uuid::Uuid::new_v4();
         let pointer_key = format!("probe/pointer-{nonce}");
+        cleanup_keys.push(pointer_key.clone());
         // Accumulator for *transport-unknown* per-racer outcomes across both
         // race phases. See `ProbeReport::transport_drops` for the rationale.
         let mut transport_drops = 0usize;
@@ -597,6 +708,7 @@ impl GitStore {
         for round in 0..cfg.race_rounds {
             let body = format!("probe-sequential-{nonce}-{round}").into_bytes();
             let key = self.put_pack(&body).await?;
+            cleanup_keys.push(key.clone());
             let got = self
                 .get_verified(&key, &Self::digest_hex(&body))
                 .await
@@ -729,6 +841,7 @@ impl GitStore {
         for round in 0..cfg.race_rounds {
             let body = format!("probe-inm-race-{nonce}-{round}").into_bytes();
             let key = Self::content_key("probe/inm-race", &body);
+            cleanup_keys.push(key.clone());
             // Clean slate.
             let _ = self.bucket.delete_object(&key).await;
             let arc_self: Arc<&Self> = Arc::new(self);
@@ -870,10 +983,6 @@ impl GitStore {
                 }
             }
         }
-
-        // Cleanup pointer (immutable probe writes accumulate by design; the
-        // bucket's retention policy handles them, not the probe).
-        let _ = self.bucket.delete_object(&pointer_key).await;
 
         Ok(ProbeReport {
             race_width: cfg.race_width,
@@ -1210,5 +1319,371 @@ mod probe {
         assert!(etag.is_some(), "GET response must carry ETag header");
         eprintln!("ETag from GET: {etag:?}");
         let _ = st.bucket.delete_object(&key).await;
+    }
+}
+
+#[cfg(test)]
+mod get_limited_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_raw_http_server(raw_response: &'static [u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock.write_all(raw_response).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn local_store(endpoint: &str) -> GitStore {
+        GitStore::new(
+            endpoint,
+            "test-ak",
+            "test-sk",
+            "test-bucket",
+            "us-east-1",
+            buzz_media::config::S3AddressingStyle::Path,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_limited_handles_small_oversized_404_huge_error_and_midstream_truncation() {
+        // 1. Valid small body.
+        let ep_ok =
+            spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").await;
+        let got = local_store(&ep_ok).get_limited("obj", 16).await.unwrap();
+        assert_eq!(got.as_ref(), b"hello");
+
+        // 2. Oversized chunked success body (no Content-Length header).
+        let ep_over = spawn_raw_http_server(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n14\r\n01234567890123456789\r\n0\r\n\r\n",
+        )
+        .await;
+        let err = local_store(&ep_over)
+            .get_limited("big", 8)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::ObjectTooLarge { max: 8, .. }),
+            "{err:?}"
+        );
+
+        // 3. Empty 404 -> StoreError::NotFound.
+        let ep_404 =
+            spawn_raw_http_server(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+        let err = local_store(&ep_404)
+            .get_limited("missing", 16)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NotFound(_)), "{err:?}");
+
+        // 4. Huge 502 error body -> capped at MAX_ERROR_BODY_BYTES.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let big = vec![b'E'; MAX_ERROR_BODY_BYTES * 8];
+                let header = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\n\r\n",
+                    big.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&big).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let err = local_store(&format!("http://{addr}"))
+            .get_limited("err", 16)
+            .await
+            .unwrap_err();
+        match err {
+            StoreError::Backend(S3Error::HttpFailWithBody(502, diagnostic)) => {
+                assert_eq!(diagnostic, "http status 502");
+            }
+            other => panic!("expected sanitized 502 error, got {other:?}"),
+        }
+
+        // 5. Mid-stream truncation (Content-Length claims 100, connection closes after 3 bytes).
+        let ep_trunc =
+            spawn_raw_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc").await;
+        let err = local_store(&ep_trunc)
+            .get_limited("trunc", 200)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Backend(_)), "{err:?}");
+        let formatted_trunc = format!("{err} | {err:?}");
+        assert!(
+            !formatted_trunc.contains("X-Amz-Signature")
+                && !formatted_trunc.contains("X-Amz-Credential"),
+            "mid-stream error must not leak presigned URL query: {formatted_trunc}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_limited_redacts_presigned_url_on_request_failure() {
+        // Bind and immediately drop a listener so the request fails on connect.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let err = local_store(&format!("http://{addr}"))
+            .get_limited("packs/secret-pack", 16)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Backend(_)), "{err:?}");
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        for text in [&display, &debug] {
+            assert!(
+                !text.contains("X-Amz-Signature")
+                    && !text.contains("X-Amz-Credential")
+                    && !text.contains("packs/secret-pack"),
+                "failed presigned GET error must strip URL and signing query: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_limited_times_out_on_stalled_success_and_error_bodies() {
+        // 1. Stalled 200 OK after sending headers.
+        let listener_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        let (hold_ok_tx, hold_ok_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_ok.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhi")
+                    .await;
+                let _ = hold_ok_rx.await;
+            }
+        });
+        let store_ok =
+            local_store(&format!("http://{addr_ok}")).with_get_timeout(Duration::from_millis(120));
+        let err = tokio::time::timeout(Duration::from_secs(2), store_ok.get_limited("stall", 200))
+            .await
+            .expect("stalled 200 body must time out via client deadline")
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Backend(_)), "{err:?}");
+        let formatted = format!("{err} | {err:?}");
+        assert!(
+            !formatted.contains("X-Amz-Signature") && !formatted.contains("X-Amz-Credential"),
+            "timeout error must not leak presigned URL: {formatted}"
+        );
+        let _ = hold_ok_tx.send(());
+
+        // 2. Stalled 502 error response after sending headers.
+        let listener_err = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_err = listener_err.local_addr().unwrap();
+        let (hold_err_tx, hold_err_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_err.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 500\r\n\r\nerr")
+                    .await;
+                let _ = hold_err_rx.await;
+            }
+        });
+        let store_err =
+            local_store(&format!("http://{addr_err}")).with_get_timeout(Duration::from_millis(120));
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            store_err.get_limited("stall-err", 200),
+        )
+        .await
+        .expect("stalled 502 body must time out via client deadline")
+        .unwrap_err();
+        assert!(
+            matches!(err, StoreError::Backend(S3Error::HttpFailWithBody(502, _))),
+            "{err:?}"
+        );
+        let _ = hold_err_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn get_limited_does_not_follow_redirects_to_second_origin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Second origin that must never receive a request or Referer header.
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_task = Arc::clone(&target_hits);
+        let target_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target_listener.accept().await {
+                target_hits_task.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nleak")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirect_listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/stolen\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let err = local_store(&format!("http://{redirect_addr}"))
+            .get_limited("packs/redirected", 64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::Backend(S3Error::HttpFailWithBody(302, _))),
+            "redirect must fail closed with 302 instead of following: {err:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        target_task.abort();
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect destination must never receive any request"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_limited_sanitizes_non_2xx_body_that_echoes_presigned_query() {
+        // 1. Proxy echoes the raw request line (including X-Amz-Signature) in a 403 HTML body.
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = echo_listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = format!("Denied request: {first_line}");
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let err = local_store(&format!("http://{echo_addr}"))
+            .get_limited("packs/echo-test", 64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                StoreError::Backend(S3Error::HttpFailWithBody(403, msg)) if msg == "http status 403"
+            ),
+            "expected fixed diagnostic for echoed proxy error, got {err:?}"
+        );
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        for text in [&display, &debug] {
+            assert!(
+                !text.contains("X-Amz-Signature") && !text.contains("X-Amz-Credential"),
+                "non-2xx error must not echo signing query into logs: {text}"
+            );
+        }
+
+        // 2. Standard S3 XML error with allowlisted <Code> surfaces only the code, never <Message>.
+        let xml_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let xml_addr = xml_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = xml_listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = format!(
+                    "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code><Message>{first_line}</Message></Error>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let err = local_store(&format!("http://{xml_addr}"))
+            .get_limited("packs/xml-test", 64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                StoreError::Backend(S3Error::HttpFailWithBody(403, msg)) if msg == "AccessDenied"
+            ),
+            "expected allowlisted S3 code, got {err:?}"
+        );
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        for text in [&display, &debug] {
+            assert!(
+                !text.contains("X-Amz-Signature") && !text.contains("X-Amz-Credential"),
+                "S3 XML error must not leak echoed <Message> signing query: {text}"
+            );
+        }
+
+        // 3. Unknown 64-hex value reflected inside `<Code>` must NOT pass the allowlist.
+        let reflected_sig = "deadbeef".repeat(8);
+        let reflected_sig_server = reflected_sig.clone();
+        let hex_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hex_addr = hex_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = hex_listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let body = format!(
+                    "<?xml version=\"1.0\"?><Error><Code>{reflected_sig_server}</Code></Error>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let err = local_store(&format!("http://{hex_addr}"))
+            .get_limited("packs/hex-code", 64)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                StoreError::Backend(S3Error::HttpFailWithBody(403, msg)) if msg == "http status 403"
+            ),
+            "unknown 64-hex <Code> must fall back to fixed diagnostic, got {err:?}"
+        );
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        for text in [&display, &debug] {
+            assert!(
+                !text.contains(&reflected_sig),
+                "unknown 64-hex <Code> must be absent from both Display and Debug: {text}"
+            );
+        }
     }
 }

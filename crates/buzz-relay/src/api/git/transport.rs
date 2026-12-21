@@ -34,7 +34,7 @@ use tracing::{error, info, warn};
 
 use super::binding::{resolve_repo_binding, RepoBinding};
 use super::cas_publish::{cas_publish, CasError, ParentState, PublishLimits};
-use super::hook::install_hook;
+use super::hook::{install_hook, HookPolicyServer, HOOK_SOCKET_ENV};
 use super::hydrate::{
     hydrate_for_read, hydrate_for_write, load_manifest_for_read, HydrateError, HydratedRepo,
     HydrationOptions,
@@ -1392,22 +1392,23 @@ pub async fn receive_pack(
     .await
     .map_err(|e| hydrate_error_to_response(&params.owner, &params.repo, e))?;
 
-    // Install the pre-receive hook into the ephemeral workspace. The
-    // hook script is fixed per-deployment; per-push state (callback URL,
-    // HMAC secret, pusher pubkey) rides in env at exec time.
+    // Install the native pre-receive hook shim and bind a private per-push
+    // Unix domain socket inside the ephemeral workspace (no 127.0.0.1 TCP
+    // dependency, works on UDS-only deploys, secret never touches argv).
     install_hook(repo.path()).await.map_err(|e| {
         error!(error = %e, "install pre-receive hook into hydrated workspace");
         (StatusCode::INTERNAL_SERVER_ERROR, "git hook install failed").into_response()
     })?;
+    let policy_server = HookPolicyServer::bind().map_err(|e| {
+        error!(error = %e, "bind pre-receive policy socket");
+        (StatusCode::INTERNAL_SERVER_ERROR, "git hook install failed").into_response()
+    })?;
+    let hook_socket = policy_server.socket_path().display().to_string();
 
     // Build hook env vars for the pre-receive hook.
-    let hook_url = format!(
-        "http://127.0.0.1:{}/internal/git/policy",
-        state.config.bind_addr.port()
-    );
     let hooks_dir = repo.path().join("hooks").display().to_string();
     let mut hook_env = vec![
-        ("BUZZ_HOOK_URL", hook_url),
+        (HOOK_SOCKET_ENV, hook_socket),
         (
             "BUZZ_HOOK_SECRET",
             state.config.git_hook_hmac_secret.clone(),
@@ -1422,10 +1423,15 @@ pub async fn receive_pack(
     ];
     hook_env.extend(receive_pack_git_config(hooks_dir));
 
+    // Supervise the per-push UDS policy listener in a local JoinSet scoped to
+    // this `git receive-pack` invocation so it is always torn down on exit.
+    let mut hook_tasks = tokio::task::JoinSet::new();
+    hook_tasks.spawn(policy_server.serve(Arc::clone(&state)));
+
     // Run receive-pack against the tempdir. Returns the *owned* subprocess
     // output (PackOutput) — crucially NOT a Response, so the post-push
     // fence in finalize_push can sequence the CAS before any 2xx exists.
-    let pack = run_git_at(
+    let pack_result = run_git_at(
         repo.path(),
         "receive-pack",
         body,
@@ -1433,7 +1439,10 @@ pub async fn receive_pack(
         &state.config.git_repo_path,
         RECEIVE_PACK_MAX_OUTPUT_BYTES,
     )
-    .await?;
+    .await;
+    hook_tasks.abort_all();
+    while hook_tasks.join_next().await.is_some() {}
+    let pack = pack_result?;
 
     let ctx = PushContext {
         pack,
@@ -2335,13 +2344,32 @@ async fn finalize_push_inner(
                     .await;
                 match insert_result {
                     Ok((stored, true)) => {
+                        let community = ctx.tenant.community();
+                        state.mark_local_event(community, &stored.event.id);
+                        if let Err(err) = state
+                            .pubsub
+                            .publish_event(
+                                &ctx.tenant,
+                                buzz_pubsub::EventTopic::Global,
+                                &stored.event,
+                            )
+                            .await
+                        {
+                            state
+                                .local_event_ids
+                                .invalidate(&(community, stored.event.id.to_bytes()));
+                            warn!(
+                                owner = %ctx.owner,
+                                repo = %ctx.repo_id,
+                                error = %err,
+                                "failed to publish kind:30618 ref state to pubsub"
+                            );
+                        }
                         // Routed through the guarded send path for uniformity;
                         // the access gate no-ops for this globally-scoped
                         // (channel_id = None) ref-state event.
                         crate::handlers::event::fan_out_event_to_local_subscribers(
-                            state,
-                            ctx.tenant.community(),
-                            &stored,
+                            state, community, &stored,
                         )
                         .await;
                         info!(
