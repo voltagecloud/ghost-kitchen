@@ -395,6 +395,9 @@ pub(crate) struct Start {
     /// shared (`crate::deny_only::enforce`). A handoff requires separate
     /// verification of the live owner session before it can inherit this.
     owner_started: bool,
+    /// Whether a verified same-owner handoff, not the owner, launched this
+    /// session. It never earns signed delegation on its own.
+    handoff: bool,
     /// How far back the harness may replay (`BUZZ_ACP_REPLAY_FLOOR_MAX_AGE`).
     /// Only a usage-limit continuation sets it; its failed request can be
     /// older than the harness's 15-minute default.
@@ -427,9 +430,19 @@ pub(crate) struct Launch {
     pub(crate) delivery: Option<crate::routing::Delivery>,
     /// See [`Start`]'s `owner_started`.
     pub(crate) owner_started: bool,
+    /// See [`Start`]'s `handoff`.
+    pub(crate) handoff: bool,
 }
 
 impl Launch {
+    /// Whether this full-credential launch may sign delegation. A routed
+    /// owner start or a verified handoff keeps the routed behaviour. Any
+    /// other verified owner start, such as a developer-profile session, also
+    /// qualifies, whatever model provider it uses.
+    pub(crate) fn signs_swarm(&self) -> bool {
+        self.owner_started && (self.delivery.is_some() || !self.handoff)
+    }
+
     /// Bind a routed launch to its account. Run after every other target
     /// adjustment, so the routed settings win.
     pub(crate) fn bind(&mut self, target: &mut provider::Target) -> Result<(), Value> {
@@ -480,6 +493,7 @@ impl Start {
     /// Only after manager validation of the live same-owner parent and budget.
     pub(crate) fn with_parent(mut self, verified: bool) -> Self {
         self.owner_started = verified;
+        self.handoff = verified;
         self
     }
 
@@ -510,6 +524,7 @@ impl Start {
                 crate::routing::Requester::Shared
             },
             owner_started: false,
+            handoff: false,
             replay_max_age: None,
         })
     }
@@ -614,6 +629,7 @@ impl Start {
             replay_floor: event.created_at.as_secs(),
             requester: crate::routing::Requester::Owner,
             owner_started: true,
+            handoff: false,
             replay_max_age: None,
         })
     }
@@ -644,6 +660,7 @@ impl Start {
             replay_floor: floor,
             requester: crate::routing::Requester::Owner,
             owner_started,
+            handoff: false,
             replay_max_age: Some(crate::continuation::MAX_FLOOR_AGE),
         })
     }
@@ -671,6 +688,7 @@ impl Start {
             // A controller job or a swarm worker is not a person's start:
             // the channel's sharing grant decides its profile.
             owner_started: false,
+            handoff: false,
             replay_max_age: None,
         })
     }
@@ -701,6 +719,7 @@ impl Start {
             replay_floor,
             requester: crate::routing::Requester::Owner,
             owner_started: false,
+            handoff: false,
             replay_max_age: None,
         })
     }
@@ -925,6 +944,7 @@ impl Start {
             request,
             delivery,
             owner_started: self.owner_started,
+            handoff: self.handoff,
         })
     }
 }

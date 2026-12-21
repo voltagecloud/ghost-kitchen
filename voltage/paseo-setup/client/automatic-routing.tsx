@@ -10,6 +10,9 @@ import { Announce, message, useOnce, type Notice } from "./hosted-accounts";
 import { ModelPolicyEditor } from "./model-policy";
 import { PoolOrder } from "./pool-order";
 
+/** Where a subscription is connected: on the remote hosted instance, never copied from this device. */
+const CONNECT = "Connect a subscription in Work accounts on the Hosted daemon: sign in there, on the remote hosted instance. Setup never copies credentials from this device.";
+
 /** Why an agent keeps its developer profile, by the manager's reason code. */
 const reasons: Record<string, string> = {
   routing_off: "Work account routing is off on this Sandbox manager.",
@@ -17,12 +20,12 @@ const reasons: Record<string, string> = {
   worker_off: "You set this agent to its developer profile.",
   owner_off: "Your default is the developer profile.",
   cleared_list: "Review: an earlier Ghost Kitchen Setup cleared this agent's custom list. It keeps its developer profile until you choose.",
-  shared: "It answers people other than you, and a subscription serves only you.",
+  shared: "It answers people other than you, and a subscription serves only you. Handoffs between your own agents still work while you start the thread.",
   private_worker: "It is a pilot worker that the operator manages.",
   no_subscription_harness: "Its harness uses no subscription that hosted agents can route.",
   provider_unsupported: "Hosted agents cannot run on this provider's subscription yet.",
-  no_connected_account: "You have no connected account it can use.",
-  no_ready_account: "None of your accounts it can use is ready, so its launches stop until one is. Connect or reconnect an account, or choose the developer profile.",
+  no_connected_account: `You have no connected account it can use. ${CONNECT}`,
+  no_ready_account: `None of your accounts it can use is ready, so its launches stop until one is. ${CONNECT} Or choose the developer profile.`,
 };
 const explain = (reason: string | undefined) => reason ? reasons[reason] ?? `Reason: ${reason}.` : undefined;
 
@@ -32,6 +35,15 @@ const defaultLabels: Record<OwnerDefault, string> = { auto: "Use all ready accou
 const levelLabels: Record<string, string> = { standard: "Standard", deep: "Deep" };
 
 /** What one agent's next launch uses, in words. */
+/** Recommend routed work accounts only where the agent could use one and the owner has not chosen otherwise. */
+function recommend(row: RoutingRow, ready: number, routingOff: boolean) {
+  if (routingOff || row.uses !== "developer" || row.setting === "off") return undefined;
+  if (row.reason === "owner_off" || row.reason === "cleared_list") return ready > 0
+    ? "Recommended: Use all ready accounts, so this agent runs on your subscriptions. Nothing changes until you apply it."
+    : `Recommended: connect a work account, then use all ready accounts. ${CONNECT}`;
+  return undefined;
+}
+
 function summary(row: RoutingRow, accounts: HostedAccounts | null) {
   const named = row.accounts.map(id => accounts?.accounts.find(a => a.id === id)?.alias ?? `account ${id.slice(3, 11)}`);
   if (row.uses === "unknown") return "assignment unavailable · refresh routing";
@@ -209,6 +221,7 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
               `Level: ${levelLabels[currentLevel] ?? currentLevel}.`,
               current === "custom" ? "Custom order. Edit it in the agent's account list, or replace it below." : undefined,
               explain(row.reason),
+              recommend(row, readyAccounts.length, routingOff),
             ].filter(Boolean).join(" ") || undefined}
           />
           {editing && <>

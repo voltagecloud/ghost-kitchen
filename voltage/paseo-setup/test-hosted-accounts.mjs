@@ -631,6 +631,10 @@ test("the owner sets the default and one agent's setting with their revisions", 
   await fixture.answer("routing", preview([row({ uses: "developer", accounts: [], provider: undefined, reason: "owner_off" })], { default: "off", default_revision: "5" }));
   assert.match(view.text(), /Default saved: Developer profile/);
   assert.match(view.text(), /Your default is the developer profile/);
+  // The developer profile is explained and a routed account is recommended
+  // without changing the saved assignment.
+  assert.match(view.text(), /Recommended: /);
+  assert.match(view.text(), /Nothing changes until you apply it|remote hosted instance/);
   // This agent opts in by itself.
   await act(() => view.field("Routing for Scout").props.onValueChange("auto"));
   assert.match(view.action("Apply to Scout").props.label, /Apply use all ready accounts to Scout/);

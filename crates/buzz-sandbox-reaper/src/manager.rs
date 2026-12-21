@@ -835,7 +835,7 @@ impl Work {
                     manager,
                     &launch.request,
                     &mut target,
-                    launch.owner_started && launch.delivery.is_some(),
+                    launch.signs_swarm(),
                 );
                 let response = response_value(&provider::run(launch.request, &target).await);
                 drop(list_hold);
@@ -1660,12 +1660,7 @@ impl Manager {
                 }
             }
         } else {
-            crate::swarm::coder::enable(
-                self,
-                &launch.request,
-                &mut target,
-                launch.owner_started && launch.delivery.is_some(),
-            );
+            crate::swarm::coder::enable(self, &launch.request, &mut target, launch.signs_swarm());
         }
         let (raw_response, deployed) =
             provider::run_observed_detailed(launch.request, &target, observer).await;
