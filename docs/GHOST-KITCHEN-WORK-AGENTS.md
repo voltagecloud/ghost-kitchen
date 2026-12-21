@@ -47,6 +47,13 @@ Stop if the clone or root check fails. GitHub verified the
 [signed import](https://github.com/voltagecloud/ghost-kitchen/commit/18336fd7cce1e141e0a3e66899e0f8a0135b15a1).
 The root stays fixed as `main` advances. Branch from current `origin/main`.
 
+Order Up job Sandboxes skip the clone and the root check. The Sandbox
+starts in a shallow checkout of the base commit that Order Up selected.
+Order Up verifies that the pushed candidate descends from that base, so
+the root commit is not in the checkout and must not be requested. Do not
+ask the operator to confirm the root. Do not deepen or re-clone the
+repository to run the check.
+
 Keep previous checkouts intact. Port only reviewed file changes. Leave old
 history, tags, artifacts, credentials and private deployment configuration
 behind. Existing `buzz` commands, `BUZZ_*` settings, `buzz://` links and
