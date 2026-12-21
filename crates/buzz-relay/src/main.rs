@@ -30,6 +30,149 @@ use buzz_relay::telemetry;
 use buzz_workflow::WorkflowEngine;
 use tokio_util::sync::CancellationToken;
 
+/// Supervises long-lived relay background tasks in `JoinSet`s.
+///
+/// Any panic or unexpected early exit is logged with the worker name and
+/// counted in `buzz_relay_background_worker_exits_total`. On shutdown,
+/// cooperatively-cancelled workers (such as the reminder scheduler) have their
+/// cancellation tokens fired and are joined to completion before remaining
+/// workers are aborted and drained.
+struct BackgroundWorkers {
+    tasks: tokio::task::JoinSet<()>,
+    workers: HashMap<tokio::task::Id, (&'static str, bool)>,
+    cooperative_tasks: tokio::task::JoinSet<()>,
+    cooperative_workers: HashMap<tokio::task::Id, (&'static str, bool)>,
+    cooperative_cancels: Vec<CancellationToken>,
+}
+
+impl BackgroundWorkers {
+    fn new() -> Self {
+        Self {
+            tasks: tokio::task::JoinSet::new(),
+            workers: HashMap::new(),
+            cooperative_tasks: tokio::task::JoinSet::new(),
+            cooperative_workers: HashMap::new(),
+            cooperative_cancels: Vec::new(),
+        }
+    }
+
+    /// Spawn a long-lived worker that is expected to run until process shutdown.
+    fn spawn<F>(&mut self, name: &'static str, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let abort = self.tasks.spawn(fut);
+        self.workers.insert(abort.id(), (name, false));
+    }
+
+    /// Spawn a finite or externally-cancelled worker: panics are still logged
+    /// and metered, and shutdown still aborts it, but a clean return is normal.
+    fn spawn_finite<F>(&mut self, name: &'static str, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let abort = self.tasks.spawn(fut);
+        self.workers.insert(abort.id(), (name, true));
+    }
+
+    /// Spawn a long-lived worker with cooperative shutdown: live panics and
+    /// unexpected early exits are reported immediately during service, and on
+    /// shutdown `cancel` is triggered and the worker is joined cleanly (without
+    /// aborting) before non-cooperative workers are aborted.
+    fn spawn_cooperative<F>(&mut self, name: &'static str, cancel: CancellationToken, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let abort = self.cooperative_tasks.spawn(fut);
+        self.cooperative_workers.insert(abort.id(), (name, false));
+        self.cooperative_cancels.push(cancel);
+    }
+
+    fn report_join(
+        workers: &mut HashMap<tokio::task::Id, (&'static str, bool)>,
+        joined: Result<(tokio::task::Id, ()), tokio::task::JoinError>,
+        shutting_down: bool,
+    ) {
+        match joined {
+            Ok((id, ())) => {
+                let (name, finite) = workers.remove(&id).unwrap_or(("unknown", false));
+                if !shutting_down && !finite {
+                    metrics::counter!(
+                        "buzz_relay_background_worker_exits_total",
+                        "worker" => name,
+                        "outcome" => "exited"
+                    )
+                    .increment(1);
+                    tracing::error!(
+                        worker = name,
+                        "background worker exited unexpectedly before shutdown"
+                    );
+                }
+            }
+            Err(err) if err.is_panic() => {
+                let (name, _) = workers.remove(&err.id()).unwrap_or(("unknown", false));
+                metrics::counter!(
+                    "buzz_relay_background_worker_exits_total",
+                    "worker" => name,
+                    "outcome" => "panicked"
+                )
+                .increment(1);
+                tracing::error!(
+                    worker = name,
+                    error = %err,
+                    "background worker panicked"
+                );
+            }
+            Err(err) => {
+                workers.remove(&err.id());
+            }
+        }
+    }
+
+    fn spawn_supervisor(mut self, shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        for cancel in &self.cooperative_cancels {
+                            cancel.cancel();
+                        }
+                        while let Some(joined) = self.cooperative_tasks.join_next_with_id().await {
+                            Self::report_join(&mut self.cooperative_workers, joined, true);
+                        }
+                        self.tasks.abort_all();
+                        while let Some(joined) = self.tasks.join_next_with_id().await {
+                            Self::report_join(&mut self.workers, joined, true);
+                        }
+                        return;
+                    }
+                    Some(result) = self.cooperative_tasks.join_next_with_id(), if !self.cooperative_tasks.is_empty() => {
+                        Self::report_join(&mut self.cooperative_workers, result, false);
+                    }
+                    Some(result) = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
+                        Self::report_join(&mut self.workers, result, false);
+                    }
+                    else => return,
+                }
+            }
+        })
+    }
+}
+
+/// Flush local caches that rely on cross-pod pub/sub invalidations after the
+/// broadcast receiver lags, so missed invalidations cannot leave stale access state.
+fn invalidate_cross_pod_caches_on_lag(state: &AppState) {
+    state.membership_cache.invalidate_all();
+    state.member_channels_cache.invalidate_all();
+    state.open_channels_cache.invalidate_all();
+    state.channel_visibility_cache.invalidate_all();
+    state.observer_owner_cache.invalidate_all();
+    state.author_type_cache.invalidate_all();
+    state.serving_active_cache.invalidate_all();
+    state.restriction_cache.invalidate_all();
+}
+
 fn buzz_auto_migrate_enabled(value: Option<&str>) -> bool {
     value.map(str::trim).is_some_and(|value| {
         matches!(
@@ -812,23 +955,31 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     info!("Redis pub/sub connected");
     step.finish();
 
+    let mut workers = BackgroundWorkers::new();
+
     // Spawn Redis pub/sub subscriber for multi-node fan-out.
     // Events published by other relay instances are received here and
     // fanned out to local WebSocket subscribers.
     let pubsub_for_sub = Arc::clone(&pubsub);
-    tokio::spawn(async move { pubsub_for_sub.run_subscriber().await });
+    workers.spawn("pubsub_event_subscriber", async move {
+        pubsub_for_sub.run_subscriber().await;
+    });
 
     // Spawn Redis pub/sub subscriber for cross-pod cache-key invalidation.
     // Membership / visibility changes on other pods are received here and the
     // matching local moka caches are dropped (via the consumer loop below).
     let pubsub_for_cache = Arc::clone(&pubsub);
-    tokio::spawn(async move { pubsub_for_cache.run_cache_invalidation_subscriber().await });
+    workers.spawn("pubsub_cache_invalidation_subscriber", async move {
+        pubsub_for_cache.run_cache_invalidation_subscriber().await;
+    });
 
     // Spawn Redis pub/sub subscriber for cross-pod connection-control commands.
     // Bans recorded on other pods are received here and applied to any local
     // sockets (via the consumer loop below), enforcing live disconnect fan-out.
     let pubsub_for_conn_ctrl = Arc::clone(&pubsub);
-    tokio::spawn(async move { pubsub_for_conn_ctrl.run_conn_control_subscriber().await });
+    workers.spawn("pubsub_conn_control_subscriber", async move {
+        pubsub_for_conn_ctrl.run_conn_control_subscriber().await;
+    });
 
     // Spawn Redis pub/sub subscriber for NIP-FI cross-pod disconnect commands.
     // Remote pods publish to this global channel after accepting a disconnect
@@ -839,10 +990,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let pubsub_for_nip_fi = Arc::clone(&pubsub);
     let nip_fi_channels =
         buzz_relay::api::nip_fi::disconnect_subscribe_channels(config.nip_fi.mode);
-    tokio::spawn(async move {
+    workers.spawn("pubsub_nip_fi_disconnect_subscriber", async move {
         pubsub_for_nip_fi
             .run_nip_fi_disconnect_subscriber(nip_fi_channels)
-            .await
+            .await;
     });
 
     let auth = AuthService::new(config.auth.clone());
@@ -957,7 +1108,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     {
         let partition_state = Arc::clone(&state);
         let audit_interval = state.config.partition_audit_interval;
-        tokio::spawn(async move {
+        workers.spawn("partition_audit", async move {
             let mut schedule =
                 PartitionAuditSchedule::new(audit_interval, startup_partition_attempt);
             loop {
@@ -994,59 +1145,6 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             }
         });
     }
-
-    // NIP-FI JWKS warm + background refresh.
-    //
-    // Per [FI-TRACE-DEPENDENCY-FAIL-CLOSED]: a JWKS warm failure at startup
-    // MUST NOT abort the relay. The relay starts and every FI ingress (HTTP and
-    // WebSocket upgrade) denies with `authorization_unavailable` (503) until a
-    // snapshot lands. The supervised background loop owns recovery, seeded
-    // from each issuer's warm result.
-    //
-    // The refresh task is owned: a `CancellationToken` + `JoinHandle` let the
-    // process cancel it cleanly on shutdown instead of leaking the task.
-    let jwks_refresh_cancel = CancellationToken::new();
-    // The binding refresh loop stops with the JWKS loop on shutdown.
-    if let Some(resolver) = state.nip_fi_resolver.clone() {
-        tokio::spawn(resolver.run_refresh_loop(jwks_refresh_cancel.child_token()));
-    }
-    let jwks_refresh_handle = if let Some(jwks_source) = state.nip_fi_jwks_source.clone() {
-        let jwks_configs = state.config.nip_fi.jwks_configs.clone();
-        info!(
-            issuer_count = jwks_configs.len(),
-            "NIP-FI: warming JWKS snapshots"
-        );
-        let issuer_ids: Vec<String> = jwks_configs.iter().map(|c| c.issuer.clone()).collect();
-        let mut step = StepTimer::start(StartupStep::NipFiJwksWarm);
-        let warmed = warm_nip_fi_jwks_snapshots(&jwks_source, &issuer_ids).await;
-        if warmed.iter().any(|ok| !ok) {
-            // FI ingress fails closed until the refresh loop lands a snapshot.
-            step.degrade();
-        }
-        step.finish();
-        let issuers = jwks_configs
-            .iter()
-            .zip(warmed)
-            .map(|(c, warmed)| {
-                (
-                    c.issuer.clone(),
-                    c.contract.refresh_interval_seconds(),
-                    warmed,
-                )
-            })
-            .collect();
-        Some(tokio::spawn(run_jwks_refresh_supervisor(
-            issuers,
-            move |issuer: &str| {
-                let src = Arc::clone(&jwks_source);
-                let iss = issuer.to_owned();
-                async move { src.get_snapshot(&iss).await.is_some() }
-            },
-            jwks_refresh_cancel.clone(),
-        )))
-    } else {
-        None
-    };
 
     // Inter-relay mesh (BUZZ_MESH seam). `boot_mesh` returns None when the
     // kill switch is off — nothing is bound, published, or spawned, so the
@@ -1119,6 +1217,60 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         );
     }
 
+    // NIP-FI JWKS warm + background refresh.
+    //
+    // Started after fallible startup gates (`boot_mesh`, Git conformance probe)
+    // so no early error return can drop the supervisor handle without cancelling
+    // and joining it. Per [FI-TRACE-DEPENDENCY-FAIL-CLOSED]: a JWKS warm failure
+    // at startup MUST NOT abort the relay. The relay starts and every FI ingress
+    // (HTTP and WebSocket upgrade) denies with `authorization_unavailable` (503)
+    // until a snapshot lands.
+    let jwks_refresh_cancel = CancellationToken::new();
+    // The binding refresh loop stops with the JWKS loop on shutdown.
+    if let Some(resolver) = state.nip_fi_resolver.clone() {
+        workers.spawn_finite(
+            "nip_fi_resolver_refresh",
+            resolver.run_refresh_loop(jwks_refresh_cancel.child_token()),
+        );
+    }
+    let mut jwks_refresh_handle = if let Some(jwks_source) = state.nip_fi_jwks_source.clone() {
+        let jwks_configs = state.config.nip_fi.jwks_configs.clone();
+        info!(
+            issuer_count = jwks_configs.len(),
+            "NIP-FI: warming JWKS snapshots"
+        );
+        let issuer_ids: Vec<String> = jwks_configs.iter().map(|c| c.issuer.clone()).collect();
+        let mut step = StepTimer::start(StartupStep::NipFiJwksWarm);
+        let warmed = warm_nip_fi_jwks_snapshots(&jwks_source, &issuer_ids).await;
+        if warmed.iter().any(|ok| !ok) {
+            // FI ingress fails closed until the refresh loop lands a snapshot.
+            step.degrade();
+        }
+        step.finish();
+        let issuers = jwks_configs
+            .iter()
+            .zip(warmed)
+            .map(|(c, warmed)| {
+                (
+                    c.issuer.clone(),
+                    c.contract.refresh_interval_seconds(),
+                    warmed,
+                )
+            })
+            .collect();
+        Some(tokio::spawn(run_jwks_refresh_supervisor(
+            issuers,
+            move |issuer: &str| {
+                let src = Arc::clone(&jwks_source);
+                let iss = issuer.to_owned();
+                async move { src.get_snapshot(&iss).await.is_some() }
+            },
+            jwks_refresh_cancel.clone(),
+        )))
+    } else {
+        None
+    };
+
     // Repair legacy NIP-29 channel rosters that were persisted while the
     // canonical member query still truncated at 1,000 rows.
     let mut step = StepTimer::start(StartupStep::LargeRosterReconcile);
@@ -1149,7 +1301,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Production relays create channels through the event pipeline and don't need this.
     if std::env::var("BUZZ_RECONCILE_CHANNELS").is_ok() {
         let reconcile_state = Arc::clone(&state);
-        tokio::spawn(async move {
+        workers.spawn_finite("reconcile_channels", async move {
             // Resolve the deployment's community from the configured relay URL
             // host (dev/CI runs single-community), failing closed if the host
             // isn't mapped — the reconciler is community-scoped now, so there is
@@ -1197,7 +1349,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     // Start the cron loop AFTER the action sink is wired.
     let wf_cron = Arc::clone(&workflow_engine);
-    tokio::spawn(async move { wf_cron.run().await });
+    workers.spawn("workflow_cron", async move { wf_cron.run().await });
 
     // Ephemeral channel reaper — archives channels whose TTL deadline has passed.
     // Runs every 60s, matching the workflow cron loop pattern. The SQL UPDATE
@@ -1211,7 +1363,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(60);
-        tokio::spawn(async move {
+        workers.spawn("ephemeral_channel_reaper", async move {
             info!(
                 interval_secs = reaper_interval_secs,
                 "Ephemeral channel reaper started"
@@ -1298,13 +1450,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     // Registration cleanup is independent of configured routes. Delivery is
     // opt-in, while accepted events populate the outbox transactionally.
-    tokio::spawn(buzz_relay::operator_listener::run_reaper(Arc::clone(
-        &state,
-    )));
+    workers.spawn(
+        "operator_listener_reaper",
+        buzz_relay::operator_listener::run_reaper(Arc::clone(&state)),
+    );
     if !state.config.operator_listener_delivery_urls.is_empty() {
-        tokio::spawn(buzz_relay::operator_listener::run_delivery_worker(
-            Arc::clone(&state),
-        ));
+        workers.spawn(
+            "operator_listener_delivery",
+            buzz_relay::operator_listener::run_delivery_worker(Arc::clone(&state)),
+        );
         info!(
             listeners = state.config.operator_listener_delivery_urls.len(),
             "operator-listener mention delivery worker started"
@@ -1315,10 +1469,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     info!("operator-listener registration cleanup started");
 
     if let Some(url) = state.config.storage_usage_delivery_url.clone() {
-        tokio::spawn(buzz_relay::storage_usage_delivery::run_delivery_worker(
-            Arc::clone(&state),
-            url,
-        ));
+        workers.spawn(
+            "storage_usage_delivery",
+            buzz_relay::storage_usage_delivery::run_delivery_worker(Arc::clone(&state), url),
+        );
         info!("storage-usage delivery worker started");
     }
 
@@ -1327,9 +1481,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // run the worker concurrently without double-delivery.
     {
         let outbox_state = Arc::clone(&state);
-        tokio::spawn(
-            async move { buzz_relay::handlers::admin_outbox_worker::run(outbox_state).await },
-        );
+        workers.spawn("admin_outbox_worker", async move {
+            buzz_relay::handlers::admin_outbox_worker::run(outbox_state).await;
+        });
         info!("Admin outbox delivery worker started");
     }
 
@@ -1340,9 +1494,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // step_marker state without re-running the mutation.
     {
         let action_state = Arc::clone(&state);
-        tokio::spawn(
-            async move { buzz_relay::handlers::admin_action_worker::run(action_state).await },
-        );
+        workers.spawn("admin_action_worker", async move {
+            buzz_relay::handlers::admin_action_worker::run(action_state).await;
+        });
         info!("Admin action recovery worker started");
     }
 
@@ -1351,8 +1505,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // subscribe_local consumer picks them up and applies the author-only gate.
     // Mirrors the channel reaper pattern. Cross-pod dedup via `delivered_at`
     // column: only the pod that wins the atomic claim publishes.
+    //
+    // Uses cooperative shutdown (not abort_all) so once a reminder claim is
+    // committed, the in-flight publish or failure claim-release always finishes
+    // before exit instead of stranding `delivered_at` without delivery, while
+    // keeping live panic supervision inside `BackgroundWorkers`.
     {
+        let reminder_cancel = CancellationToken::new();
         let scheduler_state = Arc::clone(&state);
+        let cancel = reminder_cancel.clone();
         let scheduler_interval_secs: u64 = std::env::var("SPROUT_REMINDER_SCHEDULER_INTERVAL_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1361,7 +1522,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(100);
-        tokio::spawn(async move {
+        workers.spawn_cooperative("reminder_scheduler", reminder_cancel, async move {
             info!(
                 interval_secs = scheduler_interval_secs,
                 batch_limit = scheduler_batch_limit,
@@ -1373,7 +1534,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             // community join (mirroring the ephemeral-channel reaper); publish
             // each reminder to that row's community-global topic.
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(scheduler_interval_secs)).await;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(scheduler_interval_secs)) => {}
+                }
 
                 let now_secs = chrono::Utc::now().timestamp();
                 let due = match scheduler_state
@@ -1395,6 +1560,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 info!(count = due.len(), "Reminder scheduler: due reminders found");
 
                 for reminder in due {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
                     // Claim before side effect (§5c: claim-before-publish). A
                     // unique per-attempt stamp lets a failed publish roll back
                     // exactly this pod's claim via compare-and-clear, without a
@@ -1471,16 +1639,17 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
 
     // NIP-AR Sync: a possible loss on the Redis link resyncs every sync.
-    tokio::spawn(buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(
-        &state,
-    )));
+    workers.spawn(
+        "artifact_sync_link_watcher",
+        buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(&state)),
+    );
 
     // Multi-node fan-out consumer: receive events from Redis pub/sub
     // (published by other relay instances) and fan out to local WS subscribers.
     {
         let state_for_sub = Arc::clone(&state);
         let mut rx = state_for_sub.pubsub.subscribe_local();
-        tokio::spawn(async move {
+        workers.spawn("multinode_fanout_consumer", async move {
             loop {
                 match rx.recv().await {
                     Ok(channel_event) => {
@@ -1514,7 +1683,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     {
         let state_for_cache = Arc::clone(&state);
         let mut rx = state_for_cache.pubsub.subscribe_cache_invalidations();
-        tokio::spawn(async move {
+        workers.spawn("cache_invalidation_consumer", async move {
             loop {
                 match rx.recv().await {
                     Ok(scoped) => {
@@ -1527,7 +1696,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         metrics::counter!("buzz_cache_invalidation_lag_total").increment(n);
-                        tracing::warn!("Cache-invalidation consumer lagged by {n} messages");
+                        tracing::warn!(
+                            "Cache-invalidation consumer lagged by {n} messages; flushing local caches"
+                        );
+                        invalidate_cross_pod_caches_on_lag(&state_for_cache);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         tracing::error!("Cache-invalidation broadcast channel closed");
@@ -1549,11 +1721,14 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             .unwrap_or(30)
             .clamp(1, 300);
         let cancel = lifecycle_state.community_revalidator_cancel.clone();
-        tokio::spawn(run_community_revalidator(
-            lifecycle_state,
-            std::time::Duration::from_secs(interval_secs),
-            cancel,
-        ));
+        workers.spawn(
+            "community_revalidator",
+            run_community_revalidator(
+                lifecycle_state,
+                std::time::Duration::from_secs(interval_secs),
+                cancel,
+            ),
+        );
     }
 
     // Per-pod dependency diagnostics runtime: one seam starts the dependency
@@ -1574,7 +1749,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // banned member's next auth attempt at the auth seam.
     {
         let rx = state.pubsub.subscribe_conn_control();
-        tokio::spawn(Arc::clone(&state).run_conn_control_consumer(rx));
+        workers.spawn(
+            "conn_control_consumer",
+            Arc::clone(&state).run_conn_control_consumer(rx),
+        );
     }
 
     // Cross-pod NIP-FI disconnect consumer: receive deny entries from remote
@@ -1589,7 +1767,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     {
         let state_for_nip_fi = Arc::clone(&state);
         let nip_fi_mode = state.config.nip_fi.mode;
-        tokio::spawn(async move {
+        workers.spawn("nip_fi_disconnect_consumer", async move {
             loop {
                 match nip_fi_disconnect_rx.recv().await {
                     Ok(msg) => {
@@ -1630,7 +1808,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(10)
             .max(1); // tokio::time::interval panics on Duration::ZERO
-        tokio::spawn(async move {
+        workers.spawn("pool_metrics", async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
             loop {
                 interval.tick().await;
@@ -1713,7 +1891,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         let mut leader = None;
         let mut emitted_in_memory = HashSet::new();
         let mut fleet_schedule = FleetUsageSchedule::new();
-        tokio::spawn(async move {
+        workers.spawn("usage_metrics", async move {
             // Jitter the first tick by a random fraction of the interval so
             // that a rolling deploy with N pods doesn't hammer the DB
             // simultaneously at boot. Each pod picks a start delay in
@@ -1749,14 +1927,28 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
-    serve(
+    let workers_cancel = CancellationToken::new();
+    let workers_supervisor = workers.spawn_supervisor(workers_cancel.clone());
+
+    let serve_result = serve(
         router,
         health_router,
         Arc::clone(&state),
-        jwks_refresh_cancel,
-        jwks_refresh_handle,
+        &jwks_refresh_cancel,
+        &mut jwks_refresh_handle,
     )
-    .await?;
+    .await;
+    // Always stop and join JWKS refresh even if `serve` returned early on a bind error.
+    jwks_refresh_cancel.cancel();
+    if let Some(h) = jwks_refresh_handle.take() {
+        if let Err(e) = h.await {
+            tracing::warn!(error = %e, "NIP-FI: JWKS refresh supervisor join error on shutdown");
+        }
+    }
+    // Cancelling `workers_cancel` first cancels and cooperatively joins
+    // cooperative workers (like `reminder_scheduler`) so any in-flight claimed
+    // reminder finishes publishing/releasing before remaining workers abort.
+    workers_cancel.cancel();
     state.push_cancel.cancel();
     state.db.cancel_push_enqueue();
     state.db.join_push_enqueue().await;
@@ -1770,6 +1962,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     state.community_revalidator_cancel.cancel();
     state.dependency_sampler_cancel.cancel();
     state.dependency_completion_publisher_cancel.cancel();
+    if let Err(error) = workers_supervisor.await {
+        tracing::warn!(%error, "background worker supervisor failed during shutdown");
+    }
 
     // Signal the audit worker to stop accepting, flush buffered entries, and
     // exit. Uses a CancellationToken so it works regardless of how many
@@ -1785,7 +1980,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         }
     }
 
-    Ok(())
+    serve_result
 }
 
 /// Cadence state after a failed JWKS refresh (no live snapshot exists).
@@ -2248,20 +2443,57 @@ async fn serve(
     router: axum::Router,
     health_router: axum::Router,
     state: Arc<AppState>,
-    jwks_refresh_cancel: CancellationToken,
-    jwks_refresh_handle: Option<tokio::task::JoinHandle<()>>,
+    jwks_refresh_cancel: &CancellationToken,
+    jwks_refresh_handle: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> anyhow::Result<()> {
     let config = &state.config;
 
+    // Bind ALL listeners before spawning any background server or signal tasks
+    // so a bind error never leaves detached listeners or signal waiters behind.
     let step = StepTimer::start(StartupStep::HealthBind);
     let health_listener = tokio::net::TcpListener::bind(("0.0.0.0", config.health_port))
         .await
         .map_err(|e| anyhow::anyhow!("Failed to bind health port {}: {e}", config.health_port))?;
     step.finish();
+
+    let step = StepTimer::start(StartupStep::ListenerBind);
+    let tcp_listener = tokio::net::TcpListener::bind(&config.bind_addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to bind {}: {e}", config.bind_addr))?;
+    step.finish();
+
+    #[cfg(unix)]
+    let uds_listener = if let Some(ref uds_path) = config.uds_path {
+        use std::os::unix::fs::FileTypeExt as _;
+        match std::fs::symlink_metadata(uds_path) {
+            Ok(meta) if meta.file_type().is_socket() => {
+                let _ = std::fs::remove_file(uds_path);
+            }
+            Ok(_) => {
+                return Err(anyhow::anyhow!(
+                    "BUZZ_UDS_PATH {uds_path} exists but is not a socket"
+                ));
+            }
+            Err(_) => {}
+        }
+        let listener = tokio::net::UnixListener::bind(uds_path)
+            .map_err(|e| anyhow::anyhow!("Failed to bind UDS {uds_path}: {e}"))?;
+        info!(path = %uds_path, "buzz-relay UDS listening");
+        Some(listener)
+    } else {
+        None
+    };
+
+    #[cfg(not(unix))]
+    if config.uds_path.is_some() {
+        tracing::warn!("BUZZ_UDS_PATH set but UDS not supported on this platform");
+    }
+
     info!(port = config.health_port, "Health probe listener started");
-    tokio::spawn(async move {
+    let health_handle = tokio::spawn(async move {
         axum::serve(health_listener, health_router).await.ok();
     });
+    info!(addr = %config.bind_addr, "buzz-relay TCP listening");
 
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let shutdown_state = Arc::clone(&state);
@@ -2330,77 +2562,22 @@ async fn serve(
         hard_shutdown_abort
     });
 
-    let step = StepTimer::start(StartupStep::ListenerBind);
-    let tcp_listener = tokio::net::TcpListener::bind(&config.bind_addr)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to bind {}: {e}", config.bind_addr))?;
-    info!(addr = %config.bind_addr, "buzz-relay TCP listening");
-    step.finish();
-
     #[cfg(unix)]
-    if let Some(ref uds_path) = config.uds_path {
-        use std::os::unix::fs::FileTypeExt as _;
-        match std::fs::symlink_metadata(uds_path) {
-            Ok(meta) if meta.file_type().is_socket() => {
-                let _ = std::fs::remove_file(uds_path);
-            }
-            Ok(_) => {
-                return Err(anyhow::anyhow!(
-                    "BUZZ_UDS_PATH {uds_path} exists but is not a socket"
-                ));
-            }
-            Err(_) => {}
-        }
-        let uds_listener = tokio::net::UnixListener::bind(uds_path)
-            .map_err(|e| anyhow::anyhow!("Failed to bind UDS {uds_path}: {e}"))?;
-        info!(path = %uds_path, "buzz-relay UDS listening");
-
+    let uds_handle = uds_listener.map(|listener| {
         let router_uds = router.clone();
         let mut uds_rx = shutdown_tx.subscribe();
-        let uds_handle = tokio::spawn(async move {
-            axum::serve(uds_listener, router_uds.into_make_service())
+        tokio::spawn(async move {
+            axum::serve(listener, router_uds.into_make_service())
                 .with_graceful_shutdown(async move {
                     uds_rx.changed().await.ok();
                 })
                 .await
                 .ok();
-        });
-
-        let mut tcp_rx = shutdown_tx.subscribe();
-        axum::serve(
-            tcp_listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            tcp_rx.changed().await.ok();
         })
-        .await
-        .map_err(|e| anyhow::anyhow!("TCP server error: {e}"))?;
+    });
 
-        let hard_shutdown = shutdown_handle
-            .await
-            .map_err(|e| anyhow::anyhow!("Shutdown task failed: {e}"))?;
-        uds_handle.abort();
-        // Cancel and join the JWKS refresh task so it doesn't outlive the process.
-        // The hard-exit backstop stays armed until the join completes.
-        jwks_refresh_cancel.cancel();
-        if let Some(h) = jwks_refresh_handle {
-            if let Err(e) = h.await {
-                tracing::warn!(error = %e, "NIP-FI: JWKS refresh supervisor join error on shutdown");
-            }
-        }
-        hard_shutdown.abort();
-        return Ok(());
-    }
-
-    #[cfg(not(unix))]
-    if config.uds_path.is_some() {
-        tracing::warn!("BUZZ_UDS_PATH set but UDS not supported on this platform");
-    }
-
-    // TCP-only path.
     let mut tcp_rx = shutdown_tx.subscribe();
-    axum::serve(
+    let tcp_result = axum::serve(
         tcp_listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
@@ -2408,15 +2585,30 @@ async fn serve(
         tcp_rx.changed().await.ok();
     })
     .await
-    .map_err(|e| anyhow::anyhow!("Server error: {e}"))?;
+    .map_err(|e| anyhow::anyhow!("Server error: {e}"));
+
+    if let Err(err) = tcp_result {
+        shutdown_handle.abort();
+        #[cfg(unix)]
+        if let Some(handle) = uds_handle {
+            handle.abort();
+        }
+        health_handle.abort();
+        return Err(err);
+    }
 
     let hard_shutdown = shutdown_handle
         .await
         .map_err(|e| anyhow::anyhow!("Shutdown task failed: {e}"))?;
-    // Cancel and join the JWKS refresh task so it doesn't outlive the process.
-    // The hard-exit backstop stays armed until the join completes.
+    #[cfg(unix)]
+    if let Some(handle) = uds_handle {
+        handle.abort();
+    }
+    health_handle.abort();
+    // Cancel and join the JWKS refresh task while the hard-exit backstop is
+    // still armed so it doesn't outlive the process.
     jwks_refresh_cancel.cancel();
-    if let Some(h) = jwks_refresh_handle {
+    if let Some(h) = jwks_refresh_handle.take() {
         if let Err(e) = h.await {
             tracing::warn!(error = %e, "NIP-FI: JWKS refresh supervisor join error on shutdown");
         }
@@ -5459,6 +5651,269 @@ mod composition_tests {
              Falsifying mutation: add issuer_uri to any warn! call → sentinel appears.\n\
              Captured (first 500 chars):\n{}",
             &captured[..captured.len().min(500)]
+        );
+    }
+}
+
+#[cfg(test)]
+mod background_workers_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn background_workers_supervisor_aborts_live_workers_on_shutdown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&dropped));
+
+        let mut workers = BackgroundWorkers::new();
+        workers.spawn("long_lived", async move {
+            let _flag = flag;
+            std::future::pending::<()>().await;
+        });
+
+        let cancel = CancellationToken::new();
+        let supervisor = workers.spawn_supervisor(cancel.clone());
+        tokio::task::yield_now().await;
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), supervisor)
+            .await
+            .expect("supervisor should finish after cancel")
+            .expect("supervisor should not panic");
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn background_workers_supervisor_tracks_panics_and_unexpected_exits() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _metrics_guard = metrics::set_default_local_recorder(&recorder);
+
+        let survivor_aborted = Arc::new(AtomicBool::new(false));
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let survivor_flag = DropFlag(Arc::clone(&survivor_aborted));
+
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(2);
+        let done_tx_finite = done_tx.clone();
+
+        let mut workers = BackgroundWorkers::new();
+        workers.spawn("panicking_worker", async move {
+            let _ = done_tx.send(()).await;
+            panic!("simulated worker panic");
+        });
+        workers.spawn("early_exit_worker", async move {});
+        workers.spawn_finite("finite_worker", async move {
+            let _ = done_tx_finite.send(()).await;
+        });
+        workers.spawn("survivor_worker", async move {
+            let _flag = survivor_flag;
+            std::future::pending::<()>().await;
+        });
+
+        let cancel = CancellationToken::new();
+        let supervisor = workers.spawn_supervisor(cancel.clone());
+
+        // Wait for the panicking and finite workers to run.
+        let _ = done_rx.recv().await;
+        let _ = done_rx.recv().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Supervisor must still be running and keeping the healthy survivor alive.
+        assert!(!survivor_aborted.load(Ordering::SeqCst));
+
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), supervisor)
+            .await
+            .expect("supervisor should finish after cancel")
+            .expect("supervisor should not panic");
+        assert!(survivor_aborted.load(Ordering::SeqCst));
+
+        let mut exits: HashMap<(String, String), u64> = HashMap::new();
+        for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+            let k = key.key();
+            if k.name() != "buzz_relay_background_worker_exits_total" {
+                continue;
+            }
+            let worker = k
+                .labels()
+                .find(|l| l.key() == "worker")
+                .map(|l| l.value().to_owned())
+                .unwrap_or_default();
+            let outcome = k
+                .labels()
+                .find(|l| l.key() == "outcome")
+                .map(|l| l.value().to_owned())
+                .unwrap_or_default();
+            if let metrics_util::debugging::DebugValue::Counter(n) = value {
+                *exits.entry((worker, outcome)).or_default() += n;
+            }
+        }
+        assert_eq!(
+            exits.get(&("panicking_worker".to_owned(), "panicked".to_owned())),
+            Some(&1)
+        );
+        assert_eq!(
+            exits.get(&("early_exit_worker".to_owned(), "exited".to_owned())),
+            Some(&1)
+        );
+        assert!(
+            !exits.keys().any(|(worker, _)| worker == "finite_worker"),
+            "finite worker clean return must not be counted as an unexpected exit: {exits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_workers_supervisor_reports_already_panicked_worker_when_cancelled() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _metrics_guard = metrics::set_default_local_recorder(&recorder);
+
+        let (panicked_tx, panicked_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut workers = BackgroundWorkers::new();
+        workers.spawn("pre_shutdown_panicker", async move {
+            let _ = panicked_tx.send(());
+            panic!("panic before biased shutdown branch runs");
+        });
+        workers.spawn("healthy_worker", async move {
+            std::future::pending::<()>().await;
+        });
+
+        // Let the panicking worker actually run and panic before supervision starts.
+        panicked_rx.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // Pre-cancel the shutdown token so the biased `shutdown.cancelled()` branch
+        // wins immediately and drains the JoinSet; the already-panicked worker's
+        // metric and name must NOT be lost during shutdown drain.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let supervisor = workers.spawn_supervisor(cancel);
+        tokio::time::timeout(std::time::Duration::from_secs(2), supervisor)
+            .await
+            .expect("supervisor should finish promptly when pre-cancelled")
+            .expect("supervisor should not panic");
+
+        let mut exits: HashMap<(String, String), u64> = HashMap::new();
+        for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+            let k = key.key();
+            if k.name() != "buzz_relay_background_worker_exits_total" {
+                continue;
+            }
+            let worker = k
+                .labels()
+                .find(|l| l.key() == "worker")
+                .map(|l| l.value().to_owned())
+                .unwrap_or_default();
+            let outcome = k
+                .labels()
+                .find(|l| l.key() == "outcome")
+                .map(|l| l.value().to_owned())
+                .unwrap_or_default();
+            if let metrics_util::debugging::DebugValue::Counter(n) = value {
+                *exits.entry((worker, outcome)).or_default() += n;
+            }
+        }
+        assert_eq!(
+            exits.get(&("pre_shutdown_panicker".to_owned(), "panicked".to_owned())),
+            Some(&1)
+        );
+        assert!(
+            !exits.keys().any(|(worker, _)| worker == "healthy_worker"),
+            "expected cancellation of healthy worker during shutdown must not be reported: {exits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_workers_supervisor_supervises_and_cooperatively_drains_workers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _metrics_guard = metrics::set_default_local_recorder(&recorder);
+
+        let completed_cleanup = Arc::new(AtomicBool::new(false));
+        let completed_flag = Arc::clone(&completed_cleanup);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (panic_tx, panic_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let mut workers = BackgroundWorkers::new();
+        let coop_cancel = CancellationToken::new();
+        let coop_cancel_worker = coop_cancel.clone();
+        workers.spawn_cooperative("coop_worker", coop_cancel, async move {
+            let _ = entered_tx.send(());
+            coop_cancel_worker.cancelled().await;
+            // Simulate an in-flight publish/claim-release that must complete
+            // before shutdown aborts other workers.
+            let _ = release_rx.await;
+            completed_flag.store(true, Ordering::SeqCst);
+        });
+        workers.spawn_cooperative("coop_panicker", CancellationToken::new(), async move {
+            let _ = panic_tx.send(());
+            panic!("simulated cooperative worker panic");
+        });
+        workers.spawn("regular_worker", async move {
+            std::future::pending::<()>().await;
+        });
+
+        let shutdown = CancellationToken::new();
+        let supervisor = workers.spawn_supervisor(shutdown.clone());
+
+        entered_rx.await.unwrap();
+        panic_rx.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Live panic from a cooperative worker must be reported immediately during service.
+        let mut live_panicked = false;
+        for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+            let k = key.key();
+            if k.name() == "buzz_relay_background_worker_exits_total"
+                && k.labels()
+                    .any(|l| l.key() == "worker" && l.value() == "coop_panicker")
+                && k.labels()
+                    .any(|l| l.key() == "outcome" && l.value() == "panicked")
+                && matches!(value, metrics_util::debugging::DebugValue::Counter(1))
+            {
+                live_panicked = true;
+            }
+        }
+        assert!(
+            live_panicked,
+            "cooperative worker panic must be observed live during service"
+        );
+
+        // Initiate shutdown; cooperative worker must not be aborted while finishing work.
+        shutdown.cancel();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !completed_cleanup.load(Ordering::SeqCst),
+            "cooperative worker should still be awaiting its in-flight completion"
+        );
+        let _ = release_tx.send(());
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), supervisor)
+            .await
+            .expect("supervisor should finish once cooperative worker completes")
+            .expect("supervisor should not panic");
+        assert!(
+            completed_cleanup.load(Ordering::SeqCst),
+            "cooperative worker must finish its in-flight cleanup cleanly on shutdown"
         );
     }
 }
