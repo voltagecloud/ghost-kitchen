@@ -2455,7 +2455,7 @@ impl Manager {
             let Some(origin)=self.config.developer(&task.origin_owner) else {
                 return Err(("origin_owner",serde_json::json!({"ok":false,"code":"shared_task_denied","error":"the initial agent must use this session manager"})));
             };
-            match crate::shared_budget::admit(self.client.clone(),&origin.namespace,&request.relay_url,&task,Timestamp::now().as_secs(),is_return,request.turn_running).await {
+            match crate::shared_budget::admit(self.client.clone(),&origin.namespace,&request.relay_url,(&task,&request.trigger.content),Timestamp::now().as_secs(),is_return,request.turn_running).await {
                 Ok(attribution)=>{
                     if let Some(gateway)=task.gateway {
                         tracing::info!(%gateway, human = %task.human, %agent, trigger = %request.trigger.id,
@@ -2464,7 +2464,11 @@ impl Manager {
                     Ok((task,attribution,verified_parent))
                 }
                 Err(error)=>{
-                    let code=if matches!(error,crate::shared_budget::Error::Storage) {"shared_task_retry"} else {"shared_task_denied"};
+                    let code=match error {
+                        crate::shared_budget::Error::Storage => "shared_task_retry",
+                        crate::shared_budget::Error::Duplicate => "shared_handoff_duplicate",
+                        _ => "shared_task_denied",
+                    };
                     Err(("budget",serde_json::json!({"ok":false,"code":code,"error":error.to_string()})))
                 }
             }

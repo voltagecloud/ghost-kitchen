@@ -585,6 +585,7 @@ fn gives_up(result: &serde_json::Value, code: &str, attempts: u8) -> bool {
             | "invalid_start"
             | "unsupported_conversation"
             | "shared_task_denied"
+            | "shared_handoff_duplicate"
             | "gateway_not_delegated"
             | "gateway_not_member"
     ) || routing_refusal(result)
@@ -642,10 +643,10 @@ fn failure_notice_with_reset(
         .tag(
             Tag::parse([
                 "buzz-handoff-status",
-                if code == "shared_task_denied" {
-                    "refused"
-                } else {
-                    "failed"
+                match code {
+                    "shared_handoff_duplicate" => "unknown",
+                    "shared_task_denied" => "refused",
+                    _ => "failed",
                 },
             ])
             .map_err(|_| Error::Registration)?,
@@ -674,6 +675,7 @@ fn notice_text(code: &str, reason: Option<&str>) -> String {
         "config_differs" => "This thread has different agent settings. Continue its existing session or mention me in a new thread.",
         "launch_not_registered" => "Start this agent once from desktop to register its launch settings, then mention me again.",
         "unsupported_conversation" => "Automatic remote startup requires a channel thread. Mention me in a channel, or manage this conversation from desktop.",
+        "shared_handoff_duplicate" => "This handoff was already admitted. Original pickup unknown. Check the thread.",
         "shared_task_denied" => "Shared task refused: current sharing permission, channel membership, or handoff budget does not permit this request. Ask the agent owner to check sharing.",
         "gateway_not_member" => "This gateway is not a current posting member of this channel, so I did not start. Ask the channel owner to restore membership.",
         "gateway_not_delegated" => "This gateway key is not currently delegated by my owner, so I did not start. Ask my owner to check `buzz gateway list`.",

@@ -522,10 +522,13 @@ process.stdout.write(fs.readFileSync(profile + "/status.json"));
     assert.match(pubkey, /^[a-f0-9]{64}$/);
     assert.deepEqual(await rpc("identity"), { saved: true, pubkey });
     assert.deepEqual(await rpc("identity", { privateKey: "1".padStart(64, "0") }), { saved: false, failure: { code: "different_identity" } });
-    // The host log names the failure codes and never the submitted key.
-    const daemonLog = await readFile(join(home, ".paseo", "daemon.log"), "utf8");
-    assert.match(daemonLog, /buzz-setup identity failure: invalid_key/);
-    assert.match(daemonLog, /buzz-setup identity failure: different_identity/);
+    // The RPC can finish before the daemon flushes the failure codes to disk.
+    const daemonLog = await until(
+      () => readFile(join(home, ".paseo", "daemon.log"), "utf8"),
+      log => log.includes("buzz-setup identity failure: invalid_key") &&
+        log.includes("buzz-setup identity failure: different_identity"),
+      "both identity failure codes in the daemon log",
+    );
     assert.ok(!daemonLog.includes(rejectedKey) && !daemonLog.includes("1".padStart(64, "0")));
     assert.equal((await rpc("access")).admission, "pending");
     const setup = {
