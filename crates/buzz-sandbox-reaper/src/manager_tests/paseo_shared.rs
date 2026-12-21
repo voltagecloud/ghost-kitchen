@@ -13,6 +13,7 @@ type MembershipHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 type FailKinds = Arc<Mutex<Option<Value>>>;
 
 struct Relay {
+    reader: Arc<Mutex<PublicKey>>,
     url: String,
     events: Arc<Mutex<Vec<Event>>>,
     after_membership: MembershipHook,
@@ -28,6 +29,8 @@ impl Relay {
     async fn start() -> Self {
         let events = Arc::new(Mutex::new(Vec::<Event>::new()));
         let captured = events.clone();
+        let reader = Arc::new(Mutex::new(agent().public_key()));
+        let expected = reader.clone();
         let after_membership = Arc::new(Mutex::new(None));
         let hook = after_membership.clone();
         let fail_kinds: FailKinds = Arc::new(Mutex::new(None));
@@ -40,13 +43,14 @@ impl Relay {
                     axum::extract::ws::rejection::WebSocketUpgradeRejection,
                 >| {
                     let events = captured.clone();
+                    let reader = *expected.lock().unwrap();
                     let hook = hook.clone();
                     let fail = fail.clone();
                     async move {
                         use axum::response::IntoResponse;
                         match upgrade {
                             Ok(upgrade) => upgrade
-                                .on_upgrade(move |socket| serve(socket, events, hook, fail))
+                                .on_upgrade(move |socket| serve(socket, events, hook, fail, reader))
                                 .into_response(),
                             Err(_) => axum::Json(json!({"self":manager_keys().public_key()}))
                                 .into_response(),
@@ -60,6 +64,7 @@ impl Relay {
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             url,
+            reader,
             events,
             after_membership,
             fail_kinds,
@@ -72,6 +77,7 @@ async fn serve(
     events: Arc<Mutex<Vec<Event>>>,
     after_membership: MembershipHook,
     fail_kinds: FailKinds,
+    reader: PublicKey,
 ) {
     use axum::extract::ws::Message;
     let frame = |v: Value| Message::Text(v.to_string().into());
@@ -85,7 +91,7 @@ async fn serve(
             "AUTH" => {
                 let event: Event = serde_json::from_value(input[1].clone()).unwrap();
                 event.verify().unwrap();
-                assert_eq!(event.pubkey, agent().public_key());
+                assert_eq!(event.pubkey, reader);
                 socket
                     .send(frame(json!(["OK", event.id, true, ""])))
                     .await
@@ -846,6 +852,24 @@ async fn shared_admission_refuses_deny_only_senders_and_full_sessions() {
     // Unlisted: the fixture admits the handoff.
     let admitted = admit(handoff.clone()).await;
     assert_eq!(admitted["ok"], true, "{admitted}");
+    // No pickup receipt reaches the sender. The CLI rebuilds the same
+    // assignment seconds later, so the signed trigger ID changes.
+    let retry = buzz_sdk::sharing::task::handoff(
+        &root,
+        sender.public_key(),
+        agent().public_key(),
+        "push the branch",
+        now,
+    )
+    .unwrap()
+    .custom_created_at(Timestamp::from(now - 1))
+    .sign_with_keys(&sender)
+    .unwrap();
+    assert_ne!(retry.id, handoff.id);
+    relay.events.lock().unwrap().push(retry.clone());
+    let prior = journal(&cluster);
+    assert_eq!(admit(retry).await["code"], "shared_handoff_duplicate");
+    assert_eq!(journal(&cluster), prior);
     // Listed: the same handoff is refused.
     deny.seed_list(&[sender.public_key()]);
     let refused = admit(handoff).await;
@@ -1045,7 +1069,7 @@ async fn a_listed_agents_return_passes_only_when_the_journal_confirms_it() {
         manager.client.clone(),
         NAMESPACE,
         &relay.url,
-        &delegated,
+        (&delegated, &handoff.content),
         now,
         false,
         false,
@@ -1081,7 +1105,24 @@ async fn live_parent_handoff_needs_both_owner_and_session() {
     let now = Timestamp::now().as_secs();
     let auth = buzz_sdk::nip_oa::parse_auth_tag(&tag(&owner(), &sender, "")).unwrap();
     initial.push(event(&sender, 0, vec![auth], "{}", now - 100));
-    for persona in [&sender, &agent()] {
+    let reviewer = Keys::generate();
+    let roster = initial
+        .iter_mut()
+        .find(|ev| ev.kind.as_u16() == 39002)
+        .unwrap();
+    let mut members = roster.tags.iter().cloned().collect::<Vec<_>>();
+    members.push(Tag::parse(["p", &reviewer.public_key().to_hex(), "", "bot"]).unwrap());
+    *roster = event(&manager_keys(), 39002, members, "", now - 90);
+    let auth = buzz_sdk::nip_oa::parse_auth_tag(&tag(&owner(), &reviewer, "")).unwrap();
+    initial.push(event(&reviewer, 0, vec![auth], "{}", now - 100));
+    initial.push(
+        buzz_sdk::sharing::Grant::builder(reviewer.public_key(), channel, true)
+            .unwrap()
+            .custom_created_at(Timestamp::from(now - 100))
+            .sign_with_keys(&owner())
+            .unwrap(),
+    );
+    for persona in [&sender, &agent(), &reviewer] {
         deny.share(persona.public_key(), channel, true);
         crate::mobile_launch::Registration::new(owner().public_key(),persona.public_key(),
             json!({"relay_url":relay.url,
@@ -1183,6 +1224,82 @@ async fn live_parent_handoff_needs_both_owner_and_session() {
     let prior = journal(&cluster);
     assert_eq!(admit(bound.clone()).await["ok"], true);
     assert_eq!(journal(&cluster), prior);
+    // A provider retry has a fresh valid Pod proof. Neither launch nor
+    // the running ACP listener may treat that as another assignment.
+    let retry = task::handoff(
+        &root,
+        sender.public_key(),
+        agent().public_key(),
+        "review",
+        now,
+    )
+    .unwrap()
+    .custom_created_at(Timestamp::from(now - 1))
+    .sign_with_keys(&sender)
+    .unwrap();
+    let retry = task::bind_session(retry, &sender, &pod).unwrap();
+    assert_ne!(retry.id, bound.id);
+    relay.events.lock().unwrap().push(retry.clone());
+    let launch = manager
+        .start_mention(
+            owner().public_key(),
+            agent().public_key(),
+            &relay.url,
+            &retry,
+            None,
+        )
+        .await;
+    assert_eq!(launch["code"], "shared_handoff_duplicate");
+    assert_eq!(admit(retry).await["code"], "shared_handoff_duplicate");
+    assert_eq!(journal(&cluster), prior);
+    // The first delivery is still a valid parent for a third shared
+    // persona. Give the second Pod its own synthetic routing key.
+    let worker_pod = Keys::generate();
+    {
+        let mut state = cluster.lock().unwrap();
+        let name = state
+            .sandboxes
+            .values()
+            .map(|sb| {
+                sb["spec"]["podTemplate"]["spec"]["containers"][0]["envFrom"][0]["secretRef"]
+                    ["name"]
+                    .as_str()
+                    .unwrap()
+            })
+            .find(|name| *name != secret)
+            .unwrap()
+            .to_owned();
+        let data = &mut state.secrets.get_mut(&name).unwrap()["data"];
+        let encode = |v: String| json!(base64::engine::general_purpose::STANDARD.encode(v));
+        data["BUZZ_CODER_SECRET"] = encode(worker_pod.secret_key().to_secret_hex());
+        data["BUZZ_CODER_MANAGER"] = encode(manager.keys().public_key().to_hex());
+    }
+    let next = task::handoff(
+        &bound,
+        agent().public_key(),
+        reviewer.public_key(),
+        "review",
+        now,
+    )
+    .unwrap()
+    .sign_with_keys(&agent())
+    .unwrap();
+    let next = task::bind_session(next, &agent(), &worker_pod).unwrap();
+    relay.events.lock().unwrap().push(next.clone());
+    *relay.reader.lock().unwrap() = reviewer.public_key();
+    let reviewed = manager
+        .start_mention(
+            owner().public_key(),
+            reviewer.public_key(),
+            &relay.url,
+            &next,
+            None,
+        )
+        .await;
+    *relay.reader.lock().unwrap() = agent().public_key();
+    assert_eq!(reviewed["ok"], true, "{reviewed}");
+    assert_eq!(cluster.lock().unwrap().sandboxes.len(), 3);
+    let prior = journal(&cluster);
     let teammate = event(
         &stranger(),
         9,

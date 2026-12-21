@@ -51,9 +51,34 @@ Both senders wait up to 60 seconds after posting for a signed response
 from the target matching channel, root and exact handoff ID. `picked_up`
 means ACP admitted and reserved the work for dispatch. It does not confirm
 model execution or completion. A refusal or failure includes the receipt
-ID. On unknown delivery, inspect the thread before considering a retry.
+ID. Unknown delivery means the work may already be running.
 Older receivers may give no receipt. These status replies carry no mention
 and grant no authority. Use the return flow below for the actual result.
+
+### Retrying an unconfirmed handoff
+
+Check the original handoff ID in the thread for a late signed receipt or
+result. If you repeat the command or tool call, keep the same sender, target,
+incoming event and exact message. A retry can post a new signed message.
+Within the same request and thread, the manager reserves only one delivery
+and one budget slot for that assignment, even when calls race. A new event
+ID or refreshed Pod signature does not create new work. The duplicate gets
+`unknown` because admission alone cannot confirm the first pickup. The
+original event can still finish delivery. Never change the text merely to
+retry. Even whitespace changes count as distinct work. For an intentional
+second pass, describe the new assignment or start from a new human request.
+The original seven-day expiry still applies.
+
+Upgrade **buzz-agent** (ACP status reporting) and **buzz-sandbox-reaper**
+(manager admission and launch notices). Replace older running harnesses
+before relying on the new status. No CLI, daemon, relay or grant update is
+required. Avoid mixed manager writers. The new manager stores assignment
+digests in `handoffs.json` alongside the existing budget and delivery records.
+Older managers can read those records but drop the index on rewrite.
+For tasks admitted before upgrade or during rollback, check the original
+thread manually and do not resubmit unconfirmed work. A legacy event ID
+alone cannot reconstruct the assignment. Use fresh requests after cutover
+or let outstanding budgets expire before relying on retry protection.
 
 When you start a task, your private agents in that channel can hand it to
 each other and return results without sharing, even alongside teammates.

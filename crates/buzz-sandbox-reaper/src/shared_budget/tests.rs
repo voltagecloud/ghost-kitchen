@@ -42,7 +42,7 @@ async fn journal_round_trip_replay_and_failed_write_preserve_budget() {
             client.clone(),
             "agents",
             "ws://relay.test",
-            &base,
+            (&base, "assignment"),
             101,
             false,
             false,
@@ -54,7 +54,7 @@ async fn journal_round_trip_replay_and_failed_write_preserve_budget() {
         client.clone(),
         "agents",
         "ws://relay.test",
-        &base,
+        (&base, "assignment"),
         101,
         false,
         false,
@@ -76,7 +76,7 @@ async fn journal_round_trip_replay_and_failed_write_preserve_budget() {
             client.clone(),
             "agents",
             "ws://relay.test",
-            &first,
+            (&first, "assignment"),
             102,
             false,
             false,
@@ -88,7 +88,7 @@ async fn journal_round_trip_replay_and_failed_write_preserve_budget() {
         client.clone(),
         "agents",
         "ws://relay.test",
-        &first,
+        (&first, "assignment"),
         102,
         false,
         false,
@@ -99,7 +99,7 @@ async fn journal_round_trip_replay_and_failed_write_preserve_budget() {
         client.clone(),
         "agents",
         "ws://relay.test",
-        &first,
+        (&first, "assignment"),
         103,
         false,
         false,
@@ -124,7 +124,7 @@ async fn journal_round_trip_replay_and_failed_write_preserve_budget() {
             client,
             "agents",
             "ws://relay.test",
-            &base,
+            (&base, "assignment"),
             expired,
             false,
             false
@@ -143,7 +143,7 @@ async fn concurrent_distinct_handoffs_cannot_lose_a_reserved_admission() {
         client.clone(),
         "agents",
         "ws://relay.test",
-        &base,
+        (&base, "assignment"),
         101,
         false,
         false,
@@ -168,7 +168,7 @@ async fn concurrent_distinct_handoffs_cannot_lose_a_reserved_admission() {
             client.clone(),
             "agents",
             "ws://relay.test",
-            &first,
+            (&first, "assignment"),
             102,
             false,
             false,
@@ -177,7 +177,7 @@ async fn concurrent_distinct_handoffs_cannot_lose_a_reserved_admission() {
             client.clone(),
             "agents",
             "ws://relay.test",
-            &second,
+            (&second, "assignment"),
             102,
             false,
             false,
@@ -214,9 +214,17 @@ async fn only_a_journal_return_is_a_return_and_a_conditional_admission_writes_no
     let client = sandbox_fake::client(&state);
     let relay = "ws://relay.test";
     let base = task();
-    admit(client.clone(), "agents", relay, &base, 101, false, false)
-        .await
-        .unwrap();
+    admit(
+        client.clone(),
+        "agents",
+        relay,
+        (&base, "assignment"),
+        101,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     let worker = Keys::generate().public_key();
     let handoff = Task {
         handoff: true,
@@ -240,9 +248,17 @@ async fn only_a_journal_return_is_a_return_and_a_conditional_admission_writes_no
     assert!(!is_return(client.clone(), "agents", relay, &back, 102)
         .await
         .unwrap());
-    admit(client.clone(), "agents", relay, &handoff, 102, false, false)
-        .await
-        .unwrap();
+    admit(
+        client.clone(),
+        "agents",
+        relay,
+        (&handoff, "assignment"),
+        102,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
     assert!(is_return(client.clone(), "agents", relay, &back, 103)
         .await
         .unwrap());
@@ -263,7 +279,16 @@ async fn only_a_journal_return_is_a_return_and_a_conditional_admission_writes_no
         .unwrap());
     let before = state.lock().unwrap().secrets.clone();
     assert!(matches!(
-        admit(client.clone(), "agents", relay, &onward, 103, true, false).await,
+        admit(
+            client.clone(),
+            "agents",
+            relay,
+            (&onward, "assignment"),
+            103,
+            true,
+            false
+        )
+        .await,
         Err(Error::NotReturn)
     ));
     assert_eq!(
@@ -271,9 +296,17 @@ async fn only_a_journal_return_is_a_return_and_a_conditional_admission_writes_no
         before,
         "a refused task was written"
     );
-    admit(client.clone(), "agents", relay, &back, 103, true, false)
-        .await
-        .unwrap();
+    admit(
+        client.clone(),
+        "agents",
+        relay,
+        (&back, "assignment"),
+        103,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
 }
 
 const RELAY: &str = "ws://relay.test";
@@ -314,7 +347,16 @@ async fn run(
     now: u64,
     running: bool,
 ) -> Result<Attribution, Error> {
-    admit(client.clone(), "agents", RELAY, task, now, false, running).await
+    admit(
+        client.clone(),
+        "agents",
+        RELAY,
+        (task, "assignment"),
+        now,
+        false,
+        running,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -558,5 +600,62 @@ async fn a_journal_with_deliveries_is_readable_by_the_version_one_reader() {
             .unwrap()
             .len(),
         1
+    );
+}
+
+#[tokio::test]
+async fn concurrent_fresh_ids_reserve_one_delivery_and_leave_room_for_distinct_work() {
+    let state = sandbox_fake::Shared::default();
+    let client = sandbox_fake::client(&state);
+    let base = task();
+    let first = Task {
+        handoff: true,
+        requester: base.agent,
+        agent: Keys::generate().public_key(),
+        trigger: EventId::from_byte_array([2; 32]),
+        ..base
+    };
+    let retry = Task {
+        trigger: EventId::from_byte_array([3; 32]),
+        ..first
+    };
+    let (a, b) = tokio::join!(
+        run(&client, &first, 101, false),
+        run(&client, &retry, 102, true)
+    );
+    let winner = match (a, b) {
+        (Ok(_), Err(Error::Duplicate)) => first,
+        (Err(Error::Duplicate), Ok(_)) => retry,
+        other => panic!("expected exactly one admission: {other:?}"),
+    };
+    run(&client, &winner, 103, true).await.unwrap();
+    assert_eq!(
+        stored_deliveries(&state)["deliveries"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
+    let distinct = Task {
+        trigger: EventId::from_byte_array([4; 32]),
+        ..first
+    };
+    admit(
+        client,
+        "agents",
+        RELAY,
+        (&distinct, "another assignment"),
+        104,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stored(&state)["tasks"][Budget::key(&base)]["receipts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
     );
 }
