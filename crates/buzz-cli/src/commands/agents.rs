@@ -29,7 +29,10 @@ mod observe;
 mod progress;
 
 /// The incoming task `from` names, as this agent's relay connection sees it.
-async fn incoming_task(client: &BuzzClient, from: &str) -> Result<nostr::Event, CliError> {
+pub(super) async fn incoming_task(
+    client: &BuzzClient,
+    from: &str,
+) -> Result<nostr::Event, CliError> {
     if client.auth_tag_owner_hex().is_none() {
         return Err(CliError::Auth("handoff requires an agent identity".into()));
     }
@@ -70,11 +73,85 @@ async fn send_handoff(
         nostr::Timestamp::now().as_secs(),
     )
     .map_err(|e| CliError::Usage(e.to_string()))?;
-    println!(
-        "{}",
-        client.submit_event(client.sign_event(builder)?).await?
-    );
+    let event = client.sign_event(builder)?;
+    let receipt = submit_handoff(client, event, target).await?;
+    println!("{receipt}");
     Ok(())
+}
+
+fn outcome(reply: &nostr::Event, event: &nostr::Event, target: PublicKey) -> Option<String> {
+    use buzz_sdk::sharing::task::{scope, single_tag};
+    let scope = scope(event, target, nostr::Timestamp::now().as_secs()).ok()?;
+    if reply.pubkey != target
+        || reply.kind.as_u16() != 9
+        || reply.verify().is_err()
+        || single_tag(reply, "h", 2).ok()??[1] != scope.channel.to_string()
+    {
+        return None;
+    }
+    let mut links = reply
+        .tags
+        .iter()
+        .map(|t| t.as_slice())
+        .filter(|t| t.first().is_some_and(|s| s == "e"));
+    if links.next()? != ["e", &scope.root.to_hex(), "", "root"]
+        || links.next()? != ["e", &event.id.to_hex(), "", "reply"]
+        || links.next().is_some()
+    {
+        return None;
+    }
+    let status = &single_tag(reply, "buzz-handoff-status", 2).ok()??[1];
+    matches!(
+        status.as_str(),
+        "picked_up" | "refused" | "failed" | "unknown"
+    )
+    .then(|| status.clone())
+}
+
+pub(super) async fn submit_handoff(
+    client: &BuzzClient,
+    event: nostr::Event,
+    target: PublicKey,
+) -> Result<serde_json::Value, CliError> {
+    let id = event.id;
+    let unknown = || {
+        CliError::Other(format!(
+            "handoff {id}: pickup unknown, check the thread before retrying"
+        ))
+    };
+    let raw = client
+        .submit_event(event.clone())
+        .await
+        .map_err(|_| unknown())?;
+    let ack: serde_json::Value = serde_json::from_str(&raw).map_err(|_| unknown())?;
+    if ack["accepted"] == false {
+        return Err(CliError::Other(format!("handoff {id} rejected by relay")));
+    }
+    if ack["accepted"] != true || ack["event_id"] != json!(id) {
+        return Err(unknown());
+    }
+    let filter = json!({"authors":[target],"kinds":[9],"#e":[id],"limit":16});
+    let wait = async {
+        loop {
+            let raw = client.query(&filter).await.map_err(|_| unknown())?;
+            let replies: Vec<nostr::Event> = serde_json::from_str(&raw).map_err(|_| unknown())?;
+            for reply in replies {
+                if let Some(status) = outcome(&reply, &event, target) {
+                    if status != "picked_up" {
+                        return Err(CliError::Other(format!(
+                            "handoff {id}: {status}, see receipt {}",
+                            reply.id
+                        )));
+                    }
+                    return Ok(json!({"event_id":id,"status":status,"receipt":reply.id}));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), wait)
+        .await
+        .map_err(|_| unknown())?
 }
 
 pub async fn dispatch(command: AgentsCmd, client: &BuzzClient) -> Result<(), CliError> {

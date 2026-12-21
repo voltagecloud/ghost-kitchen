@@ -17,10 +17,25 @@ async fn handoff_preserves_signed_request_scope_and_rejects_unaddressed_sources(
         .unwrap();
     let query_source = source.clone();
     let writes = Arc::new(Mutex::new(Vec::<Event>::new()));
+    let replies = writes.clone();
+    let worker = colleague.clone();
     let app = Router::new()
         .route("/query", post(move |Json(filters): Json<Vec<serde_json::Value>>| {
             let source = query_source.clone();
+            let replies=replies.clone();
+            let worker=worker.clone();
             async move {
+                if filters[0].get("#e").is_some(){
+                    let id=replies.lock().unwrap()[0].id;
+                    assert_eq!(filters[0]["#e"],json!([id]));
+                    let receipt=EventBuilder::new(Kind::Custom(9),"picked up")
+                        .tag(nostr::Tag::parse(["h",&channel.to_string()]).unwrap())
+                        .tag(nostr::Tag::parse(["e",&source.id.to_hex(),"","root"]).unwrap())
+                        .tag(nostr::Tag::parse(["e",&id.to_hex(),"","reply"]).unwrap())
+                        .tag(nostr::Tag::parse(["buzz-handoff-status","picked_up"]).unwrap())
+                        .sign_with_keys(&worker).unwrap();
+                    return Json(vec![receipt]);
+                }
                 assert_eq!(filters[0]["ids"], json!([source.id]));
                 assert_eq!(filters[0]["kinds"], json!([9, 40002]));
                 Json(vec![source])
@@ -371,4 +386,47 @@ async fn sharing_resolves_owner_and_live_gateway_without_hiding_explicit_mismatc
             .is_err()
     );
     server.abort();
+}
+
+#[test]
+fn handoff_receipts_require_signed_exact_target_thread_trigger_and_status() {
+    let sender = Keys::generate();
+    let worker = Keys::generate();
+    let other = Keys::generate();
+    let channel = uuid::Uuid::new_v4().to_string();
+    let root = EventBuilder::new(Kind::Custom(9), "task")
+        .tag(nostr::Tag::parse(["h", &channel]).unwrap())
+        .tag(nostr::Tag::public_key(sender.public_key()))
+        .sign_with_keys(&other)
+        .unwrap();
+    let event = buzz_sdk::sharing::task::handoff(
+        &root,
+        sender.public_key(),
+        worker.public_key(),
+        "review",
+        nostr::Timestamp::now().as_secs(),
+    )
+    .unwrap()
+    .sign_with_keys(&sender)
+    .unwrap();
+    let receipt = |signer: &Keys, thread: nostr::EventId, id: nostr::EventId, status: &str| {
+        let reply = EventBuilder::new(Kind::Custom(9), "untrusted prose")
+            .tag(nostr::Tag::parse(["h", &channel]).unwrap())
+            .tag(nostr::Tag::parse(["e", &thread.to_hex(), "", "root"]).unwrap())
+            .tag(nostr::Tag::parse(["e", &id.to_hex(), "", "reply"]).unwrap())
+            .tag(nostr::Tag::parse(["buzz-handoff-status", status]).unwrap())
+            .sign_with_keys(signer)
+            .unwrap();
+        outcome(&reply, &event, worker.public_key())
+    };
+    for status in ["failed", "refused", "picked_up", "unknown"] {
+        assert_eq!(
+            receipt(&worker, root.id, event.id, status).as_deref(),
+            Some(status)
+        );
+        assert_eq!(receipt(&other, root.id, event.id, status), None);
+        assert_eq!(receipt(&worker, root.id, root.id, status), None);
+        assert_eq!(receipt(&worker, event.id, event.id, status), None);
+    }
+    assert_eq!(receipt(&worker, root.id, event.id, "posted"), None);
 }

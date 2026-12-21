@@ -168,3 +168,22 @@ buzz swarm cancel --swarm-id <swarm-uuid> --worker brokkr-2
 | `swarm_already_finished` | The target swarm already reached a terminal state; start a new swarm with `buzz swarm run` / `swarm_create`. |
 | Worker stays `queued` with `work_account_busy` | All ready accounts for that provider are currently occupied; the scheduler retries automatically with backoff and backfills as slots free up. |
 | Manager pubkey not found | Set `BUZZ_SANDBOX_MANAGER_PUBKEY` (or `--manager`); do not use `BUZZ_MANAGER_PUBKEY`, which names the optional manager agent persona. |
+
+## Same-thread handoffs
+
+The provider's `handoff` tool sends an ordinary shared task. It creates no
+swarm or worker thread. See [shared channel agents](shared-channel-agents.md).
+The final `buzz-handoff-session` tag carries a canonical signed event over
+the persona event ID before appending that tag. A domain prefix separates
+this proof from swarm control. Its timestamp matches the task and expires
+after five minutes. The manager rechecks the sender's active Sandbox,
+immutable Pod launch Secret, key, manager, relay, channel and thread. Job
+and swarm worker sessions cannot supply this authority.
+
+Only a verified owner request through same-owner agents qualifies. Normal
+membership, current ownership, gateway, origin, parent and budget checks
+still apply at launch and dispatch. The receiving agent uses its own enrolled
+profile. A restricted thread cannot be upgraded. Other restricted threads of
+the sender may coexist. A recorded return remains a separate operation.
+Roll out the manager before the agent image, then start fresh routed threads.
+Existing immutable launches cannot be given a signing key in place.

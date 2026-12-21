@@ -278,3 +278,95 @@ pub fn complete(
 
 #[cfg(test)]
 mod tests;
+
+/// Session proof, always the last tag of a handoff. It grants nothing
+/// without the manager's live Pod lookup and shared admission.
+pub const SESSION: &str = "buzz-handoff-session";
+
+/// Bind every byte covered by the persona signature (including auth and
+/// ancestry) to a short-lived, domain-separated signature by the parent Pod.
+pub fn bind_session(
+    event: Event,
+    persona: &nostr::Keys,
+    pod: &nostr::Keys,
+) -> Result<Event, SdkError> {
+    if event.pubkey != persona.public_key()
+        || event.verify().is_err()
+        || single_tag(&event, SESSION, 2)?.is_some()
+    {
+        return Err(invalid());
+    }
+    let proof = EventBuilder::new(Kind::Custom(9), format!("{SESSION}:{}", event.id))
+        .custom_created_at(event.created_at)
+        .sign_with_keys(pod)
+        .map_err(|_| invalid())?;
+    let encoded = serde_json::to_string(&proof).map_err(|_| invalid())?;
+    EventBuilder::new(event.kind, event.content)
+        .custom_created_at(event.created_at)
+        .tags(event.tags)
+        .tag(Tag::parse([SESSION, &encoded]).map_err(|_| invalid())?)
+        .sign_with_keys(persona)
+        .map_err(|_| invalid())
+}
+
+/// Return the signing key, never an authorization decision. Reject alternate
+/// encodings so a persona cannot mint a fresh trigger ID from an old proof.
+pub fn session_key(event: &Event, now: u64) -> Result<Option<PublicKey>, SdkError> {
+    let Some(tag) = single_tag(event, SESSION, 2)? else {
+        return Ok(None);
+    };
+    let mut tags = event.tags.clone();
+    if tags.pop().as_ref().map(Tag::as_slice) != Some(tag)
+        || event.verify().is_err()
+        || event.created_at.as_secs().abs_diff(now) > 300
+        || tag[1].len() > 1024
+    {
+        return Err(invalid());
+    }
+    let id = EventId::new(
+        &event.pubkey,
+        &event.created_at,
+        &event.kind,
+        &tags,
+        &event.content,
+    );
+    let proof: Event = serde_json::from_str(&tag[1]).map_err(|_| invalid())?;
+    if proof.kind != Kind::Custom(9)
+        || !proof.tags.is_empty()
+        || proof.created_at != event.created_at
+        || proof.content != format!("{SESSION}:{id}")
+        || proof.verify().is_err()
+        || serde_json::to_string(&proof).map_err(|_| invalid())? != tag[1]
+    {
+        return Err(invalid());
+    }
+    Ok(Some(proof.pubkey))
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use nostr::Keys;
+    #[test]
+    fn session_cannot_be_transplanted_by_a_persona_or_refreshed() {
+        let agent = Keys::generate();
+        let pod = Keys::generate();
+        let event = EventBuilder::new(Kind::Custom(9), "work")
+            .tag(Tag::public_key(Keys::generate().public_key()))
+            .sign_with_keys(&agent)
+            .unwrap();
+        let now = event.created_at.as_secs();
+        assert_eq!(session_key(&event, now).unwrap(), None);
+        let bound = bind_session(event, &agent, &pod).unwrap();
+        assert_eq!(session_key(&bound, now).unwrap(), Some(pod.public_key()));
+        assert!(session_key(&bound, now + 301).is_err());
+        for (text, ts) in [("changed", now), ("work", now + 1)] {
+            let changed = EventBuilder::new(Kind::Custom(9), text)
+                .tags(bound.tags.clone())
+                .custom_created_at(ts.into())
+                .sign_with_keys(&agent)
+                .unwrap();
+            assert!(session_key(&changed, now).is_err());
+        }
+    }
+}

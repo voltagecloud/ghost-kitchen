@@ -145,6 +145,33 @@ impl CoderSwarm {
         .await
     }
 
+    /// Delegate within this exact conversation without exporting the Pod key.
+    pub async fn handoff(
+        &self,
+        agent: String,
+        from: String,
+        message: String,
+    ) -> Result<Value, String> {
+        use crate::commands::agents::{incoming_task, submit_handoff};
+        use buzz_sdk::sharing::task;
+        let target = PublicKey::from_hex(&agent).map_err(|_| report(invalid()))?;
+        let source = incoming_task(&self.client, &from).await.map_err(report)?;
+        let now = Timestamp::now().as_secs();
+        let sender = self.client.keys().public_key();
+        let scope = task::scope(&source, sender, now).map_err(|_| report(invalid()))?;
+        if scope.channel.to_string() != self.channel || scope.root.to_hex() != self.root {
+            return Err(report(invalid()));
+        }
+        let builder =
+            task::handoff(&source, sender, target, &message, now).map_err(|_| report(invalid()))?;
+        let event = self.client.sign_event(builder).map_err(report)?;
+        let signed = task::bind_session(event, self.client.keys(), &self.signer)
+            .map_err(|_| report(invalid()))?;
+        submit_handoff(&self.client, signed, target)
+            .await
+            .map_err(report)
+    }
+
     /// List the same remote personas the owner CLI resolves by name.
     pub async fn personas(&self) -> Result<Value, String> {
         let catalog = load_owner_persona_catalog(&self.client, self.owner)
@@ -309,7 +336,9 @@ fn report(err: CliError) -> String {
     match err {
         CliError::Usage(s) => s,
         CliError::Other(s)
-            if s.starts_with("the Sandbox manager refused") || s.starts_with("swarm ") =>
+            if s.starts_with("the Sandbox manager refused")
+                || s.starts_with("swarm ")
+                || s.starts_with("handoff ") =>
         {
             s
         }
@@ -407,6 +436,79 @@ mod tests {
                 ws.send(msg(reply)).await.unwrap();
             }
         })
+    }
+
+    #[tokio::test]
+    async fn provider_handoff_preserves_receiver_refusal_after_relay_acceptance() {
+        let owner = Keys::generate();
+        let persona = Keys::generate();
+        let receiver = Keys::generate();
+        let target = receiver.public_key();
+        let signer = Keys::generate();
+        let key = signer.public_key();
+        let auth = buzz_sdk::nip_oa::compute_auth_tag(&owner, &persona.public_key(), "").unwrap();
+        let channel = uuid::Uuid::new_v4().to_string();
+        let root = EventBuilder::new(Kind::Custom(9), "delegate")
+            .tag(Tag::parse(["h", &channel]).unwrap())
+            .tag(Tag::public_key(persona.public_key()))
+            .sign_with_keys(&owner)
+            .unwrap();
+        let from = root.id.to_hex();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = CoderSwarm {
+            client: BuzzClient::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                persona,
+                Some(buzz_sdk::nip_oa::parse_auth_tag(&auth).unwrap()),
+                Some(auth.clone()),
+            )
+            .unwrap(),
+            auth,
+            owner: owner.public_key(),
+            manager: Keys::generate().public_key(),
+            signer,
+            channel: channel.clone(),
+            root: from.clone(),
+        };
+        let app = Router::new()
+            .route(
+                "/events",
+                post(move |Json(event): Json<Event>| async move {
+                    assert_eq!(
+                        buzz_sdk::sharing::task::session_key(&event, Timestamp::now().as_secs())
+                            .unwrap(),
+                        Some(key)
+                    );
+                    Json(json!({"accepted":true,"event_id":event.id}))
+                }),
+            )
+            .route(
+                "/query",
+                post(move |Json(filters): Json<Vec<Value>>| {
+                    let root = root.clone();
+                    let receiver = receiver.clone();
+                    let channel = channel.clone();
+                    async move {
+                        let Some(id) = filters[0]["#e"][0].as_str() else {
+                            return Json(vec![root]);
+                        };
+                        Json(vec![EventBuilder::new(Kind::Custom(9), "refusal")
+                            .tag(Tag::parse(["h", &channel]).unwrap())
+                            .tag(Tag::parse(["e", &root.id.to_hex(), "", "root"]).unwrap())
+                            .tag(Tag::parse(["e", id, "", "reply"]).unwrap())
+                            .tag(Tag::parse(["buzz-handoff-status", "refused"]).unwrap())
+                            .sign_with_keys(&receiver)
+                            .unwrap()])
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let failure = client
+            .handoff(target.to_hex(), from, "review".into())
+            .await
+            .unwrap_err();
+        assert!(failure.contains("refused, see receipt"), "{failure}");
+        server.abort();
     }
 
     #[tokio::test]

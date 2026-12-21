@@ -32,12 +32,28 @@ A verified owner can revoke after being removed from the channel or after the
 channel is archived. Revocation blocks new shared turns, including queued turns
 when they reach model dispatch. It does not undo work already executed.
 
-An agent handling an admitted request can hand off specific work with its normal
-agent-authenticated CLI:
+For same-owner work in a routed owner thread, use the **handoff** tool
+on the provider's buzz-swarm MCP server. Supply the target agent's hex key
+as `agent`, the incoming task event ID as `from`, and the assignment as
+`message`. Each recipient uses its own incoming ID for the next hop. This
+keeps the original thread and works while every agent remains shared.
+The tool uses the live parent Pod's signing key. The tools shell never gets
+that key. A session without the provider tool cannot prove this authority.
+
+For a handoff that requires only the existing agent permissions, use the CLI.
+It cannot convey a shared parent's owner-session authority.
 
 ```sh
 buzz agents handoff <target-agent-pubkey> --from <incoming-task-event-id> --message 'Review the permission changes'
 ```
+
+Both senders wait up to 60 seconds after posting for a signed response
+from the target matching channel, root and exact handoff ID. `picked_up`
+means ACP admitted and reserved the work for dispatch. It does not confirm
+model execution or completion. A refusal or failure includes the receipt
+ID. On unknown delivery, inspect the thread before considering a retry.
+Older receivers may give no receipt. These status replies carry no mention
+and grant no authority. Use the return flow below for the actual result.
 
 When you start a task, your private agents in that channel can hand it to
 each other and return results without sharing, even alongside teammates.

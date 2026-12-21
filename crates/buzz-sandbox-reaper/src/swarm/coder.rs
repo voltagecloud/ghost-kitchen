@@ -74,17 +74,19 @@ fn denied() -> Value {
     json!({"ok":false,"code":"delegation_denied","error":"a live parent and its own worker scope are required"})
 }
 
-async fn parent_relay(
+pub(crate) async fn parent_relay(
     manager: &Manager,
     dev: &Developer,
     agent: PublicKey,
     key: PublicKey,
-    scope: &Delegation,
+    channel: &str,
+    root: &str,
+    ordinary: bool,
 ) -> Result<String, Value> {
-    if !is_canonical_uuid(&scope.channel_id) || !is_hex_id(&scope.thread_root) {
+    if !is_canonical_uuid(channel) || !is_hex_id(root) {
         return Err(denied());
     }
-    let name = scheduler::deterministic_sandbox_name(&scope.channel_id, &scope.thread_root, agent);
+    let name = scheduler::deterministic_sandbox_name(channel, root, agent);
     let sandboxes: Api<DynamicObject> =
         Api::namespaced_with(manager.cluster(), &dev.namespace, &life::sandbox_resource());
     let pods: Api<Pod> = Api::namespaced(manager.cluster(), &dev.namespace);
@@ -95,8 +97,8 @@ async fn parent_relay(
     let obs = life::Observation::from_objects(&sb, Some(&pod), chrono::Utc::now(), None);
     if life::classify(&obs, &dev.owner.to_hex()) != life::State::Active
         || annotation(&sb, life::ANNOTATION_PUBKEY_FULL) != Some(agent.to_hex().as_str())
-        || annotation(&sb, life::CHANNEL) != Some(&scope.channel_id)
-        || annotation(&sb, life::THREAD) != Some(&scope.thread_root)
+        || annotation(&sb, life::CHANNEL) != Some(channel)
+        || annotation(&sb, life::THREAD) != Some(root)
         || annotation(&sb, life::SWARM_ID).is_some()
     {
         return Err(denied());
@@ -133,7 +135,8 @@ async fn parent_relay(
     }
     let data = secret.data.ok_or_else(denied)?;
     let value = |name: &str| data.get(name).and_then(|b| std::str::from_utf8(&b.0).ok());
-    if data.contains_key(crate::deny_only::ENV)
+    if (ordinary && data.contains_key("BUZZ_JOB_EVENT_SCOPE"))
+        || data.contains_key(crate::deny_only::ENV)
         || value("BUZZ_CODER_SECRET")
             .and_then(|s| Keys::parse(s).ok())
             .map(|k| k.public_key())
@@ -157,7 +160,17 @@ pub(crate) async fn handle(
     if scope.request.validate_shape().is_err() {
         return denied();
     }
-    let relay = match parent_relay(manager, dev, agent, proof.pubkey, &scope).await {
+    let relay = match parent_relay(
+        manager,
+        dev,
+        agent,
+        proof.pubkey,
+        &scope.channel_id,
+        &scope.thread_root,
+        false,
+    )
+    .await
+    {
         Ok(url) => url,
         Err(err) => return err,
     };

@@ -287,6 +287,11 @@ async fn failed_refusal_delivery_is_durable_and_does_not_generate_agent_mentions
         .iter()
         .any(|t| t.as_slice().first().map(String::as_str) == Some("p")));
     assert!(notice.event.content.contains("authorization unavailable"));
+    assert!(notice
+        .event
+        .tags
+        .iter()
+        .any(|tag| tag.as_slice() == ["buzz-handoff-status", "refused"]));
     let outside = EventBuilder::new(Kind::Custom(9), "different thread")
         .tags([
             Tag::parse(["h", &client.scope.channel.to_string()]).unwrap(),

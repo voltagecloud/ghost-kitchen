@@ -1446,7 +1446,9 @@ impl Manager {
                 .authorize_shared(owner, agent, &developer.namespace, &request)
                 .await
             {
-                Ok((task, _)) => Start::shared(task, relay, event),
+                Ok((task, _, verified)) => {
+                    Start::shared(task, relay, event).map(|start| start.with_parent(verified))
+                }
                 Err(error) => Err(error),
             };
             (admitted, false)
@@ -2269,7 +2271,7 @@ impl Manager {
             .authorize_shared(owner, agent, namespace, request)
             .await
         {
-            Ok((task, attribution)) => {
+            Ok((task, attribution, _)) => {
                 serde_json::json!({"ok":true,"request":task.origin.request,"origin_agent":task.origin.agent,
                 "human":task.human,"channel":task.scope.channel,"thread_root":task.scope.root,
                 "requester":attribution.requester.to_hex(),"kind":attribution.kind.as_str()})
@@ -2319,6 +2321,79 @@ impl Manager {
         }
     }
 
+    // Called only after fresh policy verification. Missing proof leaves the
+    // normal sender rules intact. Invalid proof never falls back to them.
+    async fn verify_handoff_parent(
+        &self,
+        task: &buzz_sdk::sharing::policy::Task,
+        request: &crate::shared_tasks::Request,
+    ) -> Result<bool, serde_json::Value> {
+        use crate::mobile_launch::{relay_endpoint, Registration};
+        use buzz_sdk::sharing::task::{completion, session_key};
+        let denied = || serde_json::json!({"ok":false,"code":"shared_task_denied","error":"a current full owner session is required for this handoff"});
+        let retry = || serde_json::json!({"ok":false,"code":"shared_task_retry","error":"could not verify parent session"});
+        let Some(key) =
+            session_key(&request.trigger, Timestamp::now().as_secs()).map_err(|_| denied())?
+        else {
+            return Ok(false);
+        };
+        if !task.handoff
+            || task.requester_owner != Some(task.owner)
+            || task.origin_owner != task.owner
+            || task.human != task.owner
+            || completion(&request.trigger).ok() != Some(None)
+        {
+            return Err(denied());
+        }
+        let dev = self.config.developer(&task.owner).ok_or_else(denied)?;
+        let root = task.scope.root.to_hex();
+        let relay = crate::swarm::coder::parent_relay(
+            self,
+            dev,
+            task.requester,
+            key,
+            &task.scope.channel.to_string(),
+            &root,
+            true,
+        )
+        .await
+        .map_err(|err| {
+            if err["code"] == "delegation_unavailable" {
+                retry()
+            } else {
+                denied()
+            }
+        })?;
+        if relay_endpoint(&request.relay_url).ok() != Some(relay.clone())
+            || crate::deny_only::thread_ran_deny_only(
+                &self.client,
+                dev,
+                task.agent,
+                task.scope.channel,
+                &root,
+            )
+            .await
+            .map_err(|_| retry())?
+        {
+            return Err(denied());
+        }
+        // The Pod may outlive revocation of its enrollment.
+        let registrations: kube::Api<k8s_openapi::api::core::v1::Secret> =
+            kube::Api::namespaced(self.kube(), &dev.namespace);
+        let name = Registration::name(task.owner, task.requester, &relay);
+        let saved = registrations
+            .get_opt(&name)
+            .await
+            .map_err(|_| retry())?
+            .ok_or_else(denied)?;
+        let identity = crate::mentions::Identity::read(saved, &dev.namespace, task.owner, &relay)
+            .map_err(|_| denied())?;
+        if identity.keys.public_key() != task.requester {
+            return Err(denied());
+        }
+        Ok(true)
+    }
+
     async fn authorize_shared(
         &self,
         owner: PublicKey,
@@ -2329,6 +2404,7 @@ impl Manager {
         (
             buzz_sdk::sharing::policy::Task,
             buzz_sdk::sharing::attribution::Attribution,
+            bool,
         ),
         serde_json::Value,
     > {
@@ -2361,7 +2437,8 @@ impl Manager {
                     None=>false,
                 };
             let reader=crate::deny_only::Signer{relay:&identity.relay,keys:&identity.keys,auth:Some(&identity.auth)};
-            if !is_return {
+            let verified_parent=self.verify_handoff_parent(&task,request).await.map_err(|err|("parent_session",err))?;
+            if !verified_parent && !is_return {
                 crate::deny_only::check_sender(self,Some(&reader),&task).await.map_err(|error| ("deny_only_sender", error))?;
             }
             if task.human != owner {
@@ -2384,7 +2461,7 @@ impl Manager {
                         tracing::info!(%gateway, human = %task.human, %agent, trigger = %request.trigger.id,
                             "shared task admitted on behalf of a delegated gateway's owner");
                     }
-                    Ok((task,attribution))
+                    Ok((task,attribution,verified_parent))
                 }
                 Err(error)=>{
                     let code=if matches!(error,crate::shared_budget::Error::Storage) {"shared_task_retry"} else {"shared_task_denied"};

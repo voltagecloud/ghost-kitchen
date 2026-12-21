@@ -1055,3 +1055,176 @@ async fn a_listed_agents_return_passes_only_when_the_journal_confirms_it() {
     let admitted = admit(ret).await;
     assert_eq!(admitted["ok"], true, "{admitted}");
 }
+
+#[tokio::test]
+async fn live_parent_handoff_needs_both_owner_and_session() {
+    use buzz_sdk::sharing::task;
+    let Setup {
+        relay,
+        cluster,
+        manager,
+        channel,
+        mut initial,
+        ..
+    } = setup().await;
+    let deny = Arc::new(super::deny_only::FakeRelay::default());
+    let manager = manager.with_deny_relay(deny.clone()).with_sandbox_defaults(
+        json!({
+            "image":format!("example.invalid/agent@sha256:{}","a".repeat(64)),
+            "pod_options":{"active_deadline_seconds":3600}
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let sender = other_agent();
+    let now = Timestamp::now().as_secs();
+    let auth = buzz_sdk::nip_oa::parse_auth_tag(&tag(&owner(), &sender, "")).unwrap();
+    initial.push(event(&sender, 0, vec![auth], "{}", now - 100));
+    for persona in [&sender, &agent()] {
+        deny.share(persona.public_key(), channel, true);
+        crate::mobile_launch::Registration::new(owner().public_key(),persona.public_key(),
+            json!({"relay_url":relay.url,
+                "launch":{"command":"codex-acp","args":[],"env":{},"owner_pubkey":owner().public_key()},
+                "private_key_nsec":persona.secret_key().to_bech32().unwrap(),
+                "auth_tag":tag(&owner(),persona,"")}))
+            .unwrap().save(manager.client.clone(),NAMESPACE).await.unwrap();
+    }
+    let root = event(
+        &owner(),
+        9,
+        vec![
+            Tag::parse(["h", &channel.to_string()]).unwrap(),
+            Tag::public_key(sender.public_key()),
+        ],
+        "delegate",
+        now - 2,
+    );
+    let start = manager
+        .start_mention(
+            owner().public_key(),
+            sender.public_key(),
+            &relay.url,
+            &root,
+            None,
+        )
+        .await;
+    assert_eq!(start["ok"], true, "{start}");
+    // The fixture uses no account router. Model the routed launch Secret on
+    // the actual fake cluster Pod created above.
+    let pod = Keys::generate();
+    let secret = {
+        let mut state = cluster.lock().unwrap();
+        let sb = state.sandboxes.values().next().unwrap();
+        let name = sb["spec"]["podTemplate"]["spec"]["containers"][0]["envFrom"][0]["secretRef"]
+            ["name"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let data = &mut state.secrets.get_mut(&name).unwrap()["data"];
+        let encode = |v: String| json!(base64::engine::general_purpose::STANDARD.encode(v));
+        data["BUZZ_CODER_SECRET"] = encode(pod.secret_key().to_secret_hex());
+        data["BUZZ_CODER_MANAGER"] = encode(manager.keys().public_key().to_hex());
+        name
+    };
+    deny.seed_list(&[sender.public_key()]);
+    let link = task::handoff(
+        &root,
+        sender.public_key(),
+        agent().public_key(),
+        "review",
+        now,
+    )
+    .unwrap()
+    .sign_with_keys(&sender)
+    .unwrap();
+    initial.push(
+        buzz_sdk::sharing::Grant::builder(sender.public_key(), channel, true)
+            .unwrap()
+            .custom_created_at(Timestamp::from(now - 100))
+            .sign_with_keys(&owner())
+            .unwrap(),
+    );
+    let bound = task::bind_session(link.clone(), &sender, &pod).unwrap();
+    let wrong = task::bind_session(link.clone(), &sender, &Keys::generate()).unwrap();
+    initial.extend([root.clone(), link.clone(), bound.clone(), wrong.clone()]);
+    *relay.events.lock().unwrap() = initial;
+    let admit = async |trigger: Event| {
+        manager
+            .admit_shared(
+                owner().public_key(),
+                agent().public_key(),
+                NAMESPACE,
+                &crate::shared_tasks::Request {
+                    relay_url: relay.url.clone(),
+                    trigger,
+                    turn_running: false,
+                },
+            )
+            .await
+    };
+    assert_eq!(admit(link).await["ok"], false);
+    assert_eq!(admit(wrong).await["ok"], false);
+    // There is no deny-only profile configured in this fixture. Losing the
+    // parent verdict between admission and launch would refuse this start.
+    let launched = manager
+        .start_mention(
+            owner().public_key(),
+            agent().public_key(),
+            &relay.url,
+            &bound,
+            None,
+        )
+        .await;
+    assert_eq!(launched["ok"], true, "{launched}");
+    assert_eq!(cluster.lock().unwrap().sandboxes.len(), 2);
+    let accepted = admit(bound.clone()).await;
+    assert_eq!(accepted["ok"], true, "{accepted}");
+    let prior = journal(&cluster);
+    assert_eq!(admit(bound.clone()).await["ok"], true);
+    assert_eq!(journal(&cluster), prior);
+    let teammate = event(
+        &stranger(),
+        9,
+        vec![
+            Tag::parse(["h", &channel.to_string()]).unwrap(),
+            Tag::public_key(sender.public_key()),
+            Tag::parse(["e", &root.id.to_hex(), "", "root"]).unwrap(),
+        ],
+        "teammate",
+        now,
+    );
+    let attempt = task::handoff(
+        &teammate,
+        sender.public_key(),
+        agent().public_key(),
+        "work",
+        now,
+    )
+    .unwrap()
+    .sign_with_keys(&sender)
+    .unwrap();
+    let attempt = task::bind_session(attempt, &sender, &pod).unwrap();
+    relay
+        .events
+        .lock()
+        .unwrap()
+        .extend([teammate, attempt.clone()]);
+    assert_eq!(admit(attempt).await["ok"], false);
+    assert_eq!(journal(&cluster), prior);
+    let registration = crate::mobile_launch::Registration::name(
+        owner().public_key(),
+        sender.public_key(),
+        &relay.url,
+    );
+    let saved = cluster
+        .lock()
+        .unwrap()
+        .secrets
+        .remove(&registration)
+        .unwrap();
+    assert_eq!(admit(bound.clone()).await["ok"], false);
+    cluster.lock().unwrap().secrets.insert(registration, saved);
+    cluster.lock().unwrap().secrets.remove(&secret);
+    assert_eq!(admit(bound).await["ok"], false);
+}

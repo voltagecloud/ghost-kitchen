@@ -381,7 +381,13 @@ impl Client {
             } else {
                 "completion delivery outcome is unknown. Check the prior recipient turn before requesting a fresh task."
             };
-            let _ = self.refuse(event, reason).await;
+            let _ = self
+                .notice(
+                    event,
+                    "unknown",
+                    &format!("Could not accept this shared task: {reason}"),
+                )
+                .await;
         }
     }
 
@@ -603,6 +609,27 @@ impl Client {
     }
 
     pub(crate) async fn refuse(&self, trigger: &Event, reason: &str) -> Result<(), Error> {
+        self.notice(
+            trigger,
+            "refused",
+            &format!("Could not accept this shared task: {reason}"),
+        )
+        .await
+    }
+
+    pub(crate) async fn pickup(&self, trigger: &Event) -> Result<(), Error> {
+        use buzz_sdk::sharing::task;
+        if task::origin(trigger).ok().flatten().is_none()
+            || task::completion(trigger).ok() != Some(None)
+            || !self.accepts(trigger)
+        {
+            return Ok(());
+        }
+        self.notice(trigger, "picked_up", "Picked up this handoff for dispatch.")
+            .await
+    }
+
+    async fn notice(&self, trigger: &Event, status: &str, text: &str) -> Result<(), Error> {
         if !self.accepts(trigger) {
             return Err(Error);
         }
@@ -623,14 +650,18 @@ impl Client {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| Error)?;
             // No p tag: a refusal must not wake the handing-off agent in a loop.
-            let notice = EventBuilder::new(
-                Kind::Custom(9),
-                format!("Could not accept this shared task: {reason}"),
-            )
-            .tags(tags)
-            .sign_with_keys(&self.keys)
-            .map_err(|_| Error)?;
-            self.outbox.lock().await.reserve(trigger.id, notice)?;
+            let notice = EventBuilder::new(Kind::Custom(9), text)
+                .tags(tags)
+                .tag(Tag::parse(["buzz-handoff-status", status]).map_err(|_| Error)?)
+                .sign_with_keys(&self.keys)
+                .map_err(|_| Error)?;
+            // A pickup must never occupy the completion reservation.
+            let key = if status == "picked_up" {
+                notice.id
+            } else {
+                trigger.id
+            };
+            self.outbox.lock().await.reserve(key, notice)?;
         }
         self.flush_notice().await
     }

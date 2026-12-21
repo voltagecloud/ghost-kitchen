@@ -3494,6 +3494,13 @@ pub async fn run_prompt_task(
             }
         },
     };
+    if let (Some(sharing), Some(pending)) = (&ctx.sharing, &batch) {
+        for item in pending.events.iter().chain(&pending.cancelled_events) {
+            if sharing.pickup(&item.event).await.is_err() {
+                tracing::warn!(event_id=%item.event.id,"handoff pickup receipt unavailable");
+            }
+        }
+    }
     // Progress summaries for public workspaces: `working` now and on a
     // heartbeat, the end state when `progress_turn` finishes or drops.
     let channel_thread = resolved_channel_info
@@ -5427,6 +5434,17 @@ pub(crate) async fn dispatch_refusal_with_requester(
                 }
                 DispatchAdmission::Refused(reason) => {
                     tracing::warn!(event_id=%item.event.id,reason=%reason,"queued event definitively refused at dispatch");
+                    if let Some(sharing) = &ctx.sharing {
+                        if buzz_sdk::sharing::task::origin(&item.event)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                            && sharing.accepts(&item.event)
+                            && sharing.refuse(&item.event, &reason).await.is_err()
+                        {
+                            tracing::warn!(event_id=%item.event.id,"could not persist dispatch refusal");
+                        }
+                    }
                     first_refusal.get_or_insert(reason);
                 }
                 DispatchAdmission::Retry(reason) => {

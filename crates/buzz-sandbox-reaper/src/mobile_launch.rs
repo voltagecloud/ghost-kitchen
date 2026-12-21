@@ -392,8 +392,8 @@ pub(crate) struct Start {
     /// start, a live delegated gateway acting for the owner, or the manager
     /// continuing a session that ran with the owner's full profile. Such a
     /// start keeps the owner's credentials in a channel where the agent is
-    /// shared (`crate::deny_only::enforce`). A shared requester's task is
-    /// never owner-started, even when its human is the owner.
+    /// shared (`crate::deny_only::enforce`). A handoff requires separate
+    /// verification of the live owner session before it can inherit this.
     owner_started: bool,
     /// How far back the harness may replay (`BUZZ_ACP_REPLAY_FLOOR_MAX_AGE`).
     /// Only a usage-limit continuation sets it; its failed request can be
@@ -477,6 +477,12 @@ impl Start {
         }
         Self::admit_signed(payload, request.delegation.owner(), relay, request_time)
     }
+    /// Only after manager validation of the live same-owner parent and budget.
+    pub(crate) fn with_parent(mut self, verified: bool) -> Self {
+        self.owner_started = verified;
+        self
+    }
+
     /// Construct a confined launch only after fresh sharing verification and
     /// atomic budget admission. This never manufactures an owner-signed event.
     pub(crate) fn shared(

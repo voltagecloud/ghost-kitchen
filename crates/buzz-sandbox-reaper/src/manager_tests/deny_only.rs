@@ -117,14 +117,18 @@ impl Relay for FakeRelay {
 
 impl FakeRelay {
     fn grant(&self, enabled: bool) {
-        let event = buzz_sdk::sharing::Grant::builder(
+        self.share(
             agent().public_key(),
             uuid::Uuid::parse_str(CHANNEL).unwrap(),
             enabled,
-        )
-        .unwrap()
-        .sign_with_keys(&owner())
-        .unwrap();
+        );
+    }
+
+    pub(super) fn share(&self, target: PublicKey, channel: uuid::Uuid, enabled: bool) {
+        let event = buzz_sdk::sharing::Grant::builder(target, channel, enabled)
+            .unwrap()
+            .sign_with_keys(&owner())
+            .unwrap();
         self.events.lock().unwrap().push(event);
     }
 

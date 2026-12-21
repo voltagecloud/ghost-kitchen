@@ -21,7 +21,8 @@
 //!   live deny-only session of it remains; a failed removal leaves it listed.
 //! - **Admission.** A shared task whose signer is a deny-only agent (listed,
 //!   or shared by its owner's grant in the task's channel) is refused, whatever
-//!   origin it cites. A return still passes, but only one that the admission
+//!   origin it cites. The manager separately validates a live full Pod's
+//!   countersignature for same-owner work. A return passes only when the admission
 //!   journal classifies as a return. A non-owner task for a thread whose
 //!   live session runs full is refused; the non-owner starts a new thread.
 
@@ -346,7 +347,7 @@ pub(crate) async fn runs_full(
 /// Whether a session of `agent` in `channel`/`root` ran deny-only, live or
 /// ended. An ended one counts: the thread still holds non-owner input, and
 /// its tombstone's checkpoint restores only under the deny-only prefix.
-async fn thread_ran_deny_only(
+pub(crate) async fn thread_ran_deny_only(
     client: &kube::Client,
     developer: &Developer,
     agent: PublicKey,

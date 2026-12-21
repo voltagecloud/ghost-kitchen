@@ -356,7 +356,10 @@ async fn swarm_provider_uses_sealed_credentials_and_has_no_generic_tools() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names, ["cancel", "message", "personas", "spawn", "status"]);
+    assert_eq!(
+        names,
+        ["cancel", "handoff", "message", "personas", "spawn", "status"]
+    );
     let rejected = server
         .request(
             3,

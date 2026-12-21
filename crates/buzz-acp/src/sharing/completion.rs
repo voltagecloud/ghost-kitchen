@@ -485,7 +485,14 @@ mod tests {
                                             .unwrap();
                                         continue;
                                     }
-                                    let is_return = frame[0] == "EVENT" && frame[1]["kind"] == 9;
+                                    // Fault injection below targets returns, independently of pickup.
+                                    let is_return = frame[0] == "EVENT"
+                                        && frame[1]["kind"] == 9
+                                        && !frame[1]["tags"].as_array().unwrap().iter().any(
+                                            |tag| {
+                                                tag == &json!(["buzz-handoff-status", "picked_up"])
+                                            },
+                                        );
                                     if is_return {
                                         let event: Event =
                                             serde_json::from_value(frame[1].clone()).unwrap();
