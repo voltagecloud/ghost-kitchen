@@ -743,6 +743,24 @@ test("unconfirmed invitations stay visible while Retry sends only the refused me
   } finally { await view.unmount(); }
 });
 
+test("pending personal enrollment: the expired-grant guidance names controls that exist, in order", async () => {
+  const view = await mount(name => name === "setup.status"
+    ? status({ identity: { source: "saved", pubkey: OWNER }, admission: "admitted", gatewayState: "pending",
+        gateway: { pubkey: "d".repeat(64), admitted: false, permissions: ["channel-create"] } })
+    : {});
+  try {
+    const titles = () => view.nodes().filter(n => n.type === "SettingsSection").map(n => n.props.title);
+    // Step 1 of the guidance: Hosted daemon. Credentials & API keys does not exist yet.
+    assert.ok(titles().includes("Hosted daemon"), titles().join("|"));
+    assert.ok(!titles().includes("Credentials & API keys"));
+    // Step 2: Edit enrollment and credentials.
+    await act(() => view.action("Edit enrollment and credentials").props.onPress());
+    // Step 3: Run setup.
+    assert.ok(view.action("Run setup"), "Run setup is reachable on the pending personal host");
+    assert.equal(view.action("Save credential changes"), undefined);
+  } finally { await view.unmount(); }
+});
+
 test("Day-1 enrollment hides premature Day-2 tools; enrolled personal host promotes Credentials & API keys and auto-refreshes routing on account changes", async () => {
   const id = "wa_" + "a".repeat(26);
   const agent = "d1".repeat(32);

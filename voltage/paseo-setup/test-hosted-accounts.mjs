@@ -1239,3 +1239,19 @@ test("Renew clears stale needs_signin liveMarks immediately and refreshes roster
     await view.unmount();
   } finally { mock.timers.reset(); }
 });
+
+test("with no ready subscription, the hosted view mentions Developer profile credentials without implying they work or fail", async () => {
+  const fixture = rpc();
+  const view = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false, hosted: true });
+  await fixture.answer("list", store([]));
+  assert.match(view.text(), /No subscriptions ready yet/);
+  assert.match(view.text(), /Developer profile can use model credentials you enroll separately/);
+  assert.match(view.text(), /not checked here, so this does not mean your agents are unusable/);
+  assert.doesNotMatch(view.text(), /verified|are valid\b/);
+  await view.unmount();
+  const ready = rpc();
+  const withReady = await mount(HostedWorkAccounts, { targetRevision: "r", disabled: false, hosted: true });
+  await ready.answer("list", store([account("a", { status: "ready" })]));
+  assert.doesNotMatch(withReady.text(), /Developer profile can use/);
+  await withReady.unmount();
+});

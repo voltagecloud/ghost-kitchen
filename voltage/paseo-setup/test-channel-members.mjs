@@ -115,7 +115,7 @@ async function opened(data = snapshot(), channel = TEAM) {
 }
 
 // Expand hook-free function components and fragments into plain nodes.
-function render(h) {
+function render(h, { hosted = false } = {}) {
   const expand = (node) => {
     if (Array.isArray(node)) return node.flatMap(expand);
     if (node == null || typeof node === "boolean") return [];
@@ -126,7 +126,7 @@ function render(h) {
   };
   const nodes = [];
   const walk = (list) => list.forEach((node) => { if (typeof node === "object") { nodes.push(node); walk(node.children); } });
-  walk(expand(view.ChannelMembersView({ snapshot: h.state(), controller: h.controller })));
+  walk(expand(view.ChannelMembersView({ snapshot: h.state(), controller: h.controller, hosted })));
   return {
     nodes,
     text: nodes.map(({ props }) => [props.label, props.hint, props.error].filter(Boolean).join(" ")).join("\n"),
@@ -413,7 +413,7 @@ test("on the hosted daemon, reads and applies act for the owner and grant refusa
   server.registerChannelMembers({ handle: (rpc, handler) => handlers.set(rpc.name, handler) }, {
     sync: async () => {}, revision: () => "hosted", ready: () => true, running: () => false,
     setBusy: () => {}, setJob: (job) => jobs.push(job),
-    run: async (args, input) => { runs.push({ args, input }); return reply; },
+    run: async (args, input) => { runs.push({ args, input }); return typeof reply === "function" ? reply(args) : reply; },
     owner: OWNER,
   });
   const read = await handlers.get("setup.channel-members.read")({ targetRevision: "hosted" });
@@ -429,10 +429,40 @@ test("on the hosted daemon, reads and applies act for the owner and grant refusa
   assert.deepEqual(runs[2].args, ["paseo", "channel-members", "set", `--owner=${OWNER}`]);
   assert.equal(jobs.at(-1).phase, "error");
 
-  reply = { code: 3, stdout: "", stderr: "auth: the owner's grant does not include Manage channel members SECRET-RELAY-TEXT" };
+  // Expired and missing grants print the same show stderr; the delegation summary decides.
+  const shown = { code: 3, stdout: "", stderr: "auth: the owner's grant does not include Manage channel members SECRET-RELAY-TEXT" };
+  const summary = (value) => ({ code: 0, stdout: JSON.stringify(value), stderr: "" });
+  const readWith = async (delegation) => {
+    const before = runs.length;
+    reply = (args) => (args[1] === "delegation" ? delegation : args[2] === "show" ? shown : { code: 0, stdout: "", stderr: "" });
+    const outcome = await handlers.get("setup.channel-members.read")({ targetRevision: "hosted" }).catch((error) => error);
+    assert.ok(runs.slice(before).some(({ args }) => args.join(" ") === `paseo delegation --owner=${OWNER}`), "the delegation summary was read");
+    assert.ok(!JSON.stringify(outcome instanceof Error ? outcome.message : outcome).includes("SECRET"));
+    return outcome;
+  };
+  assert.deepEqual(await readWith(summary({ active: false, permissions: ["channel-members"], expires_at: 1 })), { unavailable: "delegation_inactive" });
+  assert.deepEqual(await readWith(summary({ active: false, permissions: [], expires_at: null })), { unavailable: "delegation_inactive" });
+  assert.deepEqual(await readWith(summary({ active: true, permissions: ["channel-create"], expires_at: null })), { unavailable: "permission_missing" });
+  // Inconclusive evidence is the generic retry: an active grant that has the permission, a failed or malformed summary.
+  for (const inconclusive of [
+    summary({ active: true, permissions: ["channel-members"], expires_at: null }),
+    { code: 1, stdout: "", stderr: "boom SECRET-RELAY-TEXT" },
+    { code: 0, stdout: "not json", stderr: "" },
+    summary({ active: "yes" }),
+  ]) {
+    const outcome = await readWith(inconclusive);
+    assert.ok(outcome instanceof Error && /Who is in them is unknown; retry/.test(outcome.message), JSON.stringify(inconclusive));
+  }
+  // Other failures never ask for the summary.
+  const before = runs.length;
+  reply = { code: 3, stdout: "", stderr: "connection reset SECRET-RELAY-TEXT" };
   await assert.rejects(handlers.get("setup.channel-members.read")({ targetRevision: "hosted" }), (error) =>
-    /has not granted this hosted daemon Manage channel members/.test(error.message) && !error.message.includes("SECRET"));
-  assert.match(server.channelMembersFailure("the gateway has no active delegation"), /grant to this hosted daemon is not active/);
+    /Who is in them is unknown; retry/.test(error.message) && !error.message.includes("SECRET"));
+  assert.ok(!runs.slice(before).some(({ args }) => args[1] === "delegation"));
+  assert.equal(await server.channelMembersUnavailable("connection reset", async () => { throw new Error("unused"); }), null);
+  // The apply path states no cause the CLI text cannot prove.
+  assert.doesNotMatch(server.channelMembersFailure("the gateway has no active delegation"), /not active|has not granted/);
+  assert.equal(server.channelMembersFailure("no active delegation"), server.channelMembersFailure("does not include Manage channel members"));
 });
 
 test("the review names each person by name and key, and removal needs a confirmation", async () => {
@@ -792,4 +822,74 @@ test("the people panel shows an agent's person allowlist read-only, from any mem
   const note = contract.sharedAgentsNote(withLists([{ agent: THEIRS, people: [ALICE, BOT] }]), TEAM, "#team");
   assert.match(note, /One shared agent is restricted to listed people: Helper \(33333333\) \(the owner and 2 people\)\. The agent's owner changes this in Ghost Kitchen Setup\./);
   assert.equal(contract.channelMembersSnapshot.safeParse(raw([{ agent: THEIRS, people: Array(65).fill(ALICE) }])).success, false);
+});
+
+const PATH = /Credentials & API keys → Edit enrollment and credentials → Hosted channel permissions → Review permissions/;
+const SHARING = /Agents in channels\. Manage channel members does not enable it/;
+
+test("hosted: a missing Manage channel members grant explains itself, stays unknown, and recovers on Refresh", async () => {
+  const h = harness();
+  await h.answer("read", { unavailable: "permission_missing" });
+  let shown = render(h, { hosted: true });
+  assert.equal(h.state().data, null, "the roster stays unknown");
+  assert.equal(shown.select("Channel"), undefined);
+  assert.match(shown.text, /does not include Manage channel members/);
+  // The permission is explained before the owner is told to save a change.
+  const explained = shown.text.search(/lets this hosted daemon read who is in your channels, add community members as regular members, and remove regular members/);
+  assert.ok(explained >= 0, "the permission explanation covers read, add and remove");
+  assert.ok(explained < shown.text.search(PATH), "explained before the owner is told to save");
+  assert.match(shown.text, PATH);
+  assert.match(shown.text, /save the change only if you want/);
+  assert.match(shown.text, SHARING);
+  assert.doesNotMatch(shown.text, /could not be read|retry/i, "not the generic retry");
+  assert.doesNotMatch(shown.text, /Manage your own agents in Agents in channels/, "no pointer to a control this host lacks");
+  assert.equal(h.state().notice, null);
+  assert.equal(shown.action("Refresh").props.disabled, false);
+  // After the owner grants it on the personal host, Refresh reads the roster.
+  shown.action("Refresh").props.onPress();
+  assert.equal(h.count("read"), 2);
+  await h.answer("read", { snapshot: snapshot({ acting_as: "gateway", permissions: ["channel-members"] }), results: null });
+  shown = render(h, { hosted: true });
+  assert.equal(h.state().unavailable, null);
+  assert.ok(shown.select("Channel"));
+  assert.match(shown.text, SHARING);
+  // The Agents and gateways card of a delegated roster names the personal host too.
+  h.controller.selectChannel(TEAM);
+  shown = render(h, { hosted: true });
+  const card = shown.nodes.find(({ props }) => props.label === "Agents and gateways in #team");
+  assert.ok(card, "the card renders for a channel with agents");
+  assert.match(card.props.hint, /enrolled personal host under Manage channels and agents → Agents in channels/);
+  assert.match(card.props.hint, /Manage channel members does not enable it/);
+});
+
+test("hosted: an inactive grant is not reported as a missing permission, and a transient failure keeps the generic retry", async () => {
+  const h = harness();
+  await h.answer("read", { unavailable: "delegation_inactive" });
+  let shown = render(h, { hosted: true });
+  assert.match(shown.text, /grant to this hosted daemon is not active/);
+  assert.match(shown.text, /not a missing permission/);
+  assert.match(shown.text, /Hosted daemon → Edit enrollment and credentials → Run setup\. Then come back here and press Refresh/);
+  assert.doesNotMatch(shown.text, /Credentials & API keys|Hosted channel permissions|Review permissions/);
+  assert.ok(shown.action("Refresh"));
+  shown.action("Refresh").props.onPress();
+  await h.fail("read");
+  shown = render(h, { hosted: true });
+  assert.equal(h.state().unavailable, null);
+  assert.match(shown.text, /last read failed/);
+  assert.match(shown.text, /Refresh to retry/);
+  assert.doesNotMatch(shown.text, /does not include Manage channel members|Review permissions/);
+  assert.ok(shown.action("Refresh"));
+});
+
+test("personal host: the roster view is unchanged and points to Agents in channels, not hosted-only controls", async () => {
+  const h = harness();
+  await h.answer("read", { snapshot: snapshot(), results: null });
+  const shown = render(h);
+  assert.match(shown.text, /Your own agents are managed in Agents in channels/);
+  assert.doesNotMatch(shown.text, /Review permissions|enrolled personal host/);
+  const hosted = harness();
+  await hosted.answer("read", { snapshot: snapshot({ acting_as: "gateway", permissions: ["channel-members"] }), results: null });
+  const hostedText = render(hosted, { hosted: true }).text;
+  assert.match(hostedText, SHARING);
+  assert.doesNotMatch(hostedText, /Your own agents are managed in Agents in channels/);
 });

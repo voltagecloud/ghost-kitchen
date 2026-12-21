@@ -6,15 +6,19 @@ import {
   channelMembersSetReport,
   channelMembersSnapshot,
   type ChannelMemberResult,
+  type ChannelMembersUnavailable,
 } from "../shared/channel-members";
+import { delegationSummary } from "../shared/hosted-accounts";
 import type { ChannelAgentsHost } from "./channel-agents";
+
+/** The relay's refusal text for a grant problem. Expired and missing grants share it, so it never says which. */
+const grantRefused = (stderr: string) =>
+  stderr.includes("does not include Manage channel members") || stderr.includes("no active delegation");
 
 /** Whole-command failures. Each message is fixed; stderr never reaches the client. */
 export function channelMembersFailure(stderr: string): string {
-  if (stderr.includes("does not include Manage channel members"))
-    return "Your owner has not granted this hosted daemon Manage channel members. On your personal Paseo host, open Ghost Kitchen Setup, choose it under Hosted channel permissions, and run setup again.";
-  if (stderr.includes("no active delegation"))
-    return "Your owner's grant to this hosted daemon is not active. On your personal Paseo host, open Ghost Kitchen Setup and run setup again to renew it.";
+  if (grantRefused(stderr))
+    return "The relay refused this hosted daemon's grant for your owner. On your enrolled personal host, open Ghost Kitchen Setup. If the grant expired, choose Hosted daemon → Edit enrollment and credentials → Run setup. If it is active, choose Credentials & API keys → Edit enrollment and credentials → Hosted channel permissions to check them.";
   if (stderr.includes("relay_membership_required"))
     return "Ask the Ghost Kitchen operator to admit your owner public key, then check access again.";
   if (stderr.includes("owner's direct signing key"))
@@ -24,6 +28,28 @@ export function channelMembersFailure(stderr: string): string {
   if (stderr.includes("exceeded the exhaustive"))
     return "Your channels have too many members to read completely, so nothing is shown as confirmed.";
   return "Could not read your channels and their members from the relay. Who is in them is unknown; retry.";
+}
+
+/**
+ * Whether a refused read is a grant problem the owner can fix. The CLI's
+ * stderr is the same for an expired and a missing grant, so it only says a
+ * grant was refused; the delegation summary decides which. Anything
+ * inconclusive returns null, which stays the generic retry.
+ */
+export async function channelMembersUnavailable(
+  stderr: string,
+  summary: () => Promise<{ code: number; stdout: string }>,
+): Promise<ChannelMembersUnavailable | null> {
+  if (!grantRefused(stderr)) return null;
+  let delegation;
+  try {
+    const { code, stdout } = await summary();
+    if (code !== 0) return null;
+    delegation = delegationSummary.safeParse(JSON.parse(stdout));
+  } catch { return null; }
+  if (!delegation.success) return null;
+  if (!delegation.data.active) return "delegation_inactive";
+  return delegation.data.permissions.includes("channel-members") ? null : "permission_missing";
 }
 
 const unexpected = "The Ghost Kitchen CLI returned an unexpected result. Check that it supports this plugin.";
@@ -53,7 +79,14 @@ export function registerChannelMembers(server: PluginServerContext, host: Channe
       // failure here never hides the roster the read returns.
       await host.run(["paseo", "channel-members", "converge", ...acting], "", 2 * 60_000).catch(() => undefined);
       const { code, stdout, stderr } = await host.run(["paseo", "channel-members", "show", ...acting]);
-      if (code !== 0) throw new Error(channelMembersFailure(stderr));
+      if (code !== 0) {
+        const unavailable = host.owner
+          ? await channelMembersUnavailable(stderr, () => host.run(["paseo", "delegation", `--owner=${host.owner}`]))
+          : null;
+        if (unavailable) return { unavailable };
+        // A refused grant that the summary cannot confirm is no more than a failed read.
+        throw new Error(channelMembersFailure(grantRefused(stderr) ? "" : stderr));
+      }
       let snapshot;
       try { snapshot = channelMembersSnapshot.parse(JSON.parse(stdout)); }
       catch { throw new Error(unexpected); }

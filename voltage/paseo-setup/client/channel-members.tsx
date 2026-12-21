@@ -34,6 +34,7 @@ import {
   type ChannelMemberChange,
   type ChannelMemberResult,
   type ChannelMembersSnapshot,
+  type ChannelMembersUnavailable,
   type DesiredRole,
   type MemberEntry,
   type MemberRole,
@@ -53,10 +54,10 @@ export type ChannelMembersProps = {
 };
 
 export type ChannelMembersRpc = {
-  read(input: { targetRevision: string }): Promise<{
-    snapshot: ChannelMembersSnapshot;
-    results: ChannelMemberResult[] | null;
-  }>;
+  read(input: { targetRevision: string }): Promise<
+    | { snapshot: ChannelMembersSnapshot; results: ChannelMemberResult[] | null }
+    | { unavailable: ChannelMembersUnavailable }
+  >;
   apply(input: { targetRevision: string; changes: ChannelMemberChange[] }): Promise<{ accepted: true }>;
 };
 
@@ -67,6 +68,8 @@ export type ChannelMembersState = {
   results: ChannelMemberResult[] | null;
   loading: boolean;
   failed: boolean;
+  /** Why the roster is unavailable when the owner can fix it; null for a transient or unknown failure. */
+  unavailable: ChannelMembersUnavailable | null;
   /** The selected channel's ID, or "". */
   channel: string;
   /** Owner choices not yet applied, keyed by `channel:pubkey`. Never confirmed state. */
@@ -175,6 +178,7 @@ export function createChannelMembersController(rpc: ChannelMembersRpc) {
     results: null,
     loading: false,
     failed: false,
+    unavailable: null,
     channel: "",
     desired: {},
     lookup: "",
@@ -210,8 +214,14 @@ export function createChannelMembersController(rpc: ChannelMembersRpc) {
     const { targetRevision } = state;
     set({ loading: true });
     try {
-      const { snapshot, results } = await rpc.read({ targetRevision });
+      const reply = await rpc.read({ targetRevision });
       if (mine !== generation) return;
+      if ("unavailable" in reply) {
+        // The roster stays unknown until a read succeeds; Refresh stays available.
+        set({ data: null, results: null, loading: false, failed: true, unavailable: reply.unavailable, confirming: false, notice: null });
+        return;
+      }
+      const { snapshot, results } = reply;
       // Keep only choices that are still offered and still change something.
       const desired: Record<string, DesiredRole> = {};
       for (const [pair, role] of Object.entries(state.desired)) {
@@ -222,7 +232,7 @@ export function createChannelMembersController(rpc: ChannelMembersRpc) {
       const channel = snapshot.channels.some(({ channel_id }) => channel_id === state.channel)
         ? state.channel
         : (snapshot.channels[0]?.channel_id ?? "");
-      set({ data: snapshot, results, loading: false, failed: false, desired, channel, confirming: false });
+      set({ data: snapshot, results, loading: false, failed: false, unavailable: null, desired, channel, confirming: false });
     } catch {
       if (mine !== generation) return;
       // Unknown, never empty: drop the stale view and keep the choices.
@@ -230,6 +240,7 @@ export function createChannelMembersController(rpc: ChannelMembersRpc) {
         data: null,
         loading: false,
         failed: true,
+        unavailable: null,
         confirming: false,
         notice: { message: "Could not read your channels and their members. Who is in them is unknown; nobody is shown as in or out of any channel. Refresh to retry.", error: true },
       });
@@ -302,6 +313,7 @@ export function createChannelMembersController(rpc: ChannelMembersRpc) {
           results: null,
           loading: false,
           failed: false,
+          unavailable: null,
           channel: "",
           desired: {},
           lookup: "",
@@ -403,7 +415,7 @@ export function lookupResult(data: ChannelMembersSnapshot, channel: string, text
   if (identity && identity.class !== "person")
     return {
       label: `${person} is ${identity.class === "own_agent" ? "one of your agents" : identity.class === "own_gateway" ? "your hosted daemon's gateway" : identity.class === "agent" ? `an agent of ${identity.owner ? personLabel(data, identity.owner) : "an unverified owner"}` : `a gateway of ${identity.owner ? personLabel(data, identity.owner) : "another owner"}`}.`,
-      hint: "Agents and gateways are never added here. Manage your own agents in Agents in channels.",
+      hint: `Agents and gateways are never added here. ${delegated(data) ? hostedAgentSharing : "Manage your own agents in Agents in channels."}`,
       addable: false,
       error: true,
     };
@@ -447,6 +459,35 @@ function readOnlyHint(data: ChannelMembersSnapshot, entry: MemberEntry) {
   return `${what} · ${roleLabel(entry.role)}.`;
 }
 
+/** Where agent sharing lives. The hosted host has no such control, and Manage channel members does not grant it. */
+export const hostedAgentSharing =
+  "Agent sharing is managed on your enrolled personal host under Manage channels and agents → Agents in channels. Manage channel members does not enable it.";
+
+/** The grant is inactive: a pending personal enrollment shows Hosted daemon, not Credentials & API keys. */
+export const renewGrantPath = "On your enrolled personal host, open Ghost Kitchen Setup → Hosted daemon → Edit enrollment and credentials → Run setup";
+
+const reviewPermissionsPath = "Credentials & API keys → Edit enrollment and credentials → Hosted channel permissions → Review permissions";
+
+/** Safe, fixed text for a roster the owner can restore. Never a raw error. */
+export function unavailableRows(reason: ChannelMembersUnavailable) {
+  return reason === "permission_missing"
+    ? {
+        label: "Channel members: unknown.",
+        error: "The roster is unavailable because your owner's grant to this hosted daemon does not include Manage channel members.",
+        hints: [
+          "Manage channel members lets this hosted daemon read who is in your channels, add community members as regular members, and remove regular members, within your owner's role in each channel. Nobody is shown as in or out of any channel until a read succeeds.",
+          `To allow it, open Ghost Kitchen Setup on your personal Paseo host: ${reviewPermissionsPath}. Turn on Manage channel members, then save the change only if you want the daemon to have it. Come back here and press Refresh.`,
+        ],
+      }
+    : {
+        label: "Channel members: unknown.",
+        error: "The roster is unavailable because your owner's grant to this hosted daemon is not active. This is not a missing permission.",
+        hints: [
+          `${renewGrantPath}. Then come back here and press Refresh.`,
+        ],
+      };
+}
+
 /** Pure view of a snapshot. Uses no hooks. */
 /** What the hosted daemon can do in a channel, from the grant and the owner's role. */
 export function delegatedHint(data: ChannelMembersSnapshot, elevatedRole: boolean) {
@@ -464,13 +505,16 @@ export function ChannelMembersView({
   snapshot,
   controller,
   settings,
+  hosted = false,
 }: {
   snapshot: ChannelMembersState;
   controller: ChannelMembersController;
+  /** The hosted daemon's view: agent sharing is not managed from it. */
+  hosted?: boolean;
   /** Renders Channel settings for the selected channel. */
   settings?: (channel: string, name: string) => ReactNode;
 }) {
-  const { data, channel, loading, failed, blocked, applying, awaitingJob, confirming, notice } = snapshot;
+  const { data, channel, loading, failed, unavailable, blocked, applying, awaitingJob, confirming, notice } = snapshot;
   const locked = blocked || loading || applying || awaitingJob;
   const pending = pendingChanges(snapshot);
   const removals = pending.filter(({ role }) => role === "absent");
@@ -487,12 +531,18 @@ export function ChannelMembersView({
   return (
     <SettingsSection title="People in channels">
       <SettingsCard>
+        {hosted && !(data && delegated(data)) && (
+          <SettingsRow
+            label="Acting for your owner key as this hosted daemon. Nothing changes until you review and apply."
+            hint={hostedAgentSharing}
+          />
+        )}
         {data && delegated(data) ? (
           <SettingsRow
             label="Acting for your owner key as this hosted daemon. Nothing changes until you review and apply."
-            hint={`Your owner's grant allows: ${data.permissions.filter((p) => p !== "channel-create").map(gatewayPermissionLabel).join(", ") || "nothing here"}. The relay checks every change against that grant and your owner's current role in the channel. Ownership, agent sharing and gateways never change here.`}
+            hint={`Your owner's grant allows: ${data.permissions.filter((p) => p !== "channel-create").map(gatewayPermissionLabel).join(", ") || "nothing here"}. The relay checks every change against that grant and your owner's current role in the channel. Ownership, agent sharing and gateways never change here. ${hostedAgentSharing}`}
           />
-        ) : (
+        ) : hosted ? null : (
           <SettingsRow
             label="See who is in each of your channels, and add or remove teammates. Nothing changes until you review and apply."
             hint="Your own agents are managed in Agents in channels. Agents and gateways are listed here but never changed here."
@@ -504,7 +554,16 @@ export function ChannelMembersView({
           disabled={blocked || loading || applying}
           onPress={() => controller.refresh()}
         />
-        {failed && !data && (
+        {failed && !data && unavailable && (() => {
+          const { label, error, hints } = unavailableRows(unavailable);
+          return (
+            <>
+              <SettingsRow label={label} error={error} />
+              {hints.map((hint) => <SettingsRow key={hint} label={hint} />)}
+            </>
+          );
+        })()}
+        {failed && !data && !unavailable && (
           <SettingsRow label="Channel members: unknown." error="The last read failed, so nobody is shown as in or out of any channel." />
         )}
         {awaitingJob && <SettingsRow label="Applying your changes. Wait for the setup job to finish; the view then re-reads the relay." />}
@@ -606,7 +665,7 @@ export function ChannelMembersView({
         <SettingsCard>
           <SettingsRow
             label={`Agents and gateways in ${name}`}
-            hint="Read-only here. Add, remove or share your own agents in Agents in channels; other owners manage theirs."
+            hint={delegated(data) ? `Read-only here. ${hostedAgentSharing} Other owners manage theirs.` : "Read-only here. Add, remove or share your own agents in Agents in channels; other owners manage theirs."}
           />
           {[...groups.yours, ...groups.others].map((entry) => (
             <SettingsRow key={entry.pubkey} label={personLabel(data, entry.pubkey)} hint={readOnlyHint(data, entry)} />
@@ -786,6 +845,7 @@ function TargetChannelMembers({ targetRevision, disabled, job, workspaces = [], 
     <ChannelMembersView
       snapshot={snapshot}
       controller={controller}
+      hosted={hosted}
       settings={hosted ? undefined : (channel, name) => (
         <ChannelSettingsCard
           targetRevision={targetRevision}

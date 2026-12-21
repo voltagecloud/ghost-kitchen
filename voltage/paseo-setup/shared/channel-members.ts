@@ -205,14 +205,25 @@ export const channelMembersSetReport = z.object({
 export const channelMemberChange = z.object({ channel_id: channelId, pubkey: publicKey, role: desired });
 export type ChannelMemberChange = z.infer<typeof channelMemberChange>;
 
+/**
+ * Why a hosted daemon cannot read the roster, as a closed set the client
+ * renders itself. Raw CLI or relay errors never cross this boundary.
+ */
+export const channelMembersUnavailable = z.enum(["permission_missing", "delegation_inactive"]);
+export type ChannelMembersUnavailable = z.infer<typeof channelMembersUnavailable>;
+
 export const channelMembersRead = defineRpc({
   name: "setup.channel-members.read",
   input: z.object({ targetRevision: z.string() }),
-  output: z.object({
-    snapshot: channelMembersSnapshot,
-    /** Per-change outcomes of the last apply on this target, or null. */
-    results: z.array(channelMemberResult).nullable(),
-  }),
+  output: z.union([
+    z.object({
+      snapshot: channelMembersSnapshot,
+      /** Per-change outcomes of the last apply on this target, or null. */
+      results: z.array(channelMemberResult).nullable(),
+    }),
+    // A read the relay refused for a reason the owner can fix. The roster stays unknown.
+    z.object({ unavailable: channelMembersUnavailable }),
+  ]),
 });
 
 export const channelMembersApply = defineRpc({
