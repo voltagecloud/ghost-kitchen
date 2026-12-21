@@ -499,7 +499,13 @@ async fn an_owner_reply_in_an_ended_deny_only_thread_recovers_deny_only() {
 #[tokio::test]
 async fn manager_launches_follow_the_grant_and_continuations_keep_their_profile() {
     for (owner_started, deny_only) in [(false, true), (true, false)] {
-        let f = fixture(true);
+        let mut f = fixture(true);
+        f.manager
+            .config
+            .routing
+            .connectors
+            .namespaces
+            .insert(NAMESPACE.into());
         register(&f).await;
         f.relay.grant(true);
         let start = crate::mobile_launch::Start::continuation(
@@ -531,6 +537,7 @@ async fn manager_launches_follow_the_grant_and_continuations_keep_their_profile(
             "owner_started={owner_started}"
         );
         // Only the verified full owner start signs; a manager start does not.
+        assert!(!f.launch_env().contains_key("BUZZ_CODER_CONNECTOR_ACCESS"));
         assert_eq!(
             f.launch_env().contains_key("BUZZ_CODER_SECRET"),
             owner_started,

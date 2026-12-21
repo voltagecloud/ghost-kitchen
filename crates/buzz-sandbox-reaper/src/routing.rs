@@ -876,13 +876,16 @@ pub(crate) async fn resolve_binding(
             _ => return Err(Refusal::ContinuationChanged.reply(None)),
         };
         filtered = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+            crate::connectors::LOOKUP_TIMEOUT,
             policy
                 .connectors
                 .eligible(namespace, &store, candidates, required, exhausted),
         )
         .await
-        .map_err(|_| Refusal::Inventory.reply(None))?
+        .map_err(|_| {
+            tracing::warn!("connector inventory exceeded the route deadline");
+            Refusal::Inventory.reply(None)
+        })?
         .map_err(|err| err.reply(None))?;
         // A probe may overlap an owner changing the pool or reconnecting.
         let latest = Store::load(client.clone(), namespace, saved.owner).await?;

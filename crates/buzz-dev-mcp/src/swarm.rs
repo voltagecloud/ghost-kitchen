@@ -63,6 +63,13 @@ fn result(value: Result<serde_json::Value, String>) -> Result<String, ErrorData>
 #[tool_router]
 impl Swarm {
     #[tool(
+        description = "When your owner asks which plugins, tools or connectors you can use, check supported apps on this persona's eligible Codex accounts. Read-only metadata. Compare with your current tools. Does not test permissions or access records."
+    )]
+    async fn connector_access(&self) -> Result<String, ErrorData> {
+        result(self.client.connector_access().await)
+    }
+
+    #[tool(
         description = "Hand off owner work to a same-owner agent in this thread. Wait for pickup, not completion. Check unknown outcomes before retrying."
     )]
     async fn handoff(&self, Parameters(p): Parameters<Handoff>) -> Result<String, ErrorData> {
@@ -167,9 +174,13 @@ pub(super) async fn serve(worker: bool) -> Result<(), Box<dyn std::error::Error>
         return Ok(());
     }
     let client = CoderSwarm::from_env().ok_or("missing managed swarm context")?;
+    let mut tool_router = Swarm::tool_router();
+    if std::env::var("BUZZ_CODER_CONNECTOR_ACCESS").as_deref() != Ok("1") {
+        tool_router.remove_route("connector_access");
+    }
     let server = Swarm {
         client: Arc::new(client),
-        tool_router: Swarm::tool_router(),
+        tool_router,
     };
     server.serve(stdio()).await?.waiting().await?;
     Ok(())

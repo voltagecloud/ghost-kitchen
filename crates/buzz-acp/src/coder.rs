@@ -36,6 +36,9 @@ pub(super) fn server(
     } else {
         vars.push(("BUZZ_CODER_MANAGER", lookup("BUZZ_CODER_MANAGER")?));
         vars.push(("BUZZ_CODER_SECRET", lookup("BUZZ_CODER_SECRET")?));
+        if lookup("BUZZ_CODER_CONNECTOR_ACCESS").as_deref() == Some("1") {
+            vars.push(("BUZZ_CODER_CONNECTOR_ACCESS", "1".into()));
+        }
         "--swarm"
     };
     let env = vars
@@ -261,6 +264,19 @@ mod tests {
         let servers = crate::mcp_servers_with_env(&config, lookup);
         let swarm = servers.iter().find(|s| s.name == "buzz-swarm").unwrap();
         assert_eq!(swarm.args, ["--swarm"]);
+        assert!(!swarm
+            .env
+            .iter()
+            .any(|v| v.name == "BUZZ_CODER_CONNECTOR_ACCESS"));
+        let enabled = server(&config, &|name| match name {
+            "BUZZ_CODER_CONNECTOR_ACCESS" => Some("1".into()),
+            _ => lookup(name),
+        })
+        .unwrap();
+        assert!(enabled
+            .env
+            .iter()
+            .any(|v| v.name == "BUZZ_CODER_CONNECTOR_ACCESS" && v.value == "1"));
         assert!(servers
             .iter()
             .filter(|s| s.name != "buzz-swarm")

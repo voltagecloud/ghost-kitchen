@@ -1771,12 +1771,14 @@ fn swarm_metadata_preserves_fingerprint_and_propagates_to_bound_secret() {
     plain_env.insert("BUZZ_CODER_MANAGER".into(), "manager".into());
     plain_env.insert("BUZZ_CODER_SECRET".into(), "fresh".into());
     plain_env.insert("BUZZ_CODER_CONNECTOR_HELP".into(), "owner hint".into());
+    plain_env.insert("BUZZ_CODER_CONNECTOR_ACCESS".into(), "1".into());
     verify_live(&sandbox, &Fingerprints::new(&cfg, &plain_env)).unwrap();
 
     // A retry cannot replace the worker role with a parent grant.
     env.insert("BUZZ_CODER_SECRET".into(), "fresh".into());
     env.insert("BUZZ_CODER_MANAGER".into(), "manager".into());
     env.insert("BUZZ_CODER_CONNECTOR_HELP".into(), "owner hint".into());
+    env.insert("BUZZ_CODER_CONNECTOR_ACCESS".into(), "1".into());
     let secret = bound_secret(
         &identity,
         &cfg,
@@ -1789,6 +1791,7 @@ fn swarm_metadata_preserves_fingerprint_and_propagates_to_bound_secret() {
     let data = secret.string_data.unwrap();
     assert_eq!(data["BUZZ_CODER_VERIFY"], "verifier");
     assert!(!data.contains_key("BUZZ_CODER_CONNECTOR_HELP"));
+    assert!(!data.contains_key("BUZZ_CODER_CONNECTOR_ACCESS"));
     assert!(!data.contains_key("BUZZ_ACP_TEAM_INSTRUCTIONS"));
     assert!(!data.contains_key("BUZZ_CODER_SECRET"));
     assert_eq!(

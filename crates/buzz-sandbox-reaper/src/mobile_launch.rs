@@ -378,6 +378,32 @@ fn prior_routes(data: &[u8]) -> Option<PriorRegistration> {
     })
 }
 
+/// Access to the owner's profile is broader than interactive discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Authority {
+    /// The channel's sharing grant determines the profile.
+    Managed,
+    /// Full profile, including scheduled workflows and verified handoffs.
+    Owner,
+    /// A person started the thread directly or through a live gateway.
+    Interactive,
+}
+
+impl Authority {
+    /// A continuation or delegated launch retains the full profile only.
+    pub(crate) fn inherited(full: bool) -> Self {
+        if full {
+            Self::Owner
+        } else {
+            Self::Managed
+        }
+    }
+
+    pub(crate) fn full(self) -> bool {
+        self != Self::Managed
+    }
+}
+
 /// A verified owner mention, with its immutable channel and thread binding.
 pub(crate) struct Start {
     owner: PublicKey,
@@ -388,13 +414,7 @@ pub(crate) struct Start {
     /// Whether the owner or a shared requester asked, for the Claude
     /// owner-only rule.
     requester: crate::routing::Requester,
-    /// Whether the owner started this session: a signed owner mention or
-    /// start, a live delegated gateway acting for the owner, or the manager
-    /// continuing a session that ran with the owner's full profile. Such a
-    /// start keeps the owner's credentials in a channel where the agent is
-    /// shared (`crate::deny_only::enforce`). A handoff requires separate
-    /// verification of the live owner session before it can inherit this.
-    owner_started: bool,
+    authority: Authority,
     /// How far back the harness may replay (`BUZZ_ACP_REPLAY_FLOOR_MAX_AGE`).
     /// Only a usage-limit continuation sets it; its failed request can be
     /// older than the harness's 15-minute default.
@@ -426,8 +446,7 @@ impl Continuation {
 pub(crate) struct Launch {
     pub(crate) request: wire::Request,
     pub(crate) delivery: Option<crate::routing::Delivery>,
-    /// See [`Start`]'s `owner_started`.
-    pub(crate) owner_started: bool,
+    pub(crate) authority: Authority,
 }
 
 impl Launch {
@@ -479,11 +498,12 @@ impl Start {
         let mut start =
             Self::admit_signed(payload, request.delegation.owner(), relay, request_time)?;
         start.apps.clear();
+        start.authority = Authority::Owner;
         Ok(start)
     }
     /// Only after manager validation of the live same-owner parent and budget.
     pub(crate) fn with_parent(mut self, verified: bool) -> Self {
-        self.owner_started = verified;
+        self.authority = Authority::inherited(verified);
         self
     }
 
@@ -513,7 +533,7 @@ impl Start {
             } else {
                 crate::routing::Requester::Shared
             },
-            owner_started: false,
+            authority: Authority::Managed,
             apps: Default::default(),
             replay_max_age: None,
         })
@@ -618,7 +638,7 @@ impl Start {
             scope,
             replay_floor: event.created_at.as_secs(),
             requester: crate::routing::Requester::Owner,
-            owner_started: true,
+            authority: Authority::Interactive,
             apps: crate::connectors::requested(&event.content),
             replay_max_age: None,
         })
@@ -649,7 +669,7 @@ impl Start {
             scope,
             replay_floor: floor,
             requester: crate::routing::Requester::Owner,
-            owner_started,
+            authority: Authority::inherited(owner_started),
             apps: Default::default(),
             replay_max_age: Some(crate::continuation::MAX_FLOOR_AGE),
         })
@@ -677,7 +697,7 @@ impl Start {
             requester: crate::routing::Requester::Owner,
             // A controller job or a swarm worker is not a person's start:
             // the channel's sharing grant decides its profile.
-            owner_started: false,
+            authority: Authority::Managed,
             apps: Default::default(),
             replay_max_age: None,
         })
@@ -708,7 +728,7 @@ impl Start {
             scope,
             replay_floor,
             requester: crate::routing::Requester::Owner,
-            owner_started: false,
+            authority: Authority::Managed,
             apps: Default::default(),
             replay_max_age: None,
         })
@@ -943,7 +963,7 @@ impl Start {
         Ok(Launch {
             request,
             delivery,
-            owner_started: self.owner_started,
+            authority: self.authority,
         })
     }
 }

@@ -89,6 +89,7 @@ channel-safe information in briefs and follow-ups.
 | Tool | Example arguments | Result |
 | --- | --- | --- |
 | `personas` | `{}` | Remote persona names and public keys, including your own key under `self` |
+| `connector_access` | `{}` | Supported apps verified together on eligible Codex accounts. Only available to an opted-in interactive parent. See [questions about tools](work-account-routing.md#questions-about-tools). |
 | `spawn` | `{"title":"Parser checks","tasks":[{"persona":"Tyr","brief":"Review the parser at revision abc123 and report issues."}]}` | Swarm ID, roster names and worker links |
 | `status` | `{"swarm_id":"<id>"}` | State of each worker |
 | `message` | `{"swarm_id":"<id>","worker":"tyr-1","message":"Check empty input too."}` | Relay receipt for the running worker |
