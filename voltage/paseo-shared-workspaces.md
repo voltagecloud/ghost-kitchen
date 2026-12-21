@@ -1,10 +1,15 @@
 # Shared workspaces in Paseo
 
-Status: design for review. Stages 1–8 below each ship as one PR, in order.
+Status: historical staged plan, written for review before the stages
+shipped. Some stages are implemented (for example stage 7, see
+[paseo-agent-allowlist.md](paseo-agent-allowlist.md)). Check the code and
+[shared-channel-agents.md](../docs/shared-channel-agents.md) for current
+behavior; this file does not track each stage's state.
 
 This design supersedes two earlier rules for shared workspaces only:
 "agents in a newly created channel start private"
-([onboarding.md](onboarding.md#share-agent-access-deliberately)) and the
+(formerly in onboarding; [Shared workspace](onboarding.md#shared-workspace)
+now describes current behavior) and the
 owner-only rule for Claude subscriptions
 ([work-account-routing.md](../docs/work-account-routing.md#owner-only)).
 Both rules stay unchanged for solo channels.

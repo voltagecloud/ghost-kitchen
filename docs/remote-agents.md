@@ -1874,7 +1874,7 @@ at `/run/buzz-job` exclusively on the `agent` container (UID `10001`), never on
   `0400` at `/run/buzz-job-ingest/token` exclusively on `agent` (UID `10001`),
   never on `tools` (UID `10002`). Managed launches reject inline
   `BUZZ_JOB_EVENT_INGEST_TOKEN`.
-- **Nostr relay fallback (NIP-JE):** a matching single-project
+- **Nostr relay (NIP-JE), used only without an ingest URL:** a matching single-project
   `BUZZ_JOB_EVENT_GRANT` and controller key (`BUZZ_JOB_EVENT_OWNER`, added in
   [#26](https://github.com/voltagecloud/ghost-kitchen/pull/26)). The controller
   signs the grant while the chat owner remains the agent's conversation identity.
@@ -2394,7 +2394,10 @@ always-on Paseo daemon (Deployment `paseo-daemon-<id>` in namespace
 developer's remote agents through the Buzz relay. Paseo apps pair with it
 through the Paseo relay at `paseo_relay_endpoint` (`host:port`, default
 `relay.example.invalid:443`), always over TLS. Before first enrollment, an operator
-[reserves and admits the gateway](../voltage/remote-agents.md#admit-a-gateway).
+reserves the gateway with `buzz-sandbox-reaper reserve-paseo-gateway`
+([`reserve_paseo_gateway.rs`](../crates/buzz-sandbox-reaper/src/reserve_paseo_gateway.rs)),
+then admits it to the community and channels
+([Enroll and grant](agent-gateway-key.md#enroll-and-grant)).
 The reservation uses the existing `paseo-daemon-<id>` Secret in `buzz-paseo`.
 Its `buzz.voltage.cloud/paseo-state=reserved` annotation identifies a complete
 reservation containing only the gateway key. Required runtime pairing keys remain
@@ -2414,7 +2417,7 @@ reservation-checked before login or via configuration validation and file reads.
 Older responses without the new field retain their existing setup behavior.
 Explicit daemon credentials without a reservation are refused.
 
-Legacy Secrets require verified [operator adoption](../voltage/remote-agents.md#adopt-legacy-gateways)
+Legacy Secrets require verified operator adoption (`reserve-paseo-gateway --adopt-legacy-gateway`)
 before the new manager starts. Inventory every configured ID with an existing daemon Secret,
 including Sandbox-only IDs and absent or disabled Deployments. Adoption changes metadata only, preserving runtime
 data and pairing. Old writers must be drained before adoption because they discard
@@ -2466,7 +2469,7 @@ teammate agents get the owner's result
 ([Gateway keys](agent-gateway-key.md#shared-tasks-and-handoffs)).
 To rotate both identities, first revoke the old gateway grant and have an
 operator retire the old gateway key's community membership, and confirm both.
-Follow the [operator rotation procedure](../voltage/remote-agents.md#revoke-or-rotate-a-daemon).
+Follow [revocation and failure behavior](agent-gateway-key.md#revocation-and-failure-behavior).
 Shared admission recognizes a managed gateway while its daemon Secret exists
 in either reserved or active state. Retire the old key's community membership
 before deleting that Secret.

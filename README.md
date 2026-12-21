@@ -38,6 +38,10 @@ gateway grant. Only the Sandbox needs permission to push a branch.
 To redirect an agent, reply in its thread. An operator can retire the Pod
 without erasing the discussion.
 
+The [architecture overview](docs/architecture-overview.md) traces a prompt
+through pickup, the Sandbox lifecycle, recovery and result delivery, and
+compares owner, shared-thread and Order Up job routing.
+
 ## Try the relay locally
 
 With Docker running and [Hermit](https://cashapp.github.io/hermit/) available,
@@ -72,7 +76,7 @@ Enabling one grants no access to the other.
 
 | Task | Guide |
 | --- | --- |
-| Understand the design | [Vision](VISION.md) · [Relay architecture](ARCHITECTURE.md) · [Remote agent specification](docs/remote-agents.md) |
+| Understand the design | [Architecture overview](docs/architecture-overview.md) · [Vision](VISION.md) · [Relay architecture](ARCHITECTURE.md) · [Remote agent specification](docs/remote-agents.md) |
 | Start work in a fresh checkout | [Worker handoff](docs/GHOST-KITCHEN-WORK-AGENTS.md) · [Order Up](docs/order-up.md) |
 | Script a workflow | [CLI](crates/buzz-cli/README.md) · [Protocol notes](docs/README.md) |
 | Change the code | [Contributing](CONTRIBUTING.md) · [Tests](TESTING.md) · [Database changes](docs/database.md) |
