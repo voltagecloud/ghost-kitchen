@@ -24,9 +24,21 @@ RUN --mount=type=bind,source=scripts/with-sccache.sh,target=/tmp/with-sccache.sh
     sh /tmp/with-sccache.sh cargo build --locked --release -p buzz-sandbox-reaper --bin buzz-sandbox-reaper \
     && strip target/release/buzz-sandbox-reaper
 
+# Resolve the worker's exact Codex package without installing Node, running
+# lifecycle scripts or including other tools in the manager runtime.
+FROM --platform=$BUILDPLATFORM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS app-inventory
+ARG TARGETARCH
+WORKDIR /inventory
+COPY voltage/images/buzz-agent/package-lock.json ./
+COPY voltage/images/buzz-sandbox-reaper/fetch-codex.mjs ./
+RUN node fetch-codex.mjs \
+    && tar -xzf codex.tgz --wildcards 'package/vendor/*/bin/codex' \
+    && cp package/vendor/*/bin/codex /inventory/codex
+
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 LABEL maintainer="Voltage <hello@voltage.cloud>"
 COPY --from=builder /build/target/release/buzz-sandbox-reaper /usr/local/bin/buzz-sandbox-reaper
+COPY --from=app-inventory /inventory/codex /usr/local/bin/codex
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/buzz-sandbox-reaper"]
 CMD ["reconcile"]

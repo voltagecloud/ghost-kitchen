@@ -1,0 +1,293 @@
+//! Connector routing through signed launches and the worker scheduler.
+use super::*;
+use std::sync::Arc;
+
+struct ConnectorFixture(Result<crate::connectors::Apps, ()>);
+impl crate::connectors::Inventory for ConnectorFixture {
+    fn list<'a>(
+        &'a self,
+        namespace: &'a str,
+        account: &'a Stored,
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::connectors::Apps, ()>> {
+        assert_eq!(namespace, NAMESPACE);
+        assert_eq!(account.id, codex_id());
+        Box::pin(async { self.0.clone() })
+    }
+}
+
+fn connector_event(signer: &Keys, text: &str) -> Event {
+    EventBuilder::new(Kind::Custom(9), text)
+        .tags([
+            Tag::parse(["h", CHANNEL]).unwrap(),
+            Tag::public_key(agent().public_key()),
+        ])
+        .sign_with_keys(signer)
+        .unwrap()
+}
+
+fn enable_connectors(f: &mut Fixture, apps: Result<crate::connectors::Apps, ()>) {
+    f.manager.config.routing.connectors = crate::connectors::Routing {
+        namespaces: [NAMESPACE.to_owned()].into(),
+        inventory: Some(std::sync::Arc::new(ConnectorFixture(apps))),
+    };
+}
+
+#[tokio::test]
+async fn connectors_route_an_owner_or_gateway_mention_to_codex_with_the_same_persona() {
+    use crate::connectors::App::*;
+    for (signer, delegated) in [(owner(), None), (gateway(), Some(delegation(None)))] {
+        let mut f = fixture(Value::Null).await;
+        enable_connectors(&mut f, Ok([Gmail, HubSpot].into()));
+        let event = connector_event(&signer, "@agent check Gmail and update HubSpot");
+        let response = f.mention(&event, delegated.as_ref()).await;
+        assert_eq!(response["ok"], true, "{response}");
+        let env = f.launch_env(&f.sandbox());
+        assert_eq!(env["BUZZ_ACP_AGENT_COMMAND"], "codex-acp");
+        assert!(env["BUZZ_ACP_TEAM_INSTRUCTIONS"].contains(crate::connectors::HANDOFF));
+        assert_delegation(&f);
+        let pins = crate::routing::list_pins(
+            &f.manager.client,
+            NAMESPACE,
+            owner().public_key(),
+            agent().public_key(),
+            RELAY,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].account, codex_id());
+        assert_eq!(pins[0].apps, [Gmail, HubSpot].into());
+        assert_eq!(pins[0].thread_root, event.id.to_hex());
+        // A later mention must keep the live pin without probing another account.
+        enable_connectors(&mut f, Err(()));
+        assert_eq!(f.mention(&event, delegated.as_ref()).await["ok"], true);
+    }
+}
+
+#[tokio::test]
+async fn connectors_missing_or_unverified_do_not_start_a_fallback_or_create_a_pin() {
+    for (apps, expected) in [
+        (
+            Ok([crate::connectors::App::Gmail].into()),
+            "work_account_apps_missing",
+        ),
+        (Err(()), "work_account_apps_unknown"),
+    ] {
+        let mut f = fixture(Value::Null).await;
+        enable_connectors(&mut f, apps);
+        let response = f
+            .mention(
+                &connector_event(&owner(), "@agent check Gmail and update HubSpot"),
+                None,
+            )
+            .await;
+        assert_eq!(response["code"], expected, "{response}");
+        assert!(crate::routing::Refusal::notice(expected).is_some());
+        f.no_sandbox();
+        assert!(crate::routing::list_pins(
+            &f.manager.client,
+            NAMESPACE,
+            owner().public_key(),
+            agent().public_key(),
+            RELAY
+        )
+        .await
+        .unwrap()
+        .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn connectors_preserve_custom_account_and_exclude_other_namespaces() {
+    let mut f = fixture(json!([{"provider":"claude","account":claude_id()}])).await;
+    enable_connectors(&mut f, Err(()));
+    let event = connector_event(&owner(), "@agent use Slack");
+    let result = f.mention(&event, None).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_runner(&f, &f.sandbox());
+    let mut f = fixture(Value::Null).await;
+    enable_connectors(&mut f, Err(()));
+    f.manager.config.routing.connectors.namespaces.clear();
+    let result = f.mention(&event, None).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(!f
+        .launch_env(&f.sandbox())
+        .contains_key("BUZZ_ACP_TEAM_INSTRUCTIONS"));
+}
+
+#[tokio::test]
+async fn quota_never_moves_a_connector_thread_to_a_provider_without_its_apps() {
+    let mut f = fixture(Value::Null).await;
+    enable_connectors(&mut f, Ok([crate::connectors::App::Gmail].into()));
+    let event = connector_event(&owner(), "use Gmail");
+    assert_eq!(f.mention(&event, None).await["ok"], true);
+    f.clear_sandboxes();
+    let now = Timestamp::now().as_secs();
+    crate::marks::claim(
+        &f.manager.client,
+        NAMESPACE,
+        owner().public_key(),
+        &codex_id(),
+        crate::marks::Mark {
+            limit: "usage_limit".into(),
+            until: now + 3600,
+        },
+        None,
+        "fixture",
+        now,
+    )
+    .await
+    .unwrap();
+    let continuation = crate::mobile_launch::Start::continuation(
+        owner().public_key(),
+        agent().public_key(),
+        RELAY,
+        (CHANNEL, &event.id.to_hex()),
+        now,
+        true,
+    )
+    .unwrap();
+    let result = continuation
+        .pin(f.manager.client.clone(), NAMESPACE, f.manager.routing())
+        .await;
+    assert_eq!(result.err().unwrap()["code"], "work_accounts_exhausted");
+    f.no_sandbox();
+    let pins = crate::routing::list_pins(
+        &f.manager.client,
+        NAMESPACE,
+        owner().public_key(),
+        agent().public_key(),
+        RELAY,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pins[0].account, codex_id());
+}
+
+#[tokio::test]
+async fn scheduler_uses_the_verified_worker_brief_and_leaves_the_parent_pin_alone() {
+    use crate::connectors::App::*;
+    use buzz_session_control::swarm::{CreateRequest, NotifyMode, Request, WorkerSpec, SWARM_TAG};
+    let mut f = fixture(Value::Null).await;
+    enable_connectors(&mut f, Ok([DocuSign].into()));
+    let parent = mention(&owner());
+    assert_eq!(f.mention(&parent, None).await["ok"], true);
+    let swarm_id = uuid::Uuid::new_v4().to_string();
+    let trigger = EventBuilder::new(
+        Kind::Custom(9),
+        "[swarm: Check Slack and DocuSign] [worker-1]\n\nUse DocuSign to check whether a template exists",
+    )
+    .tag(Tag::parse(["h", CHANNEL]).unwrap())
+    .tag(Tag::public_key(agent().public_key()))
+    .tag(Tag::parse([SWARM_TAG, &swarm_id, "worker-1"]).unwrap())
+    .sign_with_keys(&owner())
+    .unwrap();
+    let root = trigger.id.to_hex();
+    let request = Request::Create(CreateRequest {
+        swarm_id,
+        relay_url: RELAY.into(),
+        channel_id: CHANNEL.into(),
+        parent_thread_root: Some(parent.id.to_hex()),
+        title: "Check Slack and DocuSign".into(),
+        max_concurrency: 1,
+        notify_mode: NotifyMode::None,
+        worker_inactivity_seconds: Some(300),
+        workers: vec![WorkerSpec {
+            roster_name: "worker-1".into(),
+            agent_pubkey: agent().public_key(),
+            trigger,
+        }],
+    });
+    let manager = Arc::new(f.manager);
+    let key = owner().public_key();
+    let dev = manager.config().developer(&key).unwrap();
+    let response = crate::swarm::handler::handle(&manager, key, key, dev, request).await;
+    assert_eq!(response["ok"], true, "{response}");
+    crate::swarm::scheduler::run_once(&manager, &Arc::new(tokio::sync::Semaphore::new(2)), false)
+        .await;
+    let pins = crate::routing::list_pins(
+        &manager.cluster(),
+        NAMESPACE,
+        key,
+        agent().public_key(),
+        RELAY,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pins.len(), 2);
+    assert!(pins
+        .iter()
+        .any(|p| p.thread_root == parent.id.to_hex() && p.apps.is_empty()));
+    assert!(pins
+        .iter()
+        .any(|p| p.thread_root == root && p.account == codex_id() && p.apps == [DocuSign].into()));
+    assert_eq!(f.state.lock().unwrap().sandboxes.len(), 2);
+}
+
+#[tokio::test]
+async fn account_tiers_require_all_apps_on_one_login_and_honor_pool_exclusions() {
+    use crate::connectors::{App::*, Apps, Inventory};
+    struct Seats;
+    impl Inventory for Seats {
+        fn list<'a>(
+            &'a self,
+            _: &'a str,
+            account: &'a Stored,
+        ) -> futures_util::future::BoxFuture<'a, Result<Apps, ()>> {
+            Box::pin(async move {
+                Ok(match account.alias.as_str() {
+                    "email" => [Gmail].into(),
+                    "crm" => [HubSpot].into(),
+                    "both" => [Gmail, HubSpot].into(),
+                    _ => panic!("out of pool or exhausted"),
+                })
+            })
+        }
+    }
+    let mut f = fixture(Value::Null).await;
+    let routing = &mut f.manager.config.routing.connectors;
+    routing.namespaces.insert(NAMESPACE.into());
+    routing.inventory = Some(Arc::new(Seats));
+    let client = f.manager.cluster();
+    let store = Store::load(client.clone(), NAMESPACE, owner().public_key())
+        .await
+        .unwrap();
+    let template = store.get(&codex_id()).unwrap();
+    let seat = |c: char, alias: &str| Stored {
+        id: format!("wa_{}", c.to_string().repeat(26)),
+        alias: alias.into(),
+        ..template.clone()
+    };
+    let email = seat('e', "email");
+    let crm = seat('f', "crm");
+    let both = seat('g', "both");
+    let pool = Pool {
+        tiers: vec![
+            vec![email.id.clone(), crm.id.clone()],
+            vec![both.id.clone()],
+        ],
+    };
+    Store::write(
+        client.clone(),
+        NAMESPACE,
+        owner().public_key(),
+        &store.revision,
+        vec![seat('h', "excluded"), email, crm, both.clone()],
+        pool,
+    )
+    .await
+    .unwrap();
+    let event = connector_event(&owner(), "Use Gmail and HubSpot");
+    let result = f.mention(&event, None).await;
+    assert_eq!(result["ok"], true, "{result}");
+    let pins = crate::routing::list_pins(
+        &client,
+        NAMESPACE,
+        owner().public_key(),
+        agent().public_key(),
+        RELAY,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pins[0].account, both.id);
+}

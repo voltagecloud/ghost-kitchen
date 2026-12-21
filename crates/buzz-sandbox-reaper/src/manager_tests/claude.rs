@@ -138,6 +138,8 @@ async fn fixture(routes: Value) -> Fixture {
         enabled: true,
         claude: Some(runner()),
         credential_isolation: false,
+        connectors: Default::default(),
+        requested: Default::default(),
         private: Default::default(),
     };
     manager.config.shared_tasks = true;
@@ -188,7 +190,9 @@ async fn fixture(routes: Value) -> Fixture {
     .await
     .unwrap();
     let fixture = Fixture { manager, state };
-    fixture.assign(routes).await;
+    if !routes.is_null() {
+        fixture.assign(routes).await;
+    }
     fixture
 }
 
@@ -1240,3 +1244,5 @@ mod multi;
 
 #[path = "auto_routing.rs"]
 mod auto;
+
+mod connectors;

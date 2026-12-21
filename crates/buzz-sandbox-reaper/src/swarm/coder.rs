@@ -29,7 +29,13 @@ pub(crate) fn enable(
     if scope["thread_root"].as_str().is_none() || scope.get("swarm").is_some() {
         return;
     }
-    let Target::Managed { agent, env, .. } = target else {
+    let Target::Managed {
+        agent,
+        env,
+        namespace,
+        ..
+    } = target
+    else {
         return;
     };
     if manager.private_worker(*agent).is_some()
@@ -37,6 +43,15 @@ pub(crate) fn enable(
         || !(env.contains_key("BUZZ_JOB_EVENT_SCOPE") || owner_signed)
     {
         return;
+    }
+    if owner_signed
+        && manager.routing().connectors.enabled(namespace)
+        && !env.contains_key("BUZZ_JOB_EVENT_SCOPE")
+    {
+        env.insert(
+            "BUZZ_CODER_CONNECTOR_HELP".into(),
+            crate::connectors::HANDOFF.into(),
+        );
     }
     // The immutable launch Secret retains the original key on a repeated bind.
     env.insert(

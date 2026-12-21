@@ -81,6 +81,9 @@ fn continues(provider: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Policy {
     pub(crate) enabled: bool,
+    pub(crate) connectors: crate::connectors::Routing,
+    /// Launch-local, derived from a verified trigger. Never a wire setting.
+    pub(crate) requested: crate::connectors::Apps,
     /// The hosted Claude subscription runner, behind its own switch
     /// (`claude_subscription_routing`). `None` refuses every Claude route.
     pub(crate) claude: Option<ClaudeRunner>,
@@ -102,6 +105,8 @@ impl Policy {
             enabled: true,
             claude: None,
             credential_isolation: false,
+            connectors: Default::default(),
+            requested: Default::default(),
             private: Default::default(),
         }
     }
@@ -228,12 +233,14 @@ pub(crate) enum Refusal {
     /// The worker routes automatically, and none of the owner's connected
     /// accounts is ready.
     AutoUnavailable,
+    Inventory,
+    MissingApps,
     Store,
 }
 
 impl Refusal {
     /// Every refusal, for looking up a code's fixed text.
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 19] = [
         Self::Disabled,
         Self::NeedsThread,
         Self::Unknown,
@@ -250,6 +257,8 @@ impl Refusal {
         Self::Busy,
         Self::ContinuationChanged,
         Self::AutoUnavailable,
+        Self::Inventory,
+        Self::MissingApps,
         Self::Store,
     ];
 
@@ -314,6 +323,10 @@ impl Refusal {
                 "Another thread has reserved this worker's Claude subscription. Wait for it to finish or choose another available worker."),
             Self::ContinuationChanged => ("work_account_continuation_changed",
                 "Work account routing changed while the thread was waiting. Mention the worker again to start it."),
+            Self::Inventory => ("work_account_apps_unknown",
+                "I couldn't verify connector access on your available Codex accounts. Retry or check the account connection in Ghost Kitchen Setup."),
+            Self::MissingApps => ("work_account_apps_missing",
+                "No available Codex account in your routing pool has all the requested apps enabled and accessible. Check the connections in Codex or split the request by app."),
             Self::AutoUnavailable => ("work_accounts_auto_unavailable",
                 "This worker uses your work accounts automatically, and none of them is ready. Connect or reconnect an account in Ghost Kitchen Setup, or set this worker to its developer profile there."),
             Self::Store => ("work_account_store_failed",
@@ -597,6 +610,9 @@ pub(crate) struct Pin {
     /// `first_launch` today; a usage-limit continuation adds its own reason.
     pub(crate) reason: String,
     pub(crate) pinned_at: u64,
+    /// Keep the same access requirement on a usage-limit move.
+    #[serde(default, skip_serializing_if = "crate::connectors::Apps::is_empty")]
+    pub(crate) apps: crate::connectors::Apps,
 }
 
 impl Pin {
@@ -653,6 +669,8 @@ fn parse_pin(secret: &Secret, expected: &Pin, name: &str) -> Option<Pin> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Pinned {
     pub(crate) route: Route,
+    /// Refuse a login replacement between inventory and delivery.
+    checked_revision: Option<String>,
 }
 
 /// Resolve the account of a launch of `saved` in thread `scope`. `None` is a
@@ -746,7 +764,7 @@ pub(crate) async fn resolve_binding(
     // fallback; an automatic list is one selector over the pool computed for
     // it, with nothing after it.
     let pool = auto_pool.unwrap_or_else(|| store.pool.clone());
-    let pooling = Pooling {
+    let mut pooling = Pooling {
         pool: &pool,
         fallback: if auto {
             Fallback::None
@@ -769,6 +787,7 @@ pub(crate) async fn resolve_binding(
         account: String::new(),
         model: None,
         reason: "first_launch".into(),
+        apps: Default::default(),
         pinned_at: nostr::Timestamp::now().as_secs(),
     };
     let read = |secret: Option<Secret>| match secret {
@@ -794,6 +813,13 @@ pub(crate) async fn resolve_binding(
         return Ok(None);
     }
     if let Some(expected) = expected {
+        if expected
+            .checked_revision
+            .as_ref()
+            .is_some_and(|revision| *revision != store.revision)
+        {
+            return Err(Refusal::ContinuationChanged.reply(None));
+        }
         let pin = read(existing)?
             .filter(|pin| pin.route() == expected.route && exhausted(&pin.account).is_none())
             .ok_or_else(|| Refusal::ContinuationChanged.reply(None))?;
@@ -802,7 +828,12 @@ pub(crate) async fn resolve_binding(
     // A live session of this thread on the developer profile keeps it until
     // it ends: changing its route would refuse its redeploy. Its next
     // session routes automatically.
-    if auto && live_route(client, namespace, own).await? == Some(None) {
+    let live = if auto {
+        live_route(client, namespace, own).await?
+    } else {
+        None
+    };
+    if live == Some(None) {
         return Ok(None);
     }
     if auto && existing.is_some() {
@@ -811,10 +842,58 @@ pub(crate) async fn resolve_binding(
         // never launches an unbound worker on the account.
         *bound = crate::auto_routing::fence(client, namespace, saved).await?;
     }
-    if let Some(secret) = existing {
-        let pin = parse_pin(&secret, &template, &name).ok_or_else(|| Refusal::Store.reply(None))?;
+    let current = existing
+        .as_ref()
+        .map(|secret| parse_pin(secret, &template, &name).ok_or_else(|| Refusal::Store.reply(None)))
+        .transpose()?;
+    let required = match current.as_ref() {
+        Some(pin) => &pin.apps,
+        None if auto && requester == Requester::Owner && policy.connectors.enabled(namespace) => {
+            &policy.requested
+        }
+        _ => &Default::default(),
+    };
+    let filtered;
+    let selecting = current
+        .as_ref()
+        .is_none_or(|pin| exhausted(&pin.account).is_some());
+    if !required.is_empty() && (selecting || live.is_none()) {
+        if requester != Requester::Owner {
+            return Err(Refusal::OwnerOnly.reply(None));
+        }
+        // A new session of a pinned thread must recheck that account alone.
+        // A custom list installed after the first pin must not be bypassed.
+        let pinned_pool;
+        let candidates = match current.as_ref() {
+            Some(pin) if !selecting => {
+                check_at(&pin.route(), &store, now).map_err(|refusal| refusal.reply(None))?;
+                pinned_pool = Pool {
+                    tiers: vec![vec![pin.account.clone()]],
+                };
+                &pinned_pool
+            }
+            _ if auto => &pool,
+            _ => return Err(Refusal::ContinuationChanged.reply(None)),
+        };
+        filtered = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            policy
+                .connectors
+                .eligible(namespace, &store, candidates, required, exhausted),
+        )
+        .await
+        .map_err(|_| Refusal::Inventory.reply(None))?
+        .map_err(|err| err.reply(None))?;
+        // A probe may overlap an owner changing the pool or reconnecting.
+        let latest = Store::load(client.clone(), namespace, saved.owner).await?;
+        if latest.revision != store.revision {
+            return Err(Refusal::Inventory.reply(None));
+        }
+        pooling.pool = &filtered;
+    }
+    if let (Some(secret), Some(pin)) = (existing, current.as_ref()) {
         // Recovery and later starts keep the pin, even after a list change.
-        // Only a usage-limit mark on the pinned Claude account moves it: the
+        // Only a usage-limit mark on the pinned account moves it: the
         // thread continues on the next eligible account of the list.
         // The move applies to every requester, within the owner's own list;
         // a requester the pin's provider does not serve is refused first.
@@ -822,7 +901,7 @@ pub(crate) async fn resolve_binding(
             || !serves(requester, &pin.provider, policy.credential_isolation)
             || exhausted(&pin.account).is_none()
         {
-            return pinned(pin, &store, requester, policy.credential_isolation);
+            return pinned(pin.clone(), &store, requester, policy.credential_isolation);
         }
         check_at(&pin.route(), &store, now).map_err(|refusal| refusal.reply(None))?;
         let busy = busy_accounts(client, namespace, policy, &store, &routes, &pooling, own).await?;
@@ -838,13 +917,16 @@ pub(crate) async fn resolve_binding(
         )
         .map_err(|(refusal, entry)| refusal.reply(entry))?;
         // Validate the saved launch and the destination before moving the pin.
-        let next = Pinned { route };
+        let next = Pinned {
+            route,
+            checked_revision: (!pin.apps.is_empty()).then(|| store.revision.clone()),
+        };
         deliver(client, namespace, policy, saved, scope, &next).await?;
         return repin(
             &api,
             &name,
             secret,
-            pin,
+            pin.clone(),
             next.route,
             now,
             &store,
@@ -879,6 +961,7 @@ pub(crate) async fn resolve_binding(
         return Err(Refusal::ProviderMismatch.reply(None));
     }
     let mut pin = template.clone();
+    pin.apps = required.clone();
     pin.provider = route.provider;
     pin.account = route.account;
     pin.model = route.model;
@@ -916,6 +999,9 @@ pub(crate) async fn resolve_binding(
                     .await
                     .map_err(|_| Refusal::Store.reply(None))?,
             )? {
+                Some(pin) if !required.is_empty() && !required.is_subset(&pin.apps) => {
+                    Err(Refusal::ContinuationChanged.reply(None))
+                }
                 Some(pin) => pinned(pin, &store, requester, policy.credential_isolation),
                 None => Err(Refusal::Store.reply(None)),
             }
@@ -979,6 +1065,7 @@ async fn unrouted(
         account: String::new(),
         model: None,
         reason: String::new(),
+        apps: Default::default(),
         pinned_at: 0,
     };
     let pin = parse_pin(&secret, &template, &name).ok_or_else(|| Refusal::Store.reply(None))?;
@@ -1090,7 +1177,7 @@ async fn repin(
                 .await
                 .map_err(|_| Refusal::Store.reply(None))?
                 .and_then(|secret| parse_pin(&secret, &current, name))
-                .filter(|moved| moved.route() == pin.route())
+                .filter(|moved| moved.route() == pin.route() && moved.apps == pin.apps)
                 .ok_or_else(|| Refusal::ContinuationChanged.reply(None))?;
             pinned(moved, store, requester, isolation)
         }
@@ -1112,7 +1199,10 @@ fn pinned(
         return Err(Refusal::OwnerOnly.reply(None));
     }
     check(&route, store).map_err(|refusal| refusal.reply(None))?;
-    Ok(Some(Pinned { route }))
+    Ok(Some(Pinned {
+        route,
+        checked_revision: (!pin.apps.is_empty()).then(|| store.revision.clone()),
+    }))
 }
 
 /// How a Codex work account authenticates in an agent pod: either a
@@ -1949,6 +2039,13 @@ pub(crate) async fn deliver(
     if pinned.route.provider == CODEX {
         switchable(saved.payload["launch"]["command"].as_str())?;
         let store = Store::load(client.clone(), namespace, saved.owner).await?;
+        if pinned
+            .checked_revision
+            .as_ref()
+            .is_some_and(|revision| *revision != store.revision)
+        {
+            return Err(Refusal::Inventory.reply(None));
+        }
         check(&pinned.route, &store).map_err(|refusal| refusal.reply(None))?;
         let account = store
             .get(&pinned.route.account)

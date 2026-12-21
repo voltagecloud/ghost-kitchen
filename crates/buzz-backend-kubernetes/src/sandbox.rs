@@ -461,6 +461,7 @@ impl Fingerprints {
                     !matches!(
                         name.as_str(),
                         "BUZZ_CODER_MANAGER"
+                            | "BUZZ_CODER_CONNECTOR_HELP"
                             | "BUZZ_CODER_SECRET"
                             | "BUZZ_CODER_PARENT"
                             | "BUZZ_CODER_VERIFY"
@@ -1424,6 +1425,18 @@ fn bound_secret(
         env.remove("BUZZ_CODER_SECRET");
         env.remove("BUZZ_CODER_MANAGER");
         env.insert(SWARM_ID_ENV.into(), swarm_id.into());
+    }
+    // An opt-in handoff hint belongs to the parent Pod's immutable
+    // delegation grant. Add it after fingerprinting so enabling it cannot
+    // make an existing thread look like its owner's settings changed.
+    if let Some(help) = env.remove("BUZZ_CODER_CONNECTOR_HELP") {
+        if env.contains_key("BUZZ_CODER_MANAGER") && env.contains_key("BUZZ_CODER_SECRET") {
+            let team = env.entry("BUZZ_ACP_TEAM_INSTRUCTIONS".into()).or_default();
+            if !team.is_empty() {
+                team.push_str("\n\n");
+            }
+            team.push_str(&help);
+        }
     }
     if let Some(worker) = annotation(sandbox, SWARM_WORKER) {
         env.insert(SWARM_WORKER_ENV.into(), worker.into());

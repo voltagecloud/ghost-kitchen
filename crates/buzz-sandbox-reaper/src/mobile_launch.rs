@@ -399,6 +399,7 @@ pub(crate) struct Start {
     /// Only a usage-limit continuation sets it; its failed request can be
     /// older than the harness's 15-minute default.
     replay_max_age: Option<u64>,
+    apps: crate::connectors::Apps,
 }
 
 impl Start {
@@ -475,7 +476,10 @@ impl Start {
         {
             return Err(invalid());
         }
-        Self::admit_signed(payload, request.delegation.owner(), relay, request_time)
+        let mut start =
+            Self::admit_signed(payload, request.delegation.owner(), relay, request_time)?;
+        start.apps.clear();
+        Ok(start)
     }
     /// Only after manager validation of the live same-owner parent and budget.
     pub(crate) fn with_parent(mut self, verified: bool) -> Self {
@@ -510,6 +514,7 @@ impl Start {
                 crate::routing::Requester::Shared
             },
             owner_started: false,
+            apps: Default::default(),
             replay_max_age: None,
         })
     }
@@ -614,6 +619,7 @@ impl Start {
             replay_floor: event.created_at.as_secs(),
             requester: crate::routing::Requester::Owner,
             owner_started: true,
+            apps: crate::connectors::requested(&event.content),
             replay_max_age: None,
         })
     }
@@ -644,6 +650,7 @@ impl Start {
             replay_floor: floor,
             requester: crate::routing::Requester::Owner,
             owner_started,
+            apps: Default::default(),
             replay_max_age: Some(crate::continuation::MAX_FLOOR_AGE),
         })
     }
@@ -671,6 +678,7 @@ impl Start {
             // A controller job or a swarm worker is not a person's start:
             // the channel's sharing grant decides its profile.
             owner_started: false,
+            apps: Default::default(),
             replay_max_age: None,
         })
     }
@@ -701,8 +709,15 @@ impl Start {
             replay_floor,
             requester: crate::routing::Requester::Owner,
             owner_started: false,
+            apps: Default::default(),
             replay_max_age: None,
         })
+    }
+
+    /// Only the scheduler supplies the brief of a verified, admitted worker.
+    pub(crate) fn with_brief(mut self, brief: &str) -> Self {
+        self.apps = crate::connectors::requested(brief);
+        self
     }
 
     /// The addressed agent, used to confine the managed provider target.
@@ -871,10 +886,14 @@ impl Start {
         }
         // Every start path, recovery included, resolves the same thread pin
         // before anything reaches a provider.
+        let mut policy = std::borrow::Cow::Borrowed(routing);
+        if !self.apps.is_empty() && routing.connectors.enabled(namespace) {
+            policy.to_mut().requested.clone_from(&self.apps);
+        }
         let delivery = crate::routing::route_launch(
             &client,
             namespace,
-            routing,
+            &policy,
             &saved,
             &self.scope,
             self.requester,

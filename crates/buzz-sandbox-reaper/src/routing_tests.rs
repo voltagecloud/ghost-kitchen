@@ -891,6 +891,7 @@ async fn a_concurrent_launch_adopts_the_winning_pin() {
         account: id('b'),
         model: None,
         reason: "first_launch".into(),
+        apps: Default::default(),
         pinned_at: 1,
     };
     let stored = json!({"metadata": {"name": name, "namespace": NS, "resourceVersion": "900",

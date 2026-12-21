@@ -416,6 +416,8 @@ impl ManagerConfig {
                 )?,
                 // Only a runner's own start profile may report isolation.
                 credential_isolation: false,
+                connectors: Default::default(),
+                requested: Default::default(),
                 private,
             },
             deny_only_store: crate::routing::ProfileStore::default(),
