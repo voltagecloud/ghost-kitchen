@@ -42,6 +42,7 @@ pub use executor::ExecutionResult;
 pub use schema::{ActionDef, Step, TriggerDef, WorkflowDef};
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -72,14 +73,38 @@ impl Default for WorkflowConfig {
     }
 }
 
+/// Lock-free RAII single-flight guard ensuring at most one approval-recovery
+/// sweep runs at a time per [`WorkflowEngine`].
+pub(crate) struct ApprovalRecoveryGuard {
+    active: Arc<AtomicBool>,
+}
+
+impl ApprovalRecoveryGuard {
+    pub(crate) fn try_acquire(active: &Arc<AtomicBool>) -> Option<Self> {
+        active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for ApprovalRecoveryGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+
 /// The workflow engine. Clone is cheap (Arc-backed DB pool + semaphore).
 pub struct WorkflowEngine {
     pub(crate) db: Db,
     pub(crate) config: WorkflowConfig,
     /// Semaphore enforcing `config.max_concurrent` simultaneous workflow runs.
     pub(crate) run_semaphore: Arc<Semaphore>,
-    /// One recovery sweep per engine bounds dedicated lock connections and work.
-    pub(crate) approval_recovery: tokio::sync::Mutex<()>,
+    /// Lock-free single-flight flag ensuring at most one approval-recovery sweep
+    /// runs per engine at a time without blocking callers on a mutex.
+    pub(crate) approval_recovery_active: Arc<AtomicBool>,
     /// Bound long continuation workers independently of the short recovery sweep.
     pub(crate) approval_dispatch: Arc<Semaphore>,
     /// Last-fired timestamps for interval-triggered workflows, keyed by
@@ -127,7 +152,7 @@ impl WorkflowEngine {
             db,
             config,
             run_semaphore,
-            approval_recovery: tokio::sync::Mutex::new(()),
+            approval_recovery_active: Arc::new(AtomicBool::new(false)),
             approval_dispatch: Arc::new(Semaphore::new(permits.min(4))),
             last_fired: DashMap::new(),
             action_sink: OnceLock::new(),
@@ -509,18 +534,102 @@ impl WorkflowEngine {
     /// `latest_scheduled_workflow_fire` so a process bounce cannot double-fire
     /// within an interval.
     pub async fn run(self: &Arc<Self>) {
-        tracing::info!("WorkflowEngine cron loop started (60s tick)");
+        self.run_until_shutdown(std::future::pending()).await;
+    }
+
+    /// Background loop for scheduled (cron/interval) triggers with cooperative
+    /// shutdown and supervised [`tokio::task::JoinSet`] approval recovery.
+    pub async fn run_until_shutdown<F>(self: &Arc<Self>, shutdown: F)
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        self.run_loop_with_interval(std::time::Duration::from_secs(60), shutdown)
+            .await;
+    }
+
+    /// Reap completed background recovery tasks and spawn a new approval-recovery
+    /// sweep if none is currently in flight. Returns `true` if a new sweep was
+    /// spawned, or `false` if one is already active.
+    pub(crate) fn spawn_approval_recovery_if_idle(
+        self: &Arc<Self>,
+        tasks: &mut tokio::task::JoinSet<()>,
+    ) -> bool {
+        while let Some(res) = tasks.try_join_next() {
+            if let Err(err) = res {
+                if !err.is_cancelled() {
+                    tracing::error!(error = %err, "WorkflowEngine approval recovery task panicked");
+                }
+            }
+        }
+        let Some(guard) = ApprovalRecoveryGuard::try_acquire(&self.approval_recovery_active) else {
+            tracing::debug!("Approval recovery still in flight; skipping overlapping tick");
+            return false;
+        };
+        let engine = Arc::clone(self);
+        tasks.spawn(async move {
+            if let Err(error) = engine.recover_approvals_with_guard(guard).await {
+                tracing::error!(
+                    error = %error.log_text(),
+                    "Approval recovery failed; retrying next tick"
+                );
+            }
+        });
+        true
+    }
+
+    pub(crate) async fn run_loop_with_interval<F>(
+        self: &Arc<Self>,
+        tick_interval: std::time::Duration,
+        shutdown: F,
+    ) where
+        F: std::future::Future<Output = ()>,
+    {
+        tracing::info!(
+            tick_secs = tick_interval.as_secs(),
+            "WorkflowEngine cron loop started"
+        );
+        let mut interval = tokio::time::interval(tick_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate zero-delay first tick so the first pass runs
+        // after one full `tick_interval`, matching the prior `sleep` loop.
+        interval.tick().await;
+
+        let mut background = tokio::task::JoinSet::new();
+        tokio::pin!(shutdown);
 
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-
-            let engine = Arc::clone(self);
-            tokio::spawn(async move {
-                if let Err(error) = engine.recover_approvals().await {
-                    tracing::error!(error = %error.log_text(), "Approval recovery failed; retrying next tick");
+            tokio::select! {
+                biased;
+                () = &mut shutdown => break,
+                Some(res) = background.join_next(), if !background.is_empty() => {
+                    if let Err(err) = res {
+                        if !err.is_cancelled() {
+                            tracing::error!(error = %err, "WorkflowEngine background task panicked");
+                        }
+                    }
+                    continue;
                 }
-            });
-            self.cron_tick(Utc::now()).await;
+                _ = interval.tick() => {}
+            }
+
+            self.spawn_approval_recovery_if_idle(&mut background);
+            tokio::select! {
+                biased;
+                () = &mut shutdown => break,
+                () = self.cron_tick(Utc::now()) => {}
+            }
+        }
+
+        background.abort_all();
+        while let Some(res) = background.join_next().await {
+            if let Err(err) = res {
+                if !err.is_cancelled() {
+                    tracing::error!(
+                        error = %err,
+                        "WorkflowEngine background task panicked during shutdown"
+                    );
+                }
+            }
         }
     }
 
@@ -3548,5 +3657,38 @@ steps:
             "unbanned owner fires within 24h window"
         );
         assert!(!db.get_workflow(community, wf_id).await.unwrap().enabled);
+    }
+
+    #[tokio::test]
+    async fn approval_recovery_guard_is_single_flight_and_releases_on_drop_and_panic() {
+        let active = Arc::new(AtomicBool::new(false));
+        let guard =
+            ApprovalRecoveryGuard::try_acquire(&active).expect("first acquire must succeed");
+        assert!(active.load(Ordering::Acquire));
+        assert!(
+            ApprovalRecoveryGuard::try_acquire(&active).is_none(),
+            "second concurrent acquire must be skipped"
+        );
+        drop(guard);
+        assert!(!active.load(Ordering::Acquire));
+
+        // Guard held by a panicking JoinSet worker must release cleanly on unwind.
+        let mut set = tokio::task::JoinSet::new();
+        let panic_guard =
+            ApprovalRecoveryGuard::try_acquire(&active).expect("acquire before panic must succeed");
+        set.spawn(async move {
+            let _g = panic_guard;
+            panic!("simulated recovery panic");
+        });
+        let join_res = set.join_next().await.expect("task must finish");
+        assert!(join_res.is_err());
+        assert!(
+            !active.load(Ordering::Acquire),
+            "panic unwind must release single-flight flag"
+        );
+        assert!(
+            ApprovalRecoveryGuard::try_acquire(&active).is_some(),
+            "subsequent tick must be able to acquire after panic"
+        );
     }
 }

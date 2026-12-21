@@ -117,11 +117,27 @@ pub async fn get_relay_member(
     .map_err(crate::error::DbError::from)
 }
 
-/// Returns all relay members of `community` ordered by `created_at` ascending.
+/// Hard upper bound on [`list_relay_members`] and [`list_relay_members_limited`]
+/// to prevent an unbounded full-table dump from exhausting relay memory.
+pub const MAX_LIST_RELAY_MEMBERS: i64 = 10_000;
+
+/// Returns relay members of `community` ordered by `created_at` ascending,
+/// bounded by [`MAX_LIST_RELAY_MEMBERS`].
 pub async fn list_relay_members(pool: &PgPool, community: CommunityId) -> Result<Vec<RelayMember>> {
+    list_relay_members_limited(pool, community, MAX_LIST_RELAY_MEMBERS).await
+}
+
+/// Returns up to `limit` (clamped to `1..=MAX_LIST_RELAY_MEMBERS`) relay members
+/// of `community` ordered by `created_at` ascending.
+pub async fn list_relay_members_limited(
+    pool: &PgPool,
+    community: CommunityId,
+    limit: i64,
+) -> Result<Vec<RelayMember>> {
     list_relay_members_with_operation(
         pool,
         community,
+        limit.clamp(1, MAX_LIST_RELAY_MEMBERS),
         observability::WriterOperation::Authorization,
     )
     .await
@@ -130,14 +146,16 @@ pub async fn list_relay_members(pool: &PgPool, community: CommunityId) -> Result
 async fn list_relay_members_with_operation(
     pool: &PgPool,
     community: CommunityId,
+    limit: i64,
     operation: observability::WriterOperation,
 ) -> Result<Vec<RelayMember>> {
     let mut connection = observability::acquire_writer(pool, operation).await?;
     let rows = sqlx::query(
         "SELECT pubkey, role, added_by, created_at, updated_at \
-         FROM relay_members WHERE community_id = $1 ORDER BY created_at ASC",
+         FROM relay_members WHERE community_id = $1 ORDER BY created_at ASC LIMIT $2",
     )
     .bind(community.as_uuid())
+    .bind(limit)
     .fetch_all(&mut *connection)
     .await?;
 

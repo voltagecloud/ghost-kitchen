@@ -5,15 +5,22 @@ use std::sync::Arc;
 
 use buzz_db::workflow::{ApprovalStatus, RunStatus, WorkflowRunFailure};
 
-use crate::{executor, WorkflowEngine, WorkflowError};
+use crate::{executor, ApprovalRecoveryGuard, WorkflowEngine, WorkflowError};
 
 impl WorkflowEngine {
     /// Recover pending decisions and expire gates across active communities.
     /// Safe to call on every relay replica and after a relay restart.
     pub async fn recover_approvals(self: &Arc<Self>) -> Result<(), WorkflowError> {
-        let Ok(_dispatch) = self.approval_recovery.try_lock() else {
+        let Some(guard) = ApprovalRecoveryGuard::try_acquire(&self.approval_recovery_active) else {
             return Ok(());
         };
+        self.recover_approvals_with_guard(guard).await
+    }
+
+    pub(crate) async fn recover_approvals_with_guard(
+        self: &Arc<Self>,
+        _guard: ApprovalRecoveryGuard,
+    ) -> Result<(), WorkflowError> {
         for (community, candidate) in self.db.actionable_workflow_approvals().await? {
             let Some(mut lease) = self
                 .db
