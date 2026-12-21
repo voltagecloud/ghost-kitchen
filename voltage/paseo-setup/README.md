@@ -105,9 +105,8 @@ against `release.json`, and the plugin target against the manifest. It also
 checks that the CLI was compiled for that target, that both executables match
 the platform, and that the helper version and notices are the approved ones.
 For publication, supply the official helper archive so verification can compare the executable byte for byte.
-Private releases require a pinned install for each update. The plugin does not discover them automatically.
-Developers install with
-`BUZZ_SETUP_REPO=<private-repo> install.sh --tag buzz-cli-<first-12-hex> --revision <full-sha>`.
+From a checkout, `bash voltage/paseo-setup/install.sh` with no flags finds and downloads the newest published buzz-cli Setup bundle for this platform from `voltagecloud/ghost-kitchen-releases`. Set `BUZZ_SETUP_REPO=<mirror>` to use another repository. To pin a release, run
+`BUZZ_SETUP_REPO=<repo> install.sh --tag buzz-cli-<first-12-hex> --revision <full-sha>`.
 
 ## Phone-viewport check
 

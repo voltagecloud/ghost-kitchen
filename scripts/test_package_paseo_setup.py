@@ -154,7 +154,7 @@ class PackageTest(unittest.TestCase):
             self.assertEqual(plugin['requirements']['app'], '>=0.19.0')
             self.assertEqual(plugin['requirements']['paseo'], '>=0.19.0 <0.22.0')
             self.assertIn('buzz-setup/index.client.tsx', archive.getnames())
-            self.assertIn(b'REPO="${BUZZ_SETUP_REPO:-voltagecloud/ghost-kitchen}"', read('install.sh').splitlines())
+            self.assertIn(b'REPO="${BUZZ_SETUP_REPO:-voltagecloud/ghost-kitchen-releases}"', read('install.sh').splitlines())
             self.assertIn('buzz-setup/index.server.ts', archive.getnames())
             self.assertFalse(any(name.startswith('buzz-setup/test-') for name in archive.getnames()))
         sidecar = self.fixture.output.with_name(self.fixture.output.name + '.sha256').read_text()
