@@ -1260,6 +1260,14 @@ fn op_matches(op: Op, request: &Request) -> bool {
     )
 }
 
+// Only a verified parent may start a new full session. A journaled answer
+// can wake its delegator without granting that launch authority.
+enum OwnerHandoff {
+    Parent,
+    Return,
+    Neither,
+}
+
 impl Manager {
     /// Registry discovery uses only the manager's configured namespaces.
     pub(crate) fn mention_bindings(&self) -> impl Iterator<Item = (PublicKey, &Developer)> {
@@ -1446,9 +1454,8 @@ impl Manager {
                 .authorize_shared(owner, agent, &developer.namespace, &request)
                 .await
             {
-                Ok((task, _, verified)) => {
-                    Start::shared(task, relay, event).map(|start| start.with_parent(verified))
-                }
+                Ok((task, _, handoff)) => Start::shared(task, relay, event)
+                    .map(|start| start.with_parent(matches!(handoff, OwnerHandoff::Parent))),
                 Err(error) => Err(error),
             };
             (admitted, false)
@@ -2271,8 +2278,9 @@ impl Manager {
             .authorize_shared(owner, agent, namespace, request)
             .await
         {
-            Ok((task, attribution, _)) => {
-                serde_json::json!({"ok":true,"request":task.origin.request,"origin_agent":task.origin.agent,
+            Ok((task, attribution, handoff)) => {
+                serde_json::json!({"ok":true,"owner_handoff":!matches!(handoff, OwnerHandoff::Neither),
+                "request":task.origin.request,"origin_agent":task.origin.agent,
                 "human":task.human,"channel":task.scope.channel,"thread_root":task.scope.root,
                 "requester":attribution.requester.to_hex(),"kind":attribution.kind.as_str()})
             }
@@ -2404,7 +2412,7 @@ impl Manager {
         (
             buzz_sdk::sharing::policy::Task,
             buzz_sdk::sharing::attribution::Attribution,
-            bool,
+            OwnerHandoff,
         ),
         serde_json::Value,
     > {
@@ -2461,7 +2469,15 @@ impl Manager {
                         tracing::info!(%gateway, human = %task.human, %agent, trigger = %request.trigger.id,
                             "shared task admitted on behalf of a delegated gateway's owner");
                     }
-                    Ok((task,attribution,verified_parent))
+                    let handoff = if verified_parent {
+                        OwnerHandoff::Parent
+                    } else if is_return && task.human == owner && task.origin_owner == owner
+                        && task.requester_owner == Some(owner) {
+                        OwnerHandoff::Return
+                    } else {
+                        OwnerHandoff::Neither
+                    };
+                    Ok((task,attribution,handoff))
                 }
                 Err(error)=>{
                     let code=match error {
