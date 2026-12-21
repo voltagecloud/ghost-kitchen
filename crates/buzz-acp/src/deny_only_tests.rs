@@ -100,11 +100,11 @@ impl Fixture {
 
 /// A scripted relay: answers by filter shape and records each filter.
 struct Relay {
-    discovery: Result<Vec<Event>, ()>,
-    managed: Result<Vec<Event>, ()>,
-    grants: Result<Vec<Event>, ()>,
+    discovery: Result<Vec<Event>, QueryError>,
+    managed: Result<Vec<Event>, QueryError>,
+    grants: Result<Vec<Event>, QueryError>,
     /// Events a read by id can find.
-    by_id: Result<Vec<Event>, ()>,
+    by_id: Result<Vec<Event>, QueryError>,
     seen: StdMutex<Vec<Value>>,
 }
 
@@ -119,9 +119,9 @@ impl Relay {
         }
     }
 
-    async fn answer(&self, filter: Value) -> Result<Vec<Event>, ()> {
+    async fn answer(&self, filter: Value) -> Result<Vec<Event>, QueryError> {
         self.seen.lock().unwrap().push(filter.clone());
-        let pick = |all: &Result<Vec<Event>, ()>, f: &dyn Fn(&Event) -> bool| {
+        let pick = |all: &Result<Vec<Event>, QueryError>, f: &dyn Fn(&Event) -> bool| {
             all.clone()
                 .map(|events| events.into_iter().filter(|e| f(e)).collect())
         };
@@ -317,13 +317,13 @@ async fn unreadable_list_or_grant_and_a_missing_manager_key_refuse() {
     let f = Fixture::new();
     let deny = checker(Some(f.manager.public_key()), false);
     let mut relay = Relay::new(vec![], vec![]);
-    relay.discovery = Err(());
+    relay.discovery = Err(QueryError::Transport);
     assert_eq!(
         run(&f, &deny, &relay, &f.mention(true)).await,
         Outcome::Refuse(Refusal::Unchecked)
     );
     let mut relay = Relay::new(vec![f.list(&f.manager, &[])], vec![]);
-    relay.grants = Err(());
+    relay.grants = Err(QueryError::Transport);
     assert_eq!(
         run(&f, &deny, &relay, &f.mention(true)).await,
         Outcome::Refuse(Refusal::Unchecked)
@@ -410,7 +410,7 @@ async fn a_return_with_an_unmatched_parent_from_a_listed_sibling_is_refused() {
     );
     // An unreadable parent refuses as unchecked, not as shared.
     let mut relay = listed();
-    relay.by_id = Err(());
+    relay.by_id = Err(QueryError::Transport);
     assert_eq!(
         run(&f, &deny, &relay, &ret).await,
         Outcome::Refuse(Refusal::Unchecked)
@@ -539,7 +539,7 @@ async fn a_resend_after_a_failed_read_or_claim_is_admitted_once() {
     let again = f.return_at(&handoff, "done", false, sent + 50);
     let deny = checker(Some(f.manager.public_key()), false);
     let mut down = listed_with(&f, &handoff);
-    down.by_id = Err(());
+    down.by_id = Err(QueryError::Transport);
     assert_eq!(
         run_at(&f, &deny, &down, &first, sent + 20).await,
         Outcome::Refuse(Refusal::Unchecked)
@@ -1149,6 +1149,21 @@ fn notices_are_once_per_sender_and_thread() {
     assert!(!deny.first_notice(&sender, "root-a", &unknown));
 }
 
+#[test]
+fn recent_notices_evicts_oldest_fifo_without_cliff_clear() {
+    let mut recent = RecentNotices::new(3);
+    assert!(recent.insert(("s".into(), "t1/shared".into())));
+    assert!(!recent.insert(("s".into(), "t1/shared".into())));
+    assert!(recent.insert(("s".into(), "t2/shared".into())));
+    assert!(recent.insert(("s".into(), "t3/shared".into())));
+
+    // Inserting a 4th key evicts only the oldest (t1), keeping t2 and t3 deduplicated.
+    assert!(recent.insert(("s".into(), "t4/shared".into())));
+    assert!(!recent.insert(("s".into(), "t2/shared".into())));
+    assert!(!recent.insert(("s".into(), "t3/shared".into())));
+    assert!(recent.insert(("s".into(), "t1/shared".into())));
+}
+
 #[tokio::test]
 async fn duplicate_or_malformed_h_tags_fail_closed() {
     let f = Fixture::new();
@@ -1177,5 +1192,99 @@ async fn duplicate_or_malformed_h_tags_fail_closed() {
         run(&f, &deny, &relay, &malformed_h).await,
         Outcome::Refuse(Refusal::Unchecked),
         "malformed h tag must fail closed"
+    );
+}
+
+#[tokio::test]
+async fn query_classifies_malformed_json_and_http_errors() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn serve_once(status: &'static str, body: &'static [u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    let keys = Keys::generate();
+    let invalid_json_url = serve_once("200 OK", b"not-valid-json").await;
+    let rest = RestClient {
+        http: reqwest::Client::new(),
+        base_url: invalid_json_url,
+        keys: keys.clone(),
+        auth_tag_json: None,
+    };
+    assert_eq!(
+        query(&rest, serde_json::json!({})).await,
+        Err(QueryError::MalformedResponse),
+        "200 OK with invalid JSON must classify as MalformedResponse"
+    );
+
+    // Invalid UTF-8 bytes inside a JSON string must be rejected by byte-level
+    // JSON parsing rather than silently lossy-replaced via Response::text().
+    let invalid_utf8_url = serve_once("200 OK", b"[\"\xff\"]").await;
+    let rest = RestClient {
+        http: reqwest::Client::new(),
+        base_url: invalid_utf8_url,
+        keys: keys.clone(),
+        auth_tag_json: None,
+    };
+    assert!(
+        matches!(
+            rest.query_raw(&[serde_json::json!({})]).await,
+            Err(crate::relay::RelayError::Json(_))
+        ),
+        "200 OK with invalid UTF-8 JSON bytes must return RelayError::Json"
+    );
+    let invalid_utf8_url = serve_once("200 OK", b"[\"\xff\"]").await;
+    let rest = RestClient {
+        http: reqwest::Client::new(),
+        base_url: invalid_utf8_url,
+        keys: keys.clone(),
+        auth_tag_json: None,
+    };
+    assert_eq!(
+        query(&rest, serde_json::json!({})).await,
+        Err(QueryError::MalformedResponse),
+        "200 OK with invalid UTF-8 JSON bytes must classify as MalformedResponse"
+    );
+
+    let non_array_url = serve_once("200 OK", b"{}").await;
+    let rest = RestClient {
+        http: reqwest::Client::new(),
+        base_url: non_array_url,
+        keys: keys.clone(),
+        auth_tag_json: None,
+    };
+    assert_eq!(
+        query(&rest, serde_json::json!({})).await,
+        Err(QueryError::MalformedResponse),
+        "200 OK with non-array JSON must classify as MalformedResponse"
+    );
+
+    let http_err_url = serve_once("500 Internal Server Error", b"boom").await;
+    let rest = RestClient {
+        http: reqwest::Client::new(),
+        base_url: http_err_url,
+        keys,
+        auth_tag_json: None,
+    };
+    assert_eq!(
+        query(&rest, serde_json::json!({})).await,
+        Err(QueryError::Transport),
+        "HTTP 500 must classify as Transport"
     );
 }

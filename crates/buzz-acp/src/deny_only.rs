@@ -37,7 +37,7 @@
 //! after the claim and before dispatch loses that return rather than replay
 //! it. See `voltage/paseo-public-workspaces.md`, Decision 4 step 1.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -49,11 +49,55 @@ use nostr::{Event, PublicKey};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::relay::RestClient;
+use crate::relay::{RelayError, RestClient};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-/// Bound on remembered (sender, thread) notices; cleared when full.
+/// Bound on remembered (sender, thread) notices; evicts oldest entries FIFO when full.
 const NOTICE_BOUND: usize = 4096;
+
+/// Bounded FIFO deduplication ring for `(sender, thread/kind)` notices so
+/// reaching capacity evicts only the oldest entry instead of wiping all recent
+/// notices at once.
+struct RecentNotices {
+    cap: usize,
+    order: VecDeque<(String, String)>,
+    seen: HashSet<(String, String)>,
+}
+
+impl RecentNotices {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            order: VecDeque::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    fn insert(&mut self, key: (String, String)) -> bool {
+        if !self.seen.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                self.seen.remove(&evicted);
+            }
+        }
+        true
+    }
+}
+
+/// Typed failure causes for strong relay queries in the deny-only check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QueryError {
+    TimedOut,
+    Transport,
+    MalformedResponse,
+}
+
+/// Typed failure when initializing the durable handoff-return store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReturnStoreUnavailable;
 
 /// Why a sibling was refused, phrased for the thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,7 +224,7 @@ pub(crate) enum Claim {
 pub(crate) struct DenyOnly {
     manager: Option<PublicKey>,
     without_list: bool,
-    notified: Mutex<HashSet<(String, String)>>,
+    notified: Mutex<RecentNotices>,
     /// The durable store of claimed handoffs, each kept until its handoff
     /// expires. `None` when it could not be opened: every return is then
     /// refused as unchecked.
@@ -235,11 +279,12 @@ impl Returns {
 
     /// Create the store if it is missing, complete from now, and adopt a
     /// restore.
-    fn start(&self, restored: Option<&str>) -> Result<(), ()> {
+    fn start(&self, restored: Option<&str>) -> Result<(), ReturnStoreUnavailable> {
         let clock = self.clock.clone();
         crate::sharing::open_returns(&self.path, restored, move || clock(), self.sync).map_err(
             |_| {
                 tracing::warn!("handoff return store unavailable; refusing every handoff return");
+                ReturnStoreUnavailable
             },
         )
     }
@@ -263,7 +308,7 @@ impl DenyOnly {
         Self {
             manager,
             without_list,
-            notified: Mutex::new(HashSet::new()),
+            notified: Mutex::new(RecentNotices::new(NOTICE_BOUND)),
             returns,
         }
     }
@@ -294,7 +339,7 @@ impl DenyOnly {
     ) -> Check
     where
         F: FnMut(Value) -> Fut,
-        Fut: std::future::Future<Output = Result<Vec<Event>, ()>>,
+        Fut: std::future::Future<Output = Result<Vec<Event>, QueryError>>,
     {
         let sibling = *sibling;
         let refusal = match self.verdict(owner, &sibling, event, &mut query).await {
@@ -316,7 +361,10 @@ impl DenyOnly {
                 }),
             }),
             Ok(None) => Check::Refuse(refusal),
-            Err(()) => Check::Refuse(Refusal::Unchecked),
+            Err(err) => {
+                tracing::warn!(sibling = %sibling, ?err, "return parent read failed; refusing it as unchecked");
+                Check::Refuse(Refusal::Unchecked)
+            }
         }
     }
 
@@ -330,7 +378,7 @@ impl DenyOnly {
     ) -> Option<Refusal>
     where
         F: FnMut(Value) -> Fut,
-        Fut: std::future::Future<Output = Result<Vec<Event>, ()>>,
+        Fut: std::future::Future<Output = Result<Vec<Event>, QueryError>>,
     {
         let sibling = *sibling;
         if !self.without_list {
@@ -466,12 +514,10 @@ impl DenyOnly {
     /// Whether to post `refusal` for this sender and thread: once for each
     /// kind of refusal.
     pub(crate) fn first_notice(&self, sender: &PublicKey, thread: &str, refusal: &Refusal) -> bool {
-        let Ok(mut notified) = self.notified.lock() else {
-            return false;
-        };
-        if notified.len() >= NOTICE_BOUND {
-            notified.clear();
-        }
+        let mut notified = self
+            .notified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         notified.insert((sender.to_hex(), format!("{thread}/{}", refusal.kind())))
     }
 }
@@ -489,10 +535,10 @@ async fn returns_own_handoff<F, Fut>(
     event: &Event,
     now: u64,
     query: &mut F,
-) -> Result<Option<Event>, ()>
+) -> Result<Option<Event>, QueryError>
 where
     F: FnMut(Value) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<Event>, ()>>,
+    Fut: std::future::Future<Output = Result<Vec<Event>, QueryError>>,
 {
     if !matches!(task::completion(event), Ok(Some(_))) {
         return Ok(None);
@@ -501,10 +547,7 @@ where
         return Ok(None);
     };
     let filter = serde_json::json!({"ids": [claimed.parent.to_hex()], "limit": 1});
-    let Ok(parents) = query(filter).await else {
-        tracing::warn!(sender = %sender, "return parent read failed; refusing it as unchecked");
-        return Err(());
-    };
+    let parents = query(filter).await?;
     let hex = sender.to_hex();
     let Some(handoff) = parents.into_iter().find(|parent| {
         parent.id == claimed.parent
@@ -616,17 +659,21 @@ fn channel_of(event: &Event) -> Option<Uuid> {
 
 /// Strong read, so a lagging replica cannot hide an agent the manager just
 /// listed or a grant the owner just enabled.
-async fn query(rest: &RestClient, mut filter: Value) -> Result<Vec<Event>, ()> {
+async fn query(rest: &RestClient, mut filter: Value) -> Result<Vec<Event>, QueryError> {
     filter["consistency"] = "strong".into();
     let response = tokio::time::timeout(QUERY_TIMEOUT, rest.query_raw(&[filter]))
         .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
+        .map_err(|_| QueryError::TimedOut)?
+        .map_err(|err| match err {
+            RelayError::Json(_) => QueryError::MalformedResponse,
+            RelayError::Timeout => QueryError::TimedOut,
+            _ => QueryError::Transport,
+        })?;
     response
         .as_array()
-        .ok_or(())?
+        .ok_or(QueryError::MalformedResponse)?
         .iter()
-        .map(|v| serde_json::from_value(v.clone()).map_err(|_| ()))
+        .map(|v| serde_json::from_value(v.clone()).map_err(|_| QueryError::MalformedResponse))
         .collect()
 }
 
