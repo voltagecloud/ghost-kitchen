@@ -369,6 +369,65 @@ async fn create_rejects_hashed_slugs_before_membership_or_publication() {
 }
 
 #[tokio::test]
+async fn workers_intersect_attested_ownership_with_current_posting_membership() {
+    let (client, state, server) = fixture().await;
+    execute(create(vec![]), &client).await.unwrap();
+    let owner = client.keys().public_key();
+    let lookup = |directory: &str| {
+        execute(
+            WorkspaceCmd::Workers {
+                owner,
+                directory: directory.to_owned(),
+            },
+            &client,
+        )
+    };
+    let worker = Keys::generate();
+    let other = Keys::generate();
+    {
+        let mut relay = state.lock().unwrap();
+        relay.writes.clear();
+        for (agent, attester, role) in [
+            (&worker, client.keys(), Some("member")),
+            (&other, client.keys(), None),
+            (&Keys::generate(), client.keys(), Some("guest")),
+            (&Keys::generate(), &other, Some("member")),
+        ] {
+            let key = agent.public_key();
+            let auth = buzz_sdk::nip_oa::compute_auth_tag(attester, &key, "").unwrap();
+            relay.heads.push(
+                EventBuilder::new(nostr::Kind::Custom(30177), "{}")
+                    .tag(Tag::parse(["d", &key.to_hex()]).unwrap())
+                    .sign_with_keys(client.keys())
+                    .unwrap(),
+            );
+            relay.heads.push(
+                EventBuilder::new(nostr::Kind::Metadata, r#"{"name":"Casey"}"#)
+                    .tag(buzz_sdk::nip_oa::parse_auth_tag(&auth).unwrap())
+                    .sign_with_keys(agent)
+                    .unwrap(),
+            );
+            if let Some(role) = role {
+                relay.rosters[0]["tags"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(["p", key.to_hex(), "", role]));
+            }
+        }
+    }
+    assert!(lookup("other").await.is_err());
+    let result = lookup("scratch").await.unwrap();
+    assert_eq!(
+        result["agents"],
+        json!([{"pubkey": worker.public_key(), "name": "Casey"}])
+    );
+    state.lock().unwrap().rosters.clear();
+    assert!(lookup("scratch").await.is_err());
+    assert!(state.lock().unwrap().writes.is_empty());
+    server.abort();
+}
+
+#[tokio::test]
 async fn create_is_rootless_idempotent_and_adds_live_gateway_once() {
     let (client, state, server) = fixture().await;
     let gateway = Keys::generate().public_key();

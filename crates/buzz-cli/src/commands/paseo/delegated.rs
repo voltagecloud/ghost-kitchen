@@ -172,6 +172,18 @@ async fn read_joined(
     channel: Uuid,
     selected: &[PublicKey],
 ) -> Option<(Vec<PublicKey>, Vec<PublicKey>)> {
+    let members = read_members(client, channel).await?;
+    Some(
+        selected
+            .iter()
+            .partition(|agent| members.iter().any(|(key, _)| key == *agent)),
+    )
+}
+
+pub(super) async fn read_members(
+    client: &BuzzClient,
+    channel: Uuid,
+) -> Option<super::channel_members::Members> {
     let relay = super::workspace_membership::relay_key(client).await.ok()?;
     let raw = client
         .query(
@@ -191,10 +203,5 @@ async fn read_joined(
     {
         return None;
     }
-    let members = super::channel_members::roster_members(roster)?;
-    Some(
-        selected
-            .iter()
-            .partition(|agent| members.iter().any(|(key, _)| key == *agent)),
-    )
+    super::channel_members::roster_members(roster)
 }

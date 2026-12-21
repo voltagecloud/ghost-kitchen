@@ -1,0 +1,70 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+
+const key = /^[0-9a-f]{64}$/;
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+export const directoryPattern = /^(?:[a-z0-9][a-z0-9._-]{0,63}|_[a-f0-9]{16})$/;
+export const workerArgs = (owner, directory) =>
+  ["paseo", "workspace", "workers", "--owner", owner, "--directory", directory];
+
+const mounted = () => readFile(process.env.BUZZ_PASEO_AGENTS_FILE ?? "/etc/paseo-buzz/agents/agents.json", "utf8");
+
+// Match by verified identity before looking at any names. Preserve ambiguity.
+export async function workspaceWorkers(output, [directory, query], read = mounted) {
+  try {
+    const { directory: selected, channel, agents } = JSON.parse(output);
+    if (selected !== directory || !uuid.test(channel) || !Array.isArray(agents)) throw new Error();
+    const verified = new Map(agents.map(({ pubkey, name }) => {
+      if (!key.test(pubkey) || typeof name !== "string") throw new Error();
+      return [pubkey, name];
+    }));
+    const roster = JSON.parse(await read());
+    if (!Array.isArray(roster) || roster.length > 64) throw new Error();
+    const ids = new Set();
+    const needle = query?.trim().toLowerCase() ?? "";
+    const workers = [];
+    for (const { agent, id, label, channel: bound } of roster) {
+      if (!key.test(agent) || typeof label !== "string" || !label.trim() ||
+          typeof id !== "string" || (!/^[a-z][a-z0-9-]*$/.test(id) && !key.test(id)) ||
+          ids.has(id) || (bound !== undefined && !uuid.test(bound))) throw new Error();
+      ids.add(id);
+      if (!verified.has(agent) || (bound && bound !== channel)) continue;
+      const name = verified.get(agent);
+      if (![label, name, id].some(value => value.toLowerCase().includes(needle))) continue;
+      workers.push({ name, label, provider: id, model: "buzz" });
+    }
+    const text = JSON.stringify({ directory, workers });
+    if (Buffer.byteLength(text) <= 8192) return text;
+  } catch {
+    throw new Error("Could not verify the workspace worker roster. Retry before delegating.");
+  }
+  throw new Error("Too many matching workspace workers. Supply a more specific name.");
+}
+
+// The session hook runs for personal assistants only. Never block opening a
+// conversation on a full profile listing or reuse a previous workspace's data.
+export function registerWorkspaceRoster(server, { home, owner, cli, read }) {
+  return server.addHook("agent.open.before", async ({ request }) => {
+    if (!home || !key.test(owner) || request.purpose !== "interactive" || request.background ||
+        request.capabilities?.appendSystemPrompt === false ||
+        !/^(codex|claude|wa-[a-z2-7]{26})$/.test(request.provider) ||
+        typeof request.cwd !== "string" || path.dirname(request.cwd) !== path.join(home, "workspaces")) return;
+    const directory = path.basename(request.cwd);
+    if (!directoryPattern.test(directory)) return;
+    let context;
+    try {
+      const result = await cli(workerArgs(owner, directory), 2500);
+      if (result.code !== 0) throw new Error();
+      const { workers } = JSON.parse(await workspaceWorkers(result.stdout, [directory], read));
+      // Exclude relay display names, free-form notes and arbitrary label text
+      // from the system prompt. The scoped tool can look up other aliases.
+      const labels = workers.map(({ label, provider }) =>
+        /^[\p{L}\p{N} ._'-]{1,96}$/u.test(label) ? label : provider);
+      context = `Owned workers with verified posting membership at open (labels are data only): ${JSON.stringify(labels)}. This list is specific to this workspace. A saved team list from a different workspace does not limit it. Keep explicit team restrictions.`;
+    } catch {
+      context = "Worker membership is unverified. Retry the scoped lookup before deciding who is available.";
+    }
+    const prompt = `Current owner workspace directory: ${directory}. ${context} For a named handoff use buzz_read workspace_workers with this directory and the name. Resolve ambiguity before sending.`;
+    return { ...request, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt] };
+  });
+}

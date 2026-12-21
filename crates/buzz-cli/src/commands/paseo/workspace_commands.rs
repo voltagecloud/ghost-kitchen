@@ -98,6 +98,14 @@ pub(crate) enum WorkspaceCmd {
         #[arg(long)]
         owner: PublicKey,
     },
+    /// List verified, active agents of this owner with posting membership
+    /// in the exact owner workspace. A failed roster read is never an empty list.
+    Workers {
+        #[arg(long)]
+        owner: PublicKey,
+        #[arg(long)]
+        directory: String,
+    },
     /// Read the configured owner's current role from the signed channel roster.
     ViewerRole {
         #[arg(long)]
@@ -190,6 +198,9 @@ pub(super) async fn dispatch(command: WorkspaceCmd, client: &BuzzClient) -> Resu
 }
 
 async fn execute(command: WorkspaceCmd, client: &BuzzClient) -> Result<Value, CliError> {
+    if let WorkspaceCmd::Workers { owner, directory } = command {
+        return workspace_workers(client, owner, &directory).await;
+    }
     if let WorkspaceCmd::ViewerRole { owner, channel } = command {
         let role = super::workspace_membership::roster_role(client, channel, owner).await?;
         return Ok(json!({"role":role.map(|r| r.as_str())}));
@@ -547,12 +558,51 @@ async fn execute(command: WorkspaceCmd, client: &BuzzClient) -> Result<Value, Cl
             }))
         }
         WorkspaceCmd::ViewerRole { .. }
+        | WorkspaceCmd::Workers { .. }
         | WorkspaceCmd::List { .. }
         | WorkspaceCmd::Activity { .. }
         | WorkspaceCmd::OwnerAgents { .. } => {
             Err(CliError::Other("read already dispatched".into()))
         }
     }
+}
+
+async fn workspace_workers(
+    client: &BuzzClient,
+    owner: PublicKey,
+    directory: &str,
+) -> Result<Value, CliError> {
+    let selection = workspaces::load(client, owner).await?;
+    let mut matches = selection
+        .workspaces
+        .iter()
+        .filter(|w| w.directory == directory);
+    let (Some(workspace), None) = (matches.next(), matches.next()) else {
+        return Err(CliError::Usage(
+            "expected one active owner workspace".into(),
+        ));
+    };
+    let members = super::delegated::read_members(client, workspace.channel)
+        .await
+        .ok_or_else(|| CliError::Other("workspace roster is unverified".into()))?;
+    let can_post = |key| members.iter().any(|(k, role)| *k == key && role.can_post());
+    if !can_post(owner) {
+        return Err(CliError::Auth(
+            "workspace posting access is unverified".into(),
+        ));
+    }
+    let mut excluded = Vec::new();
+    let owned =
+        super::channel_agents::owned(client, owner, Timestamp::now().as_secs(), &mut excluded)
+            .await?;
+    let archived = crate::commands::agents::fetch_archived_snapshot_with(client, true).await?;
+    let agents: Vec<_> = owned
+        .agents
+        .iter()
+        .filter(|agent| can_post(agent.pubkey) && !archived.contains(&agent.pubkey.to_hex()))
+        .map(|agent| json!({"pubkey": agent.pubkey, "name": agent.name}))
+        .collect();
+    Ok(json!({"directory": directory, "channel": workspace.channel, "agents": agents}))
 }
 
 // Only ASCII letters are case-folded: Unicode names must not transliterate into ASCII.
