@@ -4,27 +4,13 @@
 //! its owner's grant: create a private channel and its workspace, or change
 //! one person's channel membership.
 
+use buzz_core::paseo::WorkspaceApprovalPayload;
 use buzz_db::channel::{
     ChannelType, ChannelVisibility, HostedSigner, HostedWorkspaceApproval, NewChannel,
 };
 use nostr::{Event, PublicKey, Timestamp};
-use serde::Deserialize;
 
 use super::*;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Approval {
-    project: Event,
-    gateway: PublicKey,
-    teammate: Option<PublicKey>,
-    channel_create: Option<Event>,
-    /// The owner's agents to enroll, as the owner approved them. Absent
-    /// enrolls every eligible agent, as older owner clients expect; `null`
-    /// is malformed.
-    #[serde(default, deserialize_with = "delegated::present_list")]
-    agents: Option<Vec<PublicKey>>,
-}
 
 fn invalid(reason: &str) -> IngestError {
     IngestError::Rejected(format!("invalid: {reason}"))
@@ -75,7 +61,7 @@ pub(super) async fn approve(
     let owner = command.pubkey;
     let content = command.content.clone();
     let approval = tokio::task::spawn_blocking(move || {
-        let approval: Approval = serde_json::from_str(&content)
+        let approval: WorkspaceApprovalPayload = serde_json::from_str(&content)
             .map_err(|_| invalid("malformed hosted workspace approval"))?;
         delegated::bounded_selection(approval.agents.as_deref())?;
         validate_owner_event(&approval.project, owner, KIND_PROJECT)?;
@@ -86,7 +72,7 @@ pub(super) async fn approve(
     })
     .await
     .map_err(|_| IngestError::Internal("error: hosted approval verification failed".into()))??;
-    let Approval {
+    let WorkspaceApprovalPayload {
         project,
         gateway,
         teammate,
@@ -326,7 +312,7 @@ mod tests {
             serde_json::to_string(&project).unwrap(),
             nostr::Keys::generate().public_key().to_hex(),
         );
-        serde_json::from_str::<Approval>(&content).map(|approval| approval.agents)
+        serde_json::from_str::<WorkspaceApprovalPayload>(&content).map(|approval| approval.agents)
     }
 
     #[test]

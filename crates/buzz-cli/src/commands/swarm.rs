@@ -540,21 +540,18 @@ async fn resolve_manager_pubkey(
         .send()
         .await
         .map_err(|e| CliError::Other(format!("NIP-11 manager discovery failed: {e}")))?;
-    let info: Value = resp
+    let info: buzz_core::nip11::RelayInfo = resp
         .json()
         .await
         .map_err(|e| CliError::Other(format!("invalid NIP-11 JSON: {e}")))?;
-    let hex = info
-        .get("sandbox_manager")
-        .and_then(Value::as_str)
+    info.sandbox_manager_pubkey()
+        .map_err(|_| CliError::Other("relay NIP-11 sandbox_manager is not a valid pubkey".into()))?
         .ok_or_else(|| {
             CliError::Usage(
                 "set --manager / BUZZ_SANDBOX_MANAGER_PUBKEY (relay NIP-11 has no sandbox_manager)"
                     .into(),
             )
-        })?;
-    PublicKey::from_hex(hex)
-        .map_err(|_| CliError::Other("relay NIP-11 sandbox_manager is not a valid pubkey".into()))
+        })
 }
 
 pub(crate) fn slugify_persona(name: &str) -> String {

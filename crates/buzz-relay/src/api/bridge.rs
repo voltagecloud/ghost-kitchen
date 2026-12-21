@@ -1305,7 +1305,7 @@ enum SubmitOutcome {
         accepted: bool,
         kind: u32,
         event_id: String,
-        response: Json<Value>,
+        response: Json<buzz_core::RelayWriteAck>,
     },
     /// JSON parse failure before ingest — log category/line/column, not msg.
     ParseFail {
@@ -1370,7 +1370,7 @@ impl SubmitOutcome {
     }
 
     #[allow(clippy::result_large_err)] // Response is the natural error type for axum handlers
-    fn into_response(self) -> Result<Json<Value>, Response> {
+    fn into_response(self) -> Result<Json<buzz_core::RelayWriteAck>, Response> {
         match self {
             SubmitOutcome::Ok { response, .. } => Ok(response),
             SubmitOutcome::ParseFail { response, .. } => Err(response.into_response()),
@@ -1529,11 +1529,11 @@ async fn submit_event_authed(
 
     match result {
         Ok(result) => {
-            let response = Json(serde_json::json!({
-                "event_id": &result.event_id,
-                "accepted": result.accepted,
-                "message": result.message,
-            }));
+            let response = Json(buzz_core::RelayWriteAck::new(
+                result.event_id.clone(),
+                result.accepted,
+                result.message,
+            ));
             SubmitOutcome::Ok {
                 accepted: result.accepted,
                 kind: kind_u32,

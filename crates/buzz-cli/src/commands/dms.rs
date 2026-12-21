@@ -1,6 +1,8 @@
 use uuid::Uuid;
 
-use crate::client::{extract_d_tag, normalize_write_response, BuzzClient};
+use crate::client::{
+    extract_d_tag, extract_relay_response_field, normalize_write_response, BuzzClient,
+};
 use crate::error::CliError;
 use crate::validate::{parse_uuid, sdk_err, validate_hex64};
 
@@ -72,14 +74,7 @@ pub async fn cmd_open_dm(client: &BuzzClient, pubkeys: &[String]) -> Result<(), 
     let resp = client.submit_event(event).await?;
     // Try to extract relay-assigned channel_id from response message.
     // Relay returns: {"event_id":"...","accepted":true,"message":"response:{\"channel_id\":\"...\",\"created\":true}"}
-    let relay_dm_id = serde_json::from_str::<serde_json::Value>(&resp)
-        .ok()
-        .and_then(|v| v.get("message")?.as_str().map(|s| s.to_string()))
-        .and_then(|msg| {
-            let json_part = msg.strip_prefix("response:")?;
-            serde_json::from_str::<serde_json::Value>(json_part).ok()
-        })
-        .and_then(|v| v.get("channel_id")?.as_str().map(|s| s.to_string()));
+    let relay_dm_id = extract_relay_response_field(&resp, "channel_id");
     let final_dm_id = relay_dm_id.unwrap_or(dm_id);
 
     let mut normalized: serde_json::Value =

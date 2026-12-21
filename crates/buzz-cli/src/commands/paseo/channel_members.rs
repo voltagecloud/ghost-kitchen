@@ -339,18 +339,10 @@ pub(crate) const GATEWAY_OWNER_ROLE: &str = "buzz-gateway-owner-role";
 /// Whether the relay advertises [`GATEWAY_OWNER_ROLE`]. Fails closed: an
 /// unreadable or malformed document is `false`.
 pub(super) async fn guest_assignment(client: &BuzzClient) -> bool {
-    let Ok(text) = client.get_public("/").await else {
-        return false;
-    };
-    serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|info| {
-            info["supported_extensions"].as_array().map(|list| {
-                list.iter()
-                    .any(|ext| ext.as_str() == Some(GATEWAY_OWNER_ROLE))
-            })
-        })
-        .unwrap_or(false)
+    client
+        .fetch_relay_info()
+        .await
+        .is_ok_and(|info| info.supports_extension(GATEWAY_OWNER_ROLE))
 }
 
 /// Every member and role of a relay-signed kind:39002, or `None` when a key
