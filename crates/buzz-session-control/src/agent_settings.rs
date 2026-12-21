@@ -1,4 +1,5 @@
 //! The narrow owner-editable projection of a registered agent launch.
+use nostr::PublicKey;
 use serde::{Deserialize, Serialize};
 
 /// Largest accepted instructions, in UTF-8 bytes.
@@ -7,9 +8,13 @@ pub const MAX_INSTRUCTIONS_BYTES: usize = 16_384;
 /// included. A control character escapes to six bytes, so this bound, not
 /// the byte count, keeps each request and reply inside one envelope.
 pub const MAX_INSTRUCTIONS_WIRE_BYTES: usize = 32_768;
+/// Most registrations returned by one `list` reply.
+pub const MAX_AGENTS: usize = 64;
+/// Longest Kubernetes resource version accepted as a revision.
+pub const MAX_REVISION_BYTES: usize = 256;
 
 /// Settings accepted by the owner editor. No environment or identity fields.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     /// Supported stock harness.
@@ -34,8 +39,13 @@ impl Settings {
     }
 }
 
+/// Whether `revision` is a non-empty bounded Kubernetes resource version.
+pub fn is_revision(revision: &str) -> bool {
+    !revision.is_empty() && revision.len() <= MAX_REVISION_BYTES
+}
+
 /// Runtime, model and effort values the editor can show and save.
-fn fields_valid(runtime: &str, model: Option<&str>, effort: Option<&str>) -> bool {
+pub fn fields_valid(runtime: &str, model: Option<&str>, effort: Option<&str>) -> bool {
     matches!(runtime, "codex" | "claude" | "gemini" | "buzz-agent")
         && model.is_none_or(|s| {
             !s.is_empty() && s.trim() == s && s.len() <= 256 && !s.chars().any(char::is_control)
@@ -48,7 +58,7 @@ pub const STORED_INSTRUCTIONS_UNAVAILABLE: &str = "stored_instructions_unavailab
 
 /// Settings as stored, as a read returns them. `instructions` is None only
 /// with a [`Recovery`]: the stored text is kept but cannot be carried.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stored {
     /// Supported stock harness.
@@ -67,7 +77,7 @@ pub struct Stored {
 /// Why a read omits the stored instructions. They stay unchanged until the
 /// owner replaces or clears them with an apply; a read never truncates them
 /// or reports them as empty.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recovery {
     /// Always [`STORED_INSTRUCTIONS_UNAVAILABLE`].
@@ -131,6 +141,161 @@ pub fn instructions_fit(instructions: &str) -> bool {
         && !instructions.contains('\0')
         && serde_json::to_string(instructions)
             .is_ok_and(|text| text.len() <= MAX_INSTRUCTIONS_WIRE_BYTES)
+}
+
+/// Payload for [`AgentConfigRequest::List`]: list this owner's registrations
+/// on `relay`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListRequest {
+    /// Relay WebSocket endpoint.
+    pub relay: String,
+}
+
+impl ListRequest {
+    /// Whether the request carries a non-empty relay endpoint.
+    pub fn valid(&self) -> bool {
+        !self.relay.is_empty()
+    }
+}
+
+/// Payload for [`AgentConfigRequest::Read`]: read one registered agent's
+/// narrow owner-editable settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadRequest {
+    /// Registered agent public key.
+    pub agent: PublicKey,
+    /// Relay WebSocket endpoint.
+    pub relay: String,
+}
+
+impl ReadRequest {
+    /// Whether the request carries a non-empty relay endpoint.
+    pub fn valid(&self) -> bool {
+        !self.relay.is_empty()
+    }
+}
+
+/// Payload for [`AgentConfigRequest::Apply`]: conditionally edit one
+/// registered agent's settings if its registration is still at `revision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyRequest {
+    /// Registered agent public key.
+    pub agent: PublicKey,
+    /// Relay WebSocket endpoint.
+    pub relay: String,
+    /// Expected Kubernetes resource version.
+    pub revision: String,
+    /// Complete replacement settings.
+    pub settings: Settings,
+}
+
+impl ApplyRequest {
+    /// Whether the revision and settings satisfy all wire constraints.
+    pub fn valid(&self) -> bool {
+        !self.relay.is_empty() && is_revision(&self.revision) && self.settings.valid()
+    }
+}
+
+/// Direct-owner [`crate::Op::AgentConfig`] request payload.
+///
+/// Each variant wraps a concrete struct with strict `deny_unknown_fields`
+/// deserialization while preserving the exact wire JSON `{"action": "...", ...}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
+pub enum AgentConfigRequest {
+    /// List this owner's registrations on `relay`.
+    List(ListRequest),
+    /// Read one registration's settings.
+    Read(ReadRequest),
+    /// Conditionally apply settings to one registration.
+    Apply(ApplyRequest),
+}
+
+impl AgentConfigRequest {
+    /// Validate the wrapped request payload.
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::List(req) => req.valid(),
+            Self::Read(req) => req.valid(),
+            Self::Apply(req) => req.valid(),
+        }
+    }
+
+    /// The relay targeted by this request.
+    pub fn relay(&self) -> &str {
+        match self {
+            Self::List(req) => &req.relay,
+            Self::Read(req) => &req.relay,
+            Self::Apply(req) => &req.relay,
+        }
+    }
+}
+
+/// One registered agent entry returned by [`AgentConfigRequest::List`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedAgent {
+    /// Registered agent public key.
+    pub agent: PublicKey,
+    /// Display name reported by the manager.
+    pub name: String,
+}
+
+/// Manager success response for [`AgentConfigRequest::List`].
+///
+/// Ignores forward-compatible extra fields so clients project only the known
+/// wire surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentListResponse {
+    /// Registered agents on the requested relay, bounded by [`MAX_AGENTS`].
+    pub agents: Vec<ListedAgent>,
+    /// Whether more registrations exist beyond `agents`.
+    pub truncated: bool,
+}
+
+impl AgentListResponse {
+    /// Whether the agent list fits [`MAX_AGENTS`].
+    pub fn valid(&self) -> bool {
+        self.agents.len() <= MAX_AGENTS
+    }
+}
+
+/// Manager success response for [`AgentConfigRequest::Read`] and
+/// [`AgentConfigRequest::Apply`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSummaryResponse {
+    /// Registered agent public key.
+    pub agent: PublicKey,
+    /// Current Kubernetes resource version.
+    pub revision: String,
+    /// Stored settings as returned by the manager.
+    pub settings: Stored,
+    /// Present iff stored instructions could not travel.
+    #[serde(default)]
+    pub recovery: Option<Recovery>,
+}
+
+impl AgentSummaryResponse {
+    /// Validate that this summary belongs to `expected_agent` and carries a
+    /// valid revision and settings/recovery pair.
+    pub fn valid_for(&self, expected_agent: PublicKey) -> bool {
+        self.agent == expected_agent
+            && is_revision(&self.revision)
+            && self.settings.valid(self.recovery.as_ref())
+    }
+}
+
+/// Typed success response for [`crate::Op::AgentConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AgentConfigResponse {
+    /// Result of [`AgentConfigRequest::List`].
+    List(AgentListResponse),
+    /// Result of [`AgentConfigRequest::Read`] or [`AgentConfigRequest::Apply`].
+    Summary(AgentSummaryResponse),
 }
 
 #[cfg(test)]

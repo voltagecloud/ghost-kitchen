@@ -943,9 +943,9 @@ impl Work {
                 requester,
                 developer,
                 request,
-            } => {
-                crate::swarm::handler::handle(manager, owner, requester, &developer, request).await
-            }
+            } => crate::swarm::handler::serialize_outcome(
+                crate::swarm::handler::handle(manager, owner, requester, &developer, request).await,
+            ),
             Work::Accounts {
                 owner,
                 developer,

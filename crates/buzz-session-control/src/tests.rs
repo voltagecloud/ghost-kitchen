@@ -556,3 +556,335 @@ fn debug_and_errors_never_show_payload_content() {
     assert!(!error.to_string().contains("secret-request-id"));
     assert_eq!(error.label(), "unsupported_op");
 }
+
+#[test]
+fn typed_request_preserves_exact_wire_envelope_and_rejects_unknown_fields() {
+    let target_agent = agent().public_key();
+    let relay = "wss://relay.example.invalid".to_owned();
+
+    // AgentConfig: list / read / apply round-trip through NIP-44 and exact wire JSON.
+    let list_req = TypedRequest::new(
+        "ac-list",
+        TypedPayload::AgentConfig(AgentConfigRequest::List(agent_settings::ListRequest {
+            relay: relay.clone(),
+        })),
+    );
+    let list_wire = serde_json::to_value(&list_req).unwrap();
+    assert_eq!(
+        list_wire,
+        json!({
+            "v": 1,
+            "op": "agentconfig",
+            "request_id": "ac-list",
+            "payload": {"action": "list", "relay": relay},
+        })
+    );
+    let event =
+        build_typed_request(&owner(), &manager().public_key(), None, &list_req, now()).unwrap();
+    let opened = open_request(&event, &manager()).unwrap();
+    assert_eq!(opened.decode_typed().unwrap(), list_req);
+
+    // Profile: strictly `{}` on the wire; unknown fields rejected.
+    let profile_req = TypedRequest::new("prof-1", TypedPayload::Profile(ProfileRequest {}));
+    assert_eq!(
+        serde_json::to_value(&profile_req).unwrap(),
+        json!({"v": 1, "op": "profile", "request_id": "prof-1", "payload": {}})
+    );
+    let bad_profile = Request::new(Op::Profile, "prof-bad", json!({"extra": true}));
+    assert_eq!(
+        bad_profile.decode_typed().unwrap_err(),
+        WireError::MalformedEnvelope
+    );
+
+    // AgentConfig: unknown fields or missing required `model`/`effort` rejected.
+    for bad_payload in [
+        json!({"action": "list", "relay": relay, "namespace": "other"}),
+        json!({"action": "read", "agent": target_agent, "relay": relay, "extra": 1}),
+        json!({"action": "apply", "agent": target_agent, "relay": relay, "revision": "1",
+               "settings": {"runtime": "codex", "effort": null, "instructions": ""}}),
+        json!({"action": "delete", "relay": relay}),
+    ] {
+        let req = Request::new(Op::AgentConfig, "ac-bad", bad_payload.clone());
+        assert_eq!(
+            req.decode_typed().unwrap_err(),
+            WireError::MalformedEnvelope,
+            "{bad_payload}"
+        );
+    }
+
+    // Enroll: distinguishes omitted, null (disconnect), and set `codex_login`, rejects extra keys,
+    // and redacts secrets in Debug.
+    let mut profile_map = serde_json::Map::new();
+    profile_map.insert("developer".into(), json!("ada"));
+    profile_map.insert("token".into(), json!(API_KEY));
+    let disconnect = TypedRequest::new(
+        "enroll-disc",
+        TypedPayload::Enroll(EnrollRequest {
+            profile: profile_map.clone(),
+            codex_login: Some(None),
+            paseo: None,
+        }),
+    );
+    let disc_wire = serde_json::to_value(&disconnect).unwrap();
+    assert_eq!(disc_wire["payload"]["codex_login"], Value::Null);
+    assert!(disc_wire["payload"].get("paseo").is_none());
+    let decoded_disc: TypedRequest = serde_json::from_value(disc_wire).unwrap();
+    assert_eq!(decoded_disc, disconnect);
+
+    let keep = TypedRequest::new(
+        "enroll-keep",
+        TypedPayload::Enroll(EnrollRequest {
+            profile: profile_map,
+            codex_login: None,
+            paseo: Some(json!({"github_read_token": OAUTH_TOKEN})),
+        }),
+    );
+    let keep_wire = serde_json::to_value(&keep).unwrap();
+    assert!(keep_wire["payload"].get("codex_login").is_none());
+    let decoded_keep: TypedRequest = serde_json::from_value(keep_wire).unwrap();
+    assert_eq!(decoded_keep, keep);
+    let dbg = format!("{keep:?}");
+    assert!(!dbg.contains(API_KEY) && !dbg.contains(OAUTH_TOKEN));
+
+    let bad_enroll = Request::new(
+        Op::Enroll,
+        "enroll-bad",
+        json!({"profile": {"developer": "ada"}, "extra": 1}),
+    );
+    assert_eq!(
+        bad_enroll.decode_typed().unwrap_err(),
+        WireError::MalformedEnvelope
+    );
+}
+
+#[test]
+fn work_account_action_wire_tags_validation_and_redaction() {
+    let account = format!("wa_{}", "a".repeat(26));
+    let target_agent = agent().public_key();
+    let cases = [
+        (
+            "list",
+            WorkAccountAction::List(work_accounts::ListAccountsRequest { relay: None }),
+        ),
+        (
+            "connect",
+            WorkAccountAction::Connect(work_accounts::ConnectAccountRequest {
+                revision: String::new(),
+                provider: "claude".into(),
+                alias: Some("Work A".into()),
+            }),
+        ),
+        (
+            "enable_codex",
+            WorkAccountAction::EnableCodex(work_accounts::AccountRevisionRequest {
+                revision: "7".into(),
+                account: account.clone(),
+            }),
+        ),
+        (
+            "set_token",
+            WorkAccountAction::SetToken(work_accounts::SetTokenRequest {
+                revision: "7".into(),
+                account: account.clone(),
+                token: Some("sk-ant-oat01-fixture_Token-1".into()),
+            }),
+        ),
+        (
+            "signin",
+            WorkAccountAction::SignIn(work_accounts::SignInRequest {
+                account: account.clone(),
+                flow: Some(work_accounts::SignInFlow::Browser),
+            }),
+        ),
+        (
+            "signin_status",
+            WorkAccountAction::SignInStatus(work_accounts::SignInAccountRequest {
+                account: account.clone(),
+            }),
+        ),
+        (
+            "signin_code",
+            WorkAccountAction::SignInCode(work_accounts::SignInCodeRequest {
+                account: account.clone(),
+                attempt: "pod-1".into(),
+                code: "fixture-code#state".into(),
+            }),
+        ),
+        (
+            "signin_cancel",
+            WorkAccountAction::SignInCancel(work_accounts::SignInCancelRequest {
+                account: account.clone(),
+                attempt: Some("pod-1".into()),
+            }),
+        ),
+        (
+            "renew",
+            WorkAccountAction::Renew(work_accounts::SignInAccountRequest {
+                account: account.clone(),
+            }),
+        ),
+        (
+            "discard",
+            WorkAccountAction::Discard(work_accounts::AccountRevisionRequest {
+                revision: "7".into(),
+                account: account.clone(),
+            }),
+        ),
+        (
+            "set_model_policy",
+            WorkAccountAction::SetModelPolicy(work_accounts::SetModelPolicyRequest {
+                revision: "4".into(),
+                policy: Some(work_accounts::ModelPolicy::defaults()),
+            }),
+        ),
+        (
+            "set_level",
+            WorkAccountAction::SetLevel(work_accounts::SetLevelRequest {
+                agent: target_agent,
+                relay: "wss://relay.example.invalid".into(),
+                revision: "9".into(),
+                level: Some("deep".into()),
+            }),
+        ),
+        (
+            "set_default",
+            WorkAccountAction::SetDefault(work_accounts::SetDefaultRoutingRequest {
+                revision: String::new(),
+                default: work_accounts::RoutingMode::Auto,
+            }),
+        ),
+        (
+            "set_mode",
+            WorkAccountAction::SetMode(work_accounts::SetWorkerModeRequest {
+                agent: target_agent,
+                relay: "wss://relay.example.invalid".into(),
+                revision: "9".into(),
+                mode: work_accounts::WorkerRoutingSetting::Default,
+            }),
+        ),
+    ];
+
+    for (expected_action, action) in cases {
+        assert!(action.valid(), "{expected_action}");
+        let wire = serde_json::to_value(&action).unwrap();
+        assert_eq!(wire["action"], expected_action);
+        let decoded: WorkAccountAction = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(decoded, action, "{expected_action}");
+        // Unknown fields must be rejected.
+        let mut extra = wire;
+        extra["unexpected_field"] = json!(true);
+        assert!(
+            serde_json::from_value::<WorkAccountAction>(extra).is_err(),
+            "{expected_action}"
+        );
+    }
+
+    // Secrets inside WorkAccountAction Debug must be redacted.
+    let secret_token = WorkAccountAction::SetToken(work_accounts::SetTokenRequest {
+        revision: "7".into(),
+        account: account.clone(),
+        token: Some("sk-ant-oat01-do-not-leak".into()),
+    });
+    assert!(!format!("{secret_token:?}").contains("do-not-leak"));
+    let secret_code = WorkAccountAction::SignInCode(work_accounts::SignInCodeRequest {
+        account,
+        attempt: "pod-1".into(),
+        code: "secret-auth-code#state".into(),
+    });
+    assert!(!format!("{secret_code:?}").contains("secret-auth-code"));
+}
+
+#[test]
+fn manager_error_profile_and_swarm_responses_match_wire_contract() {
+    // Golden refusal fixture decodes cleanly into ManagerError.
+    let golden_refusal = refusal();
+    let decoded = golden_refusal
+        .decode_response::<serde_json::Value>()
+        .unwrap();
+    assert_eq!(
+        decoded,
+        ManagerResponse::Err(ManagerError::new("session_ended", "session ended: stopped"))
+    );
+
+    // ManagerError serializes with exact {ok: false, code, error} shape and rejects ok: true.
+    let err = ManagerError::new("swarm_not_found", "swarm was not found");
+    assert_eq!(
+        err.to_value(),
+        json!({"ok": false, "code": "swarm_not_found", "error": "swarm was not found"})
+    );
+    assert!(serde_json::from_value::<ManagerError>(json!({"ok": true})).is_err());
+
+    let indet = ManagerError::indeterminate();
+    assert_eq!(
+        indet.to_value(),
+        json!({"ok": false, "write_indeterminate": true})
+    );
+    assert_eq!(
+        serde_json::from_value::<ManagerError>(indet.to_value()).unwrap(),
+        indet
+    );
+
+    // ProfileResponse decodes full manager reply and redacts pairing password in Debug.
+    let reply = Reply::done(
+        "prof-1",
+        json!({
+            "ok": true,
+            "developer": "ada",
+            "version_id": "v-1",
+            "paseo_enabled": true,
+            "paseo_gateway_reserved": true,
+            "codex_login_pending": false,
+            "profile": {
+                "developer": "ada",
+                "github": {"login": "ada-l", "token": true},
+                "models": ["claude_oauth_token"]
+            },
+            "paseo": {
+                "password": "secret-pairing-password",
+                "server_id": "srv_1",
+                "offer_url": "https://app.paseo.sh/#offer=secret",
+                "gateway_pubkey": "11".repeat(32)
+            }
+        }),
+    );
+    let ManagerResponse::Ok(profile) = reply.decode_response::<ProfileResponse>().unwrap() else {
+        panic!("expected Ok(ProfileResponse)");
+    };
+    assert_eq!(profile.developer.as_deref(), Some("ada"));
+    assert_eq!(profile.paseo_enabled, Some(true));
+    let dbg = format!("{profile:?}");
+    assert!(!dbg.contains("secret-pairing-password"));
+    assert!(!dbg.contains("offer=secret"));
+
+    // SwarmResponse variants serialize with ok: true and omit None optional fields.
+    let list_reply = swarm::SwarmResponse::list(Vec::new(), None);
+
+    // Reply::done_typed emits ok: true so responses without an `ok` field round-trip through decode_response.
+    let empty_agents = agent_settings::AgentListResponse {
+        agents: Vec::new(),
+        truncated: false,
+    };
+    let typed_reply = Reply::done_typed("list-1", &empty_agents).unwrap();
+    assert_eq!(
+        typed_reply.response.as_ref().and_then(|v| v.get("ok")),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        typed_reply
+            .decode_response::<agent_settings::AgentListResponse>()
+            .unwrap(),
+        ManagerResponse::Ok(empty_agents)
+    );
+    assert_eq!(
+        serde_json::to_value(&list_reply).unwrap(),
+        json!({"ok": true, "swarms": []})
+    );
+    let paged = swarm::SwarmResponse::list(
+        Vec::new(),
+        Some("1700000000:11111111-2222-4333-8444-555555555555".into()),
+    );
+    assert_eq!(
+        serde_json::to_value(&paged).unwrap(),
+        json!({"ok": true, "swarms": [], "next_cursor": "1700000000:11111111-2222-4333-8444-555555555555"})
+    );
+}

@@ -4,13 +4,17 @@
 //! plugin. Gemini sign-ins go only through the encrypted owner operation.
 use super::*;
 use buzz_session_control::work_accounts::{
-    authorize_url_for, is_account_id, is_alias, is_attempt, is_model, is_provider, is_signin_code,
-    is_signin_code_for, is_subscription_token, is_user_code, routes_valid, Account, Entry,
-    ListPolicy, Pool, Route, MAX_ACCOUNTS, PROVIDERS,
+    authorize_url_for, is_account_id, is_alias, is_attempt, is_level_name, is_provider,
+    is_revision, is_subscription_token, is_user_code, routes_valid, Account,
+    AccountRevisionRequest, AssignRoutesRequest, ConnectAccountRequest, CredentialPresence,
+    EnrollGeminiRequest, Entry, ListAccountsRequest, ListPolicy, ModelPolicy, Pool,
+    ReadWorkerRequest, RenameAccountRequest, Route, RoutingPreviewRequest, SetCredentialsRequest,
+    SetDefaultRoutingRequest, SetLevelRequest, SetModelPolicyRequest, SetPoolRequest,
+    SetTokenRequest, SetWorkerModeRequest, SignInAccountRequest, SignInCancelRequest,
+    SignInCodeRequest, SignInRequest, WorkAccountAction, WorkerRoutingSetting, MAX_ACCOUNTS,
+    PROVIDERS,
 };
 
-/// Longest Kubernetes resource version accepted as a revision.
-const MAX_REVISION_BYTES: usize = 256;
 /// Most differing thread pins one `show` carries, matching the manager.
 const MAX_PINS: usize = 20;
 
@@ -31,12 +35,16 @@ pub(super) async fn enroll_gemini(
     account: &str,
     revision: &str,
 ) -> Result<(), CliError> {
-    if !is_account_id(account) || !revision_valid(revision, false) {
+    if !is_account_id(account) || !is_revision(revision, false) {
         return Err(invalid_input());
     }
     let login = super::gemini_login::sign_in(std::path::Path::new("agy"))?;
-    let payload = json!({"action": "enroll_gemini", "account": account,
-        "revision": revision, "login": login.as_str()});
+    let action = WorkAccountAction::EnrollGemini(EnrollGeminiRequest {
+        revision: revision.to_owned(),
+        account: account.to_owned(),
+        login: login.as_str().to_owned(),
+    });
+    let payload = serde_json::to_value(&action).map_err(|_| invalid_input())?;
     let result = manager
         .call(Op::WorkAccounts, payload, PROFILE_BUDGET)
         .await?;
@@ -53,11 +61,23 @@ async fn execute(
     let relay = manager.relay().to_owned();
     let call = |payload: Value| manager.call(Op::WorkAccounts, payload, PROFILE_BUDGET);
     match (action, agent) {
-        ("list", None) => accounts(&call(json!({"action": "list"})).await?),
+        ("list", None) => {
+            let payload = serde_json::to_value(WorkAccountAction::List(ListAccountsRequest {
+                relay: None,
+            }))
+            .map_err(|_| invalid_input())?;
+            accounts(&call(payload).await?)
+        }
         // The roster's read: the accounts with their usage-limit resets, and
         // every worker with the accounts its list names. A manager that
         // predates it refuses the request; nothing falls back.
-        ("roster", None) => roster(&call(json!({"action": "list", "relay": relay})).await?),
+        ("roster", None) => {
+            let payload = serde_json::to_value(WorkAccountAction::List(ListAccountsRequest {
+                relay: Some(relay),
+            }))
+            .map_err(|_| invalid_input())?;
+            roster(&call(payload).await?)
+        }
         ("connect" | "rename" | "revoke" | "discard" | "enable-codex", None) => {
             let payload = account_request(action, &input()?)?;
             accounts(&call(payload).await?)
@@ -82,10 +102,12 @@ async fn execute(
             let payload = token_request(&input()?)?;
             accounts(&call(payload).await?)
         }
-        ("show", Some(agent)) => worker(
-            &call(json!({"action": "read", "agent": agent, "relay": relay})).await?,
-            agent,
-        ),
+        ("show", Some(agent)) => {
+            let payload =
+                serde_json::to_value(WorkAccountAction::Read(ReadWorkerRequest { agent, relay }))
+                    .map_err(|_| invalid_input())?;
+            worker(&call(payload).await?, agent)
+        }
         ("assign", Some(agent)) => {
             let payload = assign_request(&input()?, agent, &relay)?;
             worker(&call(payload).await?, agent)
@@ -96,7 +118,12 @@ async fn execute(
         }
         // Automatic routing. A manager that predates it refuses these
         // actions; nothing falls back.
-        ("routing", None) => routing(&call(json!({"action": "routing", "relay": relay})).await?),
+        ("routing", None) => {
+            let payload =
+                serde_json::to_value(WorkAccountAction::Routing(RoutingPreviewRequest { relay }))
+                    .map_err(|_| invalid_input())?;
+            routing(&call(payload).await?)
+        }
         ("set-default", None) => {
             let payload = default_request(&input()?)?;
             owner_default(&call(payload).await?)
@@ -121,48 +148,37 @@ fn invalid_input() -> CliError {
     CliError::Usage("invalid work account request".into())
 }
 
-fn revision_valid(revision: &str, allow_empty: bool) -> bool {
-    (allow_empty || !revision.is_empty()) && revision.len() <= MAX_REVISION_BYTES
+fn encode_action(action: &WorkAccountAction) -> Result<Value, CliError> {
+    if !action.valid() {
+        return Err(invalid_input());
+    }
+    serde_json::to_value(action).map_err(|_| invalid_input())
 }
 
 /// The manager payload for a store edit. `connect` takes
 /// `{revision, provider, alias?}`, `rename` `{revision, account, alias}`, and
-/// `revoke` or `enable-codex` `{revision, account}`. An empty revision creates the store.
+/// `revoke`, `discard`, or `enable-codex` `{revision, account}`. An empty revision creates the store.
 /// Without an alias the manager names the account after its provider.
 fn account_request(action: &str, input: &str) -> Result<Value, CliError> {
-    let value: Value = serde_json::from_str(input).map_err(|_| invalid_input())?;
-    let object = value.as_object().ok_or_else(invalid_input)?;
-    let keys: &[&str] = match action {
-        "connect" => &["alias", "provider", "revision"],
-        "rename" => &["account", "alias", "revision"],
-        _ => &["account", "revision"],
+    let typed = match action {
+        "connect" => WorkAccountAction::Connect(
+            serde_json::from_str::<ConnectAccountRequest>(input).map_err(|_| invalid_input())?,
+        ),
+        "rename" => WorkAccountAction::Rename(
+            serde_json::from_str::<RenameAccountRequest>(input).map_err(|_| invalid_input())?,
+        ),
+        "revoke" => WorkAccountAction::Revoke(
+            serde_json::from_str::<AccountRevisionRequest>(input).map_err(|_| invalid_input())?,
+        ),
+        "discard" => WorkAccountAction::Discard(
+            serde_json::from_str::<AccountRevisionRequest>(input).map_err(|_| invalid_input())?,
+        ),
+        "enable-codex" => WorkAccountAction::EnableCodex(
+            serde_json::from_str::<AccountRevisionRequest>(input).map_err(|_| invalid_input())?,
+        ),
+        _ => return Err(invalid_input()),
     };
-    let mut present: Vec<&str> = object.keys().map(String::as_str).collect();
-    present.sort_unstable();
-    let text = |key: &str| object.get(key).and_then(Value::as_str);
-    let optional = |key: &&str| action == "connect" && *key == "alias";
-    let keys: Vec<&str> = if object.contains_key("alias") || action != "connect" {
-        keys.to_vec()
-    } else {
-        keys.iter().copied().filter(|key| !optional(key)).collect()
-    };
-    let valid = present == keys
-        && text("revision").is_some_and(|r| revision_valid(r, action == "connect"))
-        && text("provider").is_none_or(is_provider)
-        && text("alias").is_none_or(is_alias)
-        && text("account").is_none_or(is_account_id)
-        && keys.iter().all(|key| text(key).is_some());
-    if !valid {
-        return Err(invalid_input());
-    }
-    let mut payload = value.clone();
-    payload["action"] = if action == "enable-codex" {
-        "enable_codex"
-    } else {
-        action
-    }
-    .into();
-    Ok(payload)
+    encode_action(&typed)
 }
 
 /// The manager's `set_token` payload for the owner's `{revision, account,
@@ -171,166 +187,49 @@ fn account_request(action: &str, input: &str) -> Result<Value, CliError> {
 /// it. The token comes only from stdin and is never printed; the manager
 /// checks that it fits the account's provider.
 fn token_request(input: &str) -> Result<Value, CliError> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct SetToken {
-        revision: String,
-        account: String,
-        #[serde(deserialize_with = "Option::deserialize")]
-        token: Option<String>,
-    }
-    let request: SetToken = serde_json::from_str(input).map_err(|_| invalid_input())?;
-    let token = request.token.map(Zeroizing::new);
+    let request: SetTokenRequest = serde_json::from_str(input).map_err(|_| invalid_input())?;
+    let token = request
+        .token
+        .as_deref()
+        .map(|s| Zeroizing::new(s.to_owned()));
     let token_valid = token.as_deref().is_none_or(|token| {
         is_subscription_token("claude", token) || is_subscription_token("codex", token)
     });
-    if !revision_valid(&request.revision, false) || !is_account_id(&request.account) || !token_valid
-    {
+    if !token_valid {
         return Err(invalid_input());
     }
-    Ok(json!({"action": "set_token", "revision": request.revision,
-        "account": request.account, "token": token.as_deref().map(String::as_str)}))
+    encode_action(&WorkAccountAction::SetToken(request))
 }
 
 /// The manager's pool payload for the owner's `{revision, tiers}` input.
 /// Empty tiers clear the pool.
 fn pool_request(input: &str) -> Result<Value, CliError> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct SetPool {
-        revision: String,
-        tiers: Vec<Vec<String>>,
-    }
-    let request: SetPool = serde_json::from_str(input).map_err(|_| invalid_input())?;
-    let pool = Pool {
-        tiers: request.tiers,
-    };
-    if !revision_valid(&request.revision, false) || !pool.valid() {
-        return Err(invalid_input());
-    }
-    Ok(json!({"action": "pool", "revision": request.revision, "tiers": pool.tiers}))
-}
-
-fn is_level_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 32
-        && name
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-}
-
-fn is_effort(effort: &str) -> bool {
-    !effort.is_empty()
-        && effort.trim() == effort
-        && effort.len() <= 64
-        && effort
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CliProviderTarget {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
-}
-
-impl CliProviderTarget {
-    fn valid(&self) -> bool {
-        self.model.as_deref().is_none_or(is_model) && self.effort.as_deref().is_none_or(is_effort)
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CliLevelSpec {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    claude: Option<CliProviderTarget>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    codex: Option<CliProviderTarget>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    gemini: Option<CliProviderTarget>,
-}
-
-impl CliLevelSpec {
-    fn valid(&self) -> bool {
-        self.claude.as_ref().is_none_or(CliProviderTarget::valid)
-            && self.codex.as_ref().is_none_or(CliProviderTarget::valid)
-            && self.gemini.as_ref().is_none_or(CliProviderTarget::valid)
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CliModelPolicy {
-    version: u32,
-    default_level: String,
-    levels: std::collections::BTreeMap<String, CliLevelSpec>,
-}
-
-impl CliModelPolicy {
-    fn valid(&self) -> bool {
-        self.version == 1
-            && is_level_name(&self.default_level)
-            && !self.levels.is_empty()
-            && self.levels.len() <= 8
-            && self.levels.contains_key(&self.default_level)
-            && self
-                .levels
-                .iter()
-                .all(|(name, spec)| is_level_name(name) && spec.valid())
-    }
+    let request: SetPoolRequest = serde_json::from_str(input).map_err(|_| invalid_input())?;
+    encode_action(&WorkAccountAction::Pool(request))
 }
 
 /// The manager's `set_model_policy` payload for `{revision, policy}`.
 fn model_policy_request(input: &str) -> Result<Value, CliError> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct SetModelPolicy {
-        revision: String,
-        #[serde(default)]
-        policy: Option<CliModelPolicy>,
-    }
-    let request: SetModelPolicy = serde_json::from_str(input).map_err(|_| invalid_input())?;
-    if !revision_valid(&request.revision, true)
-        || !request.policy.as_ref().is_none_or(CliModelPolicy::valid)
-    {
-        return Err(invalid_input());
-    }
-    Ok(json!({
-        "action": "set_model_policy",
-        "revision": request.revision,
-        "policy": request.policy,
-    }))
+    let request: SetModelPolicyRequest =
+        serde_json::from_str(input).map_err(|_| invalid_input())?;
+    encode_action(&WorkAccountAction::SetModelPolicy(request))
 }
 
 /// The manager's `set_level` payload for `{revision, level}` on one persona.
 fn level_request(input: &str, agent: PublicKey, relay: &str) -> Result<Value, CliError> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct SetLevel {
+    struct SetLevelInput {
         revision: String,
         #[serde(default)]
         level: Option<String>,
     }
-    let request: SetLevel = serde_json::from_str(input).map_err(|_| invalid_input())?;
-    if !revision_valid(&request.revision, false)
-        || !request.level.as_deref().is_none_or(is_level_name)
-    {
-        return Err(invalid_input());
-    }
-    Ok(json!({
-        "action": "set_level",
-        "agent": agent,
-        "relay": relay,
-        "revision": request.revision,
-        "level": request.level,
+    let request: SetLevelInput = serde_json::from_str(input).map_err(|_| invalid_input())?;
+    encode_action(&WorkAccountAction::SetLevel(SetLevelRequest {
+        agent,
+        relay: relay.to_owned(),
+        revision: request.revision,
+        level: request.level,
     }))
 }
 
@@ -374,28 +273,19 @@ fn credentials_request(input: &str) -> Result<Value, CliError> {
                 && token.bytes().all(|b| b.is_ascii_graphic()) => {}
         _ => return Err(invalid_input()),
     }
-    Ok(json!({"action": "set_credentials", "credentials": value}))
+    encode_action(&WorkAccountAction::SetCredentials(SetCredentialsRequest {
+        credentials: value,
+    }))
 }
 
 /// Project only presence booleans from a `set_credentials` reply.
 fn credentials_presence(response: &Value) -> Result<Value, CliError> {
-    let presence = response
-        .get("credential_presence")
-        .and_then(Value::as_object)
-        .ok_or_else(unavailable)?;
-    let flag = |key: &str| {
-        presence
-            .get(key)
-            .and_then(Value::as_bool)
-            .ok_or_else(unavailable)
-    };
-    Ok(json!({
-        "credential_presence": {
-            "github_read_token": flag("github_read_token")?,
-            "via_profile": flag("via_profile")?,
-            "op_token": flag("op_token")?,
-        }
-    }))
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Reply {
+        credential_presence: CredentialPresence,
+    }
+    let parsed: Reply = serde_json::from_value(response.clone()).map_err(|_| unavailable())?;
+    serde_json::to_value(parsed).map_err(|_| unavailable())
 }
 
 /// The manager's assign payload for the owner's `{revision, routes,
@@ -403,44 +293,28 @@ fn credentials_presence(response: &Value) -> Result<Value, CliError> {
 fn assign_request(input: &str, agent: PublicKey, relay: &str) -> Result<Value, CliError> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Assign {
+    struct AssignInput {
         revision: String,
         routes: Vec<Entry>,
         #[serde(default)]
         policy: Option<ListPolicy>,
     }
-    let assign: Assign = serde_json::from_str(input).map_err(|_| invalid_input())?;
-    let bound = !assign.routes.is_empty() || assign.policy.is_none_or(|p| p.is_default());
-    if !revision_valid(&assign.revision, false) || !routes_valid(&assign.routes) || !bound {
-        return Err(invalid_input());
-    }
-    let mut payload = json!({"action": "assign", "agent": agent, "relay": relay,
-        "revision": assign.revision, "routes": assign.routes});
-    if let Some(policy) = assign.policy {
-        payload["policy"] = json!(policy);
-    }
-    Ok(payload)
+    let assign: AssignInput = serde_json::from_str(input).map_err(|_| invalid_input())?;
+    encode_action(&WorkAccountAction::Assign(AssignRoutesRequest {
+        agent,
+        relay: relay.to_owned(),
+        revision: assign.revision,
+        routes: assign.routes,
+        policy: assign.policy,
+    }))
 }
 
 /// The manager payload for the owner's `{revision, default}` input:
 /// `auto` or `off`. The empty revision sets a default never set before.
 fn default_request(input: &str) -> Result<Value, CliError> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Default {
-        revision: String,
-        default: String,
-    }
-    let request: Default = serde_json::from_str(input).map_err(|_| invalid_input())?;
-    if !revision_valid(&request.revision, true)
-        || !matches!(request.default.as_str(), "auto" | "off")
-    {
-        return Err(invalid_input());
-    }
-    Ok(
-        json!({"action": "set_default", "revision": request.revision,
-        "default": request.default}),
-    )
+    let request: SetDefaultRoutingRequest =
+        serde_json::from_str(input).map_err(|_| invalid_input())?;
+    encode_action(&WorkAccountAction::SetDefault(request))
 }
 
 /// The manager payload for the owner's `{revision, mode}` input for one
@@ -448,18 +322,17 @@ fn default_request(input: &str) -> Result<Value, CliError> {
 fn mode_request(input: &str, agent: PublicKey, relay: &str) -> Result<Value, CliError> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Mode {
+    struct ModeInput {
         revision: String,
-        mode: String,
+        mode: WorkerRoutingSetting,
     }
-    let request: Mode = serde_json::from_str(input).map_err(|_| invalid_input())?;
-    if !revision_valid(&request.revision, false)
-        || !matches!(request.mode.as_str(), "auto" | "off" | "default")
-    {
-        return Err(invalid_input());
-    }
-    Ok(json!({"action": "set_mode", "agent": agent, "relay": relay,
-        "revision": request.revision, "mode": request.mode}))
+    let request: ModeInput = serde_json::from_str(input).map_err(|_| invalid_input())?;
+    encode_action(&WorkAccountAction::SetMode(SetWorkerModeRequest {
+        agent,
+        relay: relay.to_owned(),
+        revision: request.revision,
+        mode: request.mode,
+    }))
 }
 
 /// A short code a manager reports, such as a reason a worker keeps its
@@ -476,7 +349,7 @@ fn owner_default(response: &Value) -> Result<Value, CliError> {
         .ok_or_else(unavailable)?;
     let revision = response["default_revision"]
         .as_str()
-        .filter(|r| revision_valid(r, true))
+        .filter(|r| is_revision(r, true))
         .ok_or_else(unavailable)?;
     Ok(json!({"default": default, "default_revision": revision}))
 }
@@ -508,7 +381,7 @@ fn routing_row(row: &Value) -> Result<Value, CliError> {
     let valid = !row.name.is_empty()
         && row.name.chars().count() <= 200
         && !row.name.chars().any(char::is_control)
-        && revision_valid(&row.revision, false)
+        && is_revision(&row.revision, false)
         && matches!(row.setting.as_str(), "auto" | "off" | "default" | "custom")
         && matches!(
             row.uses.as_str(),
@@ -556,54 +429,25 @@ fn routing(response: &Value) -> Result<Value, CliError> {
 /// and one `code`, which is passed on and not kept; `signin-cancel` may
 /// name the `attempt` to close.
 fn signin_request(action: &str, input: &str) -> Result<Value, CliError> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Request {
-        account: String,
-        #[serde(default)]
-        flow: Option<String>,
-        #[serde(default)]
-        code: Option<String>,
-        #[serde(default)]
-        attempt: Option<String>,
-    }
-    let request: Request = serde_json::from_str(input).map_err(|_| invalid_input())?;
-    let attempt_valid = match &request.attempt {
-        None => action != "signin-code",
-        Some(attempt) => {
-            (action == "signin-code" || action == "signin-cancel") && is_attempt(attempt)
-        }
+    let typed = match action {
+        "signin" => WorkAccountAction::SignIn(
+            serde_json::from_str::<SignInRequest>(input).map_err(|_| invalid_input())?,
+        ),
+        "renew" => WorkAccountAction::Renew(
+            serde_json::from_str::<SignInAccountRequest>(input).map_err(|_| invalid_input())?,
+        ),
+        "signin-status" => WorkAccountAction::SignInStatus(
+            serde_json::from_str::<SignInAccountRequest>(input).map_err(|_| invalid_input())?,
+        ),
+        "signin-code" => WorkAccountAction::SignInCode(
+            serde_json::from_str::<SignInCodeRequest>(input).map_err(|_| invalid_input())?,
+        ),
+        "signin-cancel" => WorkAccountAction::SignInCancel(
+            serde_json::from_str::<SignInCancelRequest>(input).map_err(|_| invalid_input())?,
+        ),
+        _ => return Err(invalid_input()),
     };
-    let flow_valid = match &request.flow {
-        None => true,
-        Some(flow) => action == "signin" && (flow == "browser" || flow == "terminal"),
-    };
-    let code_valid = match &request.code {
-        None => action != "signin-code",
-        Some(code) => {
-            action == "signin-code" && (is_signin_code(code) || is_signin_code_for("gemini", code))
-        }
-    };
-    if !is_account_id(&request.account) || !flow_valid || !code_valid || !attempt_valid {
-        return Err(invalid_input());
-    }
-    let mut payload = json!({"action": match action {
-        "signin" => "signin",
-        "renew" => "renew",
-        "signin-status" => "signin_status",
-        "signin-code" => "signin_code",
-        _ => "signin_cancel",
-    }, "account": request.account});
-    if let Some(flow) = request.flow {
-        payload["flow"] = flow.into();
-    }
-    if let Some(attempt) = request.attempt {
-        payload["attempt"] = attempt.into();
-    }
-    if let Some(code) = request.code {
-        payload["code"] = code.into();
-    }
-    Ok(payload)
+    encode_action(&typed)
 }
 
 /// Browser-flow sign-in states, in the order a sign-in moves through them.
@@ -715,7 +559,7 @@ fn accounts(response: &Value) -> Result<Value, CliError> {
     let enabled = response["enabled"].as_bool().ok_or_else(unavailable)?;
     let revision = response["revision"]
         .as_str()
-        .filter(|r| revision_valid(r, true))
+        .filter(|r| is_revision(r, true))
         .ok_or_else(unavailable)?;
     let mut plain_accounts = response["accounts"].clone();
     let mut resets = Vec::new();
@@ -772,7 +616,7 @@ fn accounts(response: &Value) -> Result<Value, CliError> {
         }
     }
     if let Some(policy) = response.get("model_policy").filter(|v| !v.is_null()) {
-        let policy: CliModelPolicy =
+        let policy: ModelPolicy =
             serde_json::from_value(policy.clone()).map_err(|_| unavailable())?;
         if !policy.valid() {
             return Err(unavailable());
@@ -828,7 +672,7 @@ fn roster(response: &Value) -> Result<Value, CliError> {
 fn worker(response: &Value, agent: PublicKey) -> Result<Value, CliError> {
     let revision = response["revision"]
         .as_str()
-        .filter(|r| revision_valid(r, false))
+        .filter(|r| is_revision(r, false))
         .ok_or_else(unavailable)?;
     let routes: Vec<Entry> =
         serde_json::from_value(response["routes"].clone()).map_err(|_| unavailable())?;

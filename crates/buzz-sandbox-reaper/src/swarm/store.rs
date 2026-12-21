@@ -7,7 +7,9 @@
 
 use std::collections::BTreeMap;
 
-use buzz_session_control::swarm::NotifyMode;
+pub(crate) use buzz_session_control::swarm::{
+    NotifyMode, SwarmDetail, SwarmListItem, SwarmState, SwarmWorkerDetail, WorkerState,
+};
 use k8s_openapi::api::core::v1::Secret;
 use kube::{
     api::{DeleteParams, ListParams, PostParams, Preconditions},
@@ -15,7 +17,6 @@ use kube::{
 };
 use nostr::{Event, PublicKey, Timestamp};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
 pub(crate) const LABEL_SWARM: &str = "buzz.voltage.cloud/swarm";
 pub(crate) const LABEL_SWARM_OWNER: &str = "buzz.voltage.cloud/swarm-owner";
@@ -30,50 +31,6 @@ const MAX_CAS_RETRIES: usize = 6;
 /// Lease window during which a reserved owner slot without a committed swarm
 /// Secret yet MUST NOT be pruned by a competing `Create` caller.
 pub(crate) const SLOT_RESERVATION_LEASE_SECS: u64 = 60;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SwarmState {
-    Active,
-    Completed,
-    PartialFailed,
-    Cancelled,
-}
-
-impl SwarmState {
-    pub(crate) fn is_terminal(self) -> bool {
-        !matches!(self, Self::Active)
-    }
-
-    pub(crate) fn label_value(self) -> &'static str {
-        if self.is_terminal() {
-            "terminal"
-        } else {
-            "active"
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum WorkerState {
-    Queued,
-    Launching,
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-impl WorkerState {
-    pub(crate) fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
-    }
-
-    pub(crate) fn is_in_flight(self) -> bool {
-        matches!(self, Self::Launching | Self::Running)
-    }
-}
 
 /// Immutable per-worker identity captured from the original `Create` request
 /// for exact idempotent replay verification.
@@ -293,73 +250,68 @@ impl SwarmRecord {
         self.updated_at = now;
     }
 
-    /// Public JSON view returned by `Create`, `AddWorkers`, `Status`, `Cancel`.
-    pub(crate) fn to_detail_json(&self) -> Value {
-        let workers: Vec<Value> = self
+    /// Public typed detail view returned by `Create`, `AddWorkers`, `Status`, `Cancel`.
+    pub(crate) fn to_detail(&self) -> SwarmDetail {
+        let workers = self
             .workers
             .iter()
-            .map(|w| {
-                json!({
-                    "roster_name": w.roster_name,
-                    "agent_pubkey": w.agent_pubkey.to_hex(),
-                    "thread_root": w.thread_root,
-                    "link": format!("buzz://message?channel={}&id={}", self.channel_id, w.thread_root),
-                    "state": w.state,
-                    "attempts": w.attempts,
-                    "stop_requested": w.stop_requested,
-                    "sandbox_name": w.sandbox_name,
-                    "generation": w.generation,
-                    "pod_uid": w.pod_uid,
-                    "last_error_code": w.last_error_code,
-                    "completion_event_id": w.completion_event_id,
-                    "summary_excerpt": w.summary_excerpt,
-                    "started_at": w.started_at,
-                    "finished_at": w.finished_at,
-                })
+            .map(|w| SwarmWorkerDetail {
+                roster_name: w.roster_name.clone(),
+                agent_pubkey: w.agent_pubkey.to_hex(),
+                thread_root: w.thread_root.clone(),
+                link: format!(
+                    "buzz://message?channel={}&id={}",
+                    self.channel_id, w.thread_root
+                ),
+                state: w.state,
+                attempts: w.attempts,
+                stop_requested: w.stop_requested,
+                sandbox_name: w.sandbox_name.clone(),
+                generation: w.generation.clone(),
+                pod_uid: w.pod_uid.clone(),
+                last_error_code: w.last_error_code.clone(),
+                completion_event_id: w.completion_event_id.clone(),
+                summary_excerpt: w.summary_excerpt.clone(),
+                started_at: w.started_at,
+                finished_at: w.finished_at,
             })
             .collect();
-        json!({
-            "swarm_id": self.swarm_id,
-            "channel_id": self.channel_id,
-            "parent_thread_root": self.parent_thread_root,
-            "title": self.title,
-            "state": self.state,
-            "cancel_requested": self.cancel_requested,
-            "max_concurrency": self.max_concurrency,
-            "notify_mode": self.notify_mode,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-            "parent_summary_event_id": self.parent_summary_event_id,
-            "workers": workers,
-        })
+        SwarmDetail {
+            swarm_id: self.swarm_id.clone(),
+            channel_id: self.channel_id.clone(),
+            parent_thread_root: self.parent_thread_root.clone(),
+            title: self.title.clone(),
+            state: self.state,
+            cancel_requested: self.cancel_requested,
+            max_concurrency: self.max_concurrency,
+            notify_mode: self.notify_mode,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            parent_summary_event_id: self.parent_summary_event_id.clone(),
+            workers,
+        }
     }
 
-    /// Compact JSON summary returned by `List`.
-    pub(crate) fn to_list_json(&self) -> Value {
-        let mut counts = BTreeMap::<&'static str, usize>::new();
+    /// Compact typed summary returned by `List`.
+    pub(crate) fn to_list_item(&self) -> SwarmListItem {
+        let mut counts = BTreeMap::<String, usize>::new();
         for worker in &self.workers {
-            let key = match worker.state {
-                WorkerState::Queued => "queued",
-                WorkerState::Launching => "launching",
-                WorkerState::Running => "running",
-                WorkerState::Completed => "completed",
-                WorkerState::Failed => "failed",
-                WorkerState::Cancelled => "cancelled",
-            };
-            *counts.entry(key).or_default() += 1;
+            *counts
+                .entry(worker.state.count_key().to_owned())
+                .or_default() += 1;
         }
-        json!({
-            "swarm_id": self.swarm_id,
-            "channel_id": self.channel_id,
-            "parent_thread_root": self.parent_thread_root,
-            "title": self.title,
-            "state": self.state,
-            "cancel_requested": self.cancel_requested,
-            "worker_count": self.workers.len(),
-            "counts": counts,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-        })
+        SwarmListItem {
+            swarm_id: self.swarm_id.clone(),
+            channel_id: self.channel_id.clone(),
+            parent_thread_root: self.parent_thread_root.clone(),
+            title: self.title.clone(),
+            state: self.state,
+            cancel_requested: self.cancel_requested,
+            worker_count: self.workers.len(),
+            counts,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
     }
 }
 

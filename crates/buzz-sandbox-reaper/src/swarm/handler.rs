@@ -8,13 +8,14 @@ use buzz_backend_kubernetes::lifecycle::{
 use buzz_backend_kubernetes::provider::{stop_named_generation, SandboxOptions, StopState};
 use buzz_session_control::swarm::{
     format_list_cursor, parse_list_cursor, AddWorkersRequest, CreateRequest,
-    Request as SwarmRequest, WorkerSpec, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT,
-    MAX_LIST_RESPONSE_BYTES,
+    Request as SwarmRequest, SwarmListItem, SwarmResponse, ValidationError, WorkerSpec,
+    DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, MAX_LIST_RESPONSE_BYTES,
 };
+use buzz_session_control::ManagerError;
 use k8s_openapi::api::core::v1::Secret;
 use kube::{core::DynamicObject, Api};
 use nostr::{PublicKey, Timestamp};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::store::{
     self, InitialCreateSpec, InitialWorkerSpec, StoreError, SwarmRecord, SwarmState, WorkerRecord,
@@ -24,24 +25,61 @@ use crate::manager::{Developer, Manager};
 use crate::mentions::Identity;
 use crate::mobile_launch::{relay_endpoint, Registration};
 
-fn err(code: &str, message: &str) -> Value {
-    json!({"ok": false, "code": code, "error": message})
+/// Typed refusal returned by swarm handlers before boundary serialization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SwarmError(pub(crate) ManagerError);
+
+impl SwarmError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self(ManagerError::new(code, message))
+    }
+
+    fn from_refusal_value(value: Value) -> Self {
+        serde_json::from_value::<ManagerError>(value)
+            .map(Self)
+            .unwrap_or_else(|_| Self::new("swarm_invalid", "invalid swarm request"))
+    }
 }
 
-fn store_err(error: StoreError) -> Value {
-    match error {
-        StoreError::NotFound => err("swarm_not_found", "swarm was not found"),
-        StoreError::Conflict => err("swarm_conflict", "swarm changed concurrently; retry"),
-        StoreError::CapacityExceeded => err(
-            "swarm_capacity_exceeded",
-            "too many active swarms for this owner; wait for one to finish or cancel it",
-        ),
-        StoreError::TooLarge => err("swarm_too_large", "swarm state exceeds storage limit"),
-        StoreError::AlreadyExists => err("swarm_exists", "swarm_id already exists"),
-        StoreError::Corrupt | StoreError::Api => err(
-            "swarm_store_failed",
-            "swarm store could not be read or updated; retry",
-        ),
+impl From<ValidationError> for SwarmError {
+    fn from(error: ValidationError) -> Self {
+        Self::new("swarm_invalid", error.to_string())
+    }
+}
+
+impl From<StoreError> for SwarmError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::NotFound => Self::new("swarm_not_found", "swarm was not found"),
+            StoreError::Conflict => {
+                Self::new("swarm_conflict", "swarm changed concurrently; retry")
+            }
+            StoreError::CapacityExceeded => Self::new(
+                "swarm_capacity_exceeded",
+                "too many active swarms for this owner; wait for one to finish or cancel it",
+            ),
+            StoreError::TooLarge => {
+                Self::new("swarm_too_large", "swarm state exceeds storage limit")
+            }
+            StoreError::AlreadyExists => Self::new("swarm_exists", "swarm_id already exists"),
+            StoreError::Corrupt | StoreError::Api => Self::new(
+                "swarm_store_failed",
+                "swarm store could not be read or updated; retry",
+            ),
+        }
+    }
+}
+
+/// Typed result of one `Op::Swarm` handler call.
+pub(crate) type SwarmOutcome = Result<SwarmResponse, SwarmError>;
+
+/// The single JSON serialization boundary for `Op::Swarm` replies.
+pub(crate) fn serialize_outcome(outcome: SwarmOutcome) -> Value {
+    match outcome {
+        Ok(response) => {
+            serde_json::to_value(&response).expect("SwarmResponse serialization is infallible")
+        }
+        Err(error) => error.0.to_value(),
     }
 }
 
@@ -53,7 +91,7 @@ pub(crate) async fn handle(
     requester: PublicKey,
     developer: &Developer,
     request: SwarmRequest,
-) -> Value {
+) -> SwarmOutcome {
     dispatch(manager, owner, requester, developer, request, None).await
 }
 
@@ -64,10 +102,8 @@ pub(super) async fn dispatch(
     developer: &Developer,
     request: SwarmRequest,
     coder: Option<PublicKey>,
-) -> Value {
-    if let Err(validation) = request.validate_shape() {
-        return err("swarm_invalid", &validation.to_string());
-    }
+) -> SwarmOutcome {
+    request.validate_shape()?;
     match request {
         SwarmRequest::Create(create) => {
             handle_create(manager, owner, requester, developer, create, coder).await
@@ -110,18 +146,18 @@ async fn verify_workers(
     namespace: &str,
     relay: &str,
     workers: &[WorkerSpec],
-) -> Result<(), Value> {
+) -> Result<(), SwarmError> {
     let api: Api<Secret> = Api::namespaced(manager.cluster(), namespace);
     let mut checked_agents = BTreeSet::new();
     for worker in workers {
         if worker.trigger.pubkey != owner && worker.trigger.pubkey != requester {
-            return Err(err(
+            return Err(SwarmError::new(
                 "swarm_signer_mismatch",
                 "worker trigger must be signed by the owner or the calling delegated gateway",
             ));
         }
         if manager.private_worker(worker.agent_pubkey).is_some() {
-            return Err(err(
+            return Err(SwarmError::new(
                 "private_worker_denied",
                 "pilot private workers cannot participate in swarms",
             ));
@@ -133,15 +169,17 @@ async fn verify_workers(
         let secret = api
             .get_opt(&reg_name)
             .await
-            .map_err(|_| err("swarm_store_failed", "could not read persona registration"))?
+            .map_err(|_| {
+                SwarmError::new("swarm_store_failed", "could not read persona registration")
+            })?
             .ok_or_else(|| {
-                err(
+                SwarmError::new(
                     "launch_not_registered",
                     "register each persona once before using it in a swarm",
                 )
             })?;
         Identity::read(secret, namespace, owner, relay).map_err(|_| {
-            err(
+            SwarmError::new(
                 "launch_not_registered",
                 "persona registration is invalid or bound to a different relay",
             )
@@ -234,18 +272,15 @@ async fn handle_create(
     developer: &Developer,
     create: CreateRequest,
     coder: Option<PublicKey>,
-) -> Value {
+) -> SwarmOutcome {
     let limits = manager.swarm_limits();
     if create.workers.len() > limits.max_workers_per_swarm {
-        return err(
+        return Err(SwarmError::new(
             "swarm_worker_limit",
             "worker count exceeds manager max_workers_per_swarm",
-        );
+        ));
     }
-    let relay = match relay_endpoint(&create.relay_url) {
-        Ok(relay) => relay,
-        Err(refused) => return refused,
-    };
+    let relay = relay_endpoint(&create.relay_url).map_err(SwarmError::from_refusal_value)?;
 
     let expected_spec = build_initial_spec(&create, &relay);
     let max_concurrency = u8::try_from(limits.effective_concurrency(create.max_concurrency))
@@ -253,61 +288,61 @@ async fn handle_create(
     let worker_inactivity_seconds = limits.effective_inactivity(create.worker_inactivity_seconds);
 
     // Idempotent replay check before charging active-swarm limits.
-    match store::get(&manager.cluster(), &developer.namespace, &create.swarm_id).await {
-        Ok(Some(existing)) if existing.record.owner == owner => {
+    match store::get(&manager.cluster(), &developer.namespace, &create.swarm_id).await? {
+        Some(existing) if existing.record.owner == owner => {
             if existing.record.coder != coder
                 || !matches_existing_create(&existing.record, &expected_spec)
             {
-                return err(
+                return Err(SwarmError::new(
                     "swarm_exists",
                     "swarm_id already exists with a different specification",
-                );
+                ));
             }
             if existing.record.admitted {
                 manager.swarm_coordinator().wake();
-                return json!({"ok": true, "swarm": existing.record.to_detail_json()});
+                return Ok(SwarmResponse::detail(existing.record.to_detail()));
             }
             // Existing record is still mid-admission; promote only if the
             // owner-index CAS already committed it.
-            match store::is_owner_slot_admitted(
+            let slot_admitted = store::is_owner_slot_admitted(
                 &manager.cluster(),
                 &developer.namespace,
                 owner,
                 &create.swarm_id,
             )
-            .await
-            {
-                Ok(true) => {
-                    let promoted = match store::update_cas(
-                        &manager.cluster(),
-                        &developer.namespace,
-                        &create.swarm_id,
-                        |rec| {
-                            if rec.admitted {
-                                return Ok(false);
-                            }
-                            rec.admitted = true;
-                            Ok(true)
-                        },
-                    )
-                    .await
-                    {
-                        Ok((rec, _)) => rec,
-                        Err(error) => return store_err(error),
-                    };
-                    manager.swarm_coordinator().wake();
-                    return json!({"ok": true, "swarm": promoted.to_detail_json()});
-                }
-                Ok(false) => return err("swarm_conflict", "swarm admission in progress; retry"),
-                Err(error) => return store_err(error),
+            .await?;
+            if slot_admitted {
+                let (promoted, _) = store::update_cas(
+                    &manager.cluster(),
+                    &developer.namespace,
+                    &create.swarm_id,
+                    |rec| {
+                        if rec.admitted {
+                            return Ok(false);
+                        }
+                        rec.admitted = true;
+                        Ok(true)
+                    },
+                )
+                .await?;
+                manager.swarm_coordinator().wake();
+                return Ok(SwarmResponse::detail(promoted.to_detail()));
             }
+            return Err(SwarmError::new(
+                "swarm_conflict",
+                "swarm admission in progress; retry",
+            ));
         }
-        Ok(Some(_)) => return err("unauthorized_owner", "swarm belongs to a different owner"),
-        Ok(None) => {}
-        Err(error) => return store_err(error),
+        Some(_) => {
+            return Err(SwarmError::new(
+                "unauthorized_owner",
+                "swarm belongs to a different owner",
+            ));
+        }
+        None => {}
     }
 
-    if let Err(refused) = verify_workers(
+    verify_workers(
         manager,
         owner,
         requester,
@@ -315,25 +350,18 @@ async fn handle_create(
         &relay,
         &create.workers,
     )
-    .await
-    {
-        return refused;
-    }
+    .await?;
 
     // Phase 1: atomically reserve a pending slot (admitted = false) with a
     // unique token in the owner-index Secret.
-    let reservation = match store::reserve_owner_slot(
+    let reservation = store::reserve_owner_slot(
         &manager.cluster(),
         &developer.namespace,
         owner,
         &create.swarm_id,
         limits.max_active_swarms_per_owner,
     )
-    .await
-    {
-        Ok(res) => res,
-        Err(error) => return store_err(error),
-    };
+    .await?;
 
     let now = Timestamp::now().as_secs();
     let record = SwarmRecord {
@@ -367,104 +395,98 @@ async fn handle_create(
             // from pending to admitted on the owner-index Secret. Advances
             // `resourceVersion`, fencing out any concurrent reader attempting
             // to evict this entry.
-            match store::commit_owner_slot(
+            let committed = store::commit_owner_slot(
                 &manager.cluster(),
                 &developer.namespace,
                 owner,
                 &record.swarm_id,
                 &reservation.token,
             )
-            .await
-            {
-                Ok(true) => {
-                    let admitted = match store::update_cas(
-                        &manager.cluster(),
-                        &developer.namespace,
-                        &record.swarm_id,
-                        |rec| {
-                            if rec.admitted {
-                                return Ok(false);
-                            }
-                            rec.admitted = true;
-                            Ok(true)
-                        },
-                    )
-                    .await
-                    {
-                        Ok((rec, _)) => rec,
-                        Err(error) => return store_err(error),
-                    };
-                    manager.swarm_coordinator().wake();
-                    json!({"ok": true, "swarm": admitted.to_detail_json()})
-                }
-                Ok(false) => {
-                    // Pending reservation was evicted after lease expiry before
-                    // commit won CAS: delete only this exact unpublished Secret
-                    // (preconditioned on its observed uid/resourceVersion).
-                    let _ = store::delete_swarm_secret_preconditioned(
-                        &manager.cluster(),
-                        &developer.namespace,
-                        &record.swarm_id,
-                        stored.secret.metadata.uid.clone(),
-                        stored.secret.metadata.resource_version.clone(),
-                    )
-                    .await;
-                    store_err(StoreError::CapacityExceeded)
-                }
-                Err(error) => store_err(error),
+            .await?;
+            if committed {
+                let (admitted, _) = store::update_cas(
+                    &manager.cluster(),
+                    &developer.namespace,
+                    &record.swarm_id,
+                    |rec| {
+                        if rec.admitted {
+                            return Ok(false);
+                        }
+                        rec.admitted = true;
+                        Ok(true)
+                    },
+                )
+                .await?;
+                manager.swarm_coordinator().wake();
+                Ok(SwarmResponse::detail(admitted.to_detail()))
+            } else {
+                // Pending reservation was evicted after lease expiry before
+                // commit won CAS: delete only this exact unpublished Secret
+                // (preconditioned on its observed uid/resourceVersion).
+                let _ = store::delete_swarm_secret_preconditioned(
+                    &manager.cluster(),
+                    &developer.namespace,
+                    &record.swarm_id,
+                    stored.secret.metadata.uid.clone(),
+                    stored.secret.metadata.resource_version.clone(),
+                )
+                .await;
+                Err(StoreError::CapacityExceeded.into())
             }
         }
         Err(StoreError::AlreadyExists) => {
-            match store::get(&manager.cluster(), &developer.namespace, &record.swarm_id).await {
-                Ok(Some(existing)) if existing.record.owner == owner => {
+            match store::get(&manager.cluster(), &developer.namespace, &record.swarm_id).await? {
+                Some(existing) if existing.record.owner == owner => {
                     if existing.record.coder != coder
                         || !matches_existing_create(&existing.record, &expected_spec)
                     {
-                        return err(
+                        return Err(SwarmError::new(
                             "swarm_exists",
                             "swarm_id already exists with a different specification",
-                        );
+                        ));
                     }
                     if existing.record.admitted {
                         manager.swarm_coordinator().wake();
-                        return json!({"ok": true, "swarm": existing.record.to_detail_json()});
+                        return Ok(SwarmResponse::detail(existing.record.to_detail()));
                     }
-                    match store::is_owner_slot_admitted(
+                    let slot_admitted = store::is_owner_slot_admitted(
                         &manager.cluster(),
                         &developer.namespace,
                         owner,
                         &record.swarm_id,
                     )
-                    .await
-                    {
-                        Ok(true) => {
-                            let promoted = match store::update_cas(
-                                &manager.cluster(),
-                                &developer.namespace,
-                                &record.swarm_id,
-                                |rec| {
-                                    if rec.admitted {
-                                        return Ok(false);
-                                    }
-                                    rec.admitted = true;
-                                    Ok(true)
-                                },
-                            )
-                            .await
-                            {
-                                Ok((rec, _)) => rec,
-                                Err(error) => return store_err(error),
-                            };
-                            manager.swarm_coordinator().wake();
-                            json!({"ok": true, "swarm": promoted.to_detail_json()})
-                        }
-                        Ok(false) => err("swarm_conflict", "swarm admission in progress; retry"),
-                        Err(error) => store_err(error),
+                    .await?;
+                    if slot_admitted {
+                        let (promoted, _) = store::update_cas(
+                            &manager.cluster(),
+                            &developer.namespace,
+                            &record.swarm_id,
+                            |rec| {
+                                if rec.admitted {
+                                    return Ok(false);
+                                }
+                                rec.admitted = true;
+                                Ok(true)
+                            },
+                        )
+                        .await?;
+                        manager.swarm_coordinator().wake();
+                        Ok(SwarmResponse::detail(promoted.to_detail()))
+                    } else {
+                        Err(SwarmError::new(
+                            "swarm_conflict",
+                            "swarm admission in progress; retry",
+                        ))
                     }
                 }
-                Ok(Some(_)) => err("unauthorized_owner", "swarm belongs to a different owner"),
-                Ok(None) => err("swarm_conflict", "swarm changed concurrently; retry"),
-                Err(error) => store_err(error),
+                Some(_) => Err(SwarmError::new(
+                    "unauthorized_owner",
+                    "swarm belongs to a different owner",
+                )),
+                None => Err(SwarmError::new(
+                    "swarm_conflict",
+                    "swarm changed concurrently; retry",
+                )),
             }
         }
         Err(error) => {
@@ -483,7 +505,7 @@ async fn handle_create(
                 )
                 .await;
             }
-            store_err(error)
+            Err(error.into())
         }
     }
 }
@@ -505,33 +527,32 @@ async fn handle_add_workers(
     requester: PublicKey,
     developer: &Developer,
     add: AddWorkersRequest,
-) -> Value {
-    let existing = match store::get(&manager.cluster(), &developer.namespace, &add.swarm_id).await {
-        Ok(Some(stored)) => stored,
-        Ok(None) => return err("swarm_not_found", "swarm was not found"),
-        Err(error) => return store_err(error),
-    };
+) -> SwarmOutcome {
+    let existing = store::get(&manager.cluster(), &developer.namespace, &add.swarm_id)
+        .await?
+        .ok_or_else(|| SwarmError::new("swarm_not_found", "swarm was not found"))?;
     if existing.record.owner != owner {
-        return err("unauthorized_owner", "swarm belongs to a different owner");
+        return Err(SwarmError::new(
+            "unauthorized_owner",
+            "swarm belongs to a different owner",
+        ));
     }
-    if let Err(validation) = add.validate(&existing.record.channel_id) {
-        return err("swarm_invalid", &validation.to_string());
-    }
+    add.validate(&existing.record.channel_id)?;
     let new_records = build_worker_records(add.workers.clone());
 
     // Exact replay check precedes terminal-state refusal so a lost ACK remains
     // recoverable even after the last worker exits.
     if is_exact_add_replay(&existing.record, &new_records) {
-        return json!({"ok": true, "swarm": existing.record.to_detail_json()});
+        return Ok(SwarmResponse::detail(existing.record.to_detail()));
     }
 
     if existing.record.state.is_terminal() || existing.record.cancel_requested {
-        return err(
+        return Err(SwarmError::new(
             "swarm_already_finished",
             "cannot add workers to a finished swarm; start a new swarm instead",
-        );
+        ));
     }
-    if let Err(refused) = verify_workers(
+    verify_workers(
         manager,
         owner,
         requester,
@@ -539,13 +560,10 @@ async fn handle_add_workers(
         &existing.record.relay_url,
         &add.workers,
     )
-    .await
-    {
-        return refused;
-    }
+    .await?;
 
     let limits = manager.swarm_limits();
-    let mut reject_reason: Option<(&'static str, &'static str)> = None;
+    let mut reject_reason: Option<SwarmError> = None;
     let updated = store::update_cas(
         &manager.cluster(),
         &developer.namespace,
@@ -553,14 +571,17 @@ async fn handle_add_workers(
         |rec| {
             reject_reason = None;
             if rec.owner != owner {
-                reject_reason = Some(("unauthorized_owner", "swarm belongs to a different owner"));
+                reject_reason = Some(SwarmError::new(
+                    "unauthorized_owner",
+                    "swarm belongs to a different owner",
+                ));
                 return Ok(false);
             }
             if is_exact_add_replay(rec, &new_records) {
                 return Ok(false);
             }
             if rec.state.is_terminal() || rec.cancel_requested {
-                reject_reason = Some((
+                reject_reason = Some(SwarmError::new(
                     "swarm_already_finished",
                     "cannot add workers to a finished swarm; start a new swarm instead",
                 ));
@@ -579,7 +600,7 @@ async fn handle_add_workers(
                         // Idempotent retry of an already-added worker.
                         continue;
                     }
-                    reject_reason = Some((
+                    reject_reason = Some(SwarmError::new(
                         "swarm_duplicate_roster",
                         "worker roster_name already exists in this swarm",
                     ));
@@ -590,7 +611,7 @@ async fn handle_add_workers(
                     .iter()
                     .any(|w| w.thread_root == candidate.thread_root)
                 {
-                    reject_reason = Some((
+                    reject_reason = Some(SwarmError::new(
                         "swarm_duplicate_trigger",
                         "worker trigger event ID already exists in this swarm",
                     ));
@@ -599,7 +620,7 @@ async fn handle_add_workers(
                 to_append.push(candidate.clone());
             }
             if rec.workers.len() + to_append.len() > limits.max_workers_per_swarm {
-                reject_reason = Some((
+                reject_reason = Some(SwarmError::new(
                     "swarm_worker_limit",
                     "adding these workers exceeds manager max_workers_per_swarm",
                 ));
@@ -615,16 +636,12 @@ async fn handle_add_workers(
     )
     .await;
 
-    if let Some((code, msg)) = reject_reason {
-        return err(code, msg);
+    if let Some(reason) = reject_reason {
+        return Err(reason);
     }
-    match updated {
-        Ok((record, _applied)) => {
-            manager.swarm_coordinator().wake();
-            json!({"ok": true, "swarm": record.to_detail_json()})
-        }
-        Err(error) => store_err(error),
-    }
+    let (record, _applied) = updated?;
+    manager.swarm_coordinator().wake();
+    Ok(SwarmResponse::detail(record.to_detail()))
 }
 
 async fn handle_status(
@@ -632,14 +649,16 @@ async fn handle_status(
     owner: PublicKey,
     developer: &Developer,
     swarm_id: &str,
-) -> Value {
-    match store::get(&manager.cluster(), &developer.namespace, swarm_id).await {
-        Ok(Some(stored)) if stored.record.owner == owner => {
-            json!({"ok": true, "swarm": stored.record.to_detail_json()})
+) -> SwarmOutcome {
+    match store::get(&manager.cluster(), &developer.namespace, swarm_id).await? {
+        Some(stored) if stored.record.owner == owner => {
+            Ok(SwarmResponse::detail(stored.record.to_detail()))
         }
-        Ok(Some(_)) => err("unauthorized_owner", "swarm belongs to a different owner"),
-        Ok(None) => err("swarm_not_found", "swarm was not found"),
-        Err(error) => store_err(error),
+        Some(_) => Err(SwarmError::new(
+            "unauthorized_owner",
+            "swarm belongs to a different owner",
+        )),
+        None => Err(SwarmError::new("swarm_not_found", "swarm was not found")),
     }
 }
 
@@ -653,32 +672,28 @@ async fn handle_list(
     active_only: bool,
     cursor: Option<&str>,
     limit: Option<usize>,
-) -> Value {
+) -> SwarmOutcome {
     let parsed_cursor = match cursor {
         Some(raw) => match parse_list_cursor(raw) {
             Some((ts, id)) => Some((ts, id.to_owned())),
             None => {
-                return err(
+                return Err(SwarmError::new(
                     "swarm_invalid",
                     "cursor must have the form <unix_seconds>:<canonical_swarm_uuid>",
-                )
+                ));
             }
         },
         None => None,
     };
     let page_limit = limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
 
-    let swarms = match store::list(
+    let swarms = store::list(
         &manager.cluster(),
         &developer.namespace,
         Some(owner),
         active_only,
     )
-    .await
-    {
-        Ok(list) => list,
-        Err(error) => return store_err(error),
-    };
+    .await?;
 
     let filtered: Vec<SwarmRecord> = swarms
         .into_iter()
@@ -699,7 +714,7 @@ async fn handle_list(
 
     // Enforce both item limit and strict encoded response size budget so List
     // can never exceed the 65,535-byte session-control plaintext envelope.
-    let mut items: Vec<Value> = Vec::new();
+    let mut items: Vec<SwarmListItem> = Vec::new();
     let mut last_cursor_key: Option<(u64, String)> = None;
     // Envelope overhead: {"ok":true,"swarms":[],"next_cursor":"9999999999:<uuid>"}
     let mut used_bytes: usize = 128;
@@ -710,7 +725,7 @@ async fn handle_list(
             has_more = true;
             break;
         }
-        let item = record.to_list_json();
+        let item = record.to_list_item();
         let item_bytes = serde_json::to_string(&item).map_or(0, |s| s.len() + 1);
         if !items.is_empty() && used_bytes + item_bytes > MAX_LIST_RESPONSE_BYTES {
             has_more = true;
@@ -721,13 +736,12 @@ async fn handle_list(
         items.push(item);
     }
 
-    let mut reply = json!({"ok": true, "swarms": items});
-    if has_more {
-        if let Some((ts, id)) = last_cursor_key {
-            reply["next_cursor"] = json!(format_list_cursor(ts, &id));
-        }
-    }
-    reply
+    let next_cursor = if has_more {
+        last_cursor_key.map(|(ts, id)| format_list_cursor(ts, &id))
+    } else {
+        None
+    };
+    Ok(SwarmResponse::list(items, next_cursor))
 }
 
 struct PendingStop {
@@ -744,9 +758,9 @@ async fn handle_cancel(
     developer: &Developer,
     swarm_id: &str,
     worker_filter: Option<&str>,
-) -> Value {
+) -> SwarmOutcome {
     let mut to_stop: Vec<PendingStop> = Vec::new();
-    let mut reject: Option<(&'static str, &'static str)> = None;
+    let mut reject: Option<SwarmError> = None;
     let now = Timestamp::now().as_secs();
 
     // 1. Durably persist cancel/stop intent BEFORE attempting stop_named.
@@ -755,12 +769,15 @@ async fn handle_cancel(
     let updated = store::update_cas(&manager.cluster(), &developer.namespace, swarm_id, |rec| {
         reject = None;
         if rec.owner != owner {
-            reject = Some(("unauthorized_owner", "swarm belongs to a different owner"));
+            reject = Some(SwarmError::new(
+                "unauthorized_owner",
+                "swarm belongs to a different owner",
+            ));
             return Ok(false);
         }
         if let Some(target_roster) = worker_filter {
             if !rec.workers.iter().any(|w| w.roster_name == target_roster) {
-                reject = Some((
+                reject = Some(SwarmError::new(
                     "swarm_worker_not_found",
                     "worker roster_name not found in swarm",
                 ));
@@ -820,13 +837,10 @@ async fn handle_cancel(
     })
     .await;
 
-    if let Some((code, msg)) = reject {
-        return err(code, msg);
+    if let Some(error) = reject {
+        return Err(error);
     }
-    let mut record = match updated {
-        Ok((record, _applied)) => record,
-        Err(error) => return store_err(error),
-    };
+    let (mut record, _applied) = updated?;
 
     // 2. Stop every targeted Sandbox with a STRICT generation fence.
     //    NEVER call `stop_named_generation(..., None)`:
@@ -936,9 +950,5 @@ async fn handle_cancel(
 
     manager.swarm_coordinator().wake();
     let stopping = record.workers.iter().filter(|w| w.stop_requested).count();
-    let mut reply = json!({"ok": true, "swarm": record.to_detail_json()});
-    if stopping > 0 {
-        reply["stopping"] = json!(stopping);
-    }
-    reply
+    Ok(SwarmResponse::cancel(record.to_detail(), stopping))
 }

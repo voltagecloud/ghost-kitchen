@@ -5,7 +5,7 @@
 //! on its own channel thread root, with no new Nostr keys and no changes to
 //! `buzz-relay`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nostr::{Event, PublicKey};
 use serde::{Deserialize, Serialize};
@@ -529,6 +529,249 @@ impl Request {
                 }
                 Ok(())
             }
+        }
+    }
+}
+
+/// Lifecycle state of a routing-layer swarm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmState {
+    /// At least one worker is non-terminal or still has a pending stop fence.
+    Active,
+    /// Every worker completed cleanly.
+    Completed,
+    /// All workers finished, with at least one failed or cancelled.
+    PartialFailed,
+    /// Every worker was cancelled.
+    Cancelled,
+}
+
+impl SwarmState {
+    /// Whether the swarm has reached a terminal state.
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Active)
+    }
+
+    /// Kubernetes label value (`"active"` or `"terminal"`).
+    pub fn label_value(self) -> &'static str {
+        if self.is_terminal() {
+            "terminal"
+        } else {
+            "active"
+        }
+    }
+}
+
+/// Lifecycle state of one worker inside a swarm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerState {
+    /// Waiting for a concurrency slot.
+    Queued,
+    /// Claimed and launching its Sandbox.
+    Launching,
+    /// Sandbox active and processing the task.
+    Running,
+    /// Worker posted a terminal reply.
+    Completed,
+    /// Worker failed permanently.
+    Failed,
+    /// Worker was cancelled before completion.
+    Cancelled,
+}
+
+impl WorkerState {
+    /// Whether the worker is in a terminal state.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    /// Whether the worker has a Sandbox launch or execution in flight.
+    pub fn is_in_flight(self) -> bool {
+        matches!(self, Self::Launching | Self::Running)
+    }
+
+    /// Wire key used in [`SwarmListItem::counts`].
+    pub fn count_key(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Launching => "launching",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Public wire view of one worker inside [`SwarmDetail`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmWorkerDetail {
+    /// Roster handle within the swarm.
+    pub roster_name: String,
+    /// Worker persona public key (64-char lowercase hex).
+    pub agent_pubkey: String,
+    /// Worker thread root event ID (64-char lowercase hex).
+    pub thread_root: String,
+    /// Deep link to the worker thread.
+    pub link: String,
+    /// Current worker lifecycle state.
+    pub state: WorkerState,
+    /// Launch attempts made so far.
+    pub attempts: u8,
+    /// Whether a fenced Sandbox stop is pending confirmation.
+    pub stop_requested: bool,
+    /// Kubernetes Sandbox name, if assigned.
+    pub sandbox_name: Option<String>,
+    /// Sandbox generation observed on launch, if known.
+    pub generation: Option<String>,
+    /// Pod UID observed on launch, if known.
+    pub pod_uid: Option<String>,
+    /// Last error code recorded for the worker, if any.
+    pub last_error_code: Option<String>,
+    /// Event ID of the worker's completion message, if any.
+    pub completion_event_id: Option<String>,
+    /// Short excerpt of the worker's completion summary, if any.
+    pub summary_excerpt: Option<String>,
+    /// Unix timestamp when the worker started running, if any.
+    pub started_at: Option<u64>,
+    /// Unix timestamp when the worker reached a terminal state, if any.
+    pub finished_at: Option<u64>,
+}
+
+/// Public detail view of a swarm returned by `Create`, `AddWorkers`, `Status`,
+/// and `Cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmDetail {
+    /// Canonical lowercase hyphenated swarm UUID.
+    pub swarm_id: String,
+    /// Canonical lowercase hyphenated channel UUID.
+    pub channel_id: String,
+    /// Optional 64-hex parent thread root event ID.
+    pub parent_thread_root: Option<String>,
+    /// Human-readable swarm title.
+    pub title: String,
+    /// Overall swarm lifecycle state.
+    pub state: SwarmState,
+    /// Whether swarm-wide cancellation was requested.
+    pub cancel_requested: bool,
+    /// Effective per-swarm concurrent Sandbox limit.
+    pub max_concurrency: u8,
+    /// Parent-thread notification mode.
+    pub notify_mode: NotifyMode,
+    /// Unix timestamp when the swarm was created.
+    pub created_at: u64,
+    /// Unix timestamp when the swarm was last updated.
+    pub updated_at: u64,
+    /// Event ID of the fan-in summary posted to the parent thread, if any.
+    pub parent_summary_event_id: Option<String>,
+    /// Public view of every worker in the swarm.
+    pub workers: Vec<SwarmWorkerDetail>,
+}
+
+/// Compact summary of one swarm returned inside [`SwarmListResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmListItem {
+    /// Canonical lowercase hyphenated swarm UUID.
+    pub swarm_id: String,
+    /// Canonical lowercase hyphenated channel UUID.
+    pub channel_id: String,
+    /// Optional 64-hex parent thread root event ID.
+    pub parent_thread_root: Option<String>,
+    /// Human-readable swarm title.
+    pub title: String,
+    /// Overall swarm lifecycle state.
+    pub state: SwarmState,
+    /// Whether swarm-wide cancellation was requested.
+    pub cancel_requested: bool,
+    /// Total number of workers in the swarm.
+    pub worker_count: usize,
+    /// Per-state worker counts.
+    pub counts: BTreeMap<String, usize>,
+    /// Unix timestamp when the swarm was created.
+    pub created_at: u64,
+    /// Unix timestamp when the swarm was last updated.
+    pub updated_at: u64,
+}
+
+/// Success payload for `Create`, `AddWorkers`, and `Status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmDetailResponse {
+    /// Full detail view of the swarm.
+    pub swarm: SwarmDetail,
+}
+
+/// Success payload for `List`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmListResponse {
+    /// Swarms in this page.
+    pub swarms: Vec<SwarmListItem>,
+    /// Opaque pagination cursor when more items follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Success payload for `Cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmCancelResponse {
+    /// Updated detail view of the swarm.
+    pub swarm: SwarmDetail,
+    /// Number of workers still waiting on fenced stop confirmation, if non-zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopping: Option<usize>,
+}
+
+/// Typed success response for [`crate::Op::Swarm`].
+///
+/// Serializes at the wire boundary with `"ok": true` alongside the variant's
+/// exact fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum SwarmResponse {
+    /// Detail view (`Create`, `AddWorkers`, `Status`).
+    Detail(SwarmDetailResponse),
+    /// Paginated list (`List`).
+    List(SwarmListResponse),
+    /// Cancel result (`Cancel`).
+    Cancel(SwarmCancelResponse),
+}
+
+impl SwarmResponse {
+    /// Construct a `Detail` response from a [`SwarmDetail`].
+    pub fn detail(swarm: SwarmDetail) -> Self {
+        Self::Detail(SwarmDetailResponse { swarm })
+    }
+
+    /// Construct a `List` response.
+    pub fn list(swarms: Vec<SwarmListItem>, next_cursor: Option<String>) -> Self {
+        Self::List(SwarmListResponse {
+            swarms,
+            next_cursor,
+        })
+    }
+
+    /// Construct a `Cancel` response, omitting `stopping` when zero.
+    pub fn cancel(swarm: SwarmDetail, stopping: usize) -> Self {
+        Self::Cancel(SwarmCancelResponse {
+            swarm,
+            stopping: (stopping > 0).then_some(stopping),
+        })
+    }
+}
+
+impl Serialize for SwarmResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct OkEnvelope<'a, T: Serialize> {
+            ok: bool,
+            #[serde(flatten)]
+            body: &'a T,
+        }
+        match self {
+            Self::Detail(body) => OkEnvelope { ok: true, body }.serialize(serializer),
+            Self::List(body) => OkEnvelope { ok: true, body }.serialize(serializer),
+            Self::Cancel(body) => OkEnvelope { ok: true, body }.serialize(serializer),
         }
     }
 }

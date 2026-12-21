@@ -210,13 +210,15 @@ pub(crate) async fn handle(
     if workers.iter().any(|w| w.trigger.pubkey != agent) {
         return denied();
     }
-    handler::dispatch(
-        manager,
-        dev.owner,
-        agent,
-        dev,
-        scope.request,
-        Some(proof.pubkey),
+    handler::serialize_outcome(
+        handler::dispatch(
+            manager,
+            dev.owner,
+            agent,
+            dev,
+            scope.request,
+            Some(proof.pubkey),
+        )
+        .await,
     )
-    .await
 }

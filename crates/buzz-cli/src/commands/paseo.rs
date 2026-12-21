@@ -299,8 +299,9 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
             agent,
             action,
         } => {
+            let action = registered_settings::AgentConfigAction::parse(&action, agent)?;
             let manager = Manager::new(client, &manager)?;
-            registered_settings::run(&manager, agent, &action).await
+            registered_settings::run(&manager, action).await
         }
         PaseoCmd::WorkAccounts {
             manager,
@@ -337,17 +338,15 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
             } else {
                 Zeroizing::new(String::new())
             };
-            let manager = Manager::new(client, &manager)?;
-            let report = team::agent_settings::run(
-                client,
-                &manager,
-                &team_journal_dir()?,
-                &agent,
+            let action = team::agent_settings::AgentSettingsAction::parse(
                 &action,
-                &input,
+                input.as_str().to_owned(),
                 revision,
-            )
-            .await?;
+            )?;
+            let manager = Manager::new(client, &manager)?;
+            let report =
+                team::agent_settings::run(client, &manager, &team_journal_dir()?, &agent, action)
+                    .await?;
             println!("{report}");
             Ok(())
         }
@@ -733,6 +732,16 @@ impl Manager {
         )
     }
 
+    /// Send one typed `Op::AgentConfig` request and return the manager's
+    /// success payload.
+    pub(super) async fn call_typed_agent_config(
+        &self,
+        request: &buzz_session_control::AgentConfigRequest,
+    ) -> Result<Value, CliError> {
+        let payload = serde_json::to_value(request).map_err(|_| unavailable())?;
+        self.call(Op::AgentConfig, payload, PROFILE_BUDGET).await
+    }
+
     pub(super) fn relay(&self) -> &str {
         &self.relay
     }
@@ -741,20 +750,29 @@ impl Manager {
 /// The manager's response, or its refusal (`ok: false`) as an error naming
 /// the code.
 fn refusal(response: Value) -> Result<Value, CliError> {
-    if response["ok"] == true {
+    if response.get("ok").and_then(Value::as_bool) == Some(true) {
         return Ok(response);
     }
-    if response["write_indeterminate"] == true {
-        return Err(CliError::Other(
-            "The profile write could not be confirmed. Check profile status before retrying".into(),
-        ));
+    if let Ok(error) = serde_json::from_value::<buzz_session_control::ManagerError>(response) {
+        if error.write_indeterminate {
+            return Err(CliError::Other(
+                "The profile write could not be confirmed. Check profile status before retrying"
+                    .into(),
+            ));
+        }
+        let code = if error.code.is_empty() {
+            "unknown"
+        } else {
+            &error.code
+        };
+        let message = if error.error.is_empty() {
+            "unknown"
+        } else {
+            &error.error
+        };
+        return Err(CliError::Other(format!("{REFUSED} ({code}): {message}")));
     }
-    let text = |key: &str| response[key].as_str().unwrap_or("unknown").to_owned();
-    Err(CliError::Other(format!(
-        "{REFUSED} ({}): {}",
-        text("code"),
-        text("error")
-    )))
+    Err(CliError::Other(format!("{REFUSED} (unknown): unknown")))
 }
 
 /// How a definite manager refusal begins, unlike an ambiguous lost reply.
