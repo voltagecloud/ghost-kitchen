@@ -116,6 +116,8 @@ Deploy matching manager and agent images and start a fresh session. Existing
 Pods retain their original tools. The separate `enable_subagents` option
 controls headless Kubernetes claims and stays off for jobs and routed accounts.
 
+For the eligibility rules, why `enable_subagents=false` does not block this, and the parent's integration duties, see the [recovery and worker delegation guide](recovery-and-worker-delegation.md#delegating-to-workers-from-a-coder).
+
 ## CLI examples
 
 ```sh
