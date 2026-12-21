@@ -366,11 +366,15 @@ mod tests {
             "capacity_full",
             "storage_failed",
             "returned_double_crash",
+            "expired_restart",
+            "expired_returned",
         ] {
             let (owner, sender, worker) = (Keys::generate(), Keys::generate(), Keys::generate());
             let now = Timestamp::now().as_secs();
             let channel = uuid::Uuid::new_v4();
+            let expired = matches!(mode, "expired_restart" | "expired_returned");
             let root = EventBuilder::new(Kind::Custom(9), "private-repository-content")
+                .custom_created_at(Timestamp::from(if expired { now - 361 } else { now }))
                 .tags([
                     Tag::parse(["h", &channel.to_string()]).unwrap(),
                     Tag::public_key(sender.public_key()),
@@ -378,9 +382,9 @@ mod tests {
                 .sign_with_keys(&owner)
                 .unwrap();
             let mut events = vec![root.clone()];
-            let (handoff, result) = testing::exchange(&root, &sender, &worker, now);
+            let (handoff, result) = testing::exchange(&root, &sender, &worker, now, expired);
             let (handoff, result) = if matches!(mode, "follow_up_restart" | "follow_up_returned") {
-                let follow_up = testing::exchange(&result, &sender, &worker, now);
+                let follow_up = testing::exchange(&result, &sender, &worker, now, false);
                 events.extend([handoff, result]);
                 follow_up
             } else {
@@ -416,7 +420,11 @@ mod tests {
             ]);
             if matches!(
                 mode,
-                "returned" | "incoming_return" | "returned_double_crash" | "follow_up_returned"
+                "returned"
+                    | "incoming_return"
+                    | "returned_double_crash"
+                    | "follow_up_returned"
+                    | "expired_returned"
             ) {
                 events.push(result);
             }
@@ -561,7 +569,7 @@ mod tests {
                 auth: auth.clone(),
                 relay: format!("ws://{addr}"),
                 manager: owner.public_key(),
-                handoff_owner: None,
+                handoff_owner: expired.then(|| owner.public_key()),
                 scope: task::Scope {
                     channel,
                     root: root.id,
@@ -580,6 +588,15 @@ mod tests {
                 attributions: Arc::default(),
                 turn_running: Arc::default(),
             });
+            if expired {
+                // The turn was admitted before the proof expired. Recovery must
+                // finish its existing reservation without authorizing new work.
+                assert!(task::session_key(&source, now).is_err());
+                assert!(matches!(
+                    client.authorize(&source).await,
+                    Ok(crate::sharing::Admission::Refused(_))
+                ));
+            }
             if mode == "incoming_return" {
                 assert!(client.is_routine_completion(&source));
                 let delegated = client
@@ -819,6 +836,8 @@ mod tests {
                 if matches!(
                     mode,
                     "restart"
+                        | "expired_restart"
+                        | "expired_returned"
                         | "double_crash"
                         | "returned_double_crash"
                         | "follow_up_restart"
@@ -925,6 +944,7 @@ mod tests {
                 "tool_failed"
                     | "no_return"
                     | "restart"
+                    | "expired_restart"
                     | "follow_up_restart"
                     | "double_crash"
                     | "lookup_recovers"

@@ -230,7 +230,14 @@ impl Client {
         }))
     }
 
+    /// Recognize a signed, in-scope event even after its launch proof expires.
+    /// Status notices and recovery must still be able to finish an accepted
+    /// turn. Only authorize() can admit work, using the current time.
     pub(crate) fn accepts(&self, event: &Event) -> bool {
+        self.matches_task(event, event.created_at)
+    }
+
+    fn matches_task(&self, event: &Event, proof_time: Timestamp) -> bool {
         use buzz_sdk::sharing::task;
         let now = Timestamp::now().as_secs();
         if task::scope(event, self.keys.public_key(), now).ok() != Some(self.scope) {
@@ -239,7 +246,10 @@ impl Client {
         self.handoff_owner.is_none()
             || (matches!(task::origin(event), Ok(Some(_)))
                 && matches!(
-                    (task::completion(event), task::session_key(event, now)),
+                    (
+                        task::completion(event),
+                        task::session_key(event, proof_time.as_secs())
+                    ),
                     (Ok(None), Ok(Some(_))) | (Ok(Some(_)), Ok(None))
                 ))
     }
@@ -571,10 +581,13 @@ impl Client {
 
     /// Return a permanent refusal separately from a retryable transport failure.
     pub(crate) async fn authorize(&self, event: &Event) -> Result<Admission, Error> {
-        if !self.accepts(event) {
-            return Ok(Admission::Refused(
-                "task is outside this bound conversation".into(),
-            ));
+        if !self.matches_task(event, Timestamp::now()) {
+            let reason = if self.handoff_owner.is_some() && self.accepts(event) {
+                "the handoff session proof has expired"
+            } else {
+                "task is outside this bound conversation"
+            };
+            return Ok(Admission::Refused(reason.into()));
         }
         tokio::time::timeout(Duration::from_secs(50), self.exchange(event))
             .await

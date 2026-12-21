@@ -62,6 +62,9 @@ thread, the harness asks the manager to verify each signed same-owner
 handoff and each return, both on receipt and before dispatch. A return
 must match the manager's journal. It cannot start a new full session.
 An ordinary mention from a teammate or sibling does not qualify.
+The five-minute parent proof must be fresh at admission and dispatch.
+An accepted task can still report its result or failure after that window,
+including when the worker restarts.
 
 Deploy the manager in **buzz-sandbox-reaper** first, then the **buzz-agent**
 worker. Older managers cannot attest to these handoffs. Use a new thread
