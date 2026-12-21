@@ -1038,19 +1038,15 @@ async fn attributions_are_dropped_with_their_budget() {
     server.abort();
 }
 
-/// A queued turn is admitted again when it starts: after the owner narrows the
-/// person allowlist, the manager's answer flips and the turn is refused with
-/// the visible reason instead of running.
-#[tokio::test]
-async fn a_queued_turn_is_refused_after_the_allowlist_changes() {
-    const REASON: &str = "the agent's owner has not allowed you to use this agent";
-    let directory = tempfile::tempdir().unwrap();
+async fn signed_manager(
+    responses: Vec<serde_json::Value>,
+) -> (String, PublicKey, tokio::task::JoinHandle<()>) {
     let manager = Keys::generate();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let manager_pub = manager.public_key();
     let server = tokio::spawn(async move {
-        for attempt in 0..2 {
+        for response in responses {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
             socket
@@ -1081,11 +1077,6 @@ async fn a_queued_turn_is_refused_after_the_allowlist_changes() {
                             ))
                             .await
                             .unwrap();
-                        let response = if attempt == 0 {
-                            json!({"ok":true})
-                        } else {
-                            json!({"ok":false,"code":"shared_task_denied","error":REASON})
-                        };
                         let reply =
                             buzz_session_control::Reply::done(opened.request.request_id, response);
                         let reply = buzz_session_control::build_reply(
@@ -1109,6 +1100,21 @@ async fn a_queued_turn_is_refused_after_the_allowlist_changes() {
             }
         }
     });
+    (url, manager_pub, server)
+}
+
+/// A queued turn is admitted again when it starts: after the owner narrows the
+/// person allowlist, the manager's answer flips and the turn is refused with
+/// the visible reason instead of running.
+#[tokio::test]
+async fn a_queued_turn_is_refused_after_the_allowlist_changes() {
+    const REASON: &str = "the agent's owner has not allowed you to use this agent";
+    let directory = tempfile::tempdir().unwrap();
+    let (url, manager_pub, server) = signed_manager(vec![
+        json!({"ok":true}),
+        json!({"ok":false,"code":"shared_task_denied","error":REASON}),
+    ])
+    .await;
     let (client, event) = fixture(url, manager_pub, directory.path().into());
     let channel = client.scope.channel;
     let mut ctx = crate::pool::tests::make_prompt_context_no_owner();
@@ -1143,19 +1149,52 @@ async fn a_queued_turn_is_refused_after_the_allowlist_changes() {
 #[tokio::test]
 async fn duplicate_notice_does_not_claim_the_original_was_refused() {
     let directory = tempfile::tempdir().unwrap();
-    let (client, event) = fixture(
-        "ws://127.0.0.1:1".into(),
-        Keys::generate().public_key(),
-        directory.path().into(),
-    );
-    client.refuse(&event, DUPLICATE).await.unwrap();
+    let (url, manager, server) = signed_manager(vec![json!({
+        "ok": false,
+        "code": "shared_handoff_duplicate",
+        "error": "handoff already admitted; original pickup unknown",
+        "retryable": false,
+    })])
+    .await;
+    let (client, root) = fixture(url, manager, directory.path().into());
+    let sender = Keys::generate();
+    let source = EventBuilder::new(Kind::Custom(9), "delegate this")
+        .tags([
+            Tag::parse(["h", &client.scope.channel.to_string()]).unwrap(),
+            Tag::public_key(sender.public_key()),
+            Tag::parse(["e", &root.id.to_hex(), "", "root"]).unwrap(),
+        ])
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+    let retry = buzz_sdk::sharing::task::handoff(
+        &source,
+        sender.public_key(),
+        client.keys.public_key(),
+        "continue",
+        Timestamp::now().as_secs(),
+    )
+    .unwrap()
+    .sign_with_keys(&sender)
+    .unwrap();
+    let Admission::Refused(reason) = client.authorize(&retry).await.unwrap() else {
+        panic!("duplicate handoff was admitted");
+    };
+    // Close the relay so the signed receipt stays in the durable outbox.
+    server.await.unwrap();
+    client.refuse(&retry, &reason).await.unwrap();
     let mut outbox = notices::Outbox::new(directory.path().into());
     let due = outbox
         .next(Timestamp::now().as_secs() + 60)
         .unwrap()
         .unwrap();
     let notice = due.record();
-    assert_eq!(notice.trigger, event.id);
+    assert_eq!(notice.trigger, retry.id);
+    assert_eq!(notice.event.pubkey, client.keys.public_key());
+    assert!(notice
+        .event
+        .tags
+        .iter()
+        .any(|tag| tag.as_slice() == ["e", &retry.id.to_hex(), "", "reply"]));
     notice.event.verify().unwrap();
     assert!(notice
         .event
