@@ -13,6 +13,10 @@ if [ -z "$IMAGE" ]; then
   docker build -f "$root/voltage/images/paseo-daemon/Dockerfile" -t "$IMAGE" "$root"
 fi
 
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --tmpfs /tmp -v "$(cd "$(dirname "$0")" && pwd):/tmp/runtime-tests:ro" --entrypoint node "$IMAGE" \
+  /tmp/runtime-tests/test-hosted-runtime.mjs
+
 # Usage collector and supported upstream protocol seam, with synthetic data.
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
   --tmpfs /tmp \
