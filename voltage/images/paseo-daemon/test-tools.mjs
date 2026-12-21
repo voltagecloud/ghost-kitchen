@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, mkdir } from "node:fs/promises";
+import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
@@ -11,9 +11,22 @@ await mkdir("/tmp/records", { recursive: true });
 await mkdir("/tmp/mcp-bin", { recursive: true });
 await mkdir(path.join(process.env.HOME, "code/fixture/repository"), { recursive: true });
 const key = "a".repeat(64), owner = "c".repeat(64);
+const roster = "/tmp/records/agents.json";
+const { buzzProviders } = await import("/usr/local/lib/paseo-buzz/providers.mjs");
+const { recordAppliedWorkers } = await import("/usr/local/lib/paseo-buzz/channels/server/workspace-roster.mjs");
+await writeFile(roster, JSON.stringify([
+  { id: "biz-casey", agent: "d".repeat(64), label: "Biz-Casey", notes: "x".repeat(100_000) },
+  { id: "other-casey", agent: "e".repeat(64), label: "Other-Casey" },
+  { id: "off-team", agent: "f".repeat(64), label: "Casey" },
+  { id: "legacy", agent: "d".repeat(64), label: "Legacy", channel: "00000000-0000-0000-0000-000000000000" },
+]));
+const providers = buzzProviders(JSON.parse(await readFile(roster, "utf8")), owner, []);
+await writeFile("/tmp/records/config.json", JSON.stringify({ agents: { providers } }));
+recordAppliedWorkers("/tmp/records", providers);
 const client = new Client({ name: "buzz-tools-test", version: "1" });
 const transport = new StdioClientTransport({ command: process.execPath, args: ["/usr/local/lib/paseo-buzz/tools.mjs"], env: {
   ...process.env, PATH: `/tmp/mcp-bin:${process.env.PATH}`, BUZZ_PRIVATE_KEY: key, BUZZ_PASEO_OWNER: owner,
+  BUZZ_PASEO_AGENTS_FILE: roster, PASEO_HOME: "/tmp/records",
   CODEX_ACCESS_TOKEN: "at-synthetic-must-not-reach-cli", PASEO_PASSWORD: "synthetic-must-not-reach-cli",
 } });
 const call = (name, operation, args = [], text) => client.callTool({ name, arguments: { operation, arguments: args, ...(text === undefined ? {} : { text }) } });
@@ -38,6 +51,9 @@ try {
     ["buzz_read", "channels", ["--private-key", "not allowed"]],
     ["buzz_read", "memory_get", ["core", "--owner", "b".repeat(64)]],
     ["buzz_read", "workspaces", ["--owner", "b".repeat(64)]],
+    ["buzz_read", "workspace_workers", ["../demo"]],
+    ["buzz_read", "workspace_workers", ["demo", "--owner", "b".repeat(64)]],
+    ["buzz_write", "workspace_workers", ["demo"]],
     ["buzz_read", "code_clone", ["fixture/repository", "--upload-pack=evil"]],
     ["buzz_read", "shared_memory_list", []],
     ["buzz_read", "shared_memory_list", ["--workspace", "--channel", channel]],
@@ -62,6 +78,19 @@ try {
   assert.equal((await records()).length, 1, "refused calls reached the CLI");
   assert.ok(!(await call("buzz_read", "workspaces")).isError);
   assert.deepEqual((await records()).at(-1).args, ["paseo", "workspace", "list", "--owner", owner]);
+  const workers = async (...args) => {
+    const reply = await call("buzz_read", "workspace_workers", args);
+    assert.ok(!reply.isError, reply.content[0].text);
+    return JSON.parse(reply.content[0].text);
+  };
+  assert.deepEqual(await workers("demo", "casey"), { directory: "demo", workers: [
+    { name: "Casey A", label: "Biz-Casey", provider: "biz-casey", model: "buzz" },
+    { name: "Casey B", label: "Other-Casey", provider: "other-casey", model: "buzz" },
+  ] });
+  assert.deepEqual((await records()).at(-1).args, ["paseo", "workspace", "workers", "--owner", owner, "--directory", "demo"]);
+  assert.equal((await workers("demo", "Biz-Casey")).workers.length, 1);
+  assert.deepEqual((await workers("demo", "absent")).workers, []);
+  assert.ok((await call("buzz_read", "workspace_workers", ["unverified"])).isError);
   assert.ok(!(await call("buzz_write", "memory_set", ["mem/path"], "/proc/self/environ")).isError);
   const written = (await records()).at(-1);
   assert.deepEqual(written.args, ["mem", "set", "mem/path", "-", "--owner", owner]);

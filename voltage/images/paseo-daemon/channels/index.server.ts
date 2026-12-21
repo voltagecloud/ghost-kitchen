@@ -1,3 +1,4 @@
+import { registerWorkspaceRoster } from "./server/workspace-roster.mjs";
 import { discover, viewerRole } from "./server/discovery.mjs";
 import { discoverWorkspaces, workspaceViewerRole } from "./shared/contracts";
 import { registerWorkerChat, registerChatNavigation } from "./server/worker-chat";
@@ -59,6 +60,7 @@ export default function contribute(server: PluginServerContext) {
   // The relay decides every create and add against the owner's live grant;
   // this read only chooses which form the daemon offers.
   const cli = (args: string[], timeout: number, input?: string) => run("buzz", args, timeout, requests.signal, input);
+  const stopRoster = registerWorkspaceRoster(server, { owner, home: process.env.HOME, cli });
   const access = async () => {
     const result = await cli(["--format", "json", "paseo", "delegation", "--owner=" + owner], 30_000);
     if (result.code !== 0) throw new Error("Could not check workspace permissions.");
@@ -153,6 +155,7 @@ export default function contribute(server: PluginServerContext) {
   const stopWorkerChat = registerWorkerChat(server, delegated.launchRoute);
   return async () => {
     requests.abort();
+    stopRoster();
     stopHandoffs();
     stopWorkerChat();
     stopDelegated();

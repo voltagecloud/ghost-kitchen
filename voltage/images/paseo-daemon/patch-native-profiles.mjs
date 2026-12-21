@@ -30,7 +30,20 @@ export function patchNativeProfiles(store, persisted) {
   nextStore = replaceOnce(nextStore,
     "    const daemon = mergeMutableDaemonPatch(persisted.daemon, patch, persistRelayEnabled);",
     "    const daemon = preserveEditedNotes(persisted.daemon, mergeMutableDaemonPatch(persisted.daemon, patch, persistRelayEnabled), patch);");
-  return { store: nextStore, persisted: patchPersistedSchema(persisted) };
+  return { store: patchWorkerBindings(nextStore), persisted: patchPersistedSchema(persisted) };
+}
+
+// The last synchronous step in the store's rollback boundary runs only
+// after all provider listeners accept the new mapping.
+export function patchWorkerBindings(store) {
+  const start = "            ...this.readSpeech(this.startupPersisted),\n        });";
+  const applied = "                applyRollbacks.push(listener(next, previous, changeDetails));\n            }";
+  const imported = 'import { recordAppliedWorkers } from "/usr/local/lib/paseo-buzz/channels/server/workspace-roster.mjs";\n';
+  const initialized = replaceOnce(store, start, start + "\n        recordAppliedWorkers(this.paseoHome, this.current.providers);");
+  return imported + replaceOnce(initialized, applied, applied + `
+            if (!isEqualValue(previous.providers, next.providers)) {
+                recordAppliedWorkers(this.paseoHome, next.providers);
+            }`);
 }
 
 function patchPersistedSchema(persisted) {

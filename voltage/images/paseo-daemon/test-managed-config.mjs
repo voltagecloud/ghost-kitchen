@@ -45,8 +45,14 @@ test("empty authoritative list removes generated profiles but preserves user pro
   assert.deepEqual(next.daemon.agentProfiles, [{ id: "user", name: "Mine", provider: "codex" }]);
 });
 
+const stockStore = '    const daemon = mergeMutableDaemonPatch(persisted.daemon, patch, persistRelayEnabled);\n' + '        return this.enqueue(() => this.applySupportedPatch(pickSupportedPatchFields(MutableDaemonConfigPatchSchema.parse(typeof partial === "function" ? partial(this.current) : partial))));\n' + "        const persisted = await loadPersistedConfigAsync(this.paseoHome, this.logger);\n        const resolved = this.reloadSource.resolve(persisted);" + `
+            ...this.readSpeech(this.startupPersisted),
+        });
+                applyRollbacks.push(listener(next, previous, changeDetails));
+            }`;
+
 test("stock adapter fails closed on changed seam or repeated patch", () => {
-  const store = '    const daemon = mergeMutableDaemonPatch(persisted.daemon, patch, persistRelayEnabled);\n' + '        return this.enqueue(() => this.applySupportedPatch(pickSupportedPatchFields(MutableDaemonConfigPatchSchema.parse(typeof partial === "function" ? partial(this.current) : partial))));\n' + "        const persisted = await loadPersistedConfigAsync(this.paseoHome, this.logger);\n        const resolved = this.reloadSource.resolve(persisted);";
+  const store = stockStore;
   const persisted = "agentProfiles: z.array(AgentProfileSchema).optional(),";
   const patched = patchNativeProfiles(store, persisted);
   assert.match(patched.store, /await reconcileManagedConfig/);
@@ -80,7 +86,7 @@ test("changes to the roster keep the static prompt and never read the old worksp
 test("package adapter validates both compilation trees before writes", () => {
   const home = mkdtempSync(path.join(os.tmpdir(), "profile-patch-"));
   const roots = [path.join(home, "server/server"), path.join(home, "src/server")];
-  const store = '    const daemon = mergeMutableDaemonPatch(persisted.daemon, patch, persistRelayEnabled);\n' + '        return this.enqueue(() => this.applySupportedPatch(pickSupportedPatchFields(MutableDaemonConfigPatchSchema.parse(typeof partial === "function" ? partial(this.current) : partial))));\n' + "        const persisted = await loadPersistedConfigAsync(this.paseoHome, this.logger);\n        const resolved = this.reloadSource.resolve(persisted);";
+  const store = stockStore;
   const schema = "agentProfiles: z.array(AgentProfileSchema).optional(),";
   try {
     for (const root of roots) {

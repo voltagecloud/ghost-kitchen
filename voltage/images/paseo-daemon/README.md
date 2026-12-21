@@ -442,6 +442,12 @@ The assistant starts new threads through this provider without per-message appro
 To reply in an existing thread, it can use the scoped `buzz_write` tool with `--reply-to`.
 The assistant reads worker profiles and workspaces on demand. For repository sources, it uses the owner-scoped workspace listing. Delegation passes the selected `workspaceId` to `create_agent`.
 
+When you open or resume a foreground assistant in an owner workspace, the channels plugin checks posting membership and adds the current worker labels to that session only. A 2.5 second deadline on the CLI keeps a stalled relay from holding up startup. When verification fails, the assistant sees an explicit unknown status and can retry the lookup. The plugin skips shared channels, background sessions, history and worker opens.
+
+For a named worker in your workspace, the assistant uses `buzz_read` with operation `workspace_workers` and arguments such as `["sales", "Casey"]`. The first argument is the exact directory returned by `workspaces`. The second is an optional case-insensitive part of the name, label or provider ID. The CLI checks the active workspace, signed channel roster, posting roles, owner attestations and archive state. The tool matches these workers to the mounted roster by public key and checks each provider against the applied bridge command, owner, label and channel binding. A stale mapping leaves the whole lookup unverified. It returns only launch labels, names, providers and the model. A legacy provider bound to a different channel is excluded.
+
+Multiple matches need clarification. A failed lookup leaves membership unverified. A successful lookup describes posting membership and leaves team rules and launch permissions in place. It sends no messages and changes no memberships.
+
 Hosted Codex defaults to automatic compaction at 131,072 tokens. For a separate objective the assistant starts a fresh worker thread. Both native providers can pass an exact title, project display name, or directory slug as `name` to `list_workspaces`. Multiple matches still require disambiguation.
 
 The assistant requests `notifyOnFinish` for delegated turns and returns the thread location. Paseo delivers completion, error, and permission notifications. A direct Ghost Kitchen message has no Paseo completion callback.

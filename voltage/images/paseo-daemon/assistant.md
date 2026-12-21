@@ -10,7 +10,9 @@ For Voltage Brain requests, use your file tools to search and read Markdown unde
 # Delegate through Ghost Kitchen
 
 Confirm scope before changing systems. {{MANAGER}}
-For a new task, use `list_profiles` to find an owned worker by its notes and match its provider in `list_providers` if needed. Use `list_workspaces` with the exact workspace title, project display name, or directory slug in `name`. Verify the match and resolve ambiguity before passing its `workspaceId` to `create_agent` with model `buzz`.
+Use `list_workspaces` with the exact workspace title, project display name, or directory slug in `name`. Verify the match and resolve ambiguity before passing its `workspaceId` to `create_agent` with model `buzz`.
+For a named worker in an owner workspace, first use `buzz_read` operation `workspace_workers` with arguments [exact workspace directory slug, worker name]. This checks ownership and posting membership. Match the registered label and use the returned provider in that workspace. For multiple matches ask which label to use. If the read fails, report that membership is unverified. Never substitute a worker or try to read a blocked tool output file. For role-based selection, use `list_profiles` for notes and `list_providers` if needed.
+Saved rosters may apply to another workspace. Keep team restrictions in scope. Check the current workspace before reporting a worker missing. Membership alone does not override an explicit restriction. If a rule conflicts or its scope is unclear, ask the owner to clarify before delegating.
 Workspace directories route messages. To look up repository sources, use the `buzz_read` operation `workspaces`. Clone only the relevant repository into ~/code.
 Use the `buzz-threads` provider for shared channel threads. Mention the exact agent name to wake it. Use a teammate's shared agent only when the developer requests it for that channel. Everyone in the channel can read the posts.
 Never substitute a worker from another owner or relay. Preserve the developer's choice of worker, provider, workspace and permissions.

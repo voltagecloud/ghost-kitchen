@@ -4,6 +4,7 @@ import { draftRequest, stagingRequest, stagingStatus } from "./order-up.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFile } from "node:fs/promises";
+import { directoryPattern, workerArgs, workspaceWorkers } from "./channels/server/workspace-roster.mjs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -75,7 +76,7 @@ const writes = {
   workflow_trigger: [["workflows", "trigger"], ["--workflow", "--inputs"]],
   workflow_decide: [["workflows", "approve"], ["--approval-ref", "--approved", "--note"]],
 };
-const readOperations = [...Object.keys(reads), ...SWARM_READ_OPS, "workspaces", ...MEMORY_READ_OPS, "code_clone", "code_fetch", "code_diff", "code_show"];
+const readOperations = [...Object.keys(reads), ...SWARM_READ_OPS, "workspaces", "workspace_workers", ...MEMORY_READ_OPS, "code_clone", "code_fetch", "code_diff", "code_show"];
 const writeOperations = [...Object.keys(writes), ...SWARM_WRITE_OPS, ...MEMORY_WRITE_OPS];
 const environment = Object.fromEntries(["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "USER",
   "BUZZ_RELAY_URL", "BUZZ_PRIVATE_KEY", "BUZZ_PASEO_OWNER", "BUZZ_AUTH_TAG",
@@ -167,6 +168,14 @@ function invocation(name, input) {
   if (operation === "workspaces") {
     if (args.length || !/^[0-9a-f]{64}$/.test(owner ?? "")) throw new Error("workspace lookup requires an enrolled owner and no arguments");
     return ["/usr/local/bin/buzz", ["paseo", "workspace", "list", "--owner", owner]];
+  }
+  if (operation === "workspace_workers") {
+    if (!/^[0-9a-f]{64}$/.test(owner ?? "") || args.length < 1 || args.length > 2 ||
+        !directoryPattern.test(args[0]) ||
+        (args.length === 2 && (!args[1].trim() || args[1].length > 128))) {
+      throw new Error("workspace_workers requires an enrolled owner, an exact workspace directory and an optional worker name");
+    }
+    return ["/usr/local/bin/buzz", workerArgs(owner, args[0])];
   }
   if (isMemoryOperation(operation)) {
     return buildMemoryInvocation(operation, args, text, owner);
@@ -567,7 +576,7 @@ async function boundedText(response, limit) {
 }
 
 const toolDefs = [
-  { name: "buzz_read", description: "Read Buzz channels, threads, workspaces, workflows, routing-layer swarms (swarm_status, swarm_list), owner-scoped memory (memory_list, memory_get, memory_hash), proactivity status (proactivity_status, proactivity_check [--topic <slug>]), shared NIP-SM memory (shared_memory_list [--workspace|--channel <uuid>], shared_memory_get [<slug>, --workspace|--channel <uuid>]), or code. Flags match the corresponding buzz command. Memory get/hash takes [slug]; code operations take [owner/repository, optional revisions].",
+  { name: "buzz_read", description: "Read Buzz channels, threads, workspaces, workspace_workers [exact owner workspace directory slug, optional worker name] for verified owned workers who can post, workflows, routing-layer swarms (swarm_status, swarm_list), owner-scoped memory (memory_list, memory_get, memory_hash), proactivity status (proactivity_status, proactivity_check [--topic <slug>]), shared NIP-SM memory (shared_memory_list [--workspace|--channel <uuid>], shared_memory_get [<slug>, --workspace|--channel <uuid>]), or code. Flags match the corresponding buzz command. Memory get/hash takes [slug]; code operations take [owner/repository, optional revisions].",
     annotations: { readOnlyHint: true }, operations: readOperations },
   { name: "buzz_write", description: "Send a message, launch/expand/cancel routing-layer swarms (swarm_create, swarm_add with JSON manifest in text; swarm_cancel), modify a workflow, update proactivity state (proactivity_configure, proactivity_record [--topic <slug>, --summary <text>], proactivity_resolve [--topic <slug>, --status accepted|declined], proactivity_reopen [--topic <slug>]), or write owner-scoped relay memory (memory_set, memory_append, memory_patch, memory_remove). Supply exact message/YAML/JSON/memory text inline. Memory patch arguments are [slug, base_hash]; memory_set/memory_append/memory_remove take [slug] (memory_append rejects core). Text is literal; file input is unsupported.",
     annotations: { readOnlyHint: false }, operations: writeOperations },
@@ -662,6 +671,9 @@ server.setRequestHandler("tools/call", async (request, ctx) => {
     }
     if (children.size >= 4) throw new Error("too many concurrent tool operations; retry after a current operation finishes");
     const text = await execute(invocation(request.params.name, request.params.arguments), signal);
+    if (request.params.name === "buzz_read" && request.params.arguments?.operation === "workspace_workers") {
+      return { content: [{ type: "text", text: redact(await workspaceWorkers(text, request.params.arguments.arguments, owner)) }] };
+    }
     if (request.params.name === "buzz_write" && ["swarm_create", "swarm_add"].includes(request.params.arguments?.operation)) {
       await recordSwarmWatch(text);
     }
