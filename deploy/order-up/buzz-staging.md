@@ -75,3 +75,24 @@ Without these adapters keep ingress disabled. The fixtures model them locally.
 From deploy/order-up run python3 -m unittest -v with coincurve installed.
 Add a reviewed PR 140 deploy/order-up directory to PYTHONPATH to exercise
 the optional SQLite controller test with simulated services.
+
+## Durable ingress state: `buzz_store.py`
+
+`Store` implements the bridge's `claim`, `resolve`, `bound_release` and `submission_event` on the
+controller database, so the host does not have to invent them. Run it on the same database as
+PR 140's `approvals` table, one autocommit connection per thread.
+
+- `claim` inserts the signed event ID once. Replays and concurrent deliveries return False.
+- `resolve(origin, scope)` takes one serialized transaction. It reuses an active approval for the
+  same owner and exact scope from either client, else a live pending run, else creates one pending
+  run. Owners never share runs. One thread binds to one scope; a different scope needs a new thread.
+  Revoked or expired approvals are never reused: the same thread gets a new run that needs fresh
+  approval. With `None` it only reads this owner, agent, channel and root binding.
+- The store never writes `approvals`. Only the authenticated approval service does.
+- `submission_event(run)` returns the first claimed event that bound the run, for `progress`.
+
+Pending, not in this change: `access`, `accepted`, `reply_private`, the PR 140 route behind
+`request`, relay subscription, and Paseo's use of the same `approvals` scope string
+(`json.dumps(scope, sort_keys=True)`) so approvals match across both clients.
+
+Test: `python3 -B -m unittest test_buzz_store test_buzz_staging` (needs `coincurve`).
