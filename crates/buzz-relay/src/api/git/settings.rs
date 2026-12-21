@@ -424,12 +424,7 @@ async fn set_default_branch(
                 .await
                 .map_err(backend)?;
             if inserted {
-                crate::handlers::event::fan_out_event_to_local_subscribers(
-                    &state,
-                    auth.tenant.community(),
-                    &stored,
-                )
-                .await;
+                publish_and_fan_out_ref_state(&state, &auth.tenant, repo_name, &stored).await;
             }
         }
         Ok::<(), Response>(())
@@ -445,6 +440,58 @@ async fn set_default_branch(
     Ok(Json(response))
 }
 
+async fn publish_ref_state_with_echo_suppression<PubFn, PubFut, LocalFn, LocalFut>(
+    local_event_ids: &moka::sync::Cache<(buzz_core::tenant::CommunityId, [u8; 32]), ()>,
+    community: buzz_core::tenant::CommunityId,
+    event_id: &nostr::EventId,
+    repo_name: &str,
+    publish: PubFn,
+    fan_out_local: LocalFn,
+) where
+    PubFn: FnOnce() -> PubFut,
+    PubFut: std::future::Future<Output = std::result::Result<(), String>>,
+    LocalFn: FnOnce() -> LocalFut,
+    LocalFut: std::future::Future<Output = ()>,
+{
+    let echo_key = (community, event_id.to_bytes());
+    local_event_ids.insert(echo_key, ());
+    if let Err(err) = publish().await {
+        local_event_ids.invalidate(&echo_key);
+        tracing::warn!(
+            repo = %repo_name,
+            event_id = %event_id,
+            error = %err,
+            "failed to publish kind:30618 default-branch ref state to pubsub"
+        );
+    }
+    fan_out_local().await;
+}
+
+async fn publish_and_fan_out_ref_state(
+    state: &Arc<AppState>,
+    tenant: &buzz_core::tenant::TenantContext,
+    repo_name: &str,
+    stored: &buzz_core::StoredEvent,
+) {
+    let community = tenant.community();
+    publish_ref_state_with_echo_suppression(
+        &state.local_event_ids,
+        community,
+        &stored.event.id,
+        repo_name,
+        || async {
+            state
+                .pubsub
+                .publish_event(tenant, buzz_pubsub::EventTopic::Global, &stored.event)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        },
+        || crate::handlers::event::fan_out_event_to_local_subscribers(state, community, stored),
+    )
+    .await;
+}
+
 pub(super) fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route(
@@ -452,6 +499,70 @@ pub(super) fn router() -> Router<Arc<AppState>> {
             get(get_default_branch).post(set_default_branch),
         )
         .layer(DefaultBodyLimit::max(4096))
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn ref_state_fanout_marks_echo_on_success_and_clears_on_publish_error() {
+        let cache = moka::sync::Cache::new(16);
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let ok_id = nostr::EventId::from_slice(&[1u8; 32]).unwrap();
+        let err_id = nostr::EventId::from_slice(&[2u8; 32]).unwrap();
+
+        let local_called = AtomicBool::new(false);
+        let marked_before_publish = AtomicBool::new(false);
+        publish_ref_state_with_echo_suppression(
+            &cache,
+            community,
+            &ok_id,
+            "demo",
+            || async {
+                marked_before_publish.store(
+                    cache.get(&(community, ok_id.to_bytes())).is_some(),
+                    Ordering::Release,
+                );
+                Ok(())
+            },
+            || async {
+                local_called.store(true, Ordering::Release);
+            },
+        )
+        .await;
+        assert!(
+            marked_before_publish.load(Ordering::Acquire),
+            "echo-suppression mark must be inserted before pubsub publish"
+        );
+        assert!(local_called.load(Ordering::Acquire));
+        assert!(
+            cache.get(&(community, ok_id.to_bytes())).is_some(),
+            "successful cross-pod publish must retain echo-suppression entry"
+        );
+
+        let local_called_on_err = AtomicBool::new(false);
+        publish_ref_state_with_echo_suppression(
+            &cache,
+            community,
+            &err_id,
+            "demo",
+            || async { Err("redis unavailable".to_string()) },
+            || async {
+                local_called_on_err.store(true, Ordering::Release);
+            },
+        )
+        .await;
+        assert!(
+            local_called_on_err.load(Ordering::Acquire),
+            "local fanout must still run when cross-pod publish fails"
+        );
+        assert!(
+            cache.get(&(community, err_id.to_bytes())).is_none(),
+            "failed cross-pod publish must invalidate echo-suppression entry"
+        );
+    }
 }
 
 #[cfg(test)]
