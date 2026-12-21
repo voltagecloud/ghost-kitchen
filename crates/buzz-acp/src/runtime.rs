@@ -133,6 +133,9 @@ fn make_prompt_context(
             } else {
                 config.team_instructions.clone()
             };
+            if can_delegate && sharing.is_some() {
+                team.get_or_insert_default().push_str("\n\nFor ordinary same-owner handoffs in this thread, use the buzz-swarm handoff tool with agent (hex), from (incoming task ID), and message. This takes precedence over agents handoff for that case. Only a picked_up receipt confirms pickup. Report refusals and unknowns accurately.");
+            }
             if can_delegate {
                 team.get_or_insert_default().push_str("\n\nUse the buzz-swarm MCP tools to delegate independent tasks to other registered Buzz personas or duplicate workers. Use personas to find workers, then spawn with a focused brief and a distinct deliverable for each. Use status with its roster name for replies and message for follow-ups. Worker threads are visible to the channel. Keep credentials private. You own the final integration and job outcome.");
             }

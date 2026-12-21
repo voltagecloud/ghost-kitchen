@@ -16,6 +16,16 @@ struct Task {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct Handoff {
+    /// Same-owner agent public key in hex.
+    agent: String,
+    /// Incoming task event ID in this thread.
+    from: String,
+    message: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Spawn {
     title: String,
     /// One to eight workers, up to 24000 bytes of briefs in total.
@@ -52,6 +62,13 @@ fn result(value: Result<serde_json::Value, String>) -> Result<String, ErrorData>
 
 #[tool_router]
 impl Swarm {
+    #[tool(
+        description = "Hand off owner work to a same-owner agent in this thread. Wait for pickup, not completion. Check unknown outcomes before retrying."
+    )]
+    async fn handoff(&self, Parameters(p): Parameters<Handoff>) -> Result<String, ErrorData> {
+        result(self.client.handoff(p.agent, p.from, p.message).await)
+    }
+
     #[tool(
         description = "Look up your owner's remote Buzz personas by name and find your own public key for duplicate workers. The manager checks registration and account availability at launch."
     )]

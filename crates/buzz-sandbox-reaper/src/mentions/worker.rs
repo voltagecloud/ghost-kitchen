@@ -639,6 +639,17 @@ fn failure_notice_with_reset(
     .map_err(|_| Error::Registration)?;
     EventBuilder::new(Kind::Custom(9), text)
         .tags(tags)
+        .tag(
+            Tag::parse([
+                "buzz-handoff-status",
+                if code == "shared_task_denied" {
+                    "refused"
+                } else {
+                    "failed"
+                },
+            ])
+            .map_err(|_| Error::Registration)?,
+        )
         .sign_with_keys(&identity.keys)
         .map_err(|_| Error::Registration)
 }
