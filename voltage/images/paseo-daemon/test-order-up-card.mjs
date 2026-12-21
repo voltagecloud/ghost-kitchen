@@ -1,6 +1,6 @@
-// Run against the plugin from the pinned archive, before the hosted patch.
+// Run against the unpatched plugin from the pinned Order Up archive with
+// native hosted chat replies enabled via ORDER_UP_HOSTED_CHAT_REPLIES=1.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -8,15 +8,24 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 
 const load = createRequire(join(process.env.PASEO_TEST_PREFIX, "package.json"));
+const priorHostedReplies = process.env.ORDER_UP_HOSTED_CHAT_REPLIES;
 process.env.ORDER_UP_HOSTED_CHAT_REPLIES = "1";
 const React = load("react");
 const { act, create } = load("react-test-renderer");
 const dir = mkdtempSync(join(tmpdir(), "order-up-card-"));
-after(() => rmSync(dir, { force: true, recursive: true }));
+after(() => {
+  if (priorHostedReplies === undefined) delete process.env.ORDER_UP_HOSTED_CHAT_REPLIES;
+  else process.env.ORDER_UP_HOSTED_CHAT_REPLIES = priorHostedReplies;
+  rmSync(dir, { force: true, recursive: true });
+});
 for (const file of ["paseo-plugin.json", "client/run-card.tsx", "client/run-notice-label.ts", "server/paseo-threads.ts", "shared/paseo-threads.ts", "server/order-up-http.ts"]) {
   cpSync(join(process.env.ORDER_UP_PLUGIN_DIR, file), join(dir, file));
 }
-execFileSync(process.execPath, [join(import.meta.dirname, "patch-order-up-card.mjs"), dir]);
+
+test("entrypoint exports ORDER_UP_HOSTED_CHAT_REPLIES=1 for native hosted mode", () => {
+  const entrypoint = readFileSync(join(import.meta.dirname, "entrypoint.sh"), "utf8");
+  assert.match(entrypoint, /^export ORDER_UP_HOSTED_CHAT_REPLIES=1$/m);
+});
 
 test("the question wake message identifies the hosted tools and original question", async () => {
   const file = join(dir, "server.cjs");

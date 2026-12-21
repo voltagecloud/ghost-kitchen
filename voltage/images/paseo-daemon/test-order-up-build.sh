@@ -34,12 +34,14 @@ echo 'fn main() { print!("{}", include_str!("../benchmarks/order-up-core/suite.y
 cargo generate-lockfile --offline --manifest-path "$src/Cargo.toml"
 touch "$src/plugin/OVERVIEW.md" "$src/plugin/index.client.tsx" "$src/plugin/index.server.ts"
 if build incomplete; then exit 1; fi
+echo '{"id":"lific-inbox","requirements":{"paseo":">=0.17.3 <0.22.0"}}' >"$src/plugin/paseo-plugin.json"
+if ORDER_UP_REQUIRED=1 build missing-app-req; then exit 1; fi
 echo '{"id":"lific-inbox","requirements":{"paseo":">=0.17.3 <0.22.0","app":">=0.19.0"}}' >"$src/plugin/paseo-plugin.json"
 ORDER_UP_REQUIRED=1 build enabled
 cmp "$src/plugin/paseo-plugin.json" "$tmp/enabled/out/plugin/paseo-plugin.json"
 # Substitute only the download. Exercise the real checksum and extraction.
 mkdir "$tmp/bin"
-echo '{"id":"lific-inbox","requirements":{"paseo":">=0.17.3 <0.22.0"}}' >"$src/plugin/paseo-plugin.json"
+echo '{"id":"lific-inbox","requirements":{"paseo":">=0.17.3 <0.22.0","app":">=0.17.3"}}' >"$src/plugin/paseo-plugin.json"
 tar -czf "$tmp/archive" -C "$tmp" src
 cat >"$tmp/bin/curl" <<'CURL'
 #!/bin/sh

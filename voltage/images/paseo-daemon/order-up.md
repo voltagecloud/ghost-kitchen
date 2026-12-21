@@ -65,9 +65,9 @@ run, question and attempt against the current snapshot. Order Up rejects
 duplicates and stale answers at write time. After a delivery error, check the
 task before retrying. An answer never grants merge or release approval.
 
-The hosted image patches the pinned plugin during packaging. When changing
-the pin, run the card test with the extracted archive and a test prefix
-containing esbuild, React, react-test-renderer and Zod.
+The hosted image enables native hosted chat replies via `ORDER_UP_HOSTED_CHAT_REPLIES=1`
+(no build-time source patching). When changing the pin, run the card test with the
+extracted archive and a test prefix containing esbuild, React, react-test-renderer and Zod.
 
 ```sh
 ORDER_UP_PLUGIN_DIR=/path/to/order-up/plugin PASEO_TEST_PREFIX=/path/to/test-prefix \
