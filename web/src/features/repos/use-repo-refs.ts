@@ -1,7 +1,22 @@
 import { useQuery } from "@tanstack/react-query";
-import { queryEvents, type NostrEvent } from "@/shared/lib/nostr-client";
+import { type NostrEvent, queryEvents } from "@/shared/lib/nostr-client";
 import { relayWsUrl } from "@/shared/lib/relay-url";
+import {
+  fetchRelaySelfPubkey,
+  filterAuthenticRepoRefEvents,
+  isAuthenticRepoRefEvent,
+  RELAY_SELF_CACHE_TTL_MS,
+  resetRelaySelfPubkeyCache,
+} from "./repo-refs-auth";
 import { dedup } from "./use-repos";
+
+export {
+  fetchRelaySelfPubkey,
+  filterAuthenticRepoRefEvents,
+  isAuthenticRepoRefEvent,
+  RELAY_SELF_CACHE_TTL_MS,
+  resetRelaySelfPubkeyCache,
+};
 
 export interface RepoRefs {
   branches: string[];
@@ -49,14 +64,14 @@ function parseRefs(events: NostrEvent[]): RepoRefs {
 }
 
 async function fetchRepoRefs(repoId: string): Promise<RepoRefs> {
-  // TODO: Filter by `authors: [relayPubkey]` once the relay's own pubkey is
-  // exposed to the client. Without this, a user with ReposWrite permission
-  // could publish fake kind:30618 events with spoofed refs.
-  const events = await queryEvents(relayWsUrl(), {
+  const wsUrl = relayWsUrl();
+  const relayPubkey = await fetchRelaySelfPubkey(wsUrl);
+  const events = await queryEvents(wsUrl, {
     kinds: [30618],
+    authors: [relayPubkey],
     "#d": [repoId],
   });
-  return parseRefs(events);
+  return parseRefs(filterAuthenticRepoRefEvents(events, relayPubkey, repoId));
 }
 
 export function useRepoRefs(repoId: string, { preview = false } = {}) {

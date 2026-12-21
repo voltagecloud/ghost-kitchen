@@ -4,18 +4,21 @@
 //! says that one `d` changed; the sync task then reads that artifact's current
 //! head and sends it (NIP-AR Sync rules 3 and 4). Any possible loss of a live
 //! entry ends the sync with `CLOSED "resync: ..."` (rule 5).
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use axum::extract::ws::Message as WsMessage;
 use buzz_auth::Scope;
 use buzz_core::artifact_sync::{ArtifactSyncFilter, MAX_SYNC_EVENTS};
+use buzz_core::tenant::CommunityId;
 use buzz_core::StoredEvent;
-use buzz_pubsub::EventTopic;
+use buzz_pubsub::{EventTopic, PubSubManager};
 use dashmap::DashMap;
 use nostr::{Alphabet, Event, Filter, JsonUtil, Kind, SingleLetterTag};
-use tokio::sync::{Notify, OwnedSemaphorePermit};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
@@ -289,9 +292,260 @@ pub async fn watch_link(state: Arc<AppState>) {
     }
 }
 
+/// Maximum queued live publish retries waiting for a `JoinSet` slot before
+/// backpressure pauses further intake until an active retry completes.
+const MAX_PENDING_PUBLISH_RETRIES: usize = 1024;
+/// Maximum concurrent publish-retry tasks owned by the retry `JoinSet`.
+const MAX_CONCURRENT_PUBLISH_RETRIES: usize = 64;
+/// Initial exponential backoff before the first background retry.
+const PUBLISH_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(100);
+/// Maximum exponential backoff between background retries.
+const PUBLISH_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+struct RetryPublish {
+    tenant: buzz_core::TenantContext,
+    topic: EventTopic,
+    event: Event,
+}
+
+#[derive(Clone, Copy)]
+struct RetryPolicy {
+    queue_capacity: usize,
+    max_concurrent: usize,
+    initial_delay: Duration,
+    max_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            queue_capacity: MAX_PENDING_PUBLISH_RETRIES,
+            max_concurrent: MAX_CONCURRENT_PUBLISH_RETRIES,
+            initial_delay: PUBLISH_RETRY_INITIAL_DELAY,
+            max_delay: PUBLISH_RETRY_MAX_DELAY,
+        }
+    }
+}
+
+/// Lock-free, single-owner `JoinSet` coordinator for failed live Redis publishes.
+///
+/// Satisfies NIP-AR Sync rule 5 without unbounded task leaks:
+/// - Retries every failed publish with capped exponential backoff until it
+///   succeeds or the node stops (`cancel()`), so remote nodes never miss a
+///   committed artifact update during prolonged Redis outages.
+/// - Bounds concurrency cleanly via `JoinSet` size (`max_concurrent`, zero
+///   `Semaphore` or `Mutex`) and bounds memory via channel/backlog backpressure
+///   (`queue_capacity`) instead of dropping failed publishes.
+/// - Soft-deduplicates concurrent retries of the same `(community, event_id)`
+///   and retains each in-flight job by `tokio::task::Id` so even a panicked
+///   retry task is automatically rescheduled until publish succeeds or shutdown.
+/// - `cancel()` (called on `AppState::begin_shutdown`) or dropping the queue
+///   immediately aborts all active retries, even when the backlog is saturated.
+pub(crate) struct PublishRetryQueue {
+    tx: mpsc::Sender<RetryPublish>,
+    cancel: CancellationToken,
+}
+
+impl Drop for PublishRetryQueue {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl PublishRetryQueue {
+    pub(crate) fn new(
+        pubsub: Arc<PubSubManager>,
+        local_event_ids: Arc<moka::sync::Cache<(CommunityId, [u8; 32]), ()>>,
+        artifact_syncs: Arc<ArtifactSyncs>,
+    ) -> Self {
+        Self::with_publisher(
+            RetryPolicy::default(),
+            artifact_syncs,
+            move |tenant, topic, event| {
+                let pubsub = Arc::clone(&pubsub);
+                let local_event_ids = Arc::clone(&local_event_ids);
+                async move { publish_once_with(&pubsub, &local_event_ids, &tenant, topic, &event).await }
+            },
+        )
+    }
+
+    fn with_publisher<F, Fut>(
+        policy: RetryPolicy,
+        artifact_syncs: Arc<ArtifactSyncs>,
+        publish: F,
+    ) -> Self
+    where
+        F: Fn(buzz_core::TenantContext, EventTopic, Event) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        let (tx, mut rx) = mpsc::channel::<RetryPublish>(policy.queue_capacity.max(1));
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let worker_syncs = Arc::clone(&artifact_syncs);
+        let publish = Arc::new(publish);
+
+        tokio::spawn(async move {
+            type RetryKey = (CommunityId, [u8; 32]);
+            struct ScheduledRetry {
+                job: RetryPublish,
+                initial_delay: Duration,
+            }
+
+            let mut active: JoinSet<RetryKey> = JoinSet::new();
+            let mut active_jobs: std::collections::HashMap<tokio::task::Id, ScheduledRetry> =
+                std::collections::HashMap::new();
+            let mut in_flight: HashSet<RetryKey> = HashSet::new();
+            let mut pending: VecDeque<ScheduledRetry> = VecDeque::new();
+
+            let spawn_retry =
+                |active: &mut JoinSet<RetryKey>,
+                 active_jobs: &mut std::collections::HashMap<tokio::task::Id, ScheduledRetry>,
+                 scheduled: ScheduledRetry,
+                 publish: &Arc<F>,
+                 cancel: &CancellationToken| {
+                    let key = (
+                        scheduled.job.tenant.community(),
+                        scheduled.job.event.id.to_bytes(),
+                    );
+                    let job = scheduled.job.clone();
+                    let initial_delay = scheduled.initial_delay;
+                    let publish = Arc::clone(publish);
+                    let cancel = cancel.clone();
+                    let handle = active.spawn(async move {
+                        let mut delay = initial_delay;
+                        loop {
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => return key,
+                                () = tokio::time::sleep(delay) => {}
+                            }
+                            if publish(job.tenant.clone(), job.topic, job.event.clone()).await {
+                                return key;
+                            }
+                            delay = (delay * 2).min(policy.max_delay);
+                        }
+                    });
+                    active_jobs.insert(handle.id(), scheduled);
+                };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    () = worker_cancel.cancelled() => {
+                        active.abort_all();
+                        break;
+                    }
+                    completed = active.join_next_with_id(), if !active.is_empty() => {
+                        match completed {
+                            Some(Ok((id, key))) => {
+                                active_jobs.remove(&id);
+                                in_flight.remove(&key);
+                            }
+                            Some(Err(join_err)) => {
+                                if let Some(mut scheduled) = active_jobs.remove(&join_err.id()) {
+                                    if worker_cancel.is_cancelled() {
+                                        let key = (
+                                            scheduled.job.tenant.community(),
+                                            scheduled.job.event.id.to_bytes(),
+                                        );
+                                        in_flight.remove(&key);
+                                    } else {
+                                        worker_syncs
+                                            .resync_all("resync: live delivery interrupted");
+                                        // Retain the committed event across task panics (NIP-AR
+                                        // Sync rule 5): keep `in_flight` populated and immediately
+                                        // reschedule with backed-off delay so remote nodes never
+                                        // lose the committed update.
+                                        scheduled.initial_delay =
+                                            (scheduled.initial_delay * 2).min(policy.max_delay);
+                                        pending.push_front(scheduled);
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                        while active.len() < policy.max_concurrent {
+                            let Some(next) = pending.pop_front() else {
+                                break;
+                            };
+                            spawn_retry(
+                                &mut active,
+                                &mut active_jobs,
+                                next,
+                                &publish,
+                                &worker_cancel,
+                            );
+                        }
+                    }
+                    maybe_job = rx.recv(), if pending.len() < policy.queue_capacity => {
+                        let Some(job) = maybe_job else {
+                            // Queue owner dropped; stop background retries cleanly.
+                            active.abort_all();
+                            break;
+                        };
+                        let key = (job.tenant.community(), job.event.id.to_bytes());
+                        if !in_flight.insert(key) {
+                            // Soft-dedup: this event already has a retry active or queued.
+                            continue;
+                        }
+                        let scheduled = ScheduledRetry {
+                            job,
+                            initial_delay: policy.initial_delay,
+                        };
+                        if active.len() < policy.max_concurrent {
+                            spawn_retry(
+                                &mut active,
+                                &mut active_jobs,
+                                scheduled,
+                                &publish,
+                                &worker_cancel,
+                            );
+                        } else {
+                            pending.push_back(scheduled);
+                        }
+                    }
+                }
+            }
+        });
+
+        Self { tx, cancel }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    pub(crate) async fn enqueue(
+        &self,
+        tenant: buzz_core::TenantContext,
+        topic: EventTopic,
+        event: Event,
+    ) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        let job = RetryPublish {
+            tenant,
+            topic,
+            event,
+        };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {}
+            res = self.tx.send(job) => {
+                if res.is_ok() {
+                    metrics::counter!("buzz_artifact_sync_publish_retry_total").increment(1);
+                }
+            }
+        }
+    }
+}
+
 /// Publish `stored` to Redis. A failed publish of a kind that syncs consume
-/// is retried in the background until it succeeds or the node stops (rule
-/// 5): order does not matter, because a sync reads the current head.
+/// is retried through `AppState`'s bounded, cancellable `PublishRetryQueue`
+/// until it succeeds or the node stops (NIP-AR Sync rule 5): order does not
+/// matter, because a sync reads the current head.
 pub(crate) async fn publish_reliably(
     state: &Arc<AppState>,
     tenant: &buzz_core::TenantContext,
@@ -304,20 +558,10 @@ pub(crate) async fn publish_reliably(
     if !LIVE_KINDS.contains(&stored.event.kind.as_u16()) {
         return;
     }
-    metrics::counter!("buzz_artifact_sync_publish_retry_total").increment(1);
-    let state = Arc::clone(state);
-    let tenant = tenant.clone();
-    let event = stored.event.clone();
-    tokio::spawn(async move {
-        let mut delay = Duration::from_millis(100);
-        loop {
-            tokio::time::sleep(delay).await;
-            if publish_once(&state, &tenant, topic, &event).await {
-                return;
-            }
-            delay = (delay * 2).min(Duration::from_secs(5));
-        }
-    });
+    state
+        .artifact_sync_publish_retries
+        .enqueue(tenant.clone(), topic, stored.event.clone())
+        .await;
 }
 
 /// One publish attempt. The local-echo mark is set first, so this node does
@@ -328,15 +572,23 @@ async fn publish_once(
     topic: EventTopic,
     event: &Event,
 ) -> bool {
-    state.mark_local_event(tenant.community(), &event.id);
+    publish_once_with(&state.pubsub, &state.local_event_ids, tenant, topic, event).await
+}
+
+async fn publish_once_with(
+    pubsub: &PubSubManager,
+    local_event_ids: &moka::sync::Cache<(CommunityId, [u8; 32]), ()>,
+    tenant: &buzz_core::TenantContext,
+    topic: EventTopic,
+    event: &Event,
+) -> bool {
+    local_event_ids.insert((tenant.community(), event.id.to_bytes()), ());
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_event_publish(tenant.community());
-    match state.pubsub.publish_event(tenant, topic, event).await {
+    match pubsub.publish_event(tenant, topic, event).await {
         Ok(_) => true,
         Err(e) => {
-            state
-                .local_event_ids
-                .invalidate(&(tenant.community(), event.id.to_bytes()));
+            local_event_ids.invalidate(&(tenant.community(), event.id.to_bytes()));
             warn!(event_id = %event.id.to_hex(), "Redis publish failed: {e}");
             false
         }
@@ -1068,5 +1320,348 @@ mod tests {
                 Some("resync: live delivery interrupted")
             );
         }
+    }
+
+    async fn pump_paused_clock(step: Duration, ticks: usize) {
+        for _ in 0..ticks {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(step).await;
+        }
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_queue_deduplicates_bounds_concurrency_and_cancels() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let syncs = Arc::new(ArtifactSyncs::default());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+
+        let queue = PublishRetryQueue::with_publisher(
+            RetryPolicy {
+                queue_capacity: 8,
+                max_concurrent: 2,
+                initial_delay: Duration::from_millis(50),
+                max_delay: Duration::from_millis(50),
+            },
+            Arc::clone(&syncs),
+            {
+                let attempts = Arc::clone(&attempts);
+                let in_flight = Arc::clone(&in_flight);
+                let max_seen = Arc::clone(&max_seen);
+                move |_tenant, _topic, _event| {
+                    let attempts = Arc::clone(&attempts);
+                    let in_flight = Arc::clone(&in_flight);
+                    let max_seen = Arc::clone(&max_seen);
+                    async move {
+                        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_seen.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        true
+                    }
+                }
+            },
+        );
+
+        let tenant = buzz_core::TenantContext::resolved(
+            CommunityId::from_uuid(Uuid::new_v4()),
+            "test.local",
+        );
+        let topic = EventTopic::Channel(Uuid::new_v4());
+        let ev1 = stored(45010, Uuid::new_v4()).event;
+        let ev2 = stored(45010, Uuid::new_v4()).event;
+        let ev3 = stored(45010, Uuid::new_v4()).event;
+
+        // Duplicate enqueue of ev1 collapses via soft-dedup; 3 distinct events stay capped at 2 concurrent.
+        queue.enqueue(tenant.clone(), topic, ev1.clone()).await;
+        queue.enqueue(tenant.clone(), topic, ev1).await;
+        queue.enqueue(tenant.clone(), topic, ev2).await;
+        queue.enqueue(tenant, topic, ev3).await;
+
+        pump_paused_clock(Duration::from_millis(10), 25).await;
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(max_seen.load(Ordering::SeqCst), 2);
+
+        queue.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_queue_retries_across_prolonged_outage_until_remote_delivery_succeeds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let syncs = Arc::new(ArtifactSyncs::default());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let queue = PublishRetryQueue::with_publisher(
+            RetryPolicy {
+                queue_capacity: 4,
+                max_concurrent: 2,
+                initial_delay: Duration::from_millis(20),
+                max_delay: Duration::from_millis(40),
+            },
+            Arc::clone(&syncs),
+            {
+                let attempts = Arc::clone(&attempts);
+                let delivered = Arc::clone(&delivered);
+                move |_tenant, _topic, _event| {
+                    let attempts = Arc::clone(&attempts);
+                    let delivered = Arc::clone(&delivered);
+                    async move {
+                        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n < 15 {
+                            return false;
+                        }
+                        delivered.fetch_add(1, Ordering::SeqCst);
+                        true
+                    }
+                }
+            },
+        );
+
+        let tenant = buzz_core::TenantContext::resolved(
+            CommunityId::from_uuid(Uuid::new_v4()),
+            "test.local",
+        );
+        let topic = EventTopic::Channel(Uuid::new_v4());
+        queue
+            .enqueue(tenant, topic, stored(45010, Uuid::new_v4()).event)
+            .await;
+
+        pump_paused_clock(Duration::from_millis(20), 40).await;
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 15);
+        assert_eq!(delivered.load(Ordering::SeqCst), 1);
+        queue.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_queue_applies_backpressure_and_delivers_all_events_without_dropping() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let syncs = Arc::new(ArtifactSyncs::default());
+        let healthy = Arc::new(AtomicBool::new(false));
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let queue = Arc::new(PublishRetryQueue::with_publisher(
+            RetryPolicy {
+                queue_capacity: 1,
+                max_concurrent: 1,
+                initial_delay: Duration::from_millis(20),
+                max_delay: Duration::from_millis(20),
+            },
+            Arc::clone(&syncs),
+            {
+                let healthy = Arc::clone(&healthy);
+                let delivered = Arc::clone(&delivered);
+                move |_tenant, _topic, _event| {
+                    let healthy = Arc::clone(&healthy);
+                    let delivered = Arc::clone(&delivered);
+                    async move {
+                        if !healthy.load(Ordering::SeqCst) {
+                            return false;
+                        }
+                        delivered.fetch_add(1, Ordering::SeqCst);
+                        true
+                    }
+                }
+            },
+        ));
+
+        let tenant = buzz_core::TenantContext::resolved(
+            CommunityId::from_uuid(Uuid::new_v4()),
+            "test.local",
+        );
+        let topic = EventTopic::Channel(Uuid::new_v4());
+
+        // Producer submits 5 distinct events into a capacity-1 / concurrency-1 queue;
+        // backpressure stalls the producer while Redis is down instead of dropping events.
+        let producer = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            async move {
+                for _ in 0..5 {
+                    queue
+                        .enqueue(tenant.clone(), topic, stored(45010, Uuid::new_v4()).event)
+                        .await;
+                }
+            }
+        });
+
+        pump_paused_clock(Duration::from_millis(20), 5).await;
+        assert!(
+            !producer.is_finished(),
+            "backpressure must stall producer when full"
+        );
+        assert_eq!(delivered.load(Ordering::SeqCst), 0);
+
+        // Once pubsub recovers, all 5 events drain and deliver with zero drops.
+        healthy.store(true, Ordering::SeqCst);
+        pump_paused_clock(Duration::from_millis(20), 20).await;
+        producer.await.unwrap();
+
+        assert_eq!(delivered.load(Ordering::SeqCst), 5);
+        queue.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_queue_recovers_after_publisher_panic_with_single_enqueue() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let syncs = Arc::new(ArtifactSyncs::default());
+        let handle = Arc::new(SyncHandle::new());
+        syncs.insert(Uuid::new_v4(), "s1", Arc::clone(&handle));
+
+        let should_panic = Arc::new(AtomicBool::new(true));
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let queue = PublishRetryQueue::with_publisher(
+            RetryPolicy {
+                queue_capacity: 4,
+                max_concurrent: 2,
+                initial_delay: Duration::from_millis(20),
+                max_delay: Duration::from_millis(40),
+            },
+            Arc::clone(&syncs),
+            {
+                let should_panic = Arc::clone(&should_panic);
+                let delivered = Arc::clone(&delivered);
+                move |_tenant, _topic, _event| {
+                    let should_panic = Arc::clone(&should_panic);
+                    let delivered = Arc::clone(&delivered);
+                    async move {
+                        if should_panic.swap(false, Ordering::SeqCst) {
+                            panic!("simulated publisher panic");
+                        }
+                        delivered.fetch_add(1, Ordering::SeqCst);
+                        true
+                    }
+                }
+            },
+        );
+
+        let tenant = buzz_core::TenantContext::resolved(
+            CommunityId::from_uuid(Uuid::new_v4()),
+            "test.local",
+        );
+        let topic = EventTopic::Channel(Uuid::new_v4());
+        let event = stored(45010, Uuid::new_v4()).event;
+
+        // Exactly one enqueue: even after the first retry task panics, the
+        // coordinator retains the job and delivers it automatically.
+        queue.enqueue(tenant, topic, event).await;
+        pump_paused_clock(Duration::from_millis(20), 6).await;
+
+        assert_eq!(
+            handle.take().resync,
+            Some("resync: live delivery interrupted")
+        );
+        assert_eq!(delivered.load(Ordering::SeqCst), 1);
+        queue.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_queue_drop_stops_worker_even_when_saturated() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let syncs = Arc::new(ArtifactSyncs::default());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let queue = PublishRetryQueue::with_publisher(
+            RetryPolicy {
+                queue_capacity: 1,
+                max_concurrent: 1,
+                initial_delay: Duration::from_millis(20),
+                max_delay: Duration::from_millis(20),
+            },
+            Arc::clone(&syncs),
+            {
+                let attempts = Arc::clone(&attempts);
+                move |_tenant, _topic, _event| {
+                    let attempts = Arc::clone(&attempts);
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        false
+                    }
+                }
+            },
+        );
+
+        let tenant = buzz_core::TenantContext::resolved(
+            CommunityId::from_uuid(Uuid::new_v4()),
+            "test.local",
+        );
+        let topic = EventTopic::Channel(Uuid::new_v4());
+
+        // Fill active (1) + pending (1) so `pending.len() == queue_capacity`
+        // and the coordinator disables `rx.recv()`.
+        queue
+            .enqueue(tenant.clone(), topic, stored(45010, Uuid::new_v4()).event)
+            .await;
+        queue
+            .enqueue(tenant, topic, stored(45010, Uuid::new_v4()).event)
+            .await;
+        pump_paused_clock(Duration::from_millis(20), 2).await;
+        let attempts_before_drop = attempts.load(Ordering::SeqCst);
+        assert!(attempts_before_drop >= 1);
+
+        // Drop without calling `cancel()`: Drop must cancel the coordinator
+        // even though `rx.recv()` is disabled while saturated.
+        drop(queue);
+        pump_paused_clock(Duration::from_millis(20), 10).await;
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            attempts_before_drop,
+            "dropping a saturated queue must stop retries promptly"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_queue_cancel_stops_active_retries_promptly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let syncs = Arc::new(ArtifactSyncs::default());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let queue = PublishRetryQueue::with_publisher(
+            RetryPolicy {
+                queue_capacity: 4,
+                max_concurrent: 2,
+                initial_delay: Duration::from_secs(10),
+                max_delay: Duration::from_secs(10),
+            },
+            Arc::clone(&syncs),
+            {
+                let attempts = Arc::clone(&attempts);
+                move |_tenant, _topic, _event| {
+                    let attempts = Arc::clone(&attempts);
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        false
+                    }
+                }
+            },
+        );
+
+        let tenant = buzz_core::TenantContext::resolved(
+            CommunityId::from_uuid(Uuid::new_v4()),
+            "test.local",
+        );
+        let topic = EventTopic::Channel(Uuid::new_v4());
+        queue
+            .enqueue(tenant, topic, stored(45010, Uuid::new_v4()).event)
+            .await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+
+        queue.cancel();
+        pump_paused_clock(Duration::from_secs(10), 4).await;
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
     }
 }

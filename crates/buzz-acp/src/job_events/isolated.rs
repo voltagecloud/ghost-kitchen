@@ -36,15 +36,27 @@ pub(super) fn bind(producer: &Producer) -> Result<Option<(UnixListener, std::pat
         "isolated observations require a managed journal"
     );
     // Pod replacement must always provide a fresh volume. Never unlink or
-    // take over an existing endpoint. Bind under umask 0o007 so the socket
-    // inode is born without world permissions (no pre-chmod race window).
+    // take over an existing endpoint. Stage the socket inside a private 0o700
+    // sibling directory, chmod it to 0o660, and publish it with hard_link
+    // (atomic no-clobber, zero world-permission window, no process-wide umask).
     let socket = dir.join(buzz_sdk::isolation::OBSERVATIONS_SOCKET_NAME);
-    let previous = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o007));
-    let bind_res = UnixListener::bind(&socket);
-    nix::sys::stat::umask(previous);
-    let listener = bind_res?;
-    fs::set_permissions(&socket, fs::Permissions::from_mode(0o660))?;
+    let listener = bind_group_socket(dir, &socket)?;
     Ok(Some((listener, socket)))
+}
+
+fn bind_group_socket(dir: &Path, socket: &Path) -> Result<UnixListener> {
+    let staging = tempfile::Builder::new()
+        .prefix(".bind-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(dir)?;
+    // Explicitly strip any inherited setgid bit on the private staging dir.
+    fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))?;
+    let staged = staging.path().join("s");
+    let listener = UnixListener::bind(&staged)?;
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o660))?;
+    fs::hard_link(&staged, socket)?;
+    let _ = staging.close();
+    Ok(listener)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -100,4 +112,34 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Vec<Body>> {
         }));
     }
     Ok(bodies)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixStream;
+
+    #[tokio::test]
+    async fn bind_group_socket_sets_mode_660_connects_and_refuses_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("observations.sock");
+
+        let listener = bind_group_socket(dir.path(), &socket).unwrap();
+        let mode = fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660);
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["observations.sock".to_owned()]);
+
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let _client = UnixStream::connect(&socket).await.unwrap();
+        let _ = accept.await.unwrap();
+
+        let err = bind_group_socket(dir.path(), &socket).unwrap_err();
+        let io_err = err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(io_err.kind(), std::io::ErrorKind::AlreadyExists);
+    }
 }

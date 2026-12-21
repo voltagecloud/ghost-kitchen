@@ -18,7 +18,9 @@ async function sha256Hex(value: string): Promise<string> {
 /**
  * Build a NIP-98 Authorization header value.
  *
- * Signed POST bodies include the payload digest required by invite endpoints.
+ * Always attaches a fresh `nonce` tag so repeated same-URL requests within a
+ * 1-second window never collide on the relay's NIP-98 replay guard.
+ * Signed POST bodies also include the SHA-256 payload digest.
  */
 export async function makeNip98AuthHeader(
   url: string,
@@ -28,10 +30,10 @@ export async function makeNip98AuthHeader(
   const tags = [
     ["u", url],
     ["method", method],
+    ["nonce", crypto.randomUUID()],
   ];
   if (options?.body !== undefined) {
     tags.push(["payload", await sha256Hex(options.body)]);
-    tags.push(["nonce", crypto.randomUUID()]);
   }
   const event = await signNostrEvent(
     {

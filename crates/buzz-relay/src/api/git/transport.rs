@@ -1347,7 +1347,6 @@ pub async fn receive_pack(
     body: Body,
 ) -> Result<Response, Response> {
     let repo_name = validate_repo_id(&params.owner, &params.repo)?;
-    let _permit = acquire_git_permit(&state, "receive_pack")?;
     authorize_git_read(
         &state.db,
         auth.tenant.community(),
@@ -1356,6 +1355,7 @@ pub async fn receive_pack(
         repo_name,
     )
     .await?;
+    let _permit = acquire_git_permit(&state, "receive_pack")?;
     let body = decode_git_request_body(&headers, body, state.config.git_max_pack_bytes);
     let pusher_hex = hex::encode(auth.pubkey.to_bytes());
 
@@ -5641,17 +5641,15 @@ mod off_mode_precedence_tests {
                         );
                     }
 
-                    // ── git-receive-pack (POST): same-key admission → git busy 503 ─
+                    // ── git-receive-pack (POST): same-key admission → 404 before permit ─
                     //
-                    // Every `git_semaphore` permit is held, so an admitted request
-                    // stops at `receive_pack` → `acquire_git_permit`, which returns
-                    // exactly 503, `Retry-After: 5`, body `git service busy`, no
-                    // Content-Type, no challenge — before hydration, the
-                    // subprocess, or finalize.  Any NIP-FI denial (401
-                    // `authentication required\n`, 403 `evidence rejected\n` /
-                    // `authorization denied\n`, 503 `authorization unavailable\n`)
-                    // happens in `GitAuth` before the handler and cannot produce
-                    // these bytes.
+                    // `authorize_git_read` runs before `acquire_git_permit` (matching
+                    // `upload_pack`) so unauthorized or absent-repo requests cannot
+                    // consume or starve `git_semaphore` permits. Even with every permit
+                    // held, an admitted request for an absent repo stops at
+                    // `authorize_git_read` → 404 "repository not found" — proving both
+                    // NIP-FI admission succeeded (no 401/403 denial) and permit
+                    // acquisition stays behind authorization.
                     {
                         let held: Vec<_> = std::iter::from_fn(|| {
                             Arc::clone(&state.git_semaphore).try_acquire_owned().ok()
@@ -5676,27 +5674,18 @@ mod off_mode_precedence_tests {
                         drop(held);
                         assert_eq!(
                             s_rp,
-                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                            "git-receive-pack: admitted request MUST reach acquire_git_permit \
-                             → 503 busy. Body: {b_rp:?}"
-                        );
-                        assert_eq!(
-                            h_rp.get("retry-after").and_then(|v| v.to_str().ok()),
-                            Some("5"),
-                            "git-receive-pack: busy 503 carries Retry-After: 5"
-                        );
-                        assert!(
-                            h_rp.get("content-type").is_none(),
-                            "git-receive-pack: busy 503 carries no Content-Type"
+                            axum::http::StatusCode::NOT_FOUND,
+                            "git-receive-pack: admitted request MUST reach authorize_git_read \
+                             → 404 before acquiring git_semaphore. Body: {b_rp:?}"
                         );
                         assert!(
                             h_rp.get("www-authenticate").is_none(),
-                            "git-receive-pack: busy 503 carries no challenge"
+                            "git-receive-pack: 404 carries no challenge"
                         );
                         assert_eq!(
                             b_rp.as_ref(),
-                            b"git service busy",
-                            "git-receive-pack: exact busy body from acquire_git_permit"
+                            b"repository not found",
+                            "git-receive-pack: exact 404 body from authorize_git_read"
                         );
                     }
 
