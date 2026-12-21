@@ -225,13 +225,13 @@ test("phone viewport: an expired grant is told apart and Refresh recovers", { sk
     await page.evaluate(() => { window.__fixture.unavailable = "delegation_inactive"; mountSetup(true); });
     await page.getByText("is not a missing permission").waitFor();
     const shown = await text();
-    assert.match(shown, /renew the grant/);
-    assert.doesNotMatch(shown, /Review permissions/);
+    assert.match(shown, /Hosted daemon → Edit enrollment and credentials → Run setup\. Then come back here and press Refresh/);
+    assert.doesNotMatch(shown, /Review permissions|Credentials & API keys/);
     await fits("hosted-grant-expired");
     await page.evaluate(() => { window.__fixture.granted = true; });
     await (await refresh()).click();
     await page.getByLabel("Channel", { exact: true }).waitFor();
-    assert.doesNotMatch(await text(), /renew the grant/);
+    assert.doesNotMatch(await text(), /Run setup\. Then come back/);
     await fits("hosted-renewed");
     assert.deepEqual(await noWrites(), []);
   } finally { await browser.close(); }

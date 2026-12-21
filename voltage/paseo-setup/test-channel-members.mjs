@@ -868,8 +868,8 @@ test("hosted: an inactive grant is not reported as a missing permission, and a t
   let shown = render(h, { hosted: true });
   assert.match(shown.text, /grant to this hosted daemon is not active/);
   assert.match(shown.text, /not a missing permission/);
-  assert.match(shown.text, /run setup again to renew/);
-  assert.doesNotMatch(shown.text, /Hosted channel permissions/);
+  assert.match(shown.text, /Hosted daemon → Edit enrollment and credentials → Run setup\. Then come back here and press Refresh/);
+  assert.doesNotMatch(shown.text, /Credentials & API keys|Hosted channel permissions|Review permissions/);
   assert.ok(shown.action("Refresh"));
   shown.action("Refresh").props.onPress();
   await h.fail("read");

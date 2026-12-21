@@ -18,7 +18,7 @@ const grantRefused = (stderr: string) =>
 /** Whole-command failures. Each message is fixed; stderr never reaches the client. */
 export function channelMembersFailure(stderr: string): string {
   if (grantRefused(stderr))
-    return "The relay refused this hosted daemon's grant for your owner. On your personal Paseo host, open Ghost Kitchen Setup → Credentials & API keys → Edit enrollment and credentials to check Hosted channel permissions and renew the enrollment if it expired.";
+    return "The relay refused this hosted daemon's grant for your owner. On your enrolled personal host, open Ghost Kitchen Setup. If the grant expired, choose Hosted daemon → Edit enrollment and credentials → Run setup. If it is active, choose Credentials & API keys → Edit enrollment and credentials → Hosted channel permissions to check them.";
   if (stderr.includes("relay_membership_required"))
     return "Ask the Ghost Kitchen operator to admit your owner public key, then check access again.";
   if (stderr.includes("owner's direct signing key"))

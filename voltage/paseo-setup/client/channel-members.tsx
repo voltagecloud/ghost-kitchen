@@ -463,6 +463,9 @@ function readOnlyHint(data: ChannelMembersSnapshot, entry: MemberEntry) {
 export const hostedAgentSharing =
   "Agent sharing is managed on your enrolled personal host under Manage channels and agents → Agents in channels. Manage channel members does not enable it.";
 
+/** The grant is inactive: a pending personal enrollment shows Hosted daemon, not Credentials & API keys. */
+export const renewGrantPath = "On your enrolled personal host, open Ghost Kitchen Setup → Hosted daemon → Edit enrollment and credentials → Run setup";
+
 const reviewPermissionsPath = "Credentials & API keys → Edit enrollment and credentials → Hosted channel permissions → Review permissions";
 
 /** Safe, fixed text for a roster the owner can restore. Never a raw error. */
@@ -480,7 +483,7 @@ export function unavailableRows(reason: ChannelMembersUnavailable) {
         label: "Channel members: unknown.",
         error: "The roster is unavailable because your owner's grant to this hosted daemon is not active. This is not a missing permission.",
         hints: [
-          "On your personal Paseo host, open Ghost Kitchen Setup, choose Credentials & API keys → Edit enrollment and credentials, and run setup again to renew the grant. Then come back here and press Refresh.",
+          `${renewGrantPath}. Then come back here and press Refresh.`,
         ],
       };
 }
