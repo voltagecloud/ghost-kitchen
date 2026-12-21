@@ -199,6 +199,8 @@ case "$1 $2" in
   "auth status") exit 0 ;;
   "release list")
     record_repo "$@"
+    printf '%s\n' "$@" | grep -Fxq -- --exclude-drafts || exit 64
+    if printf '%s\n' "$@" | grep -Fxq -- --exclude-pre-releases; then exit 64; fi
     printf '%s\n' buzz-cli-new buzz-cli-old ;;
   "release view")
     record_repo "$@"
@@ -219,9 +221,9 @@ check_release_repo() {
   [ "$(cat "$STUB_STATE/repos")" = "$(printf '%s %s\n' list "$1" view "$1" download "$1")" ] \
     || die "all release requests must use $1"
 }
-check_release_repo voltagecloud/ghost-kitchen
+check_release_repo voltagecloud/ghost-kitchen-releases
 BUZZ_SETUP_REPO=example/mirror check_release_repo example/mirror
-ok "release discovery and download use Ghost Kitchen or the configured mirror"
+ok "discovery excludes drafts and keeps prereleases on ghost-kitchen-releases and mirrors"
 
 touch "$STUB_STATE/view-error"
 if run; then die "a release API error stops the install"; fi
