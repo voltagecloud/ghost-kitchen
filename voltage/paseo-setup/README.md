@@ -23,7 +23,8 @@ preserves your existing connection settings.
 
 When the installer reports that Ghost Kitchen Setup is running, open it in
 Paseo. New users can [enroll their host](../onboarding.md#first-enrollment).
-For updates, download a fresh copy of the script and run it again.
+For updates, replace the old script with a fresh download. If your browser
+renames the file, run it by its new name, for example `bash "install (1).sh"`.
 
 For other deployments, use [your operator’s bundle](../onboarding.md#other-deployments).
 
@@ -105,6 +106,5 @@ checks that the CLI was compiled for that target, that both executables match
 the platform, and that the helper version and notices are the approved ones.
 For publication, supply the official helper archive so verification can compare the executable byte for byte.
 Private releases require a pinned install for each update. The plugin does not discover them automatically.
-For other deployments, supply the matching installer with
-`BUZZ_SETUP_REPO=<private-repo>`, `--tag buzz-cli-<first-12-hex>` and
-`--revision <full-sha>`.
+Developers install with
+`BUZZ_SETUP_REPO=<private-repo> install.sh --tag buzz-cli-<first-12-hex> --revision <full-sha>`.
