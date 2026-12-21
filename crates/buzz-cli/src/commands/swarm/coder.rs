@@ -440,6 +440,18 @@ mod tests {
 
     #[tokio::test]
     async fn provider_handoff_preserves_receiver_refusal_after_relay_acceptance() {
+        let failure = signed_handoff_receipt("refused").await.unwrap_err();
+        assert!(failure.contains("refused, see receipt"), "{failure}");
+    }
+
+    #[tokio::test]
+    async fn provider_handoff_confirms_signed_pickup() {
+        let response = signed_handoff_receipt("picked_up").await.unwrap();
+        assert_eq!(response["status"], "picked_up");
+        assert!(response["receipt"].is_string());
+    }
+
+    async fn signed_handoff_receipt(status: &'static str) -> Result<Value, String> {
         let owner = Keys::generate();
         let persona = Keys::generate();
         let receiver = Keys::generate();
@@ -492,23 +504,20 @@ mod tests {
                         let Some(id) = filters[0]["#e"][0].as_str() else {
                             return Json(vec![root]);
                         };
-                        Json(vec![EventBuilder::new(Kind::Custom(9), "refusal")
+                        Json(vec![EventBuilder::new(Kind::Custom(9), status)
                             .tag(Tag::parse(["h", &channel]).unwrap())
                             .tag(Tag::parse(["e", &root.id.to_hex(), "", "root"]).unwrap())
                             .tag(Tag::parse(["e", id, "", "reply"]).unwrap())
-                            .tag(Tag::parse(["buzz-handoff-status", "refused"]).unwrap())
+                            .tag(Tag::parse(["buzz-handoff-status", status]).unwrap())
                             .sign_with_keys(&receiver)
                             .unwrap()])
                     }
                 }),
             );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let failure = client
-            .handoff(target.to_hex(), from, "review".into())
-            .await
-            .unwrap_err();
-        assert!(failure.contains("refused, see receipt"), "{failure}");
+        let result = client.handoff(target.to_hex(), from, "review".into()).await;
         server.abort();
+        result
     }
 
     #[tokio::test]
