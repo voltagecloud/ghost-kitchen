@@ -65,6 +65,10 @@ const mockServer = http.createServer((req, res) => {
       res.end(JSON.stringify(runs[0]));
       return;
     }
+    if (req.url === `/api/v1/releases/ghost-kitchen/staging/${runId}`) {
+      res.end(JSON.stringify({ publication: "pending", deployment: "pending", verification: "pending" }));
+      return;
+    }
     if (req.url === "/api/v1/summary") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, leaked_token_must_be_redacted: apiToken }));
@@ -301,6 +305,21 @@ try {
     assert.ok(requests.at(-1).submissionIdHeader?.length >= 8);
 
     const head = "b".repeat(40);
+    const release = [runId, head, "buzz-sandbox-reaper", "buzz-agent"];
+    const initial = requests.length;
+    for (const args of [[runId, head, "production"], [...release, "extra"],
+      [runId, head, "buzz-agent", "buzz-agent"], [runId, "main", "buzz-agent"]]) {
+      assert.ok((await call("order_up_write", "release_staging", args)).isError);
+    }
+    assert.ok((await call("order_up_write", "release_staging", release, "{}")).isError);
+    assert.equal(requests.length, initial);
+    assert.ok(!(await call("order_up_write", "release_staging", release)).isError);
+    assert.equal(requests.at(-1).method, "POST");
+    assert.equal(requests.at(-1).originProofHeader, originProof);
+    assert.deepEqual(requests.at(-1).body, { repository: "voltagecloud/ghost-kitchen",
+      environment: "staging", sha: head, images: ["buzz-agent", "buzz-sandbox-reaper"] });
+    assert.ok(!(await call("order_up_read", "release_status", [runId])).isError);
+    assert.equal(requests.at(-1).method, "GET");
     const result = await call("order_up_read", "run_pr", [runId]);
     assert.deepEqual(JSON.parse(result.content[0].text), { id: runId, head });
     const mismatch = await call("order_up_read", "run_pr", ["33333333-3333-4333-8333-333333333333"]);

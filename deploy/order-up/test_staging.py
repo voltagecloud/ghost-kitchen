@@ -1,0 +1,177 @@
+import json
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import uuid4
+
+from staging import (AGENT, MANAGER, REPO, TARGETS, WORKFLOW, advance, initialize,
+                     plan, prepare_pr, reconcile, scope)
+
+SHA = "1f902b79c7aca3446672f7561d7eb93b565f7005"
+REQUEST = dict(repository=REPO, environment="staging", sha=SHA, images=[AGENT, MANAGER])
+OLD = "sha256:" + "0" * 64
+OWNER = SimpleNamespace(kind="release-controller", owner="fixture-owner")
+
+
+def fixture():
+    snapshot = dict(**REQUEST, complete=True, main=SHA, manager_prerequisites=True,
+                    safe_cutover=True, guard_installed=True, pins={}, ecr={}, runs=[])
+    jobs = {}
+    for i, (image, repo) in enumerate(TARGETS.items(), 1):
+        value = "sha256:" + str(i) * 64
+        snapshot["ecr"][image] = dict(immutable=True, tag="gk-" + SHA, digest=value)
+        jobs[image] = dict(conclusion="success", digest=value, published=True)
+        snapshot["pins"][image] = dict(repository=repo, current=value, running=value,
+                                       healthy=True, exclusive_writer=True, failed=False,
+                                       pr=dict(number=i, digest=value, previous=OLD,
+                                               state="merged", gates_passed=True))
+    snapshot["runs"].append(dict(sha=SHA, workflow=WORKFLOW, repository=REPO, id=1,
+                                 ref="refs/heads/main", conclusion="success", jobs=jobs))
+    snapshot["fresh_sandbox"] = snapshot["ecr"][AGENT]["digest"]
+    return snapshot
+
+
+def unpublished():
+    snapshot = fixture()
+    snapshot["runs"] = []
+    for entry in snapshot["ecr"].values():
+        entry["digest"] = None
+    return snapshot
+
+
+class Staging(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = tmp.name + "/ledger"
+        self.db = sqlite3.connect(self.path)
+        self.addCleanup(self.db.close)
+        initialize(self.db)
+        self.run_id = str(uuid4())
+        with self.db:
+            self.db.execute("INSERT INTO approvals VALUES(?,?,?,?,0)",
+                            (self.run_id, OWNER.owner, scope(self.run_id, REQUEST), int(time.time())+600))
+
+    def tick(self, snapshot, request=REQUEST, principal=OWNER):
+        return reconcile(self.db, principal, self.run_id, request, lambda: snapshot)
+
+    def test_approval(self):
+        for principal in [SimpleNamespace(kind="job", owner=OWNER.owner),
+                          SimpleNamespace(kind=OWNER.kind, owner="other")]:
+            with self.assertRaises(PermissionError):
+                self.tick(fixture(), principal=principal)
+        for delta in [dict(sha="a"*40), dict(images=[AGENT]), dict(environment="production"),
+                      dict(repository="other"), dict(sha="main"), dict(publish=True)]:
+            with self.assertRaises((PermissionError, ValueError)):
+                self.tick(fixture(), REQUEST | delta)
+        for expires, revoked in [(0, 0), (2**40, 1)]:
+            with self.db:
+                self.db.execute("UPDATE approvals SET expires=?, revoked=?", (expires, revoked))
+            with self.assertRaises(PermissionError):
+                self.tick(fixture())
+
+    def test_revoked_during_inventory(self):
+        def observe():
+            with self.db:
+                self.db.execute("UPDATE approvals SET revoked=1")
+            return unpublished()
+        with self.assertRaises(PermissionError):
+            reconcile(self.db, OWNER, self.run_id, REQUEST, observe)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM effects").fetchone()[0], 0)
+
+    def test_failed_conclusion_and_prerequisites(self):
+        data = fixture()
+        data["runs"][0]["conclusion"] = "failure"
+        self.assertEqual(self.tick(data)[0]["step"], "workflow failed")
+        for delta in [dict(safe_cutover=False), dict(manager_prerequisites=False)]:
+            result, action = self.tick(fixture() | delta)
+            self.assertIsNone(action)
+            self.assertEqual(result["verification"], "pending")
+
+    def test_concurrency_and_timeout(self):
+        def submit(_):
+            db = sqlite3.connect(self.path)
+            try:
+                return reconcile(db, OWNER, self.run_id, REQUEST, unpublished)[1]
+            finally:
+                db.close()
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sum(bool(action) for action in pool.map(submit, range(2))), 1)
+        self.assertIsNone(self.tick(unpublished())[1])
+        self.assertEqual(self.tick(fixture())[0]["step"], "complete")
+
+    def test_main_and_provenance(self):
+        for delta in [dict(main="f"*40), dict(guard_installed=False), dict(complete=False)]:
+            self.assertIsNone(self.tick(unpublished() | delta)[1])
+        for delta in [dict(sha="f"*40), dict(conclusion=None), dict(workflow="other")]:
+            data = fixture()
+            data["runs"][0].update(delta)
+            self.assertEqual(self.tick(data)[0]["verification"], "pending")
+        data = fixture()
+        data["ecr"][MANAGER]["digest"] = OLD
+        self.assertEqual(self.tick(data)[0]["step"], "provenance " + MANAGER)
+
+    def test_partial(self):
+        data = fixture()
+        data["runs"][0]["conclusion"] = "failure"
+        data["runs"][0]["jobs"][AGENT]["conclusion"] = "failure"
+        data["ecr"][AGENT]["digest"] = None
+        services = Mock()
+        services.observe.return_value = data
+        services.dispatch.side_effect = TimeoutError()
+        result = advance(self.db, OWNER, self.run_id, REQUEST, services)
+        self.assertIn("Unconfirmed", result["recovery"])
+        advance(self.db, OWNER, self.run_id, REQUEST, services)
+        services.dispatch.assert_called_once()
+        inputs = services.dispatch.call_args.args[1]["inputs"]
+        self.assertEqual(inputs["expected_sha"], SHA)
+        self.assertEqual({k for k, v in inputs.items() if v is True}, {"buzz_agent", "publish"})
+
+    def test_rollout(self):
+        data = fixture()
+        manager = data["pins"][MANAGER]
+        manager["failed"] = True
+        status, action = self.tick(data)
+        self.assertIsNone(action)
+        self.assertEqual(status["deployment"], "failed")
+        self.assertEqual(status["rollback"][MANAGER], OLD)
+        manager.update(failed=False, exclusive_writer=False)
+        self.assertEqual(self.tick(data)[0]["step"], "manager ownership")
+        manager.update(exclusive_writer=True)
+        manager["pr"]["gates_passed"] = False
+        self.assertEqual(self.tick(data)[0]["step"], "PR gates " + MANAGER)
+        manager["pr"]["gates_passed"] = True
+        data["fresh_sandbox"] = OLD
+        self.assertEqual(self.tick(data)[0]["step"], "fresh sandbox")
+
+    def test_pins(self):
+        data = fixture()
+        for pin in data["pins"].values():
+            pin.update(current=OLD, pr=None)
+        for image in [MANAGER, AGENT]:
+            _, action = self.tick(data)
+            self.assertEqual(action["image"], image)
+            self.assertIsNone(self.tick(data)[1])
+            line = "staging = " + OLD + "\n"
+            selector = "staging = {digest}"
+            draft = prepare_pr(action, line+"other\n", selector)
+            self.assertEqual(draft["content"], line.replace(OLD, action["digest"])+"other\n")
+            with self.assertRaises(ValueError):
+                prepare_pr(action, line*2, selector)
+            data["pins"][image] = fixture()["pins"][image]
+        self.assertEqual(self.tick(data)[0]["verification"], "verified")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--dry-run"]:
+        print(json.dumps(dict(fixture=True, request=REQUEST,
+                              result=plan(REQUEST, unpublished() | {
+                                  "main": "119abf6c7da9c7ad8cba898a4ac12c3172776add",
+                                  "guard_installed": False}))))
+    else:
+        unittest.main()

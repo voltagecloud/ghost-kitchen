@@ -223,3 +223,120 @@ offline verifier image alone has no Docker socket or live database.
 The optional runner variables are `GHOST_KITCHEN_RUST_TEST_RUNNER` and
 `GHOST_KITCHEN_IMAGE_RUNNER`. Use isolated runners for untrusted pull requests.
 The workflows do not publish images or deploy a cluster.
+
+## Ghost Kitchen staging releases (integration pending)
+
+The hosted tools send a scoped request. The [controller library](../deploy/order-up/staging.py)
+implements reconciliation and draft preparation. The pinned external
+`tee8z/order-up` server must integrate it before this works live. No release
+credentials or controller code belong in a coding Sandbox. Missing routes
+or authority must stop the request. Never fall back to enqueue, retry, job
+Git, a shell command or a different SHA.
+
+1. Use the existing owner approval service to create a dedicated release UUID.
+   Display the repo, full SHA, image set, staging, expiry and run to the owner.
+   Verify the authenticated human owner and approval signature using the
+   controller's trusted identity registry. Persist the verification receipt,
+   owner, decision time and revocations in the controller audit trail.
+   A ticket, worker result, chat reply or conversation proof cannot grant approval.
+2. From the originating Paseo conversation call `order_up_write` with
+   `release_staging` and positional arguments `[release UUID, full lowercase SHA,
+   "buzz-agent", "buzz-sandbox-reaper"]`. Omit an unselected image.
+   Read `order_up_read release_status` with the same UUID. Neither accepts text.
+3. For both POST and GET on
+   `/api/v1/releases/ghost-kitchen/staging/{uuid}`, the upstream controller must
+   authenticate the scoped local client, verify origin proof and match owner,
+   server, conversation and dedicated run. Deny ordinary job principals.
+   POST accepts exactly `repository`, `environment`, `sha`, `images` as in
+   [the request builder](../voltage/images/paseo-daemon/order-up.mjs).
+   GET only reads recorded state. Persist each status with the run and
+   return it to the original thread, including workflow and PR links,
+   publication, deployment, verification, step and recovery. Report adapter
+   failures by step with sanitized diagnostics. Never return raw logs or tokens.
+
+### Controller and infrastructure requirements
+
+Vendor the reviewed library in a trusted worker or port its contract, update
+the external server and repin the tested archive. Keep it disabled until the
+following adapters and gates are deployed and independently tested.
+
+- Use one durable controller ledger across developers. Call `initialize` once,
+  then use a dedicated SQLite connection per tick on the same single host.
+  For multiple hosts use equivalent serializable transactions in the controller
+  database. Only the authenticated approval service may insert an immutable
+  `approvals` record with run, owner, `scope(run, request)`, Unix expiry in
+  seconds and revoked=0. Mirror revocation synchronously by setting revoked=1.
+  Fail closed if approval freshness is unknown. Construct the principal from
+  authenticated service identity and bound owner. Call `advance` on submission
+  and subsequent controller reconciliations. Enforce current authorization
+  again at each external write, including branch and draft creation.
+- `services.observe()` returns the shape in [the tests](../deploy/order-up/test_staging.py).
+  Require complete, current paginated Actions evidence for workflow_dispatch
+  on main at the requested SHA, including all attempts and pending runs.
+  Match each successful Publish matrix job to the Summary step's
+  `gk-published RUN ATTEMPT SHA IMAGE TAG DIGEST` record. A tag-exists message
+  alone is insufficient. For older images require independently verified
+  equivalent publication evidence. Read only designated staging ECR repositories
+  with DescribeImages and DescribeRepositories. Require immutable tags without
+  exclusions. Only ImageNotFound means absent. Denials and stale observations
+  must never become empty inventory.
+- `services.dispatch(run, intent)` must use a separate restricted broker
+  permitting only POST to `/repos/voltagecloud/ghost-kitchen/actions/workflows/images.yml/dispatches`
+  with the exact ref and inputs returned by the library. Check the reviewed
+  workflow guard exists at that revision before setting `guard_installed`.
+  Preserve protected main, the staging publish variable, image contracts,
+  skills policy and OIDC. Keep AWS write credentials confined to Actions.
+  **Blocked on a maintainer change to images.yml.** The assigned main
+  revision lacks this guard. Keep guard_installed false. Add a string
+  workflow_dispatch input expected_sha with empty default for existing
+  manual callers. Before checkout in the changes job, pass the input via
+  EXPECTED_SHA in the step environment. For dispatches with a nonempty
+  value, fail unless both GITHUB_REF equals refs/heads/main and GITHUB_SHA
+  exactly equals EXPECTED_SHA. Test a moved main and wrong ref. In the
+  Summary step emit the gk-published record above only when RESULT equals
+  Published. Never omit expected_sha to support an older workflow.
+- Confirm the proposed cd manager and voltage-terraform agent mapping with
+  infrastructure owners. Configure fixed staging paths, repositories and
+  unique line templates including the image repository and a single
+  `{digest}` placeholder for the manager and `provider_config.image`.
+  `read_staging_pin(image)` returns file text, template and protected base SHA.
+  `open_draft(run, repo, base, draft)` must verify the base, limit the diff
+  to that digest, use the signed branch writer and reuse any existing branch
+  or PR. Only allow draft creation. Require checks, reviews and normal
+  deployment gates on the actual PR head. No merge, apply or cluster writes.
+- Check BUZZ_AUTH_TAG, gateway adoption and rollback before reaper publication.
+  Require a compatible intermediate pair and a drain-before-start rollout
+  policy before preparing changes. Stop all previous manager writers before
+  starting the replacement. Verify exclusive ownership before updating the
+  agent. With staging-only get/list access, check observed generation, ready
+  replicas, running image IDs and the post-cutover image selected for a fresh
+  Sandbox. Keep verification pending until fresh evidence exists. Replace old
+  harnesses before relying on new status. Follow [shared channel rollout](shared-channel-agents.md#rollout).
+
+### Recovery and fixture run
+
+The ledger reserves each effect before delivery. Never automatically resend
+after a timeout, crash or partial result. Refresh run attempts, immutable
+digests, draft branches, PRs and rollout first. If absence is proven and all
+writers are quiescent, an operator must audit and retire the affected claim
+before an authorized retry. Keep the staging lock on unresolved failures.
+Revocation stops future writes. Inspect outstanding work separately and release
+the lock only after reconciling it. Roll back with reviewed digest reversions
+using the recorded previous pins, checking pair compatibility and draining
+writers again. Preserve old images, checkpoints and handoffs.json. Check
+pre-upgrade assignments manually before resubmitting any work.
+
+Run from the repository root with no network or release credentials.
+
+```sh
+python3 -B deploy/order-up/test_staging.py
+node --test deploy/order-up/staging.test.mjs
+python3 -B deploy/order-up/test_staging.py --dry-run
+```
+
+The LDEV-159 fixture assumes both images absent for
+`1f902b79c7aca3446672f7561d7eb93b565f7005` and main at
+`119abf6c7da9c7ad8cba898a4ac12c3172776add`. It stops at main changed.
+This says nothing about live ECR or Actions. If images are actually missing,
+main-only publishing cannot rebuild that historical revision. Obtain a new
+owner decision. Do not retry PA-21829f3f or run a delegation test.

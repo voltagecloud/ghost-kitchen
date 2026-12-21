@@ -9,3 +9,24 @@ export function orderUpPlugins(enabled, path = "/opt/paseo-buzz/order-up", binar
   }
   return { [id]: { source: "directory", path, enabled: true } };
 }
+
+export function stagingRequest(operation, args, text) {
+  const [run, sha, ...images] = args;
+  const submit = operation === "release_staging";
+  if ((!submit && operation !== "release_status") || text !== undefined ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(run) ||
+      (!submit && args.length !== 1)) {
+    throw new Error("Expected a dedicated release UUID without text");
+  }
+  const path = `/api/v1/releases/ghost-kitchen/staging/${run}`;
+  if (!submit) return { method: "GET", path };
+  if (!/^[a-f0-9]{40}$/.test(sha) || !images.length ||
+      images.some(image => !["buzz-agent", "buzz-sandbox-reaper"].includes(image)) ||
+      new Set(images).size !== images.length) {
+    throw new Error("Expected full lowercase SHA and distinct staging images");
+  }
+  return {
+    method: "POST", path,
+    body: { repository: "voltagecloud/ghost-kitchen", environment: "staging", sha, images: images.sort() },
+  };
+}
