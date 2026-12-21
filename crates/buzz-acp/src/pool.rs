@@ -2478,7 +2478,11 @@ pub async fn run_prompt_task(
     if let Some(root) = observer_thread_root {
         turn_started_payload["threadRootEventId"] = serde_json::json!(root);
     }
-    agent.acp.observe("turn_started", turn_started_payload);
+    // The start frame is ephemeral. A later heartbeat must identify the
+    // same prompts if the gateway missed it during a reconnect.
+    agent
+        .acp
+        .observe("turn_started", turn_started_payload.clone());
 
     // NIP-AT: record this thread turn's ACP traffic and publish it, encrypted
     // to the owner and each live gateway, when the task ends on any path.
@@ -2522,7 +2526,7 @@ pub async fn run_prompt_task(
             turn_id.clone(),
             turn_started_at.clone(),
         ),
-        observer_thread_root.map(str::to_owned),
+        turn_started_payload,
         ctx.turn_liveness_interval,
         Arc::clone(&liveness_state),
     );
@@ -5746,7 +5750,7 @@ async fn run_turn_liveness(
     observer: Option<observer::ObserverHandle>,
     agent_index: Option<usize>,
     mut context: observer::ObserverContext,
-    thread_root_event_id: Option<String>,
+    payload: serde_json::Value,
     interval: Duration,
     state: Arc<Mutex<LivenessState>>,
 ) {
@@ -5774,11 +5778,7 @@ async fn run_turn_liveness(
             return;
         }
         context.session_id = guard.session_id.clone();
-        let payload = match &thread_root_event_id {
-            Some(root) => serde_json::json!({ "threadRootEventId": root }),
-            None => serde_json::json!({}),
-        };
-        observer.emit("turn_liveness", agent_index, &context, payload);
+        observer.emit("turn_liveness", agent_index, &context, payload.clone());
         drop(guard);
     }
 }
@@ -7699,13 +7699,9 @@ pub(crate) mod tests {
             let observer = observer::ObserverHandle::in_process();
             let mut observer_rx = observer.subscribe();
             agent.acp.set_observer(Some(observer.clone()), 0);
-            let batch = FlushBatch {
-                channel_id,
-                scope,
-                events: vec![],
-                cancelled_events: vec![],
-                cancel_reason: None,
-            };
+            let mut batch = one_event_batch(channel_id);
+            batch.scope = scope;
+            let prompt_id = batch.events[0].event.id.to_hex();
             let mut ctx = make_prompt_context_no_owner();
             ctx.turn_liveness_interval = Duration::from_millis(10);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -7780,6 +7776,10 @@ pub(crate) mod tests {
                 "turn start must identify only the canonical thread scope"
             );
             let liveness = liveness.expect("liveness during channel context lookup");
+            assert_eq!(
+                liveness.payload["triggeringEventIds"],
+                serde_json::json!([prompt_id])
+            );
             assert_eq!(
                 liveness.payload.get("threadRootEventId"),
                 expected_root.map(serde_json::Value::from).as_ref(),
@@ -10074,7 +10074,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
                     Some(observer.clone()),
                     Some(0),
                     context,
-                    None,
+                    serde_json::json!({}),
                     Duration::from_secs(10),
                     Arc::clone(&state),
                 )),
@@ -10125,7 +10125,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
                 Some(observer.clone()),
                 Some(0),
                 context,
-                None,
+                serde_json::json!({}),
                 Duration::from_secs(10),
                 Arc::clone(&state),
             )),
@@ -10178,7 +10178,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
                 Some(observer.clone()),
                 Some(0),
                 context,
-                None,
+                serde_json::json!({}),
                 Duration::from_secs(10),
                 Arc::clone(&state),
             )),
@@ -10221,7 +10221,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             Some(observer.clone()),
             Some(0),
             context,
-            None,
+            serde_json::json!({}),
             Duration::ZERO,
             open_liveness_state(),
         );
@@ -10245,7 +10245,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             None,
             None,
             context,
-            None,
+            serde_json::json!({}),
             Duration::from_secs(10),
             open_liveness_state(),
         );
@@ -10285,7 +10285,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             Some(observer.clone()),
             Some(0),
             context,
-            None,
+            serde_json::json!({}),
             Duration::from_secs(10),
             state,
         );

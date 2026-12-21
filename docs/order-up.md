@@ -49,6 +49,19 @@ flowchart LR
     AGENT -.->|"Only when the start request has no ingest URL"| RELAY
 ```
 
+### Hosted worker pickup
+
+A single-agent Paseo session can miss the ephemeral `turn_started` frame.
+The worker repeats `triggeringEventIds` on encrypted `turn_liveness` frames.
+The bridge binds a pending prompt only when the expected agent signs a frame
+for the same channel and prompt ID. Later heartbeats keep the bound turn alive.
+An older worker without those IDs can still refresh an already bound turn.
+
+Deploy both the worker and the Paseo bridge to enable recovery.
+If pickup stays unconfirmed, check the original Buzz thread before resending.
+The worker may still be running. A heartbeat confirms pickup only.
+It cannot attest to a completed review or replace a verdict.
+
 ### Direct control API and telemetry
 
 - Configure `buzz-sandbox-reaper serve` with `--jobs-listen` (`BUZZ_SANDBOX_JOBS_LISTEN`)

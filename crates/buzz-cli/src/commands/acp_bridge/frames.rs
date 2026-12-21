@@ -233,7 +233,10 @@ pub(crate) enum Signal {
     /// Sanitized terminal failure, never raw adapter text.
     TurnFailed { turn_id: String, message: String },
     /// Periodic proof that the turn is still running.
-    Liveness { turn_id: String },
+    Liveness {
+        turn_id: String,
+        triggering: Vec<String>,
+    },
     /// A `session/update` to forward to the ACP client.
     Update { turn_id: String, update: Value },
     /// The remote adapter answered its `session/prompt` with this stop reason
@@ -269,19 +272,27 @@ pub(crate) fn signal_of(event: ObserverEvent) -> Signal {
         return Signal::Ignored;
     };
     match event.kind.as_str() {
-        "turn_started" => Signal::TurnStarted {
-            turn_id,
-            triggering: payload
+        "turn_started" | "turn_liveness" => {
+            let triggering = payload
                 .get("triggeringEventIds")
                 .and_then(Value::as_array)
-                .map(|ids| {
-                    ids.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
-        },
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            if event.kind == "turn_started" {
+                Signal::TurnStarted {
+                    turn_id,
+                    triggering,
+                }
+            } else {
+                Signal::Liveness {
+                    turn_id,
+                    triggering,
+                }
+            }
+        }
         "turn_completed" | "turn_error" | "agent_panic" => {
             let outcome = payload["outcome"].as_str();
             if event.kind == "turn_completed" && matches!(outcome, None | Some("ok" | "cancelled"))
@@ -311,7 +322,6 @@ pub(crate) fn signal_of(event: ObserverEvent) -> Signal {
                 message: format!("Worker failed because {reason}. {action}"),
             }
         }
-        "turn_liveness" => Signal::Liveness { turn_id },
         "acp_read" => acp_read_signal(turn_id, payload),
         _ => Signal::Ignored,
     }

@@ -2058,6 +2058,7 @@ fn observer_events_map_to_bridge_signals() {
             event("turn_liveness", Some("t"), json!({})),
             Signal::Liveness {
                 turn_id: "t".into(),
+                triggering: vec![],
             },
         ),
         (
@@ -2453,6 +2454,65 @@ async fn crash_is_never_a_blank_success() {
 }
 
 #[tokio::test]
+async fn liveness_recovers_a_missed_start_for_the_exact_prompt_once() {
+    let ids = Ids::new();
+    let channel = ids.channel;
+    let mut h = start(&ids, Timing::default());
+    h.relay_tx.send(RelayInbound::Live).await.unwrap();
+    let (new, _) = h
+        .client
+        .request(1, "session/new", json!({"cwd": "/", "mcpServers": []}))
+        .await;
+    let session = new["result"]["sessionId"].as_str().unwrap();
+    h.client.send(prompt(2, session, "review")).await;
+    let root = recv(&mut h.submitted).await.id.to_hex();
+    for (turn, target, payload) in [
+        ("legacy", channel, json!({})),
+        ("stale", channel, json!({"triggeringEventIds": ["old"]})),
+        (
+            "other",
+            Uuid::new_v4(),
+            json!({"triggeringEventIds": [root]}),
+        ),
+        ("current", channel, json!({"triggeringEventIds": [root]})),
+        ("duplicate", channel, json!({"triggeringEventIds": [root]})),
+    ] {
+        h.inject(ids.telemetry(&observer(
+            "turn_liveness",
+            Some(target),
+            Some(turn),
+            payload,
+        )))
+        .await;
+    }
+    h.inject(ids.telemetry(&observer(
+        "acp_read",
+        Some(channel),
+        Some("current"),
+        chunk("verdict"),
+    )))
+    .await;
+    h.inject(ids.telemetry(&observer(
+        "turn_completed",
+        Some(channel),
+        Some("current"),
+        json!({"outcome":"ok"}),
+    )))
+    .await;
+    let (done, notes) = h.client.response(2).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
+    assert_eq!(texts(&notes), ["verdict"]);
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n["params"]["update"]["title"] == "Worker picked up prompt")
+            .count(),
+        1
+    );
+    h.bridge.abort();
+}
+
+#[tokio::test]
 async fn single_agent_startup_timeout_fails_prompt_instead_of_hanging() {
     let ids = Ids::new();
     let mut h = start(
@@ -2474,7 +2534,7 @@ async fn single_agent_startup_timeout_fails_prompt_instead_of_hanging() {
     assert_eq!(reply["error"]["code"], -32603, "expected error: {reply}");
     let message = reply["error"]["message"].as_str().unwrap();
     assert!(
-        message.contains("did not pick up the prompt"),
+        message.contains("Worker pickup unconfirmed") && message.contains("before retrying"),
         "unexpected error: {message}"
     );
     h.bridge.abort();
