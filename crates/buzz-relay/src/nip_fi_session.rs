@@ -56,7 +56,10 @@ pub(crate) enum PairingOutcome {
 
 /// Route-specific resources needed to deliver the pairing denial.
 pub(crate) enum PairingDenialTarget<'a> {
-    Root(&'a ConnectionState),
+    Root {
+        conn: &'a ConnectionState,
+        line_written: Option<&'a std::sync::atomic::AtomicBool>,
+    },
     Audio {
         ws_send: &'a mut futures_util::stream::SplitSink<
             axum::extract::ws::WebSocket,
@@ -108,12 +111,12 @@ pub(crate) async fn enforce_nip_fi_key_pairing(
     // The verdict is claimed before any denial frame is awaited.
     let deny = crate::nip_fi_shadow::pairing_denial(assertion, proven_pubkey);
     match &target {
-        PairingDenialTarget::Root(conn) => conn.community_control.deny_nip_fi_enforce(deny),
+        PairingDenialTarget::Root { conn, .. } => conn.community_control.deny_nip_fi_enforce(deny),
         PairingDenialTarget::Audio { control, .. } => control.deny_nip_fi_enforce(deny),
     }
 
     match target {
-        PairingDenialTarget::Root(conn) => {
+        PairingDenialTarget::Root { conn, line_written } => {
             warn!(
                 conn_id = %conn.conn_id,
                 route = "root",
@@ -121,6 +124,7 @@ pub(crate) async fn enforce_nip_fi_key_pairing(
                 "NIP-FI key pairing mismatch — closing connection"
             );
             crate::access::AuthAttempt::nip42(conn, proven_pubkey, true)
+                .with_line_written(line_written)
                 .reject(conn, crate::metrics::AuthOutcome::PairingMismatch);
             // Use the dedicated terminal channel — guaranteed one free slot even
             // when ctrl_tx (capacity 8) is saturated by ordinary control traffic —
@@ -293,7 +297,10 @@ mod tests {
         let outcome = enforce_nip_fi_key_pairing(
             conn.nip_fi_assertion.as_ref(),
             wrong_pubkey,
-            PairingDenialTarget::Root(conn.as_ref()),
+            PairingDenialTarget::Root {
+                conn: conn.as_ref(),
+                line_written: None,
+            },
         )
         .await;
 
@@ -492,7 +499,10 @@ mod tests {
         let outcome = enforce_nip_fi_key_pairing(
             conn.nip_fi_assertion.as_ref(),
             Keys::generate().public_key(),
-            PairingDenialTarget::Root(conn.as_ref()),
+            PairingDenialTarget::Root {
+                conn: conn.as_ref(),
+                line_written: None,
+            },
         )
         .await;
         assert_eq!(outcome, PairingOutcome::Denied);
@@ -515,7 +525,10 @@ mod tests {
             let outcome = enforce_nip_fi_key_pairing(
                 conn.nip_fi_assertion.as_ref(),
                 proven,
-                PairingDenialTarget::Root(conn.as_ref()),
+                PairingDenialTarget::Root {
+                    conn: conn.as_ref(),
+                    line_written: None,
+                },
             )
             .await;
             assert_eq!(outcome, PairingOutcome::Paired);

@@ -22,7 +22,7 @@
 //! parses as an IP address. It never replaces `peer_addr`.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use buzz_core::CommunityId;
@@ -718,9 +718,10 @@ pub(crate) struct AuthAttempt<'a> {
     client_ip: Option<IpAddr>,
     pubkey: Option<PublicKey>,
     pubkey_verified: bool,
+    line_written: Option<&'a AtomicBool>,
 }
 
-impl AuthAttempt<'_> {
+impl<'a> AuthAttempt<'a> {
     /// A WebSocket login on `conn` by `pubkey`.
     pub(crate) fn nip42(
         conn: &crate::connection::ConnectionState,
@@ -736,6 +737,7 @@ impl AuthAttempt<'_> {
             client_ip: conn.community_control.client_ip(),
             pubkey: Some(pubkey),
             pubkey_verified,
+            line_written: None,
         }
     }
 
@@ -755,6 +757,22 @@ impl AuthAttempt<'_> {
             client_ip: None,
             pubkey,
             pubkey_verified,
+            line_written: None,
+        }
+    }
+
+    /// Attach a per-frame tracker that records whether this attempt settled its
+    /// access line (via logging or an over-budget drop).
+    pub(crate) fn with_line_written(self, line_written: Option<&'a AtomicBool>) -> Self {
+        Self {
+            line_written,
+            ..self
+        }
+    }
+
+    fn mark_line_written(&self) {
+        if let Some(flag) = self.line_written {
+            flag.store(true, Ordering::Release);
         }
     }
 
@@ -796,12 +814,12 @@ impl AuthAttempt<'_> {
         if conn.refusal_budget.auth() {
             self.log(result);
         } else {
-            crate::connection::note_auth_line_written();
+            self.mark_line_written();
         }
     }
 
     pub(crate) fn log(&self, result: AuthResult) {
-        crate::connection::note_auth_line_written();
+        self.mark_line_written();
         let (level, outcome, reason) = result.parts();
         let pubkey = self.pubkey.as_ref().map(PublicKey::to_hex);
         emit!(
@@ -1853,6 +1871,7 @@ pub(crate) mod tests {
                 client_ip: None,
                 pubkey: Some(key),
                 pubkey_verified: false,
+                line_written: None,
             }
             .log(AuthResult::Failed("invalid_signature"));
         });
@@ -1879,6 +1898,7 @@ pub(crate) mod tests {
                 client_ip: None,
                 pubkey: Some(nostr::Keys::generate().public_key()),
                 pubkey_verified: true,
+                line_written: None,
             }
             .log(AuthResult::Success);
         });

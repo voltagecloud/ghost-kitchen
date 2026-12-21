@@ -1,9 +1,8 @@
 //! WebSocket connection lifecycle: semaphore → challenge → recv/send/heartbeat loops → cleanup.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -1511,31 +1510,21 @@ async fn handle_auth_frame(
 ) {
     let span = tracing::info_span!("ws.auth", conn_id = %conn.conn_id);
     let claimed = event.pubkey;
-    AUTH_LINE_WRITTEN
-        .scope(Cell::new(false), async {
-            tokio::select! {
-                biased;
-                _ = conn.cancel.cancelled() => {}
-                _ = handlers::auth::handle_auth(event, Arc::clone(conn), Arc::clone(state))
-                    .instrument(span) => {}
-            }
-            if !AUTH_LINE_WRITTEN.with(Cell::get) {
-                log_aborted_auth(conn, claimed);
-            }
-        })
-        .await;
-}
-
-tokio::task_local! {
-    /// Whether the AUTH frame being handled has logged its access line. The
-    /// connection's auth state cannot answer this: the cancellation watcher
-    /// and the auth timeout end a pending attempt without logging it.
-    static AUTH_LINE_WRITTEN: Cell<bool>;
-}
-
-/// Record that the current AUTH frame logged its line (no-op elsewhere).
-pub(crate) fn note_auth_line_written() {
-    let _ = AUTH_LINE_WRITTEN.try_with(|written| written.set(true));
+    let line_written = AtomicBool::new(false);
+    tokio::select! {
+        biased;
+        _ = conn.cancel.cancelled() => {}
+        _ = handlers::auth::handle_auth_tracked(
+            event,
+            Arc::clone(conn),
+            Arc::clone(state),
+            Some(&line_written),
+        )
+        .instrument(span) => {}
+    }
+    if !line_written.load(Ordering::Acquire) {
+        log_aborted_auth(conn, claimed);
+    }
 }
 
 /// Log an AUTH frame that ended without a decision of its own: cut off by
