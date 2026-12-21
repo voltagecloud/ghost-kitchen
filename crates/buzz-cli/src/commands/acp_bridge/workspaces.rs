@@ -188,7 +188,7 @@ async fn no_channel<R: BridgeRelay>(
 /// Refuse a channel the owner, the bridge signer, or the driven agent (when
 /// there is one) cannot post in, from one strong read of the relay-signed
 /// roster. A guest may read but not post. `what` names the destination.
-async fn require_members<R: BridgeRelay>(
+pub(super) async fn require_members<R: BridgeRelay>(
     relay: &R,
     scope: &Scope,
     channel: Uuid,

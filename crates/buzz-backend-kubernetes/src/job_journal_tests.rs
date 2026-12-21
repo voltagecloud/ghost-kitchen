@@ -655,8 +655,14 @@ async fn eks_job_identity_is_confined_to_the_agent_and_verified_after_admission(
         });
     }
     assert!(matches!(launch.deploy().await, Response::Deploy(_)));
+    if let Target::Managed { defaults, .. } = &mut launch.target {
+        defaults.get_mut("pod_options").unwrap()["brain_reader_accounts"] =
+            json!(["agents/runner"]);
+    }
+    assert!(matches!(launch.deploy().await, Response::Deploy(_)));
     let state = launch.state.lock().unwrap();
     let pod = &state.sandboxes.values().next().unwrap()["spec"]["podTemplate"];
+    assert!(!pod.to_string().contains("brain-"));
     assert_eq!(
         pod["metadata"]["annotations"]["eks.amazonaws.com/skip-containers"],
         "agent,tools"

@@ -40,7 +40,16 @@ impl Config {
         // the exact projection verified again before binding its Secret.
         pod.metadata.annotations.get_or_insert_default().insert(
             "eks.amazonaws.com/skip-containers".into(),
-            "agent,tools".into(),
+            if spec
+                .init_containers
+                .iter()
+                .flatten()
+                .any(|c| c.name == "brain-reader")
+            {
+                "agent,tools,brain-reader".into()
+            } else {
+                "agent,tools".into()
+            },
         );
         spec.volumes.get_or_insert_default().push(Volume {
             name: VOLUME.into(),

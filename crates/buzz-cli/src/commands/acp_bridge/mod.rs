@@ -14,8 +14,8 @@
 //! Buzz thread stays the durable record.
 //!
 //! In thread mode (`--threads`, no `--agent`) a session is any thread of a
-//! channel the owner posts in. A prompt is an ordinary message: it mentions
-//! only the people and agents its text names, and the prompt stays open only
+//! channel the owner posts in. Explicit mentions take precedence. A plain
+//! follow-up can continue a verified one-worker thread. The prompt stays open only
 //! while the agents it mentioned are answering. Everyone else's messages
 //! arrive labelled with their author. No telemetry is read, because other
 //! owners' agents encrypt theirs to their own owner.

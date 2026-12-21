@@ -26,6 +26,8 @@ use super::wire::{self, Inbound, StdinMsg};
 use super::workspaces::{self, Route};
 use crate::error::CliError;
 
+#[path = "followup.rs"]
+mod followup;
 #[path = "history.rs"]
 mod history;
 #[path = "peer_messages.rs"]
@@ -262,6 +264,7 @@ struct PendingPrompt {
     created_at: Option<nostr::Timestamp>,
     /// Whether this prompt created the thread root.
     is_root: bool,
+    unaddressed: bool,
     /// The remote turn whose triggering events include this prompt.
     turn_id: Option<String>,
     stop_reason: Option<String>,
@@ -295,6 +298,7 @@ impl PendingPrompt {
             event_id: None,
             created_at: None,
             is_root: false,
+            unaddressed: false,
             turn_id: None,
             stop_reason: None,
             usage: None,
@@ -1114,6 +1118,7 @@ impl<R: BridgeRelay> Bridge<R> {
         let ops = self.ops.clone();
         let prepares = Arc::clone(&self.prepares);
         let (scope, names) = (self.scope.clone(), Arc::clone(&self.names));
+        let cache = Arc::clone(&self.workspaces);
         let task = tokio::spawn(async move {
             // Wait for a slot: every holder is bounded by the timeout below,
             // and a cancel while preparing ends the prompt, whose late result
@@ -1123,7 +1128,7 @@ impl<R: BridgeRelay> Bridge<R> {
                     tokio::time::sleep(delay).await;
                     tokio::time::timeout(
                         Duration::from_secs(120),
-                        relay.prepare_content(channel, prompt, root),
+                        followup::prepare(relay.as_ref(), &scope, &cache, channel, prompt, root),
                     )
                     .await
                     .unwrap_or_else(|_| {
@@ -1136,13 +1141,16 @@ impl<R: BridgeRelay> Bridge<R> {
                     "message preparation stopped; retry this prompt".into(),
                 )),
             };
-            // Thread mode keeps the prompt open for the agents it mentions.
-            // People are not waited for: they answer in their own time.
-            let awaiting = match &result {
-                Ok(event) if scope.agent.is_none() => {
-                    names.agents(relay.as_ref(), mentioned(&scope, event)).await
+            let (result, awaiting) = match result {
+                Ok((event, mut agents)) => {
+                    if scope.agent.is_none() && agents.is_empty() {
+                        agents = names
+                            .agents(relay.as_ref(), mentioned(&scope, &event))
+                            .await;
+                    }
+                    (Ok(event), agents)
                 }
-                _ => Vec::new(),
+                Err(e) => (Err(e), Vec::new()),
             };
             let _ = ops
                 .send(Op::Prepared {
@@ -1447,6 +1455,7 @@ impl<R: BridgeRelay> Bridge<R> {
                     pending.event_id = Some(event_id.clone());
                     pending.created_at = Some(event.created_at);
                     pending.is_root = is_root;
+                    pending.unaddressed = followup::unaddressed(&event);
                     pending.phase = Phase::Submitting;
                     pending.awaiting = awaiting.into_iter().map(|agent| (agent, false)).collect();
                     job_bind_nonce = pending.job_bind_nonce.take();
@@ -1559,6 +1568,14 @@ impl<R: BridgeRelay> Bridge<R> {
                             }
                         }
                         if done {
+                            if state.pending.as_ref().is_some_and(|p| p.unaddressed) {
+                                let note = "Posted to the thread. To request an agent reply, @mention the agent.";
+                                self.send(wire::session_update(
+                                    &session,
+                                    wire::agent_text_chunk(note),
+                                ))
+                                .await?;
+                            }
                             return self.finish(&session, "end_turn").await;
                         }
                         Ok(())

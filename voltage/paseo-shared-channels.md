@@ -136,7 +136,7 @@ Read markers are replaceable app-data events signed by the gateway, so the relay
 
 - A session is any thread in a workspace channel.
 - `session/load` replays the full thread and labels each person and agent.
-- A prompt posts an ordinary reply in that thread. It wakes only the agents it mentions.
+- A follow-up with no explicit recipients mentions the original worker when the owner or gateway addressed just that worker at the root, it replied, and nobody else has participated or been addressed. The bridge checks signed history, current posting membership and the worker’s owner attestation. Other plain messages post without waking a worker and show a reminder to @mention one.
 - `session/new` posts a new thread root in the workspace channel with no agent mention.
 
 The existing agent mode stays unchanged.

@@ -307,3 +307,101 @@ async fn sessions_without_the_flag_keep_text_chunks() {
         "{note}"
     );
 }
+
+/// A chat opened from the assistant's handoff remains a conversation with the
+/// one worker. The relay, including posts made while disconnected, decides.
+#[tokio::test]
+async fn follow_up_in_imported_worker_chat_uses_only_the_original_owned_worker() {
+    let ids = Ids::new();
+    let home = ids.home.path().to_owned();
+    let (owner, worker, teammate) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let team = Uuid::new_v4();
+    let scope = Scope {
+        agent: None,
+        channel: None,
+        owner: owner.public_key(),
+        ..ids.scope()
+    };
+    let start = now() - 100;
+    let worker_hex = worker.public_key().to_hex();
+    let root = buzz_sdk::build_message(team, "ask Atlas", None, &[&worker_hex], false, &[], &[])
+        .unwrap()
+        .custom_created_at(Timestamp::from(start))
+        .sign_with_keys(&ids.signer)
+        .unwrap();
+    let reply = post(&worker, team, Some(&root), "ready", start + 1, Some(&owner));
+    let members = [
+        owner.public_key(),
+        ids.signer.public_key(),
+        worker.public_key(),
+        teammate.public_key(),
+    ];
+    let mut h = start_scope(
+        scope,
+        Timing {
+            no_telemetry_grace: Duration::from_millis(40),
+            ..Timing::default()
+        },
+    );
+    h.relay_tx.send(RelayInbound::Live).await.unwrap();
+    h.add(channel(&ids.signer, team, &members));
+    h.add([
+        workspace(&owner, "business", team, 10),
+        root.clone(),
+        reply,
+        profile(&worker, "Atlas", Some(&owner)),
+        profile(&teammate, "Sam", None),
+    ]);
+    mkdirs(&home, &["workspaces/business"]);
+    let id = root.id.to_hex();
+    let (loaded, _) = h
+        .client
+        .request(
+            1,
+            "session/load",
+            json!({"sessionId":id,"cwd":home.join("workspaces/business"),"mcpServers":[]}),
+        )
+        .await;
+    assert_eq!(loaded["result"], json!({}), "{loaded}");
+    h.client
+        .send(prompt(
+            2,
+            &id,
+            "What plugins do you see you have access to?",
+        ))
+        .await;
+    let sent = recv(&mut h.submitted).await;
+    sent.verify().unwrap();
+    assert_eq!(tag(&sent, "p")[0][1], worker_hex);
+    assert_eq!(tag(&sent, "e")[0][1], id);
+    assert_eq!(sent.content, "What plugins do you see you have access to?");
+    h.inject(post(
+        &worker,
+        team,
+        Some(&root),
+        "my tools",
+        now(),
+        Some(&owner),
+    ))
+    .await;
+    let (done, notes) = h.client.response(2).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
+    assert!(texts(&notes).iter().any(|text| text.contains("my tools")));
+
+    // Explicit recipients win even if the original agent is the only responder.
+    let other = teammate.public_key().to_hex();
+    h.client
+        .send(prompt(3, &id, &format!("nostr:{other} thoughts?")))
+        .await;
+    let sent = recv(&mut h.submitted).await;
+    assert_eq!(tag(&sent, "p").len(), 1);
+    assert_eq!(tag(&sent, "p")[0][1], other);
+    h.client.response(3).await;
+
+    h.add([post(&teammate, team, Some(&root), "joining", now(), None)]);
+    h.client.send(prompt(4, &id, "thanks")).await;
+    let sent = recv(&mut h.submitted).await;
+    assert!(tag(&sent, "p").is_empty());
+    let (_, notes) = h.client.response(4).await;
+    assert!(texts(&notes)[0].contains("@mention"));
+}

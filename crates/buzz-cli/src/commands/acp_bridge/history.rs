@@ -563,7 +563,7 @@ impl<R: BridgeRelay> Bridge<R> {
 }
 
 /// The thread at `session_id` and the channel of its root.
-async fn load_events<R: BridgeRelay>(
+pub(super) async fn load_events<R: BridgeRelay>(
     relay: &R,
     scope: &Scope,
     workspaces: &workspaces::Cache,
