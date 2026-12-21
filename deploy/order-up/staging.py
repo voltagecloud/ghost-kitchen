@@ -28,6 +28,9 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS approvals(
             run TEXT PRIMARY KEY, owner TEXT NOT NULL, scope TEXT NOT NULL,
             expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS submissions(
+            origin TEXT PRIMARY KEY, run TEXT NOT NULL, owner TEXT NOT NULL,
+            scope TEXT NOT NULL, received INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS effects(
             resource TEXT PRIMARY KEY, run TEXT NOT NULL, owner TEXT NOT NULL,
             intent TEXT NOT NULL, created INTEGER NOT NULL);
@@ -186,7 +189,7 @@ def reconcile(db, principal, run, request, observe, services=None):
             raise RuntimeError("reconcile active staging release first")
         prior = report(db, run)
         generation, busy = db.execute("SELECT generation, delivering FROM controller").fetchone()
-        if busy or (prior and prior["deployment"] == "failed"):
+        if busy or (prior and (prior["deployment"] == "failed" or prior["step"] == "complete")):
             return prior, None
         generation += 1
         db.execute("UPDATE controller SET generation=?", (generation,))
@@ -295,13 +298,44 @@ def release_route(db, method, path, body, credentials, controller):
             or approval.revoked is not False or approval.expires <= time.time()):
         raise PermissionError("active owner approval required")
     expected = scope(run, approval.request)
+    # The authenticated origin is derived from verified ingress metadata only.
+    # An approval may explicitly bind several entry points to one release.
+    origin = principal.origin
+    if (principal.direct is not True or principal.author != principal.owner
+            or origin[0] not in ("buzz", "paseo") or len(origin) != 4
+            or not all(isinstance(value, str) and value for value in origin)
+            or origin not in approval.origins):
+        raise PermissionError("unbound release origin")
     if method == "GET":
         authorize(db, run, principal.owner, expected)
         return report(db, run)
     if scope(run, body) != expected:
         raise PermissionError("approval scope mismatch")
     with db:
+        key = json.dumps(origin)
+        db.execute("INSERT OR IGNORE INTO submissions VALUES(?,?,?,?,?)",
+                   (key, run, principal.owner, expected, int(time.time())))
+        previous = db.execute("SELECT run,owner,scope FROM submissions WHERE origin=?",
+                              (key,)).fetchone()
+        if tuple(previous) != (run, principal.owner, expected):
+            raise PermissionError("origin already consumed")
         db.execute("INSERT OR IGNORE INTO approvals VALUES(?,?,?,?,0)",
                    (run, principal.owner, expected, approval.expires))
         authorize(db, run, principal.owner, expected)
-    return advance(db, principal, run, body, controller.services(run, expected))
+    return resume_release(db, run, controller)
+
+
+def resume_release(db, run, controller):
+    """Trusted worker tick for an already admitted request. Never accept a job body."""
+    row = db.execute("SELECT owner,scope FROM submissions WHERE run=? LIMIT 1",
+                     (run,)).fetchone()
+    if not row:
+        raise PermissionError("missing release submission")
+    owner, expected = row
+    from types import SimpleNamespace
+    principal = SimpleNamespace(kind="release-controller", owner=owner)
+    approval = controller.verified_approval(run, owner)
+    if (approval.run != run or approval.owner != owner or approval.revoked is not False
+            or not approval.expires > time.time() or scope(run, approval.request) != expected):
+        raise PermissionError("inactive release")
+    return advance(db, principal, run, json.loads(expected), controller.services(run, expected))

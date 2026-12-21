@@ -254,6 +254,25 @@ Git, a shell command or a different SHA.
    publication, deployment, verification, step and recovery. Report adapter
    failures by step with sanitized diagnostics. Never return raw logs or tokens.
 
+### Direct Buzz and Paseo admission
+
+The external gateway must resolve the named agent, check current owner
+and channel membership, verify the original signed human event and reject
+forwards. If the scope is ambiguous, ask for the missing fields in the
+originating thread before requesting approval. Present the same approval
+card there as in Paseo. Map both authenticated entry points to one release
+UUID. Never infer approval from a mention. Send the same POST and GET above
+and relay status changes only to the authorized originating thread.
+
+The trusted authenticator supplies author, owner, direct and an origin tuple
+(surface buzz or paseo, enrolled agent ID, scoped thread or conversation ID,
+original request ID). Bind these to the authenticated server and signed
+request. The approval registry returns the allowed origin tuples in origins.
+Do not accept these fields from the JSON body. The submissions table binds
+each origin to one run and scope. Schedule resume_release with that run
+until terminal status, including after restart. Only the trusted controller
+can schedule ticks. Completed submissions return their recorded result.
+
 ### Controller and infrastructure requirements
 
 The server pin remains 3bf83f662f4120196271828a2b497d7f6b45536d.

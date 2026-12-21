@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 from staging import (AGENT, MANAGER, REPO, TARGETS, WORKFLOW, advance, initialize,
-                     plan, prepare_pr, reconcile, scope, release_route, report)
+                     plan, prepare_pr, reconcile, scope, release_route, resume_release, report)
 
 SHA = "1f902b79c7aca3446672f7561d7eb93b565f7005"
 REQUEST = dict(repository=REPO, environment="staging", sha=SHA, images=[AGENT, MANAGER])
@@ -207,20 +207,40 @@ class Staging(unittest.TestCase):
         run = str(uuid4())
         path = "/api/v1/releases/ghost-kitchen/staging/" + run
         controller = Mock()
-        controller.authenticate.side_effect = lambda token, *_: (
-            OWNER if token == "fixture" else SimpleNamespace(kind="job"))
+        buzz = ("buzz", "agent", "thread", "event")
+        paseo = ("paseo", "agent", "conversation", "request")
+
+        def authenticate(token, *_):
+            if token == "job":
+                return SimpleNamespace(kind="job")
+            origin = paseo if token == "paseo" else buzz
+            if token == "other":
+                origin = ("buzz", "other", "thread", "event")
+            return SimpleNamespace(**vars(OWNER), origin=origin, direct=token != "forward",
+                                   author="other" if token == "spoof" else OWNER.owner)
+
+        controller.authenticate.side_effect = authenticate
         approval = SimpleNamespace(run=run, owner=OWNER.owner, request=REQUEST,
-                                   expires=int(time.time())+600, revoked=False)
+                                   origins=[buzz, paseo], expires=int(time.time())+600, revoked=False)
         controller.verified_approval.return_value = approval
         services = controller.services.return_value
-        services.observe.side_effect = [unpublished(), fixture()]
-        with self.assertRaises(PermissionError):
-            release_route(self.db, "POST", path, REQUEST, "job", controller)
-        for step in ["publish", "complete"]:
-            status = release_route(self.db, "POST", path, REQUEST, "fixture", controller)
-            self.assertEqual(status["step"], step)
-            self.assertEqual(release_route(self.db, "GET", path, None, "fixture", controller), status)
+        services.observe.side_effect = [unpublished(), unpublished(), fixture()]
+        for token in ("job", "forward", "other", "spoof"):
+            with self.assertRaises(PermissionError):
+                release_route(self.db, "POST", path, REQUEST, token, controller)
+        services.observe.assert_not_called()
+        for token in ("buzz", "paseo"):
+            status = release_route(self.db, "POST", path, REQUEST, token, controller)
+            self.assertEqual(status["step"], "publish")
+            self.assertEqual(release_route(self.db, "GET", path, None, token, controller), status)
+        status = resume_release(self.db, run, controller)
+        self.assertEqual(status["step"], "complete")
+        self.assertEqual(release_route(self.db, "POST", path, REQUEST, "buzz", controller), status)
         services.dispatch.assert_called_once()
+        approval.run = str(uuid4())
+        with self.assertRaises(PermissionError):
+            release_route(self.db, "POST", path.replace(run, approval.run), REQUEST, "buzz", controller)
+        approval.run = run
         approval.revoked = True
         with self.assertRaises(PermissionError):
             release_route(self.db, "POST", path, REQUEST, "fixture", controller)
