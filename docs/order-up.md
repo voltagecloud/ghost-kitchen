@@ -281,16 +281,19 @@ can schedule ticks. Completed submissions return their recorded result.
 
 ### Controller and infrastructure requirements
 
-The server pin remains 3bf83f662f4120196271828a2b497d7f6b45536d.
+The [server pin](../voltage/images/paseo-daemon/order-up-source.env)
+includes Order Up through [#171](https://github.com/tee8z/order-up/pull/171).
+These changes do not add staging release routes.
 Keep live activation blocked. Do not pass `ORDER_UP_STAGING_RELEASES`
 through the hosted provider configuration until upstream registers both
 methods with `release_route` or its equivalent and the gates below pass.
-Review activation separately. Implement `authenticate` against the scoped client and signed origin, `verified_approval` against the live owner
+Review activation separately. Implement `authenticate` against the scoped
+client and signed origin, `verified_approval` against the live owner
 registry and `services(run, expected)` against the restricted broker.
 The route tests simulate these dependencies. They do not verify real signatures.
-Run the authenticated request through status against that server before
-changing the archive revision and checksum in
-`voltage/images/paseo-daemon/order-up-source.env`.
+Before activating a release-capable archive, exercise an authenticated
+request through status against that exact server revision and verify its
+archive checksum.
 
 Vendor the reviewed library in a trusted worker or port its contract, update
 the external server and repin the tested archive. Keep it disabled until the
