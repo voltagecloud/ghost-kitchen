@@ -3,13 +3,81 @@
 //! Feedback retains its source [`CommunityId`] as provenance, but is not a
 //! community moderation concern and is never inserted into the events table.
 
+use std::fmt;
+use std::str::FromStr;
+
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row as _};
 use uuid::Uuid;
 
-use crate::{error::Result, CommunityId, Db};
+use crate::{
+    error::{DbError, Result},
+    CommunityId, Db,
+};
+
+/// Supported product-feedback categories matching the relay validation
+/// vocabulary and persisted `product_feedback.category` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FeedbackCategory {
+    /// Bug report (`"bug"`).
+    Bug,
+    /// Positive feedback (`"praise"`).
+    Praise,
+    /// Improvement or rough-edge report (`"needs-work"`).
+    NeedsWork,
+}
+
+impl FeedbackCategory {
+    /// Every supported feedback category.
+    pub const ALL: [Self; 3] = [Self::Bug, Self::Praise, Self::NeedsWork];
+
+    /// Canonical wire and database string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bug => "bug",
+            Self::Praise => "praise",
+            Self::NeedsWork => "needs-work",
+        }
+    }
+
+    /// Decode a persisted or wire feedback category string.
+    pub fn parse(raw: &str) -> Result<Self> {
+        raw.parse()
+            .map_err(|_| DbError::InvalidData(format!("unsupported feedback category: {raw:?}")))
+    }
+}
+
+impl fmt::Display for FeedbackCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for FeedbackCategory {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "bug" => Ok(Self::Bug),
+            "praise" => Ok(Self::Praise),
+            "needs-work" => Ok(Self::NeedsWork),
+            _ => Err("unsupported feedback category"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FeedbackCategory {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
 
 /// Validated fields from an accepted product-feedback event.
 #[derive(Debug, Clone)]
@@ -19,7 +87,7 @@ pub struct NewProductFeedback<'a> {
     /// Authenticated submitter's Nostr pubkey (32 bytes).
     pub submitter_pubkey: &'a [u8],
     /// Optional category from the relay-validated vocabulary.
-    pub category: Option<&'a str>,
+    pub category: Option<FeedbackCategory>,
     /// Required free-text feedback body.
     pub body: &'a str,
     /// Full validated event tags (attachments and diagnostics metadata included).
@@ -40,7 +108,7 @@ pub struct ProductFeedbackRecord {
     /// Signed submitter pubkey.
     pub submitter_pubkey: String,
     /// Optional feedback category.
-    pub category: Option<String>,
+    pub category: Option<FeedbackCategory>,
     /// Feedback body.
     pub body: String,
     /// Full source tags, including attachment and diagnostics metadata.
@@ -76,7 +144,7 @@ pub async fn insert(
     .bind(community.as_uuid())
     .bind(feedback.event_id)
     .bind(feedback.submitter_pubkey)
-    .bind(feedback.category)
+    .bind(feedback.category.map(FeedbackCategory::as_str))
     .bind(feedback.body)
     .bind(feedback.tags)
     .bind(feedback.event_created_at)
@@ -103,12 +171,16 @@ pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<ProductFeedbackRecord
 
     rows.into_iter()
         .map(|row| {
+            let category = row
+                .try_get::<Option<String>, _>("category")?
+                .map(|raw| FeedbackCategory::parse(&raw))
+                .transpose()?;
             Ok(ProductFeedbackRecord {
                 id: row.try_get("id")?,
                 community_id: row.try_get("community_id")?,
                 event_id: hex::encode(row.try_get::<Vec<u8>, _>("event_id")?),
                 submitter_pubkey: hex::encode(row.try_get::<Vec<u8>, _>("submitter_pubkey")?),
-                category: row.try_get("category")?,
+                category,
                 body: row.try_get("body")?,
                 tags: row.try_get("tags")?,
                 event_created_at: row.try_get("event_created_at")?,
@@ -133,6 +205,40 @@ impl Db {
     #[datastore_span(name = "list_product_feedback", system = "postgresql")]
     pub async fn list_product_feedback(&self, limit: i64) -> Result<Vec<ProductFeedbackRecord>> {
         list(&self.pool, limit).await
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn feedback_category_round_trips_strings_and_serde() {
+        for (cat, wire) in [
+            (FeedbackCategory::Bug, "bug"),
+            (FeedbackCategory::Praise, "praise"),
+            (FeedbackCategory::NeedsWork, "needs-work"),
+        ] {
+            assert_eq!(cat.as_str(), wire);
+            assert_eq!(cat.to_string(), wire);
+            assert_eq!(wire.parse::<FeedbackCategory>(), Ok(cat));
+            assert_eq!(FeedbackCategory::parse(wire).unwrap(), cat);
+            let json = serde_json::to_string(&cat).unwrap();
+            assert_eq!(json, format!("\"{wire}\""));
+            assert_eq!(
+                serde_json::from_str::<FeedbackCategory>(&json).unwrap(),
+                cat
+            );
+        }
+        assert!(FeedbackCategory::parse("idea").is_err());
+        assert!("Bug".parse::<FeedbackCategory>().is_err());
+        assert!(serde_json::from_str::<FeedbackCategory>("\"needs_work\"").is_err());
+        for non_string in [r#"{"bug":null}"#, r#"["bug"]"#, "null", "1", "false"] {
+            assert!(
+                serde_json::from_str::<FeedbackCategory>(non_string).is_err(),
+                "non-string feedback category `{non_string}` must be rejected"
+            );
+        }
     }
 }
 
@@ -171,7 +277,7 @@ mod postgres_tests {
         let feedback = || NewProductFeedback {
             event_id: &event_id,
             submitter_pubkey: &pubkey,
-            category: Some("bug"),
+            category: Some(FeedbackCategory::Bug),
             body: "same signed feedback",
             tags: &tags,
             event_created_at: Utc::now(),

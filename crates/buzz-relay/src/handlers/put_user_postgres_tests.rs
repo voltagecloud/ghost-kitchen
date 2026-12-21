@@ -61,7 +61,7 @@ async fn role_of(
         .expect("members")
         .into_iter()
         .find(|member| member.pubkey == keys.public_key().to_bytes())
-        .map(|member| member.role)
+        .map(|member| member.role.as_str().to_owned())
 }
 
 async fn refuse_third_party_adds(state: &AppState, tenant: &TenantContext, agent: &Keys) {

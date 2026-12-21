@@ -22,8 +22,8 @@ pub struct MemberRecord {
     pub channel_id: Uuid,
     /// Compressed public key bytes of the member.
     pub pubkey: Vec<u8>,
-    /// Role string (e.g. `"owner"`, `"member"`, `"bot"`).
-    pub role: String,
+    /// Member role (`owner`, `admin`, `member`, `guest`, `bot`).
+    pub role: MemberRole,
     /// When the member joined.
     pub joined_at: DateTime<Utc>,
     /// Who invited this member, if applicable.
@@ -904,8 +904,8 @@ pub(crate) async fn put_members_on(
     let community_id = tx.community();
     let channel = get_channel_tx(tx.conn(), community_id, channel_id).await?;
     let archived = channel.archived_at.is_some();
-    let private = channel.visibility == "private";
-    let join_role = buzz_core::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
+    let private = channel.visibility == buzz_core::channel::ChannelVisibility::Private;
+    let join_role = channel.join_role;
 
     // Active roles of everyone the decisions read: the targets and the actor.
     let mut involved: Vec<Vec<u8>> = targets.iter().map(|t| t.pubkey.to_vec()).collect();
@@ -2089,13 +2089,18 @@ async fn get_users_bulk_with_operation(
     Ok(out)
 }
 
+pub(crate) fn decode_member_role(raw: &str) -> Result<MemberRole> {
+    raw.parse::<MemberRole>().map_err(DbError::InvalidData)
+}
+
 fn row_to_member_record(row: sqlx::postgres::PgRow) -> Result<MemberRecord> {
     let channel_id: Uuid = row.try_get("channel_id")?;
+    let role_raw: String = row.try_get("role")?;
 
     Ok(MemberRecord {
         channel_id,
         pubkey: row.try_get("pubkey")?,
-        role: row.try_get("role")?,
+        role: decode_member_role(&role_raw)?,
         joined_at: row.try_get("joined_at")?,
         invited_by: row.try_get("invited_by")?,
         removed_at: row.try_get("removed_at")?,
@@ -2597,6 +2602,26 @@ impl Db {
 }
 
 #[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn member_role_row_decoder_validates_known_roles() {
+        for (raw, expected) in [
+            ("owner", MemberRole::Owner),
+            ("admin", MemberRole::Admin),
+            ("member", MemberRole::Member),
+            ("guest", MemberRole::Guest),
+            ("bot", MemberRole::Bot),
+        ] {
+            assert_eq!(decode_member_role(raw).unwrap(), expected);
+        }
+        assert!(decode_member_role("moderator").is_err());
+        assert!(decode_member_role("").is_err());
+    }
+}
+
+#[cfg(test)]
 mod postgres_tests {
     use super::*;
     use crate::channel::{ChannelType, ChannelVisibility};
@@ -2739,14 +2764,14 @@ mod postgres_tests {
         let put_first = |channel| put_first_member(&pool, community, channel, &person);
         assert_eq!(
             put_first(general).await.expect("first put").map(|m| m.role),
-            Some("member".to_string())
+            Some(MemberRole::Member)
         );
         assert_eq!(
             put_first(announcements)
                 .await
                 .expect("first put")
                 .map(|m| m.role),
-            Some("guest".to_string()),
+            Some(MemberRole::Guest),
             "the channel's join_role applies"
         );
         assert!(put_first(general).await.expect("second put").is_none());
@@ -2999,7 +3024,8 @@ mod postgres_tests {
             "member who joined after the 1000th must be present and ordered last"
         );
         assert_eq!(
-            late.role, "owner",
+            late.role,
+            MemberRole::Owner,
             "role of a late-joining owner must resolve correctly"
         );
     }
@@ -3437,7 +3463,7 @@ mod postgres_tests {
 
         // create_test_channel already seeds the creator as 'owner', mirroring
         // create_channel's own INSERT (channel.rs:131-145).
-        let role_of = |members: Vec<MemberRecord>, pk: Vec<u8>| -> Option<String> {
+        let role_of = |members: Vec<MemberRecord>, pk: Vec<u8>| -> Option<MemberRole> {
             members.into_iter().find(|m| m.pubkey == pk).map(|m| m.role)
         };
         let before = role_of(
@@ -3447,8 +3473,8 @@ mod postgres_tests {
             victim_owner.clone(),
         );
         assert_eq!(
-            before.as_deref(),
-            Some("owner"),
+            before,
+            Some(MemberRole::Owner),
             "victim must start as owner"
         );
 
@@ -3485,14 +3511,14 @@ mod postgres_tests {
             .await
             .expect("members")
             .into_iter()
-            .filter(|m| m.role == "owner")
+            .filter(|m| m.role == MemberRole::Owner)
             .count();
 
         assert!(
             res.is_err(),
             "unprivileged member must not be able to demote the owner"
         );
-        assert_eq!(after.as_deref(), Some("owner"), "owner role must survive");
+        assert_eq!(after, Some(MemberRole::Owner), "owner role must survive");
         assert_eq!(owners, 1, "channel must still have its owner");
     }
 
@@ -3555,16 +3581,19 @@ mod postgres_tests {
         let victim_role = members
             .iter()
             .find(|m| m.pubkey == victim_owner)
-            .map(|m| m.role.clone());
-        let owners = members.iter().filter(|m| m.role == "owner").count();
+            .map(|m| m.role);
+        let owners = members
+            .iter()
+            .filter(|m| m.role == MemberRole::Owner)
+            .count();
 
         assert!(
             res.is_err(),
             "plain member must not be able to demote the owner on a private channel"
         );
         assert_eq!(
-            victim_role.as_deref(),
-            Some("owner"),
+            victim_role,
+            Some(MemberRole::Owner),
             "owner role must survive"
         );
         assert_eq!(owners, 1, "channel must still have its owner");
@@ -3750,7 +3779,7 @@ mod postgres_tests {
             results[0]
         );
         let heir_put = results[1].as_ref().expect("heir added");
-        assert_eq!(heir_put.member.role, "owner");
+        assert_eq!(heir_put.member.role, MemberRole::Owner);
         assert_eq!(heir_put.prior_role, None);
 
         // With the heir counted, the owner may step down in the same call. The
@@ -3770,7 +3799,7 @@ mod postgres_tests {
         .await
         .expect("second batch");
         let stepped_down = results[0].as_ref().expect("owner steps down");
-        assert_eq!(stepped_down.member.role, "member");
+        assert_eq!(stepped_down.member.role, MemberRole::Member);
         assert_eq!(stepped_down.prior_role.as_deref(), Some("owner"));
         assert!(
             matches!(&results[1], Err(DbError::AccessDenied(_))),
@@ -3779,7 +3808,7 @@ mod postgres_tests {
         );
         let readded = results[2].as_ref().expect("member re-added");
         assert_eq!(readded.prior_role.as_deref(), Some("member"));
-        assert_eq!(readded.member.role, "member");
+        assert_eq!(readded.member.role, MemberRole::Member);
         assert_eq!(
             get_member_role(&pool, community, channel.id, &late)
                 .await
@@ -3965,7 +3994,7 @@ mod postgres_tests {
         let joined = put_member(&pool, community, channel.id, &joiner, None, None)
             .await
             .expect("self-join");
-        assert_eq!(joined.role, "guest");
+        assert_eq!(joined.role, MemberRole::Guest);
 
         // A guest cannot add anyone, and neither can a non-member where
         // joining gives `guest`.
@@ -3994,7 +4023,7 @@ mod postgres_tests {
         let added = put_member(&pool, community, channel.id, &invitee, None, Some(&owner))
             .await
             .expect("owner adds");
-        assert_eq!(added.role, "guest");
+        assert_eq!(added.role, MemberRole::Guest);
         put_member(
             &pool,
             community,
@@ -4008,7 +4037,7 @@ mod postgres_tests {
         let kept = put_member(&pool, community, channel.id, &invitee, None, Some(&owner))
             .await
             .expect("re-add without role tag");
-        assert_eq!(kept.role, "member");
+        assert_eq!(kept.role, MemberRole::Member);
     }
 
     /// A `join_role` change and an admission are ordered by the membership
@@ -4448,7 +4477,10 @@ mod postgres_tests {
             .await
             .expect("update task")
             .expect("join_role change after the roster");
-        assert_eq!(updated.join_role, "guest");
+        assert_eq!(
+            updated.join_role,
+            buzz_core::channel::ChannelJoinRole::Guest
+        );
         let deadline_after = updated.ttl_deadline.expect("ephemeral deadline");
         assert!(
             deadline_after > deadline_before,
@@ -4515,14 +4547,9 @@ mod postgres_tests {
         let members = get_members(&pool, community, channel.id)
             .await
             .expect("members");
-        let role_of = |pk: &Vec<u8>| {
-            members
-                .iter()
-                .find(|m| &m.pubkey == pk)
-                .map(|m| m.role.clone())
-        };
-        assert_eq!(role_of(&other).as_deref(), Some("member"));
-        assert_eq!(role_of(&owner).as_deref(), Some("owner"));
+        let role_of = |pk: &Vec<u8>| members.iter().find(|m| &m.pubkey == pk).map(|m| m.role);
+        assert_eq!(role_of(&other), Some(MemberRole::Member));
+        assert_eq!(role_of(&owner), Some(MemberRole::Owner));
 
         // Idempotent re-add at the SAME role must stay unguarded even from a
         // non-elevated actor — the huddle bot-add path depends on this.
@@ -4640,19 +4667,17 @@ mod postgres_tests {
         let members = get_members(&pool, community, channel.id)
             .await
             .expect("members");
-        let role_of = |pk: &Vec<u8>| {
-            members
-                .iter()
-                .find(|m| &m.pubkey == pk)
-                .map(|m| m.role.clone())
-        };
+        let role_of = |pk: &Vec<u8>| members.iter().find(|m| &m.pubkey == pk).map(|m| m.role);
         assert_eq!(
-            role_of(&co_owner).as_deref(),
-            Some("owner"),
+            role_of(&co_owner),
+            Some(MemberRole::Owner),
             "co-owner must keep their role"
         );
         assert_eq!(
-            members.iter().filter(|m| m.role == "owner").count(),
+            members
+                .iter()
+                .filter(|m| m.role == MemberRole::Owner)
+                .count(),
             2,
             "both owners must survive"
         );

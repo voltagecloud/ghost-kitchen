@@ -45,10 +45,10 @@ pub struct ChannelRecord {
     pub id: Uuid,
     /// Human-readable channel name.
     pub name: String,
-    /// Channel type string (e.g. `"stream"`, `"forum"`, `"dm"`).
-    pub channel_type: String,
-    /// Visibility string (`"open"` or `"private"`).
-    pub visibility: String,
+    /// Functional channel type (`stream`, `forum`, `dm`, `workflow`, `system`).
+    pub channel_type: ChannelType,
+    /// Visibility (`open` or `private`).
+    pub visibility: ChannelVisibility,
     /// Optional channel description.
     pub description: Option<String>,
     /// Optional canvas (rich document) content.
@@ -87,9 +87,9 @@ pub struct ChannelRecord {
     pub ttl_deadline: Option<DateTime<Utc>>,
     /// Labels published as `["t", <label>]` after the channel type tag.
     pub labels: Vec<String>,
-    /// The role a new person gets (`"member"` or `"guest"`). Parse with
-    /// [`buzz_core::channel::ChannelJoinRole::parse_fail_closed`].
-    pub join_role: String,
+    /// The role a new person gets (`member` or `guest`). Unknown stored values
+    /// are decoded fail-closed to [`ChannelJoinRole::Guest`].
+    pub join_role: ChannelJoinRole,
     /// Whether the channel is left out of channel listings for non-members.
     /// It matters only while the channel is open: anyone can still read and
     /// join an unlisted open channel by naming it, and private channels are
@@ -105,7 +105,7 @@ impl ChannelRecord {
     /// The facts every group-state event publishes about this channel.
     pub fn identity(&self) -> ChannelIdentity {
         ChannelIdentity {
-            channel_type: self.channel_type.clone(),
+            channel_type: self.channel_type.as_str().to_owned(),
             labels: self.labels.clone(),
             created_by: self.created_by.clone(),
         }
@@ -806,9 +806,27 @@ pub struct ReapedEphemeralChannel {
     pub channel_id: Uuid,
 }
 
+pub(crate) fn decode_channel_type(raw: &str) -> Result<ChannelType> {
+    raw.parse::<ChannelType>().map_err(DbError::InvalidData)
+}
+
+pub(crate) fn decode_channel_visibility(raw: &str) -> Result<ChannelVisibility> {
+    raw.parse::<ChannelVisibility>()
+        .map_err(DbError::InvalidData)
+}
+
+pub(crate) fn decode_channel_join_role(raw: &str) -> ChannelJoinRole {
+    ChannelJoinRole::parse_fail_closed(raw)
+}
+
 pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<ChannelRecord> {
     let id: Uuid = row.try_get("id")?;
     let topic_required: bool = row.try_get("topic_required")?;
+    let channel_type_raw: String = row.try_get("channel_type")?;
+    let visibility_raw: String = row.try_get("visibility")?;
+    // Selected by every channel-record query. A missing column is an
+    // error, never a silent `member`: the write gate depends on it.
+    let join_role_raw: String = row.try_get("join_role")?;
 
     // topic/purpose fields are new — use try_get and fall back to None if the
     // column is absent (e.g. queries that don't SELECT these columns yet).
@@ -824,8 +842,8 @@ pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<Channe
     Ok(ChannelRecord {
         id,
         name: row.try_get("name")?,
-        channel_type: row.try_get("channel_type")?,
-        visibility: row.try_get("visibility")?,
+        channel_type: decode_channel_type(&channel_type_raw)?,
+        visibility: decode_channel_visibility(&visibility_raw)?,
         description: row.try_get("description")?,
         canvas: row.try_get("canvas")?,
         created_by: row.try_get("created_by")?,
@@ -845,9 +863,7 @@ pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<Channe
         ttl_seconds,
         ttl_deadline,
         labels: row.try_get("labels")?,
-        // Selected by every channel-record query. A missing column is an
-        // error, never a silent `member`: the write gate depends on it.
-        join_role: row.try_get("join_role")?,
+        join_role: decode_channel_join_role(&join_role_raw),
         // Selected by every channel-record query, like `join_role`.
         unlisted: row.try_get("unlisted")?,
         auto_join: row.try_get("auto_join")?,
@@ -887,7 +903,7 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     if let Some(desc) = channel.description.as_deref().filter(|d| !d.is_empty()) {
         tags.push(tag(&["about", desc]));
     }
-    let open = channel.visibility == ChannelVisibility::Open.as_str();
+    let open = channel.visibility == ChannelVisibility::Open;
     if open {
         // Explicit "public" tag complements NIP-29's absence-of-"private"
         // convention, making channel visibility self-describing for clients.
@@ -898,17 +914,17 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     if channel.unlisted {
         tags.push(tag(&["unlisted"]));
     }
-    let join_role = ChannelJoinRole::parse_fail_closed(&channel.join_role);
+    let join_role = channel.join_role;
     if !open || join_role == ChannelJoinRole::Guest {
         tags.push(tag(&["restricted"]));
     }
     // NIP-29 hidden tag: hide metadata from non-members. Set for DMs and
     // for private system channels. Not a security boundary — access control
     // is handled by channel-scoped storage.
-    if channel.channel_type == ChannelType::System.as_str() && !open {
+    if channel.channel_type == ChannelType::System && !open {
         tags.push(tag(&["hidden"]));
     }
-    if channel.channel_type == ChannelType::Dm.as_str() {
+    if channel.channel_type == ChannelType::Dm {
         tags.push(tag(&["hidden"]));
         // Include participant pubkeys in kind:39000 for DMs so clients can
         // resolve display names without a separate kind:39002 fetch.
@@ -922,7 +938,7 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     // Channel type tag so clients can distinguish stream/forum/dm without
     // inference, then one `t` per label, then the creator. The same tags lead
     // 39001 and 39002 (see `buzz_core::channel::group_state_identity_tags`).
-    tags.push(tag(&["t", &channel.channel_type]));
+    tags.push(tag(&["t", channel.channel_type.as_str()]));
     for label in &channel.labels {
         tags.push(tag(&["t", label]));
     }
@@ -2152,6 +2168,39 @@ pub(crate) fn channel_ttl_lock_key(community: CommunityId, channel: Uuid) -> Str
 }
 
 #[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn channel_row_decoders_validate_and_fail_closed_join_role() {
+        for (raw, expected) in [
+            ("stream", ChannelType::Stream),
+            ("forum", ChannelType::Forum),
+            ("dm", ChannelType::Dm),
+            ("workflow", ChannelType::Workflow),
+            ("system", ChannelType::System),
+        ] {
+            assert_eq!(decode_channel_type(raw).unwrap(), expected);
+        }
+        assert!(decode_channel_type("bogus").is_err());
+
+        assert_eq!(
+            decode_channel_visibility("open").unwrap(),
+            ChannelVisibility::Open
+        );
+        assert_eq!(
+            decode_channel_visibility("private").unwrap(),
+            ChannelVisibility::Private
+        );
+        assert!(decode_channel_visibility("secret").is_err());
+
+        assert_eq!(decode_channel_join_role("member"), ChannelJoinRole::Member);
+        assert_eq!(decode_channel_join_role("guest"), ChannelJoinRole::Guest);
+        assert_eq!(decode_channel_join_role("bogus"), ChannelJoinRole::Guest);
+    }
+}
+
+#[cfg(test)]
 mod group_metadata_tag_tests {
     use super::*;
 
@@ -2160,8 +2209,8 @@ mod group_metadata_tag_tests {
         ChannelRecord {
             id: Uuid::nil(),
             name: "news".into(),
-            channel_type: "stream".into(),
-            visibility: visibility.into(),
+            channel_type: ChannelType::Stream,
+            visibility: decode_channel_visibility(visibility).expect("valid test visibility"),
             description: None,
             canvas: None,
             created_by: vec![1; 32],
@@ -2181,7 +2230,7 @@ mod group_metadata_tag_tests {
             ttl_seconds: None,
             ttl_deadline: None,
             labels: Vec::new(),
-            join_role: join_role.into(),
+            join_role: decode_channel_join_role(join_role),
             unlisted: false,
             auto_join: false,
         }
@@ -2276,7 +2325,7 @@ mod group_metadata_tag_tests {
         let identity: Vec<&Vec<String>> =
             tags.iter().filter(|t| t[0] == "t" || t[0] == "P").collect();
         let expected = buzz_core::channel::group_state_identity_tags(
-            &channel.channel_type,
+            channel.channel_type.as_str(),
             &channel.labels,
             &channel.created_by,
         )
@@ -2309,7 +2358,7 @@ mod group_metadata_tag_tests {
     fn hides_private_system_channels() {
         let hidden = |visibility: &str| {
             let mut channel = channel(visibility, "member");
-            channel.channel_type = "system".into();
+            channel.channel_type = ChannelType::System;
             group_metadata_tags(&channel, &[]).contains(&vec!["hidden".to_string()])
         };
         assert!(hidden("private"));
@@ -2489,7 +2538,7 @@ mod postgres_tests {
         )
         .await
         .expect("create channel");
-        assert_eq!(channel.join_role, "member");
+        assert_eq!(channel.join_role, ChannelJoinRole::Member);
 
         let updated = update_channel(
             &pool,
@@ -2502,13 +2551,13 @@ mod postgres_tests {
         )
         .await
         .expect("set join_role");
-        assert_eq!(updated.join_role, "guest");
+        assert_eq!(updated.join_role, ChannelJoinRole::Guest);
         assert_eq!(
             get_channel(&pool, community, channel.id)
                 .await
                 .expect("reload")
                 .join_role,
-            "guest"
+            ChannelJoinRole::Guest
         );
 
         // The column CHECK rejects values the relay does not know.

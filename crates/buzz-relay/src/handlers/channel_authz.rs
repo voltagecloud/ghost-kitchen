@@ -87,7 +87,7 @@ impl From<MemberPutDenial> for ChannelAuthzError {
 /// `get_members` and `get_members_for_event_write` are, so a soft-removed
 /// owner row never counts toward the roster.
 pub fn is_sole_owner(members: &[MemberRecord], pubkey: &[u8]) -> bool {
-    let mut owners = members.iter().filter(|m| m.role == "owner");
+    let mut owners = members.iter().filter(|m| m.role == MemberRole::Owner);
     let sole = matches!(owners.next(), Some(first) if first.pubkey == pubkey);
     sole && owners.next().is_none()
 }
@@ -158,7 +158,7 @@ pub fn decide_put_user(
         requested: requested_role,
     })
     .map_err(ChannelAuthzError::from)?;
-    if existing.is_some_and(|m| m.role == "owner")
+    if existing.is_some_and(|m| m.role == MemberRole::Owner)
         && role != MemberRole::Owner
         && is_sole_owner(members, target)
     {
@@ -216,7 +216,7 @@ pub enum RemoveOtherDecision {
 /// Classify `actor`'s authority to remove another member (NIP-29 kind:9001).
 pub fn classify_remove_other(members: &[MemberRecord], actor: &[u8]) -> RemoveOtherDecision {
     match members.iter().find(|m| m.pubkey == actor) {
-        Some(m) if m.role == "owner" || m.role == "admin" => RemoveOtherDecision::Allow,
+        Some(m) if m.role.is_elevated() => RemoveOtherDecision::Allow,
         Some(_) => RemoveOtherDecision::CheckAgentOwner,
         None => RemoveOtherDecision::Deny,
     }
@@ -231,10 +231,10 @@ pub fn classify_remove_target(
 ) -> RemoveOtherDecision {
     let target_is_owner = members
         .iter()
-        .any(|m| m.pubkey == target && m.role == "owner");
+        .any(|m| m.pubkey == target && m.role == MemberRole::Owner);
     if target_is_owner {
         return match members.iter().find(|m| m.pubkey == actor) {
-            Some(m) if m.role == "owner" => RemoveOtherDecision::Allow,
+            Some(m) if m.role == MemberRole::Owner => RemoveOtherDecision::Allow,
             _ => RemoveOtherDecision::Deny,
         };
     }
@@ -255,7 +255,7 @@ mod tests {
             .map(|(tag, role)| MemberRecord {
                 channel_id,
                 pubkey: vec![*tag; 32],
-                role: (*role).to_string(),
+                role: role.parse().expect("valid test MemberRole"),
                 joined_at: Utc::now(),
                 invited_by: None,
                 removed_at: None,

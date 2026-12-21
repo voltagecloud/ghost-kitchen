@@ -462,7 +462,7 @@ async fn handle_dm_add_member(
         .get_channel_for_event_write(tenant.community(), channel_id)
         .await
         .map_err(|_| IngestError::Rejected("invalid: DM not found".into()))?;
-    if existing_channel.channel_type != "dm" {
+    if existing_channel.channel_type != buzz_db::channel::ChannelType::Dm {
         return Err(IngestError::Rejected("invalid: channel is not a DM".into()));
     }
 
@@ -592,7 +592,7 @@ async fn handle_dm_hide(
         .get_channel_for_event_write(tenant.community(), channel_id)
         .await
         .map_err(|_| IngestError::Rejected("invalid: DM not found".into()))?;
-    if channel.channel_type != "dm" {
+    if channel.channel_type != buzz_db::channel::ChannelType::Dm {
         return Err(IngestError::Rejected("invalid: channel is not a DM".into()));
     }
 

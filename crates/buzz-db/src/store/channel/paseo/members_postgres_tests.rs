@@ -248,7 +248,7 @@ impl Fixture {
             .unwrap()
             .into_iter()
             .find(|member| member.pubkey == key.to_bytes())
-            .map(|member| member.role)
+            .map(|member| member.role.as_str().to_owned())
     }
 
     async fn set_role(&self, channel: Uuid, key: PublicKey, role: &str) {
@@ -322,7 +322,7 @@ async fn gateway_creates_a_private_channel_and_workspace_only_with_the_grant() {
         "the stored create records the gateway as signer"
     );
     let stored = f.db.get_channel(f.community, channel).await.unwrap();
-    assert_eq!(stored.visibility, "private");
+    assert_eq!(stored.visibility, ChannelVisibility::Private);
     assert_eq!(stored.created_by, f.owner.public_key().to_bytes());
     assert_eq!(
         f.role(channel, f.owner.public_key()).await.as_deref(),

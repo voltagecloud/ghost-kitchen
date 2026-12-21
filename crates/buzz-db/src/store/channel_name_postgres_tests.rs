@@ -86,7 +86,11 @@ impl Fixture {
             .get_channel(self.community, channel)
             .await
             .expect("reload channel");
-        (channel.name, channel.visibility, channel.unlisted)
+        (
+            channel.name,
+            channel.visibility.as_str().to_owned(),
+            channel.unlisted,
+        )
     }
 }
 

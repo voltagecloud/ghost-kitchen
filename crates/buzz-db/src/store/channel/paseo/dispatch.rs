@@ -7,7 +7,7 @@ use crate::{
     AdmittedTx, Db, Result,
 };
 use buzz_core::{
-    channel::MemberRole,
+    channel::{ChannelType, MemberRole},
     dispatch::{lific_reference, DispatchAction::*, DispatchRequest, LIFIC_TASK},
     kind::KIND_DISPATCH_CONTROL,
     CommunityId,
@@ -205,7 +205,7 @@ impl Db {
         lock_channel_for_member_put(tx, channel).await?;
         let record = get_channel_tx(tx.conn(), community, channel).await?;
         if record.archived_at.is_some()
-            || !matches!(record.channel_type.as_str(), "stream" | "forum")
+            || !matches!(record.channel_type, ChannelType::Stream | ChannelType::Forum)
             || !active_role(tx, channel, &owner).await?.is_some_and(|role| role.can_post() && role != MemberRole::Bot)
             || !active_role(tx, channel, &gateway).await?.is_some_and(|role| role.can_post())
             // Time can advance while waiting for the membership lock.

@@ -590,7 +590,7 @@ async fn actor_has_channel_authority(
     let members = state.db.get_members(community_id, channel_id).await?;
     if members
         .iter()
-        .any(|m| m.pubkey == actor_bytes && (m.role == "owner" || m.role == "admin"))
+        .any(|m| m.pubkey == actor_bytes && m.role.is_elevated())
     {
         return Ok(true);
     }
@@ -609,7 +609,7 @@ async fn actor_owns_any_owner_agent(
     members: &[buzz_db::channel::MemberRecord],
     actor_bytes: &[u8],
 ) -> anyhow::Result<bool> {
-    for owner in members.iter().filter(|m| m.role == "owner") {
+    for owner in members.iter().filter(|m| m.role == MemberRole::Owner) {
         if state
             .db
             .is_agent_owner(community_id, &owner.pubkey, actor_bytes)
@@ -829,7 +829,7 @@ pub async fn validate_admin_event(
                         "actor not authorized: auto_join requires a relay owner or admin"
                     ));
                 }
-                if channel.channel_type != buzz_db::channel::ChannelType::Stream.as_str() {
+                if channel.channel_type != buzz_db::channel::ChannelType::Stream {
                     return Err(anyhow::anyhow!(
                         "auto_join is only available on stream channels"
                     ));
@@ -996,7 +996,7 @@ pub async fn validate_admin_event(
             let members = state.db.get_members(tenant.community(), channel_id).await?;
             let actor_member = members.iter().find(|m| m.pubkey == actor_bytes);
             match actor_member {
-                Some(m) if m.role == "owner" => Ok(()),
+                Some(m) if m.role == MemberRole::Owner => Ok(()),
                 _ => {
                     // Allow the owning human of any active owner-role agent in the
                     // channel, even when the human is not a channel member —
@@ -1484,9 +1484,12 @@ async fn operator_may_rename(
     event: &Event,
     channel: &buzz_db::channel::ChannelRecord,
 ) -> anyhow::Result<bool> {
-    let listed = channel.visibility == "open"
+    let listed = channel.visibility == buzz_db::channel::ChannelVisibility::Open
         && !channel.unlisted
-        && matches!(channel.channel_type.as_str(), "stream" | "forum")
+        && matches!(
+            channel.channel_type,
+            buzz_db::channel::ChannelType::Stream | buzz_db::channel::ChannelType::Forum
+        )
         && channel.deleted_at.is_none();
     Ok(listed
         && is_rename_only(event)
@@ -1594,7 +1597,7 @@ pub(crate) fn group_members_tags(
         let pubkey_hex = hex::encode(&member.pubkey);
         // NIP-29 convention: ["p", pubkey, relay_url, role]. Empty relay_url
         // because the canonical relay is implicit (this event is signed by it).
-        tags.push(Tag::parse(["p", &pubkey_hex, "", &member.role])?);
+        tags.push(Tag::parse(["p", &pubkey_hex, "", member.role.as_str()])?);
     }
     Ok(tags)
 }
@@ -1699,12 +1702,9 @@ pub async fn emit_group_discovery_events(
     {
         let mut tags: Vec<Tag> = vec![Tag::parse(["d", &group_id])?];
         tags.extend(group_state_identity_tags(&channel.identity())?);
-        for m in members
-            .iter()
-            .filter(|m| m.role == "owner" || m.role == "admin")
-        {
+        for m in members.iter().filter(|m| m.role.is_elevated()) {
             let pubkey_hex = hex::encode(&m.pubkey);
-            tags.push(Tag::parse(["p", &pubkey_hex, &m.role])?);
+            tags.push(Tag::parse(["p", &pubkey_hex, m.role.as_str()])?);
         }
         emit_addressable_discovery_event(
             tenant,
@@ -1946,7 +1946,7 @@ pub(crate) async fn validate_put_user(
 
     let actor_bytes = event.pubkey.to_bytes().to_vec();
     let mut members = state.db.get_members(tenant.community(), channel_id).await?;
-    let join_role = buzz_db::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
+    let join_role = channel.join_role;
 
     // A third-party add also checks the target's channel_add_policy. Read
     // every third party's policy in one query, before deciding anyone.
@@ -1972,9 +1972,9 @@ pub(crate) async fn validate_put_user(
         let actor_role: Option<MemberRole> = members
             .iter()
             .find(|m| m.pubkey == actor_bytes)
-            .and_then(|m| m.role.parse().ok());
+            .map(|m| m.role);
         let decision = channel_authz::decide_put_user(
-            &channel.visibility,
+            channel.visibility.as_str(),
             join_role,
             actor_role,
             target.role,
@@ -1998,11 +1998,11 @@ pub(crate) async fn validate_put_user(
         let refusal = match outcome {
             Ok(role) => {
                 match members.iter_mut().find(|m| m.pubkey == target.pubkey) {
-                    Some(member) => member.role = role.as_str().to_owned(),
+                    Some(member) => member.role = role,
                     None => members.push(MemberRecord {
                         channel_id,
                         pubkey: target.pubkey.clone(),
-                        role: role.as_str().to_owned(),
+                        role,
                         joined_at: chrono::Utc::now(),
                         invited_by: Some(actor_bytes.clone()),
                         removed_at: None,
@@ -2181,7 +2181,9 @@ pub(crate) async fn persist_put_user(
             // A no-op re-add posts no second "joined" notice, but still sends
             // the member-added notification, which re-signals an agent that
             // missed the first one.
-            Some(prior) if prior == put.member.role => report.already_member.push(target_hex),
+            Some(prior) if prior == put.member.role.as_str() => {
+                report.already_member.push(target_hex)
+            }
             prior => {
                 if let Err(e) = emit_system_message(
                     tenant,
@@ -2966,7 +2968,7 @@ pub(crate) async fn join_channel_as_self(
         .get_channel_for_event_write(tenant.community(), channel_id)
         .await
         .map_err(|_| anyhow::anyhow!("channel not found"))?;
-    if channel.visibility != "open" {
+    if channel.visibility != buzz_db::channel::ChannelVisibility::Open {
         return Err(anyhow::anyhow!(
             "channel is private — request an invitation"
         ));
@@ -3834,7 +3836,7 @@ fn author_delete_can_use_self_delete_path(author: &[u8], actor: &[u8], event: &E
 fn actor_is_channel_owner_or_admin(members: &[MemberRecord], actor: &[u8]) -> bool {
     members
         .iter()
-        .any(|m| m.pubkey == actor && (m.role == "owner" || m.role == "admin"))
+        .any(|m| m.pubkey == actor && m.role.is_elevated())
 }
 
 #[cfg(test)]
@@ -5007,7 +5009,11 @@ mod tests {
             .map(|index| MemberRecord {
                 channel_id,
                 pubkey: vec![(index >> 8) as u8, index as u8],
-                role: if index == 1_500 { "owner" } else { "member" }.to_string(),
+                role: if index == 1_500 {
+                    MemberRole::Owner
+                } else {
+                    MemberRole::Member
+                },
                 joined_at: chrono::Utc::now(),
                 invited_by: None,
                 removed_at: None,
@@ -5092,7 +5098,7 @@ mod tests {
         let members = vec![MemberRecord {
             channel_id,
             pubkey: actor.clone(),
-            role: "member".to_string(),
+            role: MemberRole::Member,
             joined_at: chrono::Utc::now(),
             invited_by: None,
             removed_at: None,
@@ -5108,7 +5114,7 @@ mod tests {
         let members = vec![MemberRecord {
             channel_id,
             pubkey: actor.clone(),
-            role: "admin".to_string(),
+            role: MemberRole::Admin,
             joined_at: chrono::Utc::now(),
             invited_by: None,
             removed_at: None,

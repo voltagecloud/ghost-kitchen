@@ -3169,7 +3169,7 @@ async fn check_membership_for_admission(
         .is_member_cached(tenant.community(), lifecycle_parent_id, pubkey_bytes)
         .await
         .map_err(AdmissionRefusal::Dependency)?;
-    if (scope_member || write_scope.visibility == "open")
+    if (scope_member || write_scope.visibility == buzz_core::channel::ChannelVisibility::Open)
         && !crate::handlers::ingest::may_post(
             state,
             tenant.community(),
@@ -3197,7 +3197,7 @@ async fn check_membership_for_admission(
     // parent. A non-member of a private huddle is auto-added as `member` on
     // the parent's authority, checked above.
     if channel_id != lifecycle_parent_id
-        && (is_member || channel.visibility == "open")
+        && (is_member || channel.visibility == buzz_core::channel::ChannelVisibility::Open)
         && !crate::handlers::ingest::may_post(
             state,
             tenant.community(),
@@ -3220,7 +3220,7 @@ async fn check_membership_for_admission(
         });
     }
 
-    if channel.visibility == "open" {
+    if channel.visibility == buzz_core::channel::ChannelVisibility::Open {
         return Ok(MembershipAdmission::Existing {
             parent_channel_id: lifecycle_parent_id,
         });
@@ -10460,7 +10460,8 @@ mod tests {
                 "CW5-variant: membership row must be for the joiner"
             );
             assert_eq!(
-                member.role, "admin",
+                member.role,
+                buzz_core::channel::MemberRole::Admin,
                 "CW5-variant: membership role must be 'admin' (external insert's role preserved — \
                  if auto-add fires, ON CONFLICT sets role='member' and this panics)"
             );

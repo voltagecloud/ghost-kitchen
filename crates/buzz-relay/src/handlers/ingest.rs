@@ -118,8 +118,8 @@ async fn validate_huddle_lifecycle_event(
     if kind == KIND_HUDDLE_STARTED {
         let expected_ttl = expected_huddle_backing_ttl(state.config.ephemeral_ttl_override);
         if !signer_created_backing
-            || backing.channel_type != "stream"
-            || backing.visibility != "private"
+            || backing.channel_type != buzz_db::channel::ChannelType::Stream
+            || backing.visibility != buzz_db::channel::ChannelVisibility::Private
             || backing.ttl_seconds != Some(expected_ttl)
             || backing.archived_at.is_some()
         {
@@ -1113,7 +1113,7 @@ pub(crate) async fn check_channel_membership(
             Err(e) => return Err(format!("error: database error: {e}")),
         },
     };
-    if !is_member && channel.visibility != "open" {
+    if !is_member && channel.visibility != buzz_db::channel::ChannelVisibility::Open {
         return Err(NOT_A_CHANNEL_MEMBER.to_string());
     }
     if write == ChannelWrite::Post
@@ -1146,7 +1146,10 @@ pub(crate) async fn may_post(
     is_member: bool,
 ) -> Result<bool, buzz_db::DbError> {
     if !is_member {
-        return Ok(non_member_may_post(&channel.visibility, &channel.join_role));
+        return Ok(non_member_may_post(
+            channel.visibility.as_str(),
+            channel.join_role.as_str(),
+        ));
     }
     let role = state
         .db
@@ -2207,7 +2210,7 @@ async fn validate_shared_memory_sources(
                 "invalid: shared-memory channel does not exist".into(),
             ));
         };
-        if ch.channel_type == "dm" {
+        if ch.channel_type == buzz_db::channel::ChannelType::Dm {
             return Err(IngestError::Rejected(
                 "invalid: shared-memory cannot target a DM channel".into(),
             ));
@@ -2215,8 +2218,8 @@ async fn validate_shared_memory_sources(
         channel_meta.insert(
             channel_id,
             Some(SharedMemoryChannelInfo {
-                channel_type: ch.channel_type.clone(),
-                visibility: ch.visibility.clone(),
+                channel_type: ch.channel_type.as_str().to_owned(),
+                visibility: ch.visibility.as_str().to_owned(),
                 unlisted: ch.unlisted,
             }),
         );
@@ -2277,8 +2280,8 @@ async fn validate_shared_memory_sources(
         channel_meta.insert(
             ch_id,
             row.map(|ch| SharedMemoryChannelInfo {
-                channel_type: ch.channel_type,
-                visibility: ch.visibility,
+                channel_type: ch.channel_type.as_str().to_owned(),
+                visibility: ch.visibility.as_str().to_owned(),
                 unlisted: ch.unlisted,
             }),
         );
@@ -4265,7 +4268,7 @@ async fn ingest_event_inner_operation(
         }
         if channel_id.is_some() {
             match &channel_row {
-                Some(ch) if ch.visibility == "private" => {
+                Some(ch) if ch.visibility == buzz_db::channel::ChannelVisibility::Private => {
                     return Err(IngestError::Rejected(
                         "restricted: channel is private".into(),
                     ));
