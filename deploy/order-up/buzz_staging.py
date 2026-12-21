@@ -101,7 +101,7 @@ def render(status, release):
         parts.append(key + " " + status[key])
     if status["recovery"] is not None:
         parts.append(status["recovery"])
-    if not all(re.fullmatch("[A-Za-z0-9 .,/-]{1,160}", p) for p in parts):
+    if not all(re.fullmatch("[A-Za-z0-9 _.,/-]{1,160}", p) for p in parts):
         raise ValueError
     for link in status["workflows"] + status["prs"]:
         if not re.fullmatch(r"https://github\.com/voltagecloud/(ghost-kitchen/actions/runs|"
@@ -122,7 +122,7 @@ def respond(bridge, origin, text, update=None):
         release = bridge.resolve(origin, scope)
     else:
         release = bridge.bound_release(origin)
-        if release.run != update or not scope:
+        if release.run != update or release.decision != "approved" or not scope:
             raise PermissionError
     if (release.owner != origin.owner or str(UUID(release.run)) != release.run
             or (not read and release.scope != scope)
@@ -156,10 +156,13 @@ def progress(bridge, run):
     try:
         if str(UUID(run)) != run:
             return False
-        event_id = bridge.submission_event(run)
+        delivered = False
+        for event_id in bridge.submission_events(run):
+            if _deliver(bridge, event_id, run):
+                delivered = True
+        return delivered
     except Exception:
         return False
-    return _deliver(bridge, event_id, run)
 
 
 def _deliver(bridge, event_id, update):
@@ -184,6 +187,8 @@ def _deliver(bridge, event_id, update):
         try:
             message = respond(bridge, origin, text, update)
         except Exception:
+            if update is not None:
+                return False
             message = UNAVAILABLE
         if bridge.access(origin).checked_name(origin) != name:
             return False

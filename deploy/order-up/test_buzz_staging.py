@@ -1,4 +1,3 @@
-import importlib.util
 import hashlib
 import json
 import time
@@ -150,8 +149,6 @@ class Fixture(unittest.TestCase):
         buzz.handle(self, self.sign(EXACT, root, age=10))
         self.assertEqual(self.messages[-1], (root, buzz.UNAVAILABLE))
 
-    @unittest.skipUnless(importlib.util.find_spec("staging"),
-                         "requires sibling PR #140 on PYTHONPATH")
     def test_shared_controller(self):
         import sqlite3
         from types import SimpleNamespace
@@ -187,11 +184,36 @@ class Fixture(unittest.TestCase):
         self.assertIn("Prior intent recorded", self.messages[-1][1])
         services.dispatch.assert_called_once()
 
+    def test_controller_recovery_text(self):
+        import sqlite3
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import staging
+        import test_staging
+
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        staging.initialize(db)
+        run = str(uuid4())
+        request = test_staging.REQUEST
+        release = buzz.Release(run, self.auth.owner, request, int(time.time()) + 300, "approved")
+        with db:
+            db.execute("INSERT INTO approvals VALUES(?,?,?,?,0)",
+                       (run, release.owner, staging.scope(run, request), release.expires))
+        principal = SimpleNamespace(kind="release-controller", owner=release.owner)
+        services = Mock()
+        services.observe.side_effect = [test_staging.unpublished() | dict(guard_installed=False),
+                                        TimeoutError()]
+        for expected in ["Require reviewed expected_sha gate", "Refresh staging observations"]:
+            status = staging.advance(db, principal, run, request, services)
+            self.assertIn(expected, buzz.render(status, release))
+        services.dispatch.assert_not_called()
+
     def test_progress_is_read_only(self):
         event = self.sign(EXACT, age=600)
         release = buzz.Release(str(uuid4()), self.auth.owner, buzz.parse_scope(EXACT.split(", ")[1]),
                                int(time.time()) + 300, "approved")
-        self.submission_event = lambda run: event
+        self.submission_events = lambda run: [event]
         self.bound_release = lambda origin: release
         self.resolve = lambda origin, scope: release
         self.assertTrue(buzz.progress(self, release.run))

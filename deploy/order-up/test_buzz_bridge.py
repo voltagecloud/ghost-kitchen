@@ -1,4 +1,3 @@
-import importlib.util
 import hashlib
 import json
 import sqlite3
@@ -51,10 +50,14 @@ class Sender:
 
 
 class Controller:
-    """Stands in for PR 140's route: one effect per run, status read-only."""
+    """Stands in for the staging route: one effect per run, status read-only."""
 
     def __init__(self):
         self.calls, self.effects, self.fail = [], set(), False
+
+    def submission_events(self, run):
+        return {proof["request_event"] for proof, method, _, _ in self.calls
+                if method == "POST" and proof["run"] == run}
 
     def call(self, proof, method, path, body):
         if self.fail:
@@ -266,7 +269,6 @@ class DirectRequest(Base):
             self.bridge.request(origin, "POST", buzz.PATH + self.run, SCOPE)
 
 
-@unittest.skipUnless(importlib.util.find_spec("staging"), "needs PR 140")
 class SharedRoute(Base):
     def test_verified_origins_share_one_operation(self):
         self.exercise_route(paseo_first=True)
@@ -302,9 +304,12 @@ class SharedRoute(Base):
 
         controller.authenticate.side_effect = authenticate
         self.bridge.controller = StagingRoute(db, controller, issue)
+        exact = EXACT.replace(SHA, test_staging.SHA)
+        pending_root = self.sign(exact)
+        self.assertTrue(buzz.handle(self.bridge, pending_root))
+        self.assertFalse(buzz.progress(self.bridge, self.pending()))
         root = self.sign("Brokkr, deploy Ghost Kitchen to staging.")
         self.assertTrue(buzz.handle(self.bridge, root))
-        exact = EXACT.replace(SHA, test_staging.SHA)
         first = self.sign(exact, root)
         self.assertTrue(buzz.handle(self.bridge, first))
         run = self.pending()
@@ -337,9 +342,21 @@ class SharedRoute(Base):
             self.assertIn("Prior intent recorded", message[3])
         self.assertEqual(set(self.db.execute("SELECT run,origin FROM submissions")),
                          {(run, json.dumps(origin)) for origin in (direct, paseo)})
-        approval.revoked = True
+        # The first thread only requested approval. It becomes a progress
+        # destination after its own authorized submission.
+        approval.origins.append(("buzz", self.agent, self.channel + "/" + pending_root, pending_root))
+        self.assertTrue(buzz.handle(self.bridge, self.sign(exact, pending_root)))
+        before = len(self.sender.sent)
         self.assertTrue(buzz.progress(self.bridge, run))
-        self.assertEqual(self.sender.sent[-1][3], buzz.UNAVAILABLE)
+        self.assertCountEqual([m[2] for m in self.sender.sent[before:]], [root, pending_root])
+        approval.origins.pop()
+        before = len(self.sender.sent)
+        self.assertTrue(buzz.progress(self.bridge, run))
+        self.assertEqual([m[2] for m in self.sender.sent[before:]], [root])
+        approval.revoked = True
+        before = len(self.sender.sent)
+        self.assertFalse(buzz.progress(self.bridge, run))
+        self.assertEqual(len(self.sender.sent), before)
         services.dispatch.assert_called_once()
 
 

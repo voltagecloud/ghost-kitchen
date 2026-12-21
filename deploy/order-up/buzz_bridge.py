@@ -1,19 +1,21 @@
 """Trusted bridge composing the durable Store with injected service ports. Never load in an agent.
 
-Implements the bridge methods `accepted`, `access`, `reply_private` and `request` that
-buzz_staging.handle/progress call, so the host only supplies four narrow ports:
+The host supplies a relay, directory, private sender and controller for
+buzz_staging.handle and buzz_staging.progress.
 
   relay.get(event_id)               -> original signed event dict, or None
   relay.delivered(event_id, agent)  -> True only for a live local delivery to that agent
   directory.access(owner, agent, channel) -> buzz_staging.Access or None (current state)
   sender.send(agent, channel, root, message)  posts as the agent to that channel and root only
-  controller.call(proof, method, path, body)  PR 140's authenticated local staging route
+  controller.call(proof, method, path, body)  authenticated local staging route
+  controller.submission_events(run) -> signed event IDs admitted by the route
 
 Every method fails closed: a missing, mismatched or erroring port raises. No port is ever
 reachable from a model, tool or job. The release principal lives only inside `controller`.
 """
 
 from dataclasses import replace
+import json
 import time
 from uuid import UUID
 
@@ -45,8 +47,8 @@ class Bridge:
     def bound_release(self, origin):
         return self._current(origin, self.store.bound_release(origin))
 
-    def submission_event(self, run):
-        return self.store.submission_event(run)
+    def submission_events(self, run):
+        return self.controller.submission_events(run)
 
     def accepted(self, event_id):
         """Original unmodified event from the trusted relay; never a caller-supplied copy."""
@@ -98,7 +100,7 @@ class Bridge:
 
 
 class StagingRoute:
-    """Local PR 140 adapter. Host authenticates the signed ingress, never a JSON principal."""
+    """Local staging route adapter. Host authenticates the signed ingress, never a JSON principal."""
 
     def __init__(self, db, controller, issue):
         if db.isolation_level is None or db.in_transaction:
@@ -108,6 +110,16 @@ class StagingRoute:
     @staticmethod
     def identity(agent, channel, root, event):
         return ("buzz", agent, channel + "/" + root, event)
+
+    def submission_events(self, run):
+        """Only admitted POST origins can receive progress, including after a restart."""
+        # Close the cursor before callbacks use the store's second connection.
+        result = []
+        for (encoded,) in self.db.execute("SELECT origin FROM submissions WHERE run=?", (run,)):
+            surface, _, _, event = json.loads(encoded)
+            if surface == "buzz":
+                result.append(event)
+        return result
 
     def check_approval(self, origin, event, release):
         approval = self.controller.verified_approval(release.run, origin.owner)

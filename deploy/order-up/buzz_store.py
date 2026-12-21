@@ -1,7 +1,7 @@
 """Durable claim, run index and thread binding for buzz_staging. Trusted controller only.
 
-Implements the bridge methods `claim`, `resolve`, `bound_release` and `submission_event` on
-the controller database. The `approvals` table is the same one PR 140's reconciler reads.
+Implements the bridge methods `claim`, `resolve`, `bound_release` and `request_event` on
+the controller database. The `approvals` table is shared with the staging reconciler.
 Only the authenticated approval service writes it; this module never inserts or changes an
 approval. Use one autocommit connection per thread (`isolation_level=None`).
 """
@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS buzz_bindings(
     owner TEXT NOT NULL, agent TEXT NOT NULL, channel TEXT NOT NULL, root TEXT NOT NULL,
     scope TEXT NOT NULL, run TEXT NOT NULL, PRIMARY KEY(owner, agent, channel, root));
 CREATE TABLE IF NOT EXISTS buzz_entries(
-    run TEXT NOT NULL, entry TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(run, entry, ref));
+    run TEXT NOT NULL, owner TEXT NOT NULL, agent TEXT NOT NULL, channel TEXT NOT NULL,
+    root TEXT NOT NULL, event TEXT NOT NULL, PRIMARY KEY(run, owner, agent, channel, root));
 """
 
 
@@ -113,8 +114,10 @@ class Store:
                             (row[0], origin.owner, text, now + PENDING_TTL))
         run = row[0]
         self.db.execute("INSERT OR REPLACE INTO buzz_bindings VALUES(?,?,?,?,?,?)", (*key, text, run))
-        self.db.execute("INSERT OR IGNORE INTO buzz_entries VALUES(?,?,?)",
-                        (run, "buzz", "|".join(key)))
+        # Claims can resolve out of receipt order. Freeze the first exact
+        # request in the transaction that actually binds this thread.
+        self.db.execute("INSERT OR IGNORE INTO buzz_entries VALUES(?,?,?,?,?,?)",
+                        (run, *key, origin.event))
         self.db.execute("UPDATE buzz_claims SET run=? WHERE event=? AND run IS NULL", (run, origin.event))
         return self._release(origin.owner, text, run)
 
@@ -126,20 +129,12 @@ class Store:
         """Current decision for the run this origin is bound to. Never creates a binding."""
         return self.resolve(origin, None)
 
-    def submission_event(self, run):
-        """The first claimed signed Buzz event that bound this run (for progress callbacks)."""
-        row = self.db.execute("SELECT event FROM buzz_claims WHERE run=? ORDER BY at, rowid LIMIT 1",
-                              (run,)).fetchone()
-        if row is None:
-            raise PermissionError
-        return row[0]
-
     def request_event(self, origin, run, *, writing):
         """First exact request for this run in this thread, including after approval."""
         key = origin.owner, origin.agent, origin.channel, origin.root
         row = self.db.execute(
-            "SELECT event FROM buzz_claims WHERE owner=? AND agent=? AND channel=? AND root=? "
-            "AND run=? ORDER BY rowid LIMIT 1", (*key, run)).fetchone()
+            "SELECT event FROM buzz_entries WHERE owner=? AND agent=? AND channel=? AND root=? "
+            "AND run=?", (*key, run)).fetchone()
         if row is None or (writing and not self.db.execute(
                 "SELECT 1 FROM buzz_claims WHERE event=? AND run=?", (origin.event, run)).fetchone()):
             raise PermissionError

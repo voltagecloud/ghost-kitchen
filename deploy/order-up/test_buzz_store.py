@@ -147,16 +147,16 @@ class Resolve(Base):
         with self.assertRaises(PermissionError):
             self.store.resolve(self.origin(), None)
 
-    def test_submission_event_is_first_claim_for_run(self):
-        a, b = self.origin(), self.origin(root="y" * 64)
+    def test_binding_survives_out_of_order_claims(self):
+        a, b = self.origin(), self.origin()
         self.assertTrue(self.store.claim(a))
-        run = self.store.resolve(a, SCOPE).run
-        self.now += 1
         self.assertTrue(self.store.claim(b))
-        self.assertEqual(self.store.resolve(b, SCOPE).run, run)
-        self.assertEqual(self.store.submission_event(run), a.event)
+        run = self.store.resolve(b, SCOPE).run
+        self.assertEqual(self.store.request_event(b, run, writing=True), b.event)
+        self.assertEqual(self.store.resolve(a, SCOPE).run, run)
+        self.assertEqual(self.store.request_event(a, run, writing=True), b.event)
         with self.assertRaises(PermissionError):
-            self.store.submission_event(str(uuid4()))
+            self.store.request_event(a, str(uuid4()), writing=False)
 
 
 class EndToEnd(Base):
@@ -186,7 +186,7 @@ class EndToEnd(Base):
         return self.auth
 
     def __getattr__(self, name):
-        if name in ("claim", "resolve", "bound_release", "submission_event"):
+        if name in ("claim", "resolve", "bound_release"):
             return getattr(self.store, name)
         raise AttributeError(name)
 
@@ -218,7 +218,9 @@ class EndToEnd(Base):
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM buzz_pending").fetchone()[0], 1)
         buzz.handle(bridge, self.sign(STATUS, root))
         self.assertEqual(self.calls[-1], ("GET", row, None))
-        self.assertEqual(self.store.submission_event(row), root)
+        for expected in (root, other):
+            origin = buzz.verify(self.events[expected], expected)
+            self.assertEqual(self.store.request_event(origin, row, writing=True), expected)
 
     def test_revoked_approval_blocks_status_and_submit(self):
         bridge = self

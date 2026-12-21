@@ -1,10 +1,9 @@
 # Ask a named agent for Ghost Kitchen staging
 
-This is an **offline controller integration** for LDEV-160. Enable only after
-the external Order Up service implements the bindings below and the gates in
-[PR 140](https://github.com/voltagecloud/ghost-kitchen/pull/140) are available.
-Contract checked at 7b87b35cba44efd2089eb939872e18bb2459846c. Main lacks the
-release route. No process subscribes to messages or deploys from this checkout.
+The [staging controller](staging.py) and Buzz bridge run offline for
+LDEV-160. Enable them only after the external Order Up service implements
+the bindings below and the [release gates](../../docs/order-up.md#controller-and-infrastructure-requirements)
+are available. No process subscribes to messages or deploys from this checkout.
 
 ## Simulated conversation
 
@@ -61,26 +60,27 @@ failure. There is no HTTP listener or identity override in this module.
   from the trusted approval service with Unix expiry and current decision.
   Only the authenticated owner service can make a pending run approved.
   Expired or revoked grants require fresh approval. Never import a chat decision.
-* request(origin, method, path, body) invokes PR 140's authenticated local
+* request(origin, method, path, body) invokes the authenticated local
   staging route with server-bound Buzz origin proof. Recheck claim, access,
   binding and active exact approval on every call and effect. POST uses the
   same controller and effects ledger as Paseo. GET reads only recorded status.
   Return only sanitized controller summaries bound to that run and owner.
-* On status changes call progress(bridge, run). submission_event(run) returns
-  the original claimed exact Buzz submission ID from the audit. bound_release(origin)
-  rechecks that immutable submission binding and current decision. Coalesce
+* On status changes call `progress(bridge, run)`. The route reads all Buzz
+  origins admitted by the controller from its durable submissions table.
+  Each callback rechecks the binding, access and approval before fetching
+  status for that thread. Pending requests receive no callbacks. Coalesce
   repeated status notifications at the source. No callback resubmits a release.
 
 Without these adapters keep ingress disabled. The fixtures model them locally.
-From deploy/order-up run python3 -m unittest -v with coincurve installed.
-Add a reviewed PR 140 deploy/order-up directory to PYTHONPATH to exercise
-the optional SQLite controller test with simulated services.
+From `deploy/order-up`, install `requirements-buzz.txt` in a virtual
+environment and run `python -m unittest -v`. The suite requires the
+sibling `staging.py` and exercises its SQLite controller with simulated services.
 
 ## Durable ingress state: `buzz_store.py`
 
-`Store` implements the bridge's `claim`, `resolve`, `bound_release` and `submission_event` on the
+`Store` implements the bridge's `claim`, `resolve`, `bound_release` and `request_event` on the
 controller database, so the host does not have to invent them. Run it on the same database as
-PR 140's `approvals` table, one autocommit connection per thread.
+the staging controller's `approvals` table, one autocommit connection per thread.
 
 - `claim` inserts the signed event ID once. Replays and concurrent deliveries return False.
 - `resolve(origin, scope)` takes one serialized transaction. It reuses an active approval for the
@@ -89,15 +89,17 @@ PR 140's `approvals` table, one autocommit connection per thread.
   Revoked or expired approvals are never reused: the same thread gets a new run that needs fresh
   approval. With `None` it only reads this owner, agent, channel and root binding.
 - The store never writes `approvals`. Only the authenticated approval service does.
-- `submission_event(run)` returns the first claimed event that bound the run, for `progress`.
+- `request_event` returns the first exact event bound to the thread and run.
+  Recording it in the binding transaction keeps a delayed claim from replacing it.
 
 Test: `python3 -B -m unittest test_buzz_bridge test_buzz_store test_buzz_staging` (needs `coincurve`).
 
 ## Bridge composition: `buzz_bridge.py`
 
-`Bridge(store, relay, directory, sender, controller)` supplies the remaining methods on top of `Store`,
-so the host implements only five narrow ports (signatures in the module docstring):
-`relay.get/delivered`, `directory.access`, `sender.send`, `controller.call`.
+`Bridge(store, relay, directory, sender, controller)` uses the relay,
+directory and private sender provided by the host. The staging controller
+adapter supplies `call` and `submission_events`. See the module docstring
+for the signatures.
 
 - `accepted` returns only the relay's stored event for that ID. `access` also requires a live local
   delivery to this agent (no shared history, forwards or other audiences) and a current directory
@@ -114,9 +116,9 @@ reply, proof construction, replay, revoked/expired approvals, partial scope, thr
 ## Shared staging route
 
 Pass `StagingRoute(db, controller, issue)` as the Bridge controller. It calls
-PR 140's `staging.release_route` for submissions and status. Use a dedicated
+`staging.release_route` for submissions and status. Use a dedicated
 transactional SQLite connection to the same database as Store. Initialize
-the controller schema with PR 140's `initialize`. Do not share Store's
+the controller schema with `staging.initialize`. Do not share Store's
 autocommit connection. The approval feed must return None for a pending
 decision and raise on service failure. The bridge reads verified decisions
 before the first POST. Only the route persists the approved submission.
@@ -134,8 +136,8 @@ binding both to the run and exact call with a scoped credential understood
 by controller.authenticate. Never accept a proof from a client. The route
 checks the live approval again. Fail closed if any binding is unavailable.
 
-Pending outside this change: PR 140 on main, the relay subscription,
+Live use still requires the relay subscription,
 directory and atomic private sender, authenticated issuer and approval
 registry (including shared UUID allocation), controller services and
-progress callbacks. The optional tests use the actual route with fixture
+progress callbacks. The integration tests use the actual route with fixture
 ports in both submission orders. They do not exercise a deployed service.
