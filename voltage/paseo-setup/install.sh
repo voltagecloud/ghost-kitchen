@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Install or update Ghost Kitchen Setup in the Paseo desktop app on this computer.
 #
-# See README.md for the authenticated download command.
+# Run it from a checkout of voltagecloud/ghost-kitchen: bash voltage/paseo-setup/install.sh
+# See README.md.
 #
-# The script downloads the newest private buzz-setup release bundle with `gh`,
+# The script downloads the newest published buzz-cli Setup bundle for this platform from
+# voltagecloud/ghost-kitchen-releases with `gh`,
 # verifies its SHA-256, extracts it into a permanent folder, installs it in the
 # running Paseo daemon, and saves the Ghost Kitchen Setup connection settings. Run it
 # again to update; it replaces the bundle in place and keeps your settings.
@@ -20,7 +22,8 @@
 #   --dir DIR       Bundle folder for a new install (default: a per-user data folder).
 #
 # Environment: PASEO_CLI (path to Paseo's `paseo` CLI), PASEO_HOME (default
-# ~/.paseo), BUZZ_SETUP_REPO (default voltagecloud/ghost-kitchen).
+# ~/.paseo), BUZZ_SETUP_REPO (mirror override; default
+# voltagecloud/ghost-kitchen-releases).
 set -euo pipefail
 
 # The whole script is one function, so a piped copy is fully read before any
@@ -30,7 +33,7 @@ PLUGIN_ID=buzz-setup
 # The plugin manifest enforces this range; failed installation rolls back.
 printf 'Ghost Kitchen Setup: this release requires Paseo 0.19.x, 0.20.x, or 0.21.x on the host and app.\n' >&2
 SETTINGS_ID=buzz-host
-REPO="${BUZZ_SETUP_REPO:-voltagecloud/ghost-kitchen}"
+REPO="${BUZZ_SETUP_REPO:-voltagecloud/ghost-kitchen-releases}"
 PASEO_HOME="${PASEO_HOME:-$HOME/.paseo}"
 archive="" tag="" revision="" relay="" manager="" dir=""
 
@@ -191,12 +194,12 @@ trap 'exit 143' TERM
 work="$(mktemp -d)"
 
 if [ -z "$archive" ]; then
-  command -v gh >/dev/null || fail "GitHub CLI 'gh' is required to download the private bundle (or pass --archive)."
+  command -v gh >/dev/null || fail "GitHub CLI 'gh' is required to download the Setup bundle (or pass --archive)."
   gh auth status >/dev/null 2>&1 || fail "run 'gh auth login' with an account that can read $REPO, then run this again."
   if [ -z "$tag" ]; then
     # CLI releases are prereleases, so `gh release download` without a tag
     # cannot select them. Take the newest one that carries this asset.
-    candidates="$(gh release list -R "$REPO" --limit 30 --json tagName \
+    candidates="$(gh release list -R "$REPO" --exclude-drafts --limit 30 --json tagName \
         --jq '.[].tagName | select(startswith("buzz-cli-"))')" || fail "could not list releases for $REPO"
     while IFS= read -r candidate; do
       [ -n "$candidate" ] || continue
