@@ -54,7 +54,7 @@ use crate::state::AppState;
 const MAX_CALLBACK_AGE_SECS: u64 = 30;
 
 /// Request payload from the pre-receive hook.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookCallbackRequest {
     /// Repo identifier (d-tag from kind:30617).
     pub repo_id: String,
@@ -74,7 +74,7 @@ pub struct HookCallbackRequest {
 }
 
 /// A single ref update as reported by the pre-receive hook.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookRefUpdate {
     /// Old object ID (40 hex chars, zero OID for creates).
     pub old_oid: String,
@@ -88,17 +88,17 @@ pub struct HookRefUpdate {
 }
 
 /// Response to the hook — either allow or deny.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct HookCallbackResponse {
     /// Whether the push is allowed.
     pub allowed: bool,
     /// Denial reasons (empty if allowed).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub denials: Vec<DenialResponse>,
 }
 
 /// A single denial reason in the hook response.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct DenialResponse {
     /// The ref that was denied.
     pub ref_name: String,
@@ -170,17 +170,70 @@ fn verify_hmac(secret: &[u8], req: &HookCallbackRequest) -> bool {
     expected.ct_eq(&provided).into()
 }
 
+/// Evaluated policy verdict shared by both the per-push Unix socket listener
+/// and the `POST /internal/git/policy` HTTP route.
+pub(crate) struct HookPolicyVerdict {
+    pub status: StatusCode,
+    pub body: String,
+    pub is_json: bool,
+}
+
+impl HookPolicyVerdict {
+    fn deny(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            body: msg.into(),
+            is_json: false,
+        }
+    }
+
+    fn json(status: StatusCode, payload: &HookCallbackResponse) -> Self {
+        let body = serde_json::to_string(payload).unwrap_or_else(|_| {
+            "{\"allowed\":false,\"denials\":[{\"ref_name\":\"*\",\"reason\":\"serialization error\"}]}".to_string()
+        });
+        Self {
+            status,
+            body,
+            is_json: true,
+        }
+    }
+
+    fn into_http_response(self) -> Response {
+        if self.is_json {
+            (
+                self.status,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                self.body,
+            )
+                .into_response()
+        } else {
+            (self.status, self.body).into_response()
+        }
+    }
+}
+
 /// `POST /internal/git/policy` — pre-receive hook callback.
 ///
-/// Fail-closed: ANY error returns 403. The hook script treats non-200 as deny.
+/// Fail-closed: ANY error returns 403. The hook treats non-200 as deny.
 pub async fn hook_policy_check(
     State(state): State<Arc<AppState>>,
     Json(req): Json<HookCallbackRequest>,
 ) -> Response {
+    evaluate_hook_callback(&state, req)
+        .await
+        .into_http_response()
+}
+
+/// Shared fail-closed pre-receive policy evaluator called by both the per-push
+/// Unix socket listener and `POST /internal/git/policy`.
+pub(crate) async fn evaluate_hook_callback(
+    state: &AppState,
+    req: HookCallbackRequest,
+) -> HookPolicyVerdict {
     // 1. Validate input fields (cheap structural checks before expensive HMAC).
     // This prevents wasting CPU on malformed payloads.
     if req.repo_id.is_empty() || req.repo_id.len() > 64 {
-        return (StatusCode::FORBIDDEN, "invalid repo_id").into_response();
+        return HookPolicyVerdict::deny("invalid repo_id");
     }
     if req.repo_owner.len() != 64
         || !req
@@ -188,7 +241,7 @@ pub async fn hook_policy_check(
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
     {
-        return (StatusCode::FORBIDDEN, "invalid repo_owner").into_response();
+        return HookPolicyVerdict::deny("invalid repo_owner");
     }
     if req.pusher_pubkey.len() != 64
         || !req
@@ -196,22 +249,22 @@ pub async fn hook_policy_check(
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
     {
-        return (StatusCode::FORBIDDEN, "invalid pusher_pubkey").into_response();
+        return HookPolicyVerdict::deny("invalid pusher_pubkey");
     }
     let community_uuid = match Uuid::parse_str(&req.community_id) {
         Ok(id) => id,
-        Err(_) => return (StatusCode::FORBIDDEN, "invalid community_id").into_response(),
+        Err(_) => return HookPolicyVerdict::deny("invalid community_id"),
     };
     let community = buzz_core::CommunityId::from_uuid(community_uuid);
     if req.ref_updates.is_empty() || req.ref_updates.len() > 500 {
-        return (StatusCode::FORBIDDEN, "invalid ref_updates count").into_response();
+        return HookPolicyVerdict::deny("invalid ref_updates count");
     }
     for r in &req.ref_updates {
         if r.old_oid.len() != 40 || !r.old_oid.chars().all(|c| c.is_ascii_hexdigit()) {
-            return (StatusCode::FORBIDDEN, "invalid old_oid").into_response();
+            return HookPolicyVerdict::deny("invalid old_oid");
         }
         if r.new_oid.len() != 40 || !r.new_oid.chars().all(|c| c.is_ascii_hexdigit()) {
-            return (StatusCode::FORBIDDEN, "invalid new_oid").into_response();
+            return HookPolicyVerdict::deny("invalid new_oid");
         }
         if r.ref_name.is_empty()
             || r.ref_name.len() > 256
@@ -219,7 +272,7 @@ pub async fn hook_policy_check(
             || r.ref_name.contains("..")
             || r.ref_name.bytes().any(|b| b <= 0x20 || b == 0x7f)
         {
-            return (StatusCode::FORBIDDEN, "invalid ref_name").into_response();
+            return HookPolicyVerdict::deny("invalid ref_name");
         }
     }
 
@@ -227,7 +280,7 @@ pub async fn hook_policy_check(
     let secret = state.config.git_hook_hmac_secret.as_bytes();
     if !verify_hmac(secret, &req) {
         warn!(repo = %req.repo_id, "hook callback: HMAC verification failed");
-        return (StatusCode::FORBIDDEN, "signature verification failed").into_response();
+        return HookPolicyVerdict::deny("signature verification failed");
     }
 
     // 3. Validate timestamp (30s TTL, max 5s future tolerance).
@@ -237,21 +290,21 @@ pub async fn hook_policy_check(
         .as_secs();
     if now.saturating_sub(req.timestamp) > MAX_CALLBACK_AGE_SECS {
         warn!(repo = %req.repo_id, age = now.saturating_sub(req.timestamp), "hook callback: expired");
-        return (StatusCode::FORBIDDEN, "callback expired").into_response();
+        return HookPolicyVerdict::deny("callback expired");
     }
     if req.timestamp.saturating_sub(now) > 5 {
         warn!(repo = %req.repo_id, "hook callback: timestamp too far in future");
-        return (StatusCode::FORBIDDEN, "callback timestamp invalid").into_response();
+        return HookPolicyVerdict::deny("callback timestamp invalid");
     }
 
     // 4. Validate and resolve kind:30617 for this repo.
     // Query by (community_id, kind=30617, pubkey=owner, d_tag=repo_id) to
-    // prevent spoofing and keep the localhost hook callback on the same
+    // prevent spoofing and keep the hook callback on the same
     // server-resolved tenant as the git HTTP request that spawned it.
     let owner_bytes = match hex::decode(&req.repo_owner) {
         Ok(b) if b.len() == 32 => b,
         _ => {
-            return (StatusCode::FORBIDDEN, "invalid repo owner").into_response();
+            return HookPolicyVerdict::deny("invalid repo owner");
         }
     };
     let query = EventQuery {
@@ -268,12 +321,12 @@ pub async fn hook_policy_check(
                 event
             } else {
                 warn!(repo = %req.repo_id, "hook callback: kind:30617 not found");
-                return (StatusCode::FORBIDDEN, "repository not found").into_response();
+                return HookPolicyVerdict::deny("repository not found");
             }
         }
         Err(e) => {
             error!(repo = %req.repo_id, error = %e, "hook callback: DB error");
-            return (StatusCode::FORBIDDEN, "internal error").into_response();
+            return HookPolicyVerdict::deny("internal error");
         }
     };
 
@@ -296,42 +349,30 @@ pub async fn hook_policy_check(
         Err(e) => {
             warn!(repo = %req.repo_id, error = %e, "hook callback: malformed protection tags");
             // Fail-closed: malformed rules = deny.
-            return (StatusCode::FORBIDDEN, "malformed protection rules").into_response();
+            return HookPolicyVerdict::deny("malformed protection rules");
         }
     };
 
     // 6. Resolve channel binding via the shared resolver (same first-tag,
     // fail-closed semantics as the read gate) and check archived state
     // (applies to ALL pushers including owner).
-    //
-    // `Broken` denies HERE, before owner resolution: a malformed or
-    // ambiguous first binding fails closed for *everyone*, exactly like the
-    // read gate. Letting it fall through as "unbound" would hand the owner
-    // short-circuit below a push path through a binding the read gate
-    // refuses to honor — the tri-state exists precisely so Broken and
-    // NotBound cannot collapse. Only genuinely-NotBound repos proceed, and
-    // only they may earn the remediation-token denial.
     let channel_id = match crate::api::git::binding::resolve_repo_binding(&repo_event.event) {
         crate::api::git::binding::RepoBinding::Bound(id) => Some(id),
         crate::api::git::binding::RepoBinding::NotBound => None,
         crate::api::git::binding::RepoBinding::Broken => {
             warn!(repo = %req.repo_id, "hook callback: broken buzz-channel binding");
-            // Deliberately NOT the no_channel_binding token body: the
-            // remediation contract is NotBound-only. A broken binding is
-            // ambiguity, and ambiguity gets a generic denial (matching the
-            // read gate's posture for the same announcement).
-            return (StatusCode::FORBIDDEN, "invalid channel binding").into_response();
+            return HookPolicyVerdict::deny("invalid channel binding");
         }
     };
 
     if let Some(ch_id) = channel_id {
         match state.db.get_channel(community, ch_id).await {
             Ok(ch) if ch.archived_at.is_some() => {
-                return (StatusCode::FORBIDDEN, "channel is archived (read-only)").into_response();
+                return HookPolicyVerdict::deny("channel is archived (read-only)");
             }
             Err(e) => {
                 error!(error = %e, "hook callback: channel lookup failed");
-                return (StatusCode::FORBIDDEN, "internal error").into_response();
+                return HookPolicyVerdict::deny("internal error");
             }
             _ => {} // Channel exists and is not archived.
         }
@@ -342,7 +383,7 @@ pub async fn hook_policy_check(
     let repo_owner_hex = hex::encode(repo_event.event.pubkey.to_bytes());
     let pusher_bytes = match hex::decode(&req.pusher_pubkey) {
         Ok(bytes) if bytes.len() == 32 => bytes,
-        _ => return (StatusCode::FORBIDDEN, "invalid pusher pubkey").into_response(),
+        _ => return HookPolicyVerdict::deny("invalid pusher pubkey"),
     };
     let is_repo_owner = req.pusher_pubkey == repo_owner_hex;
     let is_managed_agent_owner = if is_repo_owner {
@@ -360,7 +401,7 @@ pub async fn hook_policy_check(
                     error = %error,
                     "hook callback: managed-agent owner lookup failed"
                 );
-                return (StatusCode::FORBIDDEN, "internal error").into_response();
+                return HookPolicyVerdict::deny("internal error");
             }
         }
     };
@@ -370,10 +411,7 @@ pub async fn hook_policy_check(
         match channel_id {
             None => {
                 warn!(repo = %req.repo_id, "hook callback: no buzz-channel binding");
-                // Declared cross-component contract — see the const docs in
-                // buzz-core::git_perms for who consumes the token and why
-                // the body also repeats the legacy phrase.
-                return (StatusCode::FORBIDDEN, GIT_NO_CHANNEL_BINDING_BODY).into_response();
+                return HookPolicyVerdict::deny(GIT_NO_CHANNEL_BINDING_BODY);
             }
             Some(ch_id) => {
                 match state
@@ -385,15 +423,15 @@ pub async fn hook_policy_check(
                         Ok(role) => role,
                         Err(_) => {
                             error!(role = %role_str, "hook callback: unknown role");
-                            return (StatusCode::FORBIDDEN, "internal error").into_response();
+                            return HookPolicyVerdict::deny("internal error");
                         }
                     },
                     Ok(None) => {
-                        return (StatusCode::FORBIDDEN, "not a channel member").into_response();
+                        return HookPolicyVerdict::deny("not a channel member");
                     }
                     Err(e) => {
                         error!(error = %e, "hook callback: role lookup failed");
-                        return (StatusCode::FORBIDDEN, "internal error").into_response();
+                        return HookPolicyVerdict::deny("internal error");
                     }
                 }
             }
@@ -421,17 +459,19 @@ pub async fn hook_policy_check(
         .collect();
 
     match evaluate_push(&updates, git_role, &rules) {
-        Ok(()) => Json(HookCallbackResponse {
-            allowed: true,
-            denials: vec![],
-        })
-        .into_response(),
+        Ok(()) => HookPolicyVerdict::json(
+            StatusCode::OK,
+            &HookCallbackResponse {
+                allowed: true,
+                denials: vec![],
+            },
+        ),
         Err(denials) => {
             let response = HookCallbackResponse {
                 allowed: false,
                 denials: denials.into_iter().map(DenialResponse::from).collect(),
             };
-            (StatusCode::FORBIDDEN, Json(response)).into_response()
+            HookPolicyVerdict::json(StatusCode::FORBIDDEN, &response)
         }
     }
 }

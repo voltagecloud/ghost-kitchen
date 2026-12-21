@@ -385,6 +385,12 @@ impl PartitionAuditSchedule {
 }
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == buzz_relay::api::git::hook::HOOK_SUBCOMMAND)
+    {
+        std::process::exit(buzz_relay::api::git::hook::run_pre_receive_hook_code());
+    }
     let (runtime, boot) = BootTracker::start_before_runtime(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
