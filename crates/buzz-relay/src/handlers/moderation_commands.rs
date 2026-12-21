@@ -71,7 +71,9 @@ use uuid::Uuid;
 use crate::handlers::moderation_authz::{
     authorize_moderation_action, ModerationAction, ModerationTarget,
 };
-use crate::handlers::moderation_notices::{send_moderation_notice, ModerationNotice};
+use crate::handlers::moderation_notices::{
+    send_moderation_notice, ModerationNotice, RestrictionTerms,
+};
 use crate::handlers::report_resolution::{enforcement_audit_action, resolve_report_decision_only};
 use crate::state::AppState;
 use buzz_db::moderation::NewAction;
@@ -237,9 +239,8 @@ async fn handle_ban(
         &target,
         ModerationNotice::Restriction {
             action_id,
-            kind: "ban".to_string(),
+            terms: RestrictionTerms::Ban,
             public_reason,
-            timeout_until: None,
         },
         chrono::Utc::now(),
     )
@@ -348,9 +349,10 @@ async fn handle_timeout(
         &target,
         ModerationNotice::Restriction {
             action_id,
-            kind: "timeout".to_string(),
+            terms: RestrictionTerms::Timeout {
+                until: Some(muted_until),
+            },
             public_reason,
-            timeout_until: Some(muted_until),
         },
         chrono::Utc::now(),
     )

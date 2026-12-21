@@ -40,6 +40,50 @@ use crate::state::AppState;
 /// the source is an opaque DB row UUID. Used for idempotency and client linking.
 const MODERATION_SOURCE_TAG: &str = "moderation_source";
 
+/// Outcome status shown to a reporter in a resolution notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportResolutionStatus {
+    /// Report was reviewed and acted on.
+    Resolved,
+    /// Report was reviewed with no action taken.
+    Dismissed,
+    /// Report was escalated for further review.
+    Escalated,
+}
+
+impl ReportResolutionStatus {
+    /// Parse a persisted/API terminal report status string.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "resolved" => Some(Self::Resolved),
+            "dismissed" => Some(Self::Dismissed),
+            "escalated" => Some(Self::Escalated),
+            _ => None,
+        }
+    }
+
+    /// Canonical wire/DB spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resolved => "resolved",
+            Self::Dismissed => "dismissed",
+            Self::Escalated => "escalated",
+        }
+    }
+}
+
+/// Terms of a community-level user restriction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestrictionTerms {
+    /// Indefinite ban (carries no expiry).
+    Ban,
+    /// Temporary timeout with an optional RFC3339 expiry rendered in the notice.
+    Timeout {
+        /// When the timeout lifts, rendered in the notice when present.
+        until: Option<chrono::DateTime<chrono::Utc>>,
+    },
+}
+
 /// Which notice is being delivered — determines template + audience.
 #[derive(Debug, Clone)]
 pub enum ModerationNotice {
@@ -47,8 +91,8 @@ pub enum ModerationNotice {
     ReportResolved {
         /// The resolved report row.
         report_id: Uuid,
-        /// `resolved` | `dismissed`.
-        status: String,
+        /// Terminal report outcome.
+        status: ReportResolutionStatus,
         /// Sanitized outcome line (no reporter/mod identities beyond policy).
         summary: String,
     },
@@ -64,14 +108,11 @@ pub enum ModerationNotice {
     Restriction {
         /// The audit action row.
         action_id: Uuid,
-        /// `ban` | `timeout`.
-        kind: String,
+        /// Ban vs timeout (with optional expiry).
+        terms: RestrictionTerms,
         /// The operator-authored public reason; the resolve API documents this
         /// text is public.
         public_reason: String,
-        /// For `timeout`: when the restriction lifts. `None` for `ban`
-        /// (indefinite) — rendered as "until <RFC3339>" in the timeout body.
-        timeout_until: Option<chrono::DateTime<chrono::Utc>>,
     },
 }
 
@@ -275,11 +316,10 @@ impl ModerationNotice {
             ModerationNotice::ReportResolved {
                 status, summary, ..
             } => {
-                let outcome = match status.as_str() {
-                    "resolved" => "was reviewed and acted on",
-                    "dismissed" => "was reviewed; no action was taken",
-                    "escalated" => "was escalated for further review",
-                    other => other,
+                let outcome = match status {
+                    ReportResolutionStatus::Resolved => "was reviewed and acted on",
+                    ReportResolutionStatus::Dismissed => "was reviewed; no action was taken",
+                    ReportResolutionStatus::Escalated => "was escalated for further review",
                 };
                 format!(
                     "Thanks for your report to {community}. Your report {outcome}.\n\n{summary}"
@@ -291,24 +331,20 @@ impl ModerationNotice {
                 )
             }
             ModerationNotice::Restriction {
-                kind,
+                terms,
                 public_reason,
-                timeout_until,
                 ..
             } => {
-                let action = match kind.as_str() {
-                    "ban" => "You have been banned from",
-                    "timeout" => "You have been timed out in",
-                    other => other,
+                let (action, suffix) = match terms {
+                    RestrictionTerms::Ban => ("You have been banned from", String::new()),
+                    RestrictionTerms::Timeout { until } => (
+                        "You have been timed out in",
+                        until
+                            .map(|dt| format!(" until {}", dt.to_rfc3339()))
+                            .unwrap_or_default(),
+                    ),
                 };
-                // A timeout tells the user when it lifts; a ban is indefinite.
-                let terms = match (kind.as_str(), timeout_until) {
-                    ("timeout", Some(until)) => {
-                        format!(" until {}", until.to_rfc3339())
-                    }
-                    _ => String::new(),
-                };
-                format!("{action} {community}{terms}.\n\nReason: {public_reason}")
+                format!("{action} {community}{suffix}.\n\nReason: {public_reason}")
             }
         }
     }
@@ -332,7 +368,7 @@ mod tests {
         assert_eq!(
             ModerationNotice::ReportResolved {
                 report_id: report,
-                status: "resolved".into(),
+                status: ReportResolutionStatus::Resolved,
                 summary: String::new(),
             }
             .source_id(),
@@ -349,9 +385,8 @@ mod tests {
         assert_eq!(
             ModerationNotice::Restriction {
                 action_id: action,
-                kind: "ban".into(),
+                terms: RestrictionTerms::Ban,
                 public_reason: String::new(),
-                timeout_until: None,
             }
             .source_id(),
             action
@@ -363,7 +398,7 @@ mod tests {
         let t = tenant();
         let body = ModerationNotice::ReportResolved {
             report_id: Uuid::new_v4(),
-            status: "dismissed".into(),
+            status: ReportResolutionStatus::Dismissed,
             summary: "The message did not violate community rules.".into(),
         }
         .body(&t);
@@ -377,9 +412,8 @@ mod tests {
         let t = tenant();
         let ban = ModerationNotice::Restriction {
             action_id: Uuid::new_v4(),
-            kind: "ban".into(),
+            terms: RestrictionTerms::Ban,
             public_reason: "Repeated spam.".into(),
-            timeout_until: None,
         }
         .body(&t);
         assert!(ban.contains("banned from example.org"));
@@ -392,9 +426,8 @@ mod tests {
             .with_timezone(&chrono::Utc);
         let timeout = ModerationNotice::Restriction {
             action_id: Uuid::new_v4(),
-            kind: "timeout".into(),
+            terms: RestrictionTerms::Timeout { until: Some(until) },
             public_reason: "Cool off.".into(),
-            timeout_until: Some(until),
         }
         .body(&t);
         assert!(timeout.contains("timed out in example.org"));

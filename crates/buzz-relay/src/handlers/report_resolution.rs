@@ -208,13 +208,23 @@ pub async fn resolve_report_decision_only(
     }
 
     // Best-effort reporter notice after commit.
-    use crate::handlers::moderation_notices::{send_moderation_notice, ModerationNotice};
+    use crate::handlers::moderation_notices::{
+        send_moderation_notice, ModerationNotice, ReportResolutionStatus,
+    };
+    let resolution_status =
+        ReportResolutionStatus::parse(terminal_status).unwrap_or(ReportResolutionStatus::Resolved);
     let summary = reason
         .map(|r| r.to_string())
-        .unwrap_or_else(|| match terminal_status {
-            "dismissed" => "Your report was reviewed and dismissed.".to_string(),
-            "escalated" => "Your report has been escalated for further review.".to_string(),
-            _ => "Your report was reviewed and acted on.".to_string(),
+        .unwrap_or_else(|| match resolution_status {
+            ReportResolutionStatus::Dismissed => {
+                "Your report was reviewed and dismissed.".to_string()
+            }
+            ReportResolutionStatus::Escalated => {
+                "Your report has been escalated for further review.".to_string()
+            }
+            ReportResolutionStatus::Resolved => {
+                "Your report was reviewed and acted on.".to_string()
+            }
         });
     if let Err(e) = send_moderation_notice(
         tenant,
@@ -222,7 +232,7 @@ pub async fn resolve_report_decision_only(
         reporter_pubkey,
         ModerationNotice::ReportResolved {
             report_id,
-            status: terminal_status.to_string(),
+            status: resolution_status,
             summary,
         },
         chrono::Utc::now(),
@@ -405,13 +415,14 @@ async fn drive_enforcement(
     const MAX_CONTENTION_ATTEMPTS: u32 = 30;
 
     loop {
+        use buzz_db::relay_admin_actions::AdminActionState;
         // Already finalized — idempotent success.
-        if rec.state == "succeeded" {
+        if rec.action_state() == Some(AdminActionState::Succeeded) {
             return Ok(EnforcementResolved { action_id });
         }
 
         // Pre-mutation failure — surface error; caller retries with a new request_id.
-        if rec.state == "failed" {
+        if rec.action_state() == Some(AdminActionState::Failed) {
             return Err(ResolutionError::EnforcementFailed {
                 action_id,
                 error: rec.error_message.clone().unwrap_or_default(),
@@ -420,7 +431,7 @@ async fn drive_enforcement(
 
         // Advance to enforcing if still pending. False CAS = another driver won;
         // reload and loop — the reloaded state will be enforcing/succeeded/failed.
-        if rec.state == "pending" {
+        if rec.action_state() == Some(AdminActionState::Pending) {
             let advanced = state
                 .db
                 .begin_enforcing_action(action_id)
@@ -719,7 +730,8 @@ async fn drive_enforcement(
                 .ok_or_else(|| {
                     ResolutionError::Internal("action disappeared during finalization".to_string())
                 })?;
-            if rec.state == "succeeded" {
+            if rec.action_state() == Some(buzz_db::relay_admin_actions::AdminActionState::Succeeded)
+            {
                 return Ok(EnforcementResolved { action_id });
             }
             return Err(ResolutionError::Internal(format!(
