@@ -2747,13 +2747,14 @@ impl AppState {
             return Ok(cached);
         }
         let visibility = match prefetched {
-            Some(row) => row.visibility.clone(),
-            None => {
-                self.db
-                    .get_channel(community_id, channel_id)
-                    .await?
-                    .visibility
-            }
+            Some(row) => row.visibility.as_str().to_owned(),
+            None => self
+                .db
+                .get_channel(community_id, channel_id)
+                .await?
+                .visibility
+                .as_str()
+                .to_owned(),
         };
         if visibility == "private" {
             self.channel_visibility_cache

@@ -189,7 +189,7 @@ async fn unlisted_open_channel_is_named_only_for_non_members() {
         )
         .await
         .expect("self-join an unlisted open channel");
-    assert_eq!(joined.role, "member");
+    assert_eq!(joined.role, crate::channel::MemberRole::Member);
     assert!(f.implicit(&f.outsider).await.contains(&unlisted));
     assert!(f.listed(&f.outsider).await.contains(&unlisted));
 

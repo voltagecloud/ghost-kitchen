@@ -10,13 +10,461 @@
 //!
 //! Lane ownership: relay admin API (Duncan).
 
+use std::fmt;
+
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row as _};
 use uuid::Uuid;
 
 use crate::error::Result;
 use crate::CommunityId;
+
+/// Role of the principal that initiated an admin action (`relay_admin_actions.actor_role`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminActorRole {
+    /// Relay or community operator.
+    Operator,
+    /// Community moderator.
+    Moderator,
+}
+
+impl AdminActorRole {
+    /// Parse a persisted DB role string.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "operator" => Some(Self::Operator),
+            "moderator" => Some(Self::Moderator),
+            _ => None,
+        }
+    }
+
+    /// Canonical wire/DB spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Operator => "operator",
+            Self::Moderator => "moderator",
+        }
+    }
+}
+
+impl fmt::Display for AdminActorRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Enforcement verb persisted in `relay_admin_actions.action`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminActionKind {
+    /// Delete a message or event.
+    Delete,
+    /// Kick a user from a channel.
+    Kick,
+    /// Ban a user from the community.
+    Ban,
+    /// Temporarily time out a user in the community.
+    Timeout,
+    /// Lift a community ban.
+    Unban,
+    /// Lift a community timeout.
+    Untimeout,
+    /// Dismiss a report without enforcement.
+    Dismiss,
+    /// Escalate a report for further review.
+    Escalate,
+    /// Resolve a report directly.
+    Resolve,
+}
+
+impl AdminActionKind {
+    /// Parse a persisted DB action string.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "delete" => Some(Self::Delete),
+            "kick" => Some(Self::Kick),
+            "ban" => Some(Self::Ban),
+            "timeout" => Some(Self::Timeout),
+            "unban" => Some(Self::Unban),
+            "untimeout" => Some(Self::Untimeout),
+            "dismiss" => Some(Self::Dismiss),
+            "escalate" => Some(Self::Escalate),
+            "resolve" => Some(Self::Resolve),
+            _ => None,
+        }
+    }
+
+    /// Canonical wire/DB spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Delete => "delete",
+            Self::Kick => "kick",
+            Self::Ban => "ban",
+            Self::Timeout => "timeout",
+            Self::Unban => "unban",
+            Self::Untimeout => "untimeout",
+            Self::Dismiss => "dismiss",
+            Self::Escalate => "escalate",
+            Self::Resolve => "resolve",
+        }
+    }
+}
+
+impl fmt::Display for AdminActionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// State machine phase persisted in `relay_admin_actions.state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminActionState {
+    /// Claimed and queued for enforcement.
+    Pending,
+    /// Actively executing enforcement mutation.
+    Enforcing,
+    /// Enforcement and finalization completed.
+    Succeeded,
+    /// Enforcement failed before mutation committed.
+    Failed,
+    /// Action was cancelled before completion.
+    Cancelled,
+}
+
+impl AdminActionState {
+    /// Parse a persisted DB state string.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(Self::Pending),
+            "enforcing" => Some(Self::Enforcing),
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    /// Canonical wire/DB spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Enforcing => "enforcing",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl fmt::Display for AdminActionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Durably committed enforcement checkpoint (`relay_admin_actions.step_marker`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminStepMarker {
+    /// Domain mutation has been durably committed.
+    MutationCommitted,
+    /// Outbox artifacts have been finalized.
+    ArtifactsDone,
+}
+
+impl AdminStepMarker {
+    /// Parse a persisted DB step marker string.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "mutation_committed" => Some(Self::MutationCommitted),
+            "artifacts_done" => Some(Self::ArtifactsDone),
+            _ => None,
+        }
+    }
+
+    /// Canonical wire/DB spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MutationCommitted => "mutation_committed",
+            Self::ArtifactsDone => "artifacts_done",
+        }
+    }
+}
+
+impl fmt::Display for AdminStepMarker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Discriminant stored in `relay_admin_outbox.task_type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxTaskType {
+    /// Publish a deletion tombstone system message.
+    Tombstone,
+    /// Publish a channel kick system message.
+    SystemMessage,
+    /// Deliver a resolution DM to the reporter.
+    ReporterNotice,
+    /// Deliver a moderation DM to the actioned user.
+    AffectedUserNotice,
+}
+
+impl OutboxTaskType {
+    /// Parse a persisted `task_type` column value.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "tombstone" => Some(Self::Tombstone),
+            "system_message" => Some(Self::SystemMessage),
+            "reporter_notice" => Some(Self::ReporterNotice),
+            "affected_user_notice" => Some(Self::AffectedUserNotice),
+            _ => None,
+        }
+    }
+
+    /// Canonical DB `task_type` string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tombstone => "tombstone",
+            Self::SystemMessage => "system_message",
+            Self::ReporterNotice => "reporter_notice",
+            Self::AffectedUserNotice => "affected_user_notice",
+        }
+    }
+}
+
+impl fmt::Display for OutboxTaskType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Payload for a `tombstone` outbox row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TombstoneTask {
+    /// Community UUID.
+    pub community_id: Uuid,
+    /// Channel where the deleted event lived.
+    pub channel_id: Uuid,
+    /// Hex-encoded deleted event ID.
+    pub target_event_id: String,
+    /// Owning admin action UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<Uuid>,
+    /// Hex-encoded acting moderator/operator pubkey.
+    pub actor: String,
+    /// Operator-authored public reason (empty when omitted).
+    #[serde(default)]
+    pub reason_code: String,
+}
+
+/// Payload for a `system_message` (kick notification) outbox row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemMessageTask {
+    /// Community UUID.
+    pub community_id: Uuid,
+    /// Channel from which the user was kicked.
+    pub channel_id: Uuid,
+    /// Hex-encoded kicked user pubkey.
+    pub target: String,
+    /// Owning admin action UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<Uuid>,
+}
+
+/// Payload for a `reporter_notice` outbox row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReporterNoticeTask {
+    /// Owning admin action UUID.
+    pub action_id: Uuid,
+    /// Community UUID.
+    pub community_id: Uuid,
+    /// Optional resolution summary override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// Specific notice variant sent to the actioned user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AffectedUserNoticeKind {
+    /// Content or channel presence was actioned (`delete` / `kick`).
+    ContentActioned,
+    /// Indefinite community ban.
+    Ban,
+    /// Temporary community timeout with optional expiry timestamp.
+    Timeout {
+        /// When the timeout expires, if known.
+        until: Option<DateTime<Utc>>,
+    },
+}
+
+/// Payload for an `affected_user_notice` outbox row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AffectedUserNoticeTask {
+    /// Community UUID.
+    pub community_id: Uuid,
+    /// Hex-encoded recipient pubkey.
+    pub recipient: String,
+    /// Operator-authored public reason (empty when omitted).
+    pub public_reason: String,
+    /// Notice classification and restriction terms.
+    pub notice: AffectedUserNoticeKind,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct RawAffectedUserNoticePayload {
+    community_id: Uuid,
+    recipient: String,
+    notice_kind: String,
+    #[serde(default)]
+    public_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restriction_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_until: Option<String>,
+}
+
+impl AffectedUserNoticeTask {
+    fn to_payload(&self) -> serde_json::Value {
+        let (notice_kind, restriction_kind, timeout_until) = match &self.notice {
+            AffectedUserNoticeKind::ContentActioned => ("content_actioned", None, None),
+            AffectedUserNoticeKind::Ban => ("restriction", Some("ban".to_string()), None),
+            AffectedUserNoticeKind::Timeout { until } => (
+                "restriction",
+                Some("timeout".to_string()),
+                until.map(|dt| dt.to_rfc3339()),
+            ),
+        };
+        serde_json::to_value(RawAffectedUserNoticePayload {
+            community_id: self.community_id,
+            recipient: self.recipient.clone(),
+            notice_kind: notice_kind.to_string(),
+            public_reason: self.public_reason.clone(),
+            restriction_kind,
+            timeout_until,
+        })
+        .expect("AffectedUserNoticeTask serialization cannot fail")
+    }
+
+    fn from_payload(payload: &serde_json::Value) -> std::result::Result<Self, String> {
+        let raw: RawAffectedUserNoticePayload = serde_json::from_value(payload.clone())
+            .map_err(|e| format!("affected_user_notice: invalid payload: {e}"))?;
+        let notice = match raw.notice_kind.as_str() {
+            "content_actioned" => AffectedUserNoticeKind::ContentActioned,
+            "restriction" => match raw.restriction_kind.as_deref() {
+                Some("ban") => AffectedUserNoticeKind::Ban,
+                Some("timeout") => {
+                    // Best-effort RFC3339 parsing: a malformed timestamp is treated
+                    // as absent rather than failing delivery.
+                    let until = raw
+                        .timeout_until
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.with_timezone(&Utc));
+                    AffectedUserNoticeKind::Timeout { until }
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "affected_user_notice: unknown restriction_kind: {other}"
+                    ));
+                }
+                None => {
+                    return Err("affected_user_notice: missing restriction_kind".to_string());
+                }
+            },
+            other => {
+                return Err(format!(
+                    "affected_user_notice: unknown notice_kind: {other}"
+                ));
+            }
+        };
+        Ok(Self {
+            community_id: raw.community_id,
+            recipient: raw.recipient,
+            public_reason: raw.public_reason,
+            notice,
+        })
+    }
+}
+
+/// Strongly typed `relay_admin_outbox` command shared by finalization and the delivery worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboxTask {
+    /// Publish an admin-deletion tombstone system message in the channel.
+    Tombstone(TombstoneTask),
+    /// Publish a kick notification system message in the channel.
+    SystemMessage(SystemMessageTask),
+    /// Send a moderation DM to the reporter.
+    ReporterNotice(ReporterNoticeTask),
+    /// Send a moderation DM to the actioned user.
+    AffectedUserNotice(AffectedUserNoticeTask),
+}
+
+impl OutboxTask {
+    /// Corresponding `relay_admin_outbox.task_type` discriminant.
+    pub fn task_type(&self) -> OutboxTaskType {
+        match self {
+            Self::Tombstone(_) => OutboxTaskType::Tombstone,
+            Self::SystemMessage(_) => OutboxTaskType::SystemMessage,
+            Self::ReporterNotice(_) => OutboxTaskType::ReporterNotice,
+            Self::AffectedUserNotice(_) => OutboxTaskType::AffectedUserNotice,
+        }
+    }
+
+    /// Canonical idempotency dedup key (`<task_type>:<action_id>`).
+    pub fn dedup_key(&self, action_id: Uuid) -> String {
+        format!("{}:{action_id}", self.task_type().as_str())
+    }
+
+    /// Serialize into the exact JSONB payload stored in `relay_admin_outbox.payload`.
+    pub fn to_payload(&self) -> serde_json::Value {
+        match self {
+            Self::Tombstone(task) => {
+                serde_json::to_value(task).expect("TombstoneTask serialization cannot fail")
+            }
+            Self::SystemMessage(task) => {
+                serde_json::to_value(task).expect("SystemMessageTask serialization cannot fail")
+            }
+            Self::ReporterNotice(task) => {
+                serde_json::to_value(task).expect("ReporterNoticeTask serialization cannot fail")
+            }
+            Self::AffectedUserNotice(task) => task.to_payload(),
+        }
+    }
+
+    /// Decode a persisted `(task_type, payload)` pair into a validated [`OutboxTask`].
+    pub fn decode(
+        task_type: &str,
+        payload: &serde_json::Value,
+    ) -> std::result::Result<Self, String> {
+        let Some(kind) = OutboxTaskType::parse(task_type) else {
+            return Err(format!("unknown task_type: {task_type}"));
+        };
+        match kind {
+            OutboxTaskType::Tombstone => serde_json::from_value::<TombstoneTask>(payload.clone())
+                .map(Self::Tombstone)
+                .map_err(|e| format!("tombstone: invalid payload: {e}")),
+            OutboxTaskType::SystemMessage => {
+                serde_json::from_value::<SystemMessageTask>(payload.clone())
+                    .map(Self::SystemMessage)
+                    .map_err(|e| format!("system_message: invalid payload: {e}"))
+            }
+            OutboxTaskType::ReporterNotice => {
+                serde_json::from_value::<ReporterNoticeTask>(payload.clone())
+                    .map(Self::ReporterNotice)
+                    .map_err(|e| format!("reporter_notice: invalid payload: {e}"))
+            }
+            OutboxTaskType::AffectedUserNotice => {
+                AffectedUserNoticeTask::from_payload(payload).map(Self::AffectedUserNotice)
+            }
+        }
+    }
+}
 
 /// A row in `relay_admin_actions`.
 #[derive(Debug, Clone)]
@@ -61,6 +509,28 @@ pub struct AdminActionRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+impl AdminActionRecord {
+    /// Typed view of `actor_role`.
+    pub fn actor_role_kind(&self) -> Option<AdminActorRole> {
+        AdminActorRole::parse(&self.actor_role)
+    }
+
+    /// Typed view of `action`.
+    pub fn action_kind(&self) -> Option<AdminActionKind> {
+        AdminActionKind::parse(&self.action)
+    }
+
+    /// Typed view of `state`.
+    pub fn action_state(&self) -> Option<AdminActionState> {
+        AdminActionState::parse(&self.state)
+    }
+
+    /// Typed view of `step_marker`.
+    pub fn step(&self) -> Option<AdminStepMarker> {
+        self.step_marker.as_deref().and_then(AdminStepMarker::parse)
+    }
+}
+
 /// A row in `relay_admin_outbox`.
 #[derive(Debug, Clone)]
 pub struct OutboxRecord {
@@ -68,7 +538,7 @@ pub struct OutboxRecord {
     pub id: Uuid,
     /// Owning action.
     pub action_id: Uuid,
-    /// Delivery task type: `"tombstone"` | `"system_message"` | `"reporter_notice"`.
+    /// Delivery task type: `"tombstone"` | `"system_message"` | `"reporter_notice"` | `"affected_user_notice"`.
     pub task_type: String,
     /// Task payload.
     pub payload: serde_json::Value,
@@ -86,6 +556,13 @@ pub struct OutboxRecord {
     /// Row creation time. Used as `idempotency_ts` for system-message signing so
     /// that retries produce the same Nostr event ID.
     pub created_at: DateTime<Utc>,
+}
+
+impl OutboxRecord {
+    /// Decode this row's `(task_type, payload)` into a strongly typed [`OutboxTask`].
+    pub fn decode_task(&self) -> std::result::Result<OutboxTask, String> {
+        OutboxTask::decode(&self.task_type, &self.payload)
+    }
 }
 
 /// Result of attempting to claim a report for HTTP enforcement.
@@ -967,76 +1444,44 @@ pub async fn finalize_success(
     // Enqueue outbox delivery rows in the same finalization transaction.
     // This is the authoritative creation point: delivery rows exist iff and only
     // iff enforcement succeeded, preventing tombstone/notice delivery on failed actions.
-    let community_str = community_id.as_uuid().to_string();
-    let action_str = action_id.to_string();
+    let community_uuid = *community_id.as_uuid();
+    let action_kind = AdminActionKind::parse(action_name);
 
-    if action_name == "delete" {
+    if action_kind == Some(AdminActionKind::Delete) {
         if let (Some(target_eid), Some(ch)) = (target_event_id, channel_id) {
-            let payload = serde_json::json!({
-                "community_id": community_str,
-                "channel_id": ch.to_string(),
-                "target_event_id": hex::encode(target_eid),
-                "action_id": action_str,
-                "actor": hex::encode(actor_pubkey),
-                "reason_code": reason.unwrap_or(""),
+            let task = OutboxTask::Tombstone(TombstoneTask {
+                community_id: community_uuid,
+                channel_id: ch,
+                target_event_id: hex::encode(target_eid),
+                action_id: Some(action_id),
+                actor: hex::encode(actor_pubkey),
+                reason_code: reason.unwrap_or("").to_string(),
             });
-            sqlx::query(
-                r#"
-                INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-                VALUES ($1, 'tombstone', $2, $3)
-                ON CONFLICT (dedup_key) DO NOTHING
-                "#,
-            )
-            .bind(action_id)
-            .bind(payload)
-            .bind(format!("tombstone:{action_str}"))
-            .execute(tx.conn())
-            .await?;
+            insert_outbox_task_tx(tx.conn(), action_id, &task).await?;
         }
     }
 
-    if action_name == "kick" {
+    if action_kind == Some(AdminActionKind::Kick) {
         if let (Some(target_pk), Some(ch)) = (target_pubkey, channel_id) {
-            let payload = serde_json::json!({
-                "community_id": community_str,
-                "channel_id": ch.to_string(),
-                "target": hex::encode(target_pk),
-                "action_id": action_str,
+            let task = OutboxTask::SystemMessage(SystemMessageTask {
+                community_id: community_uuid,
+                channel_id: ch,
+                target: hex::encode(target_pk),
+                action_id: Some(action_id),
             });
-            sqlx::query(
-                r#"
-                INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-                VALUES ($1, 'system_message', $2, $3)
-                ON CONFLICT (dedup_key) DO NOTHING
-                "#,
-            )
-            .bind(action_id)
-            .bind(payload)
-            .bind(format!("system_message:{action_str}"))
-            .execute(tx.conn())
-            .await?;
+            insert_outbox_task_tx(tx.conn(), action_id, &task).await?;
         }
     }
 
     // Report actions enqueue a reporter notice. Payload carries action_id; the
     // worker looks up report_id → reporter_pubkey at delivery time.
     if report_id.is_some() {
-        let notice_payload = serde_json::json!({
-            "action_id": action_str,
-            "community_id": community_str,
+        let task = OutboxTask::ReporterNotice(ReporterNoticeTask {
+            action_id,
+            community_id: community_uuid,
+            summary: None,
         });
-        sqlx::query(
-            r#"
-        INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-        VALUES ($1, 'reporter_notice', $2, $3)
-        ON CONFLICT (dedup_key) DO NOTHING
-        "#,
-        )
-        .bind(action_id)
-        .bind(notice_payload)
-        .bind(format!("reporter_notice:{action_str}"))
-        .execute(tx.conn())
-        .await?;
+        insert_outbox_task_tx(tx.conn(), action_id, &task).await?;
     }
 
     // Enqueue a recipient-specific notice to the actioned user so the restricted
@@ -1048,48 +1493,49 @@ pub async fn finalize_success(
     // delivered asynchronously; a delivery failure never undoes enforcement. When
     // the target pubkey is absent (a purged event with no derivable author on a
     // `delete`), there is no one to notify, so the notice is simply skipped.
-    let affected_notice: Option<(&str, Option<&str>)> = match action_name {
-        "delete" | "kick" => Some(("content_actioned", None)),
-        "ban" => Some(("restriction", Some("ban"))),
-        "timeout" => Some(("restriction", Some("timeout"))),
+    let affected_notice = match action_kind {
+        Some(AdminActionKind::Delete | AdminActionKind::Kick) => {
+            Some(AffectedUserNoticeKind::ContentActioned)
+        }
+        Some(AdminActionKind::Ban) => Some(AffectedUserNoticeKind::Ban),
+        Some(AdminActionKind::Timeout) => Some(AffectedUserNoticeKind::Timeout {
+            until: timeout_until,
+        }),
         _ => None,
     };
-    if let (Some((notice_kind, restriction_kind)), Some(recipient)) =
-        (affected_notice, target_pubkey)
-    {
-        let mut affected_payload = serde_json::json!({
-            "community_id": community_str,
-            "recipient": hex::encode(recipient),
-            "notice_kind": notice_kind,
-            "public_reason": reason.unwrap_or(""),
+    if let (Some(notice), Some(recipient)) = (affected_notice, target_pubkey) {
+        let task = OutboxTask::AffectedUserNotice(AffectedUserNoticeTask {
+            community_id: community_uuid,
+            recipient: hex::encode(recipient),
+            public_reason: reason.unwrap_or("").to_string(),
+            notice,
         });
-        if let Some(rk) = restriction_kind {
-            affected_payload["restriction_kind"] = serde_json::Value::String(rk.to_string());
-        }
-        // A `timeout` carries its expiry so the notice can tell the user "until
-        // <when>". A `ban` is indefinite (no expiry); a `delete`/`kick` is not a
-        // restriction. `timeout_until` is authoritative from the action row.
-        if restriction_kind == Some("timeout") {
-            if let Some(until) = timeout_until {
-                affected_payload["timeout_until"] = serde_json::Value::String(until.to_rfc3339());
-            }
-        }
-        sqlx::query(
-            r#"
-            INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
-            VALUES ($1, 'affected_user_notice', $2, $3)
-            ON CONFLICT (dedup_key) DO NOTHING
-            "#,
-        )
-        .bind(action_id)
-        .bind(affected_payload)
-        .bind(format!("affected_user_notice:{action_str}"))
-        .execute(tx.conn())
-        .await?;
+        insert_outbox_task_tx(tx.conn(), action_id, &task).await?;
     }
 
     tx.commit().await?;
     Ok(true)
+}
+
+async fn insert_outbox_task_tx(
+    conn: &mut sqlx::PgConnection,
+    action_id: Uuid,
+    task: &OutboxTask,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO relay_admin_outbox (action_id, task_type, payload, dedup_key)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (dedup_key) DO NOTHING
+        "#,
+    )
+    .bind(action_id)
+    .bind(task.task_type().as_str())
+    .bind(task.to_payload())
+    .bind(task.dedup_key(action_id))
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Record a failure on an action, fenced by the caller's lease token. The report
@@ -1416,6 +1862,18 @@ pub async fn get_action_by_request(
     .fetch_optional(pool)
     .await?;
     row.map(row_to_action).transpose()
+}
+
+/// Insert a typed outbox task for artifact/notice delivery.
+pub async fn enqueue_outbox_task(pool: &PgPool, action_id: Uuid, task: &OutboxTask) -> Result<()> {
+    enqueue_outbox(
+        pool,
+        action_id,
+        task.task_type().as_str(),
+        task.to_payload(),
+        &task.dedup_key(action_id),
+    )
+    .await
 }
 
 /// Insert an outbox command for artifact/notice delivery.
@@ -4523,6 +4981,151 @@ mod postgres_tests {
             report_status(&pool, community_id, auto_id).await,
             "open",
             "auto-escalated report must return to open after reopen"
+        );
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn admin_enums_round_trip_canonical_strings() {
+        for role in [AdminActorRole::Operator, AdminActorRole::Moderator] {
+            assert_eq!(AdminActorRole::parse(role.as_str()), Some(role));
+        }
+        assert_eq!(AdminActorRole::parse("admin"), None);
+
+        for kind in [
+            AdminActionKind::Delete,
+            AdminActionKind::Kick,
+            AdminActionKind::Ban,
+            AdminActionKind::Timeout,
+            AdminActionKind::Unban,
+            AdminActionKind::Untimeout,
+            AdminActionKind::Dismiss,
+            AdminActionKind::Escalate,
+            AdminActionKind::Resolve,
+        ] {
+            assert_eq!(AdminActionKind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(AdminActionKind::parse("purge"), None);
+
+        for state in [
+            AdminActionState::Pending,
+            AdminActionState::Enforcing,
+            AdminActionState::Succeeded,
+            AdminActionState::Failed,
+            AdminActionState::Cancelled,
+        ] {
+            assert_eq!(AdminActionState::parse(state.as_str()), Some(state));
+        }
+        assert_eq!(AdminActionState::parse("done"), None);
+
+        for step in [
+            AdminStepMarker::MutationCommitted,
+            AdminStepMarker::ArtifactsDone,
+        ] {
+            assert_eq!(AdminStepMarker::parse(step.as_str()), Some(step));
+        }
+        assert_eq!(AdminStepMarker::parse("other"), None);
+    }
+
+    #[test]
+    fn outbox_tasks_preserve_wire_json_and_round_trip() {
+        let community_id = Uuid::new_v4();
+        let channel_id = Uuid::new_v4();
+        let action_id = Uuid::new_v4();
+        let until = DateTime::parse_from_rfc3339("2026-09-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let cases = [
+            OutboxTask::Tombstone(TombstoneTask {
+                community_id,
+                channel_id,
+                target_event_id: "aa".repeat(32),
+                action_id: Some(action_id),
+                actor: "bb".repeat(32),
+                reason_code: "spam".into(),
+            }),
+            OutboxTask::SystemMessage(SystemMessageTask {
+                community_id,
+                channel_id,
+                target: "cc".repeat(32),
+                action_id: Some(action_id),
+            }),
+            OutboxTask::ReporterNotice(ReporterNoticeTask {
+                action_id,
+                community_id,
+                summary: None,
+            }),
+            OutboxTask::AffectedUserNotice(AffectedUserNoticeTask {
+                community_id,
+                recipient: "dd".repeat(32),
+                public_reason: "Removed".into(),
+                notice: AffectedUserNoticeKind::ContentActioned,
+            }),
+            OutboxTask::AffectedUserNotice(AffectedUserNoticeTask {
+                community_id,
+                recipient: "dd".repeat(32),
+                public_reason: "Abuse".into(),
+                notice: AffectedUserNoticeKind::Ban,
+            }),
+            OutboxTask::AffectedUserNotice(AffectedUserNoticeTask {
+                community_id,
+                recipient: "dd".repeat(32),
+                public_reason: "Cool off".into(),
+                notice: AffectedUserNoticeKind::Timeout { until: Some(until) },
+            }),
+        ];
+
+        for task in cases {
+            let payload = task.to_payload();
+            let decoded = OutboxTask::decode(task.task_type().as_str(), &payload).unwrap();
+            assert_eq!(decoded, task);
+        }
+    }
+
+    #[test]
+    fn outbox_task_decode_rejects_malformed_and_tolerates_bad_timeout_timestamp() {
+        let community_id = Uuid::new_v4();
+        // Unknown task_type rejected.
+        assert!(OutboxTask::decode("unknown", &serde_json::json!({})).is_err());
+
+        // Missing restriction_kind on restriction notice rejected.
+        assert!(OutboxTask::decode(
+            "affected_user_notice",
+            &serde_json::json!({
+                "community_id": community_id.to_string(),
+                "recipient": "dd".repeat(32),
+                "notice_kind": "restriction",
+                "public_reason": "bad",
+            }),
+        )
+        .is_err());
+
+        // Malformed timeout_until is treated as absent (best-effort notice).
+        let decoded = OutboxTask::decode(
+            "affected_user_notice",
+            &serde_json::json!({
+                "community_id": community_id.to_string(),
+                "recipient": "dd".repeat(32),
+                "notice_kind": "restriction",
+                "restriction_kind": "timeout",
+                "public_reason": "Cool off",
+                "timeout_until": "not-a-timestamp",
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            decoded,
+            OutboxTask::AffectedUserNotice(AffectedUserNoticeTask {
+                community_id,
+                recipient: "dd".repeat(32),
+                public_reason: "Cool off".into(),
+                notice: AffectedUserNoticeKind::Timeout { until: None },
+            })
         );
     }
 }

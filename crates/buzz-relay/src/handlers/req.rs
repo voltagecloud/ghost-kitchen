@@ -2938,7 +2938,7 @@ mod tests {
 
     /// NIP-11 `limitation.max_limit` as this relay actually advertises it.
     fn advertised_max_limit() -> i64 {
-        crate::nip11::RelayInfo::build(
+        crate::nip11::build_relay_info(
             None,
             None,
             crate::nip11::RelayCapabilityFlags::default(),

@@ -2,10 +2,13 @@ mod transcript;
 
 use buzz_sdk::{DeleteMessageOptions, DiffMeta, ThreadRef, VoteDirection};
 use nostr::PublicKey;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::client::{normalize_events, normalize_write_response, BuzzClient};
-use crate::commands::event_output::{format_events, thread_markers};
+#[cfg(test)]
+use crate::commands::event_output::thread_markers;
+use crate::commands::event_output::{format_events, thread_markers_from_rows};
 use crate::error::CliError;
 use crate::validate::{
     infer_language, parse_event_id, parse_uuid, read_or_stdin, truncate_diff,
@@ -14,6 +17,118 @@ use crate::validate::{
 use buzz_sdk::mentions::{
     extract_at_mentions_with_known, extract_nostr_uris, strip_code_regions, MENTION_CAP,
 };
+
+/// Independent `created_at` projection so timestamp reads never fail on unrelated fields.
+#[derive(Debug, Default, Deserialize)]
+struct EventCreatedAt {
+    #[serde(default)]
+    created_at: u64,
+}
+
+/// Independent `tags` projection so tag reads never fail on unrelated fields (e.g. `content: null`).
+#[derive(Debug, Default, Deserialize)]
+struct EventTags {
+    #[serde(default)]
+    tags: Option<Vec<serde_json::Value>>,
+}
+
+/// Independent profile-event projection for kind:0 lookups.
+#[derive(Debug, Default, Deserialize)]
+struct ProfileEventFields {
+    #[serde(default)]
+    pubkey: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+fn event_tag_rows(event: &serde_json::Value) -> Option<Vec<Vec<serde_json::Value>>> {
+    let parsed = serde_json::from_value::<EventTags>(event.clone()).ok()?;
+    let tags = parsed.tags?;
+    Some(
+        tags.into_iter()
+            .filter_map(|row| row.as_array().cloned())
+            .collect(),
+    )
+}
+
+/// Typed kind:0 profile metadata subset used for `@mention` and `--author` resolution.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ProfileMetadata {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+impl ProfileMetadata {
+    fn preferred_name(&self) -> Option<&str> {
+        self.display_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.name.as_deref().filter(|name| !name.is_empty()))
+    }
+
+    fn match_exact_case_insensitive(&self, lower: &str) -> Option<&str> {
+        let display_name = self.display_name.as_deref().unwrap_or("");
+        let plain_name = self.name.as_deref().unwrap_or("");
+        if display_name.to_ascii_lowercase() == lower || plain_name.to_ascii_lowercase() == lower {
+            Some(if display_name.is_empty() {
+                plain_name
+            } else {
+                display_name
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Typed Nostr relay `/query` filter payload.
+#[derive(Debug, Default, Serialize)]
+struct RelayQueryFilter<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kinds: Option<Vec<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ids: Option<Vec<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authors: Option<Vec<&'a str>>,
+    #[serde(rename = "#h", skip_serializing_if = "Option::is_none")]
+    channel_h: Option<Vec<&'a str>>,
+    #[serde(rename = "#d", skip_serializing_if = "Option::is_none")]
+    d_tag: Option<Vec<&'a str>>,
+    #[serde(rename = "#e", skip_serializing_if = "Option::is_none")]
+    event_e: Option<Vec<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    depth_limit: Option<u32>,
+}
+
+impl RelayQueryFilter<'_> {
+    fn to_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).expect("RelayQueryFilter serialization is infallible")
+    }
+}
+
+/// Fields are ordered alphabetically to match `serde_json::Map` (`BTreeMap`) byte output.
+#[derive(Serialize)]
+struct MissingMembersError {
+    add_member_command: String,
+    message: &'static str,
+    missing_member_pubkeys: Vec<String>,
+}
+
+fn event_created_at(event: &serde_json::Value) -> u64 {
+    serde_json::from_value::<EventCreatedAt>(event.clone())
+        .map(|parsed| parsed.created_at)
+        .unwrap_or(0)
+}
 
 /// Extract the thread root event ID from a Nostr tag array.
 ///
@@ -25,10 +140,12 @@ use buzz_sdk::mentions::{
 ///   the root).
 /// - A root-only or marker-less parent returns `None` (it is top-level and its
 ///   own root).
+#[cfg(test)]
 fn find_root_from_tags(tags: &serde_json::Value) -> Option<String> {
     thread_markers(tags).resolve().map(|(root, _)| root)
 }
 
+#[cfg(test)]
 fn thread_ref_from_parent_tags(
     parent_eid: nostr::EventId,
     parent_event_id: &str,
@@ -54,14 +171,18 @@ fn thread_ref_from_parent_tags(
 ///
 /// Ensures CLI-sent replies thread correctly using the same NIP-10 logic.
 async fn fetch_event(client: &BuzzClient, event_id: &str) -> Result<serde_json::Value, CliError> {
-    let filter = serde_json::json!({ "ids": [event_id], "limit": 1 });
+    let filter = RelayQueryFilter {
+        ids: Some(vec![event_id]),
+        limit: Some(1),
+        ..Default::default()
+    }
+    .to_value();
     let raw = client.query(&filter).await?;
-    let events: serde_json::Value = serde_json::from_str(&raw)
+    let events: Vec<serde_json::Value> = serde_json::from_str(&raw)
         .map_err(|e| CliError::Other(format!("failed to parse query response: {e}")))?;
     events
-        .as_array()
-        .and_then(|events| events.first())
-        .cloned()
+        .into_iter()
+        .next()
         .ok_or_else(|| CliError::NotFound(format!("event {event_id} not found")))
 }
 
@@ -75,22 +196,26 @@ async fn resolve_thread_ref(
 
 fn thread_ref_from_event(event_id: &str, event: &serde_json::Value) -> Result<ThreadRef, CliError> {
     let parent_eid = parse_event_id(event_id)?;
-    let tags = event
-        .get("tags")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    thread_ref_from_parent_tags(parent_eid, event_id, &tags)
+    let root_eid = match event_tag_rows(event)
+        .as_deref()
+        .and_then(|tags| thread_markers_from_rows(tags).resolve())
+        .map(|(root, _)| root)
+    {
+        Some(root_hex) if root_hex != event_id => parse_event_id(&root_hex)?,
+        _ => parent_eid,
+    };
+    Ok(ThreadRef {
+        root_event_id: root_eid,
+        parent_event_id: parent_eid,
+    })
 }
 
 /// Resolve the channel UUID for an event by querying for it via POST /query.
 /// Extracts the `h` tag value from the returned event's tags.
 fn channel_id_from_event(event_id: &str, event: &serde_json::Value) -> Result<Uuid, CliError> {
-    let tags = event
-        .get("tags")
-        .and_then(|tags| tags.as_array())
+    let tags = event_tag_rows(event)
         .ok_or_else(|| CliError::Other("event missing 'tags' field".into()))?;
     tags.iter()
-        .filter_map(|tag| tag.as_array())
         .find(|tag| tag.first().and_then(|value| value.as_str()) == Some("h"))
         .and_then(|tag| tag.get(1))
         .and_then(|value| value.as_str())
@@ -158,49 +283,52 @@ async fn resolve_content_mentions(
         return Ok((vec![], vec![]));
     }
 
-    let members_filter = serde_json::json!({
-        "kinds": [39002],
-        "#d": [channel_id],
-        "limit": 1,
-    });
+    let members_filter = RelayQueryFilter {
+        kinds: Some(vec![39002]),
+        d_tag: Some(vec![channel_id]),
+        limit: Some(1),
+        ..Default::default()
+    }
+    .to_value();
     let member_pubkeys = fetch_member_pubkeys(client, &members_filter).await?;
 
     if !stripped.contains('@') {
         return Ok((member_pubkeys, vec![]));
     }
 
-    let profiles_filter = serde_json::json!({
-        "kinds": [0],
-        "authors": member_pubkeys,
-        "limit": member_pubkeys.len(),
-    });
+    let author_refs: Vec<&str> = member_pubkeys.iter().map(String::as_str).collect();
+    let profiles_filter = RelayQueryFilter {
+        kinds: Some(vec![0]),
+        authors: Some(author_refs),
+        limit: Some(member_pubkeys.len()),
+        ..Default::default()
+    }
+    .to_value();
     let profile_events = fetch_events(client, &profiles_filter).await?;
 
     let mut name_to_pubkeys: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     let mut display_names = Vec::new();
-    for e in &profile_events {
-        let Some(pubkey) = e.get("pubkey").and_then(|v| v.as_str()) else {
+    for event in &profile_events {
+        let Ok(parsed) = serde_json::from_value::<ProfileEventFields>(event.clone()) else {
             continue;
         };
-        let Some(content_json) = e.get("content").and_then(|v| v.as_str()) else {
+        let (Some(pubkey), Some(content)) = (parsed.pubkey, parsed.content) else {
             continue;
         };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(content_json) else {
+        if pubkey.is_empty() {
+            continue;
+        }
+        let Ok(profile) = serde_json::from_str::<ProfileMetadata>(&content) else {
             continue;
         };
-        let Some(name) = v
-            .get("display_name")
-            .or_else(|| v.get("name"))
-            .and_then(|n| n.as_str())
-            .filter(|n| !n.is_empty())
-        else {
+        let Some(name) = profile.preferred_name() else {
             continue;
         };
         name_to_pubkeys
             .entry(name.to_ascii_lowercase())
             .or_default()
-            .push(pubkey.to_string());
+            .push(pubkey);
         display_names.push(name.to_string());
     }
 
@@ -309,12 +437,11 @@ mod preflight_tests;
 /// MCP's typed-Nostr behavior so both surfaces accept exactly the same
 /// pubkeys. Pure helper, split out for testing.
 fn parse_member_pubkeys(event: &serde_json::Value) -> Vec<String> {
-    let Some(tags) = event.get("tags").and_then(|t| t.as_array()) else {
+    let Some(tags) = event_tag_rows(event) else {
         return vec![];
     };
     tags.iter()
-        .filter_map(|t| {
-            let arr = t.as_array()?;
+        .filter_map(|arr| {
             if arr.first()?.as_str()? != "p" {
                 return None;
             }
@@ -334,32 +461,25 @@ pub async fn cmd_get_messages(
     format: &crate::OutputFormat,
 ) -> Result<(), CliError> {
     validate_uuid(channel_id)?;
-    let limit = limit.unwrap_or(50).min(200);
+    let limit = limit.unwrap_or(50).min(200) as usize;
+    let parsed_kinds: Vec<u64> = kinds
+        .map(|k| k.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+        .filter(|list: &Vec<u64>| !list.is_empty())
+        .unwrap_or_else(|| vec![9, 40002, 40008, 45001, 45003]);
 
-    let mut filter = serde_json::json!({
-        "kinds": [9, 40002, 40008, 45001, 45003],
-        "#h": [channel_id],
-        "limit": limit
-    });
-
-    // If specific kinds requested, override
-    if let Some(k) = kinds {
-        let kind_list: Vec<u64> = k.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-        if !kind_list.is_empty() {
-            filter["kinds"] = serde_json::json!(kind_list);
-        }
+    let filter = RelayQueryFilter {
+        kinds: Some(parsed_kinds),
+        channel_h: Some(vec![channel_id]),
+        until: before,
+        since,
+        limit: Some(limit),
+        ..Default::default()
     }
-
-    if let Some(b) = before {
-        filter["until"] = serde_json::json!(b);
-    }
-    if let Some(s) = since {
-        filter["since"] = serde_json::json!(s);
-    }
+    .to_value();
 
     let resp = client.query(&filter).await?;
     let mut events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
-    events.sort_by_key(|e| e.get("created_at").and_then(|v| v.as_u64()).unwrap_or(0));
+    events.sort_by_key(event_created_at);
     let normalized = normalize_events(&events);
     println!("{}", format_events(&normalized, format));
     Ok(())
@@ -406,30 +526,27 @@ pub async fn cmd_get_thread(
         expected_root_id,
         &selected_event,
     )?;
-    let limit = limit.unwrap_or(100).min(500);
+    let limit = limit.unwrap_or(100).min(500) as usize;
 
-    let mut reply_filter = serde_json::json!({
-        "kinds": [9, 40002, 40003, 40008, 45003],
-        "#h": [channel_id],
-        "#e": [root_event_id.as_str()],
-        "limit": limit
-    });
-    if let Some(d) = depth_limit {
-        reply_filter["depth_limit"] = serde_json::json!(d);
+    let reply_filter = RelayQueryFilter {
+        kinds: Some(vec![9, 40002, 40003, 40008, 45003]),
+        channel_h: Some(vec![channel_id]),
+        event_e: Some(vec![root_event_id.as_str()]),
+        limit: Some(limit),
+        depth_limit,
+        ..Default::default()
     }
-    let root_filter = serde_json::json!({
-        "ids": [root_event_id.as_str()],
-        "#h": [channel_id],
-        "limit": 1
-    });
+    .to_value();
+    let root_filter = RelayQueryFilter {
+        ids: Some(vec![root_event_id.as_str()]),
+        channel_h: Some(vec![channel_id]),
+        limit: Some(1),
+        ..Default::default()
+    }
+    .to_value();
     let resp = client.query_multi(&[reply_filter, root_filter]).await?;
     let mut events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
-    events.sort_by_key(|event| {
-        event
-            .get("created_at")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0)
-    });
+    events.sort_by_key(event_created_at);
     let normalized = normalize_events(&events);
     println!("{}", format_events(&normalized, format));
     Ok(())
@@ -448,34 +565,28 @@ pub async fn cmd_search(
             "at least one of --query or --author is required".into(),
         ));
     }
-    let limit = limit.unwrap_or(20).min(100);
+    let limit = limit.unwrap_or(20).min(100) as usize;
 
     let author_hex = match author {
         Some(a) => Some(resolve_author(client, a).await?),
         None => None,
     };
 
-    let mut filter = serde_json::json!({
-        "kinds": [9, 40002, 45001, 45003],
-        "limit": limit
-    });
-    if let Some(q) = query {
-        filter["search"] = serde_json::json!(q);
+    let filter = RelayQueryFilter {
+        kinds: Some(vec![9, 40002, 45001, 45003]),
+        authors: author_hex.as_deref().map(|pk| vec![pk]),
+        search: query,
+        since,
+        limit: Some(limit),
+        ..Default::default()
     }
-    if let Some(ref pk) = author_hex {
-        filter["authors"] = serde_json::json!([pk]);
-    }
-    if let Some(s) = since {
-        filter["since"] = serde_json::json!(s);
-    }
+    .to_value();
     let resp = client.query(&filter).await?;
     let mut events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
     // The full-text path returns relevance order; a pure author/time query has
     // no relevance, so present newest-first like `messages get`.
     if query.is_none() {
-        events.sort_by_key(|e| {
-            std::cmp::Reverse(e.get("created_at").and_then(|v| v.as_u64()).unwrap_or(0))
-        });
+        events.sort_by_key(|e| std::cmp::Reverse(event_created_at(e)));
     }
     let normalized = normalize_events(&events);
     println!("{}", format_events(&normalized, format));
@@ -501,11 +612,13 @@ async fn resolve_author(client: &BuzzClient, author: &str) -> Result<String, Cli
     }
 
     // Display name → NIP-50 search on kind:0, exact case-insensitive match.
-    let filter = serde_json::json!({
-        "kinds": [0],
-        "search": author,
-        "limit": 100
-    });
+    let filter = RelayQueryFilter {
+        kinds: Some(vec![0]),
+        search: Some(author),
+        limit: Some(100),
+        ..Default::default()
+    }
+    .to_value();
     let raw = client.query(&filter).await?;
     let events: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
     let mut matches = match_profiles_by_name(&events, author);
@@ -540,28 +653,20 @@ fn match_profiles_by_name(events: &[serde_json::Value], name: &str) -> Vec<(Stri
     let lower = name.to_ascii_lowercase();
     let mut matches: Vec<(String, String)> = Vec::new();
     for e in events {
-        let Some(pubkey) = e.get("pubkey").and_then(|v| v.as_str()) else {
+        let Ok(parsed) = serde_json::from_value::<ProfileEventFields>(e.clone()) else {
             continue;
         };
-        let Some(content) = e
-            .get("content")
-            .and_then(|v| v.as_str())
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        else {
+        let (Some(pubkey), Some(content)) = (parsed.pubkey, parsed.content) else {
             continue;
         };
-        let display_name = content
-            .get("display_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let plain_name = content.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if display_name.to_ascii_lowercase() == lower || plain_name.to_ascii_lowercase() == lower {
-            let shown = if display_name.is_empty() {
-                plain_name
-            } else {
-                display_name
-            };
-            matches.push((pubkey.to_string(), shown.to_string()));
+        if pubkey.is_empty() {
+            continue;
+        }
+        let Ok(profile) = serde_json::from_str::<ProfileMetadata>(&content) else {
+            continue;
+        };
+        if let Some(shown) = profile.match_exact_case_insensitive(&lower) {
+            matches.push((pubkey, shown.to_string()));
         }
     }
     matches.sort();
@@ -674,13 +779,17 @@ pub(crate) async fn prepare_message(
 
     let missing = missing_members(&mention_pubkeys, &member_pubkeys);
     if !missing.is_empty() {
+        let payload = MissingMembersError {
+            message:
+                "mentioned pubkeys are not channel members; add them explicitly before retrying",
+            missing_member_pubkeys: missing,
+            add_member_command: format!(
+                "buzz channels add-member --channel {} --pubkey <pubkey> --role <member|bot>",
+                p.channel_id
+            ),
+        };
         return Err(CliError::Usage(
-            serde_json::json!({
-                "message": "mentioned pubkeys are not channel members; add them explicitly before retrying",
-                "missing_member_pubkeys": missing,
-                "add_member_command": format!("buzz channels add-member --channel {} --pubkey <pubkey> --role <member|bot>", p.channel_id),
-            })
-            .to_string(),
+            serde_json::to_string(&payload).unwrap_or_default(),
         ));
     }
 
@@ -1129,11 +1238,11 @@ pub async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::{
-        channel_id_from_event, cmd_get_thread, cmd_send_message, event_mention_pubkeys,
-        find_root_from_tags, match_profiles_by_name, merge_message_mentions, missing_members,
-        normalize_explicit_mentions, parse_member_pubkeys, resolve_names_to_pubkeys,
-        resolve_thread_target, thread_ref_from_event, thread_ref_from_parent_tags, BuzzClient,
-        CliError, Uuid,
+        channel_id_from_event, cmd_get_thread, cmd_send_message, event_created_at,
+        event_mention_pubkeys, find_root_from_tags, match_profiles_by_name, merge_message_mentions,
+        missing_members, normalize_explicit_mentions, parse_member_pubkeys,
+        resolve_names_to_pubkeys, resolve_thread_target, thread_ref_from_event,
+        thread_ref_from_parent_tags, BuzzClient, CliError, MissingMembersError, Uuid,
     };
     use buzz_sdk::mentions::{
         extract_at_mentions_with_known, extract_at_names, match_names_to_profiles, MentionProfile,
@@ -2063,5 +2172,51 @@ mod tests {
             emoji_tags.is_empty(),
             "palette-error fallback must produce no emoji tags, got: {emoji_tags:?}"
         );
+    }
+
+    #[test]
+    fn independent_event_decoders_handle_null_content_and_malformed_tag_rows() {
+        let root_id = "1".repeat(64);
+        let parent_id = "2".repeat(64);
+        let channel = Uuid::new_v4();
+        let legacy_event = json!({
+            "id": parent_id,
+            "pubkey": null,
+            "content": null,
+            "created_at": 1_787_754_972_u64,
+            "tags": [
+                "not-an-array",
+                ["h", channel.to_string()],
+                ["e", root_id, "", "root"],
+                ["e", "3".repeat(64), "", "reply"],
+                ["p", PK_VALID_A]
+            ]
+        });
+
+        let thread_ref = thread_ref_from_event(&parent_id, &legacy_event).unwrap();
+        assert_eq!(thread_ref.root_event_id.to_hex(), root_id);
+        assert_eq!(thread_ref.parent_event_id.to_hex(), parent_id);
+        assert_eq!(
+            channel_id_from_event(&parent_id, &legacy_event).unwrap(),
+            channel
+        );
+        assert_eq!(event_created_at(&legacy_event), 1_787_754_972);
+        assert_eq!(parse_member_pubkeys(&legacy_event), vec![PK_VALID_A]);
+    }
+
+    #[test]
+    fn missing_members_error_preserves_alphabetical_json_key_order() {
+        let payload = MissingMembersError {
+            add_member_command:
+                "buzz channels add-member --channel c1 --pubkey <pubkey> --role <member|bot>".into(),
+            message:
+                "mentioned pubkeys are not channel members; add them explicitly before retrying",
+            missing_member_pubkeys: vec![PK_VALID_A.into()],
+        };
+        let rendered = serde_json::to_string(&payload).unwrap();
+        let expected = format!(
+            r#"{{"add_member_command":"buzz channels add-member --channel c1 --pubkey <pubkey> --role <member|bot>","message":"mentioned pubkeys are not channel members; add them explicitly before retrying","missing_member_pubkeys":["{PK_VALID_A}"]}}"#
+        );
+        assert_eq!(rendered, expected);
     }
 }

@@ -1,9 +1,9 @@
 //! Relay-side evidence for the opt-in Paseo Lific intake.
 use std::io::Read;
 
+use buzz_core::dispatch::{DispatchTask, TaskOperation};
 use buzz_sdk::sharing::task::single_tag;
 use nostr::{Event, EventBuilder, EventId, Kind, PublicKey, Tag, Timestamp};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -28,19 +28,6 @@ pub(crate) struct IntakeArgs {
     nonce: Option<Uuid>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Intent {
-    operation: String,
-    channel: Uuid,
-    root: EventId,
-    owner: String,
-    target: String,
-    repository: String,
-    title: String,
-    instructions: String,
-}
-
 fn denied() -> CliError {
     CliError::Auth(
         "Lific intake requires a live gateway, posting access, and verified thread evidence".into(),
@@ -56,7 +43,7 @@ fn thread_event(event: &Event, channel: Uuid) -> bool {
 fn intent_reference(event: &Event, args: &IntakeArgs) -> Option<String> {
     let markers = buzz_core::nip10::parse_thread_markers(&event.tags);
     let (root, _) = markers.resolve()?;
-    let intent: Intent = serde_json::from_str(&event.content).ok()?;
+    let intent: DispatchTask = serde_json::from_str(&event.content).ok()?;
     let unique_markers = ["root", "reply"].iter().all(|marker| {
         event
             .tags
@@ -78,7 +65,7 @@ fn intent_reference(event: &Event, args: &IntakeArgs) -> Option<String> {
             .iter()
             .any(|tag| matches!(tag.as_slice()[0].as_str(), "auth" | "expiration"))
         || root != args.root.to_hex()
-        || intent.operation != buzz_core::dispatch::LIFIC_TASK
+        || intent.operation != TaskOperation::Lific
         || intent.channel != args.channel
         || intent.root != args.root
         || [intent.owner, intent.target, intent.repository, intent.title]

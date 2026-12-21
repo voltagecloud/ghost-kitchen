@@ -8,7 +8,7 @@
 //! DEDUPE: [`build_v2`] and [`parse_head`] duplicate what the SDK's version 2
 //! `Grant` parser and builder (`buzz-sdk` sharing, stage 7 part A) provide.
 //! Replace both with the SDK's once it merges.
-use buzz_core::kind::KIND_AGENT_CHANNEL_GRANT;
+use buzz_core::{kind::KIND_AGENT_CHANNEL_GRANT, nip11::RelayInfo};
 use buzz_sdk::sharing::Grant;
 use nostr::{Event, EventBuilder, Kind, PublicKey, Tag};
 use serde::{Deserialize, Serialize};
@@ -32,27 +32,21 @@ pub(crate) struct Features {
 }
 
 impl Features {
-    pub(crate) fn from_info(info: &Value) -> Self {
-        let has = |name: &str| {
-            info["supported_extensions"]
-                .as_array()
-                .is_some_and(|all| all.iter().any(|f| f == name))
-        };
+    pub(crate) fn from_info(info: &RelayInfo) -> Self {
         Self {
-            grant_v2: has("grant-v2"),
-            grant_create_only: has("grant-create-only"),
-            sharing_choice: has("sharing-choice"),
+            grant_v2: info.supports_extension("grant-v2"),
+            grant_create_only: info.supports_extension("grant-create-only"),
+            sharing_choice: info.supports_extension("sharing-choice"),
         }
     }
 
     /// Read the relay's NIP-11 document. Any failure means no features.
     pub(crate) async fn fetch(client: &BuzzClient) -> Self {
-        match client.get_public("/").await {
-            Ok(raw) => serde_json::from_str(&raw)
-                .map(|info: Value| Self::from_info(&info))
-                .unwrap_or_default(),
-            Err(_) => Self::default(),
-        }
+        client
+            .fetch_relay_info()
+            .await
+            .map(|info| Self::from_info(&info))
+            .unwrap_or_default()
     }
 
     pub(crate) fn to_json(self) -> Value {

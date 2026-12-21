@@ -1,6 +1,10 @@
 //! Owner-managed work accounts and the ordered account list of a worker
 //! (`docs/work-account-routing.md`). These are the values both the manager
 //! and the owner's client check. No credential travels in these types.
+use std::collections::BTreeMap;
+use std::fmt;
+
+use nostr::PublicKey;
 use serde::{Deserialize, Serialize};
 
 /// Most entries in one worker's account list.
@@ -11,10 +15,24 @@ pub const MAX_ACCOUNTS: usize = 32;
 pub const MAX_ALIAS_CHARS: usize = 48;
 /// Longest model override, in bytes.
 pub const MAX_MODEL_BYTES: usize = 256;
+/// Longest Kubernetes resource version accepted as a revision.
+pub const MAX_REVISION_BYTES: usize = 256;
 /// Prefix of every account ID.
 pub const ACCOUNT_ID_PREFIX: &str = "wa_";
 /// Random base32 characters after [`ACCOUNT_ID_PREFIX`] (130 bits).
 pub const ACCOUNT_ID_CHARS: usize = 26;
+/// Schema version of [`ModelPolicy`].
+pub const MODEL_POLICY_VERSION: u32 = 1;
+/// Default complexity level name in [`ModelPolicy`].
+pub const DEFAULT_LEVEL: &str = "standard";
+/// Deep-reasoning complexity level name in [`ModelPolicy`].
+pub const DEEP_LEVEL: &str = "deep";
+/// Most levels one owner [`ModelPolicy`] may define.
+pub const MAX_LEVELS: usize = 8;
+/// Longest level identifier, in bytes.
+pub const MAX_LEVEL_NAME_BYTES: usize = 32;
+/// Longest effort value in [`ModelPolicy`], in bytes.
+pub const MAX_EFFORT_BYTES: usize = 64;
 
 /// Providers this release can route. Stored values stay plain strings, so a
 /// new provider needs a code change but no schema migration.
@@ -421,6 +439,702 @@ pub struct Account {
     /// managers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_expires_at: Option<u64>,
+}
+
+/// Whether `revision` is a bounded Kubernetes resource version.
+pub fn is_revision(revision: &str, allow_empty: bool) -> bool {
+    (allow_empty || !revision.is_empty()) && revision.len() <= MAX_REVISION_BYTES
+}
+
+/// Whether `name` is a valid policy level identifier: 1..=32 lowercase ASCII
+/// letters, digits, `-` or `_`, starting with an ASCII letter or digit.
+pub fn is_level_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_LEVEL_NAME_BYTES
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Whether `effort` is a valid ACP `thought_level` value (e.g. `"low"`,
+/// `"medium"`, `"high"`, `"xhigh"`).
+pub fn is_effort(effort: &str) -> bool {
+    !effort.is_empty()
+        && effort.trim() == effort
+        && effort.len() <= MAX_EFFORT_BYTES
+        && effort
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Target model and reasoning effort for one provider at one complexity level.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderTarget {
+    /// Model override for this provider, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort override for this provider, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl ProviderTarget {
+    /// Whether both optional fields satisfy model and effort bounds.
+    pub fn valid(&self) -> bool {
+        self.model.as_deref().is_none_or(is_model) && self.effort.as_deref().is_none_or(is_effort)
+    }
+}
+
+/// Provider targets for a single complexity level in [`ModelPolicy`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LevelSpec {
+    /// Target for `claude`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude: Option<ProviderTarget>,
+    /// Target for `codex`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<ProviderTarget>,
+    /// Target for `gemini`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini: Option<ProviderTarget>,
+}
+
+impl LevelSpec {
+    /// Whether every configured provider target is valid.
+    pub fn valid(&self) -> bool {
+        self.claude.as_ref().is_none_or(ProviderTarget::valid)
+            && self.codex.as_ref().is_none_or(ProviderTarget::valid)
+            && self.gemini.as_ref().is_none_or(ProviderTarget::valid)
+    }
+
+    /// Look up the target for `provider`.
+    pub fn for_provider(&self, provider: &str) -> Option<&ProviderTarget> {
+        match provider {
+            "claude" => self.claude.as_ref(),
+            "codex" => self.codex.as_ref(),
+            "gemini" => self.gemini.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// Owner-configured cross-provider model and effort policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPolicy {
+    /// Schema version; must equal [`MODEL_POLICY_VERSION`].
+    pub version: u32,
+    /// Fallback level used when a persona names none or an unknown level.
+    pub default_level: String,
+    /// Named complexity levels mapping each provider to a [`ProviderTarget`].
+    pub levels: BTreeMap<String, LevelSpec>,
+}
+
+impl Default for ModelPolicy {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
+impl ModelPolicy {
+    /// Sensible defaults matching the pinned image binaries
+    /// (`claude-code 2.1.325`, `codex 0.177.4`, `agy 1.5.29`).
+    pub fn defaults() -> Self {
+        let target = |model: &str, effort: &str| {
+            Some(ProviderTarget {
+                model: Some(model.into()),
+                effort: Some(effort.into()),
+            })
+        };
+        let mut levels = BTreeMap::new();
+        levels.insert(
+            DEFAULT_LEVEL.into(),
+            LevelSpec {
+                claude: target("claude-sonnet-4-6", "medium"),
+                codex: target("gpt-5.4", "medium"),
+                gemini: target("gemini-2.5-pro", "medium"),
+            },
+        );
+        levels.insert(
+            DEEP_LEVEL.into(),
+            LevelSpec {
+                claude: target("claude-opus-4-6", "high"),
+                codex: target("gpt-5.4", "high"),
+                gemini: target("gemini-2.5-pro", "high"),
+            },
+        );
+        Self {
+            version: MODEL_POLICY_VERSION,
+            default_level: DEFAULT_LEVEL.into(),
+            levels,
+        }
+    }
+
+    /// Whether the policy is structurally valid and references a known default level.
+    pub fn valid(&self) -> bool {
+        self.version == MODEL_POLICY_VERSION
+            && is_level_name(&self.default_level)
+            && !self.levels.is_empty()
+            && self.levels.len() <= MAX_LEVELS
+            && self.levels.contains_key(&self.default_level)
+            && self
+                .levels
+                .iter()
+                .all(|(name, spec)| is_level_name(name) && spec.valid())
+    }
+
+    /// Resolve the `(model, effort)` target for `persona_level` (defaulting to
+    /// `self.default_level`) and `selected_provider`. Unknown persona levels
+    /// fall back to `self.default_level`.
+    pub fn resolve(
+        &self,
+        persona_level: Option<&str>,
+        selected_provider: &str,
+    ) -> Option<&ProviderTarget> {
+        let level_name = persona_level
+            .filter(|name| self.levels.contains_key(*name))
+            .unwrap_or(self.default_level.as_str());
+        self.levels.get(level_name)?.for_provider(selected_provider)
+    }
+}
+
+/// How the owner completes a hosted sign-in flow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignInFlow {
+    /// Interactive terminal sign-in runner.
+    #[default]
+    Terminal,
+    /// Unattended browser OAuth/device sign-in runner.
+    Browser,
+}
+
+/// The owner's default automatic routing mode for workers without their own setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingMode {
+    /// Select automatically from the owner's ready accounts.
+    Auto,
+    /// Keep the developer profile.
+    Off,
+}
+
+/// A worker's own automatic routing setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerRoutingSetting {
+    /// Select automatically from the owner's ready accounts.
+    Auto,
+    /// Keep the developer profile.
+    Off,
+    /// Follow the owner's default.
+    Default,
+}
+
+/// Presence flags for daemon-only credentials (never values).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialPresence {
+    /// Whether a Paseo GitHub read token is stored.
+    pub github_read_token: bool,
+    /// Whether a Paseo via profile is stored.
+    pub via_profile: bool,
+    /// Whether a Paseo 1Password service account token is stored.
+    pub op_token: bool,
+}
+
+/// Payload for [`WorkAccountAction::List`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListAccountsRequest {
+    /// Optional relay endpoint; when set, requests the roster view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+}
+
+/// Payload for [`WorkAccountAction::Connect`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectAccountRequest {
+    /// Store revision; empty string creates a new store.
+    pub revision: String,
+    /// Provider name (`claude`, `codex`, or `gemini`).
+    pub provider: String,
+    /// Optional display alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
+impl ConnectAccountRequest {
+    /// Validate revision, provider, and optional alias.
+    pub fn valid(&self) -> bool {
+        is_revision(&self.revision, true)
+            && is_provider(&self.provider)
+            && self.alias.as_deref().is_none_or(is_alias)
+    }
+}
+
+/// Payload for [`WorkAccountAction::EnrollGemini`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollGeminiRequest {
+    /// Store revision (non-empty).
+    pub revision: String,
+    /// Account ID to enroll.
+    pub account: String,
+    /// Base64-encoded native Google sign-in payload (redacted in `Debug`).
+    pub login: String,
+}
+
+impl EnrollGeminiRequest {
+    /// Validate non-secret fields and non-empty login.
+    pub fn valid(&self) -> bool {
+        is_revision(&self.revision, false) && is_account_id(&self.account) && !self.login.is_empty()
+    }
+}
+
+impl fmt::Debug for EnrollGeminiRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrollGeminiRequest")
+            .field("revision", &self.revision)
+            .field("account", &self.account)
+            .field("login", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Payload shared by `enable_codex`, `revoke`, and `discard`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountRevisionRequest {
+    /// Store revision (non-empty).
+    pub revision: String,
+    /// Target account ID.
+    pub account: String,
+}
+
+impl AccountRevisionRequest {
+    /// Validate revision and account ID.
+    pub fn valid(&self) -> bool {
+        is_revision(&self.revision, false) && is_account_id(&self.account)
+    }
+}
+
+/// Payload for [`WorkAccountAction::SetToken`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetTokenRequest {
+    /// Store revision (non-empty).
+    pub revision: String,
+    /// Target account ID.
+    pub account: String,
+    /// Subscription token to store, or `None` (`null`) to clear. Required on the wire.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub token: Option<String>,
+}
+
+impl SetTokenRequest {
+    /// Validate revision, account ID, and optional subscription token format.
+    pub fn valid(&self) -> bool {
+        is_revision(&self.revision, false)
+            && is_account_id(&self.account)
+            && self.token.as_deref().is_none_or(|token| {
+                is_subscription_token("claude", token) || is_subscription_token("codex", token)
+            })
+    }
+}
+
+impl fmt::Debug for SetTokenRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetTokenRequest")
+            .field("revision", &self.revision)
+            .field("account", &self.account)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// Payload for [`WorkAccountAction::Rename`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenameAccountRequest {
+    /// Store revision (non-empty).
+    pub revision: String,
+    /// Target account ID.
+    pub account: String,
+    /// New display alias.
+    pub alias: String,
+}
+
+impl RenameAccountRequest {
+    /// Validate revision, account ID, and alias.
+    pub fn valid(&self) -> bool {
+        is_revision(&self.revision, false) && is_account_id(&self.account) && is_alias(&self.alias)
+    }
+}
+
+/// Payload for [`WorkAccountAction::Pool`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPoolRequest {
+    /// Store revision (non-empty).
+    pub revision: String,
+    /// Replacement priority tiers; empty clears the pool.
+    pub tiers: Vec<Vec<String>>,
+}
+
+impl SetPoolRequest {
+    /// Validate revision and pool tiers.
+    pub fn valid(&self) -> bool {
+        is_revision(&self.revision, false)
+            && Pool {
+                tiers: self.tiers.clone(),
+            }
+            .valid()
+    }
+}
+
+/// Payload for [`WorkAccountAction::Read`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadWorkerRequest {
+    /// Registered agent public key.
+    pub agent: PublicKey,
+    /// Relay WebSocket endpoint.
+    pub relay: String,
+}
+
+/// Payload for [`WorkAccountAction::Assign`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssignRoutesRequest {
+    /// Registered agent public key.
+    pub agent: PublicKey,
+    /// Relay WebSocket endpoint.
+    pub relay: String,
+    /// Registration revision (non-empty).
+    pub revision: String,
+    /// Ordered route/selector entries; empty clears routing.
+    pub routes: Vec<Entry>,
+    /// Optional fallback/review policy; absent keeps the stored policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<ListPolicy>,
+}
+
+impl AssignRoutesRequest {
+    /// Validate revision, routes, and policy coupling.
+    pub fn valid(&self) -> bool {
+        let policy_ok = !self.routes.is_empty() || self.policy.is_none_or(|p| p.is_default());
+        !self.relay.is_empty()
+            && is_revision(&self.revision, false)
+            && routes_valid(&self.routes)
+            && policy_ok
+    }
+}
+
+/// Payload for [`WorkAccountAction::SignIn`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignInRequest {
+    /// Target account ID.
+    pub account: String,
+    /// Optional sign-in flow (`terminal` or `browser`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<SignInFlow>,
+}
+
+impl SignInRequest {
+    /// Validate account ID.
+    pub fn valid(&self) -> bool {
+        is_account_id(&self.account)
+    }
+}
+
+/// Payload shared by [`WorkAccountAction::SignInStatus`] and [`WorkAccountAction::Renew`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignInAccountRequest {
+    /// Target account ID.
+    pub account: String,
+}
+
+impl SignInAccountRequest {
+    /// Validate account ID.
+    pub fn valid(&self) -> bool {
+        is_account_id(&self.account)
+    }
+}
+
+/// Payload for [`WorkAccountAction::SignInCode`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignInCodeRequest {
+    /// Target account ID.
+    pub account: String,
+    /// Runner Pod UID identifying the sign-in attempt.
+    pub attempt: String,
+    /// Authorization code from the provider callback (redacted in `Debug`).
+    pub code: String,
+}
+
+impl SignInCodeRequest {
+    /// Validate account ID, attempt ID, and code syntax.
+    pub fn valid(&self) -> bool {
+        is_account_id(&self.account)
+            && is_attempt(&self.attempt)
+            && (is_signin_code(&self.code) || is_signin_code_for("gemini", &self.code))
+    }
+}
+
+impl fmt::Debug for SignInCodeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignInCodeRequest")
+            .field("account", &self.account)
+            .field("attempt", &self.attempt)
+            .field("code", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Payload for [`WorkAccountAction::SignInCancel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignInCancelRequest {
+    /// Target account ID.
+    pub account: String,
+    /// Optional specific attempt Pod UID to close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
+}
+
+impl SignInCancelRequest {
+    /// Validate account ID and optional attempt ID.
+    pub fn valid(&self) -> bool {
+        is_account_id(&self.account) && self.attempt.as_deref().is_none_or(is_attempt)
+    }
+}
+
+/// Payload for [`WorkAccountAction::Routing`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingPreviewRequest {
+    /// Relay WebSocket endpoint.
+    pub relay: String,
+}
+
+/// Payload for [`WorkAccountAction::SetDefault`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetDefaultRoutingRequest {
+    /// Default-setting revision; empty when never set before.
+    pub revision: String,
+    /// Desired owner default (`auto` or `off`).
+    pub default: RoutingMode,
+}
+
+impl SetDefaultRoutingRequest {
+    /// Validate revision.
+    pub fn valid(&self) -> bool {
+        is_revision(&self.revision, true)
+    }
+}
+
+/// Payload for [`WorkAccountAction::SetMode`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetWorkerModeRequest {
+    /// Registered agent public key.
+    pub agent: PublicKey,
+    /// Relay WebSocket endpoint.
+    pub relay: String,
+    /// Registration revision (non-empty).
+    pub revision: String,
+    /// Desired worker routing mode (`auto`, `off`, or `default`).
+    pub mode: WorkerRoutingSetting,
+}
+
+impl SetWorkerModeRequest {
+    /// Validate relay and revision.
+    pub fn valid(&self) -> bool {
+        !self.relay.is_empty() && is_revision(&self.revision, false)
+    }
+}
+
+/// Payload for [`WorkAccountAction::SetModelPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetModelPolicyRequest {
+    /// Store revision; empty allowed when creating the store.
+    pub revision: String,
+    /// Replacement model policy, or `None` (`null`) to clear.
+    #[serde(default)]
+    pub policy: Option<ModelPolicy>,
+}
+
+impl SetModelPolicyRequest {
+    /// Validate revision and optional policy.
+    pub fn valid(&self) -> bool {
+        is_revision(&self.revision, true) && self.policy.as_ref().is_none_or(ModelPolicy::valid)
+    }
+}
+
+/// Payload for [`WorkAccountAction::SetLevel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetLevelRequest {
+    /// Registered agent public key.
+    pub agent: PublicKey,
+    /// Relay WebSocket endpoint.
+    pub relay: String,
+    /// Registration revision (non-empty).
+    pub revision: String,
+    /// Desired complexity level name, or `None` (`null`) to clear.
+    #[serde(default)]
+    pub level: Option<String>,
+}
+
+impl SetLevelRequest {
+    /// Validate relay, revision, and optional level name.
+    pub fn valid(&self) -> bool {
+        !self.relay.is_empty()
+            && is_revision(&self.revision, false)
+            && self.level.as_deref().is_none_or(is_level_name)
+    }
+}
+
+/// Payload for [`WorkAccountAction::SetCredentials`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetCredentialsRequest {
+    /// Daemon-only credentials JSON object (redacted in `Debug`).
+    pub credentials: serde_json::Value,
+}
+
+impl fmt::Debug for SetCredentialsRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetCredentialsRequest")
+            .field("credentials", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Direct-owner [`crate::Op::WorkAccounts`] control action.
+///
+/// Each variant wraps a named concrete struct with strict `deny_unknown_fields`
+/// validation while preserving the exact wire JSON `{"action": "...", ...}`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
+pub enum WorkAccountAction {
+    /// List accounts (and optionally worker roster when `relay` is set).
+    List(ListAccountsRequest),
+    /// Add a pending work account.
+    Connect(ConnectAccountRequest),
+    /// Enroll or rotate a Gemini account via native Google sign-in.
+    EnrollGemini(EnrollGeminiRequest),
+    /// Authorize the saved workspace token for Codex workers.
+    EnableCodex(AccountRevisionRequest),
+    /// Store or clear a hosted assistant subscription token.
+    SetToken(SetTokenRequest),
+    /// Change an account's display alias.
+    Rename(RenameAccountRequest),
+    /// Revoke an account.
+    Revoke(AccountRevisionRequest),
+    /// Discard a never-ready pending account.
+    Discard(AccountRevisionRequest),
+    /// Replace or clear the owner's priority pool tiers.
+    Pool(SetPoolRequest),
+    /// Read one worker's ordered account list and differing thread pins.
+    Read(ReadWorkerRequest),
+    /// Replace or clear one worker's ordered account list.
+    Assign(AssignRoutesRequest),
+    /// Start a sign-in runner for an account.
+    #[serde(rename = "signin")]
+    SignIn(SignInRequest),
+    /// Poll a sign-in runner's state.
+    #[serde(rename = "signin_status")]
+    SignInStatus(SignInAccountRequest),
+    /// Submit a browser OAuth authorization code to a sign-in runner.
+    #[serde(rename = "signin_code")]
+    SignInCode(SignInCodeRequest),
+    /// Cancel an open sign-in runner.
+    #[serde(rename = "signin_cancel")]
+    SignInCancel(SignInCancelRequest),
+    /// Re-sign in an existing account.
+    Renew(SignInAccountRequest),
+    /// Read automatic routing preview across workers on a relay.
+    Routing(RoutingPreviewRequest),
+    /// Set the owner's automatic routing default.
+    SetDefault(SetDefaultRoutingRequest),
+    /// Set one worker's automatic routing mode.
+    SetMode(SetWorkerModeRequest),
+    /// Replace or clear the owner's cross-provider model policy.
+    SetModelPolicy(SetModelPolicyRequest),
+    /// Set or clear one persona's model-policy complexity level.
+    SetLevel(SetLevelRequest),
+    /// Update daemon-only credentials in the hosted Paseo Secret.
+    SetCredentials(SetCredentialsRequest),
+}
+
+impl WorkAccountAction {
+    /// Validate the wrapped action payload structurally.
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::List(r) => r.relay.as_deref().is_none_or(|s| !s.is_empty()),
+            Self::Connect(r) => r.valid(),
+            Self::EnrollGemini(r) => r.valid(),
+            Self::EnableCodex(r) | Self::Revoke(r) | Self::Discard(r) => r.valid(),
+            Self::SetToken(r) => r.valid(),
+            Self::Rename(r) => r.valid(),
+            Self::Pool(r) => r.valid(),
+            Self::Read(r) => !r.relay.is_empty(),
+            Self::Assign(r) => r.valid(),
+            Self::SignIn(r) => r.valid(),
+            Self::SignInStatus(r) | Self::Renew(r) => r.valid(),
+            Self::SignInCode(r) => r.valid(),
+            Self::SignInCancel(r) => r.valid(),
+            Self::Routing(r) => !r.relay.is_empty(),
+            Self::SetDefault(r) => r.valid(),
+            Self::SetMode(r) => r.valid(),
+            Self::SetModelPolicy(r) => r.valid(),
+            Self::SetLevel(r) => r.valid(),
+            Self::SetCredentials(r) => r.credentials.is_object(),
+        }
+    }
+}
+
+impl fmt::Debug for WorkAccountAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::List(r) => f.debug_tuple("List").field(r).finish(),
+            Self::Connect(r) => f.debug_tuple("Connect").field(r).finish(),
+            Self::EnrollGemini(r) => f.debug_tuple("EnrollGemini").field(r).finish(),
+            Self::EnableCodex(r) => f.debug_tuple("EnableCodex").field(r).finish(),
+            Self::SetToken(r) => f.debug_tuple("SetToken").field(r).finish(),
+            Self::Rename(r) => f.debug_tuple("Rename").field(r).finish(),
+            Self::Revoke(r) => f.debug_tuple("Revoke").field(r).finish(),
+            Self::Discard(r) => f.debug_tuple("Discard").field(r).finish(),
+            Self::Pool(r) => f.debug_tuple("Pool").field(r).finish(),
+            Self::Read(r) => f.debug_tuple("Read").field(r).finish(),
+            Self::Assign(r) => f.debug_tuple("Assign").field(r).finish(),
+            Self::SignIn(r) => f.debug_tuple("SignIn").field(r).finish(),
+            Self::SignInStatus(r) => f.debug_tuple("SignInStatus").field(r).finish(),
+            Self::SignInCode(r) => f.debug_tuple("SignInCode").field(r).finish(),
+            Self::SignInCancel(r) => f.debug_tuple("SignInCancel").field(r).finish(),
+            Self::Renew(r) => f.debug_tuple("Renew").field(r).finish(),
+            Self::Routing(r) => f.debug_tuple("Routing").field(r).finish(),
+            Self::SetDefault(r) => f.debug_tuple("SetDefault").field(r).finish(),
+            Self::SetMode(r) => f.debug_tuple("SetMode").field(r).finish(),
+            Self::SetModelPolicy(r) => f.debug_tuple("SetModelPolicy").field(r).finish(),
+            Self::SetLevel(r) => f.debug_tuple("SetLevel").field(r).finish(),
+            Self::SetCredentials(r) => f.debug_tuple("SetCredentials").field(r).finish(),
+        }
+    }
 }
 
 #[cfg(test)]

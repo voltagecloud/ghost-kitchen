@@ -19,6 +19,7 @@ pub mod isolation;
 pub mod job_events;
 pub mod mentions;
 pub mod nip_oa;
+pub mod paseo;
 pub mod progress;
 pub mod sharing;
 pub mod thread_control;
@@ -30,6 +31,10 @@ pub use builders::*;
 
 /// Re-export kind constants so consumers don't need buzz-core directly.
 pub use buzz_core::kind;
+/// Re-export shared NIP-11 relay info types.
+pub use buzz_core::nip11;
+/// Re-export shared HTTP `/events` write acknowledgement types.
+pub use buzz_core::write_ack;
 
 /// Thread reference for reply builders (NIP-10 markers).
 ///

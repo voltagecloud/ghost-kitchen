@@ -332,7 +332,7 @@ async fn join_role_edit_is_applied_and_announced() {
         .get_channel(tenant.community(), channel_id)
         .await
         .expect("channel");
-    assert_eq!(after.join_role, "guest");
+    assert_eq!(after.join_role, buzz_db::channel::ChannelJoinRole::Guest);
     let notices = state
         .db
         .query_events(&EventQuery {

@@ -67,7 +67,7 @@ async fn snapshot(
         tier.retain(|id| {
             store
                 .get(id)
-                .is_some_and(|account| account.provider == crate::routing::CODEX)
+                .is_some_and(|account| account.provider == crate::routing::Provider::Codex.as_str())
                 && marks.exhausted(id, now).is_none()
         });
     }

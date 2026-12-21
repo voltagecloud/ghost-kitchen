@@ -16,12 +16,38 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use serde::Serialize;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use buzz_db::relay_admin_actions::OutboxRecord;
+use buzz_db::relay_admin_actions::{
+    AffectedUserNoticeKind, AffectedUserNoticeTask, OutboxRecord, OutboxTask, ReporterNoticeTask,
+    SystemMessageTask, TombstoneTask,
+};
 
+use crate::handlers::moderation_notices::{
+    send_moderation_notice, ModerationNotice, ReportResolutionStatus, RestrictionTerms,
+};
 use crate::state::AppState;
+
+/// Typed system-message JSON envelopes emitted into channels by the admin outbox worker.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AdminSystemMessage<'a> {
+    MessageDeleted {
+        actor: &'a str,
+        target_event_id: &'a str,
+        action_id: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason_code: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        public_reason: Option<&'a str>,
+    },
+    AdminKick {
+        target: &'a str,
+        action_id: Uuid,
+    },
+}
 
 /// Lease duration: if the worker pod dies mid-delivery, another pod picks up
 /// the row once the lease expires.
@@ -70,12 +96,14 @@ pub async fn run(state: Arc<AppState>) {
 /// Attempt to deliver one outbox row and update its state.
 /// Made pub(crate) for integration tests.
 pub(crate) async fn deliver_one(state: &Arc<AppState>, row: &OutboxRecord) {
-    let result = match row.task_type.as_str() {
-        "tombstone" => deliver_tombstone(state, row).await,
-        "system_message" => deliver_system_message(state, row).await,
-        "reporter_notice" => deliver_reporter_notice(state, row).await,
-        "affected_user_notice" => deliver_affected_user_notice(state, row).await,
-        other => Err(format!("unknown task_type: {other}")),
+    let result = match row.decode_task() {
+        Ok(OutboxTask::Tombstone(task)) => deliver_tombstone(state, row, &task).await,
+        Ok(OutboxTask::SystemMessage(task)) => deliver_system_message(state, row, &task).await,
+        Ok(OutboxTask::ReporterNotice(task)) => deliver_reporter_notice(state, row, &task).await,
+        Ok(OutboxTask::AffectedUserNotice(task)) => {
+            deliver_affected_user_notice(state, row, &task).await
+        }
+        Err(err) => Err(err),
     };
 
     match result {
@@ -165,26 +193,12 @@ async fn resolve_tenant(
 /// The `reason_code`/`public_reason` fields are the operator's `reason` string
 /// verbatim (an operator-authored public reason, not a sanitized derivative);
 /// the resolve API documents that this text is public.
-async fn deliver_tombstone(state: &Arc<AppState>, row: &OutboxRecord) -> Result<(), String> {
-    let payload = &row.payload;
-    let community_uuid: Uuid = payload["community_id"]
-        .as_str()
-        .ok_or("tombstone: missing community_id")?
-        .parse()
-        .map_err(|_| "tombstone: invalid community_id")?;
-    let channel_id: Uuid = payload["channel_id"]
-        .as_str()
-        .ok_or("tombstone: missing channel_id")?
-        .parse()
-        .map_err(|_| "tombstone: invalid channel_id")?;
-    let target_event_id = payload["target_event_id"]
-        .as_str()
-        .ok_or("tombstone: missing target_event_id")?;
-    let actor = payload["actor"]
-        .as_str()
-        .ok_or("tombstone: missing actor")?;
-
-    let community_id = buzz_core::CommunityId::from_uuid(community_uuid);
+async fn deliver_tombstone(
+    state: &Arc<AppState>,
+    row: &OutboxRecord,
+    task: &TombstoneTask,
+) -> Result<(), String> {
+    let community_id = buzz_core::CommunityId::from_uuid(task.community_id);
     let tenant = resolve_tenant(state, community_id, "tombstone").await?;
 
     // Match the established channel-moderation `message_deleted` schema
@@ -193,21 +207,20 @@ async fn deliver_tombstone(state: &Arc<AppState>, row: &OutboxRecord) -> Result<
     // operator's `reason` string (see `finalize_success`) — forwarded as the
     // room-facing public reason; the room renders the moderator-removal template
     // only when a non-empty reason is present.
-    let mut content = serde_json::json!({
-        "type": "message_deleted",
-        "actor": actor,
-        "target_event_id": target_event_id,
-        "action_id": row.action_id.to_string(),
-    });
-    if let Some(reason_code) = payload["reason_code"].as_str().filter(|r| !r.is_empty()) {
-        content["reason_code"] = serde_json::Value::String(reason_code.to_string());
-        content["public_reason"] = serde_json::Value::String(reason_code.to_string());
-    }
+    let reason = (!task.reason_code.is_empty()).then_some(task.reason_code.as_str());
+    let content = serde_json::to_value(AdminSystemMessage::MessageDeleted {
+        actor: &task.actor,
+        target_event_id: &task.target_event_id,
+        action_id: row.action_id,
+        reason_code: reason,
+        public_reason: reason,
+    })
+    .map_err(|e| format!("tombstone: encode system message failed: {e}"))?;
 
     crate::handlers::side_effects::emit_system_message(
         &tenant,
         state,
-        channel_id,
+        task.channel_id,
         content,
         row.created_at,
     )
@@ -216,34 +229,25 @@ async fn deliver_tombstone(state: &Arc<AppState>, row: &OutboxRecord) -> Result<
 }
 
 /// Deliver a system message for a kick action.
-async fn deliver_system_message(state: &Arc<AppState>, row: &OutboxRecord) -> Result<(), String> {
-    let payload = &row.payload;
-    let community_uuid: Uuid = payload["community_id"]
-        .as_str()
-        .ok_or("system_message: missing community_id")?
-        .parse()
-        .map_err(|_| "system_message: invalid community_id")?;
-    let channel_id: Uuid = payload["channel_id"]
-        .as_str()
-        .ok_or("system_message: missing channel_id")?
-        .parse()
-        .map_err(|_| "system_message: invalid channel_id")?;
-    let target_hex = payload["target"]
-        .as_str()
-        .ok_or("system_message: missing target")?;
-
-    let community_id = buzz_core::CommunityId::from_uuid(community_uuid);
+async fn deliver_system_message(
+    state: &Arc<AppState>,
+    row: &OutboxRecord,
+    task: &SystemMessageTask,
+) -> Result<(), String> {
+    let community_id = buzz_core::CommunityId::from_uuid(task.community_id);
     let tenant = resolve_tenant(state, community_id, "system_message").await?;
+
+    let content = serde_json::to_value(AdminSystemMessage::AdminKick {
+        target: &task.target,
+        action_id: row.action_id,
+    })
+    .map_err(|e| format!("system_message: encode failed: {e}"))?;
 
     crate::handlers::side_effects::emit_system_message(
         &tenant,
         state,
-        channel_id,
-        serde_json::json!({
-            "type": "admin_kick",
-            "target": target_hex,
-            "action_id": row.action_id.to_string(),
-        }),
+        task.channel_id,
+        content,
         row.created_at,
     )
     .await
@@ -251,24 +255,17 @@ async fn deliver_system_message(state: &Arc<AppState>, row: &OutboxRecord) -> Re
 }
 
 /// Deliver a reporter notice DM.
-async fn deliver_reporter_notice(state: &Arc<AppState>, row: &OutboxRecord) -> Result<(), String> {
-    let payload = &row.payload;
-    let action_id: Uuid = payload["action_id"]
-        .as_str()
-        .ok_or("reporter_notice: missing action_id")?
-        .parse()
-        .map_err(|_| "reporter_notice: invalid action_id")?;
-    let community_uuid: Uuid = payload["community_id"]
-        .as_str()
-        .ok_or("reporter_notice: missing community_id")?
-        .parse()
-        .map_err(|_| "reporter_notice: invalid community_id")?;
-    let community_id = buzz_core::CommunityId::from_uuid(community_uuid);
+async fn deliver_reporter_notice(
+    state: &Arc<AppState>,
+    row: &OutboxRecord,
+    task: &ReporterNoticeTask,
+) -> Result<(), String> {
+    let community_id = buzz_core::CommunityId::from_uuid(task.community_id);
 
     // Load the action record to find the report_id.
     let action = state
         .db
-        .get_admin_action(action_id)
+        .get_admin_action(task.action_id)
         .await
         .map_err(|e| format!("reporter_notice: action lookup failed: {e}"))?
         .ok_or_else(|| "reporter_notice: action not found".to_string())?;
@@ -291,19 +288,18 @@ async fn deliver_reporter_notice(state: &Arc<AppState>, row: &OutboxRecord) -> R
     let reporter_bytes = hex::decode(&report.report.reporter_pubkey)
         .map_err(|_| "reporter_notice: invalid reporter_pubkey hex".to_string())?;
 
-    let summary = payload["summary"]
-        .as_str()
-        .map(|s| s.to_string())
+    let summary = task
+        .summary
+        .clone()
         .unwrap_or_else(|| "Your report was reviewed and acted on.".to_string());
 
-    use crate::handlers::moderation_notices::{send_moderation_notice, ModerationNotice};
     send_moderation_notice(
         &tenant,
         state,
         &reporter_bytes,
         ModerationNotice::ReportResolved {
             report_id,
-            status: "resolved".to_string(),
+            status: ReportResolutionStatus::Resolved,
             summary,
         },
         row.created_at,
@@ -320,53 +316,29 @@ async fn deliver_reporter_notice(state: &Arc<AppState>, row: &OutboxRecord) -> R
 async fn deliver_affected_user_notice(
     state: &Arc<AppState>,
     row: &OutboxRecord,
+    task: &AffectedUserNoticeTask,
 ) -> Result<(), String> {
-    let payload = &row.payload;
-    let community_uuid: Uuid = payload["community_id"]
-        .as_str()
-        .ok_or("affected_user_notice: missing community_id")?
-        .parse()
-        .map_err(|_| "affected_user_notice: invalid community_id")?;
-    let recipient = hex::decode(
-        payload["recipient"]
-            .as_str()
-            .ok_or("affected_user_notice: missing recipient")?,
-    )
-    .map_err(|_| "affected_user_notice: invalid recipient hex")?;
-    let notice_kind = payload["notice_kind"]
-        .as_str()
-        .ok_or("affected_user_notice: missing notice_kind")?;
-    let public_reason = payload["public_reason"].as_str().unwrap_or("").to_string();
+    let recipient =
+        hex::decode(&task.recipient).map_err(|_| "affected_user_notice: invalid recipient hex")?;
 
-    use crate::handlers::moderation_notices::{send_moderation_notice, ModerationNotice};
-    let notice = match notice_kind {
-        "content_actioned" => ModerationNotice::ContentActioned {
+    let notice = match task.notice {
+        AffectedUserNoticeKind::ContentActioned => ModerationNotice::ContentActioned {
             action_id: row.action_id,
-            public_reason,
+            public_reason: task.public_reason.clone(),
         },
-        "restriction" => ModerationNotice::Restriction {
+        AffectedUserNoticeKind::Ban => ModerationNotice::Restriction {
             action_id: row.action_id,
-            kind: payload["restriction_kind"]
-                .as_str()
-                .ok_or("affected_user_notice: missing restriction_kind")?
-                .to_string(),
-            public_reason,
-            // Present for `timeout` (the expiry the notice renders); absent for
-            // an indefinite `ban`. A malformed timestamp is treated as absent
-            // rather than failing delivery — the notice is best-effort.
-            timeout_until: payload["timeout_until"]
-                .as_str()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&chrono::Utc)),
+            terms: RestrictionTerms::Ban,
+            public_reason: task.public_reason.clone(),
         },
-        other => {
-            return Err(format!(
-                "affected_user_notice: unknown notice_kind: {other}"
-            ))
-        }
+        AffectedUserNoticeKind::Timeout { until } => ModerationNotice::Restriction {
+            action_id: row.action_id,
+            terms: RestrictionTerms::Timeout { until },
+            public_reason: task.public_reason.clone(),
+        },
     };
 
-    let community_id = buzz_core::CommunityId::from_uuid(community_uuid);
+    let community_id = buzz_core::CommunityId::from_uuid(task.community_id);
     let tenant = resolve_tenant(state, community_id, "affected_user_notice").await?;
 
     send_moderation_notice(&tenant, state, &recipient, notice, row.created_at)

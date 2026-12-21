@@ -741,14 +741,8 @@ const UNLISTED_EXTENSION: &str = "buzz-unlisted-channels";
 /// ignores `unlisted`, so an open channel would end up listed. Call it before
 /// anything is written.
 async fn require_unlisted_support(client: &BuzzClient) -> Result<(), CliError> {
-    let raw = client.get_public("/info").await?;
-    let info: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| CliError::Other(format!("invalid NIP-11 response: {e}")))?;
-    let supported = info
-        .get("supported_extensions")
-        .and_then(|v| v.as_array())
-        .is_some_and(|exts| exts.iter().any(|e| e.as_str() == Some(UNLISTED_EXTENSION)));
-    if supported {
+    let info = client.fetch_relay_info_at("/info").await?;
+    if info.supports_extension(UNLISTED_EXTENSION) {
         Ok(())
     } else {
         Err(CliError::Other(format!(

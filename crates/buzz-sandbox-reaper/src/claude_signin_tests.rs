@@ -1044,7 +1044,7 @@ async fn unified_codex_and_gemini_browser_signin_persist_broker_and_login() {
     let mut accounts = store.accounts.clone();
     accounts.push(Stored {
         id: codex_pending.clone(),
-        provider: CODEX.into(),
+        provider: Provider::Codex.as_str().into(),
         alias: "Codex".into(),
         org: None,
         status: Status::Pending,
@@ -1057,7 +1057,7 @@ async fn unified_codex_and_gemini_browser_signin_persist_broker_and_login() {
     });
     accounts.push(Stored {
         id: gemini_id.clone(),
-        provider: GEMINI.into(),
+        provider: Provider::Gemini.as_str().into(),
         alias: "Gemini".into(),
         org: None,
         status: Status::Pending,
@@ -1204,7 +1204,7 @@ async fn concurrent_revoke_during_codex_claim_cleans_up_broker_secret_and_fails(
     let mut accounts = store.accounts.clone();
     accounts.push(Stored {
         id: codex_id.clone(),
-        provider: CODEX.into(),
+        provider: Provider::Codex.as_str().into(),
         alias: "Codex".into(),
         org: None,
         status: Status::Pending,
@@ -1274,7 +1274,7 @@ async fn concurrent_revoke_during_codex_claim_cleans_up_broker_secret_and_fails(
         &f.context(),
         &codex_id,
         codex_key,
-        CODEX,
+        Provider::Codex.as_str(),
         &attempt,
         "10.0.0.10:7682".parse().unwrap(),
         "tok",
@@ -1342,7 +1342,7 @@ async fn unified_codex_renew_preserves_model_policy_and_clears_legacy_worker() {
     let mut accounts = store.accounts.clone();
     accounts.push(Stored {
         id: codex_id.clone(),
-        provider: CODEX.into(),
+        provider: Provider::Codex.as_str().into(),
         alias: "Codex".into(),
         org: None,
         status: Status::Ready,

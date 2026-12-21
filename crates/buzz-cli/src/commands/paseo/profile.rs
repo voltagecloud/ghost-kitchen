@@ -287,7 +287,7 @@ impl Prompt for Inputs {
             return Err(invalid());
         }
         let cache = Zeroizing::new(cache.ok_or_else(invalid)?);
-        let value = super::device_login::parse_cache(&cache)?;
+        let value = super::device_login::parse_cache(&cache)?.to_value()?;
         Ok(Some(value))
     }
     fn inline_via(&self) -> bool {

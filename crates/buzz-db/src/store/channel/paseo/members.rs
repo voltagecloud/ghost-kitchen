@@ -6,7 +6,10 @@
 //! makes an exact retry a no-op. Only people change here: never the owner,
 //! the gateway, another of the owner's gateways, or an agent.
 
-use buzz_core::{channel::MemberRole, StoredEvent};
+use buzz_core::{
+    channel::{ChannelType, MemberRole},
+    StoredEvent,
+};
 use buzz_sdk::gateway::Permission;
 use nostr::{Event, PublicKey, Timestamp};
 use uuid::Uuid;
@@ -183,7 +186,10 @@ impl Db {
         if channel.archived_at.is_some() {
             return Err(denied("channel is archived"));
         }
-        if !matches!(channel.channel_type.as_str(), "stream" | "forum") {
+        if !matches!(
+            channel.channel_type,
+            ChannelType::Stream | ChannelType::Forum
+        ) {
             return Err(denied(
                 "only stream and forum channels have delegated member management",
             ));

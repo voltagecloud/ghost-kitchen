@@ -27,7 +27,8 @@ mod pool_lifecycle;
 mod progress;
 mod prompt_framing;
 mod prompt_project;
-mod queue;
+/// Event queue and linear in-flight batch lifecycle.
+pub mod queue;
 mod recovery_wake;
 mod relay;
 mod run_task;
@@ -2960,6 +2961,9 @@ struct SteerAckEvent {
     /// Session scope of the steered event — the queue-side withhold/release
     /// and deadline extension target this, not the whole channel.
     scope: scope::SessionScope,
+    /// Exact task and in-flight lease generation that accepted the steer, so a
+    /// delayed ack cannot extend a replacement turn's deadline on the same scope.
+    target: pool::SteerTarget,
     event_id: String,
     /// `Ok` if the read loop sent any of the locked `SteerAck` variants.
     /// `Err` if the oneshot was dropped without a send — should not happen
@@ -4857,13 +4861,8 @@ async fn run_harness(
                 }
             }
             Some(PoolEvent::Result(result)) => {
-                // Stop the typing indicator for the completed turn's exact scope,
-                // not the whole channel — a sibling thread still running in the
-                // same channel must keep its indicator.
-                if let Some(scope) = result.source.scope() {
-                    typing_channels.remove(scope);
-                }
-                match handle_prompt_result(
+                let result_scope = result.source.scope().cloned();
+                let action = handle_prompt_result(
                     &mut pool,
                     &mut queue,
                     config,
@@ -4876,7 +4875,17 @@ async fn run_harness(
                     observer.clone(),
                     Some(&ctx.rest_client),
                     &mut last_activity,
-                ) {
+                );
+                // Stop the typing indicator for the completed turn's exact scope
+                // only if the scope is no longer in-flight — a sibling thread in
+                // the same channel OR a replacement turn on the same scope (when
+                // an expired turn completes late) must keep its indicator.
+                if let Some(scope) = result_scope {
+                    if !queue.is_scope_in_flight(&scope) {
+                        typing_channels.remove(&scope);
+                    }
+                }
+                match action {
                     LoopAction::Continue => {}
                     LoopAction::Exit => break,
                     LoopAction::AccountLimit(exit) => {
@@ -4961,6 +4970,7 @@ async fn run_harness(
             Some(PoolEvent::SteerAck(SteerAckEvent {
                 channel_id,
                 scope,
+                target,
                 event_id,
                 ack,
             })) => {
@@ -5074,7 +5084,13 @@ async fn run_harness(
                     "non-cancelling steer ack received"
                 );
                 if let Ok(pool::SteerAck::Success { session_id }) = &ack {
-                    queue.extend_in_flight_deadline(&scope, config.max_turn_duration_secs);
+                    let _ = extend_steered_turn_deadline(
+                        &pool,
+                        &mut queue,
+                        &scope,
+                        target,
+                        config.max_turn_duration_secs,
+                    );
                     if !pool.record_successful_steer(&scope, event_id.clone(), session_id.clone()) {
                         tracing::warn!(
                             channel = %channel_id,
@@ -5695,8 +5711,8 @@ fn try_native_steer(
         ack_tx,
     };
 
-    match pool.send_steer(&scope, request) {
-        Ok(()) => {
+    match pool.send_steer_with_target(&scope, request) {
+        Ok(target) => {
             // Withhold the queued event synchronously BEFORE spawning
             // the watcher: this closes the race where `mark_complete`
             // clears `in_flight_channels` and a stray `flush_next` could
@@ -5726,6 +5742,7 @@ fn try_native_steer(
                 let _ = ack_tx_clone.send(SteerAckEvent {
                     channel_id,
                     scope: scope_for_watcher,
+                    target,
                     event_id: event_id_for_watcher,
                     ack,
                 });
@@ -5750,6 +5767,33 @@ fn try_native_steer(
                 "non-cancelling steer not accepted — falling back to cancel+merge"
             );
             false
+        }
+    }
+}
+
+/// Extend the in-flight deadline only if the exact task and lease generation
+/// that accepted the native steer are still active on `scope`.
+fn extend_steered_turn_deadline(
+    pool: &AgentPool,
+    queue: &mut EventQueue,
+    scope: &scope::SessionScope,
+    target: pool::SteerTarget,
+    max_turn_duration_secs: u64,
+) -> bool {
+    let Some(meta) = pool.task_map().get(&target.task_id) else {
+        return false;
+    };
+    if meta.scope.as_ref() != Some(scope) {
+        return false;
+    }
+    match (&meta.in_flight_lease, target.lease_generation) {
+        (Some(lease), Some(expected_gen)) if lease.generation() == expected_gen => {
+            lease.extend_deadline(queue, max_turn_duration_secs)
+        }
+        (Some(_), _) | (None, Some(_)) => false,
+        (None, None) => {
+            queue.extend_in_flight_deadline(scope, max_turn_duration_secs);
+            true
         }
     }
 }
@@ -5903,6 +5947,7 @@ mod try_native_steer_fallback_log_tests {
                 control_tx: None,
                 steer_tx,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
     }
@@ -6072,17 +6117,17 @@ fn dispatch_pending(
     // releasing requeues them so the next dispatch (when the owner returns, or
     // once the bounded hold expires) reuses that exact session or forks a fresh
     // one instead of starving.
-    let mut held: Vec<FlushBatch> = Vec::new();
+    let mut held: Vec<queue::InFlightBatch> = Vec::new();
     // One clock read for the whole cycle so every batch's bounded-hold window is
     // measured against the same instant.
     let now = tokio::time::Instant::now();
     loop {
-        let batch = match queue.flush_next() {
-            Some(b) => b,
+        let lease = match queue.flush_next_in_flight() {
+            Some(lease) => lease,
             None => break,
         };
-        let channel_id = batch.channel_id;
-        let scope = batch.scope.clone();
+        let channel_id = lease.channel_id();
+        let scope = lease.scope().clone();
         // Authoritative affinity, variant-gated and bounded: only a `Thread`
         // scope whose session owner is checked out (busy on another turn) is
         // held, and only until `HOLD_BUSY_OWNER_TIMEOUT` elapses. `Conversation`
@@ -6116,7 +6161,7 @@ fn dispatch_pending(
                         }),
                     );
                 }
-                held.push(batch);
+                held.push(lease);
                 continue;
             }
             pool::HoldDecision::ForkAfterHold {
@@ -6125,7 +6170,8 @@ fn dispatch_pending(
             } => Some((held_for, owner_index)),
             pool::HoldDecision::Dispatch => None,
         };
-        let typing_scope = batch
+        let typing_scope = lease
+            .batch()
             .events
             .last()
             .map(queue::BatchEvent::routing_thread_tags)
@@ -6139,8 +6185,7 @@ fn dispatch_pending(
             None => {
                 let pending = queue.pending_channels();
                 tracing::debug!(pending_channels = pending, "pool_exhausted");
-                queue.requeue_preserve_timestamps(batch);
-                queue.mark_complete(&scope);
+                let _ = lease.requeue_preserving_order(queue);
                 break;
             }
         };
@@ -6172,6 +6217,7 @@ fn dispatch_pending(
         }
         tracing::debug!(agent = agent.index, channel = %channel_id, scope = %scope.telemetry_label(), affinity_hit, "agent_claimed");
 
+        let batch = lease.batch().clone();
         let recoverable_batch = match ctx.dedup_mode {
             DedupMode::Queue => Some(batch.clone()),
             DedupMode::Drop => None,
@@ -6239,6 +6285,7 @@ fn dispatch_pending(
                 control_tx: Some(control_tx),
                 steer_tx,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: Some(lease),
             },
         );
         dispatched_channels.push((scope, typing_scope));
@@ -6246,12 +6293,10 @@ fn dispatch_pending(
     }
     // Release held batches back to the queue (owner busy). They were flushed
     // out (in-flight) so they could not be re-picked above; requeue preserves
-    // their timestamps and mark_complete clears the in-flight marker, leaving
-    // them queued for the next dispatch when the owner frees up.
-    for batch in held {
-        let scope = batch.scope.clone();
-        queue.requeue_preserve_timestamps(batch);
-        queue.mark_complete(scope);
+    // their timestamps and releases the in-flight lease, leaving them queued
+    // for the next dispatch when the owner frees up.
+    for lease in held {
+        let _ = lease.requeue_preserving_order(queue);
     }
     tracing::debug!(
         dispatched = dispatched_channels.len(),
@@ -6446,19 +6491,22 @@ fn handle_prompt_result(
     }
     let before = pool.task_map().len();
     let agent_index = result.agent.index;
-    let (successful_steer_deliveries, duration_ms) = pool
+    let removed_meta = pool
         .task_map()
-        .values()
-        .find(|meta| meta.agent_index == agent_index)
+        .iter()
+        .find(|(_, meta)| meta.agent_index == agent_index)
+        .map(|(task_id, _)| *task_id)
+        .and_then(|task_id| pool.task_map_mut().remove(&task_id));
+    let (successful_steer_deliveries, duration_ms, mut in_flight_lease) = removed_meta
         .map(|meta| {
             (
-                meta.successful_steer_deliveries.clone(),
+                meta.successful_steer_deliveries,
                 meta.dispatched.elapsed().as_millis(),
+                meta.in_flight_lease,
             )
         })
         .unwrap_or_default();
-    pool.task_map_mut()
-        .retain(|_, meta| meta.agent_index != agent_index);
+    let had_lease = in_flight_lease.is_some();
     debug_assert_eq!(before, pool.task_map().len() + 1);
     if let PromptSource::Channel(scope) = &result.source {
         // The task may have invalidated this session before returning. Never
@@ -6524,8 +6572,25 @@ fn handle_prompt_result(
                 // original batch must survive with no retry/dead-letter
                 // accounting, same as a clean cancel.
                 let reason = batch.cancel_reason.unwrap_or(CancelReason::Steer);
-                queue.requeue_as_cancelled(batch, reason);
-                completion_requeued = completion_ids;
+                if let Some(mut lease) = in_flight_lease.take() {
+                    let batch_channel_id = batch.channel_id;
+                    lease.replace_batch(batch);
+                    match lease.cancel(queue, reason) {
+                        queue::InFlightResolution::Applied => {
+                            completion_requeued = completion_ids;
+                        }
+                        queue::InFlightResolution::Stale => {
+                            tracing::warn!(
+                                channel_id = %batch_channel_id,
+                                agent = agent_index,
+                                "ignoring stale cancelled batch — replacement turn owns scope"
+                            );
+                        }
+                    }
+                } else {
+                    queue.requeue_as_cancelled(batch, reason);
+                    completion_requeued = completion_ids;
+                }
             } else if matches!(
                 result.outcome,
                 PromptOutcome::Timeout(TimeoutKind::Hard {
@@ -6555,7 +6620,35 @@ fn handle_prompt_result(
                     events = batch.events.len(),
                     "hard-cap timeout with recent activity — requeueing for retry"
                 );
-                if let Some(dead) = queue.requeue(batch) {
+                if let Some(mut lease) = in_flight_lease.take() {
+                    let batch_channel_id = batch.channel_id;
+                    lease.replace_batch(batch);
+                    match lease.requeue_with_backoff(queue) {
+                        queue::RequeueOutcome::DeadLettered(dead) => {
+                            let content = format!(
+                                "⚠️ I couldn't process the last request after multiple retries (the turn exceeded the maximum duration ({}s)). Please re-send if it's still needed.",
+                                config.max_turn_duration_secs
+                            );
+                            drop(spawn_exhaustion_notices(rest_client, &dead, content));
+                            hard_timeout_fate_suffix =
+                                Some(" — dead-lettered (retry budget exhausted)");
+                        }
+                        queue::RequeueOutcome::Requeued => {
+                            completion_requeued = completion_ids;
+                            hard_timeout_fate_suffix =
+                                Some(" — requeued for retry (recently active)");
+                        }
+                        queue::RequeueOutcome::Stale(_) => {
+                            tracing::warn!(
+                                channel_id = %batch_channel_id,
+                                agent = agent_index,
+                                "ignoring stale hard-timeout retry — replacement turn owns scope"
+                            );
+                            hard_timeout_fate_suffix =
+                                Some(" — stale lease ignored (replacement turn active)");
+                        }
+                    }
+                } else if let Some(dead) = queue.requeue(batch) {
                     let content = format!(
                         "⚠️ I couldn't process the last request after multiple retries (the turn exceeded the maximum duration ({}s)). Please re-send if it's still needed.",
                         config.max_turn_duration_secs
@@ -6659,6 +6752,39 @@ fn handle_prompt_result(
                         floor,
                     });
                 }
+            } else if let Some(mut lease) = in_flight_lease.take() {
+                let batch_channel_id = batch.channel_id;
+                lease.replace_batch(batch);
+                match lease.requeue_with_backoff(queue) {
+                    queue::RequeueOutcome::DeadLettered(dead) => {
+                        let reason = match &result.outcome {
+                            PromptOutcome::Timeout(TimeoutKind::Idle) => {
+                                "the turn timed out".to_string()
+                            }
+                            PromptOutcome::Timeout(TimeoutKind::Hard { .. }) => {
+                                "the turn exceeded the maximum duration".to_string()
+                            }
+                            PromptOutcome::AgentExited => "the agent process exited".to_string(),
+                            PromptOutcome::Error(_) => "the worker returned an error".to_string(),
+                            PromptOutcome::ProjectContextIndeterminate(reason) => reason.clone(),
+                            _ => "repeated failures".to_string(),
+                        };
+                        let content = format!(
+                            "⚠️ I couldn't process the last request after multiple retries ({reason}). Please re-send if it's still needed."
+                        );
+                        drop(spawn_exhaustion_notices(rest_client, &dead, content));
+                    }
+                    queue::RequeueOutcome::Requeued => {
+                        completion_requeued = completion_ids;
+                    }
+                    queue::RequeueOutcome::Stale(_) => {
+                        tracing::warn!(
+                            channel_id = %batch_channel_id,
+                            agent = agent_index,
+                            "ignoring stale failed batch — replacement turn owns scope"
+                        );
+                    }
+                }
             } else if let Some(dead) = queue.requeue(batch) {
                 let reason = match &result.outcome {
                     PromptOutcome::Timeout(TimeoutKind::Idle) => "the turn timed out".to_string(),
@@ -6692,7 +6818,20 @@ fn handle_prompt_result(
     }
 
     match &result.source {
-        PromptSource::Channel(scope) => queue.mark_complete(scope.clone()),
+        PromptSource::Channel(scope) => {
+            if let Some(lease) = in_flight_lease.take() {
+                if matches!(lease.finish(queue), queue::InFlightResolution::Stale) {
+                    tracing::warn!(
+                        channel_id = %scope.channel_id(),
+                        scope = %scope.telemetry_label(),
+                        agent = agent_index,
+                        "ignoring stale in-flight completion — replacement turn owns scope"
+                    );
+                }
+            } else if !had_lease {
+                queue.mark_complete(scope.clone());
+            }
+        }
         PromptSource::Heartbeat => *heartbeat_in_flight = false,
     }
 
@@ -6957,6 +7096,9 @@ fn recover_panicked_agent(
 
     let completion = meta.handoff_completion.take();
     let mut completion_requeued = Vec::new();
+    let had_lease = meta.in_flight_lease.is_some();
+    let mut in_flight_lease = meta.in_flight_lease;
+    let mut lease_applied = true;
     // Requeue BEFORE mark_complete (same rationale as handle_prompt_result).
     if let Some(batch) = meta.recoverable_batch {
         if let Some(ch) = meta.channel_id {
@@ -6967,7 +7109,26 @@ fn recover_panicked_agent(
                     .chain(&batch.cancelled_events)
                     .map(|item| item.event.id)
                     .collect();
-                if let Some(dead) = queue.requeue(batch) {
+                if let Some(mut lease) = in_flight_lease.take() {
+                    lease.replace_batch(batch);
+                    match lease.requeue_with_backoff(queue) {
+                        queue::RequeueOutcome::DeadLettered(dead) => {
+                            drop(spawn_exhaustion_notices(rest_client,&dead,"⚠️ I couldn't process the last request after multiple retries (worker task panicked). Check the thread before resending.".into()));
+                        }
+                        queue::RequeueOutcome::Requeued => {
+                            completion_requeued = ids;
+                            tracing::warn!("requeued batch for panicked agent {i}");
+                        }
+                        queue::RequeueOutcome::Stale(_) => {
+                            lease_applied = false;
+                            tracing::warn!(
+                                channel_id = %ch,
+                                agent = i,
+                                "ignoring stale panic requeue — replacement turn owns scope"
+                            );
+                        }
+                    }
+                } else if let Some(dead) = queue.requeue(batch) {
                     drop(spawn_exhaustion_notices(rest_client,&dead,"⚠️ I couldn't process the last request after multiple retries (worker task panicked). Check the thread before resending.".into()));
                 } else {
                     completion_requeued = ids;
@@ -6987,24 +7148,40 @@ fn recover_panicked_agent(
     }
 
     if let Some(ch) = meta.channel_id {
-        // Clear the EXACT session scope, not the channel. Passing a bare
-        // channel id would resolve to `Conversation(channel_id)` via IntoScope
-        // and, under thread policy, leave the actual `Thread(...)` entry wedged
-        // in-flight until the ~2h backstop deadline — blocking the batch we
-        // just requeued. `meta.scope` is the authoritative in-flight scope.
-        match &meta.scope {
-            Some(scope) => {
-                // Clear the panicked turn's exact scope so a sibling thread in
-                // the same channel keeps its typing indicator.
-                typing_channels.remove(scope);
-                queue.mark_complete(scope.clone());
-            }
-            None => {
-                typing_channels.retain(|scope, _| scope.channel_id() != ch);
-                queue.mark_complete(ch);
+        if let Some(lease) = in_flight_lease.take() {
+            if matches!(lease.finish(queue), queue::InFlightResolution::Stale) {
+                lease_applied = false;
+                tracing::warn!(
+                    channel_id = %ch,
+                    agent = i,
+                    "ignoring stale panic completion — replacement turn owns scope"
+                );
             }
         }
-        tracing::warn!("cleared wedged in-flight channel {ch} from panicked agent {i}");
+        if lease_applied {
+            // Clear the EXACT session scope, not the channel. Passing a bare
+            // channel id would resolve to `Conversation(channel_id)` via IntoScope
+            // and, under thread policy, leave the actual `Thread(...)` entry wedged
+            // in-flight until the ~2h backstop deadline — blocking the batch we
+            // just requeued. `meta.scope` is the authoritative in-flight scope.
+            match &meta.scope {
+                Some(scope) => {
+                    // Clear the panicked turn's exact scope so a sibling thread in
+                    // the same channel keeps its typing indicator.
+                    typing_channels.remove(scope);
+                    if !had_lease {
+                        queue.mark_complete(scope.clone());
+                    }
+                }
+                None => {
+                    typing_channels.retain(|scope, _| scope.channel_id() != ch);
+                    if !had_lease {
+                        queue.mark_complete(ch);
+                    }
+                }
+            }
+            tracing::warn!("cleared wedged in-flight channel {ch} from panicked agent {i}");
+        }
     } else {
         *heartbeat_in_flight = false;
         tracing::warn!("cleared wedged heartbeat_in_flight from panicked agent {i}");
@@ -7158,6 +7335,7 @@ fn dispatch_heartbeat(
             control_tx: None,
             steer_tx: None,
             successful_steer_deliveries: HashSet::new(),
+            in_flight_lease: None,
         },
     );
     *heartbeat_in_flight = true;
@@ -8101,6 +8279,7 @@ mod owner_control_command_tests {
                 control_tx: Some(control_tx),
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
 
@@ -8149,6 +8328,7 @@ mod owner_control_command_tests {
                 control_tx: Some(control_tx),
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
     }
@@ -12841,6 +13021,7 @@ mod edit_native_steer_tests {
                 control_tx: Some(control_tx),
                 steer_tx: Some(steer_tx),
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
 
@@ -12903,6 +13084,7 @@ mod edit_native_steer_tests {
                 control_tx: Some(control_tx),
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let (ack_tx, _ack_rx) = mpsc::unbounded_channel();
@@ -13556,6 +13738,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -13681,6 +13864,7 @@ mod error_outcome_emission_tests {
                         session_id: "live-session".into(),
                     },
                 ]),
+                in_flight_lease: None,
             },
         );
 
@@ -13764,6 +13948,7 @@ mod error_outcome_emission_tests {
                         session_id: "old-session".into(),
                     },
                 ]),
+                in_flight_lease: None,
             },
         );
 
@@ -13889,6 +14074,7 @@ mod error_outcome_emission_tests {
                         session_id: "invalidated-session".into(),
                     },
                 ]),
+                in_flight_lease: None,
             },
         );
         let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -13956,6 +14142,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
 
@@ -14038,6 +14225,7 @@ mod error_outcome_emission_tests {
             control_tx: None,
             steer_tx: None,
             successful_steer_deliveries: HashSet::new(),
+            in_flight_lease: None,
         };
         shutdown_terminal(&observer, &meta, Some("ok"));
         shutdown_terminal(
@@ -14080,6 +14268,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         started_rx.await.unwrap();
@@ -14182,6 +14371,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         started_rx.await.unwrap();
@@ -14284,6 +14474,7 @@ mod error_outcome_emission_tests {
                     control_tx: None,
                     steer_tx: None,
                     successful_steer_deliveries: HashSet::new(),
+                    in_flight_lease: None,
                 },
             );
             let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -14383,6 +14574,7 @@ mod error_outcome_emission_tests {
                     control_tx: None,
                     steer_tx: None,
                     successful_steer_deliveries: HashSet::new(),
+                    in_flight_lease: None,
                 },
             );
             let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -14464,6 +14656,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -14566,6 +14759,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let config = test_config();
@@ -14692,6 +14886,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -14838,6 +15033,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -14976,6 +15172,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -15139,6 +15336,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -15224,6 +15422,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -15335,6 +15534,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -15714,6 +15914,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -15888,6 +16089,7 @@ mod error_outcome_emission_tests {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -15933,6 +16135,487 @@ mod error_outcome_emission_tests {
             queue.queued_event_count(channel_id),
             1,
             "non-auth application error must preserve the event for retry"
+        );
+    }
+
+    fn queued_test_event(
+        channel_id: Uuid,
+        scope: &scope::SessionScope,
+        content: &str,
+    ) -> queue::QueuedEvent {
+        let keys = nostr::Keys::generate();
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(9), content)
+            .sign_with_keys(&keys)
+            .unwrap();
+        queue::QueuedEvent {
+            channel_id,
+            scope: scope.clone(),
+            event,
+            received_at: std::time::Instant::now(),
+            prompt_tag: "test".into(),
+            edit: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_completion_does_not_clear_replacement_turn_in_handle_prompt_result() {
+        let channel_id = Uuid::new_v4();
+        let scope = scope::SessionScope::Conversation { channel_id };
+        let mut queue = EventQueue::new(config::DedupMode::Queue);
+        let config = test_config();
+        let mut heartbeat_in_flight = false;
+        let removed_channels = HashSet::new();
+        let mut crash_history = vec![
+            SlotCircuit {
+                crash_times: Vec::new(),
+                open_until: None,
+                respawn_in_flight: false,
+            },
+            SlotCircuit {
+                crash_times: Vec::new(),
+                open_until: None,
+                respawn_in_flight: false,
+            },
+        ];
+        let (respawn_tx, _respawn_rx) = mpsc::channel(8);
+        let mut respawn_tasks = tokio::task::JoinSet::new();
+        let mut last_activity = tokio::time::Instant::now();
+
+        // Turn A starts and acquires generation 1 lease.
+        assert!(queue.push(queued_test_event(channel_id, &scope, "turn-a")));
+        let lease_a = queue.flush_next_in_flight().expect("turn A lease");
+        assert_eq!(lease_a.generation(), 1);
+
+        // Turn A's in-flight deadline expires; turn B arrives and acquires generation 2 lease.
+        queue.expire_in_flight_for_test(&scope);
+        assert!(queue.push(queued_test_event(channel_id, &scope, "turn-b")));
+        let lease_b = queue.flush_next_in_flight().expect("turn B lease");
+        assert_eq!(lease_b.generation(), 2);
+
+        let mut pool = AgentPool::from_slots(vec![None, None]);
+        let task_a = pool.join_set.spawn(async {}).id();
+        pool.task_map_mut().insert(
+            task_a,
+            crate::pool::TaskMeta {
+                dispatched: std::time::Instant::now(),
+                agent_index: 0,
+                channel_id: Some(channel_id),
+                scope: Some(scope.clone()),
+                turn_id: "turn-a".into(),
+                recoverable_batch: None,
+                handoff_completion: Default::default(),
+                control_tx: None,
+                steer_tx: None,
+                successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: Some(lease_a),
+            },
+        );
+        let task_b = pool.join_set.spawn(async {}).id();
+        pool.task_map_mut().insert(
+            task_b,
+            crate::pool::TaskMeta {
+                dispatched: std::time::Instant::now(),
+                agent_index: 1,
+                channel_id: Some(channel_id),
+                scope: Some(scope.clone()),
+                turn_id: "turn-b".into(),
+                recoverable_batch: None,
+                handoff_completion: Default::default(),
+                control_tx: None,
+                steer_tx: None,
+                successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: Some(lease_b),
+            },
+        );
+
+        // Turn A completes late: must NOT clear turn B's in-flight ownership.
+        let late_a = PromptResult {
+            agent: dummy_agent(0).await,
+            source: PromptSource::Channel(scope.clone()),
+            turn_id: "turn-a".into(),
+            outcome: PromptOutcome::Ok(crate::acp::StopReason::EndTurn),
+            batch: None,
+        };
+        handle_prompt_result(
+            &mut pool,
+            &mut queue,
+            &config,
+            late_a,
+            &mut heartbeat_in_flight,
+            &removed_channels,
+            &mut crash_history,
+            &respawn_tx,
+            &mut respawn_tasks,
+            None,
+            None,
+            &mut last_activity,
+        );
+        assert!(
+            queue.is_scope_in_flight(&scope),
+            "late completion of expired turn A must leave replacement turn B in-flight"
+        );
+
+        // A third message queued while turn B is still running must stay blocked behind B.
+        assert!(queue.push(queued_test_event(channel_id, &scope, "turn-c")));
+        assert!(
+            queue.flush_next_in_flight().is_none(),
+            "turn C must not dispatch while replacement turn B owns the scope"
+        );
+
+        // Turn B completes normally and releases the scope, allowing turn C to flush.
+        let complete_b = PromptResult {
+            agent: dummy_agent(1).await,
+            source: PromptSource::Channel(scope.clone()),
+            turn_id: "turn-b".into(),
+            outcome: PromptOutcome::Ok(crate::acp::StopReason::EndTurn),
+            batch: None,
+        };
+        handle_prompt_result(
+            &mut pool,
+            &mut queue,
+            &config,
+            complete_b,
+            &mut heartbeat_in_flight,
+            &removed_channels,
+            &mut crash_history,
+            &respawn_tx,
+            &mut respawn_tasks,
+            None,
+            None,
+            &mut last_activity,
+        );
+        assert!(!queue.is_scope_in_flight(&scope));
+        let lease_c = queue
+            .flush_next_in_flight()
+            .expect("turn C flushes after turn B finishes");
+        assert_eq!(lease_c.generation(), 3);
+        assert_eq!(
+            lease_c.finish(&mut queue),
+            queue::InFlightResolution::Applied
+        );
+
+        // Stale retryable failure from an expired turn must neither requeue nor clear replacement.
+        assert!(queue.push(queued_test_event(channel_id, &scope, "turn-a2")));
+        let lease_a2 = queue.flush_next_in_flight().expect("turn A2 lease");
+        let batch_a2 = lease_a2.batch().clone();
+        queue.expire_in_flight_for_test(&scope);
+        assert!(queue.push(queued_test_event(channel_id, &scope, "turn-b2")));
+        let lease_b2 = queue.flush_next_in_flight().expect("turn B2 lease");
+
+        let task_a2 = pool.join_set.spawn(async {}).id();
+        pool.task_map_mut().insert(
+            task_a2,
+            crate::pool::TaskMeta {
+                dispatched: std::time::Instant::now(),
+                agent_index: 0,
+                channel_id: Some(channel_id),
+                scope: Some(scope.clone()),
+                turn_id: "turn-a2".into(),
+                recoverable_batch: None,
+                handoff_completion: Default::default(),
+                control_tx: None,
+                steer_tx: None,
+                successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: Some(lease_a2),
+            },
+        );
+        let late_a2_err = PromptResult {
+            agent: dummy_agent(0).await,
+            source: PromptSource::Channel(scope.clone()),
+            turn_id: "turn-a2".into(),
+            outcome: PromptOutcome::Error(crate::acp::AcpError::Protocol("stale failure".into())),
+            batch: Some(batch_a2),
+        };
+        handle_prompt_result(
+            &mut pool,
+            &mut queue,
+            &config,
+            late_a2_err,
+            &mut heartbeat_in_flight,
+            &removed_channels,
+            &mut crash_history,
+            &respawn_tx,
+            &mut respawn_tasks,
+            None,
+            None,
+            &mut last_activity,
+        );
+        assert!(
+            queue.is_scope_in_flight(&scope),
+            "stale retryable error must leave replacement turn B2 in-flight"
+        );
+        assert_eq!(
+            queue.queued_event_count(channel_id),
+            0,
+            "stale retryable error must not requeue expired turn A2"
+        );
+        assert_eq!(
+            lease_b2.finish(&mut queue),
+            queue::InFlightResolution::Applied
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_panic_recovery_does_not_clear_replacement_turn_or_typing() {
+        let channel_id = Uuid::new_v4();
+        let scope = scope::SessionScope::Conversation { channel_id };
+        let mut queue = EventQueue::new(config::DedupMode::Queue);
+        let config = test_config();
+        let mut heartbeat_in_flight = false;
+        let removed_channels = HashSet::new();
+        let mut typing_channels = HashMap::from([(scope.clone(), ThreadTags::default())]);
+        let mut crash_history = vec![SlotCircuit {
+            crash_times: Vec::new(),
+            open_until: None,
+            respawn_in_flight: false,
+        }];
+        let (respawn_tx, _respawn_rx) = mpsc::channel(8);
+        let mut respawn_tasks = tokio::task::JoinSet::new();
+
+        assert!(queue.push(queued_test_event(channel_id, &scope, "turn-a")));
+        let lease_a = queue.flush_next_in_flight().expect("turn A lease");
+        let batch_a = lease_a.batch().clone();
+
+        queue.expire_in_flight_for_test(&scope);
+        assert!(queue.push(queued_test_event(channel_id, &scope, "turn-b")));
+        let lease_b = queue.flush_next_in_flight().expect("turn B lease");
+
+        let mut pool = AgentPool::from_slots(vec![None]);
+        let task_a = pool
+            .join_set
+            .spawn(async {
+                panic!("simulated late panic on expired turn A");
+            })
+            .id();
+        pool.task_map_mut().insert(
+            task_a,
+            crate::pool::TaskMeta {
+                dispatched: std::time::Instant::now(),
+                agent_index: 0,
+                channel_id: Some(channel_id),
+                scope: Some(scope.clone()),
+                turn_id: "turn-a".into(),
+                recoverable_batch: Some(batch_a),
+                handoff_completion: Default::default(),
+                control_tx: None,
+                steer_tx: None,
+                successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: Some(lease_a),
+            },
+        );
+        let join_err = pool
+            .join_set
+            .join_next()
+            .await
+            .expect("panicked task result")
+            .expect_err("task should panic");
+
+        recover_panicked_agent(
+            None,
+            &mut pool,
+            &mut queue,
+            &config,
+            join_err,
+            &mut heartbeat_in_flight,
+            &removed_channels,
+            &mut typing_channels,
+            &mut crash_history,
+            &respawn_tx,
+            &mut respawn_tasks,
+            None,
+        );
+
+        assert!(
+            queue.is_scope_in_flight(&scope),
+            "late panic of expired turn A must not clear replacement turn B"
+        );
+        assert!(
+            typing_channels.contains_key(&scope),
+            "late panic of expired turn A must not clear replacement turn B's typing indicator"
+        );
+        assert_eq!(
+            queue.queued_event_count(channel_id),
+            0,
+            "late panic of expired turn A must not requeue its stale batch"
+        );
+        assert_eq!(
+            lease_b.finish(&mut queue),
+            queue::InFlightResolution::Applied
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_native_steer_ack_does_not_extend_replacement_turn_deadline() {
+        let channel_id = Uuid::new_v4();
+        let scope = scope::SessionScope::Conversation { channel_id };
+        // Short initial in-flight budget so a valid 3600s extension is strictly larger.
+        let mut queue = EventQueue::new(config::DedupMode::Queue).with_in_flight_deadline(60);
+        let config = test_config();
+        let mut heartbeat_in_flight = false;
+        let removed_channels = HashSet::new();
+        let mut crash_history = vec![
+            SlotCircuit {
+                crash_times: Vec::new(),
+                open_until: None,
+                respawn_in_flight: false,
+            },
+            SlotCircuit {
+                crash_times: Vec::new(),
+                open_until: None,
+                respawn_in_flight: false,
+            },
+        ];
+        let (respawn_tx, _respawn_rx) = mpsc::channel(8);
+        let mut respawn_tasks = tokio::task::JoinSet::new();
+        let mut last_activity = tokio::time::Instant::now();
+
+        // Turn A starts and owns generation 1.
+        assert!(queue.push(queued_test_event(channel_id, &scope, "turn-a")));
+        let lease_a = queue.flush_next_in_flight().expect("turn A lease");
+        assert_eq!(lease_a.generation(), 1);
+
+        let mut pool = AgentPool::from_slots(vec![None, None]);
+        let (steer_tx_a, mut steer_rx_a) = mpsc::channel::<pool::SteerRequest>(1);
+        let task_a = pool.join_set.spawn(async {}).id();
+        pool.task_map_mut().insert(
+            task_a,
+            crate::pool::TaskMeta {
+                dispatched: std::time::Instant::now(),
+                agent_index: 0,
+                channel_id: Some(channel_id),
+                scope: Some(scope.clone()),
+                turn_id: "turn-a".into(),
+                recoverable_batch: None,
+                handoff_completion: Default::default(),
+                control_tx: None,
+                steer_tx: Some(steer_tx_a),
+                successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: Some(lease_a),
+            },
+        );
+
+        // Dispatch a native steer to Turn A, holding its ack until after Turn A returns.
+        let (steer_ack_tx, mut steer_ack_rx) = mpsc::unbounded_channel::<SteerAckEvent>();
+        let steer_event_a = queued_test_event(channel_id, &scope, "steer-for-a");
+        let steer_batch_event_a = BatchEvent {
+            event: steer_event_a.event.clone(),
+            prompt_tag: steer_event_a.prompt_tag.clone(),
+            received_at: steer_event_a.received_at,
+            edit: None,
+        };
+        assert!(queue.push(steer_event_a));
+        assert!(try_native_steer(
+            &mut pool,
+            &mut queue,
+            scope.clone(),
+            steer_batch_event_a,
+            &steer_ack_tx,
+        ));
+        let steer_req_a = steer_rx_a.recv().await.expect("turn A received steer");
+
+        // Turn A completes and leaves task_map before its steer ack is delivered.
+        let complete_a = PromptResult {
+            agent: dummy_agent(0).await,
+            source: PromptSource::Channel(scope.clone()),
+            turn_id: "turn-a".into(),
+            outcome: PromptOutcome::Ok(crate::acp::StopReason::EndTurn),
+            batch: None,
+        };
+        handle_prompt_result(
+            &mut pool,
+            &mut queue,
+            &config,
+            complete_a,
+            &mut heartbeat_in_flight,
+            &removed_channels,
+            &mut crash_history,
+            &respawn_tx,
+            &mut respawn_tasks,
+            None,
+            None,
+            &mut last_activity,
+        );
+        assert!(!queue.is_scope_in_flight(&scope));
+
+        // Turn B starts on the SAME scope with generation 2.
+        assert!(queue.push(queued_test_event(channel_id, &scope, "turn-b")));
+        let lease_b = queue.flush_next_in_flight().expect("turn B lease");
+        assert_eq!(lease_b.generation(), 2);
+        let deadline_b_before = queue
+            .in_flight_deadline_for_test(&scope)
+            .expect("turn B deadline");
+
+        let (steer_tx_b, mut steer_rx_b) = mpsc::channel::<pool::SteerRequest>(1);
+        let task_b = pool.join_set.spawn(async {}).id();
+        pool.task_map_mut().insert(
+            task_b,
+            crate::pool::TaskMeta {
+                dispatched: std::time::Instant::now(),
+                agent_index: 1,
+                channel_id: Some(channel_id),
+                scope: Some(scope.clone()),
+                turn_id: "turn-b".into(),
+                recoverable_batch: None,
+                handoff_completion: Default::default(),
+                control_tx: None,
+                steer_tx: Some(steer_tx_b),
+                successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: Some(lease_b),
+            },
+        );
+
+        // Turn A's delayed steer ack finally arrives: must NOT extend Turn B's deadline.
+        let _ = steer_req_a.ack_tx.send(pool::SteerAck::Success {
+            session_id: "session-a".into(),
+        });
+        let ack_event_a = steer_ack_rx.recv().await.expect("delayed ack from turn A");
+        assert!(!extend_steered_turn_deadline(
+            &pool,
+            &mut queue,
+            &scope,
+            ack_event_a.target,
+            3600,
+        ));
+        assert_eq!(
+            queue.in_flight_deadline_for_test(&scope),
+            Some(deadline_b_before),
+            "delayed steer ack from completed turn A must leave turn B's deadline unchanged"
+        );
+
+        // A live steer ack targeting Turn B itself DOES extend Turn B's deadline.
+        let steer_event_b = queued_test_event(channel_id, &scope, "steer-for-b");
+        let steer_batch_event_b = BatchEvent {
+            event: steer_event_b.event.clone(),
+            prompt_tag: steer_event_b.prompt_tag.clone(),
+            received_at: steer_event_b.received_at,
+            edit: None,
+        };
+        assert!(queue.push(steer_event_b));
+        assert!(try_native_steer(
+            &mut pool,
+            &mut queue,
+            scope.clone(),
+            steer_batch_event_b,
+            &steer_ack_tx,
+        ));
+        let steer_req_b = steer_rx_b.recv().await.expect("turn B received steer");
+        let _ = steer_req_b.ack_tx.send(pool::SteerAck::Success {
+            session_id: "session-b".into(),
+        });
+        let ack_event_b = steer_ack_rx.recv().await.expect("live ack from turn B");
+        assert!(extend_steered_turn_deadline(
+            &pool,
+            &mut queue,
+            &scope,
+            ack_event_b.target,
+            3600,
+        ));
+        let deadline_b_after = queue
+            .in_flight_deadline_for_test(&scope)
+            .expect("turn B extended deadline");
+        assert!(
+            deadline_b_after > deadline_b_before,
+            "live steer ack for active turn B must extend turn B's deadline"
         );
     }
 }

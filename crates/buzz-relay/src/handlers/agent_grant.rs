@@ -171,7 +171,7 @@ pub(super) async fn validate(
             .get_channel_for_event_write(tenant.community(), channel)
             .await
             .map_err(|e| IngestError::Internal(format!("grant channel lookup failed: {e}")))?;
-        if channel.channel_type == "dm" {
+        if channel.channel_type == buzz_core::channel::ChannelType::Dm {
             return Err(reject("direct messages cannot be shared"));
         }
     }

@@ -820,6 +820,21 @@ impl BuzzClient {
         self.handle_response(resp).await
     }
 
+    /// Fetch and deserialize the relay's NIP-11 information document from `/`.
+    pub async fn fetch_relay_info(&self) -> Result<buzz_core::nip11::RelayInfo, CliError> {
+        self.fetch_relay_info_at("/").await
+    }
+
+    /// Fetch and deserialize the relay's NIP-11 information document from `path`.
+    pub async fn fetch_relay_info_at(
+        &self,
+        path: &str,
+    ) -> Result<buzz_core::nip11::RelayInfo, CliError> {
+        let raw = self.get_public(path).await?;
+        serde_json::from_str(&raw)
+            .map_err(|e| CliError::Other(format!("invalid NIP-11 response: {e}")))
+    }
+
     /// Execute a one-shot query via the HTTP bridge.
     /// `filter` is a Nostr filter object (will be wrapped in an array).
     /// Returns the raw JSON response (array of events).
@@ -1238,12 +1253,9 @@ impl BuzzClient {
                 body: ok.message,
             });
         }
-        Ok(serde_json::json!({
-            "event_id": ok.event_id,
-            "accepted": true,
-            "message": ok.message,
-        })
-        .to_string())
+        let ack = buzz_core::RelayWriteAck::new(ok.event_id, true, ok.message);
+        serde_json::to_string(&ack)
+            .map_err(|e| CliError::Other(format!("write ack serialization failed: {e}")))
     }
 
     /// Upload a file to the relay's Blossom endpoint.
@@ -1523,8 +1535,8 @@ pub fn extract_p_tags(event: &serde_json::Value) -> Vec<serde_json::Value> {
 /// event, emitting the locally-computed link would be misleading — callers
 /// that copy or share the link would reference an event that was never stored.
 pub fn create_response_with_id_if_accepted(resp: &str, id_key: &str, id_val: &str) -> String {
+    let accepted = buzz_core::RelayWriteAck::parse_strict(resp).is_ok_and(|ack| ack.accepted);
     let mut v: serde_json::Value = serde_json::from_str(resp).unwrap_or(serde_json::json!({}));
-    let accepted = v.get("accepted").and_then(|a| a.as_bool()).unwrap_or(false);
     if accepted {
         v[id_key] = serde_json::json!(id_val);
     }
@@ -1542,30 +1554,18 @@ pub fn print_create_response(resp: &str, id_key: &str, id_val: &str) {
 /// Extract a JSON field from relay write response messages shaped as
 /// `response:{...}`.
 pub fn extract_relay_response_field(resp: &str, field: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(resp)
+    buzz_core::RelayWriteAck::parse(resp)
         .ok()?
-        .get("message")?
-        .as_str()?
-        .strip_prefix("response:")
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-        .and_then(|v| v.get(field)?.as_str().map(str::to_string))
+        .response_field(field)
 }
 
 /// Normalize a relay write-response into a consistent JSON object.
 /// Relay returns: {"event_id": "...", "accepted": true, "message": "..."}
 /// Falls back to raw text if parsing fails.
 pub fn normalize_write_response(raw: &str) -> String {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
-        if v.get("event_id").is_some() || v.get("accepted").is_some() {
-            return serde_json::json!({
-                "event_id": v.get("event_id").and_then(|v| v.as_str()).unwrap_or(""),
-                "accepted": v.get("accepted").and_then(|v| v.as_bool()).unwrap_or(false),
-                "message": v.get("message").and_then(|v| v.as_str()).unwrap_or(""),
-            })
-            .to_string();
-        }
-    }
-    raw.to_string()
+    buzz_core::RelayWriteAck::parse_if_present(raw)
+        .and_then(|ack| serde_json::to_string(&ack).ok())
+        .unwrap_or_else(|| raw.to_string())
 }
 
 #[cfg(test)]

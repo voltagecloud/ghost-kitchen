@@ -19,7 +19,7 @@ use chrono::Utc;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use buzz_db::relay_admin_actions::StrandedActionClaim;
+use buzz_db::relay_admin_actions::{AdminActionKind, StrandedActionClaim};
 
 use crate::state::AppState;
 
@@ -134,7 +134,8 @@ pub(crate) async fn recover_one(state: &Arc<AppState>, claim: StrandedActionClai
     // pass the result as function parameters; the convergence gate in
     // drive_enforcement accepts those as a legacy-context fallback so these
     // stranded kicks can finalize without the persisted columns being populated.
-    let (target_pubkey_opt, target_event_id_opt, channel_id) = if rec.action == "kick"
+    let (target_pubkey_opt, target_event_id_opt, channel_id) = if rec.action_kind()
+        == Some(AdminActionKind::Kick)
         && (rec.enforcement_target_pubkey.is_some() || rec.enforcement_channel_id.is_some())
     {
         // Persisted kick context available — use it unconditionally.

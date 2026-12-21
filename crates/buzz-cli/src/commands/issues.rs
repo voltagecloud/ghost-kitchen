@@ -45,10 +45,23 @@ fn assignment_note_label(assignees: &[String], label: Option<&str>) -> Result<St
     ))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IssueAssignmentOperation {
     Assign,
     Unassign,
+}
+
+impl IssueAssignmentOperation {
+    fn from_labels(labels: &[&str]) -> Option<Self> {
+        match (
+            labels.contains(&ISSUE_ASSIGNMENT_LABEL),
+            labels.contains(&ISSUE_UNASSIGNMENT_LABEL),
+        ) {
+            (true, false) => Some(Self::Assign),
+            (false, true) => Some(Self::Unassign),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -88,7 +101,7 @@ struct AssignmentState {
 #[derive(Debug)]
 struct ParsedAssignmentOperation {
     id: String,
-    is_assignment: bool,
+    operation: IssueAssignmentOperation,
     pubkeys: Vec<String>,
     prior: Option<String>,
 }
@@ -131,10 +144,13 @@ fn apply_assignment_operation(state: &mut AssignmentState, operation: ParsedAssi
         }
     }
     for pubkey in operation.pubkeys {
-        if operation.is_assignment {
-            state.assignees.insert(pubkey.clone());
-        } else {
-            state.assignees.remove(&pubkey);
+        match operation.operation {
+            IssueAssignmentOperation::Assign => {
+                state.assignees.insert(pubkey.clone());
+            }
+            IssueAssignmentOperation::Unassign => {
+                state.assignees.remove(&pubkey);
+            }
         }
         state.heads.insert(pubkey, operation.id.clone());
     }
@@ -163,11 +179,9 @@ fn reduce_assignment_operations(
             continue;
         }
         let labels = tag_values(event, "t");
-        let is_assignment = labels.contains(&ISSUE_ASSIGNMENT_LABEL);
-        let is_unassignment = labels.contains(&ISSUE_UNASSIGNMENT_LABEL);
-        if is_assignment == is_unassignment {
+        let Some(kind) = IssueAssignmentOperation::from_labels(&labels) else {
             continue;
-        }
+        };
         let signer = event.pubkey.to_ascii_lowercase();
         let pubkeys = tag_values(event, "p")
             .into_iter()
@@ -181,7 +195,7 @@ fn reduce_assignment_operations(
 
         let mut operation = ParsedAssignmentOperation {
             id: event.id.to_ascii_lowercase(),
-            is_assignment,
+            operation: kind,
             pubkeys,
             prior: None,
         };

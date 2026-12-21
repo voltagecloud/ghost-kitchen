@@ -3,7 +3,7 @@ use super::*;
 use crate::commands::acp_bridge::{backoff_delay, RECONNECT_OVERLAP_SECS};
 use buzz_ws_client::{NostrWsConnection, RelayMessage};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     time::Duration,
 };
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
@@ -404,7 +404,7 @@ fn degraded(
 struct Output {
     seen: HashSet<EventId>,
     order: VecDeque<EventId>,
-    rows: HashMap<(String, String), Value>,
+    rows: BTreeMap<(String, String), ThreadRow>,
 }
 
 impl Output {
@@ -460,38 +460,93 @@ impl Output {
     ) -> Result<(), CliError> {
         self.remove_missing(inbox, emit)?;
         for row in inbox.rows.values() {
-            self.changed(json!(row), emit)?;
+            self.changed(row.clone(), emit)?;
         }
         Ok(())
     }
 
     fn changed(
         &mut self,
-        row: Value,
+        row: ThreadRow,
         emit: &mut impl FnMut(Value) -> Result<(), CliError>,
     ) -> Result<(), CliError> {
-        let key = (
-            row["channel"].as_str().unwrap_or_default().to_owned(),
-            row["root_id"].as_str().unwrap_or_default().to_owned(),
-        );
+        let key = (row.channel.clone(), row.root_id.clone());
         if let Some(previous) = self.rows.get(&key) {
             if previous == &row {
                 return Ok(());
             }
             // Consumers reject out-of-order upserts. Clear the previous row
             // before publishing a surviving older mention after a shrink.
-            if (
-                row["latest_event_time"].as_u64(),
-                row["latest_event_id"].as_str(),
-            ) < (
-                previous["latest_event_time"].as_u64(),
-                previous["latest_event_id"].as_str(),
-            ) {
+            if (row.latest_event_time, row.latest_event_id.as_str())
+                < (
+                    previous.latest_event_time,
+                    previous.latest_event_id.as_str(),
+                )
+            {
                 self.remove(&key, emit)?;
             }
         }
-        emit(row.clone())?;
+        emit(json!(&row))?;
         self.rows.insert(key, row);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    fn row(channel: &str, root: &str, event_id: &str, time: u64, unread: bool) -> ThreadRow {
+        ThreadRow {
+            row_type: RowKind::Thread,
+            channel: channel.into(),
+            root_id: root.into(),
+            latest_event_id: event_id.into(),
+            latest_event_time: time,
+            mentioning_author: "a".repeat(64),
+            mentioned_key: "b".repeat(64),
+            preview: "hello".into(),
+            unread,
+            owner_mention: None,
+        }
+    }
+
+    #[test]
+    fn typed_output_dedupes_updates_and_removes_before_regressing_event_time() {
+        let mut out = Output::default();
+        let mut emitted = Vec::new();
+        let push = |out: &mut Output, emitted: &mut Vec<Value>, row: ThreadRow| {
+            out.changed(row, &mut |value| {
+                emitted.push(value);
+                Ok(())
+            })
+            .unwrap();
+        };
+
+        let first = row("ch-1", "root-1", "evt-2", 200, true);
+        push(&mut out, &mut emitted, first.clone());
+        // Identical row is suppressed without emitting again.
+        push(&mut out, &mut emitted, first);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0]["type"], "thread");
+        assert_eq!(emitted[0]["latest_event_time"], 200);
+
+        // Read-state flip emits an updated upsert without a prior remove.
+        let read = row("ch-1", "root-1", "evt-2", 200, false);
+        push(&mut out, &mut emitted, read);
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[1]["type"], "thread");
+        assert_eq!(emitted[1]["unread"], false);
+
+        // Regressing latest_event_time after a scope shrink emits remove then upsert.
+        let older = row("ch-1", "root-1", "evt-1", 100, true);
+        push(&mut out, &mut emitted, older);
+        assert_eq!(emitted.len(), 4);
+        assert_eq!(
+            emitted[2],
+            json!({"type": "remove", "channel": "ch-1", "root_id": "root-1"})
+        );
+        assert_eq!(emitted[3]["type"], "thread");
+        assert_eq!(emitted[3]["latest_event_id"], "evt-1");
     }
 }

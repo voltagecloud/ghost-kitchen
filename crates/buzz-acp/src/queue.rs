@@ -15,14 +15,17 @@
 
 use nostr::{Event, ToBech32};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 use uuid::Uuid;
 
-use crate::prompt_project::PromptProjectInfo;
+pub use crate::prompt_project::PromptProjectInfo;
 
-use crate::config::DedupMode;
-use crate::scope::SessionScope;
+pub use crate::config::DedupMode;
+pub use crate::scope::SessionScope;
 
 /// Maximum events queued per session scope before oldest events are dropped.
 ///
@@ -281,6 +284,160 @@ pub struct FlushBatch {
     pub cancel_reason: Option<CancelReason>,
 }
 
+/// Result of resolving an [`InFlightBatch`] on [`EventQueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InFlightResolution {
+    /// The terminal transition matched the active in-flight lease and ran.
+    Applied,
+    /// The lease was already superseded (for example, auto-expired and replaced
+    /// by a newer turn for the same scope). The stale transition was ignored so
+    /// it could not clobber the active turn.
+    Stale,
+}
+
+/// Outcome of [`InFlightBatch::requeue_with_backoff`].
+#[derive(Debug)]
+pub enum RequeueOutcome {
+    /// Requeued for retry with exponential backoff; the active lease was released.
+    Requeued,
+    /// Retry budget exceeded; the dead-lettered batch is returned to the caller
+    /// and the active lease was released.
+    DeadLettered(FlushBatch),
+    /// The lease was already superseded before requeue ran; the stale batch is
+    /// returned untouched and the active turn is left intact.
+    Stale(FlushBatch),
+}
+
+/// Linear typestate carrying one flushed, in-flight [`FlushBatch`] bound to its
+/// scope and dispatch generation.
+///
+/// Consuming `self` on every terminal transition ([`finish`](Self::finish),
+/// [`requeue_with_backoff`](Self::requeue_with_backoff),
+/// [`requeue_preserving_order`](Self::requeue_preserving_order),
+/// [`cancel`](Self::cancel)) makes double-finish unrepresentable at compile
+/// time and enforces the required requeue-before-complete ordering. Carrying the
+/// dispatch generation also prevents a stale completion from releasing or
+/// mutating a replacement turn for the same scope.
+///
+/// ```compile_fail
+/// use buzz_acp::queue::{EventQueue, InFlightBatch};
+/// fn double_finish(queue: &mut EventQueue, lease: InFlightBatch) {
+///     let _ = lease.finish(queue);
+///     let _ = lease.finish(queue);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use buzz_acp::queue::{CancelReason, EventQueue, InFlightBatch};
+/// fn cancel_after_finish(queue: &mut EventQueue, lease: InFlightBatch) {
+///     let _ = lease.finish(queue);
+///     let _ = lease.cancel(queue, CancelReason::Interrupt);
+/// }
+/// ```
+#[derive(Debug)]
+pub struct InFlightBatch {
+    queue_id: u64,
+    batch: FlushBatch,
+    generation: u64,
+}
+
+impl InFlightBatch {
+    /// Borrow the underlying flushed batch.
+    pub fn batch(&self) -> &FlushBatch {
+        &self.batch
+    }
+
+    /// The session scope this in-flight lease owns.
+    pub fn scope(&self) -> &SessionScope {
+        &self.batch.scope
+    }
+
+    /// Channel ID of this in-flight batch.
+    pub fn channel_id(&self) -> Uuid {
+        self.batch.channel_id
+    }
+
+    /// Monotonic dispatch generation distinguishing this turn from replacements.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Replace the carried batch payload after in-turn filtering (for example
+    /// admission refusal or wake pruning) while keeping the lease bound to the
+    /// same queue, scope, and generation.
+    pub(crate) fn replace_batch(&mut self, batch: FlushBatch) {
+        debug_assert_eq!(batch.scope, self.batch.scope);
+        debug_assert_eq!(batch.channel_id, self.batch.channel_id);
+        if batch.scope == self.batch.scope && batch.channel_id == self.batch.channel_id {
+            self.batch = batch;
+        }
+    }
+
+    /// Monotonically extend the in-flight deadline if this lease is still the
+    /// active generation for its issuing queue and scope. Returns `false` if
+    /// the lease is stale or belongs to another queue.
+    pub fn extend_deadline(&self, queue: &mut EventQueue, max_turn_secs: u64) -> bool {
+        if !queue.is_active_lease(self.queue_id, &self.batch.scope, self.generation) {
+            return false;
+        }
+        queue.extend_in_flight_deadline(&self.batch.scope, max_turn_secs);
+        true
+    }
+
+    /// Mark this in-flight batch complete and release its scope lease.
+    ///
+    /// Consumes `self` so the batch cannot be finished or requeued again.
+    /// Returns [`InFlightResolution::Stale`] without touching the queue if this
+    /// lease belongs to another queue or was already expired and replaced.
+    pub fn finish(self, queue: &mut EventQueue) -> InFlightResolution {
+        if !queue.is_active_lease(self.queue_id, &self.batch.scope, self.generation) {
+            return InFlightResolution::Stale;
+        }
+        queue.mark_complete(self.batch.scope);
+        InFlightResolution::Applied
+    }
+
+    /// Requeue this failed batch with exponential backoff (or dead-letter after
+    /// `MAX_RETRIES`) and atomically release the in-flight scope lease in the
+    /// required order.
+    pub fn requeue_with_backoff(self, queue: &mut EventQueue) -> RequeueOutcome {
+        if !queue.is_active_lease(self.queue_id, &self.batch.scope, self.generation) {
+            return RequeueOutcome::Stale(self.batch);
+        }
+        let scope = self.batch.scope.clone();
+        let dead = queue.requeue(self.batch);
+        queue.mark_complete(scope);
+        match dead {
+            Some(batch) => RequeueOutcome::DeadLettered(batch),
+            None => RequeueOutcome::Requeued,
+        }
+    }
+
+    /// Requeue this batch preserving original `received_at` fairness and any
+    /// cancelled carryover, then release the in-flight scope lease.
+    pub fn requeue_preserving_order(self, queue: &mut EventQueue) -> InFlightResolution {
+        if !queue.is_active_lease(self.queue_id, &self.batch.scope, self.generation) {
+            return InFlightResolution::Stale;
+        }
+        let scope = self.batch.scope.clone();
+        queue.requeue_preserve_timestamps(self.batch);
+        queue.mark_complete(scope);
+        InFlightResolution::Applied
+    }
+
+    /// Record this batch as cancelled (for merged re-prompting on the next
+    /// flush) and release the in-flight scope lease.
+    pub fn cancel(self, queue: &mut EventQueue, reason: CancelReason) -> InFlightResolution {
+        if !queue.is_active_lease(self.queue_id, &self.batch.scope, self.generation) {
+            return InFlightResolution::Stale;
+        }
+        let scope = self.batch.scope.clone();
+        queue.requeue_as_cancelled(self.batch, reason);
+        queue.mark_complete(scope);
+        InFlightResolution::Applied
+    }
+}
+
 /// Per-channel event queue with per-channel in-flight enforcement.
 ///
 /// # State Machine
@@ -327,8 +484,16 @@ pub struct FlushBatch {
 ///     else: push_front with original received_at, set exponential backoff retry_after with jitter
 /// ```
 pub struct EventQueue {
+    /// Unique identifier for this queue instance so leases from another queue
+    /// with the same scope and generation cannot mutate this queue.
+    queue_id: u64,
     queues: HashMap<SessionScope, VecDeque<QueuedEvent>>,
     in_flight_scopes: HashSet<SessionScope>,
+    /// Active monotonic dispatch generation per in-flight scope, guarding
+    /// [`InFlightBatch`] terminal transitions against stale completions after
+    /// expiry/replacement.
+    in_flight_generations: HashMap<SessionScope, u64>,
+    next_in_flight_generation: u64,
     /// Per-scope deadline for auto-expiring stuck in-flight entries.
     in_flight_deadlines: HashMap<SessionScope, Instant>,
     /// Number of events in each in-flight batch (for expiry logging).
@@ -379,8 +544,11 @@ impl EventQueue {
     /// derive the deadline from the configured `max_turn_duration`.
     pub fn new(dedup_mode: DedupMode) -> Self {
         Self {
+            queue_id: NEXT_QUEUE_ID.fetch_add(1, Ordering::Relaxed),
             queues: HashMap::new(),
             in_flight_scopes: HashSet::new(),
+            in_flight_generations: HashMap::new(),
+            next_in_flight_generation: 0,
             in_flight_deadlines: HashMap::new(),
             in_flight_batch_sizes: HashMap::new(),
             in_flight_reply_routes: HashMap::new(),
@@ -548,13 +716,38 @@ impl EventQueue {
         true
     }
 
-    /// Try to flush the next batch.
+    fn is_active_lease(&self, queue_id: u64, scope: &SessionScope, generation: u64) -> bool {
+        self.queue_id == queue_id
+            && self.in_flight_scopes.contains(scope)
+            && self.in_flight_generations.get(scope).copied() == Some(generation)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_in_flight_for_test<K: IntoScope>(&mut self, scope: K) {
+        let scope = scope.into_scope();
+        self.in_flight_deadlines
+            .insert(scope, Instant::now() - Duration::from_secs(1));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_deadline_for_test<K: IntoScope>(&self, scope: K) -> Option<Instant> {
+        let scope = scope.into_scope();
+        self.in_flight_deadlines.get(&scope).copied()
+    }
+
+    fn allocate_in_flight_generation(&mut self, scope: &SessionScope) -> u64 {
+        self.next_in_flight_generation = self.next_in_flight_generation.wrapping_add(1).max(1);
+        let generation = self.next_in_flight_generation;
+        self.in_flight_generations.insert(scope.clone(), generation);
+        generation
+    }
+
+    /// Try to flush the next batch as a linear [`InFlightBatch`] lease bound to
+    /// its scope and dispatch generation.
     ///
-    /// Returns `None` if all non-in-flight, non-throttled queues are empty.
-    /// Otherwise picks the channel with the oldest pending event (FIFO fairness
-    /// across channels), drains ALL events for that channel into a single batch,
-    /// inserts into `in_flight_channels`, and returns the batch.
-    pub fn flush_next(&mut self) -> Option<FlushBatch> {
+    /// Prefer this over [`flush_next`](Self::flush_next) so terminal transitions
+    /// consume the lease and cannot double-finish or clobber a replacement turn.
+    pub fn flush_next_in_flight(&mut self) -> Option<InFlightBatch> {
         let now = Instant::now();
 
         // Auto-expire any stuck in-flight entries that missed mark_complete.
@@ -575,6 +768,7 @@ impl EventQueue {
                  auto-releasing; {lost_events} dispatched event(s) orphaned"
             );
             self.in_flight_scopes.remove(&scope);
+            self.in_flight_generations.remove(&scope);
             self.in_flight_deadlines.remove(&scope);
             self.in_flight_reply_routes.remove(&scope);
             // Recover any withheld goose-native steer events for the expired
@@ -618,17 +812,22 @@ impl EventQueue {
                 let cancelled = self.cancelled_batches.remove(&scope).unwrap_or_default();
                 let cancel_reason = self.cancel_reasons.remove(&scope);
                 self.in_flight_scopes.insert(scope.clone());
+                let generation = self.allocate_in_flight_generation(&scope);
                 self.in_flight_deadlines
                     .insert(scope.clone(), now + self.in_flight_deadline);
                 self.in_flight_batch_sizes
                     .insert(scope.clone(), cancelled.len());
                 self.record_in_flight_reply_route(&scope, &cancelled);
-                return Some(FlushBatch {
-                    channel_id: scope.channel_id(),
-                    scope,
-                    events: cancelled,
-                    cancelled_events: vec![],
-                    cancel_reason,
+                return Some(InFlightBatch {
+                    queue_id: self.queue_id,
+                    batch: FlushBatch {
+                        channel_id: scope.channel_id(),
+                        scope,
+                        events: cancelled,
+                        cancelled_events: vec![],
+                        cancel_reason,
+                    },
+                    generation,
                 });
             }
         };
@@ -653,6 +852,7 @@ impl EventQueue {
         }
 
         self.in_flight_scopes.insert(scope.clone());
+        let generation = self.allocate_in_flight_generation(&scope);
         self.in_flight_deadlines
             .insert(scope.clone(), now + self.in_flight_deadline);
         self.in_flight_batch_sizes
@@ -668,13 +868,27 @@ impl EventQueue {
             self.cancel_reasons.remove(&scope)
         };
 
-        Some(FlushBatch {
-            channel_id,
-            scope,
-            events,
-            cancelled_events,
-            cancel_reason,
+        Some(InFlightBatch {
+            queue_id: self.queue_id,
+            batch: FlushBatch {
+                channel_id,
+                scope,
+                events,
+                cancelled_events,
+                cancel_reason,
+            },
+            generation,
         })
+    }
+
+    /// Try to flush the next batch.
+    ///
+    /// Returns `None` if all non-in-flight, non-throttled queues are empty.
+    /// Otherwise picks the channel with the oldest pending event (FIFO fairness
+    /// across channels), drains ALL events for that channel into a single batch,
+    /// inserts into `in_flight_channels`, and returns the batch.
+    pub fn flush_next(&mut self) -> Option<FlushBatch> {
+        self.flush_next_in_flight().map(|lease| lease.batch)
     }
 
     /// Earliest retry throttle for queued work not already in flight.
@@ -709,6 +923,7 @@ impl EventQueue {
     pub fn mark_complete<K: IntoScope>(&mut self, scope: K) {
         let scope = scope.into_scope();
         self.in_flight_scopes.remove(&scope);
+        self.in_flight_generations.remove(&scope);
         self.in_flight_deadlines.remove(&scope);
         self.in_flight_batch_sizes.remove(&scope);
         self.in_flight_reply_routes.remove(&scope);
@@ -949,6 +1164,7 @@ impl EventQueue {
                  auto-releasing; {lost_events} dispatched event(s) orphaned"
             );
             self.in_flight_scopes.remove(&scope);
+            self.in_flight_generations.remove(&scope);
             self.in_flight_deadlines.remove(&scope);
             self.in_flight_reply_routes.remove(&scope);
             // Symmetric with the flush_next expiry block: recover withheld
@@ -7596,5 +7812,153 @@ mod tests {
             !prompt.contains("Description:"),
             "unresolved metadata must not render a Description field; got: {prompt}"
         );
+    }
+
+    #[test]
+    fn in_flight_batch_transitions_and_rejects_stale_completion_after_replacement() {
+        let ch = Uuid::new_v4();
+        let scope = SessionScope::Conversation { channel_id: ch };
+        let mut q = EventQueue::new(DedupMode::Queue);
+
+        // 1. Finish releases in-flight state cleanly.
+        assert!(q.push(make_queued(ch, "first")));
+        let lease1 = q.flush_next_in_flight().expect("first lease");
+        assert_eq!(lease1.channel_id(), ch);
+        assert_eq!(lease1.scope(), &scope);
+        assert!(q.is_scope_in_flight(ch));
+        assert_eq!(lease1.finish(&mut q), InFlightResolution::Applied);
+        assert!(!q.is_scope_in_flight(ch));
+
+        // 2. Cancel merges interrupted events into the next batch and releases scope.
+        assert!(q.push(make_queued(ch, "interrupted")));
+        let lease2 = q.flush_next_in_flight().expect("second lease");
+        assert_eq!(
+            lease2.cancel(&mut q, CancelReason::Interrupt),
+            InFlightResolution::Applied
+        );
+        assert!(!q.is_scope_in_flight(ch));
+        assert!(q.push(make_queued(ch, "replacement")));
+        let lease3 = q.flush_next_in_flight().expect("merged lease");
+        assert_eq!(lease3.batch().cancelled_events.len(), 1);
+        assert_eq!(lease3.batch().cancel_reason, Some(CancelReason::Interrupt));
+
+        // 3. Requeue preserving order restores both events and cancelled carryover.
+        assert_eq!(
+            lease3.requeue_preserving_order(&mut q),
+            InFlightResolution::Applied
+        );
+        assert!(!q.is_scope_in_flight(ch));
+        let lease4 = q.flush_next_in_flight().expect("restored lease");
+        assert_eq!(lease4.batch().cancelled_events.len(), 1);
+        assert_eq!(lease4.batch().events.len(), 1);
+
+        // 4. Stale lease after expiry + replacement cannot finish, extend, cancel,
+        // or requeue the active replacement turn.
+        q.in_flight_deadlines
+            .insert(scope.clone(), Instant::now() - Duration::from_secs(1));
+        assert!(q.push(make_queued(ch, "newer-turn")));
+        let replacement = q.flush_next_in_flight().expect("replacement lease");
+        assert!(replacement.generation() > lease4.generation());
+        assert!(q.is_scope_in_flight(ch));
+
+        assert!(!lease4.extend_deadline(&mut q, 300));
+        assert_eq!(lease4.finish(&mut q), InFlightResolution::Stale);
+        assert!(
+            q.is_scope_in_flight(ch),
+            "stale finish must not release the active replacement turn"
+        );
+
+        // 5. Requeue with backoff releases in-flight while keeping retry_counts intact.
+        assert!(matches!(
+            replacement.requeue_with_backoff(&mut q),
+            RequeueOutcome::Requeued
+        ));
+        assert!(!q.is_scope_in_flight(ch));
+        assert_eq!(q.retry_counts.get(&scope).copied(), Some(1));
+        assert!(q.retry_after.contains_key(&scope));
+
+        // Exhausting retries returns DeadLettered and clears throttle/counters.
+        q.retry_after.remove(&scope);
+        q.set_retry_count_for_test(ch, MAX_RETRIES);
+        let final_lease = q.flush_next_in_flight().expect("final attempt");
+        assert!(matches!(
+            final_lease.requeue_with_backoff(&mut q),
+            RequeueOutcome::DeadLettered(_)
+        ));
+        assert!(!q.is_scope_in_flight(ch));
+        assert!(!q.retry_counts.contains_key(&scope));
+    }
+
+    #[test]
+    fn stale_in_flight_requeue_and_cancel_do_not_clobber_active_turn() {
+        let ch = Uuid::new_v4();
+        let scope = SessionScope::Conversation { channel_id: ch };
+        let mut q = EventQueue::new(DedupMode::Queue);
+
+        assert!(q.push(make_queued(ch, "stale-a")));
+        let stale_requeue = q.flush_next_in_flight().unwrap();
+        q.in_flight_deadlines
+            .insert(scope.clone(), Instant::now() - Duration::from_secs(1));
+        assert!(q.push(make_queued(ch, "active-b")));
+        let active = q.flush_next_in_flight().unwrap();
+
+        assert!(matches!(
+            stale_requeue.requeue_with_backoff(&mut q),
+            RequeueOutcome::Stale(_)
+        ));
+        assert!(q.is_scope_in_flight(ch));
+        assert_eq!(q.queued_event_count(ch), 0);
+        assert!(!q.retry_counts.contains_key(&scope));
+
+        // Expire again to also verify stale cancel and stale requeue_preserving_order.
+        q.in_flight_deadlines
+            .insert(scope.clone(), Instant::now() - Duration::from_secs(1));
+        assert!(q.push(make_queued(ch, "active-c")));
+        let active2 = q.flush_next_in_flight().unwrap();
+        assert_eq!(
+            active.cancel(&mut q, CancelReason::Steer),
+            InFlightResolution::Stale
+        );
+        assert!(q.is_scope_in_flight(ch));
+        assert!(q.cancelled_batches.is_empty());
+        assert_eq!(active2.finish(&mut q), InFlightResolution::Applied);
+        assert!(!q.is_scope_in_flight(ch));
+    }
+
+    #[test]
+    fn foreign_queue_lease_with_matching_scope_and_generation_is_rejected() {
+        let ch = Uuid::new_v4();
+        let mut queue_a = EventQueue::new(DedupMode::Queue);
+        let mut queue_b = EventQueue::new(DedupMode::Queue);
+
+        assert!(queue_a.push(make_queued(ch, "from-a")));
+        assert!(queue_b.push(make_queued(ch, "from-b")));
+        let lease_a = queue_a.flush_next_in_flight().unwrap();
+        let lease_b = queue_b.flush_next_in_flight().unwrap();
+        assert_eq!(lease_a.scope(), lease_b.scope());
+        assert_eq!(lease_a.generation(), lease_b.generation());
+
+        // Lease from queue A cannot extend, finish, requeue, or cancel queue B.
+        assert!(!lease_a.extend_deadline(&mut queue_b, 300));
+        assert_eq!(lease_a.finish(&mut queue_b), InFlightResolution::Stale);
+        assert!(
+            queue_b.is_scope_in_flight(ch),
+            "foreign finish must not clear queue B"
+        );
+
+        // Fresh foreign leases cannot requeue_with_backoff, preserve, or cancel queue B.
+        assert!(queue_a.push(make_queued(ch, "from-a-2")));
+        queue_a.expire_in_flight_for_test(ch);
+        let lease_a2 = queue_a.flush_next_in_flight().unwrap();
+        assert!(matches!(
+            lease_a2.requeue_with_backoff(&mut queue_b),
+            RequeueOutcome::Stale(_)
+        ));
+        assert!(queue_b.is_scope_in_flight(ch));
+        assert_eq!(queue_b.queued_event_count(ch), 0);
+
+        // Queue B's own lease still finishes cleanly.
+        assert_eq!(lease_b.finish(&mut queue_b), InFlightResolution::Applied);
+        assert!(!queue_b.is_scope_in_flight(ch));
     }
 }

@@ -307,7 +307,7 @@ fn match_job(
             }
         }
         let subscriptions: Vec<Subscription> = serde_json::from_value(lease.subscriptions.clone())?;
-        let mut class: Option<&str> = None;
+        let mut class: Option<buzz_db::push::WakeClass> = None;
         for sub in &subscriptions {
             let filter: Filter =
                 serde_json::from_value(serde_json::Value::Object(sub.filter.clone()))?;
@@ -339,8 +339,8 @@ fn match_job(
             {
                 continue;
             }
-            if class.is_none_or(|old| class_rank(&sub.class) > class_rank(old)) {
-                class = Some(&sub.class);
+            if class.is_none_or(|old| sub.class > old) {
+                class = Some(sub.class);
             }
         }
         let Some(class) = class else { continue };
@@ -354,7 +354,7 @@ fn match_job(
             installation_id: lease.installation_id.clone(),
             lease_generation: lease.generation,
             event_id: job.event.event.id.as_bytes().to_vec(),
-            class: class.to_string(),
+            class,
             expires_at,
         });
     }
@@ -750,10 +750,6 @@ async fn retry_or_fail(
             .await;
         "retry"
     }
-}
-
-fn class_rank(_: &str) -> u8 {
-    1
 }
 
 #[cfg(test)]
@@ -1200,7 +1196,7 @@ mod postgres_tests {
                     buzz_db::push::ActiveLease {
                         endpoint_hash: &[n as u8 + 42; 32],
                         endpoint_grant: "opaque-grant",
-                        max_class: "default",
+                        max_class: buzz_db::push::WakeClass::Default,
                         subscriptions: &subscriptions,
                     },
                 )
@@ -1344,7 +1340,7 @@ mod postgres_tests {
                     buzz_db::push::ActiveLease {
                         endpoint_hash: &[n as u8 + 42; 32],
                         endpoint_grant: "opaque-grant",
-                        max_class: "default",
+                        max_class: buzz_db::push::WakeClass::Default,
                         subscriptions,
                     },
                 )

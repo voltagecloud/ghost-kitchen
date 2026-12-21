@@ -1,4 +1,5 @@
 use super::*;
+use buzz_session_control::agent_settings::MAX_AGENTS;
 use futures_util::{SinkExt, StreamExt};
 use std::sync::{Arc, Mutex};
 use tokio_tungstenite::tungstenite::Message;
@@ -88,7 +89,9 @@ async fn list_asks_the_manager_not_a_journal_and_projects_safe_names() {
         ]})
     })
     .await;
-    let listed = execute(&manager, None, "list", no_input).await.unwrap();
+    let listed = execute(&manager, AgentConfigAction::List, no_input)
+        .await
+        .unwrap();
     assert_eq!(
         listed,
         json!({"truncated": false, "agents": [
@@ -139,22 +142,38 @@ async fn list_refuses_a_malformed_or_unbounded_manager_reply() {
         },
     ] {
         let (manager, _, task) = manager(respond).await;
-        assert!(execute(&manager, None, "list", no_input).await.is_err());
+        assert!(execute(&manager, AgentConfigAction::List, no_input)
+            .await
+            .is_err());
         task.abort();
     }
 }
 
 #[tokio::test]
 async fn show_and_apply_require_an_agent_and_list_refuses_one() {
-    let (manager, seen, task) = manager(|_| json!({"ok": true})).await;
-    for (action, agent) in [("show", None), ("apply", None), ("list", Some(agent()))] {
+    for (action, agent) in [
+        ("show", None),
+        ("apply", None),
+        ("list", Some(agent())),
+        ("delete", None),
+    ] {
         assert!(matches!(
-            execute(&manager, agent, action, no_input).await,
+            AgentConfigAction::parse(action, agent),
             Err(CliError::Usage(_))
         ));
     }
-    assert!(seen.lock().unwrap().is_empty());
-    task.abort();
+    assert_eq!(
+        AgentConfigAction::parse("list", None).unwrap(),
+        AgentConfigAction::List
+    );
+    assert_eq!(
+        AgentConfigAction::parse("show", Some(agent())).unwrap(),
+        AgentConfigAction::Show(agent())
+    );
+    assert_eq!(
+        AgentConfigAction::parse("apply", Some(agent())).unwrap(),
+        AgentConfigAction::Apply(agent())
+    );
 }
 
 fn input(text: Value) -> impl FnOnce() -> Result<Zeroizing<String>, CliError> {
@@ -173,8 +192,7 @@ async fn apply_sends_every_settings_field_and_refuses_omitted_or_oversized_ones(
     let clear = json!({"runtime": "codex", "model": null, "effort": null, "instructions": ""});
     let result = execute(
         &manager,
-        Some(agent()),
-        "apply",
+        AgentConfigAction::Apply(agent()),
         input(json!({"revision": "7", "settings": clear})),
     )
     .await
@@ -198,8 +216,7 @@ async fn apply_sends_every_settings_field_and_refuses_omitted_or_oversized_ones(
     for settings in [omitted, escaped] {
         let refused = execute(
             &manager,
-            Some(agent()),
-            "apply",
+            AgentConfigAction::Apply(agent()),
             input(json!({"revision": "7", "settings": settings})),
         )
         .await;
@@ -219,7 +236,7 @@ fn withheld(payload: &Value) -> Value {
 #[tokio::test]
 async fn show_passes_a_withheld_prompt_on_as_recovery_never_as_empty_text() {
     let (fake, _, task) = manager(withheld).await;
-    let shown = execute(&fake, Some(agent()), "show", no_input)
+    let shown = execute(&fake, AgentConfigAction::Show(agent()), no_input)
         .await
         .unwrap();
     assert!(shown["settings"]["instructions"].is_null());
@@ -230,7 +247,7 @@ async fn show_passes_a_withheld_prompt_on_as_recovery_never_as_empty_text() {
     // Restating the read is not an apply: the owner must replace or clear.
     let restated = json!({"revision": "9", "settings": shown["settings"]});
     assert!(matches!(
-        execute(&fake, Some(agent()), "apply", input(restated)).await,
+        execute(&fake, AgentConfigAction::Apply(agent()), input(restated)).await,
         Err(CliError::Usage(_))
     ));
     task.abort();
@@ -248,7 +265,7 @@ async fn show_passes_a_withheld_prompt_on_as_recovery_never_as_empty_text() {
         },
     ] {
         let (fake, _, task) = manager(respond).await;
-        assert!(execute(&fake, Some(agent()), "show", no_input)
+        assert!(execute(&fake, AgentConfigAction::Show(agent()), no_input)
             .await
             .is_err());
         task.abort();

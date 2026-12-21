@@ -1,6 +1,8 @@
 //! Owner-key workspace writes and the daemon's validated JSON listing.
-use buzz_core::kind::{
-    KIND_PASEO_DELEGATED_CHANNEL_ACTION, KIND_PASEO_WORKSPACE_APPROVAL, KIND_PROJECT,
+use buzz_core::kind::KIND_PROJECT;
+use buzz_sdk::paseo::{
+    build_delegated_channel_action, build_workspace_approval, DelegatedChannelActionRequest,
+    DelegatedChannelCreate, WorkspaceApprovalPayload,
 };
 use nostr::{Event, EventBuilder, PublicKey, Tag, Timestamp};
 use serde_json::{json, Value};
@@ -388,14 +390,15 @@ async fn execute(command: WorkspaceCmd, client: &BuzzClient) -> Result<Value, Cl
                     )
                 })
                 .transpose()?;
-            let mut approval = json!({"project": project, "channel_create": channel_create, "gateway": gateway, "teammate": teammate});
-            if let Some(agents) = &agents {
-                approval["agents"] = json!(agents);
-            }
-            let command = EventBuilder::new(
-                nostr::Kind::Custom(KIND_PASEO_WORKSPACE_APPROVAL as u16),
-                approval.to_string(),
-            );
+            let approval = WorkspaceApprovalPayload {
+                project,
+                gateway,
+                teammate,
+                channel_create,
+                agents: agents.clone(),
+            };
+            let command = build_workspace_approval(&approval)
+                .map_err(|error| CliError::Other(error.to_string()))?;
             publish(client, client.sign_event(command)?).await?;
             // The roster read back, so a skipped agent is never shown as joined.
             let report = match &agents {
@@ -531,14 +534,16 @@ async fn execute(command: WorkspaceCmd, client: &BuzzClient) -> Result<Value, Cl
             .map_err(|error| CliError::Usage(error.to_string()))?;
             let channel_create =
                 client.sign_event(channel_create.tag(owner_tag).custom_created_at(created_at))?;
-            let mut create = json!({"project": project, "channel_create": channel_create});
-            if let Some(agents) = &agents {
-                create["agents"] = json!(agents);
-            }
-            let command = EventBuilder::new(
-                nostr::Kind::Custom(KIND_PASEO_DELEGATED_CHANNEL_ACTION as u16),
-                json!({"owner": owner, "action": {"create": create}}).to_string(),
+            let create_request = DelegatedChannelActionRequest::create(
+                owner,
+                DelegatedChannelCreate {
+                    project: Box::new(project),
+                    channel_create: Box::new(channel_create),
+                    agents: agents.clone(),
+                },
             );
+            let command = build_delegated_channel_action(&create_request)
+                .map_err(|error| CliError::Other(error.to_string()))?;
             publish(client, client.sign_event(command)?).await?;
             // Report who joined from the relay's roster, so a skipped agent
             // (archived, deactivated, or refusing adds) is never shown as joined.

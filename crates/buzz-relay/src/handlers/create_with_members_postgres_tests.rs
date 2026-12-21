@@ -54,7 +54,7 @@ async fn roles(
         .await
         .expect("members")
         .into_iter()
-        .map(|member| (member.pubkey, member.role))
+        .map(|member| (member.pubkey, member.role.as_str().to_owned()))
         .collect();
     roles.sort();
     roles

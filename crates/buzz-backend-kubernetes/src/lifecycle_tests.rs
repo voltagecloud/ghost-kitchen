@@ -566,3 +566,169 @@ fn a_bound_pod_without_a_uid_is_never_replaced() {
     .unwrap();
     assert_eq!(PodObservation::from_pod(&pod, &sandbox).uid, "");
 }
+
+#[test]
+fn pod_evidence_requires_explicit_proof_before_destructive_disposition() {
+    // 1. Stale watch (bound Pod without UID) must preserve as Inconsistent, never Replaced.
+    let mut stale_watch = bound(10, Container::Running);
+    stale_watch.pod.as_mut().unwrap().uid.clear();
+    let evidence = classify_live_pod(&stale_watch, OWNER_HEX).expect("owned live sandbox");
+    match &evidence {
+        PodEvidence::StaleWatch(ev) => assert_eq!(ev.expected_uid(), "uid-1"),
+        other => panic!("expected StaleWatch evidence, got {other:?}"),
+    }
+    let disposition = evidence.disposition();
+    assert!(!disposition.is_destructive());
+    assert_eq!(
+        disposition,
+        PodDisposition::Preserve(NonDestructiveDisposition::Ignore(Ignored::Inconsistent))
+    );
+
+    // 2. Replaced Pod carries explicit expected vs observed UID evidence and authorizes Replaced.
+    let replaced = Observation {
+        pod: Some(pod("uid-2", Container::Running)),
+        ..bound(10, Container::Running)
+    };
+    let evidence = classify_live_pod(&replaced, OWNER_HEX).expect("owned live sandbox");
+    match &evidence {
+        PodEvidence::Replaced(ev) => {
+            assert_eq!(ev.expected_uid(), "uid-1");
+            assert_eq!(ev.observed_uid(), "uid-2");
+        }
+        other => panic!("expected Replaced evidence, got {other:?}"),
+    }
+    match evidence.disposition() {
+        PodDisposition::EndSession(action) => {
+            assert_eq!(action.reason(), EndedReason::Replaced);
+            assert!(matches!(
+                action.evidence(),
+                DestructiveEvidence::Replaced(ev)
+                    if ev.expected_uid() == "uid-1" && ev.observed_uid() == "uid-2"
+            ));
+            assert_eq!(action.into_state(), State::Replaced);
+        }
+        other => panic!("expected destructive Replaced disposition, got {other:?}"),
+    }
+
+    // 2b. Guarded entry points refuse foreign-owner and unmarked observations even
+    // when the observed Pod UID differs — callers cannot bypass ownership checks.
+    let foreign_owner_replaced = Observation {
+        owner: Some("other-owner".into()),
+        ..replaced.clone()
+    };
+    assert_eq!(classify_live_pod(&foreign_owner_replaced, OWNER_HEX), None);
+    let foreign_disp = classify_disposition(&foreign_owner_replaced, OWNER_HEX);
+    assert!(!foreign_disp.is_destructive());
+    assert_eq!(
+        foreign_disp,
+        PodDisposition::Preserve(NonDestructiveDisposition::Ignore(Ignored::ForeignOwner))
+    );
+
+    let unmarked_replaced = Observation {
+        managed: false,
+        ..replaced
+    };
+    assert_eq!(classify_live_pod(&unmarked_replaced, OWNER_HEX), None);
+    let unmarked_disp = classify_disposition(&unmarked_replaced, OWNER_HEX);
+    assert!(!unmarked_disp.is_destructive());
+    assert_eq!(
+        unmarked_disp,
+        PodDisposition::Preserve(NonDestructiveDisposition::Ignore(Ignored::Unmarked))
+    );
+
+    // 3. Missing Pod inside grace period preserves session; at grace boundary authorizes Lost.
+    let missing_untracked = Observation {
+        pod: None,
+        pod_missing_since: None,
+        ..bound(100, Container::Running)
+    };
+    let ev = classify_live_pod(&missing_untracked, OWNER_HEX).expect("owned live sandbox");
+    assert!(matches!(ev, PodEvidence::MissingWithinGrace(_)));
+    assert!(!ev.disposition().is_destructive());
+
+    let missing_inside_grace = Observation {
+        pod: None,
+        pod_missing_since: Some(t(100 - LOST_GRACE_SECS + 1)),
+        ..bound(100, Container::Running)
+    };
+    let ev = classify_live_pod(&missing_inside_grace, OWNER_HEX).expect("owned live sandbox");
+    assert!(matches!(ev, PodEvidence::MissingWithinGrace(_)));
+    assert_eq!(
+        ev.disposition(),
+        PodDisposition::Preserve(NonDestructiveDisposition::KeepAlive(State::Lost {
+            confirmed: false,
+        }))
+    );
+
+    let missing_confirmed = Observation {
+        pod: None,
+        pod_missing_since: Some(t(100 - LOST_GRACE_SECS)),
+        ..bound(100, Container::Running)
+    };
+    let ev = classify_live_pod(&missing_confirmed, OWNER_HEX).expect("owned live sandbox");
+    match &ev {
+        PodEvidence::LostConfirmed(lost) => {
+            assert_eq!(lost.expected_uid(), "uid-1");
+            assert_eq!(lost.missing_since(), t(100 - LOST_GRACE_SECS));
+            assert_eq!(lost.observed_at(), t(100));
+        }
+        other => panic!("expected LostConfirmed evidence, got {other:?}"),
+    }
+    match ev.disposition() {
+        PodDisposition::EndSession(action) => {
+            assert_eq!(action.reason(), EndedReason::Lost);
+            assert_eq!(action.into_state(), State::Lost { confirmed: true });
+        }
+        other => panic!("expected destructive Lost disposition, got {other:?}"),
+    }
+
+    // 4. Binding expiry and start expiry only become destructive at BIND_TIMEOUT_SECS.
+    assert!(!classify_disposition(&base(BIND_TIMEOUT_SECS - 1), OWNER_HEX).is_destructive());
+    match classify_disposition(&base(BIND_TIMEOUT_SECS), OWNER_HEX) {
+        PodDisposition::EndSession(action) => {
+            assert_eq!(action.reason(), EndedReason::BindAbandoned);
+        }
+        other => panic!("expected BindAbandoned, got {other:?}"),
+    }
+    assert!(!classify_disposition(
+        &bound(BIND_TIMEOUT_SECS - 1, Container::NeverStarted),
+        OWNER_HEX
+    )
+    .is_destructive());
+    match classify_disposition(
+        &bound(BIND_TIMEOUT_SECS, Container::NeverStarted),
+        OWNER_HEX,
+    ) {
+        PodDisposition::EndSession(action) => {
+            assert_eq!(action.reason(), EndedReason::BindingFailed);
+        }
+        other => panic!("expected BindingFailed, got {other:?}"),
+    }
+
+    // 5. Foreign Pod and fatal wait inside grace period stay non-destructive.
+    let mut foreign = bound(10, Container::Running);
+    foreign.pod.as_mut().unwrap().owned = false;
+    assert_eq!(
+        classify_disposition(&foreign, OWNER_HEX),
+        PodDisposition::Preserve(NonDestructiveDisposition::Ignore(Ignored::ForeignPod))
+    );
+    let fatal_early = bound(
+        FATAL_START_GRACE_SECS - 1,
+        Container::WaitingFatal {
+            reason: "ImagePullBackOff".into(),
+        },
+    );
+    assert!(!classify_disposition(&fatal_early, OWNER_HEX).is_destructive());
+    match classify_disposition(
+        &bound(
+            FATAL_START_GRACE_SECS,
+            Container::WaitingFatal {
+                reason: "ImagePullBackOff".into(),
+            },
+        ),
+        OWNER_HEX,
+    ) {
+        PodDisposition::EndSession(action) => assert_eq!(action.reason(), EndedReason::Failed),
+        other => panic!("expected Failed past grace, got {other:?}"),
+    }
+}

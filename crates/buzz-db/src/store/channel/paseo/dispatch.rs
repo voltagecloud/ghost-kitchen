@@ -7,32 +7,21 @@ use crate::{
     AdmittedTx, Db, Result,
 };
 use buzz_core::{
-    channel::MemberRole,
-    dispatch::{lific_reference, DispatchAction::*, DispatchRequest, LIFIC_TASK},
+    channel::{ChannelType, MemberRole},
+    dispatch::{
+        lific_reference, DispatchAction::*, DispatchRequest, DispatchResult, DispatchTask,
+        TaskOperation,
+    },
     kind::KIND_DISPATCH_CONTROL,
     CommunityId,
 };
 use buzz_sdk::gateway::Permission;
 use nostr::{Event, EventId, PublicKey, Timestamp};
 use serde::Deserialize;
-use serde_json::{json, Value};
 use uuid::Uuid;
 
 const KIND: i32 = KIND_DISPATCH_CONTROL as i32;
 const TTL: u64 = 3600;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Task {
-    operation: String,
-    channel: Uuid,
-    root: EventId,
-    owner: String,
-    target: String,
-    repository: String,
-    title: String,
-    instructions: String,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,13 +138,13 @@ async fn pending(
     grant: buzz_sdk::gateway::Live,
     fixture: bool,
     pin: Option<&LificEnrollment>,
-) -> Result<Value> {
+) -> Result<DispatchResult> {
     let s = &req.scope;
     let mut cursor = (0, String::new());
     loop {
         let rows = pending_page(tx, req, (cursor.0, &cursor.1), 32).await?;
         if rows.is_empty() {
-            return Ok(Value::Null);
+            return Ok(DispatchResult::Empty);
         }
 
         for (id, at, digest, root, content) in rows {
@@ -164,10 +153,10 @@ async fn pending(
             candidate.handoff_id = EventId::from_hex(&id).map_err(|_| unavailable())?;
             candidate.root = EventId::from_hex(&root).map_err(|_| unavailable())?;
             if approved(&candidate, grant, at, &digest).is_some() {
-                let Ok(task) = serde_json::from_str::<Task>(&content) else {
+                let Ok(task) = serde_json::from_str::<DispatchTask>(&content) else {
                     continue;
                 };
-                if task.operation == LIFIC_TASK {
+                if task.operation == TaskOperation::Lific {
                     let Some((origin, project, issue, _)) = lific_reference(&task.instructions)
                     else {
                         continue;
@@ -181,7 +170,10 @@ async fn pending(
                         continue;
                     }
                 }
-                return Ok(json!({"handoff_id":id,"root":candidate.root}));
+                return Ok(DispatchResult::Pending {
+                    handoff_id: candidate.handoff_id,
+                    root: candidate.root,
+                });
             }
         }
     }
@@ -205,7 +197,7 @@ impl Db {
         lock_channel_for_member_put(tx, channel).await?;
         let record = get_channel_tx(tx.conn(), community, channel).await?;
         if record.archived_at.is_some()
-            || !matches!(record.channel_type.as_str(), "stream" | "forum")
+            || !matches!(record.channel_type, ChannelType::Stream | ChannelType::Forum)
             || !active_role(tx, channel, &owner).await?.is_some_and(|role| role.can_post() && role != MemberRole::Bot)
             || !active_role(tx, channel, &gateway).await?.is_some_and(|role| role.can_post())
             // Time can advance while waiting for the membership lock.
@@ -222,7 +214,7 @@ impl Db {
         community: CommunityId,
         event: &Event,
         req: &DispatchRequest,
-    ) -> Result<Value> {
+    ) -> Result<DispatchResult> {
         let pin = std::env::var("BUZZ_LIFIC_RESERVATION")
             .ok()
             .and_then(|v| serde_json::from_str::<LificEnrollment>(&v).ok());
@@ -236,7 +228,7 @@ impl Db {
         community: CommunityId,
         event: &Event,
         req: &DispatchRequest,
-    ) -> Result<Value> {
+    ) -> Result<DispatchResult> {
         self.dispatch_scoped(community, event, req, true, None)
             .await
     }
@@ -248,7 +240,7 @@ impl Db {
         req: &DispatchRequest,
         fixture: bool,
         pin: Option<&LificEnrollment>,
-    ) -> Result<Value> {
+    ) -> Result<DispatchResult> {
         let s = &req.scope;
         let fixture = cfg!(test) && fixture;
         event.verify().map_err(|_| unavailable())?;
@@ -281,7 +273,7 @@ impl Db {
             )
             .await?;
             tx.commit().await?;
-            return Ok(Value::Null);
+            return Ok(DispatchResult::Empty);
         }
         for key in [s.owner_key, s.gateway] {
             if !crate::relay_members::lock_active_relay_member(&mut tx, &key.to_hex()).await? {
@@ -291,7 +283,7 @@ impl Db {
         let grant = Self::dispatch_access(&mut tx, s.owner_key, s.gateway, s.channel).await?;
 
         if matches!(req.action, Channel) {
-            return Ok(json!({"allowed":true}));
+            return Ok(DispatchResult::Channel { allowed: true });
         }
         if matches!(req.action, Pending) {
             return pending(&mut tx, req, grant, fixture, pin).await;
@@ -311,7 +303,8 @@ impl Db {
             .ok_or_else(unavailable)?
             .event;
         intent.verify().map_err(|_| unavailable())?;
-        let task: Task = serde_json::from_str(&intent.content).map_err(|_| unavailable())?;
+        let task: DispatchTask =
+            serde_json::from_str(&intent.content).map_err(|_| unavailable())?;
         let mut tags = intent.tags.iter().map(|t| t.as_slice());
         let mut channels = tags.clone().filter(|t| t[0] == "h");
         for marker in ["root", "reply"] {
@@ -342,8 +335,8 @@ impl Db {
             return Err(unavailable());
         }
 
-        let issue = match task.operation.as_str() {
-            LIFIC_TASK => {
+        let issue = match task.operation {
+            TaskOperation::Lific => {
                 let (origin, project, id, _) =
                     lific_reference(&task.instructions).ok_or_else(unavailable)?;
                 if !fixture && !pin.is_some_and(|p| p.allows(req, origin, project)) {
@@ -351,12 +344,12 @@ impl Db {
                 }
                 Some(id)
             }
-            "order-up.enqueue.v1"
+            TaskOperation::Enqueue
                 if !fixture || !task.instructions.trim_start().starts_with("Lific issue:") =>
             {
                 None
             }
-            _ => return Err(unavailable()),
+            TaskOperation::Enqueue => return Err(unavailable()),
         };
 
         if matches!(req.action, Reserve { .. }) {
@@ -441,6 +434,9 @@ impl Db {
             }
         }
         tx.commit().await?;
-        Ok(json!({"delivery_id":receipt,"expires":expiry.min(now+10)}))
+        Ok(DispatchResult::Receipt {
+            delivery_id: receipt,
+            expires: expiry.min(now + 10),
+        })
     }
 }

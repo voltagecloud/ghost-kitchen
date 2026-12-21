@@ -78,10 +78,16 @@ fn db_error(e: buzz_db::DbError) -> (StatusCode, Json<Value>) {
 }
 
 /// Bounds advertised to clients that use the incremental protocol.
-pub(crate) fn capability() -> Value {
-    json!({"version":1,"overlapSeconds":OVERLAP,"pageRows":PAGE_ROWS,
-        "currentRows":PAGE_ROWS,"responseBytes":RESPONSE_BYTES,"permanentChannelsOnly":true,
-        "checkpointLifetimeSeconds":CHECKPOINT_DAYS*86400})
+pub(crate) fn capability() -> buzz_core::nip11::ArtifactIncrementalDescriptor {
+    buzz_core::nip11::ArtifactIncrementalDescriptor {
+        version: 1,
+        overlap_seconds: OVERLAP,
+        page_rows: PAGE_ROWS,
+        current_rows: PAGE_ROWS,
+        response_bytes: RESPONSE_BYTES,
+        permanent_channels_only: true,
+        checkpoint_lifetime_seconds: CHECKPOINT_DAYS * 86400,
+    }
 }
 
 fn mac(state: &AppState) -> Result<Hmac<Sha256>, (StatusCode, Json<Value>)> {

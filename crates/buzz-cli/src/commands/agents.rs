@@ -123,11 +123,11 @@ pub(super) async fn submit_handoff(
         .submit_event(event.clone())
         .await
         .map_err(|_| unknown())?;
-    let ack: serde_json::Value = serde_json::from_str(&raw).map_err(|_| unknown())?;
-    if ack["accepted"] == false {
+    let ack = buzz_core::RelayWriteAck::parse_strict(&raw).map_err(|_| unknown())?;
+    if !ack.accepted {
         return Err(CliError::Other(format!("handoff {id} rejected by relay")));
     }
-    if ack["accepted"] != true || ack["event_id"] != json!(id) {
+    if ack.event_id != id.to_hex() {
         return Err(unknown());
     }
     let filter = json!({"authors":[target],"kinds":[9],"#e":[id],"limit":16});
@@ -713,15 +713,12 @@ pub(crate) async fn fetch_archived_snapshot_with(
     strong: bool,
 ) -> Result<Vec<String>, CliError> {
     // Fetch NIP-11 info to get the relay's self pubkey.
-    let nip11_raw = client
-        .get_public("/")
+    let nip11 = client
+        .fetch_relay_info()
         .await
         .map_err(|e| CliError::Other(format!("failed to fetch relay info document: {e}")))?;
-    let nip11: serde_json::Value = serde_json::from_str(&nip11_raw)
-        .map_err(|e| CliError::Other(format!("relay info document is not valid JSON: {e}")))?;
     let self_hex = nip11
-        .get("self")
-        .and_then(|v| v.as_str())
+        .relay_self()
         .ok_or_else(|| CliError::Other("relay info document missing 'self' field".into()))?;
     let self_hex = normalize_relay_self_hex(self_hex)?;
 

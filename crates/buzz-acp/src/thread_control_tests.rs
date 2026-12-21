@@ -452,6 +452,7 @@ async fn a_pause_cancels_the_running_turn() {
             control_tx: Some(tx),
             steer_tx: None,
             successful_steer_deliveries: std::collections::HashSet::new(),
+            in_flight_lease: None,
         },
     );
     let mut ctx = crate::pool::tests::make_prompt_context_no_owner();

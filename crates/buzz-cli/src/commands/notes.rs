@@ -546,21 +546,19 @@ pub async fn cmd_set(
     let event_id = event.id;
     let me = event.pubkey;
     let raw = client.submit_event(event).await?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw)
+    let ack = buzz_core::RelayWriteAck::parse(&raw)
         .map_err(|e| CliError::Other(format!("relay response is not JSON: {e} ({raw})")))?;
-    let accepted = parsed
-        .get("accepted")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let message = parsed.get("message").and_then(|v| v.as_str()).unwrap_or("");
-    if !accepted {
-        return Err(CliError::Other(format!("relay rejected event: {message}")));
+    if !ack.accepted {
+        return Err(CliError::Other(format!(
+            "relay rejected event: {}",
+            ack.message
+        )));
     }
     // NIP-33 LWW: the relay accepts but reports `duplicate:` when this write was
     // dominated by a newer (or same-second) head and did NOT become the live
     // note. Surface a Conflict so we don't print success for a write that
     // didn't take. (Mirrors `mem`'s engram submit.)
-    if message.starts_with("duplicate:") || message == "duplicate" {
+    if ack.is_duplicate() {
         return Err(CliError::Conflict(
             "relay reported event as duplicate / dominated by a newer head".into(),
         ));
@@ -734,16 +732,12 @@ pub async fn cmd_rm(client: &BuzzClient, slug: &str) -> Result<(), CliError> {
     let event = client.sign_event(builder)?;
     let event_id = event.id;
     let raw = client.submit_event(event).await?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw)
+    let ack = buzz_core::RelayWriteAck::parse(&raw)
         .map_err(|e| CliError::Other(format!("relay response is not JSON: {e} ({raw})")))?;
-    let accepted = parsed
-        .get("accepted")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let message = parsed.get("message").and_then(|v| v.as_str()).unwrap_or("");
-    if !accepted {
+    if !ack.accepted {
         return Err(CliError::Other(format!(
-            "relay rejected deletion: {message}"
+            "relay rejected deletion: {}",
+            ack.message
         )));
     }
 

@@ -204,7 +204,7 @@ async fn activate_lease(
             push::ActiveLease {
                 endpoint_hash: &endpoint_hash,
                 endpoint_grant: "test-grant",
-                max_class: "default",
+                max_class: push::WakeClass::Default,
                 subscriptions: &subscriptions,
             },
         )

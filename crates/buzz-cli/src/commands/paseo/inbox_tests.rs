@@ -224,8 +224,11 @@ async fn mention_read_and_failure_journey() {
         .sign_with_keys(client.keys())
         .unwrap();
     let row = inbox.apply(&own_reply).unwrap();
-    assert_eq!(row["latest_event_id"], own_reply.id.to_hex());
-    assert_eq!(row["owner_mention"]["event_id"], root.id.to_hex());
+    assert_eq!(row.latest_event_id, own_reply.id.to_hex());
+    assert_eq!(
+        row.owner_mention.as_ref().unwrap().event_id,
+        root.id.to_hex()
+    );
     inbox.limit = 1;
     let agent_only = EventBuilder::new(Kind::Custom(9), "another thread")
         .tags([
@@ -244,10 +247,10 @@ async fn mention_read_and_failure_journey() {
         .into(),
     );
     assert_eq!(changed.len(), 1);
-    assert_eq!(changed[0]["unread"], true);
-    assert_eq!(changed[0]["owner_mention"]["unread"], false);
+    assert!(changed[0].unread);
+    assert!(!changed[0].owner_mention.as_ref().unwrap().unread);
     assert_eq!(
-        inbox.apply(&agent_only).unwrap()["root_id"],
+        inbox.apply(&agent_only).unwrap().root_id,
         agent_only.id.to_hex()
     );
     dispatch(

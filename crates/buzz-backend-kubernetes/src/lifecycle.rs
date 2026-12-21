@@ -512,103 +512,701 @@ fn at_least(now: DateTime<Utc>, since: Option<DateTime<Utc>>, secs: i64) -> bool
     age(now, since).is_some_and(|age| age >= Duration::seconds(secs))
 }
 
-/// Classify one observed session. `expected_owner` is the namespace's
-/// configured owner (hex); a mismatching Sandbox is never touched.
-pub fn classify(observation: &Observation, expected_owner: &str) -> State {
+/// Evidence that a Pod with the Sandbox's name is not controller-owned by it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignPodEvidence {
+    uid: String,
+}
+
+impl ForeignPodEvidence {
+    /// Observed Pod UID (may be empty if the object omitted one).
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+}
+
+/// Evidence of a stale or incomplete Pod watch event on a bound session: the
+/// Pod carries no UID, so binding identity cannot be verified and it must
+/// never be treated as a replaced Pod.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleWatchEvidence {
+    expected_uid: String,
+}
+
+impl StaleWatchEvidence {
+    /// The `initial-pod-uid` recorded on the Sandbox.
+    pub fn expected_uid(&self) -> &str {
+        &self.expected_uid
+    }
+}
+
+/// Evidence that the Sandbox's owned Pod is already terminating.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrainingPodEvidence {
+    uid: String,
+}
+
+impl DrainingPodEvidence {
+    /// Observed Pod UID.
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+}
+
+/// Evidence that an unbound Sandbox is still within its initial bind window
+/// (or lacks a creation timestamp and therefore never ages into abandonment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnboundPendingEvidence {
+    created: Option<DateTime<Utc>>,
+    observed_at: DateTime<Utc>,
+}
+
+impl UnboundPendingEvidence {
+    /// Sandbox creation timestamp, if present.
+    pub fn created(&self) -> Option<DateTime<Utc>> {
+        self.created
+    }
+
+    /// Apiserver observation time.
+    pub fn observed_at(&self) -> DateTime<Utc> {
+        self.observed_at
+    }
+}
+
+/// Evidence that an unbound Sandbox exceeded [`BIND_TIMEOUT_SECS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingAbandonedEvidence {
+    created: DateTime<Utc>,
+    observed_at: DateTime<Utc>,
+}
+
+impl BindingAbandonedEvidence {
+    /// Sandbox creation timestamp proving the bind timeout elapsed.
+    pub fn created(&self) -> DateTime<Utc> {
+        self.created
+    }
+
+    /// Apiserver observation time at or past expiry.
+    pub fn observed_at(&self) -> DateTime<Utc> {
+        self.observed_at
+    }
+}
+
+/// Evidence that a bound Sandbox's Pod is absent, but [`LOST_GRACE_SECS`] has
+/// not yet elapsed (or absence was not previously timestamped).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingWithinGraceEvidence {
+    expected_uid: String,
+    missing_since: Option<DateTime<Utc>>,
+    observed_at: DateTime<Utc>,
+}
+
+impl MissingWithinGraceEvidence {
+    /// The `initial-pod-uid` recorded on the Sandbox.
+    pub fn expected_uid(&self) -> &str {
+        &self.expected_uid
+    }
+
+    /// First apiserver time the Pod was observed missing, if already tracked.
+    pub fn missing_since(&self) -> Option<DateTime<Utc>> {
+        self.missing_since
+    }
+
+    /// Current apiserver observation time.
+    pub fn observed_at(&self) -> DateTime<Utc> {
+        self.observed_at
+    }
+}
+
+/// Evidence that a bound Sandbox's Pod remained absent for at least
+/// [`LOST_GRACE_SECS`], authorizing a `lost` tombstone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostConfirmedEvidence {
+    expected_uid: String,
+    missing_since: DateTime<Utc>,
+    observed_at: DateTime<Utc>,
+}
+
+impl LostConfirmedEvidence {
+    /// The `initial-pod-uid` recorded on the Sandbox.
+    pub fn expected_uid(&self) -> &str {
+        &self.expected_uid
+    }
+
+    /// First apiserver time the Pod was observed missing.
+    pub fn missing_since(&self) -> DateTime<Utc> {
+        self.missing_since
+    }
+
+    /// Apiserver observation time proving the grace window elapsed.
+    pub fn observed_at(&self) -> DateTime<Utc> {
+        self.observed_at
+    }
+}
+
+/// Evidence that the Sandbox controller replaced the bound Pod with a new UID.
+///
+/// Fields are private so callers cannot fabricate replacement evidence with
+/// matching or empty UIDs outside [`classify_disposition`] / [`classify_live_pod`].
+///
+/// ```compile_fail
+/// use buzz_backend_kubernetes::lifecycle::ReplacedPodEvidence;
+/// fn forge() -> ReplacedPodEvidence {
+///     ReplacedPodEvidence {
+///         expected_uid: "same".into(),
+///         observed_uid: "same".into(),
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedPodEvidence {
+    expected_uid: String,
+    observed_uid: String,
+}
+
+impl ReplacedPodEvidence {
+    /// The `initial-pod-uid` originally bound to the session.
+    pub fn expected_uid(&self) -> &str {
+        &self.expected_uid
+    }
+
+    /// The distinct non-empty UID of the owned replacement Pod.
+    pub fn observed_uid(&self) -> &str {
+        &self.observed_uid
+    }
+}
+
+/// Evidence that the bound Pod matches `initial-pod-uid` and is still starting
+/// within its startup / fatal-wait grace period.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundStartingEvidence {
+    uid: String,
+    created: Option<DateTime<Utc>>,
+    waiting_reason: Option<String>,
+}
+
+impl BoundStartingEvidence {
+    /// Confirmed bound Pod UID.
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Pod creation timestamp, if present.
+    pub fn created(&self) -> Option<DateTime<Utc>> {
+        self.created
+    }
+
+    /// Transient fatal waiting reason still inside [`FATAL_START_GRACE_SECS`], if any.
+    pub fn waiting_reason(&self) -> Option<&str> {
+        self.waiting_reason.as_deref()
+    }
+}
+
+/// Evidence that the bound Pod never started within [`BIND_TIMEOUT_SECS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartExpiredEvidence {
+    uid: String,
+    created: DateTime<Utc>,
+    observed_at: DateTime<Utc>,
+}
+
+impl StartExpiredEvidence {
+    /// Confirmed bound Pod UID.
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Pod creation timestamp proving [`BIND_TIMEOUT_SECS`] elapsed.
+    pub fn created(&self) -> DateTime<Utc> {
+        self.created
+    }
+
+    /// Apiserver observation time at or past expiry.
+    pub fn observed_at(&self) -> DateTime<Utc> {
+        self.observed_at
+    }
+}
+
+/// Evidence that the bound Pod matches `initial-pod-uid` and is running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundRunningEvidence {
+    uid: String,
+}
+
+impl BoundRunningEvidence {
+    /// Confirmed bound Pod UID.
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+}
+
+/// Evidence that the bound Pod's agent container exited cleanly (`exit_code == 0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedPodEvidence {
+    uid: String,
+    finished_at: Option<DateTime<Utc>>,
+    message: Option<String>,
+}
+
+impl CompletedPodEvidence {
+    /// Confirmed bound Pod UID.
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Container finish timestamp reported by kubelet.
+    pub fn finished_at(&self) -> Option<DateTime<Utc>> {
+        self.finished_at
+    }
+
+    /// Raw termination message (only retained for `exit_code == 0`).
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+}
+
+/// Evidence that the bound Pod's agent container exited non-zero or stayed in
+/// a fatal waiting state for at least [`FATAL_START_GRACE_SECS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedPodEvidence {
+    uid: String,
+    exit_code: Option<i32>,
+    finished_at: Option<DateTime<Utc>>,
+    reason: Option<String>,
+}
+
+impl FailedPodEvidence {
+    /// Confirmed bound Pod UID.
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Non-zero container exit code, if terminated.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.exit_code
+    }
+
+    /// Container finish timestamp, if terminated.
+    pub fn finished_at(&self) -> Option<DateTime<Utc>> {
+        self.finished_at
+    }
+
+    /// Termination or fatal waiting reason reported by kubelet.
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+}
+
+/// Runtime evidence classifying the Pod state of a live, running, managed
+/// Sandbox before any destructive action can be planned.
+///
+/// Can only be obtained through the guarded entry points
+/// [`classify_live_pod`] or [`classify_disposition`], which enforce ownership,
+/// management markers, binding version, and lifecycle checks first.
+///
+/// ```compile_fail
+/// use buzz_backend_kubernetes::lifecycle::{Observation, PodEvidence};
+/// fn bypass(obs: &Observation) -> PodEvidence {
+///     PodEvidence::from_live_observation(obs)
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PodEvidence {
+    /// Unowned Pod sharing the Sandbox's name.
+    Foreign(ForeignPodEvidence),
+    /// Bound Sandbox observed a Pod object without a UID (stale/partial watch).
+    StaleWatch(StaleWatchEvidence),
+    /// Owned Pod already carries a deletion timestamp.
+    Draining(DrainingPodEvidence),
+    /// Unbound Sandbox within [`BIND_TIMEOUT_SECS`] (or undated).
+    UnboundPending(UnboundPendingEvidence),
+    /// Unbound Sandbox at or past [`BIND_TIMEOUT_SECS`].
+    BindingAbandoned(BindingAbandonedEvidence),
+    /// Bound Pod missing inside [`LOST_GRACE_SECS`].
+    MissingWithinGrace(MissingWithinGraceEvidence),
+    /// Bound Pod missing for at least [`LOST_GRACE_SECS`].
+    LostConfirmed(LostConfirmedEvidence),
+    /// Owned Pod carries a distinct non-empty UID from `initial-pod-uid`.
+    Replaced(ReplacedPodEvidence),
+    /// Bound Pod starting within [`BIND_TIMEOUT_SECS`] / [`FATAL_START_GRACE_SECS`].
+    BoundStarting(BoundStartingEvidence),
+    /// Bound Pod never started before [`BIND_TIMEOUT_SECS`].
+    StartExpired(StartExpiredEvidence),
+    /// Bound Pod is actively running.
+    BoundRunning(BoundRunningEvidence),
+    /// Bound Pod exited cleanly.
+    Completed(CompletedPodEvidence),
+    /// Bound Pod failed to start past grace or exited non-zero.
+    Failed(FailedPodEvidence),
+}
+
+/// Explicit runtime evidence authorizing a destructive tombstone transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestructiveEvidence {
+    /// Unbound Sandbox exceeded [`BIND_TIMEOUT_SECS`].
+    BindingAbandoned(BindingAbandonedEvidence),
+    /// Bound Pod never started before [`BIND_TIMEOUT_SECS`].
+    StartExpired(StartExpiredEvidence),
+    /// Bound Pod remained absent for at least [`LOST_GRACE_SECS`].
+    LostConfirmed(LostConfirmedEvidence),
+    /// Controller replaced the bound Pod with a different UID.
+    Replaced(ReplacedPodEvidence),
+    /// Bound Pod exited cleanly.
+    Completed(CompletedPodEvidence),
+    /// Bound Pod failed to start past grace or exited non-zero.
+    Failed(FailedPodEvidence),
+}
+
+/// Authorized destructive tombstone action backed by concrete
+/// [`DestructiveEvidence`].
+///
+/// Fields are private so callers cannot fabricate a destructive action without
+/// proving binding expiry, confirmed loss, Pod replacement, or container
+/// termination via [`PodEvidence::disposition`].
+///
+/// ```compile_fail
+/// use buzz_backend_kubernetes::lifecycle::{DestructiveAction, EndedReason};
+/// fn forge(reason: EndedReason) -> DestructiveAction {
+///     DestructiveAction { reason, evidence: todo!() }
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestructiveAction {
+    reason: EndedReason,
+    evidence: DestructiveEvidence,
+}
+
+impl DestructiveAction {
+    /// The [`EndedReason`] justified by this evidence.
+    pub fn reason(&self) -> EndedReason {
+        self.reason
+    }
+
+    /// Concrete evidence backing this destructive transition.
+    pub fn evidence(&self) -> &DestructiveEvidence {
+        &self.evidence
+    }
+
+    /// Convert into the corresponding [`State`].
+    pub fn into_state(self) -> State {
+        match self.evidence {
+            DestructiveEvidence::BindingAbandoned(_) => State::Binding { abandoned: true },
+            DestructiveEvidence::StartExpired(_) => State::BindingIncomplete { expired: true },
+            DestructiveEvidence::LostConfirmed(_) => State::Lost { confirmed: true },
+            DestructiveEvidence::Replaced(_) => State::Replaced,
+            DestructiveEvidence::Completed(ev) => State::Completed {
+                finished_at: ev.finished_at,
+                message: ev.message,
+            },
+            DestructiveEvidence::Failed(ev) => State::Failed {
+                exit_code: ev.exit_code,
+                finished_at: ev.finished_at,
+                reason: ev.reason,
+            },
+        }
+    }
+}
+
+/// Non-destructive outcome for an observed live Sandbox Pod.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NonDestructiveDisposition {
+    /// Leave the object untouched (foreign Pod or stale watch with missing UID).
+    Ignore(Ignored),
+    /// Keep the session alive without tombstoning (binding, running, draining,
+    /// or missing within grace).
+    KeepAlive(State),
+}
+
+impl NonDestructiveDisposition {
+    /// Convert into the corresponding [`State`].
+    pub fn into_state(self) -> State {
+        match self {
+            Self::Ignore(reason) => State::Ignored(reason),
+            Self::KeepAlive(state) => state,
+        }
+    }
+}
+
+/// Exhaustive action disposition derived from [`PodEvidence`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PodDisposition {
+    /// No destructive action is permitted for this observation.
+    Preserve(NonDestructiveDisposition),
+    /// Destructive finalization (tombstoning) is authorized by concrete evidence.
+    EndSession(DestructiveAction),
+}
+
+impl PodDisposition {
+    /// Whether this disposition authorizes ending/tombstoning the session.
+    pub fn is_destructive(&self) -> bool {
+        matches!(self, Self::EndSession(_))
+    }
+
+    /// Convert into the corresponding [`State`].
+    pub fn into_state(self) -> State {
+        match self {
+            Self::Preserve(preserve) => preserve.into_state(),
+            Self::EndSession(action) => action.into_state(),
+        }
+    }
+}
+
+impl PodEvidence {
+    /// Private constructor: callers must go through [`classify_live_pod`] or
+    /// [`classify_disposition`], which verify management, binding version,
+    /// owner, deletion, lifecycle, and operating mode first.
+    fn from_live_observation(o: &Observation) -> Self {
+        if let Some(pod) = &o.pod {
+            if !pod.owned {
+                return Self::Foreign(ForeignPodEvidence {
+                    uid: pod.uid.clone(),
+                });
+            }
+            if pod.deleting {
+                return Self::Draining(DrainingPodEvidence {
+                    uid: pod.uid.clone(),
+                });
+            }
+        }
+        let Some(initial) = o.initial_pod.as_deref() else {
+            return match o.created {
+                Some(created) if at_least(o.now, Some(created), BIND_TIMEOUT_SECS) => {
+                    Self::BindingAbandoned(BindingAbandonedEvidence {
+                        created,
+                        observed_at: o.now,
+                    })
+                }
+                created => Self::UnboundPending(UnboundPendingEvidence {
+                    created,
+                    observed_at: o.now,
+                }),
+            };
+        };
+        let Some(pod) = &o.pod else {
+            return match o.pod_missing_since {
+                Some(missing_since) if at_least(o.now, Some(missing_since), LOST_GRACE_SECS) => {
+                    Self::LostConfirmed(LostConfirmedEvidence {
+                        expected_uid: initial.to_owned(),
+                        missing_since,
+                        observed_at: o.now,
+                    })
+                }
+                missing_since => Self::MissingWithinGrace(MissingWithinGraceEvidence {
+                    expected_uid: initial.to_owned(),
+                    missing_since,
+                    observed_at: o.now,
+                }),
+            };
+        };
+        // Every apiserver Pod has a UID. Without one, the binding cannot be
+        // compared, and a guessed `Replaced` would tombstone a live session.
+        if pod.uid.is_empty() {
+            return Self::StaleWatch(StaleWatchEvidence {
+                expected_uid: initial.to_owned(),
+            });
+        }
+        if pod.uid != initial {
+            return Self::Replaced(ReplacedPodEvidence {
+                expected_uid: initial.to_owned(),
+                observed_uid: pod.uid.clone(),
+            });
+        }
+        match &pod.container {
+            Container::NeverStarted => match pod.created {
+                Some(created) if at_least(o.now, Some(created), BIND_TIMEOUT_SECS) => {
+                    Self::StartExpired(StartExpiredEvidence {
+                        uid: pod.uid.clone(),
+                        created,
+                        observed_at: o.now,
+                    })
+                }
+                created => Self::BoundStarting(BoundStartingEvidence {
+                    uid: pod.uid.clone(),
+                    created,
+                    waiting_reason: None,
+                }),
+            },
+            Container::WaitingFatal { reason } => {
+                if at_least(o.now, pod.created, FATAL_START_GRACE_SECS) {
+                    Self::Failed(FailedPodEvidence {
+                        uid: pod.uid.clone(),
+                        exit_code: None,
+                        finished_at: None,
+                        reason: Some(reason.clone()),
+                    })
+                } else {
+                    Self::BoundStarting(BoundStartingEvidence {
+                        uid: pod.uid.clone(),
+                        created: pod.created,
+                        waiting_reason: Some(reason.clone()),
+                    })
+                }
+            }
+            Container::Running => Self::BoundRunning(BoundRunningEvidence {
+                uid: pod.uid.clone(),
+            }),
+            Container::Terminated {
+                exit_code: Some(code),
+                finished_at,
+                reason,
+                ..
+            } if *code != 0 => Self::Failed(FailedPodEvidence {
+                uid: pod.uid.clone(),
+                exit_code: Some(*code),
+                finished_at: *finished_at,
+                reason: reason.clone(),
+            }),
+            Container::Terminated {
+                finished_at,
+                message,
+                ..
+            } => Self::Completed(CompletedPodEvidence {
+                uid: pod.uid.clone(),
+                finished_at: *finished_at,
+                message: message.clone(),
+            }),
+        }
+    }
+
+    /// Derive whether this Pod evidence authorizes a destructive tombstone or
+    /// requires preserving the session.
+    pub fn disposition(self) -> PodDisposition {
+        match self {
+            Self::Foreign(_) => {
+                PodDisposition::Preserve(NonDestructiveDisposition::Ignore(Ignored::ForeignPod))
+            }
+            Self::StaleWatch(_) => {
+                PodDisposition::Preserve(NonDestructiveDisposition::Ignore(Ignored::Inconsistent))
+            }
+            Self::Draining(_) => {
+                PodDisposition::Preserve(NonDestructiveDisposition::KeepAlive(State::Draining))
+            }
+            Self::UnboundPending(_) => {
+                PodDisposition::Preserve(NonDestructiveDisposition::KeepAlive(State::Binding {
+                    abandoned: false,
+                }))
+            }
+            Self::MissingWithinGrace(_) => {
+                PodDisposition::Preserve(NonDestructiveDisposition::KeepAlive(State::Lost {
+                    confirmed: false,
+                }))
+            }
+            Self::BoundStarting(_) => PodDisposition::Preserve(
+                NonDestructiveDisposition::KeepAlive(State::BindingIncomplete { expired: false }),
+            ),
+            Self::BoundRunning(_) => {
+                PodDisposition::Preserve(NonDestructiveDisposition::KeepAlive(State::Active))
+            }
+            Self::BindingAbandoned(ev) => PodDisposition::EndSession(DestructiveAction {
+                reason: EndedReason::BindAbandoned,
+                evidence: DestructiveEvidence::BindingAbandoned(ev),
+            }),
+            Self::StartExpired(ev) => PodDisposition::EndSession(DestructiveAction {
+                reason: EndedReason::BindingFailed,
+                evidence: DestructiveEvidence::StartExpired(ev),
+            }),
+            Self::LostConfirmed(ev) => PodDisposition::EndSession(DestructiveAction {
+                reason: EndedReason::Lost,
+                evidence: DestructiveEvidence::LostConfirmed(ev),
+            }),
+            Self::Replaced(ev) => PodDisposition::EndSession(DestructiveAction {
+                reason: EndedReason::Replaced,
+                evidence: DestructiveEvidence::Replaced(ev),
+            }),
+            Self::Completed(ev) => PodDisposition::EndSession(DestructiveAction {
+                reason: EndedReason::Completed,
+                evidence: DestructiveEvidence::Completed(ev),
+            }),
+            Self::Failed(ev) => PodDisposition::EndSession(DestructiveAction {
+                reason: EndedReason::Failed,
+                evidence: DestructiveEvidence::Failed(ev),
+            }),
+        }
+    }
+
+    /// Convert directly into the session lifecycle [`State`].
+    pub fn into_state(self) -> State {
+        self.disposition().into_state()
+    }
+}
+
+/// Guarded Pod classification for a live, running, managed, owner-matched
+/// Sandbox. Returns `None` if ownership, management markers, binding version,
+/// deletion, lifecycle, or operating mode forbid inspecting or acting on its
+/// live Pod.
+pub fn classify_live_pod(observation: &Observation, expected_owner: &str) -> Option<PodEvidence> {
+    let o = observation;
+    if !o.managed
+        || o.binding_version.as_deref() != Some(SANDBOX_BINDING_VERSION)
+        || o.owner.as_deref() != Some(expected_owner)
+        || o.deleting
+        || o.lifecycle != Lifecycle::Live
+        || o.operating_mode != OperatingMode::Running
+    {
+        return None;
+    }
+    Some(PodEvidence::from_live_observation(o))
+}
+
+/// Guarded classification of one observed session into either a non-destructive
+/// preservation outcome or a destructive action backed by explicit runtime
+/// evidence.
+///
+/// Enforces every ownership, management-marker, binding-version, deletion,
+/// lifecycle, and operating-mode guard before evaluating Pod evidence. A
+/// foreign-owner, unmarked, non-running, or deleting Sandbox can never yield
+/// [`PodDisposition::EndSession`].
+pub fn classify_disposition(observation: &Observation, expected_owner: &str) -> PodDisposition {
     let o = observation;
     if !o.managed || o.binding_version.as_deref() != Some(SANDBOX_BINDING_VERSION) {
-        return State::Ignored(Ignored::Unmarked);
+        return PodDisposition::Preserve(NonDestructiveDisposition::Ignore(Ignored::Unmarked));
     }
     if o.owner.as_deref() != Some(expected_owner) {
-        return State::Ignored(Ignored::ForeignOwner);
+        return PodDisposition::Preserve(NonDestructiveDisposition::Ignore(Ignored::ForeignOwner));
     }
     if o.deleting {
-        return State::Draining;
+        return PodDisposition::Preserve(NonDestructiveDisposition::KeepAlive(State::Draining));
     }
     match o.lifecycle {
         Lifecycle::Ended if o.operating_mode == OperatingMode::Suspended => {
             // Without a parseable timestamp the tombstone is kept forever:
             // a deferred deletion is free, a wrong one loses the record.
-            return State::Ended {
+            return PodDisposition::Preserve(NonDestructiveDisposition::KeepAlive(State::Ended {
                 expired: at_least(o.now, o.ended_at, ENDED_RETENTION_SECS),
-            };
+            }));
         }
         Lifecycle::Ending => {
             return match &o.pod {
-                Some(pod) if pod.owned => State::Draining,
-                Some(_) => State::Ignored(Ignored::ForeignPod),
-                None => State::Ending {
-                    reason: o.ended_reason.unwrap_or(EndedReason::Stopped),
-                },
+                Some(pod) if pod.owned => {
+                    PodDisposition::Preserve(NonDestructiveDisposition::KeepAlive(State::Draining))
+                }
+                Some(_) => {
+                    PodDisposition::Preserve(NonDestructiveDisposition::Ignore(Ignored::ForeignPod))
+                }
+                None => {
+                    PodDisposition::Preserve(NonDestructiveDisposition::KeepAlive(State::Ending {
+                        reason: o.ended_reason.unwrap_or(EndedReason::Stopped),
+                    }))
+                }
             };
         }
-        Lifecycle::Ended | Lifecycle::Unrecognized => return State::Ignored(Ignored::Inconsistent),
+        Lifecycle::Ended | Lifecycle::Unrecognized => {
+            return PodDisposition::Preserve(NonDestructiveDisposition::Ignore(
+                Ignored::Inconsistent,
+            ));
+        }
         Lifecycle::Live => {}
     }
     if o.operating_mode != OperatingMode::Running {
-        return State::Ignored(Ignored::NotRunning);
+        return PodDisposition::Preserve(NonDestructiveDisposition::Ignore(Ignored::NotRunning));
     }
-    if let Some(pod) = &o.pod {
-        if !pod.owned {
-            return State::Ignored(Ignored::ForeignPod);
-        }
-        if pod.deleting {
-            return State::Draining;
-        }
-    }
-    let Some(initial) = o.initial_pod.as_deref() else {
-        return State::Binding {
-            abandoned: at_least(o.now, o.created, BIND_TIMEOUT_SECS),
-        };
-    };
-    let Some(pod) = &o.pod else {
-        return State::Lost {
-            confirmed: at_least(o.now, o.pod_missing_since, LOST_GRACE_SECS),
-        };
-    };
-    // Every apiserver Pod has a UID. Without one, the binding cannot be
-    // compared, and a guessed `Replaced` would tombstone a live session.
-    if pod.uid.is_empty() {
-        return State::Ignored(Ignored::Inconsistent);
-    }
-    if pod.uid != initial {
-        return State::Replaced;
-    }
-    match &pod.container {
-        Container::NeverStarted => State::BindingIncomplete {
-            expired: at_least(o.now, pod.created, BIND_TIMEOUT_SECS),
-        },
-        Container::WaitingFatal { reason } => {
-            if at_least(o.now, pod.created, FATAL_START_GRACE_SECS) {
-                State::Failed {
-                    exit_code: None,
-                    finished_at: None,
-                    reason: Some(reason.clone()),
-                }
-            } else {
-                State::BindingIncomplete { expired: false }
-            }
-        }
-        Container::Running => State::Active,
-        Container::Terminated {
-            exit_code: Some(code),
-            finished_at,
-            reason,
-            ..
-        } if *code != 0 => State::Failed {
-            exit_code: Some(*code),
-            finished_at: *finished_at,
-            reason: reason.clone(),
-        },
-        Container::Terminated {
-            finished_at,
-            message,
-            ..
-        } => State::Completed {
-            finished_at: *finished_at,
-            message: message.clone(),
-        },
-    }
+    PodEvidence::from_live_observation(o).disposition()
+}
+
+/// Classify one observed session. `expected_owner` is the namespace's
+/// configured owner (hex); a mismatching Sandbox is never touched.
+pub fn classify(observation: &Observation, expected_owner: &str) -> State {
+    classify_disposition(observation, expected_owner).into_state()
 }
 
 /// The checkpoint receipt the harness writes to its termination message.

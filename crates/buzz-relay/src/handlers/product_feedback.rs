@@ -3,12 +3,11 @@
 use std::sync::Arc;
 
 use buzz_core::tenant::TenantContext;
-use buzz_db::product_feedback::NewProductFeedback;
+use buzz_db::product_feedback::{FeedbackCategory, NewProductFeedback};
 use nostr::Event;
 
 use crate::state::AppState;
 
-const CATEGORIES: &[&str] = &["bug", "praise", "needs-work"];
 const MAX_BODY_BYTES: usize = 32 * 1024;
 const MAX_TAGS_BYTES: usize = 64 * 1024;
 
@@ -69,7 +68,7 @@ fn serialize_tags(event: &Event) -> Result<serde_json::Value, String> {
         .map_err(|e| format!("error: failed to deserialize feedback tags: {e}"))
 }
 
-fn parse_category(event: &Event) -> Result<Option<&str>, String> {
+fn parse_category(event: &Event) -> Result<Option<FeedbackCategory>, String> {
     let values: Vec<&str> = event
         .tags
         .iter()
@@ -78,8 +77,10 @@ fn parse_category(event: &Event) -> Result<Option<&str>, String> {
         .collect();
     match values.as_slice() {
         [] => Ok(None),
-        [category] if CATEGORIES.contains(category) => Ok(Some(category)),
-        [_] => Err("invalid: unsupported feedback category".to_string()),
+        [category] => category
+            .parse::<FeedbackCategory>()
+            .map(Some)
+            .map_err(|_| "invalid: unsupported feedback category".to_string()),
         _ => Err("invalid: feedback must include at most one category tag".to_string()),
     }
 }
@@ -116,8 +117,20 @@ mod tests {
     #[test]
     fn accepts_supported_or_absent_category() {
         assert_eq!(parse_category(&feedback(vec![])).unwrap(), None);
-        let event = feedback(vec![Tag::parse(["category", "bug"]).unwrap()]);
-        assert_eq!(parse_category(&event).unwrap(), Some("bug"));
+        for (raw, expected) in [
+            ("bug", buzz_db::product_feedback::FeedbackCategory::Bug),
+            (
+                "praise",
+                buzz_db::product_feedback::FeedbackCategory::Praise,
+            ),
+            (
+                "needs-work",
+                buzz_db::product_feedback::FeedbackCategory::NeedsWork,
+            ),
+        ] {
+            let event = feedback(vec![Tag::parse(["category", raw]).unwrap()]);
+            assert_eq!(parse_category(&event).unwrap(), Some(expected));
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Delegated create and membership changes against a real Postgres.
 
+use buzz_core::dispatch::DispatchResult;
 use buzz_core::kind::{KIND_PASEO_DELEGATED_CHANNEL_ACTION, KIND_PROJECT};
 use buzz_sdk::gateway::{Delegation, Permission, Permissions};
 use nostr::{EventBuilder, Keys, Kind, Tag};
@@ -248,7 +249,7 @@ impl Fixture {
             .unwrap()
             .into_iter()
             .find(|member| member.pubkey == key.to_bytes())
-            .map(|member| member.role)
+            .map(|member| member.role.as_str().to_owned())
     }
 
     async fn set_role(&self, channel: Uuid, key: PublicKey, role: &str) {
@@ -322,7 +323,7 @@ async fn gateway_creates_a_private_channel_and_workspace_only_with_the_grant() {
         "the stored create records the gateway as signer"
     );
     let stored = f.db.get_channel(f.community, channel).await.unwrap();
-    assert_eq!(stored.visibility, "private");
+    assert_eq!(stored.visibility, ChannelVisibility::Private);
     assert_eq!(stored.created_by, f.owner.public_key().to_bytes());
     assert_eq!(
         f.role(channel, f.owner.public_key()).await.as_deref(),
@@ -959,7 +960,13 @@ async fn dispatch_take_survives_reply_loss_and_grant_turnover() {
         f.db.dispatch_control(f.community, &signed(&pending, &f.gateway), &pending)
             .await
             .unwrap();
-    assert_eq!(pointer, json!({"root":root,"handoff_id":intent.id}));
+    assert_eq!(
+        pointer,
+        DispatchResult::Pending {
+            root,
+            handoff_id: intent.id
+        }
+    );
     request.action = Take;
     request.nonce = Uuid::new_v4();
     let claim = signed(&request, &f.gateway);
@@ -981,7 +988,10 @@ async fn dispatch_take_survives_reply_loss_and_grant_turnover() {
         f.db.dispatch_control(f.community, &signed(&request, &f.gateway), &request)
             .await
             .unwrap();
-    request.delivery_id = Some(serde_json::from_value(original["delivery_id"].clone()).unwrap());
+    let DispatchResult::Receipt { delivery_id, .. } = original else {
+        panic!("expected original receipt")
+    };
+    request.delivery_id = Some(delivery_id);
     request.action = Lookup;
     assert!(f
         .db
@@ -1017,18 +1027,24 @@ async fn dispatch_take_survives_reply_loss_and_grant_turnover() {
         f.db.dispatch_control(f.community, &signed(&pending, &f.gateway), &pending)
             .await
             .unwrap();
-    assert_eq!(pointer, json!({"root":root,"handoff_id":second.id}));
+    assert_eq!(
+        pointer,
+        DispatchResult::Pending {
+            root,
+            handoff_id: second.id
+        }
+    );
     reserved.action = RevokeDispatch;
     reserved.nonce = Uuid::new_v4();
     f.db.dispatch_control(f.community, &signed(&reserved, &f.owner), &reserved)
         .await
         .unwrap();
-    assert!(f
-        .db
-        .dispatch_control(f.community, &signed(&pending, &f.gateway), &pending)
-        .await
-        .unwrap()
-        .is_null());
+    assert_eq!(
+        f.db.dispatch_control(f.community, &signed(&pending, &f.gateway), &pending)
+            .await
+            .unwrap(),
+        DispatchResult::Empty
+    );
     reserved.action = Take;
     assert!(f
         .db
@@ -1167,21 +1183,23 @@ async fn lific_competition(hosted: bool) {
     waiting.action = Pending;
     waiting.root = nostr::EventId::from_byte_array([0; 32]);
     waiting.handoff_id = waiting.root;
-    assert!(!call(waiting.clone()).await.unwrap().is_null());
+    assert!(matches!(
+        call(waiting.clone()).await.unwrap(),
+        DispatchResult::Pending { .. }
+    ));
     let signed = waiting
         .builder()
         .unwrap()
         .sign_with_keys(&f.gateway)
         .unwrap();
-    assert!(f
-        .db
-        .dispatch_scoped(f.community, &signed, &waiting, false, None)
-        .await
-        .unwrap()
-        .is_null());
-    assert!(f
-        .db
-        .dispatch_scoped(
+    assert_eq!(
+        f.db.dispatch_scoped(f.community, &signed, &waiting, false, None)
+            .await
+            .unwrap(),
+        DispatchResult::Empty
+    );
+    assert_eq!(
+        f.db.dispatch_scoped(
             f.community,
             &signed,
             &waiting,
@@ -1189,8 +1207,9 @@ async fn lific_competition(hosted: bool) {
             Some(&pin(&waiting, 8))
         )
         .await
-        .unwrap()
-        .is_null());
+        .unwrap(),
+        DispatchResult::Empty
+    );
     if hosted {
         use super::super::dispatch::pending_page;
         let mut tx =
@@ -1217,7 +1236,7 @@ async fn lific_competition(hosted: bool) {
     }
     let (left, right) = tokio::join!(call(requests[0].clone()), call(requests[1].clone()));
     assert_ne!(left.is_ok(), right.is_ok());
-    assert!(call(waiting).await.unwrap().is_null());
+    assert_eq!(call(waiting).await.unwrap(), DispatchResult::Empty);
     let index = usize::from(right.is_ok());
     let mut winner = requests[index].clone();
     let mut loser = requests[1 - index].clone();
@@ -1230,7 +1249,10 @@ async fn lific_competition(hosted: bool) {
     winner.action = Original;
     let receipt = call(winner.clone()).await.unwrap();
     winner.action = Dispatch;
-    winner.delivery_id = Some(serde_json::from_value(receipt["delivery_id"].clone()).unwrap());
+    let DispatchResult::Receipt { delivery_id, .. } = receipt else {
+        panic!("expected original receipt")
+    };
+    winner.delivery_id = Some(delivery_id);
     assert!(call(winner.clone()).await.is_ok());
     let mut other = winner.clone();
     other.scope.destination = Uuid::new_v4();

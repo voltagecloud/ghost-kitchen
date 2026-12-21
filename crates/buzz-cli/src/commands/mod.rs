@@ -106,20 +106,15 @@ pub(crate) fn unique_write(builder: EventBuilder) -> Result<EventBuilder, CliErr
 /// Used by every command that publishes an NIP-33 addressable event and
 /// needs to tell accepted from duplicate/dominated.
 pub fn parse_write_response(raw: &str, conflict_msg: &str) -> Result<String, CliError> {
-    let response: serde_json::Value = serde_json::from_str(raw)
+    let ack = buzz_core::RelayWriteAck::parse(raw)
         .map_err(|e| CliError::Other(format!("relay response is not JSON: {e} ({raw})")))?;
-    let accepted = response
-        .get("accepted")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let message = response
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    if !accepted {
-        return Err(CliError::Other(format!("relay rejected event: {message}")));
+    if !ack.accepted {
+        return Err(CliError::Other(format!(
+            "relay rejected event: {}",
+            ack.message
+        )));
     }
-    if message == "duplicate" || message.starts_with("duplicate:") {
+    if ack.is_duplicate() {
         return Err(CliError::Conflict(conflict_msg.to_string()));
     }
     Ok(normalize_write_response(raw))

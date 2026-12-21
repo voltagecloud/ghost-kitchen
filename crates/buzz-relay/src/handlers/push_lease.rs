@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use buzz_db::push::WakeClass;
 use nostr::Event;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -45,7 +46,7 @@ pub struct LeasePlaintext {
 #[serde(deny_unknown_fields)]
 pub struct Subscription {
     pub filter: Map<String, Value>,
-    pub class: String,
+    pub class: WakeClass,
     #[serde(default)]
     pub ignore: Vec<Map<String, Value>>,
     pub suppress: Option<Suppress>,
@@ -61,7 +62,7 @@ pub struct LeaseLimits<'a> {
     pub expected_origin: &'a str,
     pub author_hex: &'a str,
     pub transport: &'a str,
-    pub supported_classes: &'a [&'a str],
+    pub supported_classes: &'a [WakeClass],
     pub push_kinds: &'a [u64],
     pub max_subscriptions: usize,
     pub max_kinds: usize,
@@ -224,7 +225,7 @@ pub fn validate_plaintext(body: &LeasePlaintext, limits: &LeaseLimits<'_>) -> Re
 }
 
 fn validate_subscription(sub: &Subscription, limits: &LeaseLimits<'_>) -> Result<(), String> {
-    if !limits.supported_classes.contains(&sub.class.as_str()) {
+    if !limits.supported_classes.contains(&sub.class) {
         return Err("class not supported".into());
     }
     validate_filter(&sub.filter, limits, true)?;
@@ -473,7 +474,7 @@ pub async fn accept(
         expected_origin: &origin,
         author_hex: &author_hex,
         transport: "apns",
-        supported_classes: &["default"],
+        supported_classes: &[WakeClass::Default],
         push_kinds: PUSH_KINDS,
         max_subscriptions: 16,
         max_kinds: 16,
@@ -508,8 +509,8 @@ pub async fn accept(
         endpoint_hash = sha2::Sha256::digest(endpoint.as_bytes()).to_vec();
         let max_class = body_subscriptions
             .iter()
-            .map(|sub| sub.class.as_str())
-            .max_by_key(|class| class_rank(class))
+            .map(|sub| sub.class)
+            .max()
             .ok_or_else(|| "active lease has no subscriptions".to_string())?;
         capability = endpoint.to_owned();
         subscriptions = serde_json::to_value(body_subscriptions)
@@ -535,10 +536,6 @@ pub async fn accept(
         )
         .await
         .map_err(|_| AcceptError::Internal("lease persistence failed".to_string()))
-}
-
-fn class_rank(_: &str) -> u8 {
-    1
 }
 
 fn canonical_origin(relay_url: &str, host: &str) -> Result<String, String> {
@@ -645,7 +642,7 @@ mod tests {
             expected_origin: "o",
             author_hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             transport: "apns",
-            supported_classes: &["default"],
+            supported_classes: &[WakeClass::Default],
             push_kinds: &[9],
             max_subscriptions: 4,
             max_kinds: 4,
@@ -722,5 +719,37 @@ mod tests {
         );
         assert!(canonical_origin("https://relay.example", "tenant.example").is_err());
         assert!(canonical_origin("wss://relay.example", "").is_err());
+    }
+
+    #[test]
+    fn subscription_class_validates_against_supported_wake_classes() {
+        let supported = parse_plaintext(r##"{"v":1,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[{"filter":{"kinds":[9],"#p":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},"class":"default"}]}"##, 4096).unwrap();
+        assert_eq!(
+            supported.subscriptions.as_ref().unwrap()[0].class,
+            WakeClass::Default
+        );
+        assert!(validate_plaintext(&supported, &limits()).is_ok());
+
+        let disallowed = parse_plaintext(r##"{"v":1,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[{"filter":{"kinds":[9],"#p":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},"class":"urgent"}]}"##, 4096).unwrap();
+        assert_eq!(
+            disallowed.subscriptions.as_ref().unwrap()[0].class,
+            WakeClass::Urgent
+        );
+        assert_eq!(
+            validate_plaintext(&disallowed, &limits()).unwrap_err(),
+            "class not supported"
+        );
+
+        let unknown = parse_plaintext(
+            r##"{"v":1,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[{"filter":{"kinds":[9],"#p":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},"class":"loud"}]}"##,
+            4096,
+        );
+        assert!(unknown.is_err());
+
+        let object_tagged = parse_plaintext(
+            r##"{"v":1,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[{"filter":{"kinds":[9],"#p":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},"class":{"default":null}}]}"##,
+            4096,
+        );
+        assert!(object_tagged.is_err());
     }
 }
