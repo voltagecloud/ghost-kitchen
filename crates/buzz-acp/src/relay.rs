@@ -520,9 +520,11 @@ impl RestClient {
         let body_bytes = serde_json::to_vec(filters)
             .map_err(|e| RelayError::Http(format!("filter serialize error: {e}")))?;
         let resp = self.bridge_post("/query", &body_bytes).await?;
-        resp.json()
+        let bytes = resp
+            .bytes()
             .await
-            .map_err(|e| RelayError::Http(e.to_string()))
+            .map_err(|e| RelayError::Http(e.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(RelayError::Json)
     }
 
     /// Query every historical event matching one raw filter across bounded pages.

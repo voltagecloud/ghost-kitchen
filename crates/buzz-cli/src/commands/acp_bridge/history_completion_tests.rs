@@ -293,11 +293,10 @@ async fn cancellation_flushes_peer_text_before_the_final_response() {
     let session = response["result"]["sessionId"].as_str().unwrap().to_owned();
     let state = bridge.sessions.get_mut(&session).unwrap();
     state.root = Some("root".into());
-    state.pending = Some(PendingPrompt::new(
+    state.pending = Some(PendingPrompt::submitted_for_test(
         json!(3),
         0,
-        Prompt::default(),
-        Phase::Posted,
+        "prompt-event",
     ));
     let event = peer_message(&Keys::generate(), "before cancellation");
     bridge.queue_peer_message(&session, &event).await.unwrap();

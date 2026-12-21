@@ -11,7 +11,7 @@
 //! `notifyOnFinish`, `delegated-watch`, and Order Up within seconds instead of
 //! waiting on long session deadlines.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +42,44 @@ pub const SANDBOX_FAILED_TAG: &str = "buzz-sandbox-failed";
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_NOTIFIED_ENTRIES: usize = 2048;
+
+/// Bounded FIFO deduplication ring for `(sandbox_name, generation)` failure
+/// notices. Evicts only the oldest entry once at capacity instead of clearing
+/// the entire set at a cliff.
+#[derive(Debug)]
+struct RecentNotifications {
+    cap: usize,
+    order: VecDeque<(String, String)>,
+    seen: HashSet<(String, String)>,
+}
+
+impl RecentNotifications {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            order: VecDeque::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    fn contains(&self, key: &(String, String)) -> bool {
+        self.seen.contains(key)
+    }
+
+    fn insert(&mut self, key: (String, String)) -> bool {
+        if !self.seen.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                self.seen.remove(&evicted);
+            }
+        }
+        true
+    }
+}
 
 fn sandbox_selector() -> String {
     format!("{LABEL_MANAGED_BY}={MANAGED_BY},{LABEL_BINDING_VERSION}={SANDBOX_BINDING_VERSION}")
@@ -143,7 +181,7 @@ async fn scan_developer(
     owner: PublicKey,
     developer: &Developer,
     relay: &str,
-    notified: &mut HashSet<(String, String)>,
+    notified: &mut RecentNotifications,
 ) {
     let Ok(relay_ep) = relay_endpoint(relay) else {
         return;
@@ -282,7 +320,7 @@ async fn scan_developer(
 }
 
 pub(crate) async fn run(manager: Arc<Manager>, relay: String, stop: CancellationToken) {
-    let mut notified: HashSet<(String, String)> = HashSet::new();
+    let mut notified = RecentNotifications::new(MAX_NOTIFIED_ENTRIES);
     let mut tick = tokio::time::interval(SCAN_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -295,9 +333,6 @@ pub(crate) async fn run(manager: Arc<Manager>, relay: String, stop: Cancellation
                         break;
                     }
                     scan_developer(&manager, owner, developer, &relay, &mut notified).await;
-                }
-                if notified.len() > 2048 {
-                    notified.clear();
                 }
             }
         }
@@ -410,5 +445,29 @@ mod tests {
             failure_detail(&tombstoned_failed, None, &owner, now).as_deref(),
             Some("failed")
         );
+    }
+
+    #[test]
+    fn recent_notifications_evicts_oldest_fifo_without_cliff_clear() {
+        let mut recent = RecentNotifications::new(3);
+        let k1 = ("sb-1".to_owned(), "1".to_owned());
+        let k2 = ("sb-2".to_owned(), "1".to_owned());
+        let k3 = ("sb-3".to_owned(), "1".to_owned());
+        let k4 = ("sb-4".to_owned(), "1".to_owned());
+
+        assert!(recent.insert(k1.clone()));
+        assert!(!recent.insert(k1.clone()));
+        assert!(recent.insert(k2.clone()));
+        assert!(recent.insert(k3.clone()));
+        assert!(recent.contains(&k1));
+        assert!(recent.contains(&k2));
+        assert!(recent.contains(&k3));
+
+        // Exceeding capacity evicts only the oldest entry (k1) while preserving k2 and k3.
+        assert!(recent.insert(k4.clone()));
+        assert!(!recent.contains(&k1));
+        assert!(recent.contains(&k2));
+        assert!(recent.contains(&k3));
+        assert!(recent.contains(&k4));
     }
 }
