@@ -1,0 +1,77 @@
+# Ask a named agent for Ghost Kitchen staging
+
+This is an **offline controller integration** for LDEV-160. Enable only after
+the external Order Up service implements the bindings below and the gates in
+[PR 140](https://github.com/voltagecloud/ghost-kitchen/pull/140) are available.
+Contract checked at 66370705ee67af157ab1b01c9b4033beeb587ea6. Main lacks the
+release route. No process subscribes to messages or deploys from this checkout.
+
+## Simulated conversation
+
+In an owner-only Buzz channel, mention your eligible agent by selecting its
+key. Use its exact name in the text. Reply **directly to the first message**
+with the same mention each time. Example with a fictional SHA and run:
+
+- Owner — Brokkr, deploy Ghost Kitchen to staging.
+- Brokkr — Specify the full lowercase commit and images for voltagecloud/ghost-kitchen.
+- Owner — Brokkr, deploy Ghost Kitchen to staging aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa buzz-agent buzz-sandbox-reaper
+- Brokkr — voltagecloud/ghost-kitchen aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa buzz-agent buzz-sandbox-reaper staging.
+  Approve run 17621cb4-6808-4df2-a174-32ab4c0f33bb in authenticated Order Up
+  before Unix time 1800000000, then repeat the exact request here.
+- Owner approves that exact run in the authenticated approval service and
+  sends a fresh direct reply repeating the full command. An existing matching
+  active approval skips this step. Omit an image to request only the other one.
+- Brokkr — workflow running | publication pending | deployment pending |
+  verification pending | Wait for completion and refresh digests |
+  https://github.com/voltagecloud/ghost-kitchen/actions/runs/42
+- Owner — Brokkr, staging status
+- Brokkr — complete | publication verified | deployment healthy | verification verified
+
+Status excerpts omit the repeated scope and UUID. Progress can also arrive
+from controller callbacks, including PR links and recovery guidance. On
+uncertain submission check status before retrying. Never substitute a new
+commit. Use a new thread for a different scope.
+
+## Required trusted bindings
+
+Host buzz_staging.py inside Order Up behind its authenticated service boundary.
+Install requirements-buzz.txt in that service only. Never expose the bridge,
+approval records, relay signer or release principal to a model, job or tool.
+The external server must supply these synchronous methods, raising on any
+failure. There is no HTTP listener or identity override in this module.
+
+* Route accepted direct mentions to handle(bridge, event_id) before normal
+  agent processing. accepted(id) retrieves the original unmodified Nostr
+  event from the trusted relay. Only direct human kind 9 signatures with one
+  h, one p and optionally one direct e reply are supported. Gateway, copied
+  authority, nested replies, quotes and extra tags are unsupported.
+* access(origin) returns Access from current human authentication, registered
+  agent ownership, enabled staging eligibility and private channel membership.
+  Require the original local delivery to this agent. Refuse shared history
+  and audiences. reply_private(origin, message) must atomically recheck access
+  and send as that agent to origin.channel replying to origin.root only.
+* claim(origin) atomically inserts a unique event ID in the durable ingress
+  audit with signed source, human, agent, channel and root. Return True only
+  on first insertion. Reject stale notifications and never retry writes on
+  uncertain delivery. Monitor rejected deliveries without logging message data.
+* resolve(origin, scope) uses the same serializable owner and canonical scope
+  index as Paseo. Bind this origin to the dedicated UUID, recording both
+  entry points on reuse. Reject conflicting thread bindings. With None,
+  read only the existing owner/agent/channel/root binding. Return Release
+  from the trusted approval service with Unix expiry and current decision.
+  Only the authenticated owner service can make a pending run approved.
+  Expired or revoked grants require fresh approval. Never import a chat decision.
+* request(origin, method, path, body) invokes PR 140's authenticated local
+  staging route with server-bound Buzz origin proof. Recheck claim, access,
+  binding and active exact approval on every call and effect. POST uses the
+  same controller and effects ledger as Paseo. GET reads only recorded status.
+  Return only sanitized controller summaries bound to that run and owner.
+* On status changes call progress(bridge, run). submission_event(run) returns
+  the original claimed exact Buzz submission ID from the audit. bound_release(origin)
+  rechecks that immutable submission binding and current decision. Coalesce
+  repeated status notifications at the source. No callback resubmits a release.
+
+Without these adapters keep ingress disabled. The fixtures model them locally.
+From deploy/order-up run python3 -m unittest -v with coincurve installed.
+Add a reviewed PR 140 deploy/order-up directory to PYTHONPATH to exercise
+the optional SQLite controller test with simulated services.
