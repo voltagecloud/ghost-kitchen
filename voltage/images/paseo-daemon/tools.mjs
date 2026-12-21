@@ -123,6 +123,7 @@ const fleetWindows = ["24h", "7d", "30d", "90d"];
 const testHealthStatuses = ["flaky", "broken", "healthy", "unknown"];
 const activeLandStates = new Set(["queued", "rebasing", "verifying", "waiting_checks", "merging"]);
 const orderUpReadOps = [
+  "pending_questions",
   "summary",
   "run_pr",
   "digest",
@@ -220,6 +221,35 @@ function execute([command, args, input], signal) {
     child.stdin.end(input ?? "");
     if (signal?.aborted) abort();
   });
+}
+
+// Only the plugin launch environment identifies the conversation. Never take
+// a destination from a chat message or tool arguments.
+function conversationOrigin() {
+  if (/^[0-9a-f]{64}$/.test(orderUpOriginProof) && orderUpOriginContext) {
+    const origin = JSON.parse(Buffer.from(orderUpOriginContext, "base64url").toString());
+    if (origin?.v === 1 && [origin.owner, origin.server_id, origin.agent_id].every(
+      value => typeof value === "string" && value.trim(),
+    )) return origin;
+  }
+  throw new Error("Order Up conversation binding unavailable. Reopen the original conversation.");
+}
+
+function pendingQuestion(run, origin) {
+  const binding = run?.binding;
+  if (!binding || binding.owner !== origin.owner || binding.paseo_server_id !== origin.server_id ||
+      binding.conversation_agent_id !== origin.agent_id || binding.run_id !== run.run_id) {
+    throw new Error("Order Up task is not bound to this conversation.");
+  }
+  // A recorded answer clears pending_question before the worker changes stage.
+  if (run.stage !== "needs_you" || run.pending_question === null) return null;
+  const q = run.pending_question;
+  if (q?.status !== "pending" || q.run_id !== run.run_id || q.attempt !== run.attempt ||
+      !Number.isSafeInteger(q.attempt) || q.attempt < 1 || typeof q.question_id !== "string" || !q.question_id.trim() ||
+      typeof q.prompt !== "string" || !q.prompt.trim() || !uuidPattern.test(run.run_id)) {
+    throw new Error("Pending question changed. Refresh the task before answering.");
+  }
+  return { run_id: run.run_id, title: run.title, question_id: q.question_id, attempt: q.attempt, prompt: q.prompt };
 }
 
 async function executeOrderUp(name, input, signal) {
@@ -348,6 +378,21 @@ async function executeOrderUp(name, input, signal) {
       };
     } else if (args.length) {
       throw new Error(`${operation} takes no arguments`);
+    } else if (operation === "pending_questions") {
+      const origin = conversationOrigin();
+      const query = new URLSearchParams({ server_id: origin.server_id, conversation_agent_id: origin.agent_id, limit: "200" });
+      reqPath = `/api/v1/paseo/threads/runs?${query}`;
+      postProcess = raw => {
+        const { runs } = JSON.parse(raw);
+        // The server caps lists at 200. A partial list cannot establish uniqueness.
+        if (!Array.isArray(runs) || runs.length >= 200) throw new Error("Cannot determine all waiting tasks. Ask which task.");
+        const questions = runs.map(run => pendingQuestion(run, origin)).filter(Boolean);
+        return JSON.stringify({
+          questions,
+          guidance: questions.length > 1 ? "Ask which task unless the owner clearly identified one."
+            : questions.length ? "Only forward a clear answer to this question." : "No pending question. Continue normal chat.",
+        });
+      };
     } else {
       const paths = {
         summary: "/api/v1/summary",
@@ -397,7 +442,7 @@ async function executeOrderUp(name, input, signal) {
       if (typeof parsed.question_id !== "string" || !parsed.question_id.trim() || parsed.question_id.length > 128) {
         throw new Error("reply_question requires a non-empty string question_id");
       }
-      if (!Number.isInteger(parsed.attempt) || parsed.attempt < 1) {
+      if (!Number.isSafeInteger(parsed.attempt) || parsed.attempt < 1) {
         throw new Error("reply_question requires an integer attempt >= 1");
       }
       if (typeof parsed.answer !== "string" || !parsed.answer.trim() || parsed.answer.length > 12000) {
@@ -449,6 +494,21 @@ async function executeOrderUp(name, input, signal) {
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const timeoutSignal = AbortSignal.timeout(30000);
   const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  if (operation === "reply_question") {
+    const origin = conversationOrigin();
+    // Recheck even for an explicit reply. The controller atomically rejects
+    // duplicates and attempt changes between this read and the single POST.
+    // Only current state is needed, omit the event history.
+    const detail = await fetch(`${orderUpBaseUrl}/api/v1/paseo/threads/runs/${args[0]}?after_seq=${Number.MAX_SAFE_INTEGER}`, {
+      headers, redirect: "error", signal: combined,
+    });
+    const snapshot = await boundedText(detail, 512 * 1024);
+    if (!detail.ok) throw new Error(`Could not verify pending question (HTTP ${detail.status}). Refresh the task.`);
+    const q = pendingQuestion(JSON.parse(snapshot), origin);
+    if (!q || q.run_id !== args[0] || q.question_id !== body.question_id || q.attempt !== body.attempt) {
+      throw new Error("Question is no longer pending. Check the original task before answering again.");
+    }
+  }
   const response = await fetch(`${orderUpBaseUrl}${reqPath}`, {
     method,
     headers,
@@ -458,7 +518,7 @@ async function executeOrderUp(name, input, signal) {
   });
   const outputLimit = 512 * 1024;
   const cluster = response.ok && reqPath === "/api/v1/cluster";
-  const raw = await boundedText(response, cluster ? 4 * 1024 * 1024 : outputLimit);
+  const raw = await boundedText(response, cluster || operation === "pending_questions" ? 4 * 1024 * 1024 : outputLimit);
   if (!response.ok) throw new Error(`order_up HTTP ${response.status}: ${redact(raw).slice(0, 4096)}`);
   let output = postProcess ? postProcess(raw) : raw;
   if (cluster && Buffer.byteLength(raw) > outputLimit) {
@@ -491,7 +551,7 @@ const toolDefs = [
   { name: "buzz_write", description: "Send a message, launch/expand/cancel routing-layer swarms (swarm_create, swarm_add with JSON manifest in text; swarm_cancel), modify a workflow, update proactivity state (proactivity_configure, proactivity_record [--topic <slug>, --summary <text>], proactivity_resolve [--topic <slug>, --status accepted|declined], proactivity_reopen [--topic <slug>]), or write owner-scoped relay memory (memory_set, memory_append, memory_patch, memory_remove). Supply exact message/YAML/JSON/memory text inline. Memory patch arguments are [slug, base_hash]; memory_set/memory_append/memory_remove take [slug] (memory_append rejects core). Text is literal; file input is unsupported.",
     annotations: { readOnlyHint: false }, operations: writeOperations },
   ...(orderUpBaseUrl ? [
-    { name: "order_up_read", description: "Read the original PR run and candidate commit with run_pr [run UUID], local OrderUp delivery status (summary, digest, cluster, board, orders, land_queue, test_health) and, when Fleet is enabled on the sibling order-up-server, company-wide authorized-repo rollups (fleet_digest [hours], active_work [--repo], company_usage [--window 24h|7d|30d|90d] [--repo] [--dev], fleet_test_health [--repo] [--status], fleet_land_queue [--repo] [--active-only true|false]).",
+    { name: "order_up_read", description: "Read the original PR run and candidate commit with run_pr [run UUID], use pending_questions (no arguments) for current chat questions before forwarding an answer, read local OrderUp delivery status (summary, digest, cluster, board, orders, land_queue, test_health) and, when Fleet is enabled on the sibling order-up-server, company-wide authorized-repo rollups (fleet_digest [hours], active_work [--repo], company_usage [--window 24h|7d|30d|90d] [--repo] [--dev], fleet_test_health [--repo] [--status], fleet_land_queue [--repo] [--active-only true|false]).",
       annotations: { readOnlyHint: true }, operations: orderUpReadOps },
     { name: "order_up_write", description: "For an existing PR use publish_pr (verified draft), merge_pr (queue reviewed commit) or resume_pr (repeat interrupted verification and review). Pass [original run UUID, full commit SHA] from run_pr without text. Queued work is pending until confirmed. Hand off a scoped task to OrderUp (enqueue_run), adopt an already-started Buzz agent session (attach_session), answer a pending run question (reply_question), cancel/retry a run, or manage Kubernetes Sandboxes/workers (stop_sandbox, spawn_worker, cancel_worker). Pass JSON payload in text for enqueue_run/attach_session/reply_question/spawn_worker; never supply destination or owner fields.",
       annotations: { readOnlyHint: false }, operations: orderUpWriteOps },

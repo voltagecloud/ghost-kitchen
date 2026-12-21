@@ -301,7 +301,7 @@ function startPluginInstance(baseUrl) {
   return { hooks, cleanup };
 }
 
-async function openSignedInteractiveEnv(hooks, timelineAppends) {
+async function openSignedInteractiveEnv(hooks, timelineAppends, conversation = LIVE_PARENT_ID) {
   const openHook = hooks.get("agent.open.before");
   assert.equal(typeof openHook, "function");
   const fakePaseo = {
@@ -334,7 +334,7 @@ async function openSignedInteractiveEnv(hooks, timelineAppends) {
     {
       request: {
         purpose: "interactive",
-        agentId: LIVE_PARENT_ID,
+        agentId: conversation,
         workspaceId: WORKSPACE_ID,
         env: {
           ORDER_UP_ORIGIN_SECRET: "must-be-stripped",
@@ -371,7 +371,7 @@ async function openSignedInteractiveEnv(hooks, timelineAppends) {
   assert.equal(workerOpened.env.ORDER_UP_ORIGIN_SECRET_FILE, undefined);
   assert.equal(workerOpened.env.ORDER_UP_ORIGIN_CONTEXT, undefined);
   assert.equal(workerOpened.env.ORDER_UP_ORIGIN_PROOF, undefined);
-  return opened.env;
+  return { ...opened.env, PASEO_AGENT_ID: conversation };
 }
 
 async function withToolsClient(baseUrl, signedEnv, fn) {
@@ -382,7 +382,7 @@ async function withToolsClient(baseUrl, signedEnv, fn) {
     BUZZ_PRIVATE_KEY: BUZZ_KEY,
     BUZZ_PASEO_OWNER: BUZZ_OWNER,
     ORDER_UP_SERVER_API: baseUrl,
-    PASEO_AGENT_ID: LIVE_PARENT_ID,
+    PASEO_AGENT_ID: signedEnv.PASEO_AGENT_ID,
     PASEO_WORKSPACE_ID: WORKSPACE_ID,
     PASEO_SERVER_ID: signedEnv.PASEO_SERVER_ID,
     ORDER_UP_ORIGIN_CONTEXT: signedEnv.ORDER_UP_ORIGIN_CONTEXT,
@@ -635,6 +635,14 @@ try {
     assert.equal(retryRes.isError, undefined, `retry_run failed: ${JSON.stringify(retryRes)}`);
 
     seedPendingQuestion(run1Id, "q-pre-restart-2", 2, "Keep separate PVCs?");
+    const pending = await callTool(client, "order_up_read", "pending_questions");
+    assert.equal(pending.isError, undefined);
+    const { questions } = JSON.parse(pending.content[0].text);
+    assert.deepEqual(questions.map(q => [q.run_id, q.question_id, q.attempt, q.prompt]),
+      [[run1Id, "q-pre-restart-2", 2, "Keep separate PVCs?"]]);
+    const stale = await callTool(client, "order_up_write", "reply_question", [run1Id],
+      JSON.stringify({ question_id: "q-pre-restart-1", attempt: 1, answer: "Yes" }));
+    assert.equal(stale.isError, true);
     const replyRes = await callTool(
       client,
       "order_up_write",
@@ -645,7 +653,16 @@ try {
     assert.equal(replyRes.isError, undefined, `reply_question failed: ${JSON.stringify(replyRes)}`);
     const replyParsed = JSON.parse(replyRes.content[0].text);
     assert.equal(replyParsed.release_approval, false);
-    assert.ok(readFileSync(sendLog, "utf8").includes(RUN_WORKER_ID), "reply did not route to run worker via paseo send");
+    assert.equal(replyParsed.run_id, run1Id);
+    assert.equal(replyParsed.question_id, "q-pre-restart-2");
+    assert.equal(replyParsed.attempt, 2);
+    const replay = await callTool(client, "order_up_write", "reply_question", [run1Id],
+      JSON.stringify({ question_id: "q-pre-restart-2", attempt: 2, answer: "Yes, keep separate PVCs." }));
+    assert.equal(replay.isError, true);
+    const sends = readFileSync(sendLog, "utf8");
+    assert.ok(sends.includes(RUN_WORKER_ID), "reply did not route to run worker via paseo send");
+    assert.equal(sends.split("Yes, keep separate PVCs.").length - 1, 1);
+    assert.match(sends, /Do not treat this reply as merge or production release approval/);
   });
 
   await verifyForgedProofRejected(sidecar.baseUrl, signedEnv1);
@@ -722,6 +739,20 @@ try {
     );
 
     seedPendingQuestion(run2Id, "q-post-restart-1", 1, "Confirm post-restart reply?");
+    const other = await openSignedInteractiveEnv(plugin.hooks, timelineAppends, "44444444-4444-4444-8444-444444444444");
+    await withToolsClient(sidecar.baseUrl, other, async otherClient => {
+      const lookup = await callTool(otherClient, "order_up_read", "pending_questions");
+      assert.deepEqual(JSON.parse(lookup.content[0].text).questions, []);
+      const wrongThread = await callTool(otherClient, "order_up_write", "reply_question", [run2Id],
+        JSON.stringify({ question_id: "q-post-restart-1", attempt: 1, answer: "Wrong conversation" }));
+      assert.equal(wrongThread.isError, true);
+    });
+
+    seedPendingQuestion(run1Id, "q-follow-up", 2, "Choose a test case?");
+    const choices = await callTool(client, "order_up_read", "pending_questions");
+    const { questions, guidance } = JSON.parse(choices.content[0].text);
+    assert.match(guidance, /Ask which task/);
+    assert.deepEqual(questions.map(q => q.run_id).sort(), [run1Id, run2Id].sort());
     const reply2 = await callTool(
       client,
       "order_up_write",
@@ -730,6 +761,8 @@ try {
       JSON.stringify({ question_id: "q-post-restart-1", attempt: 1, answer: "Confirmed after restart." }),
     );
     assert.equal(reply2.isError, undefined, `post-restart reply_question failed: ${JSON.stringify(reply2)}`);
+    const remaining = await callTool(client, "order_up_read", "pending_questions");
+    assert.deepEqual(JSON.parse(remaining.content[0].text).questions.map(q => q.question_id), ["q-follow-up"]);
   });
 
   await verifyForgedProofRejected(sidecar.baseUrl, signedEnv2);
