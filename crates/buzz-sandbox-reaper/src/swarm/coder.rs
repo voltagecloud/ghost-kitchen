@@ -20,7 +20,7 @@ pub(crate) fn enable(
     manager: &Manager,
     request: &wire::Request,
     target: &mut Target,
-    owner_routed: bool,
+    owner_signed: bool,
 ) {
     let wire::Request::Deploy(deploy) = request else {
         return;
@@ -34,7 +34,7 @@ pub(crate) fn enable(
     };
     if manager.private_worker(*agent).is_some()
         || env.contains_key(crate::deny_only::ENV)
-        || !(env.contains_key("BUZZ_JOB_EVENT_SCOPE") || owner_routed)
+        || !(env.contains_key("BUZZ_JOB_EVENT_SCOPE") || owner_signed)
     {
         return;
     }

@@ -1152,23 +1152,33 @@ async fn live_parent_handoff_needs_both_owner_and_session() {
         )
         .await;
     assert_eq!(start["ok"], true, "{start}");
-    // The fixture uses no account router. Model the routed launch Secret on
-    // the actual fake cluster Pod created above.
-    let pod = Keys::generate();
-    let secret = {
-        let mut state = cluster.lock().unwrap();
-        let sb = state.sandboxes.values().next().unwrap();
-        let name = sb["spec"]["podTemplate"]["spec"]["containers"][0]["envFrom"][0]["secretRef"]
-            ["name"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let data = &mut state.secrets.get_mut(&name).unwrap()["data"];
-        let encode = |v: String| json!(base64::engine::general_purpose::STANDARD.encode(v));
-        data["BUZZ_CODER_SECRET"] = encode(pod.secret_key().to_secret_hex());
-        data["BUZZ_CODER_MANAGER"] = encode(manager.keys().public_key().to_hex());
-        name
+    // Use only keys actually issued by the manager on this developer profile.
+    let session_key = |exclude: Option<&str>| {
+        let state = cluster.lock().unwrap();
+        let name = state
+            .sandboxes
+            .values()
+            .map(|sb| {
+                sb["spec"]["podTemplate"]["spec"]["containers"][0]["envFrom"][0]["secretRef"]
+                    ["name"]
+                    .as_str()
+                    .unwrap()
+            })
+            .find(|name| Some(*name) != exclude)
+            .unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(
+                state.secrets[name]["data"]["BUZZ_CODER_SECRET"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+        (
+            name.to_owned(),
+            Keys::parse(std::str::from_utf8(&raw).unwrap()).unwrap(),
+        )
     };
+    let (secret, pod) = session_key(None);
     deny.seed_list(&[sender.public_key()]);
     let link = task::handoff(
         &root,
@@ -1254,28 +1264,8 @@ async fn live_parent_handoff_needs_both_owner_and_session() {
     assert_eq!(launch["code"], "shared_handoff_duplicate");
     assert_eq!(admit(retry).await["code"], "shared_handoff_duplicate");
     assert_eq!(journal(&cluster), prior);
-    // The first delivery is still a valid parent for a third shared
-    // persona. Give the second Pod its own synthetic routing key.
-    let worker_pod = Keys::generate();
-    {
-        let mut state = cluster.lock().unwrap();
-        let name = state
-            .sandboxes
-            .values()
-            .map(|sb| {
-                sb["spec"]["podTemplate"]["spec"]["containers"][0]["envFrom"][0]["secretRef"]
-                    ["name"]
-                    .as_str()
-                    .unwrap()
-            })
-            .find(|name| *name != secret)
-            .unwrap()
-            .to_owned();
-        let data = &mut state.secrets.get_mut(&name).unwrap()["data"];
-        let encode = |v: String| json!(base64::engine::general_purpose::STANDARD.encode(v));
-        data["BUZZ_CODER_SECRET"] = encode(worker_pod.secret_key().to_secret_hex());
-        data["BUZZ_CODER_MANAGER"] = encode(manager.keys().public_key().to_hex());
-    }
+    // A verified same-owner chain retains authority on a developer profile.
+    let (_, worker_pod) = session_key(Some(&secret));
     let next = task::handoff(
         &bound,
         agent().public_key(),

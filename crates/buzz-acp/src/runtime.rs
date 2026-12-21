@@ -130,13 +130,15 @@ fn make_prompt_context(
         team_instructions: {
             let mut team = if sharing.is_some() && config.sharing_manager.is_none() {
                 Some(format!("{}\n\nOnly verified same-owner handoffs and their returns can wake this account alongside owner requests. Return your result with `buzz agents return --from <incoming-handoff-event-id> --message '<result>'` once.", config.team_instructions.as_deref().unwrap_or("")))
+            } else if sharing.is_some() && can_delegate {
+                Some(format!("{}\n\nWhen you finish a handoff, use `buzz agents return --from <incoming-event-id> --message '<result>'` once. A plain mention does not wake the sender. Sharing preserves the original requester and grants no owner lifecycle rights.", config.team_instructions.as_deref().unwrap_or("")))
             } else if sharing.is_some() {
                 Some(format!("{}\n\nTo delegate to another shared agent, use `buzz agents handoff <agent-pubkey> --from <incoming-event-id> --message '<task>'`. Use the current incoming task's event ID. Delegate specific work or reviews; avoid acknowledgement loops. When you finish work another agent handed you, report the result with `buzz agents return --from <incoming-event-id> --message '<result>'`, which wakes that agent; a plain @mention of an agent does not. Each handoff returns once. Sharing preserves the original requester and does not confer owner lifecycle rights.",config.team_instructions.as_deref().unwrap_or("")))
             } else {
                 config.team_instructions.clone()
             };
             if can_delegate && sharing.is_some() {
-                team.get_or_insert_default().push_str("\n\nFor ordinary same-owner handoffs in this thread, use the buzz-swarm handoff tool with agent (hex), from (incoming task ID), and message. This takes precedence over agents handoff for that case. Only a picked_up receipt confirms pickup. Report refusals and unknowns accurately.");
+                team.get_or_insert_default().push_str("\n\nFor ordinary same-owner handoffs in this thread, use the buzz-swarm handoff tool with agent (hex), from (incoming task ID), and message. Do not fall back to a CLI handoff or a mention for this task. Only a picked_up receipt confirms pickup. Report refusals and unknowns accurately.");
             }
             if can_delegate {
                 team.get_or_insert_default().push_str("\n\nUse the buzz-swarm MCP tools to delegate independent tasks to other registered Buzz personas or duplicate workers. Use personas to find workers, then spawn with a focused brief and a distinct deliverable for each. Use status with its roster name for replies and message for follow-ups. Worker threads are visible to the channel. Keep credentials private. You own the final integration and job outcome.");
@@ -233,6 +235,48 @@ pub(crate) fn render_swarm_worker_section(swarm: &crate::config::SwarmContext) -
 mod tests {
     use super::*;
     use crate::config::SwarmContext;
+
+    #[tokio::test]
+    async fn developer_profile_prefers_session_bound_handoffs_only_with_a_signer() {
+        let mut config = crate::build_mcp_servers_tests::test_config();
+        config.account_continuation = false;
+        config.sharing_manager = Some(nostr::Keys::generate().public_key());
+        config.bound_session = Some(crate::config::BoundSession::Thread {
+            channel_id: Uuid::new_v4(),
+            thread_root: "1".repeat(64),
+        });
+        let auth = buzz_sdk::nip_oa::compute_auth_tag(
+            &nostr::Keys::generate(),
+            &config.keys.public_key(),
+            "",
+        )
+        .unwrap();
+        let rest = relay::RestClient {
+            http: reqwest::Client::new(),
+            base_url: "http://localhost".into(),
+            keys: config.keys.clone(),
+            auth_tag_json: Some(auth.clone()),
+        };
+        for signed in [true, false] {
+            let servers = crate::mcp_servers_with_env(&config, |name| match name {
+                "BUZZ_AUTH_TAG" => Some(auth.clone()),
+                "BUZZ_CODER_SECRET" | "BUZZ_CODER_MANAGER" if signed => Some("fixture".into()),
+                _ => None,
+            });
+            let ctx = make_prompt_context(
+                &config,
+                servers,
+                rest.clone(),
+                HashMap::new(),
+                SessionMode::Conversation,
+            )
+            .unwrap();
+            let team = ctx.team_instructions.unwrap();
+            assert_eq!(team.contains("buzz-swarm handoff"), signed);
+            assert_eq!(team.contains("buzz agents handoff"), !signed);
+            assert!(team.contains("buzz agents return"));
+        }
+    }
 
     #[test]
     fn swarm_worker_section_renders_bounded_roster_context() {

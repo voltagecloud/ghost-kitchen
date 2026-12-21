@@ -10,6 +10,9 @@ import { Announce, message, useOnce, type Notice } from "./hosted-accounts";
 import { ModelPolicyEditor } from "./model-policy";
 import { PoolOrder } from "./pool-order";
 
+/** Where a subscription is connected: on the remote hosted instance, never copied from this device. */
+const CONNECT = "On the remote hosted instance, open Setup → Work accounts, choose your provider, select Add account and complete sign-in. Setup never copies credentials from this device.";
+
 /** Why an agent keeps its developer profile, by the manager's reason code. */
 const reasons: Record<string, string> = {
   routing_off: "Work account routing is off on this Sandbox manager.",
@@ -17,12 +20,12 @@ const reasons: Record<string, string> = {
   worker_off: "You set this agent to its developer profile.",
   owner_off: "Your default is the developer profile.",
   cleared_list: "Review: an earlier Ghost Kitchen Setup cleared this agent's custom list. It keeps its developer profile until you choose.",
-  shared: "It answers people other than you, and a subscription serves only you.",
+  shared: "Ineligible for automatic routing because it answers other people. Subscriptions serve only you. You can still start a thread and delegate between your own shared agents.",
   private_worker: "It is a pilot worker that the operator manages.",
   no_subscription_harness: "Its harness uses no subscription that hosted agents can route.",
   provider_unsupported: "Hosted agents cannot run on this provider's subscription yet.",
-  no_connected_account: "You have no connected account it can use.",
-  no_ready_account: "None of your accounts it can use is ready, so its launches stop until one is. Connect or reconnect an account, or choose the developer profile.",
+  no_connected_account: `Eligible for automatic routing. No work account is connected. We recommend connecting a subscription for new threads. ${CONNECT}`,
+  no_ready_account: `None of your accounts it can use is ready, so its launches stop until one is. ${CONNECT} Or choose the developer profile.`,
 };
 const explain = (reason: string | undefined) => reason ? reasons[reason] ?? `Reason: ${reason}.` : undefined;
 
@@ -31,7 +34,15 @@ const choiceLabels: Record<Choice, string> = { default: "Follow my default", aut
 const defaultLabels: Record<OwnerDefault, string> = { auto: "Use all ready accounts", off: "Developer profile" };
 const levelLabels: Record<string, string> = { standard: "Standard", deep: "Deep" };
 
-/** What one agent's next launch uses, in words. */
+/** Recommend routed work accounts only where the agent could use one and the owner has not chosen otherwise. */
+function recommend(row: RoutingRow, ready: number, routingOff: boolean) {
+  if (routingOff || row.uses !== "developer" || row.setting === "off") return undefined;
+  if (row.reason === "owner_off" || row.reason === "cleared_list") return ready > 0
+    ? "Recommended: review your work accounts and choose Use all ready accounts. Nothing changes until you apply it."
+    : `Recommended: connect a work account, then use all ready accounts. ${CONNECT}`;
+  return undefined;
+}
+
 function summary(row: RoutingRow, accounts: HostedAccounts | null) {
   const named = row.accounts.map(id => accounts?.accounts.find(a => a.id === id)?.alias ?? `account ${id.slice(3, 11)}`);
   if (row.uses === "unknown") return "assignment unavailable · refresh routing";
@@ -146,7 +157,7 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
         actionLabel={editing ? "Hide routing settings" : "Edit routing"} disabled={locked} onPress={() => setEditing(value => !value)} />
       {editing && <>
       <SettingsSelect<OwnerDefault> label="Default for agents without their own setting" value={ownerChoice} disabled={locked || routingOff}
-        options={(["auto", "off"] as const).map(value => ({ value, label: `${defaultLabels[value]}${value === "auto" ? " (recommended)" : ""}` }))}
+        options={(["auto", "off"] as const).map(value => ({ value, label: `${defaultLabels[value]}${!routingOff && value === "auto" ? " (recommended)" : ""}` }))}
         onValueChange={value => setDefaultDraft(value)} />
       <SettingsAction label={`Save the default: ${defaultLabels[ownerChoice]}. New and existing agents that follow it change at their next thread.`}
         actionLabel="Save default" disabled={locked || routingOff || ownerChoice === preview.default}
@@ -209,6 +220,7 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
               `Level: ${levelLabels[currentLevel] ?? currentLevel}.`,
               current === "custom" ? "Custom order. Edit it in the agent's account list, or replace it below." : undefined,
               explain(row.reason),
+              recommend(row, readyAccounts.length, routingOff),
             ].filter(Boolean).join(" ") || undefined}
           />
           {editing && <>
