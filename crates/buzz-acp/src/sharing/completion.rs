@@ -561,6 +561,7 @@ mod tests {
                 auth: auth.clone(),
                 relay: format!("ws://{addr}"),
                 manager: owner.public_key(),
+                handoff_owner: None,
                 scope: task::Scope {
                     channel,
                     root: root.id,

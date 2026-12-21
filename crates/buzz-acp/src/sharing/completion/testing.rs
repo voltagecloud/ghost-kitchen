@@ -78,6 +78,7 @@ impl Handoff {
             auth: String::new(),
             relay: "ws://127.0.0.1:1".into(),
             manager: owner.public_key(),
+            handoff_owner: None,
             scope: task::Scope {
                 channel,
                 root: root.id,

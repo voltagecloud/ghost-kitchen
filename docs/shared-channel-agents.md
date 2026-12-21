@@ -55,6 +55,19 @@ ID. Unknown delivery means the work may already be running.
 Older receivers may give no receipt. These status replies carry no mention
 and grant no authority. Use the return flow below for the actual result.
 
+### Owner-only work accounts
+
+A routed account keeps its owner-only input policy. In a fresh channel
+thread, the harness asks the manager to verify each signed same-owner
+handoff and each return, both on receipt and before dispatch. A return
+must match the manager's journal. It cannot start a new full session.
+An ordinary mention from a teammate or sibling does not qualify.
+
+Deploy the manager in **buzz-sandbox-reaper** first, then the **buzz-agent**
+worker. Older managers cannot attest to these handoffs. Use a new thread
+after rollout. Leave account routing, channel access, and Order Up grants
+unchanged.
+
 ### Retrying an unconfirmed handoff
 
 Check the original handoff ID in the thread for a late signed receipt or

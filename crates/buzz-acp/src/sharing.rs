@@ -44,6 +44,8 @@ pub struct Client {
     auth: String,
     relay: String,
     manager: PublicKey,
+    /// A routed account may receive only the attested owner's verified chain.
+    handoff_owner: Option<PublicKey>,
     scope: buzz_sdk::sharing::task::Scope,
     rest: crate::relay::RestClient,
     outbox: std::sync::Arc<tokio::sync::Mutex<notices::Outbox>>,
@@ -154,8 +156,42 @@ impl Client {
         config: &crate::config::Config,
         rest: &crate::relay::RestClient,
     ) -> Result<Option<Self>, Error> {
-        let Some(manager) = config.sharing_manager else {
-            return Ok(None);
+        Self::with_env(config, rest, |name| std::env::var(name).ok())
+    }
+
+    fn with_env(
+        config: &crate::config::Config,
+        rest: &crate::relay::RestClient,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, Error> {
+        use crate::config::{BoundSession, RespondTo};
+        let (manager, handoff_owner) = if let Some(manager) = config.sharing_manager {
+            (manager, None)
+        } else {
+            // Routed accounts deliberately lack a general sharing manager.
+            // Use the ordinary parent Pod's manager only for owner handoffs.
+            if !config.account_continuation
+                || config.deny_only
+                || config.swarm_context.is_some()
+                || config.respond_to != RespondTo::Owner
+                || !matches!(config.bound_session, Some(BoundSession::Thread { .. }))
+                || lookup(crate::job_env::SCOPE).is_some()
+                || lookup("BUZZ_CODER_SECRET").is_none_or(|s| s.is_empty())
+            {
+                return Ok(None);
+            }
+            let Some(manager) = lookup("BUZZ_CODER_MANAGER") else {
+                return Ok(None);
+            };
+            let owner = buzz_sdk::nip_oa::verify_auth_tag(
+                rest.auth_tag_json.as_deref().ok_or(Error)?,
+                &config.keys.public_key(),
+            )
+            .map_err(|_| Error)?;
+            (
+                PublicKey::from_hex(&manager).map_err(|_| Error)?,
+                Some(owner),
+            )
         };
         let auth = rest.auth_tag_json.clone().ok_or(Error)?;
         let crate::config::BoundSession::Thread {
@@ -183,6 +219,7 @@ impl Client {
             auth,
             relay: config.relay_url.clone(),
             manager,
+            handoff_owner,
             scope,
             rest: rest.clone(),
             outbox: std::sync::Arc::new(tokio::sync::Mutex::new(notices::Outbox::new(directory))),
@@ -194,9 +231,34 @@ impl Client {
     }
 
     pub(crate) fn accepts(&self, event: &Event) -> bool {
-        buzz_sdk::sharing::task::scope(event, self.keys.public_key(), Timestamp::now().as_secs())
-            .ok()
-            == Some(self.scope)
+        use buzz_sdk::sharing::task;
+        let now = Timestamp::now().as_secs();
+        if task::scope(event, self.keys.public_key(), now).ok() != Some(self.scope) {
+            return false;
+        }
+        self.handoff_owner.is_none()
+            || (matches!(task::origin(event), Ok(Some(_)))
+                && matches!(
+                    (task::completion(event), task::session_key(event, now)),
+                    (Ok(None), Ok(Some(_))) | (Ok(Some(_)), Ok(None))
+                ))
+    }
+
+    // Called only for an authenticated, request-bound manager approval. The
+    // completion tag alone cannot establish that the journal accepted a return.
+    fn approved(&self, trigger: &Event, response: &serde_json::Value) -> Result<Admission, Error> {
+        if let Some(owner) = self.handoff_owner {
+            if response["owner_handoff"] != true || response["human"] != owner.to_hex() {
+                return Ok(Admission::Refused(
+                    "a verified same-owner handoff is required".into(),
+                ));
+            }
+        }
+        let author = admitted_author(response, trigger)?;
+        if let Some(attribution) = committed_attribution(response)? {
+            self.remember(trigger, attribution);
+        }
+        Ok(Admission::Allowed(author))
     }
 
     /// Report whether a turn runs in the bound thread. The next admission
@@ -587,11 +649,7 @@ impl Client {
                     }
                     let response = reply.response.ok_or(Error)?;
                     if response["ok"] == true {
-                        let author = admitted_author(&response, trigger)?;
-                        if let Some(attribution) = committed_attribution(&response)? {
-                            self.remember(trigger, attribution);
-                        }
-                        return Ok(Admission::Allowed(author));
+                        return self.approved(trigger, &response);
                     }
                     if response["code"] == "shared_task_retry" {
                         return Err(Error);
