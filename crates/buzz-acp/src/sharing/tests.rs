@@ -31,6 +31,7 @@ fn fixture(relay: String, manager: PublicKey, directory: std::path::PathBuf) -> 
             },
             relay,
             manager,
+            handoff_owner: None,
             scope,
             outbox: Arc::new(tokio::sync::Mutex::new(notices::Outbox::new(directory))),
             in_flight: Arc::default(),
@@ -42,18 +43,15 @@ fn fixture(relay: String, manager: PublicKey, directory: std::path::PathBuf) -> 
     )
 }
 
-#[tokio::test]
-async fn encrypted_admission_uses_fresh_ids_and_request_scoped_reply_filters() {
-    let directory = tempfile::tempdir().unwrap();
-    let manager = Keys::generate();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}", listener.local_addr().unwrap());
-    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
-    let captured = requests.clone();
-    let manager_pub = manager.public_key();
-    let human = Keys::generate().public_key();
-    let server = tokio::spawn(async move {
-        for _ in 0..5 {
+fn admission_server(
+    listener: tokio::net::TcpListener,
+    manager: Keys,
+    captured: Arc<Mutex<Vec<String>>>,
+    connections: usize,
+    respond: impl Fn(usize) -> serde_json::Value + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        for _ in 0..connections {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
             socket
@@ -116,13 +114,7 @@ async fn encrypted_admission_uses_fresh_ids_and_request_scoped_reply_filters() {
                             ))
                             .await
                             .unwrap();
-                        let response = match attempt {
-                            0 => json!({"ok":true}),
-                            3 => json!({"ok":true,"human":human}),
-                            _ => {
-                                json!({"ok":false,"code":"shared_task_denied","error":"sharing was revoked"})
-                            }
-                        };
+                        let response = respond(attempt);
                         let reply =
                             buzz_session_control::Reply::done(opened.request.request_id, response);
                         let event = buzz_session_control::build_reply(
@@ -145,7 +137,32 @@ async fn encrypted_admission_uses_fresh_ids_and_request_scoped_reply_filters() {
                 }
             }
         }
-    });
+    })
+}
+
+mod routed;
+
+#[tokio::test]
+async fn encrypted_admission_uses_fresh_ids_and_request_scoped_reply_filters() {
+    let directory = tempfile::tempdir().unwrap();
+    let manager = Keys::generate();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured = requests.clone();
+    let manager_pub = manager.public_key();
+    let human = Keys::generate().public_key();
+    let server = admission_server(
+        listener,
+        manager,
+        captured,
+        5,
+        move |attempt| match attempt {
+            0 => json!({"ok":true}),
+            3 => json!({"ok":true,"human":human}),
+            _ => json!({"ok":false,"code":"shared_task_denied","error":"sharing was revoked"}),
+        },
+    );
     let (client, event) = fixture(url, manager_pub, directory.path().into());
     assert_eq!(
         client.authorize(&event).await.unwrap(),
@@ -476,6 +493,7 @@ async fn completion_wake_on_root(
         auth: String::new(),
         relay: "ws://127.0.0.1:1".into(),
         manager: Keys::generate().public_key(),
+        handoff_owner: None,
         scope: task::Scope {
             channel,
             root: root.id,

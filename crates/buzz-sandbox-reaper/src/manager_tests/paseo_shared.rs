@@ -1078,6 +1078,7 @@ async fn a_listed_agents_return_passes_only_when_the_journal_confirms_it() {
     .unwrap();
     let admitted = admit(ret).await;
     assert_eq!(admitted["ok"], true, "{admitted}");
+    assert_eq!(admitted["owner_handoff"], false, "teammate's return");
 }
 
 #[tokio::test]
@@ -1220,6 +1221,7 @@ async fn live_parent_handoff_needs_both_owner_and_session() {
     assert_eq!(launched["ok"], true, "{launched}");
     assert_eq!(cluster.lock().unwrap().sandboxes.len(), 2);
     let accepted = admit(bound.clone()).await;
+    assert_eq!(accepted["owner_handoff"], true, "{accepted}");
     assert_eq!(accepted["ok"], true, "{accepted}");
     let prior = journal(&cluster);
     assert_eq!(admit(bound.clone()).await["ok"], true);
@@ -1299,6 +1301,20 @@ async fn live_parent_handoff_needs_both_owner_and_session() {
     *relay.reader.lock().unwrap() = agent().public_key();
     assert_eq!(reviewed["ok"], true, "{reviewed}");
     assert_eq!(cluster.lock().unwrap().sandboxes.len(), 3);
+    let answer = task::complete(
+        &next,
+        reviewer.public_key(),
+        "reviewed",
+        task::Completion::Reported,
+        false,
+        now,
+    )
+    .unwrap()
+    .sign_with_keys(&reviewer)
+    .unwrap();
+    relay.events.lock().unwrap().push(answer.clone());
+    let returned = admit(answer).await;
+    assert_eq!(returned["owner_handoff"], true, "{returned}");
     let prior = journal(&cluster);
     let teammate = event(
         &stranger(),

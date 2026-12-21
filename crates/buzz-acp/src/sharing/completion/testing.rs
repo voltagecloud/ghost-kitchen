@@ -3,7 +3,13 @@ use super::*;
 use nostr::{EventBuilder, Keys, Kind};
 
 /// A signed exchange. The result can serve as the parent of another delegation.
-pub(super) fn exchange(root: &Event, sender: &Keys, worker: &Keys, now: u64) -> (Event, Event) {
+pub(super) fn exchange(
+    root: &Event,
+    sender: &Keys,
+    worker: &Keys,
+    now: u64,
+    expired_parent: bool,
+) -> (Event, Event) {
     let handoff = task::handoff(
         root,
         sender.public_key(),
@@ -11,9 +17,16 @@ pub(super) fn exchange(root: &Event, sender: &Keys, worker: &Keys, now: u64) -> 
         "private-task",
         now,
     )
-    .unwrap()
-    .sign_with_keys(sender)
     .unwrap();
+    let handoff = if expired_parent {
+        let old = handoff
+            .custom_created_at(Timestamp::from(now - 360))
+            .sign_with_keys(sender)
+            .unwrap();
+        task::bind_session(old, sender, &Keys::generate()).unwrap()
+    } else {
+        handoff.sign_with_keys(sender).unwrap()
+    };
     let result = task::complete(
         &handoff,
         worker.public_key(),
@@ -78,6 +91,7 @@ impl Handoff {
             auth: String::new(),
             relay: "ws://127.0.0.1:1".into(),
             manager: owner.public_key(),
+            handoff_owner: None,
             scope: task::Scope {
                 channel,
                 root: root.id,
