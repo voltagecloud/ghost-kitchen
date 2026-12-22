@@ -1,8 +1,22 @@
 //! Restricted client for the provider-side swarm tools. No caller-selected
 //! owner, channel, thread, relay, manager or generic sign/publish operation.
 use super::*;
+pub use buzz_session_control::swarm::WorkerRole;
 use buzz_session_control::swarm::{is_valid_title, Delegation};
 use nostr::Keys;
+
+/// One task submitted by a managed parent coder through `buzz-swarm`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoderTask {
+    /// Registered persona name or public key.
+    pub persona: String,
+    /// Self-contained task and expected result, at most 8192 bytes.
+    pub brief: String,
+    /// Optional explicit worker role (`builder`, `verifier`, or `research`).
+    pub role: Option<WorkerRole>,
+    /// Optional repository-relative paths owned/focused by this worker.
+    pub owned_paths: Vec<String>,
+}
 
 /// A session-bound client. Constructed from the harness's sealed environment.
 pub struct CoderSwarm {
@@ -122,7 +136,12 @@ impl CoderSwarm {
         let envelope = Envelope::new(Op::Delegate, proof.id.to_hex(), json!(proof));
         // Nested signed JSON may expand considerably when escaped. Refuse
         // over-size batches before posting any of their roots to the channel.
-        if let SwarmRequest::Create(create) = &body.request {
+        let batch_workers = match &body.request {
+            SwarmRequest::Create(create) => Some(&create.workers[..]),
+            SwarmRequest::AddWorkers(add) => Some(&add.workers[..]),
+            _ => None,
+        };
+        if let Some(workers) = batch_workers {
             if serde_json::to_vec(&envelope).map_err(|_| invalid())?.len()
                 > buzz_session_control::MAX_PLAINTEXT_BYTES
             {
@@ -130,7 +149,7 @@ impl CoderSwarm {
                     "Worker batch too large. Split the tasks into smaller batches.".into(),
                 ));
             }
-            for worker in &create.workers {
+            for worker in workers {
                 publish(&self.client, &worker.trigger, &worker.roster_name).await?;
             }
         }
@@ -195,52 +214,104 @@ impl CoderSwarm {
         Ok(json!({"personas":catalog, "self":self.client.keys().public_key()}))
     }
 
-    /// Start one batch of individually addressed workers on the parent thread.
+    /// Start one batch of individually addressed workers on the parent thread
+    /// using legacy `(persona, brief)` tuples with no explicit role or path scope.
     pub async fn spawn(
         &self,
         title: String,
         tasks: Vec<(String, String)>,
     ) -> Result<Value, String> {
+        let scoped = tasks
+            .into_iter()
+            .map(|(persona, brief)| CoderTask {
+                persona,
+                brief,
+                role: None,
+                owned_paths: Vec::new(),
+            })
+            .collect();
+        self.start(title, scoped).await.map_err(report)
+    }
+
+    /// Start one batch of individually addressed workers with optional explicit
+    /// roles and disjoint `owned_paths`.
+    pub async fn spawn_tasks(&self, title: String, tasks: Vec<CoderTask>) -> Result<Value, String> {
         self.start(title, tasks).await.map_err(report)
     }
 
-    async fn start(&self, title: String, tasks: Vec<(String, String)>) -> Result<Value, CliError> {
-        if !is_valid_title(&title)
-            || !(1..=8).contains(&tasks.len())
-            || tasks.iter().any(|(p, b)| {
-                p.trim().is_empty() || p.len() > 128 || b.trim().is_empty() || b.len() > 8192
+    /// Append additional workers to one of this parent's active swarms.
+    pub async fn add(&self, swarm_id: String, tasks: Vec<CoderTask>) -> Result<Value, String> {
+        self.append(swarm_id, tasks).await.map_err(report)
+    }
+
+    fn validate_coder_tasks(tasks: &[CoderTask]) -> Result<Vec<ManifestWorker>, CliError> {
+        if !(1..=8).contains(&tasks.len())
+            || tasks.iter().any(|t| {
+                t.persona.trim().is_empty()
+                    || t.persona.len() > 128
+                    || t.brief.trim().is_empty()
+                    || t.brief.len() > 8192
             })
-            || tasks.iter().map(|(_, b)| b.len()).sum::<usize>() > 24000
+            || tasks.iter().map(|t| t.brief.len()).sum::<usize>() > 24000
         {
             return Err(invalid());
         }
-        let manifest: Vec<_> = tasks
-            .into_iter()
-            .map(|(persona, brief)| ManifestWorker {
-                persona,
-                brief,
+        let mut manifest = Vec::with_capacity(tasks.len());
+        let mut seen_writer_paths: Vec<Vec<String>> = Vec::new();
+        for task in tasks {
+            let owned_paths = normalize_owned_paths(&task.owned_paths)
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            let is_writer = task.role.is_none_or(WorkerRole::is_writer);
+            if is_writer && !owned_paths.is_empty() {
+                if seen_writer_paths
+                    .iter()
+                    .any(|prev| owned_paths_overlap(prev, &owned_paths))
+                {
+                    return Err(CliError::Usage(
+                        "builder workers in the same swarm cannot claim overlapping owned_paths"
+                            .into(),
+                    ));
+                }
+                seen_writer_paths.push(owned_paths.clone());
+            }
+            manifest.push(ManifestWorker {
+                persona: task.persona.clone(),
+                brief: task.brief.clone(),
                 roster_name: None,
-            })
-            .collect();
+                role: task.role,
+                owned_paths,
+            });
+        }
+        Ok(manifest)
+    }
+
+    async fn start(&self, title: String, tasks: Vec<CoderTask>) -> Result<Value, CliError> {
+        if !is_valid_title(&title) {
+            return Err(invalid());
+        }
+        let manifest = Self::validate_coder_tasks(&tasks)?;
         let resolved =
             resolve_and_assign_workers(&self.client, self.owner, &manifest, &BTreeSet::new())
                 .await?;
+        check_resolved_ownership(&resolved, &[])?;
         let swarm_id = uuid::Uuid::new_v4().to_string();
-        let mut workers = Vec::new();
-        for (roster_name, agent_pubkey, brief) in resolved {
+        let mut workers = Vec::with_capacity(resolved.len());
+        for worker in resolved {
             let trigger = worker_trigger(
                 &self.client,
                 &self.channel,
                 &swarm_id,
                 &title,
-                &roster_name,
-                agent_pubkey,
-                &brief,
+                &worker.roster_name,
+                worker.agent_pubkey,
+                &worker.brief,
             )?;
             workers.push(WorkerSpec {
-                roster_name,
-                agent_pubkey,
+                roster_name: worker.roster_name,
+                agent_pubkey: worker.agent_pubkey,
                 trigger,
+                role: worker.role,
+                owned_paths: worker.owned_paths,
             });
         }
         let result = self
@@ -253,6 +324,80 @@ impl CoderSwarm {
                 max_concurrency: buzz_session_control::swarm::DEFAULT_MAX_CONCURRENCY,
                 notify_mode: NotifyMode::Each,
                 worker_inactivity_seconds: None,
+                workers,
+            }))
+            .await;
+        result.map_err(|err| {
+            CliError::Other(format!(
+                "swarm {swarm_id}: {}. Check status before retrying.",
+                report(err)
+            ))
+        })
+    }
+
+    async fn append(&self, swarm_id: String, tasks: Vec<CoderTask>) -> Result<Value, CliError> {
+        if !is_canonical_uuid(&swarm_id) {
+            return Err(invalid());
+        }
+        let manifest = Self::validate_coder_tasks(&tasks)?;
+        let current = self
+            .control(SwarmRequest::Status {
+                swarm_id: swarm_id.clone(),
+            })
+            .await?;
+        let state = current["swarm"]["state"].as_str().unwrap_or("");
+        let cancelling = current["swarm"]["cancel_requested"]
+            .as_bool()
+            .unwrap_or(false);
+        if state != "active" || cancelling {
+            return Err(CliError::Usage(
+                "cannot add workers to a finished swarm; start a new swarm instead".into(),
+            ));
+        }
+        let title = current["swarm"]["title"]
+            .as_str()
+            .unwrap_or("swarm")
+            .to_owned();
+        let existing_workers = current["swarm"]["workers"].as_array().map_or(0, Vec::len);
+        if existing_workers + manifest.len() > buzz_session_control::swarm::MAX_WORKERS_HARD_CAP {
+            return Err(CliError::Usage(format!(
+                "adding these workers exceeds the maximum of {} workers per swarm",
+                buzz_session_control::swarm::MAX_WORKERS_HARD_CAP
+            )));
+        }
+        let existing_rosters: BTreeSet<String> = current["swarm"]["workers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w["roster_name"].as_str().map(str::to_owned))
+            .collect();
+        let existing_writer_paths = active_writer_paths_from_status(&current);
+        let resolved =
+            resolve_and_assign_workers(&self.client, self.owner, &manifest, &existing_rosters)
+                .await?;
+        check_resolved_ownership(&resolved, &existing_writer_paths)?;
+        let mut workers = Vec::with_capacity(resolved.len());
+        for worker in resolved {
+            let trigger = worker_trigger(
+                &self.client,
+                &self.channel,
+                &swarm_id,
+                &title,
+                &worker.roster_name,
+                worker.agent_pubkey,
+                &worker.brief,
+            )?;
+            workers.push(WorkerSpec {
+                roster_name: worker.roster_name,
+                agent_pubkey: worker.agent_pubkey,
+                trigger,
+                role: worker.role,
+                owned_paths: worker.owned_paths,
+            });
+        }
+        let result = self
+            .control(SwarmRequest::AddWorkers(AddWorkersRequest {
+                swarm_id: swarm_id.clone(),
                 workers,
             }))
             .await;
@@ -428,15 +573,35 @@ mod tests {
                             let root = relay.events.lock().unwrap()[0].clone();
                             let (id, name) =
                                 buzz_session_control::swarm::swarm_root_tag(&root).unwrap();
+                            let mut workers_json = vec![json!({
+                                "roster_name": name,
+                                "agent_pubkey": relay.persona,
+                                "thread_root": root.id,
+                                "role": "builder",
+                                "owned_paths": ["crates/a"],
+                                "state": "running",
+                                "stop_requested": false,
+                            })];
                             match scope.request {
                                 SwarmRequest::Create(c) => assert_eq!(c.workers[0].trigger, root),
                                 SwarmRequest::Status { swarm_id } => assert_eq!(swarm_id, id),
+                                SwarmRequest::AddWorkers(a) => {
+                                    assert_eq!(a.swarm_id, id);
+                                    for w in &a.workers {
+                                        workers_json.push(json!({
+                                            "roster_name": w.roster_name,
+                                            "agent_pubkey": w.agent_pubkey,
+                                            "thread_root": w.trigger.id,
+                                            "role": w.role,
+                                            "owned_paths": w.owned_paths,
+                                            "state": "queued",
+                                            "stop_requested": false,
+                                        }));
+                                    }
+                                }
                                 _ => panic!("unexpected operation"),
                             }
-                            json!({"ok":true,"swarm":{"swarm_id":id, "workers":[{
-                                "roster_name":name, "agent_pubkey":relay.persona, "thread_root":root.id,
-                                "state":"running", "stop_requested":false
-                            }]}})
+                            json!({"ok":true,"swarm":{"swarm_id":id, "title":"Review", "state":"active", "cancel_requested":false, "workers":workers_json}})
                         };
                         let reply = build_reply(
                             &relay.manager,
@@ -596,11 +761,41 @@ mod tests {
             .await
             .is_err());
         assert!(relay.events.lock().unwrap().is_empty());
+        // Overlapping builder owned_paths fail locally before publishing anything.
+        assert!(client
+            .spawn_tasks(
+                "Overlap".into(),
+                vec![
+                    CoderTask {
+                        persona: relay.persona.to_hex(),
+                        brief: "part 1".into(),
+                        role: Some(WorkerRole::Builder),
+                        owned_paths: vec!["crates/a".into()],
+                    },
+                    CoderTask {
+                        persona: relay.persona.to_hex(),
+                        brief: "part 2".into(),
+                        role: Some(WorkerRole::Builder),
+                        owned_paths: vec!["crates/a/src/lib.rs".into()],
+                    },
+                ],
+            )
+            .await
+            .is_err());
+        assert!(relay.events.lock().unwrap().is_empty());
         let access = client.connector_access().await.unwrap();
         assert_eq!(access["verified_groups"], json!([["HubSpot"]]));
         assert!(relay.events.lock().unwrap().is_empty());
         let status = client
-            .spawn("Review".into(), vec![task("check".into())])
+            .spawn_tasks(
+                "Review".into(),
+                vec![CoderTask {
+                    persona: relay.persona.to_hex(),
+                    brief: "check".into(),
+                    role: Some(WorkerRole::Builder),
+                    owned_paths: vec!["crates/a".into()],
+                }],
+            )
             .await
             .unwrap();
         let id = status["swarm"]["swarm_id"].as_str().unwrap().to_owned();
@@ -608,6 +803,48 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        let events_before_add = relay.events.lock().unwrap().len();
+        // Adding a builder overlapping active `crates/a` fails before publishing a trigger.
+        let overlap_add = client
+            .add(
+                id.clone(),
+                vec![CoderTask {
+                    persona: relay.persona.to_hex(),
+                    brief: "duplicate edit".into(),
+                    role: Some(WorkerRole::Builder),
+                    owned_paths: vec!["crates/a/src/main.rs".into()],
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            overlap_add.contains("overlapping owned_paths"),
+            "{overlap_add}"
+        );
+        assert_eq!(relay.events.lock().unwrap().len(), events_before_add);
+        // Adding an independent verifier on `crates/a` plus a disjoint builder on `crates/b` succeeds.
+        let added = client
+            .add(
+                id.clone(),
+                vec![
+                    CoderTask {
+                        persona: relay.persona.to_hex(),
+                        brief: "verify crates/a independently".into(),
+                        role: Some(WorkerRole::Verifier),
+                        owned_paths: vec!["crates/a".into()],
+                    },
+                    CoderTask {
+                        persona: relay.persona.to_hex(),
+                        brief: "build crates/b".into(),
+                        role: Some(WorkerRole::Builder),
+                        owned_paths: vec!["crates/b".into()],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(added["swarm"]["workers"].as_array().unwrap().len(), 3);
+        assert_eq!(relay.events.lock().unwrap().len(), events_before_add + 2);
         let root = relay.events.lock().unwrap()[0].id.to_hex();
         let worker = WorkerReply {
             client: BuzzClient::new(
@@ -627,12 +864,13 @@ mod tests {
             .unwrap();
         {
             let mut events = relay.events.lock().unwrap();
+            let followup = events.last().unwrap().clone();
             assert_eq!(
-                buzz_core::nip10::parse_thread_markers(&events[2].tags).resolve(),
+                buzz_core::nip10::parse_thread_markers(&followup.tags).resolve(),
                 Some((root.clone(), root.clone()))
             );
             assert!(verified_message(
-                &events[2],
+                &followup,
                 relay.parent,
                 &relay.channel,
                 &root,
@@ -659,5 +897,164 @@ mod tests {
         assert_eq!(status["replies"][0]["content"], "done");
         assert_eq!(status["replies"][0]["id"], receipt["sent"]);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn coder_add_refuses_hard_cap_before_publishing_triggers() {
+        let keys = Keys::generate();
+        let owner = Keys::generate();
+        let signer = Keys::generate();
+        let auth = buzz_sdk::nip_oa::compute_auth_tag(&owner, &keys.public_key(), "").unwrap();
+        let tag = buzz_sdk::nip_oa::parse_auth_tag(&auth).unwrap();
+        let channel = uuid::Uuid::new_v4().to_string();
+        let swarm_id = uuid::Uuid::new_v4().to_string();
+        let manager = Keys::generate();
+        let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let persona = keys.public_key();
+
+        let status_workers: Vec<Value> = (1..=buzz_session_control::swarm::MAX_WORKERS_HARD_CAP)
+            .map(|i| {
+                json!({
+                    "roster_name": format!("brokkr-{i}"),
+                    "agent_pubkey": persona,
+                    "thread_root": format!("{i:064x}"),
+                    "state": "running",
+                    "stop_requested": false,
+                })
+            })
+            .collect();
+        let ws_handler = {
+            let manager = manager.clone();
+            let swarm_id = swarm_id.clone();
+            move |ws: WebSocketUpgrade| {
+                let manager = manager.clone();
+                let swarm_id = swarm_id.clone();
+                let status_workers = status_workers.clone();
+                async move {
+                    ws.on_upgrade(move |mut ws| async move {
+                        let msg = |v: Value| Message::Text(v.to_string().into());
+                        ws.send(msg(json!(["AUTH", "local"]))).await.unwrap();
+                        while let Some(Ok(Message::Text(text))) = ws.recv().await {
+                            let frame: Value = serde_json::from_str(&text).unwrap();
+                            let reply = match frame[0].as_str().unwrap() {
+                                "AUTH" => json!(["OK", frame[1]["id"], true, ""]),
+                                "REQ" => json!(["EOSE", frame[1]]),
+                                "EVENT" => {
+                                    let event: Event =
+                                        serde_json::from_value(frame[1].clone()).unwrap();
+                                    let opened = open_request(&event, &manager).unwrap();
+                                    let proof: Event =
+                                        serde_json::from_value(opened.request.payload).unwrap();
+                                    let scope: Delegation =
+                                        serde_json::from_str(&proof.content).unwrap();
+                                    assert!(
+                                        matches!(scope.request, SwarmRequest::Status { .. }),
+                                        "expected Status only; AddWorkers must be rejected before control"
+                                    );
+                                    let status = json!({
+                                        "ok": true,
+                                        "swarm": {
+                                            "swarm_id": swarm_id,
+                                            "title": "Full",
+                                            "state": "active",
+                                            "cancel_requested": false,
+                                            "workers": status_workers,
+                                        }
+                                    });
+                                    let reply = build_reply(
+                                        &manager,
+                                        &persona,
+                                        &event.id,
+                                        &Reply::done(opened.request.request_id, status),
+                                        Timestamp::now(),
+                                    )
+                                    .unwrap();
+                                    ws.send(msg(json!(["OK", event.id, true, ""])))
+                                        .await
+                                        .unwrap();
+                                    json!(["EVENT", "swarm-control", reply])
+                                }
+                                _ => panic!("unexpected frame"),
+                            };
+                            ws.send(msg(reply)).await.unwrap();
+                        }
+                    })
+                }
+            }
+        };
+        let events_post = events.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = CoderSwarm {
+            client: BuzzClient::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                keys,
+                Some(tag),
+                Some(auth.clone()),
+            )
+            .unwrap(),
+            auth,
+            owner: owner.public_key(),
+            manager: manager.public_key(),
+            signer,
+            channel,
+            root: "a".repeat(64),
+        };
+        let app = Router::new().route("/", get(ws_handler)).route(
+            "/events",
+            post(move |Json(e): Json<Event>| {
+                let events_post = events_post.clone();
+                async move {
+                    events_post.lock().unwrap().push(e);
+                    Json(json!({"accepted": true}))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let err = client
+            .add(
+                swarm_id,
+                vec![CoderTask {
+                    persona: persona.to_hex(),
+                    brief: "33rd worker".into(),
+                    role: Some(WorkerRole::Verifier),
+                    owned_paths: Vec::new(),
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("maximum of 32 workers"), "{err}");
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "hard-cap refusal must publish zero channel triggers"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn active_writer_paths_retained_while_stop_requested_is_true() {
+        let status = json!({
+            "swarm": {
+                "workers": [
+                    {
+                        "roster_name": "brokkr-1",
+                        "role": "builder",
+                        "owned_paths": ["crates/a"],
+                        "state": "cancelled",
+                        "stop_requested": true
+                    },
+                    {
+                        "roster_name": "brokkr-2",
+                        "role": "builder",
+                        "owned_paths": ["crates/b"],
+                        "state": "cancelled",
+                        "stop_requested": false
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            active_writer_paths_from_status(&status),
+            vec![vec!["crates/a".to_owned()]]
+        );
     }
 }

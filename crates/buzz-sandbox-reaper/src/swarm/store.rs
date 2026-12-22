@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use buzz_session_control::swarm::NotifyMode;
+use buzz_session_control::swarm::{NotifyMode, WorkerRole, MAX_DETAIL_RESPONSE_BYTES};
 use k8s_openapi::api::core::v1::Secret;
 use kube::{
     api::{DeleteParams, ListParams, PostParams, Preconditions},
@@ -82,6 +82,10 @@ pub(crate) struct InitialWorkerSpec {
     pub roster_name: String,
     pub agent_pubkey: PublicKey,
     pub thread_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<WorkerRole>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_paths: Vec<String>,
 }
 
 /// Immutable normalized `Create` specification persisted on [`SwarmRecord`] so
@@ -149,6 +153,10 @@ pub(crate) struct WorkerRecord {
     pub agent_pubkey: PublicKey,
     pub thread_root: String,
     pub trigger: Event,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<WorkerRole>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_paths: Vec<String>,
     pub state: WorkerState,
     #[serde(default)]
     pub attempts: u8,
@@ -180,6 +188,20 @@ pub(crate) struct WorkerRecord {
     pub each_notified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_each_event: Option<Event>,
+}
+
+impl WorkerRecord {
+    pub(crate) fn is_writer(&self) -> bool {
+        self.role.is_none_or(WorkerRole::is_writer)
+    }
+
+    /// A builder retains exclusive write ownership until it reaches a terminal
+    /// state AND any pending stop request has been confirmed shut down.
+    pub(crate) fn holds_write_ownership(&self) -> bool {
+        self.is_writer()
+            && !self.owned_paths.is_empty()
+            && (!self.state.is_terminal() || self.stop_requested)
+    }
 }
 
 /// Pending per-owner capacity reservation returned by [`reserve_owner_slot`].
@@ -293,16 +315,34 @@ impl SwarmRecord {
         self.updated_at = now;
     }
 
-    /// Public JSON view returned by `Create`, `AddWorkers`, `Status`, `Cancel`.
-    pub(crate) fn to_detail_json(&self) -> Value {
+    fn detail_json_with_limits(
+        &self,
+        max_excerpt_chars: Option<usize>,
+        include_owned_paths: bool,
+    ) -> Value {
         let workers: Vec<Value> = self
             .workers
             .iter()
             .map(|w| {
+                let excerpt = w
+                    .summary_excerpt
+                    .as_deref()
+                    .and_then(|text| match max_excerpt_chars {
+                        None => Some(text.to_owned()),
+                        Some(0) => None,
+                        Some(limit) => Some(text.chars().take(limit).collect()),
+                    });
+                let owned_paths: &[String] = if include_owned_paths {
+                    &w.owned_paths
+                } else {
+                    &[]
+                };
                 json!({
                     "roster_name": w.roster_name,
                     "agent_pubkey": w.agent_pubkey.to_hex(),
                     "thread_root": w.thread_root,
+                    "role": w.role,
+                    "owned_paths": owned_paths,
                     "link": format!("buzz://message?channel={}&id={}", self.channel_id, w.thread_root),
                     "state": w.state,
                     "attempts": w.attempts,
@@ -312,13 +352,13 @@ impl SwarmRecord {
                     "pod_uid": w.pod_uid,
                     "last_error_code": w.last_error_code,
                     "completion_event_id": w.completion_event_id,
-                    "summary_excerpt": w.summary_excerpt,
+                    "summary_excerpt": excerpt,
                     "started_at": w.started_at,
                     "finished_at": w.finished_at,
                 })
             })
             .collect();
-        json!({
+        let mut detail = json!({
             "swarm_id": self.swarm_id,
             "channel_id": self.channel_id,
             "parent_thread_root": self.parent_thread_root,
@@ -331,7 +371,64 @@ impl SwarmRecord {
             "updated_at": self.updated_at,
             "parent_summary_event_id": self.parent_summary_event_id,
             "workers": workers,
-        })
+        });
+        if !include_owned_paths {
+            detail["owned_paths_truncated"] = json!(true);
+        }
+        detail
+    }
+
+    /// Projected serialized size of the **untruncated**
+    /// `{"ok":true,"swarm":...}` detail reply including worst-case
+    /// post-admission runtime metadata growth for every currently unpopulated
+    /// optional worker field (240 4-byte UTF-8 summary excerpt, completion
+    /// event ID, sandbox/generation/pod IDs, error code, and timestamps).
+    pub(crate) fn projected_detail_response_bytes(&self) -> usize {
+        const SUMMARY_RESERVE: usize = 1_000;
+        const COMPLETION_ID_RESERVE: usize = 66;
+        const SANDBOX_NAME_RESERVE: usize = 48;
+        const GENERATION_RESERVE: usize = 48;
+        const POD_UID_RESERVE: usize = 40;
+        const ERROR_CODE_RESERVE: usize = 48;
+        const TIMESTAMP_RESERVE: usize = 12;
+
+        let full = self.detail_json_with_limits(None, true);
+        let current = serde_json::to_vec(&json!({"ok": true, "swarm": full}))
+            .map_or(usize::MAX, |bytes| bytes.len());
+        let reserve: usize = self
+            .workers
+            .iter()
+            .map(|w| {
+                usize::from(w.summary_excerpt.is_none()) * SUMMARY_RESERVE
+                    + usize::from(w.completion_event_id.is_none()) * COMPLETION_ID_RESERVE
+                    + usize::from(w.sandbox_name.is_none()) * SANDBOX_NAME_RESERVE
+                    + usize::from(w.generation.is_none()) * GENERATION_RESERVE
+                    + usize::from(w.pod_uid.is_none()) * POD_UID_RESERVE
+                    + usize::from(w.last_error_code.is_none()) * ERROR_CODE_RESERVE
+                    + usize::from(w.started_at.is_none()) * TIMESTAMP_RESERVE
+                    + usize::from(w.finished_at.is_none()) * TIMESTAMP_RESERVE
+            })
+            .sum();
+        current.saturating_add(reserve)
+    }
+
+    /// Public JSON view returned by `Create`, `AddWorkers`, `Status`, `Cancel`.
+    ///
+    /// Guarantees the resulting `{"ok":true,"swarm":...}` reply fits within
+    /// [`MAX_DETAIL_RESPONSE_BYTES`] by trimming `summary_excerpt` (and, as a
+    /// last-resort fallback for legacy oversized records, omitting
+    /// `owned_paths` with `owned_paths_truncated: true`) rather than returning
+    /// an unreadable oversized payload.
+    pub(crate) fn to_detail_json(&self) -> Value {
+        for (limit, include_paths) in [(None, true), (Some(80), true), (Some(0), true)] {
+            let detail = self.detail_json_with_limits(limit, include_paths);
+            if serde_json::to_vec(&json!({"ok": true, "swarm": &detail}))
+                .is_ok_and(|bytes| bytes.len() <= MAX_DETAIL_RESPONSE_BYTES)
+            {
+                return detail;
+            }
+        }
+        self.detail_json_with_limits(Some(0), false)
     }
 
     /// Compact JSON summary returned by `List`.

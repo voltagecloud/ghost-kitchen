@@ -45,6 +45,10 @@ pub const SWARM_ID: &str = "sandbox.voltage.cloud/swarm-id";
 pub const SWARM_WORKER: &str = "sandbox.voltage.cloud/swarm-worker";
 /// Optional parent thread root annotation for swarm fan-in reporting.
 pub const SWARM_PARENT_THREAD: &str = "sandbox.voltage.cloud/swarm-parent-thread";
+/// Optional assigned worker role (`builder` | `verifier` | `research`).
+pub const SWARM_ROLE: &str = "sandbox.voltage.cloud/swarm-role";
+/// Optional JSON array of repository-relative owned/focus paths for the worker.
+pub const SWARM_OWNED_PATHS: &str = "sandbox.voltage.cloud/swarm-owned-paths";
 /// Session identifier (equal to the generation).
 pub const SESSION: &str = "sandbox.voltage.cloud/session-id";
 /// Controller job session UUID (for example Order Up `coding_sessions.session`).

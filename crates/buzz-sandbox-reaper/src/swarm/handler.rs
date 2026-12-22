@@ -7,9 +7,9 @@ use buzz_backend_kubernetes::lifecycle::{
 };
 use buzz_backend_kubernetes::provider::{stop_named_generation, SandboxOptions, StopState};
 use buzz_session_control::swarm::{
-    format_list_cursor, parse_list_cursor, AddWorkersRequest, CreateRequest,
-    Request as SwarmRequest, WorkerSpec, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT,
-    MAX_LIST_RESPONSE_BYTES,
+    format_list_cursor, normalize_owned_paths, owned_paths_overlap, parse_list_cursor,
+    AddWorkersRequest, CreateRequest, Request as SwarmRequest, WorkerSpec, DEFAULT_LIST_LIMIT,
+    MAX_DETAIL_RESPONSE_BYTES, MAX_LIST_LIMIT, MAX_LIST_RESPONSE_BYTES,
 };
 use k8s_openapi::api::core::v1::Secret;
 use kube::{core::DynamicObject, Api};
@@ -74,7 +74,7 @@ pub(super) async fn dispatch(
             handle_create(manager, owner, requester, developer, create, coder).await
         }
         SwarmRequest::AddWorkers(add) => {
-            handle_add_workers(manager, owner, requester, developer, add).await
+            handle_add_workers(manager, owner, requester, developer, add, coder).await
         }
         SwarmRequest::Status { swarm_id } => {
             handle_status(manager, owner, developer, &swarm_id).await
@@ -154,27 +154,32 @@ async fn verify_workers(
 fn build_worker_records(workers: Vec<WorkerSpec>) -> Vec<WorkerRecord> {
     workers
         .into_iter()
-        .map(|spec| WorkerRecord {
-            roster_name: spec.roster_name,
-            agent_pubkey: spec.agent_pubkey,
-            thread_root: spec.trigger.id.to_hex(),
-            trigger: spec.trigger,
-            state: WorkerState::Queued,
-            attempts: 0,
-            retry_after: 0,
-            claim_id: None,
-            claim_expires_at: None,
-            stop_requested: false,
-            sandbox_name: None,
-            generation: None,
-            pod_uid: None,
-            last_error_code: None,
-            completion_event_id: None,
-            summary_excerpt: None,
-            started_at: None,
-            finished_at: None,
-            each_notified: false,
-            pending_each_event: None,
+        .map(|spec| {
+            let owned_paths = normalize_owned_paths(&spec.owned_paths).unwrap_or_default();
+            WorkerRecord {
+                roster_name: spec.roster_name,
+                agent_pubkey: spec.agent_pubkey,
+                thread_root: spec.trigger.id.to_hex(),
+                trigger: spec.trigger,
+                role: spec.role,
+                owned_paths,
+                state: WorkerState::Queued,
+                attempts: 0,
+                retry_after: 0,
+                claim_id: None,
+                claim_expires_at: None,
+                stop_requested: false,
+                sandbox_name: None,
+                generation: None,
+                pod_uid: None,
+                last_error_code: None,
+                completion_event_id: None,
+                summary_excerpt: None,
+                started_at: None,
+                finished_at: None,
+                each_notified: false,
+                pending_each_event: None,
+            }
         })
         .collect()
 }
@@ -198,6 +203,8 @@ fn build_initial_spec(create: &CreateRequest, relay: &str) -> InitialCreateSpec 
                 roster_name: w.roster_name.clone(),
                 agent_pubkey: w.agent_pubkey,
                 thread_root: w.trigger.id.to_hex(),
+                role: w.role,
+                owned_paths: normalize_owned_paths(&w.owned_paths).unwrap_or_default(),
             })
             .collect(),
     }
@@ -225,7 +232,13 @@ fn matches_existing_create(existing: &SwarmRecord, expected: &InitialCreateSpec)
                 e.roster_name == w.roster_name
                     && e.agent_pubkey == w.agent_pubkey
                     && e.thread_root == w.thread_root
+                    && e.role == w.role
+                    && e.owned_paths == w.owned_paths
             })
+}
+
+fn detail_response_fits(record: &SwarmRecord) -> bool {
+    record.projected_detail_response_bytes() <= MAX_DETAIL_RESPONSE_BYTES
 }
 
 async fn handle_create(
@@ -321,21 +334,6 @@ async fn handle_create(
         return refused;
     }
 
-    // Phase 1: atomically reserve a pending slot (admitted = false) with a
-    // unique token in the owner-index Secret.
-    let reservation = match store::reserve_owner_slot(
-        &manager.cluster(),
-        &developer.namespace,
-        owner,
-        &create.swarm_id,
-        limits.max_active_swarms_per_owner,
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(error) => return store_err(error),
-    };
-
     let now = Timestamp::now().as_secs();
     let record = SwarmRecord {
         version: 1,
@@ -360,6 +358,27 @@ async fn handle_create(
         parent_summary_event_id: None,
         pending_summary_event: None,
         parent_summary_attempts: 0,
+    };
+    if !detail_response_fits(&record) {
+        return err(
+            "swarm_too_large",
+            "swarm detail response exceeds session-control size limit",
+        );
+    }
+
+    // Phase 1: atomically reserve a pending slot (admitted = false) with a
+    // unique token in the owner-index Secret.
+    let reservation = match store::reserve_owner_slot(
+        &manager.cluster(),
+        &developer.namespace,
+        owner,
+        &create.swarm_id,
+        limits.max_active_swarms_per_owner,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(error) => return store_err(error),
     };
 
     match store::create(&manager.cluster(), &developer.namespace, &record).await {
@@ -496,6 +515,8 @@ fn is_exact_add_replay(existing: &SwarmRecord, candidates: &[WorkerRecord]) -> b
                 prev.roster_name == c.roster_name
                     && prev.agent_pubkey == c.agent_pubkey
                     && prev.thread_root == c.thread_root
+                    && prev.role == c.role
+                    && prev.owned_paths == c.owned_paths
             })
         })
 }
@@ -506,6 +527,7 @@ async fn handle_add_workers(
     requester: PublicKey,
     developer: &Developer,
     add: AddWorkersRequest,
+    coder: Option<PublicKey>,
 ) -> Value {
     let existing = match store::get(&manager.cluster(), &developer.namespace, &add.swarm_id).await {
         Ok(Some(stored)) => stored,
@@ -514,6 +536,12 @@ async fn handle_add_workers(
     };
     if existing.record.owner != owner {
         return err("unauthorized_owner", "swarm belongs to a different owner");
+    }
+    if coder.is_some() && existing.record.coder != coder {
+        return err(
+            "delegation_denied",
+            "a live parent and its own worker scope are required",
+        );
     }
     if let Err(validation) = add.validate(&existing.record.channel_id) {
         return err("swarm_invalid", &validation.to_string());
@@ -557,6 +585,13 @@ async fn handle_add_workers(
                 reject_reason = Some(("unauthorized_owner", "swarm belongs to a different owner"));
                 return Ok(false);
             }
+            if coder.is_some() && rec.coder != coder {
+                reject_reason = Some((
+                    "delegation_denied",
+                    "a live parent and its own worker scope are required",
+                ));
+                return Ok(false);
+            }
             if is_exact_add_replay(rec, &new_records) {
                 return Ok(false);
             }
@@ -576,6 +611,8 @@ async fn handle_add_workers(
                 {
                     if prev.thread_root == candidate.thread_root
                         && prev.agent_pubkey == candidate.agent_pubkey
+                        && prev.role == candidate.role
+                        && prev.owned_paths == candidate.owned_paths
                     {
                         // Idempotent retry of an already-added worker.
                         continue;
@@ -597,6 +634,18 @@ async fn handle_add_workers(
                     ));
                     return Ok(false);
                 }
+                if candidate.holds_write_ownership()
+                    && rec.workers.iter().any(|prev| {
+                        prev.holds_write_ownership()
+                            && owned_paths_overlap(&prev.owned_paths, &candidate.owned_paths)
+                    })
+                {
+                    reject_reason = Some((
+                        "swarm_overlapping_paths",
+                        "builder workers in the same swarm cannot claim overlapping owned_paths",
+                    ));
+                    return Ok(false);
+                }
                 to_append.push(candidate.clone());
             }
             if rec.workers.len() + to_append.len() > limits.max_workers_per_swarm {
@@ -609,7 +658,16 @@ async fn handle_add_workers(
             if to_append.is_empty() {
                 return Ok(false);
             }
+            let prev_len = rec.workers.len();
             rec.workers.extend(to_append);
+            if !detail_response_fits(rec) {
+                rec.workers.truncate(prev_len);
+                reject_reason = Some((
+                    "swarm_too_large",
+                    "swarm detail response would exceed session-control size limit",
+                ));
+                return Ok(false);
+            }
             rec.refresh_state(Timestamp::now().as_secs());
             Ok(true)
         },

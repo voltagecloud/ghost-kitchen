@@ -140,6 +140,8 @@ mod tests {
                 swarm_id: id,
                 worker: "worker-1".into(),
                 parent_thread_root: None,
+                role: None,
+                owned_paths: Vec::new(),
             },
         };
         assert!(parent.accepts(&trigger));
@@ -232,6 +234,8 @@ mod tests {
                 swarm_id: id,
                 worker: "worker-1".into(),
                 parent_thread_root: None,
+                role: None,
+                owned_paths: Vec::new(),
             },
         }));
         let (denial, humans) = dispatch_refusal_with_requester(&ctx, &mut batch).await;
@@ -292,6 +296,8 @@ mod tests {
             swarm_id: uuid::Uuid::new_v4().to_string(),
             worker: "a".into(),
             parent_thread_root: None,
+            role: None,
+            owned_paths: Vec::new(),
         });
         assert!(server(&config, &lookup).is_none());
         let servers = crate::mcp_servers_with_env(&config, |key| match key {

@@ -1,9 +1,30 @@
 //! Provider-only MCP personality. It deliberately exposes no shell, generic
 //! relay operations or path parameters, and never connects to the tools socket.
 use super::*;
-use buzz_cli::CoderSwarm;
+use buzz_cli::{CoderSwarm, CoderTask, WorkerRole};
 use schemars::JsonSchema;
 use serde::Deserialize;
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Role {
+    /// Sole writer for the declared owned_paths; do not edit files outside that slice.
+    Builder,
+    /// Read-only independent verifier; check requirements independently and return defects/diffs.
+    Verifier,
+    /// Read-only investigator; report grounded findings without editing files.
+    Research,
+}
+
+impl From<Role> for WorkerRole {
+    fn from(role: Role) -> Self {
+        match role {
+            Role::Builder => WorkerRole::Builder,
+            Role::Verifier => WorkerRole::Verifier,
+            Role::Research => WorkerRole::Research,
+        }
+    }
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -12,6 +33,25 @@ struct Task {
     persona: String,
     /// Self-contained task and expected result, at most 8192 bytes.
     brief: String,
+    /// Optional explicit worker role: builder, verifier, or research.
+    #[serde(default)]
+    role: Option<Role>,
+    /// Optional repository-relative paths (no leading '/' or '..'). Builders in
+    /// the same swarm cannot overlap owned_paths; verifiers and research
+    /// workers may overlap read-only.
+    #[serde(default)]
+    owned_paths: Vec<String>,
+}
+
+impl From<Task> for CoderTask {
+    fn from(task: Task) -> Self {
+        Self {
+            persona: task.persona,
+            brief: task.brief,
+            role: task.role.map(WorkerRole::from),
+            owned_paths: task.owned_paths,
+        }
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -29,6 +69,15 @@ struct Handoff {
 struct Spawn {
     title: String,
     /// One to eight workers, up to 24000 bytes of briefs in total.
+    tasks: Vec<Task>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Add {
+    /// Active swarm UUID returned by spawn.
+    swarm_id: String,
+    /// One to eight additional workers, up to 24000 bytes of briefs in total.
     tasks: Vec<Task>,
 }
 
@@ -84,14 +133,25 @@ impl Swarm {
     }
 
     #[tool(
-        description = "Delegate independent tasks to registered Buzz personas. Each gets its own routed Sandbox and thread in this channel. Share only channel-safe information. Return the swarm ID and roster."
+        description = "Delegate independent tasks to registered Buzz personas after inspecting read-only. Start minimal and use add later if more parallel work emerges. Set role (builder, verifier, or research) and disjoint owned_paths for builders. Each gets its own routed Sandbox and thread in this channel. Share only channel-safe information. Return the swarm ID and roster."
     )]
     async fn spawn(&self, Parameters(p): Parameters<Spawn>) -> Result<String, ErrorData> {
         result(
             self.client
-                .spawn(
-                    p.title,
-                    p.tasks.into_iter().map(|t| (t.persona, t.brief)).collect(),
+                .spawn_tasks(p.title, p.tasks.into_iter().map(CoderTask::from).collect())
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Append additional workers to one of your active swarms without over-spawning upfront. Checks active roster names, worker limits, and disjoint builder owned_paths."
+    )]
+    async fn add(&self, Parameters(p): Parameters<Add>) -> Result<String, ErrorData> {
+        result(
+            self.client
+                .add(
+                    p.swarm_id,
+                    p.tasks.into_iter().map(CoderTask::from).collect(),
                 )
                 .await,
         )

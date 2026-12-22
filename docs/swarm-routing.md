@@ -90,11 +90,14 @@ channel-safe information in briefs and follow-ups.
 | --- | --- | --- |
 | `personas` | `{}` | Remote persona names and public keys, including your own key under `self` |
 | `connector_access` | `{}` | Supported apps verified together on eligible Codex accounts. Only available to an opted-in interactive parent. See [questions about tools](work-account-routing.md#questions-about-tools). |
-| `spawn` | `{"title":"Parser checks","tasks":[{"persona":"Tyr","brief":"Review the parser at revision abc123 and report issues."}]}` | Swarm ID, roster names and worker links |
+| `spawn` | `{"title":"Parser checks","tasks":[{"persona":"Tyr","role":"verifier","owned_paths":["crates/parser"],"brief":"Review the parser at revision abc123 and report issues."}]}` | Swarm ID, roster names and worker links |
+| `add` | `{"swarm_id":"<id>","tasks":[{"persona":"Brokkr","role":"builder","owned_paths":["crates/retry"],"brief":"Fix retry edge case at abc123 and push."}]}` | Updated swarm with appended workers |
 | `status` | `{"swarm_id":"<id>"}` | State of each worker |
 | `message` | `{"swarm_id":"<id>","worker":"tyr-1","message":"Check empty input too."}` | Relay receipt for the running worker |
 | `status` | `{"swarm_id":"<id>","worker":"tyr-1"}` | Recent signed replies from that worker thread |
 | `cancel` | `{"swarm_id":"<id>","worker":"tyr-1"}` | Stop one worker, or omit `worker` to stop the whole swarm |
+
+Before calling `spawn`, inspect read-only and keep the task single-agent unless deliverables separate cleanly into disjoint paths. Start minimal and use `add` later rather than over-spawning upfront. Each task accepts optional `role` (`builder`, `verifier`, or `research`) and repository-relative `owned_paths`. Active `builder` (or unspecified-role) workers in the same swarm cannot claim overlapping `owned_paths`; read-only `verifier` and `research` workers may overlap builder paths. The manager propagates `BUZZ_SWARM_ROLE` and `BUZZ_SWARM_OWNED_PATHS` post-fingerprint into each worker's `<swarm-worker>` prompt section.
 
 A delegated worker gets only the `reply` tool. It takes `{"message":"<answer or blocker>"}` and posts a signed response in that worker's thread.
 The worker shell does not receive the persona signing key.
