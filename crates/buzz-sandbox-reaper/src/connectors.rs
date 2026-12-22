@@ -115,6 +115,67 @@ const MEETINGS: &[&str] = &[
     "calls",
 ];
 
+// An app can be part of a tool name. "Contact search tool" describes
+// a capability even though both "check" and "search" are routing verbs.
+// Match the whole request after the question, never a prefix of an action.
+fn asks_about_tools(words: &[&str]) -> bool {
+    let (noun, status) = match words {
+        [rest @ .., "is" | "are", "available" | "installed" | "enabled"] => (rest, true),
+        [rest @ .., "available" | "installed" | "enabled" | "check"] => (rest, true),
+        _ => (words, false),
+    };
+    let [description @ .., "tool" | "tools" | "connector" | "connectors"] = noun else {
+        return false;
+    };
+    let Some(start) = description
+        .iter()
+        .position(|word| App::named(word).is_some() || *word == "google")
+    else {
+        return false;
+    };
+    let (prefix, app) = description.split_at(start);
+    let modifiers = match app {
+        ["google", "drive", rest @ ..] => rest,
+        [first, rest @ ..] if App::named(first).is_some() => rest,
+        _ => return false,
+    };
+    tool_question_prefix(prefix, status)
+        && matches!(
+            modifiers,
+            [] | ["search" | "lookup"]
+                | [
+                    "contact" | "contacts" | "crm" | "email" | "file" | "message",
+                    "search" | "lookup"
+                ]
+        )
+}
+
+// Once a routing verb occurs, consume the entire phrase up to the app.
+// An object before the tool (e.g. "check Alex's email with") is work.
+fn tool_question_prefix(prefix: &[&str], status: bool) -> bool {
+    let prefix = match prefix {
+        [rest @ .., "a" | "an" | "any" | "the" | "your"] => rest,
+        _ => prefix,
+    };
+    let start = prefix.iter().position(|word| ACTIONS.contains(word));
+    let cue = match start {
+        Some(i) => &prefix[i..],
+        None => return status || matches!(prefix, [.., "have" | "has" | "see" | "got"]),
+    };
+    let cue = match cue {
+        ["check", "if" | "whether", rest @ ..] | ["check", rest @ ..] => rest,
+        _ => cue,
+    };
+    matches!(
+        cue,
+        [] | ["you", "have" | "see"]
+            | ["you", "can", "see"]
+            | ["there", "is"]
+            | ["you", "have", "access", "to"]
+            | ["access", "to"]
+    )
+}
+
 // "Do you have access to X or Y?" asks for an inventory, not a
 // requirement that *both* apps be present on a single subscription.
 // A separate action in the same clause still needs normal routing.
@@ -193,7 +254,10 @@ pub(crate) fn requested(text: &str) -> Apps {
                 .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'' && c != '’')
                 .filter(|s| !s.is_empty())
                 .collect();
-            if words.iter().any(|w| DISCUSSION.contains(w)) || asks_about_access(&words) {
+            if words.iter().any(|w| DISCUSSION.contains(w))
+                || asks_about_access(&words)
+                || asks_about_tools(&words)
+            {
                 continue;
             }
             for (i, word) in words.iter().enumerate() {
@@ -362,6 +426,45 @@ mod tests {
             (
                 "Can you access Google Drive and attach the contract to HubSpot?",
                 vec![GoogleDrive, HubSpot],
+            ),
+            (
+                "Check whether you have a HubSpot contact search tool.",
+                vec![],
+            ),
+            (
+                "@Tony do you have access to the HubSpot contact search tool?",
+                vec![],
+            ),
+            (
+                "Verify whether the HubSpot CRM search tool is available",
+                vec![],
+            ),
+            ("Tony: retry HubSpot contact search tool check", vec![]),
+            (
+                "Does your account have a Google Drive file search tool?",
+                vec![],
+            ),
+            (
+                "Do you have a HubSpot contact search tool? Search Gmail for Joe.",
+                vec![Gmail],
+            ),
+            (
+                "Check whether you have a HubSpot contact search tool and find Joe",
+                vec![HubSpot],
+            ),
+            ("Use the HubSpot contact search tool", vec![HubSpot]),
+            ("Search HubSpot contacts", vec![HubSpot]),
+            (
+                "Check Alex’s email with the HubSpot contact search tool",
+                vec![HubSpot],
+            ),
+            (
+                "Check whether Alex is a customer using the HubSpot contact search tool.",
+                vec![HubSpot],
+            ),
+            (
+                "Check HubSpot contacts and search Gmail tools",
+                vec![Gmail, HubSpot],
             ),
             ("Can you access Slack?", vec![]),
             ("Can you use Gmail or Google Drive?", vec![]),

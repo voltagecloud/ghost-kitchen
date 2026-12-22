@@ -132,7 +132,7 @@ For a read-only pilot, start a new conversation and ask “Use Gmail to check wh
 
 #### Questions about tools
 
-Ask “What plugins can you use?” or “Do you have access to HubSpot or DocuSign?” in an owner-started channel thread. The agent should inspect its local tools and call `buzz-swarm`'s `connector_access` tool for a fresh report, including when it is running on Claude. Asking about access does not require both apps on the same account. An action such as “Search HubSpot and send a DocuSign envelope” still needs both together.
+Ask “What plugins can you use?” or “Do you have access to HubSpot or DocuSign?” in an owner-started channel thread. The agent should inspect its local tools and call `buzz-swarm`'s `connector_access` tool for a fresh report, including when it is running on Claude. A question such as “Check whether you have a HubSpot contact search tool” also starts the worker for discovery, even if no eligible account has HubSpot. Ask for the verified groups separately from the tools in this session. Asking about access does not require both apps on the same account. An action such as “Search HubSpot and send a DocuSign envelope” still needs both together.
 
 The tool checks the supported apps on this persona's ready, unexpired Codex accounts in the automatic pool, excluding quota holds. Each group in `verified_groups` contains apps verified together. Groups omit account names and identifiers. A complete check can find no apps. A partial check confirms the listed apps only. If no account is eligible or the check fails, report that limitation. Never infer that the owner has no connections from a local tool list. The check does not open records, start a worker, change a pin or verify permission to take an action.
 

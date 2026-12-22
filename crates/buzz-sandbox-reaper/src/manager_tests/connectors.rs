@@ -172,6 +172,38 @@ async fn connector_access_respects_owner_overrides_and_does_not_accept_an_accoun
 }
 
 #[tokio::test]
+async fn tool_question_starts_with_discovery_but_a_real_search_still_needs_the_app() {
+    for (signer, delegated) in [(owner(), None), (gateway(), Some(delegation(None)))] {
+        let mut f = fixture(Value::Null).await;
+        enable_connectors(&mut f, Ok(Default::default()));
+        let event = connector_event(
+            &signer,
+            "@agent check whether you have a HubSpot contact search tool.",
+        );
+        let response = f.mention(&event, delegated.as_ref()).await;
+        assert_eq!(response["ok"], true, "{response}");
+        let env = f.launch_env(&f.sandbox());
+        assert_eq!(env["BUZZ_CODER_CONNECTOR_ACCESS"], "1");
+        let key = Keys::parse(&env["BUZZ_CODER_SECRET"]).unwrap();
+        let answer = ask(&f, &event, &key).await;
+        assert_eq!(answer["status"], "complete", "{answer}");
+        assert_eq!(answer["verified_groups"], json!([]));
+
+        for text in [
+            "@agent use the HubSpot contact search tool to find Alex",
+            "@agent check Alex’s email with the HubSpot contact search tool",
+        ] {
+            let mut f = fixture(Value::Null).await;
+            enable_connectors(&mut f, Ok(Default::default()));
+            let event = connector_event(&signer, text);
+            let response = f.mention(&event, delegated.as_ref()).await;
+            assert_eq!(response["code"], "work_account_apps_missing", "{response}");
+            f.no_sandbox();
+        }
+    }
+}
+
+#[tokio::test]
 async fn connectors_route_an_owner_or_gateway_mention_to_codex_with_the_same_persona() {
     use crate::connectors::App::*;
     for (signer, delegated) in [(owner(), None), (gateway(), Some(delegation(None)))] {
