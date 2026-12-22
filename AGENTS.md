@@ -202,48 +202,29 @@ Also:
 
 ## Review rules
 
-These are the defects reviewers find most often. Apply them before you write
-code; reviewers check against them.
+Reviewers check these first. Patterns and examples:
+[.agents/skills/review-rules/SKILL.md](.agents/skills/review-rules/SKILL.md).
+Order Up gates: [.agents/skills/order-up-review/SKILL.md](.agents/skills/order-up-review/SKILL.md).
 
 1. **Every caught failure leaves a durable retry record or propagates.** Never
-   catch, log, and return success. Never turn a terminal failure into an
-   authoritative success or empty result. Never delete the journal an
-   operation depends on before its retry has succeeded. If a partial failure
-   can orphan committed state, schedule its cleanup durably.
-
+   catch, log, and return success; never turn a failure into success or an
+   empty result; never delete the journal before the retry succeeds.
 2. **Fence async results by generation; clear derived metadata on every
-   removal path.** A completing probe or fetch must check that it is still the
-   newest before writing its result. Metadata attached to synthetic state must
-   be updated or cleared on every path that removes or refreshes that state;
-   enumerate the paths and test each. Backfill and live subscriptions must
-   overlap; a gap between a finite history REQ and the live subscription
-   drops events.
-
-3. **Regression tests bind the production seam and can fail.** A guard whose
-   removal fails no test protects nothing. Test the production code path, not
-   a test-only helper. See "Review-proven test standards" in
-   [TESTING.md](TESTING.md).
-
-4. **Bound every resource, loop, and process tree.** Cap captured output.
-   Containment failures are errors, not warnings. Retry and re-subscribe loops
-   need backoff and a terminal state; check zero-delay edge cases.
-
-5. **One user action is one atomic persist.** N independent durable writes
-   for one action leave torn state on partial failure. Persist one snapshot,
-   or order the writes so every prefix is consistent and the rest is retried
-   durably (rule 1).
-
-6. **A guard must not hide the only way to recover.** Before you add a
-   visibility predicate or state fence, ask: if the state it assumes goes
-   wrong, can the user still get back?
-
-7. **New UI has explicit accessibility semantics.** This applies to Paseo
-   plugin UI and the web bundles: one owner per actionable label, no
-   duplicate screen-reader stops, and semantics for every interactive element.
-
+   removal path.** Check the result is still the newest before writing.
+   Backfill and live subscriptions must overlap.
+3. **Regression tests bind the production seam and can fail.** If removing
+   the guard fails no test, it protects nothing. See "Review-proven test
+   standards" in [TESTING.md](TESTING.md).
+4. **Bound every resource, loop, and process tree.** Cap output, storage, and
+   replay batches. Retry loops need backoff and a terminal state.
+5. **One user action is one atomic persist.** Persist one snapshot, or order
+   writes so every prefix is consistent and the rest retries durably (rule 1).
+6. **A guard must not hide the only way to recover.** If the state it assumes
+   goes wrong, the user must still be able to get back.
+7. **New UI has explicit accessibility semantics.** One owner per actionable
+   label, no duplicate screen-reader stops.
 8. **Every input modality is a first-class path.** Keyboard, pointer, and
-   hotkey paths must not diverge (for example, a guard that ignores
-   `shiftKey`). Test the non-primary modalities.
+   hotkey paths must not diverge; test the non-primary ones.
 
 ---
 
