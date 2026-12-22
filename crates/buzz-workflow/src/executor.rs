@@ -662,6 +662,7 @@ where
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_action_with_claim(
     step: &Step,
     action: &ActionDef,
@@ -772,12 +773,17 @@ async fn dispatch_action_with_claim(
                             ));
                         }
                     };
-                    let stored_definition: WorkflowDef =
-                        serde_json::from_value(workflow.definition).map_err(|_| {
-                            WorkflowError::InvalidDefinition(
-                                "SendMessage: stored definition is invalid".into(),
-                            )
-                        })?;
+                    // Always prove scheduled-prompt authorship against the freshly loaded
+                    // workflow row so an owner editing or removing a scheduled message
+                    // revokes authority immediately rather than honoring a stale run snapshot.
+                    let stored_definition = serde_json::from_value::<WorkflowDef>(
+                        workflow.definition,
+                    )
+                    .map_err(|_| {
+                        WorkflowError::InvalidDefinition(
+                            "SendMessage: stored definition is invalid".into(),
+                        )
+                    })?;
                     let authorship = crate::action_sink::MessageAuthorship::for_step(
                         &stored_definition,
                         &step.id,
@@ -967,12 +973,13 @@ pub(crate) fn parse_duration_secs(duration: &str) -> Result<u64, WorkflowError> 
 /// Resolve `host` to IP addresses and reject if any are private/reserved.
 ///
 /// Uses the OS resolver (blocking, run on a threadpool via `spawn_blocking`).
-/// Rejects the request if DNS resolution fails or returns zero addresses.
-///
-/// Returns the first validated IP address so the caller can pin DNS resolution
-/// in the HTTP client, preventing DNS rebinding TOCTOU attacks.
+/// Rejects the request if DNS resolution fails, returns zero addresses, or
+/// resolves to any private/reserved address.
 #[cfg(feature = "reqwest")]
-async fn check_ssrf(host: &str, port: u16) -> Result<std::net::IpAddr, WorkflowError> {
+async fn resolve_public_addrs(
+    host: &str,
+    port: u16,
+) -> Result<Vec<std::net::IpAddr>, WorkflowError> {
     let addr_str = format!("{host}:{port}");
     let addrs: Vec<std::net::IpAddr> = tokio::task::spawn_blocking(move || {
         use std::net::ToSocketAddrs;
@@ -1000,12 +1007,102 @@ async fn check_ssrf(host: &str, port: u16) -> Result<std::net::IpAddr, WorkflowE
         }
     }
 
-    Ok(addrs[0])
+    Ok(addrs)
+}
+
+/// Custom DNS resolver for the shared webhook `reqwest::Client`.
+///
+/// Validating every resolved address inside `reqwest::dns::Resolve` connects
+/// directly to the validated IPs with zero DNS-rebinding TOCTOU window while
+/// reusing a single TLS/connector pool across webhook calls.
+#[cfg(feature = "reqwest")]
+struct SsrfSafeResolver;
+
+#[cfg(feature = "reqwest")]
+impl reqwest::dns::Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs = resolve_public_addrs(&host, 0)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+            let iter: reqwest::dns::Addrs =
+                Box::new(addrs.into_iter().map(|ip| std::net::SocketAddr::new(ip, 0)));
+            Ok(iter)
+        })
+    }
+}
+
+/// Returns the shared SSRF-safe `reqwest::Client` used by `call_webhook_impl`.
+///
+/// Reuses one rustls config + connector pool while enforcing no-proxy,
+/// no-redirects, 10s timeout, and SSRF-validated DNS resolution on every new
+/// connection. Callers still check literal IP URLs up front because hyper's
+/// connector bypasses DNS resolution for IP literals.
+#[cfg(feature = "reqwest")]
+fn shared_webhook_client() -> Result<reqwest::Client, WorkflowError> {
+    use std::sync::OnceLock;
+    use std::time::Duration;
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        // A system proxy would resolve the original hostname itself,
+        // bypassing the SSRF-checked DNS resolver.
+        .no_proxy()
+        // Disable redirects — a redirect to an internal host bypasses SSRF checks.
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(SsrfSafeResolver)
+        .build()
+        .map_err(|e| WorkflowError::WebhookError(format!("failed to build HTTP client: {e}")))?;
+    let _ = CLIENT.set(client.clone());
+    Ok(CLIENT.get().cloned().unwrap_or(client))
+}
+
+#[cfg(feature = "reqwest")]
+fn format_webhook_send_error(err: reqwest::Error) -> WorkflowError {
+    let mut source = std::error::Error::source(&err);
+    while let Some(cur) = source {
+        if let Some(WorkflowError::WebhookError(msg)) = cur.downcast_ref::<WorkflowError>() {
+            return WorkflowError::WebhookError(msg.clone());
+        }
+        source = cur.source();
+    }
+    WorkflowError::WebhookError(err.to_string())
 }
 
 /// Maximum response body size for webhook calls (1 MiB).
 #[cfg(feature = "reqwest")]
 const WEBHOOK_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Maximum response body size for internal reaction API calls (64 KiB).
+#[cfg(feature = "reqwest")]
+const REACTION_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Read a response body incrementally, rejecting before extending the buffer if
+/// the incoming chunk would push the total past `max_bytes`.
+#[cfg(feature = "reqwest")]
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, WorkflowError> {
+    let mut body_bytes = Vec::new();
+    while let Some(bytes) = resp
+        .chunk()
+        .await
+        .map_err(|e| WorkflowError::WebhookError(format!("reading response body: {e}")))?
+    {
+        if body_bytes.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(WorkflowError::WebhookError(format!(
+                "response body exceeds {max_bytes} byte limit"
+            )));
+        }
+        body_bytes.extend_from_slice(&bytes);
+    }
+    Ok(body_bytes)
+}
 
 #[cfg(feature = "reqwest")]
 async fn call_webhook_impl(
@@ -1014,9 +1111,6 @@ async fn call_webhook_impl(
     headers: &Option<std::collections::HashMap<String, String>>,
     body: &Option<String>,
 ) -> Result<JsonValue, WorkflowError> {
-    use reqwest::Client;
-    use std::time::Duration;
-
     let parsed_url = reqwest::Url::parse(url)
         .map_err(|e| WorkflowError::WebhookError(format!("invalid URL: {e}")))?;
 
@@ -1024,30 +1118,26 @@ async fn call_webhook_impl(
         .host_str()
         .ok_or_else(|| WorkflowError::WebhookError("URL has no host".into()))?;
 
-    // Default ports: 443 for https, 80 for http.
-    let port = parsed_url.port_or_known_default().unwrap_or(80);
+    // Hyper bypasses the custom DNS resolver for literal IP URLs, so reject
+    // private/reserved IPv4 and bracketed IPv6 literals explicitly up front.
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+        if buzz_core::network::is_private_ip(&ip) {
+            return Err(WorkflowError::WebhookError(format!(
+                "SSRF blocked: '{host}' resolved to private/reserved address {ip}"
+            )));
+        }
+    }
 
-    let safe_ip = check_ssrf(host, port).await?;
-
-    // Client is built per-request because `resolve()` pins DNS for a specific host.
-    // This disables connection pooling but is required for SSRF safety: without
-    // pinning, reqwest performs its own DNS resolution which could return a
-    // different address than the one validated above (DNS rebinding TOCTOU).
-    let client = Client::builder()
-        .timeout(Duration::from_secs(10))
-        // A system proxy would resolve the original hostname itself, bypassing
-        // the validated and pinned address above.
-        .no_proxy()
-        // Disable redirects — a redirect to an internal host bypasses the SSRF check.
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve(host, std::net::SocketAddr::new(safe_ip, port))
-        .build()
-        .map_err(|e| WorkflowError::WebhookError(e.to_string()))?;
+    let client = shared_webhook_client()?;
 
     let method_parsed = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|e| WorkflowError::WebhookError(e.to_string()))?;
 
-    let mut req = client.request(method_parsed, url);
+    let mut req = client.request(method_parsed, parsed_url);
 
     if let Some(hdrs) = headers {
         for (k, v) in hdrs {
@@ -1059,37 +1149,13 @@ async fn call_webhook_impl(
         req = req.body(b.clone());
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| WorkflowError::WebhookError(e.to_string()))?;
+    let resp = req.send().await.map_err(format_webhook_send_error)?;
 
     let status = resp.status().as_u16();
 
     // Read incrementally to prevent OOM from a malicious server returning a
-    // multi-GB payload. `resp.bytes()` would buffer the entire body before we
-    // could check the size; chunked reading lets us abort early.
-    let mut body_bytes = Vec::new();
-    let mut resp = resp;
-    loop {
-        let chunk = resp
-            .chunk()
-            .await
-            .map_err(|e| WorkflowError::WebhookError(format!("reading response body: {e}")))?;
-        match chunk {
-            Some(bytes) => {
-                body_bytes.extend_from_slice(&bytes);
-                if body_bytes.len() > WEBHOOK_MAX_RESPONSE_BYTES {
-                    return Err(WorkflowError::WebhookError(format!(
-                        "response body exceeds {} byte limit",
-                        WEBHOOK_MAX_RESPONSE_BYTES
-                    )));
-                }
-            }
-            None => break,
-        }
-    }
-
+    // multi-GB payload, checking the cap before extending the buffer.
+    let body_bytes = read_bounded_response_bytes(resp, WEBHOOK_MAX_RESPONSE_BYTES).await?;
     let body_text = String::from_utf8_lossy(&body_bytes).into_owned();
 
     Ok(serde_json::json!({
@@ -1142,18 +1208,18 @@ async fn add_reaction_impl(message_id: &str, emoji: &str) -> Result<JsonValue, W
     let status = resp.status();
 
     if !status.is_success() {
-        let body = resp
-            .text()
+        let body = read_bounded_response_bytes(resp, REACTION_MAX_RESPONSE_BYTES)
             .await
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_else(|_| "<unreadable>".to_owned());
         return Err(WorkflowError::WebhookError(format!(
             "AddReaction: relay returned {status} for message {message_id}: {body}"
         )));
     }
 
-    let body_text = resp.text().await.unwrap_or_else(|_| String::new());
-    let body_json: JsonValue = serde_json::from_str(&body_text)
-        .unwrap_or_else(|_| serde_json::json!({ "raw": body_text }));
+    let body_bytes = read_bounded_response_bytes(resp, REACTION_MAX_RESPONSE_BYTES).await?;
+    let body_json: JsonValue = serde_json::from_slice(&body_bytes)
+        .unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(&body_bytes) }));
 
     Ok(serde_json::json!({
         "added": true,
@@ -1437,30 +1503,29 @@ async fn execute_steps(
         };
 
         if let Some(lease) = lease.as_deref_mut() {
-            lease.check_connection().await.map_err(|error| {
-                (
+            if let Err(error) = lease.check_connection().await {
+                return Err((
                     WorkflowError::from(error),
                     crate::PartialProgress {
                         step_index: i,
-                        trace: trace.clone(),
+                        trace,
                     },
-                )
-            })?;
+                ));
+            }
         }
         if let Some(claim) = claim {
-            let current = engine
-                .db
-                .workflow_claim_is_current(claim)
-                .await
-                .map_err(|error| {
-                    (
+            let current = match engine.db.workflow_claim_is_current(claim).await {
+                Ok(current) => current,
+                Err(error) => {
+                    return Err((
                         WorkflowError::from(error),
                         crate::PartialProgress {
                             step_index: i,
-                            trace: trace.clone(),
+                            trace,
                         },
-                    )
-                })?;
+                    ));
+                }
+            };
             if !current {
                 return Err((
                     WorkflowError::Database("continuation generation is no longer current".into()),
@@ -1539,7 +1604,7 @@ async fn execute_steps(
                         ))
                     }
                 };
-                let persist = async {
+                let prepared = async {
                     crate::schema::validate_approver_selector(from)?;
                     let seconds = parse_duration_secs(timeout.as_deref().unwrap_or("24h"))?;
                     let seconds = i64::try_from(seconds).map_err(|_| {
@@ -1559,46 +1624,78 @@ async fn execute_steps(
                             )
                         })?;
                     let run = engine.db.get_workflow_run(community_id, run_id).await?;
-                    let mut full_trace =
-                        run.execution_trace.as_array().cloned().unwrap_or_default();
-                    full_trace.extend(trace.clone());
-                    full_trace.push(serde_json::json!({
-                        "step_id": step.id, "status": "waiting_approval",
-                        "request": resolved_action,
-                    }));
-                    let persisted = engine
-                        .db
-                        .suspend_workflow_run(
-                            buzz_db::workflow::CreateApprovalParams {
-                                community_id,
-                                token: &approval_token,
-                                workflow_id: run.workflow_id,
-                                run_id,
-                                step_id: &step.id,
-                                step_index: i as i32,
-                                approver_spec: from,
-                                expires_at,
-                            },
-                            &serde_json::Value::Array(full_trace),
-                            &serde_json::to_value(def)
-                                .map_err(|e| WorkflowError::InvalidDefinition(e.to_string()))?,
-                            claim,
-                        )
-                        .await?;
-                    if !persisted {
-                        return Err(WorkflowError::Database("run no longer running".into()));
-                    }
-                    Ok::<(), WorkflowError>(())
+                    let def_json = serde_json::to_value(def)
+                        .map_err(|e| WorkflowError::InvalidDefinition(e.to_string()))?;
+                    Ok::<_, WorkflowError>((expires_at, run, def_json))
                 }
                 .await;
-                if let Err(error) = persist {
-                    return Err((
-                        error,
-                        crate::error::PartialProgress {
-                            step_index: i,
-                            trace,
+                let (expires_at, run, def_json) = match prepared {
+                    Ok(values) => values,
+                    Err(error) => {
+                        return Err((
+                            error,
+                            crate::error::PartialProgress {
+                                step_index: i,
+                                trace,
+                            },
+                        ));
+                    }
+                };
+                let mut full_trace = match run.execution_trace {
+                    JsonValue::Array(arr) => arr,
+                    _ => Vec::new(),
+                };
+                let pre_len = full_trace.len();
+                full_trace.extend(trace);
+                full_trace.push(serde_json::json!({
+                    "step_id": step.id, "status": "waiting_approval",
+                    "request": resolved_action,
+                }));
+                let full_trace_val = JsonValue::Array(full_trace);
+                let persist = engine
+                    .db
+                    .suspend_workflow_run(
+                        buzz_db::workflow::CreateApprovalParams {
+                            community_id,
+                            token: &approval_token,
+                            workflow_id: run.workflow_id,
+                            run_id,
+                            step_id: &step.id,
+                            step_index: i as i32,
+                            approver_spec: from,
+                            expires_at,
                         },
-                    ));
+                        &full_trace_val,
+                        &def_json,
+                        claim,
+                    )
+                    .await;
+                let mut full_trace = match full_trace_val {
+                    JsonValue::Array(arr) => arr,
+                    _ => Vec::new(),
+                };
+                full_trace.pop();
+                let trace = full_trace.split_off(pre_len);
+                match persist {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err((
+                            WorkflowError::Database("run no longer running".into()),
+                            crate::error::PartialProgress {
+                                step_index: i,
+                                trace,
+                            },
+                        ));
+                    }
+                    Err(error) => {
+                        return Err((
+                            WorkflowError::from(error),
+                            crate::error::PartialProgress {
+                                step_index: i,
+                                trace,
+                            },
+                        ));
+                    }
                 }
                 return Ok(ExecutionResult {
                     approval_token: Some(approval_token),
@@ -2476,5 +2573,23 @@ mod tests {
 
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(matches!(err, WorkflowError::InvalidDefinition(_)));
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn call_webhook_rejects_private_ip_literals_before_connecting() {
+        for url in [
+            "http://127.0.0.1:1/hook",
+            "http://[::1]:1/hook",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            let err = call_webhook_impl(url, "POST", &None, &None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, WorkflowError::WebhookError(ref msg) if msg.contains("SSRF blocked")),
+                "expected SSRF blocked for {url}, got {err:?}"
+            );
+        }
     }
 }

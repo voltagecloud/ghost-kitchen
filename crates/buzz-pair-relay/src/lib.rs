@@ -27,7 +27,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -92,6 +92,23 @@ const ENTRY_TTL: Duration = Duration::from_secs(300);
 /// Freshness window in seconds (±).
 const FRESHNESS_SECS: i64 = 120;
 
+/// Cached verification-only secp256k1 context reused across all events.
+static SECP: LazyLock<secp256k1::Secp256k1<secp256k1::VerifyOnly>> =
+    LazyLock::new(secp256k1::Secp256k1::verification_only);
+
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 enum OutMsg {
     Text(String),
     Pong(Vec<u8>),
@@ -100,6 +117,7 @@ enum OutMsg {
 
 struct Sub {
     conn_id: u64,
+    gen: u64,
     sub_id: String,
     p_value: [u8; 32],
     writer_tx: mpsc::Sender<OutMsg>,
@@ -114,6 +132,7 @@ pub struct Relay {
     subs: Mutex<Vec<Sub>>,
     conn_count: AtomicU32,
     next_conn_id: AtomicU64,
+    next_sub_gen: AtomicU64,
     /// Bounded O(1) FIFO dedup cache — entries expire after ENTRY_TTL and evict
     /// oldest entries at capacity rather than failing closed globally.
     seen_ids: Mutex<DedupState>,
@@ -134,6 +153,7 @@ impl Relay {
             subs: Mutex::new(Vec::new()),
             conn_count: AtomicU32::new(0),
             next_conn_id: AtomicU64::new(0),
+            next_sub_gen: AtomicU64::new(1),
             seen_ids: Mutex::new((HashMap::new(), VecDeque::new())),
             delivered: Mutex::new(HashMap::new()),
         }
@@ -185,63 +205,75 @@ impl Relay {
     /// Returns `Ok(true)` if delivered, `Ok(false)` if `try_send` failed,
     /// `Err(reason)` if wrong subscriber count or budget exceeded.
     fn deliver_single(&self, p_value: &[u8; 32], event: &Value) -> Result<bool, &'static str> {
-        // Acquire subs lock once for the entire operation.
-        let subs = self.subs.lock();
+        loop {
+            // Snapshot the matching subscriber generation + sub_id under `subs`
+            // only so JSON serialization runs outside all locks.
+            let (snap_gen, snap_sub_id) = {
+                let subs = self.subs.lock();
+                let mut matching = subs.iter().filter(|s| &s.p_value == p_value);
+                let Some(sub) = matching.next() else {
+                    return Err("no live subscriber");
+                };
+                if matching.next().is_some() {
+                    return Err("ambiguous recipient");
+                }
+                (sub.gen, sub.sub_id.clone())
+            };
 
-        let matching: Vec<&Sub> = subs.iter().filter(|s| &s.p_value == p_value).collect();
+            // Build the EVENT frame directly without cloning `event` into a `Value::Array`.
+            let Ok(text) = serde_json::to_string(&("EVENT", snap_sub_id.as_str(), event)) else {
+                return Ok(false);
+            };
 
-        match matching.len() {
-            0 => return Err("no live subscriber"),
-            1 => {} // exactly one — proceed
-            _ => return Err("ambiguous recipient"),
-        }
-
-        let sub = matching[0];
-
-        // Hold delivered lock for the entire check+increment (atomic budget).
-        let mut delivered = self.delivered.lock();
-
-        // Evict entries older than ENTRY_TTL before checking capacity.
-        delivered.retain(|_, (_, ts)| ts.elapsed() < ENTRY_TTL);
-
-        let count = delivered.get(p_value).map(|(c, _)| *c).unwrap_or(0);
-        if count >= MAX_DELIVERED_PER_P {
-            return Err("recipient session budget exhausted");
-        }
-        // Evict the oldest entry if still at capacity so rotating #p keys
-        // cannot lock out unrelated recipients globally.
-        if delivered.len() >= DELIVERED_MAP_CAP && !delivered.contains_key(p_value) {
-            if let Some(oldest_key) = delivered
-                .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
-                .map(|(k, _)| *k)
-            {
-                delivered.remove(&oldest_key);
+            // Revalidate the exact subscriber generation and hold `subs` through
+            // nonblocking `try_send` so a concurrent CLOSE + REQ reusing `sub_id`
+            // cannot enqueue a new EOSE ahead of this EVENT. Acquire `delivered`
+            // in consistent lock order (`subs` -> `delivered`) and update the
+            // delivery budget only after `try_send` succeeds.
+            let subs = self.subs.lock();
+            let mut matching = subs.iter().filter(|s| &s.p_value == p_value);
+            let Some(sub) = matching.next() else {
+                return Err("no live subscriber");
+            };
+            if matching.next().is_some() {
+                return Err("ambiguous recipient");
             }
-        }
+            if sub.gen != snap_gen {
+                drop(subs);
+                continue;
+            }
 
-        // Build the EVENT message.
-        let msg = Value::Array(vec![
-            Value::String("EVENT".into()),
-            Value::String(sub.sub_id.clone()),
-            event.clone(),
-        ]);
-        let text = match serde_json::to_string(&msg) {
-            Ok(s) => s,
-            Err(_) => return Ok(false),
-        };
+            let mut delivered = self.delivered.lock();
 
-        // Attempt delivery.
-        if sub.writer_tx.try_send(OutMsg::Text(text)).is_ok() {
-            // Increment counter atomically (lock already held), refreshing the timestamp.
-            let entry = delivered
-                .entry(*p_value)
-                .or_insert((0, tokio::time::Instant::now()));
+            // Evict entries older than ENTRY_TTL before checking capacity.
+            delivered.retain(|_, (_, ts)| ts.elapsed() < ENTRY_TTL);
+
+            let count = delivered.get(p_value).map(|(c, _)| *c).unwrap_or(0);
+            if count >= MAX_DELIVERED_PER_P {
+                return Err("recipient session budget exhausted");
+            }
+
+            if sub.writer_tx.try_send(OutMsg::Text(text)).is_err() {
+                return Ok(false);
+            }
+
+            // Evict the oldest entry if still at capacity so rotating #p keys
+            // cannot lock out unrelated recipients globally.
+            if delivered.len() >= DELIVERED_MAP_CAP && !delivered.contains_key(p_value) {
+                if let Some(oldest_key) = delivered
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| *k)
+                {
+                    delivered.remove(&oldest_key);
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            let entry = delivered.entry(*p_value).or_insert((0, now));
             entry.0 += 1;
-            entry.1 = tokio::time::Instant::now();
-            Ok(true)
-        } else {
-            Ok(false)
+            entry.1 = now;
+            return Ok(true);
         }
     }
 
@@ -290,39 +322,20 @@ impl RateWindow {
     }
 }
 
-fn jarr(v: Vec<Value>) -> String {
-    Value::Array(v).to_string()
-}
-
 fn make_ok(id: &str, ok: bool, msg: &str) -> String {
-    jarr(vec![
-        Value::String("OK".into()),
-        Value::String(id.into()),
-        Value::Bool(ok),
-        Value::String(msg.into()),
-    ])
+    serde_json::to_string(&("OK", id, ok, msg)).expect("serializing tuple of primitives")
 }
 
 fn make_closed(sub_id: &str, msg: &str) -> String {
-    jarr(vec![
-        Value::String("CLOSED".into()),
-        Value::String(sub_id.into()),
-        Value::String(msg.into()),
-    ])
+    serde_json::to_string(&("CLOSED", sub_id, msg)).expect("serializing tuple of primitives")
 }
 
 fn make_eose(sub_id: &str) -> String {
-    jarr(vec![
-        Value::String("EOSE".into()),
-        Value::String(sub_id.into()),
-    ])
+    serde_json::to_string(&("EOSE", sub_id)).expect("serializing tuple of primitives")
 }
 
 fn make_notice(msg: &str) -> String {
-    jarr(vec![
-        Value::String("NOTICE".into()),
-        Value::String(msg.into()),
-    ])
+    serde_json::to_string(&("NOTICE", msg)).expect("serializing tuple of primitives")
 }
 
 fn is_lower_hex(s: &str, len: usize) -> bool {
@@ -544,14 +557,31 @@ fn safe_event_id(ev: &Value) -> String {
         .to_string()
 }
 
+/// Stream the NIP-01 commitment array `[0, pubkey, created_at, kind, tags, content]`
+/// directly into SHA-256 without allocating an intermediate `Value::Array` or JSON `String`.
+fn compute_nip01_event_id(
+    pubkey_str: &str,
+    created_at: i64,
+    kind: u64,
+    tags: &Value,
+    content: &str,
+) -> Result<[u8; 32], &'static str> {
+    let mut hasher = Sha256Writer(Sha256::new());
+    serde_json::to_writer(
+        &mut hasher,
+        &(0u8, pubkey_str, created_at, kind, tags, content),
+    )
+    .map_err(|_| "failed to serialize commitment")?;
+    Ok(hasher.0.finalize().into())
+}
+
 /// Verify the Schnorr signature and event ID for a NIP-01 event.
 ///
 /// Steps:
-/// 1. Serialize the commitment array `[0, pubkey, created_at, kind, tags, content]`
-///    as compact JSON (no spaces).
-/// 2. SHA-256 hash the serialization.
-/// 3. Verify the hash matches the claimed `id` field.
-/// 4. Verify the Schnorr signature over the hash using the `pubkey` field.
+/// 1. Stream the commitment array `[0, pubkey, created_at, kind, tags, content]`
+///    as compact JSON (no spaces) directly into SHA-256.
+/// 2. Verify the hash matches the claimed `id` field.
+/// 3. Verify the Schnorr signature over the hash using the `pubkey` field.
 fn verify_event_sig(ev: &Value) -> Result<(), &'static str> {
     let obj = ev.as_object().ok_or("event must be an object")?;
 
@@ -578,18 +608,8 @@ fn verify_event_sig(ev: &Value) -> Result<(), &'static str> {
         .and_then(|v| v.as_str())
         .ok_or("missing sig")?;
 
-    // Step 1: build the NIP-01 commitment and hash it.
-    let commitment = Value::Array(vec![
-        Value::Number(0.into()),
-        Value::String(pubkey_str.to_string()),
-        Value::Number(created_at.into()),
-        Value::Number(kind.into()),
-        tags.clone(),
-        Value::String(content.to_string()),
-    ]);
-    let commitment_json =
-        serde_json::to_string(&commitment).map_err(|_| "failed to serialize commitment")?;
-    let hash: [u8; 32] = Sha256::digest(commitment_json.as_bytes()).into();
+    // Step 1: stream the NIP-01 commitment directly into SHA-256.
+    let hash = compute_nip01_event_id(pubkey_str, created_at, kind, tags, content)?;
 
     // Step 2: verify hash matches claimed id.
     let id_bytes = decode_hex32(id_str).ok_or("id must be 64 lowercase hex chars")?;
@@ -606,9 +626,8 @@ fn verify_event_sig(ev: &Value) -> Result<(), &'static str> {
     let sig_bytes = decode_hex64(sig_str).ok_or("sig must be 128 lowercase hex chars")?;
     let schnorr_sig = SchnorrSig::from_byte_array(sig_bytes);
 
-    // Step 5: verify.
-    let secp = secp256k1::Secp256k1::verification_only();
-    secp.verify_schnorr(&schnorr_sig, &hash, &xonly_pk)
+    // Step 5: verify using the cached verification-only context.
+    SECP.verify_schnorr(&schnorr_sig, &hash, &xonly_pk)
         .map_err(|_| "invalid: signature verification failed")
 }
 
@@ -714,14 +733,14 @@ async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<To
                 };
 
                 let verb = match arr[0].as_str() {
-                    Some(v) => v.to_string(),
+                    Some(v) => v,
                     None => {
                         let _ = tx.try_send(OutMsg::Text(make_notice("error: invalid message")));
                         continue;
                     }
                 };
 
-                match verb.as_str() {
+                match verb {
                     "REQ" => {
                         // Structural validation first (before we have a valid sub_id).
                         if arr.len() < 3 || !arr[1].is_string() {
@@ -794,6 +813,7 @@ async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<To
                             }
                             subs.push(Sub {
                                 conn_id,
+                                gen: relay.next_sub_gen.fetch_add(1, Ordering::Relaxed),
                                 sub_id: client_sub_id.clone(),
                                 p_value,
                                 writer_tx: tx.clone(),
@@ -1078,5 +1098,87 @@ mod dedup_tests {
         let mut latest = [0u8; 32];
         latest[..8].copy_from_slice(&((DEDUP_CAP + 49) as u64).to_be_bytes());
         assert_eq!(relay.reserve_id(&latest), Ok(true));
+    }
+
+    #[test]
+    fn streaming_nip01_event_id_matches_dom_serialization_byte_for_byte() {
+        let pubkey = "ab".repeat(32);
+        let tags = serde_json::json!([
+            ["p", "cd".repeat(32)],
+            ["e", "ef".repeat(32), "wss://relay.example", "reply"]
+        ]);
+        let tricky_contents = [
+            "",
+            "plain base64 payload==",
+            "quotes \"here\" and \\backslashes\\ and\nnewlines\t\r and unicode 🔒",
+        ];
+        for (created_at, content) in [
+            (1_700_000_000i64, tricky_contents[0]),
+            (0i64, tricky_contents[1]),
+            (-42i64, tricky_contents[2]),
+        ] {
+            let expected_dom = Value::Array(vec![
+                Value::Number(0.into()),
+                Value::String(pubkey.clone()),
+                Value::Number(created_at.into()),
+                Value::Number(KIND_PAIR.into()),
+                tags.clone(),
+                Value::String(content.to_string()),
+            ]);
+            let expected_json = serde_json::to_string(&expected_dom).unwrap();
+            let expected_hash: [u8; 32] = Sha256::digest(expected_json.as_bytes()).into();
+
+            let streamed =
+                compute_nip01_event_id(&pubkey, created_at, KIND_PAIR, &tags, content).unwrap();
+            assert_eq!(streamed, expected_hash);
+        }
+    }
+
+    #[test]
+    fn frame_builders_emit_exact_nip01_json_arrays() {
+        assert_eq!(make_ok("ev1", true, ""), r#"["OK","ev1",true,""]"#);
+        assert_eq!(
+            make_ok("ev2", false, "err \"quoted\""),
+            r#"["OK","ev2",false,"err \"quoted\""]"#
+        );
+        assert_eq!(
+            make_closed("sub-1", "error: reason"),
+            r#"["CLOSED","sub-1","error: reason"]"#
+        );
+        assert_eq!(make_eose("sub-1"), r#"["EOSE","sub-1"]"#);
+        assert_eq!(make_notice("hello\nworld"), r#"["NOTICE","hello\nworld"]"#);
+    }
+
+    #[tokio::test]
+    async fn deliver_single_does_not_charge_or_extend_ttl_when_channel_is_full() {
+        let relay = Relay::new();
+        let p_value = [0x42u8; 32];
+        let (tx, _rx) = mpsc::channel::<OutMsg>(1);
+        tx.try_send(OutMsg::Text("fill".into())).unwrap();
+        relay.subs.lock().push(Sub {
+            conn_id: 1,
+            gen: 1,
+            sub_id: "s1".into(),
+            p_value,
+            writer_tx: tx,
+        });
+
+        let ev = serde_json::json!({"id": "aa".repeat(32)});
+        assert_eq!(relay.deliver_single(&p_value, &ev), Ok(false));
+        assert!(
+            !relay.delivered.lock().contains_key(&p_value),
+            "failed try_send must not insert a delivery budget entry"
+        );
+
+        // With an existing charge, a failed try_send must not increment count or
+        // refresh the entry's timestamp.
+        let prior_ts = tokio::time::Instant::now() - Duration::from_secs(30);
+        relay.delivered.lock().insert(p_value, (1, prior_ts));
+        assert_eq!(relay.deliver_single(&p_value, &ev), Ok(false));
+        assert_eq!(
+            relay.delivered.lock().get(&p_value).copied(),
+            Some((1, prior_ts)),
+            "failed try_send must preserve both prior count and prior timestamp"
+        );
     }
 }

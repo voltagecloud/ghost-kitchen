@@ -43,15 +43,13 @@ pub use schema::{ActionDef, Step, TriggerDef, WorkflowDef};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use buzz_core::kind::{event_kind_u32, is_workflow_execution_kind, KIND_REACTION};
 use buzz_core::tenant::CommunityId;
 use buzz_db::workflow::RunStatus;
 use buzz_db::Db;
 use chrono::{DateTime, Utc};
-use dashmap::DashMap;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -96,6 +94,14 @@ impl Drop for ApprovalRecoveryGuard {
     }
 }
 
+/// An enabled channel workflow cached with its JSON definition already parsed,
+/// avoiding per-event `serde_json::Value` cloning and re-deserialization.
+pub(crate) struct ParsedWorkflow {
+    pub(crate) id: Uuid,
+    pub(crate) owner_pubkey: Vec<u8>,
+    pub(crate) def: Arc<WorkflowDef>,
+}
+
 /// The workflow engine. Clone is cheap (Arc-backed DB pool + semaphore).
 pub struct WorkflowEngine {
     pub(crate) db: Db,
@@ -113,13 +119,14 @@ pub struct WorkflowEngine {
     /// one community's interval fire suppress the other's for the interval.
     /// In-memory only — lost on restart. Missed fires during downtime are
     /// not replayed (acceptable for MVP).
-    pub(crate) last_fired: DashMap<(CommunityId, Uuid), DateTime<Utc>>,
+    pub(crate) last_fired: Mutex<HashMap<(CommunityId, Uuid), DateTime<Utc>>>,
     /// Action sink for executing side-effects (SendMessage, etc.).
     /// Late-initialized via [`set_action_sink`] after `AppState` construction.
     pub(crate) action_sink: OnceLock<Arc<dyn ActionSink>>,
     /// Short-TTL cache for the per-event enabled-workflow lookup, keyed
     /// `(community_id, channel_id)`. Most channels have no workflows, so this
-    /// removes one SELECT from nearly every ingested event.
+    /// removes one SELECT from nearly every ingested event, and pre-parsing
+    /// definitions avoids cloning and re-deserializing JSON on every message.
     ///
     /// Consistency: the relay invalidates this cache on its own pod at the two
     /// workflow mutation sites (command upsert, NIP-09 deletion). There is
@@ -130,8 +137,7 @@ pub struct WorkflowEngine {
     /// landing just after an invalidation). Workflow mutations are rare; the
     /// 10s window matches the relay's other moka caches (see `AppState` in
     /// `buzz-relay`).
-    pub(crate) workflow_cache:
-        moka::sync::Cache<(CommunityId, Uuid), Arc<Vec<buzz_db::workflow::WorkflowRecord>>>,
+    pub(crate) workflow_cache: moka::sync::Cache<(CommunityId, Uuid), Arc<[ParsedWorkflow]>>,
     /// Workflows whose ban denial was logged at WARN within the last
     /// [`BAN_DENIAL_WARN_INTERVAL`], keyed `(community_id, workflow_id)`. A
     /// banned owner's workflow is denied on every matching event and every
@@ -237,7 +243,7 @@ impl WorkflowEngine {
             run_semaphore,
             approval_recovery_active: Arc::new(AtomicBool::new(false)),
             approval_dispatch: Arc::new(Semaphore::new(permits.min(4))),
-            last_fired: DashMap::new(),
+            last_fired: Mutex::new(HashMap::new()),
             action_sink: OnceLock::new(),
             workflow_cache: moka::sync::Cache::builder()
                 .max_capacity(10_000)
@@ -479,12 +485,31 @@ impl WorkflowEngine {
         let workflows = match self.workflow_cache.get(&cache_key) {
             Some(cached) => cached,
             None => {
-                let fresh = Arc::new(
-                    self.db
-                        .list_enabled_channel_workflows(community_id, channel_id)
-                        .await
-                        .map_err(WorkflowError::from)?,
-                );
+                let records = self
+                    .db
+                    .list_enabled_channel_workflows(community_id, channel_id)
+                    .await
+                    .map_err(WorkflowError::from)?;
+                let fresh: Arc<[ParsedWorkflow]> = records
+                    .into_iter()
+                    .filter_map(|workflow| {
+                        match serde_json::from_value::<WorkflowDef>(workflow.definition) {
+                            Ok(def) if def.enabled => Some(ParsedWorkflow {
+                                id: workflow.id,
+                                owner_pubkey: workflow.owner_pubkey,
+                                def: Arc::new(def),
+                            }),
+                            Ok(_) => None,
+                            Err(e) => {
+                                tracing::warn!(
+                                    workflow_id = %workflow.id,
+                                    "Failed to parse definition: {e}"
+                                );
+                                None
+                            }
+                        }
+                    })
+                    .collect();
                 self.workflow_cache.insert(cache_key, Arc::clone(&fresh));
                 fresh
             }
@@ -494,30 +519,18 @@ impl WorkflowEngine {
             return Ok(());
         }
 
-        let trigger_ctx = build_trigger_context(event);
-
-        let trigger_ctx_json: serde_json::Value = match serde_json::to_value(&trigger_ctx) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!("Failed to serialize trigger context: {e}");
-                return Ok(());
-            }
-        };
+        let mut trigger_ctx: Option<executor::TriggerContext> = None;
+        let mut trigger_ctx_json: Option<serde_json::Value> = None;
 
         for workflow in workflows.iter() {
-            let def: WorkflowDef = match serde_json::from_value(workflow.definition.clone()) {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::warn!(workflow_id = %workflow.id, "Failed to parse definition: {e}");
-                    continue;
-                }
-            };
-
+            let def = &workflow.def;
             if !def.enabled || !trigger_matches_event(&def.trigger, kind_u32) {
                 continue;
             }
 
-            if !should_fire_workflow(&def, &trigger_ctx, workflow.id).await {
+            let ctx = trigger_ctx.get_or_insert_with(|| build_trigger_context(event));
+
+            if !should_fire_workflow(def, ctx, workflow.id).await {
                 continue;
             }
 
@@ -528,21 +541,30 @@ impl WorkflowEngine {
             // check that a removed (or under-privileged, for exfiltration
             // definitions) owner cannot cause a run.
             if let Err(e) = self
-                .check_owner_authority(community_id, channel_id, &workflow.owner_pubkey, &def)
+                .check_owner_authority(community_id, channel_id, &workflow.owner_pubkey, def)
                 .await
             {
                 self.log_owner_denial(community_id, workflow.id, "event", &e);
                 continue;
             }
 
-            let trigger_event_id_bytes = event.event.id.as_bytes().to_vec();
+            if trigger_ctx_json.is_none() {
+                match serde_json::to_value(&*ctx) {
+                    Ok(v) => trigger_ctx_json = Some(v),
+                    Err(e) => {
+                        tracing::error!("Failed to serialize trigger context: {e}");
+                        return Ok(());
+                    }
+                }
+            }
+
             let run_id = match self
                 .db
                 .create_workflow_run(
                     community_id,
                     workflow.id,
-                    Some(&trigger_event_id_bytes),
-                    Some(&trigger_ctx_json),
+                    Some(event.event.id.as_bytes().as_slice()),
+                    trigger_ctx_json.as_ref(),
                 )
                 .await
             {
@@ -560,8 +582,8 @@ impl WorkflowEngine {
             );
 
             let engine = Arc::clone(self);
-            let def_clone = def.clone();
-            let ctx_clone = trigger_ctx.clone();
+            let def_clone = Arc::clone(def);
+            let ctx_clone = ctx.clone();
 
             tokio::spawn(async move {
                 let result =
@@ -601,7 +623,11 @@ impl WorkflowEngine {
         last: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> bool {
-        interval_prefilter_should_fire(&self.last_fired, community_id, workflow_id, dur, last, now)
+        let mut last_fired = self
+            .last_fired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        interval_prefilter_should_fire(&mut last_fired, community_id, workflow_id, dur, last, now)
     }
 
     /// Background loop for scheduled (cron/interval) triggers.
@@ -729,7 +755,10 @@ impl WorkflowEngine {
             }
         };
 
-        for workflow in &workflows {
+        let active_ids: Vec<(CommunityId, Uuid)> =
+            workflows.iter().map(|w| (w.community_id, w.id)).collect();
+
+        for workflow in workflows {
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
@@ -737,8 +766,7 @@ impl WorkflowEngine {
             // the row's owning community through fire-tracking, run creation,
             // and execution so a fire/run never crosses tenants.
             let community_id = workflow.community_id;
-            let def: schema::WorkflowDef = match serde_json::from_value(workflow.definition.clone())
-            {
+            let def: schema::WorkflowDef = match serde_json::from_value(workflow.definition) {
                 Ok(d) => d,
                 Err(e) => {
                     tracing::warn!(
@@ -788,8 +816,14 @@ impl WorkflowEngine {
                     // this only avoids a DB write every tick. Seed the
                     // anchor from the DB on the first tick after restart so
                     // a process bounce can't double-fire within an interval.
-                    let last = match self.last_fired.get(&(community_id, workflow.id)) {
-                        Some(t) => Some(*t),
+                    let cached_last = self
+                        .last_fired
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&(community_id, workflow.id))
+                        .copied();
+                    let last = match cached_last {
+                        Some(t) => Some(t),
                         None => match self
                             .db
                             .latest_scheduled_workflow_fire(community_id, workflow.id)
@@ -918,7 +952,10 @@ impl WorkflowEngine {
                     // interval clock so we don't re-attempt the claim every
                     // tick for the rest of the interval.
                     if trigger_type == "interval" {
-                        self.last_fired.insert((community_id, workflow.id), now);
+                        self.last_fired
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert((community_id, workflow.id), now);
                     }
                     continue;
                 }
@@ -995,7 +1032,10 @@ impl WorkflowEngine {
             // matching which already prevents double-fire within the same
             // minute, and the durable claim backstops both.
             if trigger_type == "interval" {
-                self.last_fired.insert((community_id, workflow.id), now);
+                self.last_fired
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert((community_id, workflow.id), now);
             }
 
             // Fix 6: log the specific trigger type (cron vs interval).
@@ -1007,12 +1047,9 @@ impl WorkflowEngine {
             );
 
             let engine = Arc::clone(self);
-            let def_clone = def.clone();
-            let ctx_clone = trigger_ctx.clone();
             tokio::spawn(async move {
                 let result =
-                    executor::execute_run(&engine, community_id, run_id, &def_clone, &ctx_clone)
-                        .await;
+                    executor::execute_run(&engine, community_id, run_id, &def, &trigger_ctx).await;
                 engine
                     .finalize_run(community_id, run_id, result, None)
                     .await;
@@ -1020,12 +1057,18 @@ impl WorkflowEngine {
         }
 
         // Fix 1: prune stale last_fired entries for workflows that are no longer
-        // active/enabled. Without this the DashMap grows monotonically as
-        // workflows are deleted or disabled. Keyed by `(community_id, id)` so
-        // entries are matched to the same scope they were inserted under.
-        let active_ids: std::collections::HashSet<(CommunityId, Uuid)> =
-            workflows.iter().map(|w| (w.community_id, w.id)).collect();
-        self.last_fired.retain(|key, _| active_ids.contains(key));
+        // active/enabled. Without this the map grows monotonically as workflows
+        // are deleted or disabled. Keyed by `(community_id, id)` so entries are
+        // matched to the same scope they were inserted under.
+        let mut last_fired = self
+            .last_fired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !last_fired.is_empty() {
+            let active_set: std::collections::HashSet<(CommunityId, Uuid)> =
+                active_ids.into_iter().collect();
+            last_fired.retain(|key, _| active_set.contains(key));
+        }
     }
 }
 
@@ -1208,7 +1251,7 @@ fn interval_should_fire(
 /// path it seeds `now` so the next tick has a real anchor; it never advances an
 /// existing (`Some`) anchor, which is mid-interval and must elapse on its own.
 fn interval_prefilter_should_fire(
-    last_fired: &DashMap<(CommunityId, Uuid), DateTime<Utc>>,
+    last_fired: &mut HashMap<(CommunityId, Uuid), DateTime<Utc>>,
     community_id: CommunityId,
     workflow_id: Uuid,
     dur: &str,
@@ -1634,15 +1677,15 @@ mod postgres_tests {
 
     #[test]
     fn interval_cold_start_seeds_anchor_then_fires_after_one_interval() {
-        let map: DashMap<(CommunityId, Uuid), DateTime<Utc>> = DashMap::new();
+        let mut map: HashMap<(CommunityId, Uuid), DateTime<Utc>> = HashMap::new();
         let community = CommunityId::from_uuid(Uuid::new_v4());
         let wf = Uuid::new_v4();
         let t0 = Utc::now();
 
         // Tick 1 (cold start): no in-memory entry, DB anchor is None → last = None.
-        let fired_1 = interval_prefilter_should_fire(&map, community, wf, "1h", None, t0);
+        let fired_1 = interval_prefilter_should_fire(&mut map, community, wf, "1h", None, t0);
         assert!(!fired_1, "first tick must suppress (wait a full interval)");
-        let seeded = map.get(&(community, wf)).map(|v| *v);
+        let seeded = map.get(&(community, wf)).copied();
         assert_eq!(
             seeded,
             Some(t0),
@@ -1651,19 +1694,19 @@ mod postgres_tests {
 
         // Tick 2, mid-interval: caller now passes the seeded anchor as `last`.
         let t1 = t0 + chrono::Duration::minutes(30);
-        let last = map.get(&(community, wf)).map(|v| *v);
-        let fired_2 = interval_prefilter_should_fire(&map, community, wf, "1h", last, t1);
+        let last = map.get(&(community, wf)).copied();
+        let fired_2 = interval_prefilter_should_fire(&mut map, community, wf, "1h", last, t1);
         assert!(!fired_2, "still mid-interval → suppress");
         assert_eq!(
-            map.get(&(community, wf)).map(|v| *v),
+            map.get(&(community, wf)).copied(),
             Some(t0),
             "mid-interval suppress must NOT advance the anchor (or it would never elapse)"
         );
 
         // Tick 3, one interval elapsed → fire.
         let t2 = t0 + chrono::Duration::hours(1);
-        let last = map.get(&(community, wf)).map(|v| *v);
-        let fired_3 = interval_prefilter_should_fire(&map, community, wf, "1h", last, t2);
+        let last = map.get(&(community, wf)).copied();
+        let fired_3 = interval_prefilter_should_fire(&mut map, community, wf, "1h", last, t2);
         assert!(
             fired_3,
             "after one full interval the cold-started workflow must fire"
@@ -1674,17 +1717,18 @@ mod postgres_tests {
     fn interval_prefilter_does_not_advance_existing_anchor_on_suppress() {
         // Regression for the inverse bug: if a `Some` anchor were re-seeded to
         // `now` on every suppressed tick, the interval would never elapse.
-        let map: DashMap<(CommunityId, Uuid), DateTime<Utc>> = DashMap::new();
+        let mut map: HashMap<(CommunityId, Uuid), DateTime<Utc>> = HashMap::new();
         let community = CommunityId::from_uuid(Uuid::new_v4());
         let wf = Uuid::new_v4();
         let now = Utc::now();
         let anchor = now - chrono::Duration::minutes(10); // 10m into a 1h interval
         map.insert((community, wf), anchor);
 
-        let fired = interval_prefilter_should_fire(&map, community, wf, "1h", Some(anchor), now);
+        let fired =
+            interval_prefilter_should_fire(&mut map, community, wf, "1h", Some(anchor), now);
         assert!(!fired, "mid-interval suppress");
         assert_eq!(
-            map.get(&(community, wf)).map(|v| *v),
+            map.get(&(community, wf)).copied(),
             Some(anchor),
             "existing anchor must be preserved exactly, not advanced to now"
         );
@@ -1695,16 +1739,17 @@ mod postgres_tests {
         // When the interval has elapsed the prefilter returns true and leaves the
         // anchor to the post-claim update path (which writes `now` only on a won
         // claim), so the prefilter must not seed here.
-        let map: DashMap<(CommunityId, Uuid), DateTime<Utc>> = DashMap::new();
+        let mut map: HashMap<(CommunityId, Uuid), DateTime<Utc>> = HashMap::new();
         let community = CommunityId::from_uuid(Uuid::new_v4());
         let wf = Uuid::new_v4();
         let now = Utc::now();
         let anchor = now - chrono::Duration::hours(2); // overdue on a 1h interval
 
-        let fired = interval_prefilter_should_fire(&map, community, wf, "1h", Some(anchor), now);
+        let fired =
+            interval_prefilter_should_fire(&mut map, community, wf, "1h", Some(anchor), now);
         assert!(fired, "overdue interval must fire");
         assert!(
-            map.get(&(community, wf)).is_none(),
+            !map.contains_key(&(community, wf)),
             "a firing tick must not seed via the prefilter; the post-claim path owns the write"
         );
     }

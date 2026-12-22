@@ -8,6 +8,7 @@
 //! window or token bucket for strict limiting.
 
 use std::net::IpAddr;
+use std::sync::LazyLock;
 
 use buzz_auth::{
     error::AuthError,
@@ -30,6 +31,8 @@ local ttl = redis.call('TTL', KEYS[1])
 return {count, ttl}
 "#;
 
+static SCRIPT: LazyLock<Script> = LazyLock::new(|| Script::new(RATE_LIMIT_SCRIPT));
+
 /// Run the atomic rate-limit Lua script against `key` and return a
 /// [`RateLimitResult`].
 ///
@@ -47,8 +50,7 @@ async fn run_rate_limit(
         .await
         .map_err(|e| AuthError::Internal(format!("Redis pool: {e}")))?;
 
-    let script = Script::new(RATE_LIMIT_SCRIPT);
-    let (count, ttl): (u64, i64) = script
+    let (count, ttl): (u64, i64) = SCRIPT
         .key(key)
         .arg(window_secs as i64)
         .invoke_async(&mut *conn)

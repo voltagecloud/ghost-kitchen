@@ -40,34 +40,24 @@ pub enum BlossomStrictness {
     Permissive,
 }
 
-/// Verify common kind:24242 Blossom auth event validity.
-///
-/// Checks in order:
-///   1. Schnorr signature
-///   2. kind == 24242 and non-empty content
-///   3. `t` tag matches `verb`:
-///      - `Strict`: count every tag named `t` by field name; require exactly
-///        one occurrence; require its content to be non-empty and equal to
-///        `verb` (NIP-FI.md:658-666 — malformed/empty/duplicate instances MUST
-///        be rejected as `evidence_rejected`).
-///      - `Permissive`: at least one `t` tag equal to `verb`; any other valued
-///        `t` (including `""`) rejects and valueless tags are ignored
-///        (origin/main `found_t` semantics).
-///   4. `expiration` tag present, strictly future, and within the freshness window
-///   5. `created_at` bounded: not more than 5s in the future; not older than the
-///      mode-selected window (60s `Strict`, 3600s `Permissive`)
-///   6. `server` tag enforcement: in `Strict` mode, exactly one `server` tag is
-///      required and MUST match the bound tenant host; in `Permissive`, optional
-///      when-present behavior is preserved
-///
-/// Does NOT check verb-specific scope tags (`x` for upload, `x` OR `server`
-/// for get). Call this BEFORE trusting the event's pubkey for scope resolution.
-pub fn verify_blossom_auth_event_for_verb(
+#[inline]
+fn tag_name(tag: &nostr::Tag) -> Option<&str> {
+    tag.as_slice().first().map(String::as_str)
+}
+
+struct VerifiedBlossomTags {
+    x_count: u8,
+    has_matching_x: bool,
+    has_matching_server: bool,
+}
+
+fn verify_blossom_core(
     auth_event: &nostr::Event,
     verb: BlossomVerb,
+    expected_sha256: Option<&str>,
     server_domain: Option<&str>,
     strictness: BlossomStrictness,
-) -> Result<(), MediaError> {
+) -> Result<VerifiedBlossomTags, MediaError> {
     let strict = strictness == BlossomStrictness::Strict;
 
     // 1. Verify Schnorr signature
@@ -85,26 +75,25 @@ pub fn verify_blossom_auth_event_for_verb(
         return Err(MediaError::InvalidAuthEvent);
     }
 
-    // Tag accumulation with strict cardinality tracking.
+    // Tag accumulation with strict cardinality tracking in a single pass.
     // In Strict mode: each of t/expiration/server must appear exactly once;
-    // x is counted separately for upload scope checking (at most one).
+    // x is counted separately for upload/get scope checking (at most one).
     // In Permissive mode: boolean-style "found at least one" semantics,
     // matching the pre-NIP-FI behavior.
     let mut t_count: u8 = 0;
     let mut exp_count: u8 = 0;
     let mut server_count: u8 = 0;
+    let mut valued_server_count: u8 = 0;
     let mut x_count: u8 = 0;
 
     let mut exp_value: u64 = 0;
-    // All server tag values, collected for Permissive any-match semantics.
-    // Strict mode returns early on duplicate-server before reaching the
-    // validation block, so server_values[0] is always safe to use there.
-    let mut server_values: Vec<String> = Vec::new();
+    let mut has_matching_server = false;
+    let mut has_matching_x = false;
+    let want_domain = server_domain.map(normalize_server_host);
 
     for tag in auth_event.tags.iter() {
-        let kind = tag.kind().to_string();
-        match kind.as_str() {
-            "t" => {
+        match tag_name(tag) {
+            Some("t") => {
                 if strict {
                     // Strict (NIP-FI): count EVERY tag named "t" by field name,
                     // regardless of its content.  NIP-FI.md:658-666 requires
@@ -134,7 +123,7 @@ pub fn verify_blossom_auth_event_for_verb(
                     // No content: tag is ignored (not counted, not rejected).
                 }
             }
-            "expiration" => {
+            Some("expiration") => {
                 exp_count = exp_count.saturating_add(1);
                 if strict && exp_count > 1 {
                     return Err(MediaError::DuplicateTag("expiration"));
@@ -155,21 +144,33 @@ pub fn verify_blossom_auth_event_for_verb(
                     }
                 }
             }
-            "server" => {
+            Some("server") => {
                 server_count = server_count.saturating_add(1);
                 if strict && server_count > 1 {
                     return Err(MediaError::DuplicateTag("server"));
                 }
-                // Collect all valued server tags for Permissive any-match; Strict
-                // will only ever have at most one here (duplicate check above).
                 if let Some(v) = tag.content() {
-                    server_values.push(v.to_owned());
+                    valued_server_count = valued_server_count.saturating_add(1);
+                    if !has_matching_server {
+                        if let Some(want) = want_domain.as_deref() {
+                            if normalize_server_host(v) == want {
+                                has_matching_server = true;
+                            }
+                        }
+                    }
                 }
             }
-            "x" => {
+            Some("x") => {
                 x_count = x_count.saturating_add(1);
                 if strict && x_count > 1 {
                     return Err(MediaError::DuplicateTag("x"));
+                }
+                if !has_matching_x {
+                    if let Some(sha256) = expected_sha256 {
+                        if tag.content() == Some(sha256) {
+                            has_matching_x = true;
+                        }
+                    }
                 }
             }
             _ => {}
@@ -228,63 +229,56 @@ pub fn verify_blossom_auth_event_for_verb(
     // URL scheme/path — exactly as every other host seam resolves tenants.
     //
     // Strict (NIP-FI active): exactly one server tag MUST be present and MUST
-    // match the bound tenant host. Absent or mismatched → evidence_rejected.
+    // match the bound tenant host. Absent, valueless, unknown bound host, or
+    // mismatched → ServerMismatch.
     //
-    // Permissive (Off mode): if ANY server tag is present, at least one MUST
-    // match our host (any-match semantics, preserving origin/main behavior);
-    // absent server tags are accepted [FI-INV-15].
+    // Permissive (Off mode): if ANY valued server tag is present, at least one
+    // MUST match our host (any-match semantics, preserving origin/main
+    // behavior); absent or valueless-only server tags are accepted [FI-INV-15].
     if strict {
-        // Strict: server_values has at most one entry (duplicate rejected above).
-        match (
-            server_count,
-            server_values.first().map(String::as_str),
-            server_domain,
-        ) {
-            (0, _, _) => {
-                // Strict: server tag mandatory
-                return Err(MediaError::ServerMismatch);
-            }
-            (_, Some(tag_host), Some(domain)) => {
-                if normalize_server_host(tag_host) != normalize_server_host(domain) {
-                    return Err(MediaError::ServerMismatch);
-                }
-            }
-            (_, _, None) => {
-                // Strict: bound host unknown — fail closed
-                return Err(MediaError::ServerMismatch);
-            }
-            (_, None, _) => {
-                // server tag present but valueless — treat as mismatch
-                return Err(MediaError::ServerMismatch);
-            }
+        if !has_matching_server {
+            return Err(MediaError::ServerMismatch);
         }
-    } else {
-        // Permissive: validate only when VALUED server tags are present.
-        // A valueless `["server"]` tag does not constitute a server-tag binding
-        // and must not change the admission decision (FI-INV-15: Permissive/Off
-        // must preserve pre-NIP-FI base behavior, which gated on the collected
-        // valued-tag list being nonempty).  Using `server_values.is_empty()`
-        // (not `server_count > 0`) ensures a lone valueless server tag is
-        // treated the same as no server tag — the proof is admitted without a
-        // server check, matching origin/main behavior.
-        //
-        // Any-match semantics: a proof with multiple VALUED server tags is
-        // accepted if at least one matches our host.
-        if !server_values.is_empty() {
-            let Some(domain) = server_domain else {
-                // Server tags present but our host is unknown — fail closed.
-                return Err(MediaError::ServerMismatch);
-            };
-            let want = normalize_server_host(domain);
-            let any_match = server_values
-                .iter()
-                .any(|tag_host| normalize_server_host(tag_host) == want);
-            if !any_match {
-                return Err(MediaError::ServerMismatch);
-            }
-        }
+    } else if valued_server_count > 0 && !has_matching_server {
+        return Err(MediaError::ServerMismatch);
     }
 
+    Ok(VerifiedBlossomTags {
+        x_count,
+        has_matching_x,
+        has_matching_server,
+    })
+}
+
+/// Verify common kind:24242 Blossom auth event validity.
+///
+/// Checks in order:
+///   1. Schnorr signature
+///   2. kind == 24242 and non-empty content
+///   3. `t` tag matches `verb`:
+///      - `Strict`: count every tag named `t` by field name; require exactly
+///        one occurrence; require its content to be non-empty and equal to
+///        `verb` (NIP-FI.md:658-666 — malformed/empty/duplicate instances MUST
+///        be rejected as `evidence_rejected`).
+///      - `Permissive`: at least one `t` tag equal to `verb`; any other valued
+///        `t` (including `""`) rejects and valueless tags are ignored
+///        (origin/main `found_t` semantics).
+///   4. `expiration` tag present, strictly future, and within the freshness window
+///   5. `created_at` bounded: not more than 5s in the future; not older than the
+///      mode-selected window (60s `Strict`, 3600s `Permissive`)
+///   6. `server` tag enforcement: in `Strict` mode, exactly one `server` tag is
+///      required and MUST match the bound tenant host; in `Permissive`, optional
+///      when-present behavior is preserved
+///
+/// Does NOT check verb-specific scope tags (`x` for upload, `x` OR `server`
+/// for get). Call this BEFORE trusting the event's pubkey for scope resolution.
+pub fn verify_blossom_auth_event_for_verb(
+    auth_event: &nostr::Event,
+    verb: BlossomVerb,
+    server_domain: Option<&str>,
+    strictness: BlossomStrictness,
+) -> Result<(), MediaError> {
+    verify_blossom_core(auth_event, verb, None, server_domain, strictness)?;
     Ok(())
 }
 
@@ -303,7 +297,7 @@ pub fn verify_upload_hash_only(auth_event: &nostr::Event, sha256: &str) -> Resul
     let has_matching_x = auth_event
         .tags
         .iter()
-        .any(|tag| tag.kind().to_string() == "x" && tag.content() == Some(sha256));
+        .any(|tag| tag_name(tag) == Some("x") && tag.content() == Some(sha256));
     if !has_matching_x {
         return Err(MediaError::HashMismatch);
     }
@@ -348,17 +342,18 @@ pub fn verify_blossom_upload_auth(
     server_domain: Option<&str>,
     strictness: BlossomStrictness,
 ) -> Result<(), MediaError> {
-    verify_blossom_auth_event_for_verb(auth_event, BlossomVerb::Upload, server_domain, strictness)?;
+    let verified = verify_blossom_core(
+        auth_event,
+        BlossomVerb::Upload,
+        Some(sha256),
+        server_domain,
+        strictness,
+    )?;
 
     // Upload: x tag must match the body sha256.
     // Strict: exactly one x tag and it must match (duplicate x caught above).
     // Permissive: at least one x tag must match.
-    let has_matching_x = auth_event
-        .tags
-        .iter()
-        .any(|tag| tag.kind().to_string() == "x" && (tag.content() == Some(sha256)));
-
-    if !has_matching_x {
+    if !verified.has_matching_x {
         return Err(MediaError::HashMismatch);
     }
 
@@ -381,56 +376,26 @@ pub fn verify_blossom_get_auth(
     server_domain: Option<&str>,
     strictness: BlossomStrictness,
 ) -> Result<(), MediaError> {
-    verify_blossom_auth_event_for_verb(auth_event, BlossomVerb::Get, server_domain, strictness)?;
-
-    // x tag scope check for get: if an x tag is present it must match sha256.
-    // In Strict mode duplicate x is already rejected above; here we check the value.
-    // In Permissive mode we use the original "any matching x OR matching server" logic.
-
-    // Count ALL x tags (including valueless) — presence of a valueless x in Strict
-    // mode is a malformed proof and must not become absent scope.
-    let x_tag_count: usize = auth_event
-        .tags
-        .iter()
-        .filter(|tag| tag.kind().to_string() == "x")
-        .count();
-
-    // Collect only valued x tags for hash comparison.
-    let x_tags: Vec<&str> = auth_event
-        .tags
-        .iter()
-        .filter(|tag| tag.kind().to_string() == "x")
-        .filter_map(|tag| tag.content())
-        .collect();
-
-    let has_matching_x = x_tags.contains(&sha256);
-
-    let has_matching_server = match server_domain {
-        Some(domain) => {
-            let want = normalize_server_host(domain);
-            auth_event.tags.iter().any(|tag| {
-                tag.kind().to_string() == "server"
-                    && tag
-                        .content()
-                        .map(|value| normalize_server_host(value) == want)
-                        .unwrap_or(false)
-            })
-        }
-        None => false,
-    };
+    let verified = verify_blossom_core(
+        auth_event,
+        BlossomVerb::Get,
+        Some(sha256),
+        server_domain,
+        strictness,
+    )?;
 
     if strictness == BlossomStrictness::Strict {
         // Strict: server is already validated as present+matching by the base verifier.
         // If any x tag is present (including a valueless one), it MUST contain the
         // exact requested sha256 — a valueless or mismatched x is malformed evidence
         // (evidence_rejected). No x tags → server-scoped read, admitted here.
-        if x_tag_count > 0 && !has_matching_x {
+        if verified.x_count > 0 && !verified.has_matching_x {
             return Err(MediaError::ServerMismatch);
         }
         // Server-scoped read (no x) is always admitted here — server was validated above.
     } else {
         // Permissive: original BUD-01 semantics — matching x OR matching server.
-        if !has_matching_x && !has_matching_server {
+        if !verified.has_matching_x && !verified.has_matching_server {
             return Err(MediaError::InsufficientScope);
         }
     }

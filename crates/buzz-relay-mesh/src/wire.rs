@@ -172,9 +172,15 @@ pub enum GoodbyeReason {
     StaleGeneration,
 }
 
+/// Initial capacity for wire frame encoding. Covers typical 20ms Opus audio
+/// datagrams (~160B payload + header) in a single allocation without growing
+/// repeatedly from 1 byte.
+const INITIAL_ENCODE_CAPACITY: usize = 256;
+
 /// Encode a frame: version byte + postcard.
 pub fn encode<T: Serialize>(frame: &T) -> Result<Vec<u8>, crate::MeshError> {
-    let buf = vec![WIRE_VERSION];
+    let mut buf = Vec::with_capacity(INITIAL_ENCODE_CAPACITY);
+    buf.push(WIRE_VERSION);
     postcard::to_extend(frame, buf).map_err(crate::MeshError::Encode)
 }
 

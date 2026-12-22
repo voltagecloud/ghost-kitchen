@@ -24,11 +24,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::endpoint::{direct_addr, MeshEndpoint};
 use crate::gossip::{decode_message, encode_message, GossipMessage};
@@ -53,7 +53,7 @@ struct PeerEntry {
     /// Writer queue for the peer's control stream. Present once the control
     /// stream is up (dialer opens it; acceptor receives it).
     control_tx: Option<mpsc::Sender<MeshStreamFrame>>,
-    tasks: Vec<JoinHandle<()>>,
+    tasks: Vec<AbortHandle>,
 }
 
 impl PeerEntry {
@@ -113,7 +113,7 @@ struct Inner {
     peers: RwLock<HashMap<RuntimeId, PeerEntry>>,
     in_flight_dials: Mutex<HashMap<RuntimeId, watch::Sender<bool>>>,
     next_connection_id: AtomicU64,
-    handler: Mutex<Option<Arc<dyn InboundHandler>>>,
+    handler: OnceLock<Box<dyn InboundHandler>>,
     gossip_interval: Duration,
     reconcile_interval: Duration,
 }
@@ -123,7 +123,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct MeshRuntime {
     inner: Arc<Inner>,
-    loops: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    loops: Arc<[AbortHandle]>,
 }
 
 impl MeshRuntime {
@@ -160,18 +160,18 @@ impl MeshRuntime {
             peers: RwLock::new(HashMap::new()),
             in_flight_dials: Mutex::new(HashMap::new()),
             next_connection_id: AtomicU64::new(1),
-            handler: Mutex::new(None),
+            handler: OnceLock::new(),
             gossip_interval,
             reconcile_interval,
         });
 
-        let accept = tokio::spawn(accept_loop(Arc::clone(&inner)));
-        let reconcile = tokio::spawn(reconcile_loop(Arc::clone(&inner)));
-        let gossip = tokio::spawn(gossip_tick_loop(Arc::clone(&inner)));
+        let accept = tokio::spawn(accept_loop(Arc::clone(&inner))).abort_handle();
+        let reconcile = tokio::spawn(reconcile_loop(Arc::clone(&inner))).abort_handle();
+        let gossip = tokio::spawn(gossip_tick_loop(Arc::clone(&inner))).abort_handle();
 
         Self {
             inner,
-            loops: Arc::new(Mutex::new(vec![accept, reconcile, gossip])),
+            loops: Arc::from([accept, reconcile, gossip]),
         }
     }
 
@@ -202,11 +202,14 @@ impl MeshRuntime {
 
     /// Stop all loops and drop all peer connections.
     pub fn shutdown(&self) {
-        for task in self.loops.lock().expect("loop lock poisoned").drain(..) {
+        for task in self.loops.iter() {
             task.abort();
         }
-        let mut peers = self.inner.peers.write().expect("peer lock poisoned");
-        for (_, entry) in peers.drain() {
+        let drained: Vec<PeerEntry> = {
+            let mut peers = self.inner.peers.write().expect("peer lock poisoned");
+            peers.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in drained {
             entry.abort();
         }
     }
@@ -214,10 +217,14 @@ impl MeshRuntime {
 
 impl RelayPeerTransport for MeshRuntime {
     fn send_datagram(&self, to: RuntimeId, dgram: MeshDatagram) -> Result<(), MeshError> {
-        let peers = self.inner.peers.read().expect("peer lock poisoned");
-        let entry = peers.get(&to).ok_or(MeshError::PeerNotConnected(to))?;
-        entry.peer.send_datagram(&dgram)?;
-        drop(peers);
+        let peer = {
+            let peers = self.inner.peers.read().expect("peer lock poisoned");
+            peers
+                .get(&to)
+                .map(|entry| entry.peer.clone())
+                .ok_or(MeshError::PeerNotConnected(to))?
+        };
+        peer.send_datagram(&dgram)?;
         self.inner.membership.record_datagram_sent(to);
         Ok(())
     }
@@ -243,12 +250,10 @@ impl RelayPeerTransport for MeshRuntime {
     }
 
     fn set_inbound(&self, handler: Box<dyn InboundHandler>) {
-        *self.inner.handler.lock().expect("handler lock poisoned") = Some(Arc::from(handler));
+        if self.inner.handler.set(handler).is_err() {
+            tracing::warn!("mesh: inbound handler already registered — ignored");
+        }
     }
-}
-
-fn inbound_handler(inner: &Inner) -> Option<Arc<dyn InboundHandler>> {
-    inner.handler.lock().expect("handler lock poisoned").clone()
 }
 
 /// Simultaneous-dial tie-break: the connection dialed by the smaller runtime
@@ -268,82 +273,124 @@ fn new_connection_wins(local: RuntimeId, remote: RuntimeId, new_dialed_by_us: bo
 fn install_peer(inner: &Arc<Inner>, peer: MeshPeer, dialed_by_us: bool) -> bool {
     let remote = peer.runtime_id();
     let local = inner.endpoint.runtime_id();
-    let mut peers = inner.peers.write().expect("peer lock poisoned");
+    let (control_tx, control_rx) = if dialed_by_us {
+        let (tx, rx) = mpsc::channel(CONTROL_QUEUE_DEPTH);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
 
-    if let Some(existing) = peers.get(&remote) {
-        if !new_connection_wins(local, remote, dialed_by_us) {
+    let (connection_id, replaced) = {
+        let mut peers = inner.peers.write().expect("peer lock poisoned");
+
+        if peers.contains_key(&remote) && !new_connection_wins(local, remote, dialed_by_us) {
             tracing::debug!(peer = %remote, "mesh: kept existing connection (tie-break)");
             return false;
         }
+
+        let connection_id = inner.next_connection_id.fetch_add(1, Ordering::Relaxed);
+        let replaced = peers.insert(
+            remote,
+            PeerEntry {
+                connection_id,
+                peer: peer.clone(),
+                control_tx,
+                tasks: Vec::new(),
+            },
+        );
+        // Still under the peers lock: a receive task that sees this connection
+        // close must wait for it, so its `Disconnected` lands after `Connected`.
+        inner
+            .membership
+            .mark_connection_state(remote, ConnectionState::Connected);
+        (connection_id, replaced)
+    };
+
+    if let Some(existing) = replaced {
         existing.abort();
     }
 
-    let connection_id = inner.next_connection_id.fetch_add(1, Ordering::Relaxed);
-    let mut tasks = vec![
+    // Spawn tasks outside the `peers` write lock so concurrent datagram sends
+    // never stall behind task spawning.
+    let mut tasks = Vec::with_capacity(if control_rx.is_some() { 3 } else { 2 });
+    tasks.push(
         tokio::spawn(datagram_recv_loop(
             Arc::clone(inner),
             peer.clone(),
             connection_id,
-        )),
+        ))
+        .abort_handle(),
+    );
+    tasks.push(
         tokio::spawn(stream_accept_loop(
             Arc::clone(inner),
             peer.clone(),
             connection_id,
-        )),
-    ];
-
-    // Dialer opens the control stream for the connection.
-    let control_tx = if dialed_by_us {
-        let (tx, rx) = mpsc::channel(CONTROL_QUEUE_DEPTH);
-        tasks.push(tokio::spawn(open_control_stream(
-            Arc::clone(inner),
-            peer.clone(),
-            connection_id,
-            rx,
-        )));
-        Some(tx)
-    } else {
-        None
-    };
-
-    peers.insert(
-        remote,
-        PeerEntry {
-            connection_id,
-            peer,
-            control_tx,
-            tasks,
-        },
+        ))
+        .abort_handle(),
     );
-    // Still under the peers lock: a receive task that sees this connection
-    // close must wait for it, so its `Disconnected` lands after `Connected`.
-    inner
-        .membership
-        .mark_connection_state(remote, ConnectionState::Connected);
-    drop(peers);
+    if let Some(rx) = control_rx {
+        tasks.push(
+            tokio::spawn(open_control_stream(
+                Arc::clone(inner),
+                peer,
+                connection_id,
+                rx,
+            ))
+            .abort_handle(),
+        );
+    }
+
+    // Attach task handles only if this generation is still installed; if it
+    // was already retired or replaced in the window above, abort them now.
+    let stale_tasks = {
+        let mut peers = inner
+            .peers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = peers
+            .get_mut(&remote)
+            .filter(|entry| entry.connection_id == connection_id)
+        {
+            entry.tasks.extend(tasks);
+            None
+        } else {
+            Some(tasks)
+        }
+    };
+    if let Some(tasks) = stale_tasks {
+        for task in tasks {
+            task.abort();
+        }
+    }
+
     tracing::info!(peer = %remote, dialed_by_us, "mesh: peer connected");
     true
 }
 
 fn remove_peer(inner: &Inner, runtime_id: RuntimeId, connection_id: u64) {
-    let mut peers = inner
-        .peers
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let removed = match peers.entry(runtime_id) {
-        std::collections::hash_map::Entry::Occupied(occupied)
-            if occupied.get().connection_id == connection_id =>
-        {
-            Some(occupied.remove())
+    let removed = {
+        let mut peers = inner
+            .peers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed = match peers.entry(runtime_id) {
+            std::collections::hash_map::Entry::Occupied(occupied)
+                if occupied.get().connection_id == connection_id =>
+            {
+                Some(occupied.remove())
+            }
+            _ => None,
+        };
+        if removed.is_some() {
+            inner
+                .membership
+                .mark_connection_state(runtime_id, ConnectionState::Disconnected);
         }
-        _ => None,
+        removed
     };
     if let Some(entry) = removed {
         entry.abort();
-        inner
-            .membership
-            .mark_connection_state(runtime_id, ConnectionState::Disconnected);
-        drop(peers);
         tracing::info!(peer = %runtime_id, "mesh: peer disconnected");
     }
 }
@@ -393,8 +440,8 @@ async fn is_known_peer(inner: &Arc<Inner>, runtime_id: RuntimeId) -> bool {
         return true;
     }
     if let Some(registry) = &inner.registry {
-        match registry.scan_ready().await {
-            Ok(records) => inner.membership.apply_ready_records(records),
+        match registry.scan_ready_verified().await {
+            Ok(records) => inner.membership.apply_verified_ready_records(records),
             Err(err) => tracing::warn!(%err, "mesh: registry rescan on inbound failed"),
         }
     }
@@ -428,8 +475,8 @@ async fn reconcile_once(inner: &Arc<Inner>) {
     }
 
     if let Some(registry) = &inner.registry {
-        match registry.scan_ready().await {
-            Ok(records) => inner.membership.apply_ready_records(records),
+        match registry.scan_ready_verified().await {
+            Ok(records) => inner.membership.apply_verified_ready_records(records),
             Err(err) => tracing::warn!(%err, "mesh: registry scan failed"),
         }
     }
@@ -453,22 +500,13 @@ async fn reconcile_once(inner: &Arc<Inner>) {
 
 /// Unconnected, non-draining, unexpired peers, snapshotted at pass start.
 fn dial_candidates(inner: &Inner) -> Vec<RuntimeId> {
-    let local = inner.endpoint.runtime_id();
     let peers = inner
         .peers
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     inner
         .membership
-        .records()
-        .into_iter()
-        .filter(|record| {
-            record.runtime_id != local
-                && !record.draining
-                && !peers.contains_key(&record.runtime_id)
-        })
-        .map(|record| record.runtime_id)
-        .collect()
+        .dial_candidate_ids(|runtime_id| peers.contains_key(&runtime_id))
 }
 
 /// Dial `runtime_id`'s addresses in turn. Each dial can take a minute against
@@ -528,7 +566,7 @@ async fn datagram_recv_loop(inner: Arc<Inner>, peer: MeshPeer, connection_id: u6
         match peer.recv_datagram().await {
             Ok(dgram) => {
                 inner.membership.record_datagram_received(remote);
-                if let Some(handler) = inbound_handler(&inner) {
+                if let Some(handler) = inner.handler.get() {
                     handler.on_datagram(remote, dgram);
                 }
             }
@@ -568,25 +606,52 @@ async fn stream_accept_loop(inner: Arc<Inner>, peer: MeshPeer, connection_id: u6
 
         match hello.role {
             StreamRole::Control => {
-                // Acceptor side of the per-connection control stream: enforce at
-                // most one control exchange per generation under the peers lock
-                // before spawning so duplicate control streams cannot leak tasks.
-                let mut peers = inner
-                    .peers
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(entry) = peers.get_mut(&remote).filter(|entry| {
-                    entry.connection_id == connection_id && entry.control_tx.is_none()
-                }) {
-                    let (tx, rx) = mpsc::channel(CONTROL_QUEUE_DEPTH);
-                    entry.control_tx = Some(tx);
-                    entry.tasks.push(tokio::spawn(control_stream_exchange(
-                        Arc::clone(&inner),
-                        remote,
-                        connection_id,
-                        stream,
-                        rx,
-                    )));
+                // Acceptor side of the per-connection control stream: reserve
+                // the single control slot under the peers lock, spawn outside
+                // it, then attach the abort handle if this generation is live.
+                let control_rx = {
+                    let mut peers = inner
+                        .peers
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(entry) = peers.get_mut(&remote).filter(|entry| {
+                        entry.connection_id == connection_id && entry.control_tx.is_none()
+                    }) {
+                        let (tx, rx) = mpsc::channel(CONTROL_QUEUE_DEPTH);
+                        entry.control_tx = Some(tx);
+                        Some(rx)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(rx) = control_rx {
+                    let mut maybe_handle = Some(
+                        tokio::spawn(control_stream_exchange(
+                            Arc::clone(&inner),
+                            remote,
+                            connection_id,
+                            stream,
+                            rx,
+                        ))
+                        .abort_handle(),
+                    );
+                    {
+                        let mut peers = inner
+                            .peers
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(entry) = peers
+                            .get_mut(&remote)
+                            .filter(|entry| entry.connection_id == connection_id)
+                        {
+                            entry
+                                .tasks
+                                .push(maybe_handle.take().expect("abort handle present"));
+                        }
+                    }
+                    if let Some(handle) = maybe_handle {
+                        handle.abort();
+                    }
                 } else {
                     tracing::debug!(
                         peer = %remote,
@@ -597,7 +662,7 @@ async fn stream_accept_loop(inner: Arc<Inner>, peer: MeshPeer, connection_id: u6
             }
             StreamRole::Session { .. } => {
                 inner.membership.record_stream_received(remote);
-                if let Some(handler) = inbound_handler(&inner) {
+                if let Some(handler) = inner.handler.get() {
                     handler.on_session_stream(remote, hello, stream);
                 } else {
                     tracing::warn!(
@@ -714,8 +779,11 @@ async fn control_stream_exchange(
 }
 
 fn send_control_frame(inner: &Inner, remote: RuntimeId, frame: MeshStreamFrame) {
-    let peers = inner.peers.read().expect("peer lock poisoned");
-    if let Some(tx) = peers.get(&remote).and_then(|e| e.control_tx.as_ref()) {
+    let tx = {
+        let peers = inner.peers.read().expect("peer lock poisoned");
+        peers.get(&remote).and_then(|e| e.control_tx.clone())
+    };
+    if let Some(tx) = tx {
         // try_send: gossip is periodic and idempotent — dropping a frame under
         // backpressure is strictly better than blocking a recv loop.
         let _ = tx.try_send(frame);
@@ -733,22 +801,17 @@ async fn gossip_tick_loop(inner: Arc<Inner>) {
         let Ok(payload) = encode_message(&digest) else {
             continue;
         };
-        let targets: Vec<RuntimeId> = {
+        let senders: Vec<mpsc::Sender<MeshStreamFrame>> = {
             let peers = inner.peers.read().expect("peer lock poisoned");
             peers
-                .iter()
-                .filter(|(_, e)| e.control_tx.is_some())
-                .map(|(id, _)| *id)
+                .values()
+                .filter_map(|e| e.control_tx.clone())
                 .collect()
         };
-        for remote in targets {
-            send_control_frame(
-                &inner,
-                remote,
-                MeshStreamFrame::Gossip {
-                    payload: payload.clone(),
-                },
-            );
+        for tx in senders {
+            let _ = tx.try_send(MeshStreamFrame::Gossip {
+                payload: payload.clone(),
+            });
         }
     }
 }

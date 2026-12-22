@@ -46,12 +46,12 @@ pub mod topic;
 pub use error::PubSubError;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use buzz_core::TenantContext;
 use nostr::PublicKey;
-use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::cache_invalidation::{
     cache_invalidation_channel, CacheInvalidation, ScopedCacheInvalidation,
@@ -169,7 +169,12 @@ impl PubSubManager {
     /// Runs forever — spawn this in a background task. The loop reconnects
     /// with exponential backoff on Redis disconnect (1s → 2s → 4s → … → 30s).
     pub async fn run_subscriber(self: Arc<Self>) {
-        let Some(subscription_rx) = self.subscription_rx.lock().await.take() else {
+        let subscription_rx = self
+            .subscription_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(subscription_rx) = subscription_rx else {
             tracing::error!("Redis pub/sub subscriber already started");
             return;
         };
@@ -234,7 +239,10 @@ impl PubSubManager {
     pub async fn retain_topic(&self, ctx: &TenantContext, topic: EventTopic) {
         let topic_key = EventTopicKey::from_context(ctx, topic);
         let should_subscribe = {
-            let mut desired = self.desired_topics.lock().await;
+            let mut desired = self
+                .desired_topics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let count = desired.entry(topic_key).or_insert(0);
             let was_zero = *count == 0;
             *count += 1;
@@ -279,7 +287,10 @@ impl PubSubManager {
     pub async fn release_topic(&self, ctx: &TenantContext, topic: EventTopic) {
         let topic_key = EventTopicKey::from_context(ctx, topic);
         let became_zero = {
-            let mut desired = self.desired_topics.lock().await;
+            let mut desired = self
+                .desired_topics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(count) = desired.get_mut(&topic_key) else {
                 tracing::warn!(?topic_key, "release_topic called for unretained topic");
                 return;
@@ -313,7 +324,7 @@ impl PubSubManager {
         let topic_key = EventTopicKey::from_context(ctx, topic);
         self.desired_topics
             .lock()
-            .await
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&topic_key)
             .copied()
             .unwrap_or(0)

@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::{MeshError, RuntimeId};
 
 pub const READY_KEY_PREFIX: &str = "mesh:ready:";
+const READY_KEY_PATTERN: &str = "mesh:ready:*";
 pub const DEFAULT_REGISTRY_REFRESH: Duration = Duration::from_secs(15);
 pub const REGISTRY_EXPIRY_MULTIPLIER: u64 = 3;
 pub const ATTESTATION_CONTEXT: &str = "buzz-relay-mesh-ready-v1";
@@ -155,6 +156,27 @@ pub fn expiry_for(refresh: Duration) -> Duration {
     refresh.saturating_mul(REGISTRY_EXPIRY_MULTIPLIER as u32)
 }
 
+/// A [`ReadyRecord`] whose Schnorr attestation has already been verified.
+///
+/// Crate-private witness so [`ReadyRegistry::scan_ready_verified`] and
+/// [`crate::membership::MeshMembership::apply_verified_ready_records`] avoid
+/// verifying the same Schnorr signature twice while keeping the public
+/// [`crate::membership::MeshMembership::apply_ready_records`] fail-closed.
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedReadyRecord(ReadyRecord);
+
+impl VerifiedReadyRecord {
+    #[cfg(test)]
+    pub(crate) fn verify(record: ReadyRecord) -> Result<Self, MeshError> {
+        record.verify_attestation()?;
+        Ok(Self(record))
+    }
+
+    pub(crate) fn into_inner(self) -> ReadyRecord {
+        self.0
+    }
+}
+
 /// Redis-backed mesh bootstrap registry.
 #[derive(Clone)]
 pub struct ReadyRegistry {
@@ -209,6 +231,18 @@ impl ReadyRegistry {
     /// skipped with a warn: a bad registry entry must not prevent bootstrap
     /// from healthy peers.
     pub async fn scan_ready(&self) -> Result<Vec<ReadyRecord>, MeshError> {
+        Ok(self
+            .scan_ready_verified()
+            .await?
+            .into_iter()
+            .map(VerifiedReadyRecord::into_inner)
+            .collect())
+    }
+
+    /// Scan all ready records via batched `MGET`, returning attestation-verified
+    /// witnesses so callers feeding [`crate::MeshMembership`] do not run a
+    /// duplicate Schnorr verification pass.
+    pub(crate) async fn scan_ready_verified(&self) -> Result<Vec<VerifiedReadyRecord>, MeshError> {
         let mut conn = self.conn().await?;
         let mut cursor = 0u64;
         let mut out = Vec::new();
@@ -217,33 +251,35 @@ impl ReadyRegistry {
             let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
                 .arg(cursor)
                 .arg("MATCH")
-                .arg(format!("{READY_KEY_PREFIX}*"))
+                .arg(READY_KEY_PATTERN)
                 .arg("COUNT")
                 .arg(100u32)
                 .query_async(&mut conn)
                 .await?;
 
-            for key in keys {
-                let raw: Option<String> =
-                    redis::cmd("GET").arg(&key).query_async(&mut conn).await?;
-                let Some(raw) = raw else { continue };
-                match serde_json::from_str::<ReadyRecord>(&raw) {
-                    Ok(record) if record.key() == key => match record.verify_attestation() {
-                        Ok(()) => out.push(record),
-                        Err(err) => tracing::warn!(
+            if !keys.is_empty() {
+                let raws: Vec<Option<String>> =
+                    redis::cmd("MGET").arg(&keys).query_async(&mut conn).await?;
+                for (key, raw) in keys.into_iter().zip(raws) {
+                    let Some(raw) = raw else { continue };
+                    match serde_json::from_str::<ReadyRecord>(&raw) {
+                        Ok(record) if record.key() == key => match record.verify_attestation() {
+                            Ok(()) => out.push(VerifiedReadyRecord(record)),
+                            Err(err) => tracing::warn!(
+                                key,
+                                runtime_id = %record.runtime_id,
+                                %err,
+                                "mesh ready registry attestation failed — skipping"
+                            ),
+                        },
+                        Ok(record) => tracing::warn!(
                             key,
                             runtime_id = %record.runtime_id,
-                            %err,
-                            "mesh ready registry attestation failed — skipping"
+                            "mesh ready registry key/runtime mismatch — skipping"
                         ),
-                    },
-                    Ok(record) => tracing::warn!(
-                        key,
-                        runtime_id = %record.runtime_id,
-                        "mesh ready registry key/runtime mismatch — skipping"
-                    ),
-                    Err(err) => {
-                        tracing::warn!(key, %err, "mesh ready registry decode failed — skipping")
+                        Err(err) => {
+                            tracing::warn!(key, %err, "mesh ready registry decode failed — skipping")
+                        }
                     }
                 }
             }

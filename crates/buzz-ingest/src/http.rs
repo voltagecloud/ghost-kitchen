@@ -17,10 +17,10 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 
 const MAX_BODY: usize = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(4);
@@ -84,7 +84,7 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str> {
         .ok_or((StatusCode::UNAUTHORIZED, "missing signature metadata"))
 }
 
-fn signature(secret: &str, signed: &[u8], raw: &str) -> Result<()> {
+fn signature_parts(secret: &str, parts: &[&[u8]], raw: &str) -> Result<()> {
     let supplied = hex::decode(raw).map_err(|_| (StatusCode::UNAUTHORIZED, "invalid signature"))?;
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).map_err(|_| {
         (
@@ -92,9 +92,30 @@ fn signature(secret: &str, signed: &[u8], raw: &str) -> Result<()> {
             "signature verifier unavailable",
         )
     })?;
-    mac.update(signed);
+    for part in parts {
+        mac.update(part);
+    }
     mac.verify_slice(&supplied)
         .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid signature"))
+}
+
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_json_value(value: &Value) -> serde_json::Result<String> {
+    let mut hasher = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut hasher, value)?;
+    Ok(hex::encode(hasher.0.finalize()))
 }
 
 fn delivery_id(raw: &str) -> Result<&str> {
@@ -145,8 +166,11 @@ async fn deliver(
 
 /// Charge one authenticated delivery to its provider's per-second budget.
 /// Unsigned requests never reach this, so they cannot exhaust the budget.
-async fn charge(app: &App, source: usize) -> Result<()> {
-    let mut rates = app.rates.lock().await;
+fn charge(app: &App, source: usize) -> Result<()> {
+    let mut rates = app
+        .rates
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let bucket = &mut rates[source];
     if bucket.start.elapsed() >= Duration::from_secs(1) {
         bucket.start = Instant::now();
@@ -170,16 +194,19 @@ async fn process(app: &App, source: usize, secret: &str, request: Request) -> Re
         .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "body read deadline reached"))?
         .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "body exceeds 1 MiB"))?;
     let now = nostr::Timestamp::now().as_secs();
-    let mut slack_delivery = None;
     match source {
-        0 => signature(
+        0 => signature_parts(
             secret,
-            &body,
+            &[&body],
             header(&parts.headers, "x-hub-signature-256")?
                 .strip_prefix("sha256=")
                 .ok_or((StatusCode::UNAUTHORIZED, "invalid signature format"))?,
         )?,
-        1 => signature(secret, &body, header(&parts.headers, "linear-signature")?)?,
+        1 => signature_parts(
+            secret,
+            &[&body],
+            header(&parts.headers, "linear-signature")?,
+        )?,
         _ => {
             let raw_time = header(&parts.headers, "x-slack-request-timestamp")?;
             let time = raw_time
@@ -188,19 +215,18 @@ async fn process(app: &App, source: usize, secret: &str, request: Request) -> Re
             if now.abs_diff(time) > AGE {
                 return Err((StatusCode::UNAUTHORIZED, "stale webhook"));
             }
-            let mut signed = format!("v0:{raw_time}:").into_bytes();
-            signed.extend_from_slice(&body);
-            signature(
+            signature_parts(
                 secret,
-                &signed,
+                &[b"v0:", raw_time.as_bytes(), b":", &body],
                 header(&parts.headers, "x-slack-signature")?
                     .strip_prefix("v0=")
                     .ok_or((StatusCode::UNAUTHORIZED, "invalid signature format"))?,
             )?;
         }
     }
-    let payload: Value =
+    let mut payload: Value =
         serde_json::from_slice(&body).map_err(|_| (StatusCode::BAD_REQUEST, "invalid JSON"))?;
+    drop(body);
     if source == 1 {
         let time = payload
             .get("webhookTimestamp")
@@ -213,22 +239,22 @@ async fn process(app: &App, source: usize, secret: &str, request: Request) -> Re
     }
     // Charge only fresh authenticated deliveries, so neither unsigned requests
     // nor replays of a captured stale Linear body use up a provider's budget.
-    charge(app, source).await?;
-    if source == 2 {
-        if payload.get("type").and_then(Value::as_str) == Some("url_verification") {
-            let challenge = payload
-                .get("challenge")
-                .and_then(Value::as_str)
-                .filter(|v| v.len() <= 256)
-                .ok_or((StatusCode::BAD_REQUEST, "invalid challenge"))?;
-            return Ok(json!({"challenge":challenge}));
-        }
-        slack_delivery = payload.get("event_id").and_then(Value::as_str);
+    charge(app, source)?;
+    if source == 2 && payload.get("type").and_then(Value::as_str) == Some("url_verification") {
+        let challenge = payload
+            .get("challenge")
+            .and_then(Value::as_str)
+            .filter(|v| v.len() <= 256)
+            .ok_or((StatusCode::BAD_REQUEST, "invalid challenge"))?;
+        return Ok(json!({"challenge":challenge}));
     }
     let delivery = delivery_id(match source {
         0 => header(&parts.headers, "x-github-delivery")?,
         1 => header(&parts.headers, "linear-delivery")?,
-        _ => slack_delivery.ok_or((StatusCode::BAD_REQUEST, "missing Slack event_id"))?,
+        _ => payload
+            .get("event_id")
+            .and_then(Value::as_str)
+            .ok_or((StatusCode::BAD_REQUEST, "missing Slack event_id"))?,
     })?;
     // Authenticate before waiting for the single plan writer, then hold it
     // from the saved-route read through publication. An overlapping delivery
@@ -291,24 +317,10 @@ async fn process(app: &App, source: usize, secret: &str, request: Request) -> Re
             "unsupported or malformed mapped provider payload",
         )
     })?;
-    // Linear can refresh the signed transport timestamp on redelivery. It
-    // must not create a second occurrence of the same authenticated payload.
-    let mut identity_payload = payload.clone();
-    if source == 1 {
-        if let Some(object) = identity_payload.as_object_mut() {
-            object.remove("webhookTimestamp");
-        }
-    }
-    let identity = serde_json::to_vec(&identity_payload)
-        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid payload identity"))?;
-    let body_hash = hex::encode(Sha256::digest(identity));
-    // Each Issue version decides where later comments without routing
-    // metadata go: its mapped channel, or none once it left every mapped
-    // scope. A partial update without team or project fields decides nothing.
-    // Save the decision before acknowledging, so a failed write is retried.
-    // Comments version only themselves and never change the route.
+    // Extract Linear issue routing metadata before mutating and dropping the
+    // owned payload for streaming identity hashing.
     let channel = items.first().map(|item| item.channel);
-    if source == 1
+    let linear_route_update = if source == 1
         && payload.get("type").and_then(Value::as_str) == Some("Issue")
         && (channel.is_some()
             || payload.pointer("/data/teamId").is_some()
@@ -316,11 +328,33 @@ async fn process(app: &App, source: usize, secret: &str, request: Request) -> Re
     {
         let (issue, updated) = normalize::linear_version(&payload)
             .map_err(|_| (StatusCode::BAD_REQUEST, "malformed Linear issue version"))?;
-        let route = plan::Route {
-            version: updated,
-            channel,
-        };
-        plan::route_linear_issue(&app.relay, &app.config, issue, route)
+        Some((
+            issue.to_owned(),
+            plan::Route {
+                version: updated,
+                channel,
+            },
+        ))
+    } else {
+        None
+    };
+    // Linear can refresh the signed transport timestamp on redelivery. It
+    // must not create a second occurrence of the same authenticated payload.
+    if source == 1 {
+        if let Some(object) = payload.as_object_mut() {
+            object.remove("webhookTimestamp");
+        }
+    }
+    let body_hash = hash_json_value(&payload)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid payload identity"))?;
+    drop(payload);
+    // Each Issue version decides where later comments without routing
+    // metadata go: its mapped channel, or none once it left every mapped
+    // scope. A partial update without team or project fields decides nothing.
+    // Save the decision before acknowledging, so a failed write is retried.
+    // Comments version only themselves and never change the route.
+    if let Some((issue, route)) = linear_route_update {
+        plan::route_linear_issue(&app.relay, &app.config, &issue, route)
             .await
             .map_err(|_| {
                 (
@@ -345,4 +379,34 @@ async fn process(app: &App, source: usize, secret: &str, request: Request) -> Re
         )
     })?;
     Ok(json!({"accepted":true,"occurrences":items.len(),"ignored":items.is_empty()}))
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn hash_json_value_matches_to_vec_sha256() {
+        let value = json!({
+            "action": "update",
+            "data": {"id": "iss-1", "body": "quote \" \\ \n unicode 🚀"},
+            "nested": [1, true, null, {"k": "v"}]
+        });
+        let expected = hex::encode(Sha256::digest(serde_json::to_vec(&value).unwrap()));
+        assert_eq!(hash_json_value(&value).unwrap(), expected);
+    }
+
+    #[test]
+    fn signature_parts_matches_contiguous_slack_hmac() {
+        let secret = "test-secret";
+        let raw_time = "1700000000";
+        let body = br#"{"event_id":"Ev123","text":"hello"}"#;
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        let mut combined = format!("v0:{raw_time}:").into_bytes();
+        combined.extend_from_slice(body);
+        mac.update(&combined);
+        let sig = hex::encode(mac.finalize().into_bytes());
+
+        assert!(signature_parts(secret, &[b"v0:", raw_time.as_bytes(), b":", body], &sig).is_ok());
+    }
 }
