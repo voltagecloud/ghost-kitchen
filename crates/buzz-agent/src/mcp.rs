@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -141,6 +142,8 @@ struct Server {
     spec: ServerSpec,
     client: ArcSwap<ClientState>,
     restart_lock: AsyncMutex<()>,
+    /// Consecutive hook timeout count. Kill on second consecutive timeout.
+    hook_timeouts: AtomicU32,
 }
 
 impl Drop for Server {
@@ -186,6 +189,11 @@ struct Entry {
     bare: String,
 }
 
+struct VisibleToolsSnapshot {
+    epoch: u64,
+    tools: Arc<Vec<ToolDef>>,
+}
+
 pub struct McpRegistry {
     by_qname: HashMap<String, Entry>,
     defs: Vec<ToolDef>,
@@ -194,11 +202,34 @@ pub struct McpRegistry {
     backoff_base: Duration,
     backoff_max: Duration,
     init_timeout: Duration,
-    /// Consecutive hook timeout count per server. Kill on second consecutive.
-    hook_timeouts: std::sync::Mutex<HashMap<String, u32>>,
+    /// Monotonic counter bumped on every server state change so concurrent
+    /// snapshot recomputations never overwrite a newer tool list with a stale
+    /// one.
+    state_epoch: AtomicU64,
+    /// Cached snapshot of LLM-visible tools, refreshed on server state changes
+    /// so every LLM round shares one `Arc<Vec<ToolDef>>` without cloning schemas.
+    visible_tools: ArcSwap<VisibleToolsSnapshot>,
 }
 
 impl McpRegistry {
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            by_qname: HashMap::new(),
+            defs: Vec::new(),
+            servers: Vec::new(),
+            max_attempts: 1,
+            backoff_base: Duration::from_millis(1),
+            backoff_max: Duration::from_millis(1),
+            init_timeout: Duration::from_secs(1),
+            state_epoch: AtomicU64::new(0),
+            visible_tools: ArcSwap::from_pointee(VisibleToolsSnapshot {
+                epoch: 0,
+                tools: Arc::new(Vec::new()),
+            }),
+        }
+    }
+
     pub async fn spawn_all(
         cfg: &Config,
         servers: &[McpServerStdio],
@@ -219,7 +250,11 @@ impl McpRegistry {
             backoff_base: Duration::from_millis(cfg.mcp_restart_base_ms.max(1)),
             backoff_max: Duration::from_millis(cfg.mcp_restart_max_ms.max(1)),
             init_timeout: cfg.mcp_init_timeout,
-            hook_timeouts: std::sync::Mutex::new(HashMap::new()),
+            state_epoch: AtomicU64::new(0),
+            visible_tools: ArcSwap::from_pointee(VisibleToolsSnapshot {
+                epoch: 0,
+                tools: Arc::new(Vec::new()),
+            }),
         };
 
         let mut seen_names = HashSet::new();
@@ -255,6 +290,7 @@ impl McpRegistry {
                     tools: Arc::new(tool_names),
                 }),
                 restart_lock: AsyncMutex::new(()),
+                hook_timeouts: AtomicU32::new(0),
             });
             reg.servers.push(server);
 
@@ -290,6 +326,7 @@ impl McpRegistry {
                 reg.by_qname.insert(qname, Entry { server_idx, bare });
             }
         }
+        reg.refresh_visible_tools();
         Ok(reg)
     }
 
@@ -313,7 +350,7 @@ impl McpRegistry {
             .unwrap_or(false)
     }
 
-    pub fn tools(&self) -> Vec<ToolDef> {
+    fn compute_visible_tools(&self) -> Vec<ToolDef> {
         self.defs
             .iter()
             .filter(|d| {
@@ -335,6 +372,40 @@ impl McpRegistry {
             })
             .cloned()
             .collect()
+    }
+
+    fn publish_visible_tools_epoch(&self, epoch: u64, tools: Arc<Vec<ToolDef>>) -> bool {
+        let next = Arc::new(VisibleToolsSnapshot { epoch, tools });
+        let mut cur = self.visible_tools.load();
+        loop {
+            if cur.epoch >= epoch {
+                return false;
+            }
+            let prev = self.visible_tools.compare_and_swap(&cur, Arc::clone(&next));
+            if Arc::ptr_eq(&prev, &cur) {
+                return true;
+            }
+            cur = prev;
+        }
+    }
+
+    fn refresh_visible_tools(&self) {
+        self.state_epoch.fetch_add(1, Ordering::AcqRel);
+        loop {
+            let epoch = self.state_epoch.load(Ordering::Acquire);
+            let tools = Arc::new(self.compute_visible_tools());
+            if self.state_epoch.load(Ordering::Acquire) != epoch {
+                continue;
+            }
+            let _ = self.publish_visible_tools_epoch(epoch, tools);
+            if self.state_epoch.load(Ordering::Acquire) == epoch {
+                break;
+            }
+        }
+    }
+
+    pub fn tools_arc(&self) -> Arc<Vec<ToolDef>> {
+        Arc::clone(&self.visible_tools.load().tools)
     }
 
     /// Call every tool whose bare name equals `hook_name` across all
@@ -403,22 +474,17 @@ impl McpRegistry {
             match joined {
                 Ok((idx, server_name, Ok(Ok(r)))) => {
                     // Success — reset consecutive timeout counter.
-                    if let Ok(mut counts) = self.hook_timeouts.lock() {
-                        counts.remove(&server_name);
-                    }
+                    self.servers[idx].hook_timeouts.store(0, Ordering::Relaxed);
                     if !r.is_error && !r.text().trim().is_empty() {
                         indexed.push((idx, server_name, r.text()));
                     }
                 }
-                Ok((_idx, server_name, Err(_elapsed))) => {
+                Ok((idx, server_name, Err(_elapsed))) => {
                     // Kill only on second consecutive timeout.
-                    let count = {
-                        let mut counts =
-                            self.hook_timeouts.lock().unwrap_or_else(|e| e.into_inner());
-                        let c = counts.entry(server_name.clone()).or_insert(0);
-                        *c += 1;
-                        *c
-                    };
+                    let count = self.servers[idx]
+                        .hook_timeouts
+                        .fetch_add(1, Ordering::Relaxed)
+                        + 1;
                     if count >= 2 {
                         tracing::warn!(
                             "hook: killing server '{}' after {} consecutive timeouts",
@@ -426,9 +492,7 @@ impl McpRegistry {
                             count
                         );
                         self.kill_server(&server_name, "hook timeout (consecutive)");
-                        if let Ok(mut counts) = self.hook_timeouts.lock() {
-                            counts.remove(&server_name);
-                        }
+                        self.servers[idx].hook_timeouts.store(0, Ordering::Relaxed);
                     } else {
                         tracing::warn!("hook: server '{}' timed out ({}/2)", server_name, count);
                     }
@@ -470,6 +534,7 @@ impl McpRegistry {
         // as Healthy, and killpg on an already-reaped pgid is a no-op.
         let prev = server.client.compare_and_swap(&current, dead);
         if Arc::ptr_eq(&prev, &current) {
+            self.refresh_visible_tools();
             if let Some(p) = pgid {
                 killpg(p, &server.name, "kill_server");
             }
@@ -502,7 +567,10 @@ impl McpRegistry {
                     reason: reason.to_owned(),
                     tools: tools.clone(),
                 });
-                let _ = server.client.compare_and_swap(&current, dead);
+                let prev = server.client.compare_and_swap(&current, dead);
+                if Arc::ptr_eq(&prev, &current) {
+                    self.refresh_visible_tools();
+                }
                 tracing::error!(
                     "MCP server '{}' killed and marked dead (reason={reason})",
                     server.name
@@ -694,6 +762,7 @@ impl McpRegistry {
                     pgid,
                     tools: Arc::new(tool_names),
                 }));
+                self.refresh_visible_tools();
 
                 tracing::info!(
                     "MCP server '{}' restarted in {}ms (attempt {attempt_n})",
@@ -716,6 +785,7 @@ impl McpRegistry {
                     reason: reason.clone(),
                     tools: prev_tools,
                 }));
+                self.refresh_visible_tools();
 
                 tracing::error!(
                     "MCP server '{}' restart failed (attempt {attempt_n}/{}, permanent={permanent}): {reason}",
@@ -1202,6 +1272,30 @@ mod content_tests {
         // consumed as `let _ = cmd`, so the only assertion is "didn't crash".
         let mut cmd = Command::new("true");
         configure_no_window(&mut cmd);
+    }
+
+    #[test]
+    fn visible_tools_publish_rejects_stale_epoch_overwrite() {
+        let reg = McpRegistry::empty_for_test();
+        let newer = Arc::new(vec![ToolDef {
+            name: "s__fresh".into(),
+            description: "fresh".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }]);
+        let stale = Arc::new(vec![ToolDef {
+            name: "s__stale".into(),
+            description: "stale".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }]);
+
+        assert!(reg.publish_visible_tools_epoch(2, Arc::clone(&newer)));
+        assert!(
+            !reg.publish_visible_tools_epoch(1, stale),
+            "older epoch must never overwrite a newer published snapshot"
+        );
+        let published = reg.tools_arc();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].name, "s__fresh");
     }
 
     #[cfg(windows)]

@@ -38,12 +38,21 @@ pub const WINDOWS_SHELL_RESOLUTION_ENV: &[&str] = &[
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{json, Value};
 use tokio::io::BufReader;
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, watch};
+
+/// When `max_sessions` is not explicitly configured (`usize::MAX`), cap the
+/// number of idle sessions retained in memory by evicting the least-recently-
+/// active idle session on `session/new` so orphaned MCP child process groups
+/// cannot accumulate without bound. Busy sessions are never evicted.
+const DEFAULT_MAX_IDLE_SESSIONS: usize = 64;
+
+/// Bounded capacity of a session's mid-turn steer queue.
+const STEER_CHANNEL_CAPACITY: usize = 64;
 
 use crate::agent::RunCtx;
 use crate::config::{Config, MAX_SYSTEM_PROMPT_BYTES, PROTOCOL_VERSION};
@@ -61,6 +70,9 @@ struct App {
     cfg: Config,
     llm: Arc<Llm>,
     sessions: Mutex<HashMap<String, Session>>,
+    /// Monotonic sequence number stamped onto sessions on creation, turn start,
+    /// turn completion, and model change to drive LRU idle-session eviction.
+    session_activity_seq: AtomicU64,
     /// ACP protocol version negotiated at `initialize`, stored for the whole
     /// connection lifetime. The `session/request_permission` wire shape derives
     /// from this value — never from a later mutable session field — so a strict
@@ -80,11 +92,22 @@ struct App {
     models_cache: tokio::sync::OnceCell<Vec<ModelEntry>>,
 }
 
+impl App {
+    fn lock_sessions(&self) -> MutexGuard<'_, HashMap<String, Session>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn next_activity_seq(&self) -> u64 {
+        self.session_activity_seq.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
 struct Session {
     id: String,
     mcp: Arc<McpRegistry>,
-    /// Skills discovered at session creation; used by the built-in `load_skill` tool.
-    skills: Vec<SkillEntry>,
+    /// Skills discovered at session creation; read-only thereafter so turns
+    /// share an `Arc` instead of cloning the slice.
+    skills: Arc<[SkillEntry]>,
     history: Vec<HistoryItem>,
     cancel_tx: watch::Sender<bool>,
     busy: bool,
@@ -93,11 +116,13 @@ struct Session {
     /// this session is rejected. Steer-capable clients learn this value from
     /// the `params.update._meta.goose.activeRunId` field on `session/update`.
     active_run_id: Option<String>,
-    /// Sender for mid-turn steer messages. Created fresh per prompt (like
-    /// `cancel_tx`); the running prompt loop holds the matching receiver and
-    /// drains queued steers at round boundaries. `None` when no prompt is in
-    /// flight.
-    steer_tx: Option<mpsc::UnboundedSender<Vec<ContentBlock>>>,
+    /// Bounded sender for mid-turn steer messages. Created fresh per prompt
+    /// (like `cancel_tx`); the running prompt loop holds the matching receiver
+    /// and drains queued steers at round boundaries. `None` when no prompt is
+    /// in flight.
+    steer_tx: Option<mpsc::Sender<Vec<ContentBlock>>>,
+    /// Monotonic activity stamp used for LRU eviction of idle sessions.
+    last_active_seq: u64,
     original_task: Option<String>,
     handoff_count: usize,
     /// Cache-summed input tokens the provider reported for this session's most
@@ -219,6 +244,7 @@ async fn async_main() {
         cfg,
         llm,
         sessions: Mutex::new(HashMap::new()),
+        session_activity_seq: AtomicU64::new(0),
         negotiated_version: AtomicU32::new(PROTOCOL_VERSION),
         permissions,
         models_cache: tokio::sync::OnceCell::new(),
@@ -241,12 +267,12 @@ async fn async_main() {
             if let Err(e) = r {
                 tracing::error!("io: reader: {e}");
             }
-            cancel_all_sessions(&app).await;
+            cancel_all_sessions(&app);
             let _ = writer.await;
         }
         _ = &mut writer => {
             tracing::error!("io: writer exited (stdout closed); shutting down connection");
-            cancel_all_sessions(&app).await;
+            cancel_all_sessions(&app);
         }
     }
 }
@@ -254,10 +280,38 @@ async fn async_main() {
 /// Signal every live session to cancel. Run on connection teardown so in-flight
 /// prompts — including any waiting on a `session/request_permission` response —
 /// resolve promptly instead of waiting out their deadline.
-async fn cancel_all_sessions(app: &Arc<App>) {
-    for session in app.sessions.lock().await.values() {
+fn cancel_all_sessions(app: &Arc<App>) {
+    for session in app.lock_sessions().values() {
         let _ = session.cancel_tx.send(true);
     }
+}
+
+/// Evict least-recently-active idle sessions until at most `target_max_idle`
+/// idle sessions remain. Busy sessions are never evicted. The evicted sessions
+/// are returned so the caller can drop them (reaping MCP child process groups)
+/// after releasing `App::sessions`.
+fn evict_excess_idle_sessions(
+    sessions: &mut HashMap<String, Session>,
+    target_max_idle: usize,
+) -> Vec<Session> {
+    let idle_count = sessions.values().filter(|s| !s.busy).count();
+    if idle_count <= target_max_idle {
+        return Vec::new();
+    }
+    let excess = idle_count - target_max_idle;
+    let mut idle: Vec<(u64, String)> = sessions
+        .iter()
+        .filter(|(_, s)| !s.busy)
+        .map(|(id, s)| (s.last_active_seq, id.clone()))
+        .collect();
+    idle.sort_unstable_by_key(|(seq, _)| *seq);
+    let mut evicted = Vec::with_capacity(excess);
+    for (_, id) in idle.into_iter().take(excess) {
+        if let Some(session) = sessions.remove(&id) {
+            evicted.push(session);
+        }
+    }
+    evicted
 }
 
 async fn read_loop<R: tokio::io::AsyncBufRead + Unpin>(
@@ -285,11 +339,11 @@ async fn read_loop<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 async fn dispatch(app: &Arc<App>, msg: Value, wire_tx: &WireSender) {
-    match classify(&msg) {
+    match classify(msg) {
         Inbound::Request { id, method, params } => {
             handle_request(app, id, method, params, wire_tx).await
         }
-        Inbound::Notification { method, params } => handle_notification(app, &method, params).await,
+        Inbound::Notification { method, params } => handle_notification(app, &method, params),
         // Client's answer to a `session/request_permission` we issued. The
         // broker matches it to a live correlation id (waking that waiter) or
         // ignores an unknown/late id.
@@ -319,7 +373,7 @@ async fn handle_request(
             set_model_session(app, id, params, wire_tx).await;
         }
         "session/cancel" => {
-            cancel_session(app, params).await;
+            cancel_session(app, params);
             wire::send(wire_tx, wire::ok(id, Value::Null)).await;
         }
         // goose-compatible non-standard extension: inject user input into the
@@ -343,9 +397,9 @@ async fn handle_request(
     }
 }
 
-async fn handle_notification(app: &Arc<App>, method: &str, params: Value) {
+fn handle_notification(app: &Arc<App>, method: &str, params: Value) {
     if method == "session/cancel" {
-        cancel_session(app, params).await;
+        cancel_session(app, params);
     }
 }
 
@@ -443,21 +497,25 @@ async fn session_new(app: &Arc<App>, id: Value, params: Value, wire_tx: &WireSen
         )
         .await;
     }
-    // Check cap without holding lock across MCP spawn (which may be slow).
-    {
-        let sessions = app.sessions.lock().await;
-        if sessions.len() >= app.cfg.max_sessions {
-            return reject(
-                wire_tx,
-                id,
-                INVALID_PARAMS,
-                "session/new: max sessions reached",
-            )
-            .await;
-        }
+    // Check cap without holding lock across `reject().await` or MCP spawn.
+    if app.lock_sessions().len() >= app.cfg.max_sessions {
+        return reject(
+            wire_tx,
+            id,
+            INVALID_PARAMS,
+            "session/new: max sessions reached",
+        )
+        .await;
     }
     let (hints_text, skills) = if app.cfg.hints_enabled {
-        hints::build_hints_section(std::path::Path::new(&p.cwd))
+        let cwd = std::path::PathBuf::from(&p.cwd);
+        match tokio::task::spawn_blocking(move || hints::build_hints_section(&cwd)).await {
+            Ok(res) => res,
+            Err(e) => {
+                tracing::warn!("session/new: hints discovery task failed: {e}");
+                (String::new(), Vec::new())
+            }
+        }
     } else {
         (String::new(), Vec::new())
     };
@@ -545,42 +603,69 @@ async fn session_new(app: &Arc<App>, id: Value, params: Value, wire_tx: &WireSen
         Err(e) => return reject(wire_tx, id, -32000, &e).await,
     };
     let (cancel_tx, _) = watch::channel(false);
-    let mut sessions = app.sessions.lock().await;
-    // Re-check cap (another session may have been created while we spawned MCP).
-    if sessions.len() >= app.cfg.max_sessions {
-        return reject(
-            wire_tx,
-            id,
-            INVALID_PARAMS,
-            "session/new: max sessions reached",
-        )
-        .await;
+    let insert_result: Result<Vec<Session>, ()> = {
+        let mut sessions = app.lock_sessions();
+        // Re-check cap (another session may have been created while we spawned MCP).
+        if sessions.len() >= app.cfg.max_sessions {
+            Err(())
+        } else {
+            let evicted = if app.cfg.max_sessions == usize::MAX {
+                evict_excess_idle_sessions(
+                    &mut sessions,
+                    DEFAULT_MAX_IDLE_SESSIONS.saturating_sub(1),
+                )
+            } else {
+                Vec::new()
+            };
+            let seq = app.next_activity_seq();
+            sessions.insert(
+                session_id.clone(),
+                Session {
+                    id: session_id.clone(),
+                    mcp,
+                    skills: Arc::from(skills),
+                    history: Vec::new(),
+                    cancel_tx,
+                    busy: false,
+                    active_run_id: None,
+                    steer_tx: None,
+                    last_active_seq: seq,
+                    original_task: None,
+                    handoff_count: 0,
+                    last_request_input_tokens: None,
+                    last_request_history_bytes: None,
+                    effective_system_prompt,
+                    effective_model: None,
+                    accumulated_input_tokens: crate::types::TurnIOState::Unseen,
+                    accumulated_output_tokens: crate::types::TurnIOState::Unseen,
+                    accumulated_cached_input_tokens: crate::types::CacheTotalState::Unseen,
+                    accumulated_cache_write_tokens: crate::types::CacheTotalState::Unseen,
+                    accumulated_total_state: crate::types::TurnTotalState::Unseen,
+                },
+            );
+            Ok(evicted)
+        }
+    };
+    let evicted = match insert_result {
+        Ok(evicted) => evicted,
+        Err(()) => {
+            return reject(
+                wire_tx,
+                id,
+                INVALID_PARAMS,
+                "session/new: max sessions reached",
+            )
+            .await;
+        }
+    };
+    for session in evicted {
+        tracing::info!(
+            evicted_session_id = %session.id,
+            max_idle_sessions = DEFAULT_MAX_IDLE_SESSIONS,
+            "session/new: evicted excess idle session"
+        );
+        drop(session);
     }
-    sessions.insert(
-        session_id.clone(),
-        Session {
-            id: session_id.clone(),
-            mcp,
-            skills,
-            history: Vec::new(),
-            cancel_tx,
-            busy: false,
-            active_run_id: None,
-            steer_tx: None,
-            original_task: None,
-            handoff_count: 0,
-            last_request_input_tokens: None,
-            last_request_history_bytes: None,
-            effective_system_prompt,
-            effective_model: None,
-            accumulated_input_tokens: crate::types::TurnIOState::Unseen,
-            accumulated_output_tokens: crate::types::TurnIOState::Unseen,
-            accumulated_cached_input_tokens: crate::types::CacheTotalState::Unseen,
-            accumulated_cache_write_tokens: crate::types::CacheTotalState::Unseen,
-            accumulated_total_state: crate::types::TurnTotalState::Unseen,
-        },
-    );
-    drop(sessions);
 
     wire::send(
         wire_tx,
@@ -606,9 +691,9 @@ async fn reject(wire_tx: &WireSender, id: Value, code: i32, message: &str) {
     wire::send(wire_tx, wire::err(id, code, message)).await;
 }
 
-async fn cancel_session(app: &Arc<App>, params: Value) {
+fn cancel_session(app: &Arc<App>, params: Value) {
     if let Ok(p) = serde_json::from_value::<SessionCancelParams>(params) {
-        if let Some(s) = app.sessions.lock().await.get(&p.session_id) {
+        if let Some(s) = app.lock_sessions().get(&p.session_id) {
             let _ = s.cancel_tx.send(true);
         }
     }
@@ -636,8 +721,17 @@ async fn set_model_session(app: &Arc<App>, id: Value, params: Value, wire_tx: &W
         )
         .await;
     }
-    let mut sessions = app.sessions.lock().await;
-    let Some(s) = sessions.get_mut(&p.session_id) else {
+    let found = {
+        let mut sessions = app.lock_sessions();
+        if let Some(s) = sessions.get_mut(&p.session_id) {
+            s.effective_model = Some(p.model_id.clone());
+            s.last_active_seq = app.next_activity_seq();
+            true
+        } else {
+            false
+        }
+    };
+    if !found {
         return reject(
             wire_tx,
             id,
@@ -645,14 +739,12 @@ async fn set_model_session(app: &Arc<App>, id: Value, params: Value, wire_tx: &W
             "session/set_model: unknown session",
         )
         .await;
-    };
-    s.effective_model = Some(p.model_id.clone());
+    }
     tracing::info!(
         session_id = %p.session_id,
         model_id = %p.model_id,
         "session/set_model: model overridden"
     );
-    drop(sessions);
     wire::send(
         wire_tx,
         wire::ok(
@@ -697,32 +789,36 @@ async fn steer_session(app: &Arc<App>, id: Value, params: Value, wire_tx: &WireS
         .await;
     }
     let message_id = format!("steer_{}", session_token().unwrap_or_else(|_| "x".into()));
-    let run_id = {
-        let sessions = app.sessions.lock().await;
-        let Some(s) = sessions.get(&p.session_id) else {
-            return reject(wire_tx, id, INVALID_PARAMS, "steer: unknown session").await;
-        };
-        let Some(active) = s.active_run_id.as_deref() else {
-            return reject(wire_tx, id, INVALID_PARAMS, "steer: no active run to steer").await;
-        };
-        if active != p.expected_run_id {
-            return reject(
-                wire_tx,
-                id,
-                INVALID_PARAMS,
-                &format!(
+    let steer_result: Result<String, String> = {
+        let sessions = app.lock_sessions();
+        match sessions.get(&p.session_id) {
+            None => Err("steer: unknown session".to_owned()),
+            Some(s) => match s.active_run_id.as_deref() {
+                None => Err("steer: no active run to steer".to_owned()),
+                Some(active) if active != p.expected_run_id => Err(format!(
                     "steer: expected active run id `{}` but found `{active}`",
                     p.expected_run_id
-                ),
-            )
-            .await;
+                )),
+                // A live run always has a steer_tx; if the channel is gone the run is
+                // tearing down — treat as no active run rather than queue into the void.
+                Some(active) => match &s.steer_tx {
+                    Some(tx) => match tx.try_send(p.prompt) {
+                        Ok(()) => Ok(active.to_owned()),
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            Err("steer: queue full".to_owned())
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            Err("steer: no active run to steer".to_owned())
+                        }
+                    },
+                    None => Err("steer: no active run to steer".to_owned()),
+                },
+            },
         }
-        // A live run always has a steer_tx; if the channel is gone the run is
-        // tearing down — treat as no active run rather than queue into the void.
-        match &s.steer_tx {
-            Some(tx) if tx.send(p.prompt).is_ok() => active.to_owned(),
-            _ => return reject(wire_tx, id, INVALID_PARAMS, "steer: no active run to steer").await,
-        }
+    };
+    let run_id = match steer_result {
+        Ok(run_id) => run_id,
+        Err(msg) => return reject(wire_tx, id, INVALID_PARAMS, &msg).await,
     };
     wire::send(
         wire_tx,
@@ -766,7 +862,7 @@ async fn run_prompt(app: Arc<App>, id: Value, params: Value, wire_tx: WireSender
         run_id,
         mut steer_rx,
         usage_baseline,
-    ) = match acquire_session(&app, &p.session_id).await {
+    ) = match acquire_session(&app, &p.session_id) {
         Ok(v) => v,
         Err(reason) => {
             return reject(
@@ -835,32 +931,32 @@ async fn run_prompt(app: Arc<App>, id: Value, params: Value, wire_tx: WireSender
         usage_baseline,
     };
     let result = ctx.run(p.prompt).await;
-    if let Some(s) = app.sessions.lock().await.get_mut(&sid) {
-        s.busy = false;
-        // Clear run state so a late steer can't queue into a finished turn.
-        s.active_run_id = None;
-        s.steer_tx = None;
-        s.history = history;
-        s.original_task = original_task;
-        s.handoff_count = handoff_count;
-        s.last_request_input_tokens = last_request_input_tokens;
-        s.last_request_history_bytes = last_request_history_bytes;
-    }
-    // Update session-cumulative token counters and emit the usage notification
-    // BEFORE sending the session/prompt response. buzz-acp's UsageTracker
-    // processes the notification while the turn is still in-flight (i.e. before
-    // the response triggers take_turn_usage()), which is required for the
-    // begin_turn gate to recognise it as publishable.
+    // Restore session state and fold session-cumulative token counters under a
+    // single lock acquisition, then emit the usage notification BEFORE sending
+    // the session/prompt response. buzz-acp's UsageTracker processes the
+    // notification while the turn is still in-flight (i.e. before the response
+    // triggers take_turn_usage()), which is required for the begin_turn gate to
+    // recognise it as publishable.
     //
     // Only emit when at least one token count was observed — a turn with no
     // provider response (validation failure, pre-response cancellation) carries
     // no information and must not produce a kind 44200 record per NIP-AM.
-    if !matches!(turn_input_tokens, crate::types::TurnIOState::Unseen)
-        || !matches!(turn_output_tokens, crate::types::TurnIOState::Unseen)
-    {
-        let accumulated = {
-            let mut sessions = app.sessions.lock().await;
-            if let Some(s) = sessions.get_mut(&sid) {
+    let emit_usage = !matches!(turn_input_tokens, crate::types::TurnIOState::Unseen)
+        || !matches!(turn_output_tokens, crate::types::TurnIOState::Unseen);
+    let (accumulated, evicted_idle) = {
+        let mut sessions = app.lock_sessions();
+        let accumulated = if let Some(s) = sessions.get_mut(&sid) {
+            s.busy = false;
+            // Clear run state so a late steer can't queue into a finished turn.
+            s.active_run_id = None;
+            s.steer_tx = None;
+            s.last_active_seq = app.next_activity_seq();
+            s.history = history;
+            s.original_task = original_task;
+            s.handoff_count = handoff_count;
+            s.last_request_input_tokens = last_request_input_tokens;
+            s.last_request_history_bytes = last_request_history_bytes;
+            if emit_usage {
                 // merge_session: Poisoned poisons permanently; Exact sums with
                 // overflow-check → Poisoned on wrap; Unseen leaves unchanged.
                 s.accumulated_input_tokens =
@@ -893,36 +989,52 @@ async fn run_prompt(app: Arc<App>, id: Value, params: Value, wire_tx: WireSender
                     s.accumulated_total_state,
                 ))
             } else {
-                // Session is gone — the accumulated baseline no longer exists, so
-                // there is nothing correct to emit. Skip the usage notification.
                 None
             }
+        } else {
+            // Session is gone — the accumulated baseline no longer exists, so
+            // there is nothing correct to emit. Skip the usage notification.
+            None
         };
-        if let Some((
-            accumulated_in,
-            accumulated_out,
-            accumulated_cached,
-            accumulated_written,
+        let evicted = if app.cfg.max_sessions == usize::MAX {
+            evict_excess_idle_sessions(&mut sessions, DEFAULT_MAX_IDLE_SESSIONS)
+        } else {
+            Vec::new()
+        };
+        (accumulated, evicted)
+    };
+    for session in evicted_idle {
+        tracing::info!(
+            evicted_session_id = %session.id,
+            max_idle_sessions = DEFAULT_MAX_IDLE_SESSIONS,
+            "session/prompt: evicted excess idle session on busy-to-idle transition"
+        );
+        drop(session);
+    }
+    if let Some((
+        accumulated_in,
+        accumulated_out,
+        accumulated_cached,
+        accumulated_written,
+        accumulated_total,
+    )) = accumulated
+    {
+        // Same builder the run loop uses for its per-round reports, so the
+        // final notification is shape-identical to the ones that preceded
+        // it and a consumer taking the high-water mark lands on this one.
+        let update = wire::usage_update_payload(
+            accumulated_in.exact_value(),
+            accumulated_out.exact_value(),
+            accumulated_cached.exact_value(),
+            accumulated_written.exact_value(),
             accumulated_total,
-        )) = accumulated
-        {
-            // Same builder the run loop uses for its per-round reports, so the
-            // final notification is shape-identical to the ones that preceded
-            // it and a consumer taking the high-water mark lands on this one.
-            let update = wire::usage_update_payload(
-                accumulated_in.exact_value(),
-                accumulated_out.exact_value(),
-                accumulated_cached.exact_value(),
-                accumulated_written.exact_value(),
-                accumulated_total,
-                effective_model_str,
-                // Pass the proven per-turn identity if consistent; absent otherwise.
-                turn_pricing_identity
-                    .as_ref()
-                    .and_then(|inner| inner.as_ref()),
-            );
-            wire::send(&wire_tx, goose_session_update(&sid, update)).await;
-        }
+            effective_model_str,
+            // Pass the proven per-turn identity if consistent; absent otherwise.
+            turn_pricing_identity
+                .as_ref()
+                .and_then(|inner| inner.as_ref()),
+        );
+        wire::send(&wire_tx, goose_session_update(&sid, update)).await;
     }
     match result {
         Ok(stop) => {
@@ -936,29 +1048,25 @@ async fn run_prompt(app: Arc<App>, id: Value, params: Value, wire_tx: WireSender
     }
 }
 
-async fn acquire_session(
-    app: &Arc<App>,
-    session_id: &str,
-) -> Result<
-    (
-        String,
-        Arc<McpRegistry>,
-        Vec<SkillEntry>,
-        Vec<HistoryItem>,
-        Option<String>,
-        usize,
-        Option<u64>,
-        Option<usize>,
-        watch::Receiver<bool>,
-        Arc<str>,
-        Option<String>,
-        String,
-        mpsc::UnboundedReceiver<Vec<ContentBlock>>,
-        crate::types::SessionUsageBaseline,
-    ),
-    &'static str,
-> {
-    let mut sessions = app.sessions.lock().await;
+type AcquiredSession = (
+    String,
+    Arc<McpRegistry>,
+    Arc<[SkillEntry]>,
+    Vec<HistoryItem>,
+    Option<String>,
+    usize,
+    Option<u64>,
+    Option<usize>,
+    watch::Receiver<bool>,
+    Arc<str>,
+    Option<String>,
+    String,
+    mpsc::Receiver<Vec<ContentBlock>>,
+    crate::types::SessionUsageBaseline,
+);
+
+fn acquire_session(app: &Arc<App>, session_id: &str) -> Result<AcquiredSession, &'static str> {
+    let mut sessions = app.lock_sessions();
     let s = sessions.get_mut(session_id).ok_or("unknown session")?;
     if s.busy {
         return Err("prompt already in flight");
@@ -971,16 +1079,17 @@ async fn acquire_session(
         session_token().map_err(|_| "rng failure; retry prompt")?
     );
     s.busy = true;
+    s.last_active_seq = app.next_activity_seq();
     let (tx, rx) = watch::channel(false);
     s.cancel_tx = tx;
-    // Skills are read-only after session creation; clone the Vec so RunCtx
-    // can hold a reference without holding the sessions lock.
-    let skills = s.skills.clone();
-    // Fresh run id + steer channel for this turn. The run id lets steer-capable
-    // clients target *this* turn (rejecting steers aimed at a turn that already
-    // ended); the channel carries mid-turn injections to the run loop.
+    // Skills are read-only after session creation; bump the Arc refcount so
+    // RunCtx can borrow them without holding the sessions lock or cloning entries.
+    let skills = Arc::clone(&s.skills);
+    // Fresh run id + bounded steer channel for this turn. The run id lets
+    // steer-capable clients target *this* turn (rejecting steers aimed at a turn
+    // that already ended); the channel carries mid-turn injections to the run loop.
     s.active_run_id = Some(run_id.clone());
-    let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+    let (steer_tx, steer_rx) = mpsc::channel(STEER_CHANNEL_CAPACITY);
     s.steer_tx = Some(steer_tx);
     let effective_model = s.effective_model.clone();
     Ok((
@@ -1117,5 +1226,59 @@ mod tests {
                 name: "GPT-5.5".into(),
             }]
         );
+    }
+
+    #[test]
+    fn evict_oldest_idle_session_evicts_lru_idle_and_protects_busy() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio::sync::watch;
+
+        fn make_session(id: &str, busy: bool, last_active_seq: u64) -> crate::Session {
+            let (cancel_tx, _) = watch::channel(false);
+            crate::Session {
+                id: id.to_owned(),
+                mcp: Arc::new(crate::mcp::McpRegistry::empty_for_test()),
+                skills: Arc::from([]),
+                history: Vec::new(),
+                cancel_tx,
+                busy,
+                active_run_id: None,
+                steer_tx: None,
+                last_active_seq,
+                original_task: None,
+                handoff_count: 0,
+                last_request_input_tokens: None,
+                last_request_history_bytes: None,
+                effective_system_prompt: Arc::from("sys"),
+                effective_model: None,
+                accumulated_input_tokens: crate::types::TurnIOState::Unseen,
+                accumulated_output_tokens: crate::types::TurnIOState::Unseen,
+                accumulated_cached_input_tokens: crate::types::CacheTotalState::Unseen,
+                accumulated_cache_write_tokens: crate::types::CacheTotalState::Unseen,
+                accumulated_total_state: crate::types::TurnTotalState::Unseen,
+            }
+        }
+
+        let mut sessions = HashMap::new();
+        sessions.insert("busy_oldest".into(), make_session("busy_oldest", true, 1));
+        sessions.insert("idle_older".into(), make_session("idle_older", false, 2));
+        sessions.insert("idle_newer".into(), make_session("idle_newer", false, 3));
+
+        // Under cap (2 idle <= 2): no eviction.
+        assert!(crate::evict_excess_idle_sessions(&mut sessions, 2).is_empty());
+        assert_eq!(sessions.len(), 3);
+
+        // Burst of busy sessions transitioning to idle trims down to target cap,
+        // evicting oldest idle sessions first while never touching busy sessions.
+        sessions.insert("idle_newest".into(), make_session("idle_newest", false, 4));
+        sessions.insert("idle_fourth".into(), make_session("idle_fourth", false, 5));
+        let evicted = crate::evict_excess_idle_sessions(&mut sessions, 2);
+        let evicted_ids: Vec<&str> = evicted.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(evicted_ids, vec!["idle_older", "idle_newer"]);
+        assert!(sessions.contains_key("busy_oldest"));
+        assert!(sessions.contains_key("idle_newest"));
+        assert!(sessions.contains_key("idle_fourth"));
+        assert_eq!(sessions.len(), 3);
     }
 }

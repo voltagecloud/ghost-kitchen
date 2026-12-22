@@ -6,7 +6,8 @@ use serde::Deserialize;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -31,8 +32,8 @@ pub struct SharedState {
     /// is available, `Err(msg)` when none was found. Stored once so both the
     /// bootstrap hint and every `run()` call read the SAME resolution — no drift.
     pub resolved_shell: Result<(PathBuf, String), String>,
-    pub artifacts: Mutex<VecDeque<PathBuf>>,
-    next_call_id: Mutex<u64>,
+    pub artifacts: Arc<Mutex<VecDeque<PathBuf>>>,
+    next_call_id: AtomicU64,
 }
 
 impl SharedState {
@@ -56,18 +57,13 @@ impl SharedState {
             session_dir,
             bootstrap_instructions,
             resolved_shell,
-            artifacts: Mutex::new(VecDeque::with_capacity(ARTIFACT_RING_SIZE)),
-            next_call_id: Mutex::new(0),
+            artifacts: Arc::new(Mutex::new(VecDeque::with_capacity(ARTIFACT_RING_SIZE))),
+            next_call_id: AtomicU64::new(0),
         })
     }
 
     fn next_id(&self) -> u64 {
-        let mut g = match self.next_call_id.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *g += 1;
-        *g
+        self.next_call_id.fetch_add(1, Ordering::Relaxed) + 1
     }
 }
 
@@ -296,10 +292,35 @@ pub async fn run(
         .unwrap_or(if timed_out { 124 } else { -1 });
 
     let id = state.next_id();
-    let (stdout_text, stdout_truncated, stdout_artifact) =
-        finalize_stream(state, id, "stdout", stdout_cap, &mut notes);
-    let (stderr_text, stderr_truncated, stderr_artifact) =
-        finalize_stream(state, id, "stderr", stderr_cap, &mut notes);
+    let artifact_dir = crate::shim::artifact_dir(state.session_dir.path());
+    let artifacts = Arc::clone(&state.artifacts);
+    let (
+        (stdout_text, stdout_truncated, stdout_artifact),
+        (stderr_text, stderr_truncated, stderr_artifact),
+        finalize_notes,
+    ) = tokio::task::spawn_blocking(move || {
+        let mut finalize_notes = Vec::new();
+        let stdout = finalize_stream_to(
+            &artifact_dir,
+            &artifacts,
+            id,
+            "stdout",
+            stdout_cap,
+            &mut finalize_notes,
+        );
+        let stderr = finalize_stream_to(
+            &artifact_dir,
+            &artifacts,
+            id,
+            "stderr",
+            stderr_cap,
+            &mut finalize_notes,
+        );
+        (stdout, stderr, finalize_notes)
+    })
+    .await
+    .map_err(|e| ErrorData::internal_error(format!("shell finalize task failed: {e}"), None))?;
+    notes.extend(finalize_notes);
 
     let body = serde_json::json!({
         "exit_code": exit_code,
@@ -886,8 +907,21 @@ async fn read_capped<R: AsyncRead + Unpin>(mut r: R) -> CapturedStream {
     out
 }
 
+#[cfg(test)]
 fn finalize_stream(
     state: &SharedState,
+    call_id: u64,
+    label: &str,
+    cap: CapturedStream,
+    notes: &mut Vec<String>,
+) -> (String, bool, Option<String>) {
+    let artifact_dir = crate::shim::artifact_dir(state.session_dir.path());
+    finalize_stream_to(&artifact_dir, &state.artifacts, call_id, label, cap, notes)
+}
+
+fn finalize_stream_to(
+    artifact_dir: &Path,
+    artifacts: &Mutex<VecDeque<PathBuf>>,
     call_id: u64,
     label: &str,
     cap: CapturedStream,
@@ -906,11 +940,10 @@ fn finalize_stream(
         return (lossy(buf), false, None);
     }
 
-    let artifact_path = crate::shim::artifact_dir(state.session_dir.path())
-        .join(format!("{call_id:06}.{label}.txt"));
+    let artifact_path = artifact_dir.join(format!("{call_id:06}.{label}.txt"));
     let artifact_str = match std::fs::write(&artifact_path, &buf) {
         Ok(()) => {
-            rotate_artifacts(state, artifact_path.clone());
+            rotate_artifacts(artifacts, artifact_path.clone());
             Some(artifact_path.to_string_lossy().into_owned())
         }
         Err(e) => {
@@ -963,16 +996,23 @@ fn lossy(buf: Vec<u8>) -> String {
     String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-fn rotate_artifacts(state: &SharedState, new_path: PathBuf) {
-    let mut ring = match state.artifacts.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    ring.push_back(new_path);
-    while ring.len() > ARTIFACT_RING_SIZE {
-        if let Some(old) = ring.pop_front() {
-            let _ = std::fs::remove_file(old);
+fn rotate_artifacts(artifacts: &Mutex<VecDeque<PathBuf>>, new_path: PathBuf) {
+    let evicted = {
+        let mut ring = match artifacts.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        ring.push_back(new_path);
+        let mut evicted = Vec::new();
+        while ring.len() > ARTIFACT_RING_SIZE {
+            if let Some(old) = ring.pop_front() {
+                evicted.push(old);
+            }
         }
+        evicted
+    };
+    for old in evicted {
+        let _ = std::fs::remove_file(old);
     }
 }
 

@@ -4,13 +4,26 @@
 //! and returns it so the agent can load skill content on demand rather than
 //! having every skill inlined into the system prompt at session start.
 
+use std::sync::LazyLock;
+
 use serde_json::{json, Value};
 
-use crate::hints::{strip_frontmatter, SkillEntry, MAX_SKILL_BODY_BYTES};
+use crate::hints::{
+    read_bounded_to_string, strip_frontmatter, SkillEntry, MAX_SKILL_BODY_BYTES,
+    MAX_SKILL_FILE_READ_BYTES,
+};
 use crate::mcp::truncate_at_boundary;
 use crate::types::{ToolDef, ToolResult, ToolResultContent};
 
 pub const LOAD_SKILL_TOOL: &str = "load_skill";
+
+static LOAD_SKILL_DEF: LazyLock<ToolDef> = LazyLock::new(load_skill_def);
+
+/// Shared static reference to the `load_skill` [`ToolDef`], avoiding per-round
+/// JSON schema rebuilds in the agent loop.
+pub fn load_skill_def_ref() -> &'static ToolDef {
+    &LOAD_SKILL_DEF
+}
 
 /// Return the `ToolDef` for `load_skill` to include in the LLM tool list.
 pub fn load_skill_def() -> ToolDef {
@@ -101,7 +114,7 @@ pub async fn call_load_skill(arguments: &Value, skills: &[SkillEntry]) -> ToolRe
                     "refusing to load {skill_name_owned:?}: SKILL.md resolves outside the skill directory"
                 )
             })?;
-        std::fs::read_to_string(&safe_path)
+        read_bounded_to_string(&safe_path, MAX_SKILL_FILE_READ_BYTES)
             .map_err(|e| format!("could not read {:?}: {e}", skill_path))
     })
     .await
@@ -209,93 +222,77 @@ async fn load_supporting_file(
         }
     };
 
-    // Traversal guard: refuse if skill_dir itself became a symlink, canonicalize
-    // both paths, verify same filesystem device and strict containment, and read
-    // the verified canonical path directly.
-    if skill_dir
-        .symlink_metadata()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(true)
-    {
-        return error_result(&format!(
-            "load_skill: refusing to load {skill_name:?}/{rel_path}: skill directory is a symlink"
-        ));
-    }
-    let canonical_skill_dir = match skill_dir.canonicalize() {
-        Ok(p) => p,
-        Err(e) => {
-            return error_result(&format!(
-                "load_skill: could not canonicalize skill directory for {skill_name:?}: {e}"
-            ));
-        }
-    };
-    #[cfg(unix)]
-    let dir_dev = {
-        use std::os::unix::fs::MetadataExt;
-        match std::fs::metadata(&canonical_skill_dir) {
-            Ok(m) => Some(m.dev()),
-            Err(e) => {
-                return error_result(&format!(
-                    "load_skill: could not stat skill directory for {skill_name:?}: {e}"
-                ));
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let dir_dev: Option<u64> = None;
-
-    // Clone the path so we can move it into spawn_blocking.
+    // Offload all filesystem metadata, canonicalization, containment checks,
+    // and bounded file reads to a single blocking task so we never stall the
+    // async executor.
+    let skill_dir = skill_dir.to_path_buf();
     let file_path = file_path.clone();
-    let skill_name = skill_name.to_owned();
+    let skill_name_owned = skill_name.to_owned();
     let rel_path_owned = rel_path.clone();
 
-    match tokio::task::spawn_blocking(move || {
-        let canonical_file = file_path.canonicalize()?;
-        Ok::<_, std::io::Error>(canonical_file)
+    let read_res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        if skill_dir
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            return Err(format!(
+                "refusing to load {skill_name_owned:?}/{rel_path_owned}: skill directory is a symlink"
+            ));
+        }
+        let canonical_skill_dir = skill_dir.canonicalize().map_err(|e| {
+            format!("could not canonicalize skill directory for {skill_name_owned:?}: {e}")
+        })?;
+        #[cfg(unix)]
+        let dir_dev = {
+            use std::os::unix::fs::MetadataExt;
+            Some(
+                std::fs::metadata(&canonical_skill_dir)
+                    .map_err(|e| {
+                        format!("could not stat skill directory for {skill_name_owned:?}: {e}")
+                    })?
+                    .dev(),
+            )
+        };
+        #[cfg(not(unix))]
+        let dir_dev: Option<u64> = None;
+
+        let canonical_file = file_path.canonicalize().map_err(|e| {
+            format!("could not resolve {skill_name_owned:?}/{rel_path_owned}: {e}")
+        })?;
+        if crate::hints::confine_regular_file(&canonical_file, &canonical_skill_dir, dir_dev)
+            .is_none()
+        {
+            return Err(format!(
+                "refusing to load {skill_name_owned:?}/{rel_path_owned}: \
+                 resolves outside the skill directory"
+            ));
+        }
+        read_bounded_to_string(&canonical_file, MAX_SKILL_BODY_BYTES).map_err(|e| {
+            format!("could not read {skill_name_owned:?}/{rel_path_owned}: {e}")
+        })
     })
     .await
-    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
-    {
-        Ok(canonical_file)
-            if crate::hints::confine_regular_file(
-                &canonical_file,
-                &canonical_skill_dir,
-                dir_dev,
-            )
-            .is_some() =>
-        {
-            match tokio::task::spawn_blocking(move || std::fs::read_to_string(&canonical_file))
-                .await
-                .unwrap_or_else(|e| Err(std::io::Error::other(e)))
-            {
-                Ok(content) => {
-                    let output = format!(
-                        "# Loaded: {}/{}\n\n{}\n\n---\nFile loaded into context.",
-                        skill_name, rel_path_owned, content
-                    );
-                    let output = if output.len() > MAX_SKILL_BODY_BYTES {
-                        truncate_at_boundary(&output, MAX_SKILL_BODY_BYTES).to_owned()
-                    } else {
-                        output
-                    };
-                    ToolResult {
-                        provider_id: String::new(),
-                        content: vec![ToolResultContent::Text(output)],
-                        is_error: false,
-                    }
-                }
-                Err(e) => error_result(&format!(
-                    "load_skill: could not read {skill_name:?}/{rel_path_owned}: {e}"
-                )),
+    .unwrap_or_else(|e| Err(format!("task failed: {e}")));
+
+    match read_res {
+        Ok(content) => {
+            let output = format!(
+                "# Loaded: {}/{}\n\n{}\n\n---\nFile loaded into context.",
+                skill_name, rel_path, content
+            );
+            let output = if output.len() > MAX_SKILL_BODY_BYTES {
+                truncate_at_boundary(&output, MAX_SKILL_BODY_BYTES).to_owned()
+            } else {
+                output
+            };
+            ToolResult {
+                provider_id: String::new(),
+                content: vec![ToolResultContent::Text(output)],
+                is_error: false,
             }
         }
-        Ok(_) => error_result(&format!(
-            "load_skill: refusing to load {skill_name:?}/{rel_path_owned}: \
-             resolves outside the skill directory"
-        )),
-        Err(e) => error_result(&format!(
-            "load_skill: could not resolve {skill_name:?}/{rel_path_owned}: {e}"
-        )),
+        Err(e) => error_result(&format!("load_skill: {e}")),
     }
 }
 

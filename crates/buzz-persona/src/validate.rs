@@ -143,9 +143,9 @@ const KNOWN_RESPOND_TO_KEYS: &[&str] = &["mentions", "keywords", "all_messages"]
 pub fn validate_pack(pack_dir: &Path) -> ValidationReport {
     let mut report = ValidationReport::default();
 
-    // Step 1: structural validation via the loader.
-    let loaded = match pack::load_pack(pack_dir) {
-        Ok(pack) => pack,
+    // Step 1: structural validation via the loader (parses plugin.json once).
+    let (loaded, manifest_json) = match pack::load_pack_with_manifest_json(pack_dir) {
+        Ok(pair) => pair,
         Err(e) => {
             report.error(format!("pack failed to load: {e}"));
             return report;
@@ -155,9 +155,9 @@ pub fn validate_pack(pack_dir: &Path) -> ValidationReport {
     // Step 2: semantic checks on the loaded pack.
     semantic_check_personas(&loaded, &mut report);
 
-    // Step 3: advisory checks on raw files.
-    advisory_check_manifest_keys(pack_dir, &mut report);
-    advisory_check_respond_to_types(pack_dir, &mut report);
+    // Step 3: advisory checks on parsed manifest & raw skill files.
+    advisory_check_manifest_keys(&manifest_json, &mut report);
+    advisory_check_respond_to_types(&manifest_json, &mut report);
     advisory_check_skill_names(pack_dir, &loaded, &mut report);
 
     report
@@ -207,17 +207,7 @@ fn semantic_check_personas(loaded: &pack::LoadedPack, report: &mut ValidationRep
 /// The typed parser (serde) already rejects wrong types in persona frontmatter,
 /// but the defaults block deserializes more permissively. This advisory check
 /// inspects the raw JSON to catch type mismatches early with clear messages.
-fn advisory_check_respond_to_types(pack_dir: &Path, report: &mut ValidationReport) {
-    let manifest_path = pack_dir.join(".plugin").join("plugin.json");
-    let content = match std::fs::read_to_string(&manifest_path) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let json: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-
+fn advisory_check_respond_to_types(json: &serde_json::Value, report: &mut ValidationReport) {
     // Check defaults.triggers (or legacy alias defaults.respond_to)
     if let Some(defaults) = json.get("defaults").and_then(|v| v.as_object()) {
         if let Some(rt) = defaults
@@ -299,16 +289,7 @@ fn value_type_name(v: &serde_json::Value) -> &'static str {
 
 /// Check `plugin.json` for unknown top-level keys and unknown keys in
 /// `defaults` / `defaults.respond_to`. Emits warnings (likely typos).
-fn advisory_check_manifest_keys(pack_dir: &Path, report: &mut ValidationReport) {
-    let manifest_path = pack_dir.join(".plugin").join("plugin.json");
-    let content = match std::fs::read_to_string(&manifest_path) {
-        Ok(c) => c,
-        Err(_) => return, // load_pack already caught this
-    };
-    let json: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(v) => v,
-        Err(_) => return, // load_pack already caught this
-    };
+fn advisory_check_manifest_keys(json: &serde_json::Value, report: &mut ValidationReport) {
     let obj = match json.as_object() {
         Some(o) => o,
         None => return,
@@ -394,9 +375,26 @@ fn advisory_check_skill_names(
             continue; // load_pack handles missing SKILL.md if it's required
         }
 
-        let content = match std::fs::read_to_string(&skill_md) {
-            Ok(c) => c,
-            Err(_) => continue,
+        let max_skill_bytes =
+            (crate::persona::MAX_FRONTMATTER_BYTES + crate::persona::MAX_BODY_BYTES + 200) as u64;
+        let content = {
+            use std::io::Read as _;
+            let Ok(file) = std::fs::File::open(&skill_md) else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            if file
+                .take(max_skill_bytes + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() as u64 > max_skill_bytes
+            {
+                continue;
+            }
+            match String::from_utf8(bytes) {
+                Ok(c) => c,
+                Err(_) => continue,
+            }
         };
 
         let (fm_str, _) = match crate::persona::split_frontmatter(&content).ok() {
@@ -1065,6 +1063,41 @@ mod tests {
         assert!(
             msg.contains("keywords") || msg.contains("invalid type"),
             "should flag keywords type error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_manifest_fields_like_load_pack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        std::fs::create_dir_all(dir.join(".plugin")).unwrap();
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+
+        std::fs::write(
+            dir.join(".plugin/plugin.json"),
+            r#"{
+                "id": "com.test.dup-field",
+                "name": "Dup Field Pack",
+                "version": "0.1.0",
+                "version": "0.2.0",
+                "personas": ["agents/t.persona.md"]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("agents/t.persona.md"),
+            "---\nname: t\ndisplay_name: T\ndescription: T.\n---\n",
+        )
+        .unwrap();
+
+        assert!(
+            pack::load_pack(&dir).is_err(),
+            "load_pack must reject duplicate manifest fields"
+        );
+        let report = validate_pack(&dir);
+        assert!(
+            report.has_errors(),
+            "validate_pack must reject duplicate manifest fields identically to load_pack"
         );
     }
 }

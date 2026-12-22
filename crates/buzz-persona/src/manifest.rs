@@ -13,11 +13,15 @@
 //! }
 //! ```
 
+use std::io::Read as _;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::persona::RespondTo;
+
+/// Maximum `plugin.json` manifest size in bytes (1 MiB).
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestError {
@@ -148,10 +152,7 @@ struct RawManifest {
     defaults: Option<BehavioralDefaults>,
 }
 
-/// Parse a `plugin.json` string into a [`PackManifest`].
-pub fn parse_manifest(content: &str) -> Result<PackManifest, ManifestError> {
-    let raw: RawManifest = serde_json::from_str(content)?;
-
+fn finalize_raw_manifest(raw: RawManifest) -> Result<PackManifest, ManifestError> {
     let id = raw.id.ok_or(ManifestError::MissingField("id".into()))?;
     let name = raw.name.ok_or(ManifestError::MissingField("name".into()))?;
     let version = raw
@@ -186,9 +187,25 @@ pub fn parse_manifest(content: &str) -> Result<PackManifest, ManifestError> {
     })
 }
 
+/// Parse a `plugin.json` string into a [`PackManifest`].
+pub fn parse_manifest(content: &str) -> Result<PackManifest, ManifestError> {
+    let raw: RawManifest = serde_json::from_str(content)?;
+    finalize_raw_manifest(raw)
+}
+
 /// Parse a `plugin.json` file from disk.
 pub fn parse_manifest_file(path: &Path) -> Result<PackManifest, ManifestError> {
-    let content = std::fs::read_to_string(path)?;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(ManifestError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes"),
+        )));
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     parse_manifest(&content)
 }
 

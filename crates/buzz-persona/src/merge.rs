@@ -170,6 +170,48 @@ pub fn resolve_persona_config(
     }
 }
 
+/// Merge typed pack defaults directly onto a parsed [`crate::persona::PersonaConfig`]
+/// without serializing the persona (and its prompt) through a JSON DOM.
+pub(crate) fn resolve_persona_fields(
+    persona: &mut crate::persona::PersonaConfig,
+    pack_defaults: Option<&crate::manifest::BehavioralDefaults>,
+) -> ResolvedConfig {
+    let triggers = persona
+        .triggers
+        .take()
+        .or_else(|| pack_defaults.and_then(|d| d.triggers.clone()))
+        .map(|rt| TriggersData {
+            mentions: rt.mentions.unwrap_or(true),
+            keywords: rt.keywords,
+            all_messages: rt.all_messages.unwrap_or(false),
+        });
+    ResolvedConfig {
+        model: persona
+            .model
+            .take()
+            .or_else(|| pack_defaults.and_then(|d| d.model.clone())),
+        temperature: persona
+            .temperature
+            .or_else(|| pack_defaults.and_then(|d| d.temperature)),
+        max_context_tokens: persona
+            .max_context_tokens
+            .or_else(|| pack_defaults.and_then(|d| d.max_context_tokens)),
+        subscribe: persona
+            .subscribe
+            .take()
+            .or_else(|| pack_defaults.and_then(|d| d.subscribe.clone())),
+        triggers,
+        thread_replies: persona
+            .thread_replies
+            .or_else(|| pack_defaults.and_then(|d| d.thread_replies))
+            .unwrap_or(DEFAULT_THREAD_REPLIES),
+        broadcast_replies: persona
+            .broadcast_replies
+            .or_else(|| pack_defaults.and_then(|d| d.broadcast_replies))
+            .unwrap_or(DEFAULT_BROADCAST_REPLIES),
+    }
+}
+
 fn string_field(v: &serde_json::Value, key: &str) -> Option<String> {
     v.get(key).and_then(|v| v.as_str()).map(str::to_owned)
 }

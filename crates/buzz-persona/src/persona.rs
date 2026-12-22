@@ -260,12 +260,16 @@ pub fn parse_persona_md(content: &str) -> Result<PersonaConfig, PersonaError> {
 
 /// Parse a `.persona.md` file from disk.
 pub fn parse_persona_file(path: &Path) -> Result<PersonaConfig, PersonaError> {
-    // Fix #4: check file size before reading to avoid large allocations
-    let metadata = std::fs::metadata(path)?;
-    if metadata.len() > MAX_FRONTMATTER_BYTES as u64 + MAX_BODY_BYTES as u64 + 100 {
+    use std::io::Read as _;
+    let max_bytes = (MAX_FRONTMATTER_BYTES + MAX_BODY_BYTES + 100) as u64;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
         return Err(PersonaError::TooLarge("file exceeds maximum size".into()));
     }
-    let content = std::fs::read_to_string(path)?;
+    let content = String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     parse_persona_md(&content)
 }
 

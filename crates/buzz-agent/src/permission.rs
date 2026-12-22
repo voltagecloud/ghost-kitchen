@@ -543,7 +543,7 @@ mod tests {
         // exactly as the dispatch loop would before handing `result` to deliver.
         let mut frame = frame;
         frame["id"] = id.clone();
-        match crate::wire::classify(&frame) {
+        match crate::wire::classify(frame) {
             crate::wire::Inbound::Response { id, result } => broker.deliver(&id, result),
             other => panic!("[{provider_id}] expected Response, got {other:?}"),
         }

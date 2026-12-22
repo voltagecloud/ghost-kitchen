@@ -296,3 +296,32 @@ async fn connect_with_retry_waits_for_delayed_bridge_bind() {
     drop(stream);
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn exec_with_sink_streams_without_buffering_output() {
+    let (_dir, sock) = start(BTreeMap::new()).await;
+    let mut seen_out = Vec::new();
+    let mut seen_err = Vec::new();
+    let mut sink = |tag: u8, data: &[u8]| {
+        if tag == TAG_OUT {
+            seen_out.extend_from_slice(data);
+        } else {
+            seen_err.extend_from_slice(data);
+        }
+    };
+    let out = exec(
+        &sock,
+        vec!["-c".into(), "echo hello; echo oops >&2; exit 3".into()],
+        BTreeMap::new(),
+        Some(&mut sink),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.code, 3);
+    assert_eq!(seen_out, b"hello\n");
+    assert_eq!(seen_err, b"oops\n");
+    assert!(
+        out.stdout.is_empty() && out.stderr.is_empty(),
+        "sink mode must not duplicate streamed output in ExecOutput"
+    );
+}

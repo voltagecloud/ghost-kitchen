@@ -5,7 +5,40 @@ use crate::mcp::truncate_at_boundary;
 
 const MAX_HINTS_BYTES: usize = 128 * 1024;
 pub const MAX_SKILL_BODY_BYTES: usize = 32 * 1024;
+/// Bounded read cap for SKILL.md files (frontmatter + body) so discovery and
+/// `load_skill` never allocate unbounded memory on huge files.
+pub(crate) const MAX_SKILL_FILE_READ_BYTES: usize = 128 * 1024;
 const SKILL_DIRS: &[&str] = &[".agents/skills", ".goose/skills", ".claude/skills"];
+
+/// Read at most `max_bytes` UTF-8 bytes from `path` using `File::open` +
+/// `.take(max_bytes + 1)`. If the file is larger than `max_bytes` and valid
+/// UTF-8 up to the cap, returns the valid UTF-8 prefix (truncated at a char
+/// boundary) so callers can safely apply their own truncation logic without
+/// allocating for arbitrarily large files.
+pub(crate) fn read_bounded_to_string(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > max_bytes;
+    if truncated {
+        bytes.truncate(max_bytes);
+    }
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            let valid_up_to = e.utf8_error().valid_up_to();
+            if truncated && e.utf8_error().error_len().is_none() {
+                let mut v = e.into_bytes();
+                v.truncate(valid_up_to);
+                String::from_utf8(v)
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+            } else {
+                Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            }
+        }
+    }
+}
 
 fn home_dir() -> Option<PathBuf> {
     std::env::var("HOME").ok().map(PathBuf::from)
@@ -126,7 +159,7 @@ fn load_hint_files_impl(cwd: &Path, home: Option<&Path>) -> String {
         let Some(safe_path) = confine_regular_file(&path, &canonical_dir, dir_dev) else {
             continue;
         };
-        let Ok(content) = std::fs::read_to_string(&safe_path) else {
+        let Ok(content) = read_bounded_to_string(&safe_path, MAX_HINTS_BYTES) else {
             continue;
         };
         if !result.is_empty() {
@@ -196,7 +229,7 @@ fn scan_skill_dir(
         else {
             continue;
         };
-        let Ok(content) = std::fs::read_to_string(&safe_skill_md) else {
+        let Ok(content) = read_bounded_to_string(&safe_skill_md, MAX_SKILL_FILE_READ_BYTES) else {
             continue;
         };
         let Some((name, description)) = parse_skill_frontmatter(&content) else {

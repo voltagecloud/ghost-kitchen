@@ -1,10 +1,15 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use reqwest::Client;
-use serde_json::{json, Map, Value};
+use serde::Serialize;
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
 
 use crate::auth::{PkceOAuthConfig, PkceOAuthTokenSource, StaticTokenSource, TokenSource};
 use crate::config::{
@@ -84,6 +89,7 @@ impl Llm {
         })
     }
 
+    #[cfg(test)]
     pub async fn complete(
         &self,
         cfg: &Config,
@@ -92,36 +98,62 @@ impl Llm {
         tools: &[ToolDef],
         effective_model: &str,
     ) -> Result<LlmResponse, AgentError> {
+        self.complete_with_extra_tools(cfg, system_prompt, history, tools, &[], effective_model)
+            .await
+    }
+
+    pub async fn complete_with_extra_tools(
+        &self,
+        cfg: &Config,
+        system_prompt: &str,
+        history: &[HistoryItem],
+        tools: &[ToolDef],
+        extra_tools: &[ToolDef],
+        effective_model: &str,
+    ) -> Result<LlmResponse, AgentError> {
         let effort = cfg.thinking_effort;
         let call_start = std::time::Instant::now();
         let result = match cfg.provider {
-            Provider::Anthropic => self
-                .post_anthropic(
+            Provider::Anthropic => {
+                let body = serialize_anthropic_body(
                     cfg,
-                    &anthropic_body(
-                        cfg,
-                        system_prompt,
-                        history,
-                        tools,
-                        effective_model,
-                        effort,
-                        "anthropic",
-                    ),
-                )
-                .await
-                .and_then(parse_anthropic),
-            Provider::OpenRouter => {
-                let mut body =
-                    openai_body(cfg, system_prompt, history, tools, effective_model, None);
-                apply_openrouter_mutations(
-                    &mut body,
-                    cfg.thinking_effort,
+                    system_prompt,
+                    history,
+                    tools,
+                    extra_tools,
                     effective_model,
-                    cfg.prompt_caching,
+                    effort,
+                    "anthropic",
                 );
-                self.post_openrouter(cfg, &body)
-                    .await
-                    .and_then(parse_openai_with_reasoning_details)
+                match body {
+                    Ok(bytes) => self
+                        .post_anthropic_bytes(cfg, bytes)
+                        .await
+                        .and_then(parse_anthropic),
+                    Err(e) => Err(e),
+                }
+            }
+            Provider::OpenRouter => {
+                let body = serialize_openai_body(
+                    cfg,
+                    system_prompt,
+                    history,
+                    tools,
+                    extra_tools,
+                    Some(effective_model),
+                    OpenAiBodyMode::OpenRouter {
+                        effort: cfg.thinking_effort,
+                        anthropic_cache: cfg.prompt_caching
+                            && effective_model.starts_with("anthropic/"),
+                    },
+                );
+                match body {
+                    Ok(bytes) => self
+                        .post_openrouter_bytes(cfg, bytes)
+                        .await
+                        .and_then(parse_openai_with_reasoning_details),
+                    Err(e) => Err(e),
+                }
             }
             Provider::OpenAi | Provider::Databricks => {
                 let provider_str = match cfg.provider {
@@ -129,6 +161,7 @@ impl Llm {
                     Provider::Databricks => "databricks",
                     _ => unreachable!(),
                 };
+                let include_model = cfg.provider != Provider::Databricks;
                 self.openai_request(cfg, effective_model, |use_responses, request_model| {
                     // Normalize effort via the manifest: resolve the actual provider/model
                     // record and apply resolve_openai_effort over its supported_efforts.
@@ -137,16 +170,33 @@ impl Llm {
                     // carries the former "unknown model: max→xhigh, others pass" behavior.
                     let e = effort
                         .map(|ef| normalize_effort_for_provider(provider_str, request_model, ef));
+                    let model = include_model.then_some(request_model);
                     if use_responses {
-                        (
-                            responses_body(cfg, system_prompt, history, tools, request_model, e),
+                        Ok((
+                            serialize_responses_body(
+                                cfg,
+                                system_prompt,
+                                history,
+                                tools,
+                                extra_tools,
+                                model,
+                                e,
+                            )?,
                             parse_responses as OpenAiParse,
-                        )
+                        ))
                     } else {
-                        (
-                            openai_body(cfg, system_prompt, history, tools, request_model, e),
+                        Ok((
+                            serialize_openai_body(
+                                cfg,
+                                system_prompt,
+                                history,
+                                tools,
+                                extra_tools,
+                                model,
+                                OpenAiBodyMode::Standard { effort: e },
+                            )?,
                             parse_openai as OpenAiParse,
-                        )
+                        ))
                     }
                 })
                 .await
@@ -157,33 +207,51 @@ impl Llm {
                         // OpenAI Responses path: normalize effort via manifest normalization_policy.
                         let e = effort
                             .map(|ef| normalize_effort_for_databricks_v2(ef, effective_model));
-                        (
-                            responses_body(cfg, system_prompt, history, tools, effective_model, e),
-                            parse_responses as OpenAiParse,
-                        )
-                    }
-                    DatabricksV2Route::AnthropicMessages => {
-                        // Anthropic Messages path: normalize effort (none|minimal → omit).
-                        let e = effort.and_then(normalize_effort_for_anthropic_route);
-                        (
-                            anthropic_body(
+                        Ok((
+                            serialize_responses_body(
                                 cfg,
                                 system_prompt,
                                 history,
                                 tools,
+                                extra_tools,
+                                Some(effective_model),
+                                e,
+                            )?,
+                            parse_responses as OpenAiParse,
+                        ))
+                    }
+                    DatabricksV2Route::AnthropicMessages => {
+                        // Anthropic Messages path: normalize effort (none|minimal → omit).
+                        let e = effort.and_then(normalize_effort_for_anthropic_route);
+                        Ok((
+                            serialize_anthropic_body(
+                                cfg,
+                                system_prompt,
+                                history,
+                                tools,
+                                extra_tools,
                                 effective_model,
                                 e,
                                 "databricks_v2",
-                            ),
+                            )?,
                             parse_anthropic as OpenAiParse,
-                        )
+                        ))
                     }
                     DatabricksV2Route::MlflowChatCompletions => {
                         let e = effort
                             .map(|ef| normalize_effort_for_databricks_v2(ef, effective_model));
-                        let body =
-                            openai_body(cfg, system_prompt, history, tools, effective_model, e);
-                        (body, parse_openai as OpenAiParse)
+                        Ok((
+                            serialize_openai_body(
+                                cfg,
+                                system_prompt,
+                                history,
+                                tools,
+                                extra_tools,
+                                Some(effective_model),
+                                OpenAiBodyMode::Standard { effort: e },
+                            )?,
+                            parse_openai as OpenAiParse,
+                        ))
                     }
                 })
                 .await
@@ -257,53 +325,49 @@ impl Llm {
         let result = (async {
             match cfg.provider {
                 Provider::Anthropic => {
-                    let body = json!({
-                        "model": effective_model,
-                        "max_tokens": max_output_tokens,
-                        "system": system_prompt,
-                        "messages": [{
-                            "role": "user",
-                            "content": [{ "type": "text", "text": user_prompt }],
-                        }],
-                    });
-                    Ok(parse_anthropic(self.post_anthropic(cfg, &body).await?)?.text)
+                    let body = serialize_anthropic_summary_body(
+                        effective_model,
+                        max_output_tokens,
+                        system_prompt,
+                        user_prompt,
+                    )?;
+                    Ok(parse_anthropic(self.post_anthropic_bytes(cfg, body).await?)?.text)
                 }
                 Provider::OpenRouter => {
-                    let body = openrouter_summary_body(
+                    let body = serialize_openrouter_summary_body(
                         effective_model,
                         system_prompt,
                         user_prompt,
                         max_output_tokens,
-                    );
-                    let v = self.post_openrouter(cfg, &body).await?;
+                    )?;
+                    let v = self.post_openrouter_bytes(cfg, body).await?;
                     Ok(parse_openai(v)?.text)
                 }
                 Provider::OpenAi | Provider::Databricks => {
+                    let include_model = cfg.provider != Provider::Databricks;
                     let r = self
                         .openai_request(cfg, effective_model, |use_responses, request_model| {
+                            let model = include_model.then_some(request_model);
                             if use_responses {
-                                (
-                                    json!({
-                                        "model": request_model,
-                                        "max_output_tokens": max_output_tokens,
-                                        "instructions": system_prompt,
-                                        "input": user_prompt,
-                                    }),
+                                Ok((
+                                    serialize_responses_summary_body(
+                                        model,
+                                        max_output_tokens,
+                                        system_prompt,
+                                        user_prompt,
+                                    )?,
                                     parse_responses as OpenAiParse,
-                                )
+                                ))
                             } else {
-                                (
-                                    json!({
-                                        "model": request_model,
-                                        "stream": false,
-                                        "max_completion_tokens": max_output_tokens,
-                                        "messages": [
-                                            { "role": "system", "content": system_prompt },
-                                            { "role": "user", "content": user_prompt },
-                                        ],
-                                    }),
+                                Ok((
+                                    serialize_chat_summary_body(
+                                        model,
+                                        max_output_tokens,
+                                        system_prompt,
+                                        user_prompt,
+                                    )?,
                                     parse_openai as OpenAiParse,
-                                )
+                                ))
                             }
                         })
                         .await?;
@@ -312,39 +376,33 @@ impl Llm {
                 Provider::DatabricksV2 => {
                     let r = self
                         .databricks_v2_request(cfg, effective_model, |route| match route {
-                            DatabricksV2Route::OpenAiResponses => (
-                                json!({
-                                    "model": effective_model,
-                                    "max_output_tokens": max_output_tokens,
-                                    "instructions": system_prompt,
-                                    "input": user_prompt,
-                                }),
+                            DatabricksV2Route::OpenAiResponses => Ok((
+                                serialize_responses_summary_body(
+                                    Some(effective_model),
+                                    max_output_tokens,
+                                    system_prompt,
+                                    user_prompt,
+                                )?,
                                 parse_responses as OpenAiParse,
-                            ),
-                            DatabricksV2Route::AnthropicMessages => (
-                                json!({
-                                    "model": effective_model,
-                                    "max_tokens": max_output_tokens,
-                                    "system": system_prompt,
-                                    "messages": [{
-                                        "role": "user",
-                                        "content": [{ "type": "text", "text": user_prompt }],
-                                    }],
-                                }),
+                            )),
+                            DatabricksV2Route::AnthropicMessages => Ok((
+                                serialize_anthropic_summary_body(
+                                    effective_model,
+                                    max_output_tokens,
+                                    system_prompt,
+                                    user_prompt,
+                                )?,
                                 parse_anthropic as OpenAiParse,
-                            ),
-                            DatabricksV2Route::MlflowChatCompletions => {
-                                let body = json!({
-                                    "model": effective_model,
-                                    "stream": false,
-                                    "max_completion_tokens": max_output_tokens,
-                                    "messages": [
-                                        { "role": "system", "content": system_prompt },
-                                        { "role": "user", "content": user_prompt },
-                                    ],
-                                });
-                                (body, parse_openai as OpenAiParse)
-                            }
+                            )),
+                            DatabricksV2Route::MlflowChatCompletions => Ok((
+                                serialize_chat_summary_body(
+                                    Some(effective_model),
+                                    max_output_tokens,
+                                    system_prompt,
+                                    user_prompt,
+                                )?,
+                                parse_openai as OpenAiParse,
+                            )),
                         })
                         .await?;
                     Ok(r.text)
@@ -364,9 +422,13 @@ impl Llm {
         result
     }
 
-    async fn post_anthropic(&self, cfg: &Config, body: &Value) -> Result<Value, AgentError> {
+    async fn post_anthropic_bytes(
+        &self,
+        cfg: &Config,
+        body_bytes: Bytes,
+    ) -> Result<Value, AgentError> {
         let url = format!("{}/v1/messages", cfg.base_url.trim_end_matches('/'));
-        post(&self.http, &url, body, cfg.llm_timeout, |r| {
+        post_bytes(&self.http, &url, body_bytes, cfg.llm_timeout, |r| {
             r.header("x-api-key", &cfg.api_key)
                 .header("anthropic-version", &cfg.anthropic_api_version)
         })
@@ -384,7 +446,7 @@ impl Llm {
         mut build: F,
     ) -> Result<LlmResponse, AgentError>
     where
-        F: FnMut(bool, &str) -> (Value, OpenAiParse) + Send,
+        F: FnMut(bool, &str) -> Result<(Bytes, OpenAiParse), AgentError> + Send,
     {
         self.openai_request_for_model(cfg, effective_model, &mut build)
             .await
@@ -401,16 +463,16 @@ impl Llm {
         build: &mut F,
     ) -> Result<LlmResponse, PostError>
     where
-        F: FnMut(bool, &str) -> (Value, OpenAiParse) + Send,
+        F: FnMut(bool, &str) -> Result<(Bytes, OpenAiParse), AgentError> + Send,
     {
         let use_responses = self.auto_upgraded.load(Ordering::Relaxed)
             || matches!(cfg.openai_api, OpenAiApi::Responses)
             || matches!(cfg.openai_api, OpenAiApi::Auto) && is_openai_host(&cfg.base_url);
 
         if use_responses {
-            let (body, parse) = build(true, request_model);
+            let (body, parse) = build(true, request_model).map_err(PostError::from)?;
             return parse(
-                self.post_openai(cfg, "/responses", &body, request_model)
+                self.post_openai_bytes(cfg, "/responses", body, request_model)
                     .await?,
             )
             .map(|mut r| {
@@ -419,9 +481,9 @@ impl Llm {
             })
             .map_err(PostError::from);
         }
-        let (body, parse) = build(false, request_model);
+        let (body, parse) = build(false, request_model).map_err(PostError::from)?;
         match self
-            .post_openai(cfg, "/chat/completions", &body, request_model)
+            .post_openai_bytes(cfg, "/chat/completions", body, request_model)
             .await
         {
             Ok(value) => parse(value)
@@ -433,9 +495,9 @@ impl Llm {
             Err(PostError::Agent(error))
                 if cfg.openai_api == OpenAiApi::Auto && self.try_upgrade(&error) =>
             {
-                let (body, parse) = build(true, request_model);
+                let (body, parse) = build(true, request_model).map_err(PostError::from)?;
                 parse(
-                    self.post_openai(cfg, "/responses", &body, request_model)
+                    self.post_openai_bytes(cfg, "/responses", body, request_model)
                         .await?,
                 )
                 .map(|mut r| {
@@ -455,44 +517,35 @@ impl Llm {
         build: F,
     ) -> Result<LlmResponse, AgentError>
     where
-        F: FnOnce(DatabricksV2Route) -> (Value, OpenAiParse) + Send,
+        F: FnOnce(DatabricksV2Route) -> Result<(Bytes, OpenAiParse), AgentError> + Send,
     {
         let route = databricks_v2_route(effective_model);
-        let (body, parse) = build(route);
+        let (body, parse) = build(route)?;
         parse(
-            self.post_openai(cfg, databricks_v2_path(route), &body, effective_model)
+            self.post_openai_bytes(cfg, databricks_v2_path(route), body, effective_model)
                 .await
                 .map_err(PostError::into_agent)?,
         )
     }
 
-    /// POST to an OpenAI-family endpoint. For OpenAI-compat this is just
-    /// `{base_url}{path}` with the body untouched. For Databricks the URL
-    /// becomes `{base_url}/serving-endpoints/{model}/invocations` and the
-    /// `model` field is stripped from the body (Databricks rejects it —
-    /// the endpoint path already names the model).
-    async fn post_openai(
+    /// POST pre-serialized JSON bytes to an OpenAI-family endpoint. For
+    /// OpenAI-compat this is `{base_url}{path}`; for Databricks the URL becomes
+    /// `{base_url}/serving-endpoints/{model}/invocations` (and callers omit
+    /// `"model"` at serialization time, avoiding a DOM clone).
+    async fn post_openai_bytes(
         &self,
         cfg: &Config,
         path: &str,
-        body: &Value,
+        body_bytes: Bytes,
         effective_model: &str,
     ) -> Result<Value, PostError> {
-        let (url, body_owned);
-        let body_ref: &Value = match cfg.provider {
-            Provider::Databricks => {
-                url = format!(
-                    "{}/serving-endpoints/{}/invocations",
-                    cfg.base_url.trim_end_matches('/'),
-                    effective_model
-                );
-                body_owned = strip_model(body);
-                &body_owned
-            }
-            _ => {
-                url = format!("{}{}", cfg.base_url.trim_end_matches('/'), path);
-                body
-            }
+        let url = match cfg.provider {
+            Provider::Databricks => format!(
+                "{}/serving-endpoints/{}/invocations",
+                cfg.base_url.trim_end_matches('/'),
+                effective_model
+            ),
+            _ => format!("{}{}", cfg.base_url.trim_end_matches('/'), path),
         };
 
         // A 401 or 403 can mean the local expiry clock disagreed with the
@@ -500,12 +553,12 @@ impl Llm {
         // first such rejection, force a refresh keyed off the rejected bearer
         // and retry once. The guard is local to this call so an earlier turn's
         // rejection can never suppress a later turn's legitimate retry. Both
-        // statuses map to `LlmAuth` in `post`: a 403 is indistinguishable from
-        // an expired-token 403 here, so we refresh once and let it propagate.
+        // statuses map to `LlmAuth` in `post_bytes`: a 403 is indistinguishable
+        // from an expired-token 403 here, so we refresh once and let it propagate.
         let mut bearer = self.auth.bearer().await.map_err(PostError::from)?;
         let mut refreshed = false;
         loop {
-            match post(&self.http, &url, body_ref, cfg.llm_timeout, |r| {
+            match post_bytes(&self.http, &url, body_bytes.clone(), cfg.llm_timeout, |r| {
                 r.bearer_auth(&bearer)
             })
             .await
@@ -523,12 +576,44 @@ impl Llm {
         }
     }
 
-    async fn post_openrouter(&self, cfg: &Config, body: &Value) -> Result<Value, AgentError> {
+    #[cfg(test)]
+    async fn post_openai(
+        &self,
+        cfg: &Config,
+        path: &str,
+        body: &Value,
+        effective_model: &str,
+    ) -> Result<Value, PostError> {
+        let stripped;
+        let body_ref = if cfg.provider == Provider::Databricks {
+            stripped = strip_model(body);
+            &stripped
+        } else {
+            body
+        };
+        let bytes = serialize_to_bytes(body_ref).map_err(PostError::from)?;
+        self.post_openai_bytes(cfg, path, bytes, effective_model)
+            .await
+    }
+
+    async fn post_openrouter_bytes(
+        &self,
+        cfg: &Config,
+        body_bytes: Bytes,
+    ) -> Result<Value, AgentError> {
         let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
         let mut bearer = self.auth.bearer().await?;
         let mut refreshed = false;
         loop {
-            match openrouter_post(&self.http, &url, body, &bearer, cfg.llm_timeout).await {
+            match openrouter_post_bytes(
+                &self.http,
+                &url,
+                body_bytes.clone(),
+                &bearer,
+                cfg.llm_timeout,
+            )
+            .await
+            {
                 Err(AgentError::LlmAuth(_)) if !refreshed => {
                     refreshed = true;
                     let new_bearer = self.auth.refresh_now(&bearer).await?;
@@ -547,6 +632,12 @@ impl Llm {
                 result => return result,
             }
         }
+    }
+
+    #[cfg(test)]
+    async fn post_openrouter(&self, cfg: &Config, body: &Value) -> Result<Value, AgentError> {
+        let bytes = serialize_to_bytes(body)?;
+        self.post_openrouter_bytes(cfg, bytes).await
     }
 
     /// If `err` names `/v1/responses` / "use the Responses API", latch a
@@ -570,28 +661,343 @@ impl Llm {
     }
 }
 
-fn anthropic_body(
+fn serialize_to_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Bytes, AgentError> {
+    serde_json::to_vec(value)
+        .map(Bytes::from)
+        .map_err(|e| AgentError::Llm(format!("serialize: {e}")))
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct EphemeralCacheControl {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+const EPHEMERAL: EphemeralCacheControl = EphemeralCacheControl { kind: "ephemeral" };
+
+struct DataUrl<'a> {
+    mime_type: &'a str,
+    data: &'a str,
+}
+
+impl Serialize for DataUrl<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!(
+            "data:{};base64,{}",
+            self.mime_type, self.data
+        ))
+    }
+}
+
+/// Serializes an existing JSON object with `"cache_control": {"type": "ephemeral"}`
+/// appended (or overwritten if already present) without cloning the map or its values.
+struct ObjectWithCacheControl<'a>(&'a Map<String, Value>);
+
+impl Serialize for ObjectWithCacheControl<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let extra = usize::from(!self.0.contains_key("cache_control"));
+        let mut map = serializer.serialize_map(Some(self.0.len() + extra))?;
+        for (k, v) in self.0 {
+            if k != "cache_control" {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.serialize_entry("cache_control", &EPHEMERAL)?;
+        map.end()
+    }
+}
+
+#[derive(Serialize)]
+struct AnthropicTextBlock<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<EphemeralCacheControl>,
+}
+
+#[derive(Serialize)]
+struct AnthropicToolUseBlock<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: &'a str,
+    name: &'a str,
+    input: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<EphemeralCacheControl>,
+}
+
+#[derive(Serialize)]
+struct AnthropicImageSource<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    media_type: &'a str,
+    data: &'a str,
+}
+
+#[derive(Serialize)]
+struct AnthropicImageBlock<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    source: AnthropicImageSource<'a>,
+}
+
+struct AnthropicToolResultContentSeq<'a>(&'a [ToolResultContent]);
+
+impl Serialize for AnthropicToolResultContentSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for c in self.0 {
+            match c {
+                ToolResultContent::Text(text) => {
+                    seq.serialize_element(&AnthropicTextBlock {
+                        kind: "text",
+                        text,
+                        cache_control: None,
+                    })?;
+                }
+                ToolResultContent::Image { data, mime_type } => {
+                    seq.serialize_element(&AnthropicImageBlock {
+                        kind: "image",
+                        source: AnthropicImageSource {
+                            kind: "base64",
+                            media_type: mime_type,
+                            data,
+                        },
+                    })?;
+                }
+            }
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct AnthropicToolResultWire<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    tool_use_id: &'a str,
+    content: AnthropicToolResultContentSeq<'a>,
+    is_error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<EphemeralCacheControl>,
+}
+
+enum AnthropicAssistantBlock<'a> {
+    Text(&'a str),
+    ToolUse {
+        id: &'a str,
+        name: &'a str,
+        input: &'a Value,
+    },
+}
+
+struct AnthropicToolResultBlock<'a> {
+    tool_use_id: &'a str,
+    content: &'a [ToolResultContent],
+    is_error: bool,
+}
+
+enum AnthropicMessageContent<'a> {
+    UserText {
+        text: &'a str,
+        cache_tail: bool,
+    },
+    AssistantBlocks {
+        blocks: Vec<AnthropicAssistantBlock<'a>>,
+        cache_tail: bool,
+    },
+    ToolResults {
+        results: Vec<AnthropicToolResultBlock<'a>>,
+        cache_tail: bool,
+    },
+    NativeBlocks {
+        blocks: &'a [Value],
+        cache_tail: bool,
+    },
+}
+
+impl AnthropicMessageContent<'_> {
+    fn mark_cache_tail(&mut self) {
+        match self {
+            Self::UserText { cache_tail, .. }
+            | Self::AssistantBlocks { cache_tail, .. }
+            | Self::ToolResults { cache_tail, .. }
+            | Self::NativeBlocks { cache_tail, .. } => *cache_tail = true,
+        }
+    }
+}
+
+impl Serialize for AnthropicMessageContent<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        match self {
+            Self::UserText { text, cache_tail } => {
+                let mut seq = serializer.serialize_seq(Some(1))?;
+                seq.serialize_element(&AnthropicTextBlock {
+                    kind: "text",
+                    text,
+                    cache_control: cache_tail.then_some(EPHEMERAL),
+                })?;
+                seq.end()
+            }
+            Self::AssistantBlocks { blocks, cache_tail } => {
+                let mut seq = serializer.serialize_seq(Some(blocks.len()))?;
+                let last_idx = blocks.len().saturating_sub(1);
+                for (idx, block) in blocks.iter().enumerate() {
+                    let cache_control = (*cache_tail && idx == last_idx).then_some(EPHEMERAL);
+                    match block {
+                        AnthropicAssistantBlock::Text(text) => {
+                            seq.serialize_element(&AnthropicTextBlock {
+                                kind: "text",
+                                text,
+                                cache_control,
+                            })?;
+                        }
+                        AnthropicAssistantBlock::ToolUse { id, name, input } => {
+                            seq.serialize_element(&AnthropicToolUseBlock {
+                                kind: "tool_use",
+                                id,
+                                name,
+                                input,
+                                cache_control,
+                            })?;
+                        }
+                    }
+                }
+                seq.end()
+            }
+            Self::ToolResults {
+                results,
+                cache_tail,
+            } => {
+                let mut seq = serializer.serialize_seq(Some(results.len()))?;
+                let last_idx = results.len().saturating_sub(1);
+                for (idx, r) in results.iter().enumerate() {
+                    let cache_control = (*cache_tail && idx == last_idx).then_some(EPHEMERAL);
+                    seq.serialize_element(&AnthropicToolResultWire {
+                        kind: "tool_result",
+                        tool_use_id: r.tool_use_id,
+                        content: AnthropicToolResultContentSeq(r.content),
+                        is_error: r.is_error,
+                        cache_control,
+                    })?;
+                }
+                seq.end()
+            }
+            Self::NativeBlocks { blocks, cache_tail } => {
+                let mut seq = serializer.serialize_seq(Some(blocks.len()))?;
+                let last_idx = blocks.len().saturating_sub(1);
+                for (idx, b) in blocks.iter().enumerate() {
+                    if *cache_tail && idx == last_idx {
+                        if let Value::Object(map) = b {
+                            // Thinking blocks must remain byte-for-byte unchanged,
+                            // and cannot carry an explicit cache breakpoint.
+                            if !matches!(
+                                map.get("type").and_then(Value::as_str),
+                                Some("thinking" | "redacted_thinking")
+                            ) {
+                                seq.serialize_element(&ObjectWithCacheControl(map))?;
+                                continue;
+                            }
+                        }
+                    }
+                    seq.serialize_element(b)?;
+                }
+                seq.end()
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AnthropicMessage<'a> {
+    role: &'static str,
+    content: AnthropicMessageContent<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum AnthropicSystem<'a> {
+    Plain(&'a str),
+    Cached([AnthropicTextBlock<'a>; 1]),
+}
+
+#[derive(Serialize)]
+struct AnthropicToolWire<'a> {
+    name: &'a str,
+    description: &'a str,
+    input_schema: &'a Value,
+}
+
+struct AnthropicTools<'a>(&'a [ToolDef], &'a [ToolDef]);
+
+impl Serialize for AnthropicTools<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len() + self.1.len()))?;
+        for t in self.0.iter().chain(self.1.iter()) {
+            seq.serialize_element(&AnthropicToolWire {
+                name: &t.name,
+                description: &t.description,
+                input_schema: &t.input_schema,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct AnthropicRequest<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    system: AnthropicSystem<'a>,
+    messages: &'a [AnthropicMessage<'a>],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<AnthropicTools<'a>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serialize_anthropic_body(
     cfg: &Config,
     system_prompt: &str,
     history: &[HistoryItem],
     tools: &[ToolDef],
+    extra_tools: &[ToolDef],
     effective_model: &str,
     effort: Option<ThinkingEffort>,
     provider: &str,
-) -> Value {
-    let mut messages: Vec<Value> = Vec::new();
-    let mut pending: Vec<Value> = Vec::new();
-    let flush = |out: &mut Vec<Value>, p: &mut Vec<Value>| {
+) -> Result<Bytes, AgentError> {
+    let mut messages: Vec<AnthropicMessage<'_>> = Vec::with_capacity(history.len());
+    let mut pending: Vec<AnthropicToolResultBlock<'_>> = Vec::new();
+    fn flush<'a>(out: &mut Vec<AnthropicMessage<'a>>, p: &mut Vec<AnthropicToolResultBlock<'a>>) {
         if !p.is_empty() {
-            out.push(json!({ "role": "user", "content": std::mem::take(p) }));
+            out.push(AnthropicMessage {
+                role: "user",
+                content: AnthropicMessageContent::ToolResults {
+                    results: std::mem::take(p),
+                    cache_tail: false,
+                },
+            });
         }
-    };
+    }
     for item in history {
         match item {
             HistoryItem::User(text) => {
                 flush(&mut messages, &mut pending);
-                messages.push(json!({ "role": "user",
-                    "content": [{ "type": "text", "text": text }] }));
+                messages.push(AnthropicMessage {
+                    role: "user",
+                    content: AnthropicMessageContent::UserText {
+                        text,
+                        cache_tail: false,
+                    },
+                });
             }
             HistoryItem::Assistant {
                 text,
@@ -607,130 +1013,517 @@ fn anthropic_body(
                     .and_then(Value::as_array)
                 {
                     if !blocks.is_empty() {
-                        messages.push(json!({ "role": "assistant", "content": blocks }));
+                        messages.push(AnthropicMessage {
+                            role: "assistant",
+                            content: AnthropicMessageContent::NativeBlocks {
+                                blocks,
+                                cache_tail: false,
+                            },
+                        });
                     }
                     continue;
                 }
-                let mut content: Vec<Value> = Vec::new();
+                let mut content: Vec<AnthropicAssistantBlock<'_>> =
+                    Vec::with_capacity(usize::from(!text.is_empty()) + tool_calls.len());
                 if !text.is_empty() {
-                    content.push(json!({ "type": "text", "text": text }));
+                    content.push(AnthropicAssistantBlock::Text(text));
                 }
                 for c in tool_calls {
-                    content.push(json!({ "type": "tool_use", "id": c.provider_id,
-                        "name": c.name, "input": c.arguments }));
+                    content.push(AnthropicAssistantBlock::ToolUse {
+                        id: &c.provider_id,
+                        name: &c.name,
+                        input: &c.arguments,
+                    });
                 }
                 if content.is_empty() {
                     // Empty assistant turn (no text, no tool calls) — skip it.
-                    // Anthropic rejects empty text blocks, and a placeholder
-                    // just defers the problem. No tool_use = no pairing
-                    // constraint, so omitting is safe.
                     continue;
                 }
-                messages.push(json!({ "role": "assistant", "content": content }));
+                messages.push(AnthropicMessage {
+                    role: "assistant",
+                    content: AnthropicMessageContent::AssistantBlocks {
+                        blocks: content,
+                        cache_tail: false,
+                    },
+                });
             }
-            HistoryItem::ToolResult(r) => pending.push(json!({
-                "type": "tool_result", "tool_use_id": r.provider_id,
-                "content": anthropic_tool_result_content(&r.content), "is_error": r.is_error })),
+            HistoryItem::ToolResult(r) => pending.push(AnthropicToolResultBlock {
+                tool_use_id: &r.provider_id,
+                content: &r.content,
+                is_error: r.is_error,
+            }),
         }
     }
     flush(&mut messages, &mut pending);
-    // Rolling cache breakpoint: mark the tail of the (append-only) conversation
-    // so the next turn re-reads this whole prefix from cache instead of paying
-    // full input price for it. See `stamp_rolling_cache_breakpoint`.
+    // Rolling cache breakpoint: mark the last content block of the last two
+    // messages so the next turn re-reads the prior prefix from cache.
     if cfg.prompt_caching {
-        stamp_rolling_cache_breakpoint(&mut messages);
+        let n = messages.len();
+        for idx in [n.checked_sub(1), n.checked_sub(2)].into_iter().flatten() {
+            messages[idx].content.mark_cache_tail();
+        }
     }
-    let tools_json: Vec<Value> = tools
-        .iter()
-        .map(|t| {
-            json!({
-        "name": t.name, "description": t.description, "input_schema": t.input_schema })
-        })
-        .collect();
-    // Static prefix breakpoint: caching the `system` block caches the whole
-    // prefix up to and including it — and the prefix order is
-    // `tools -> system -> messages`, so this single marker caches tools +
-    // system together. Requires the structured (array) form of `system`; skip
-    // it for an empty prompt since Anthropic rejects empty text blocks.
-    let system_value = if cfg.prompt_caching && !system_prompt.is_empty() {
-        json!([{ "type": "text", "text": system_prompt,
-            "cache_control": { "type": "ephemeral" } }])
+    // Static prefix breakpoint: caching `system` caches `tools -> system`.
+    // Skip for an empty prompt since Anthropic rejects empty text blocks.
+    let system = if cfg.prompt_caching && !system_prompt.is_empty() {
+        AnthropicSystem::Cached([AnthropicTextBlock {
+            kind: "text",
+            text: system_prompt,
+            cache_control: Some(EPHEMERAL),
+        }])
     } else {
-        json!(system_prompt)
+        AnthropicSystem::Plain(system_prompt)
     };
-    let mut body = json!({ "model": effective_model, "max_tokens": cfg.max_output_tokens,
-        "system": system_value, "messages": messages });
-    if let Some(e) = effort {
-        let (thinking, output_config) = crate::config::anthropic_thinking_config(
+    let (thinking, output_config) = match effort {
+        Some(e) => crate::config::anthropic_thinking_config(
             provider,
             effective_model,
             e,
             cfg.max_output_tokens,
-        );
-        if let Some(t) = thinking {
-            body["thinking"] = t;
-        }
-        if let Some(oc) = output_config {
-            body["output_config"] = oc;
-        }
-    }
-    if !tools_json.is_empty() {
-        body["tools"] = Value::Array(tools_json);
-    }
-    body
+        ),
+        None => (None, None),
+    };
+    let tools_opt = (!(tools.is_empty() && extra_tools.is_empty()))
+        .then_some(AnthropicTools(tools, extra_tools));
+    let request = AnthropicRequest {
+        model: effective_model,
+        max_tokens: cfg.max_output_tokens,
+        system,
+        messages: &messages,
+        thinking,
+        output_config,
+        tools: tools_opt,
+    };
+    serialize_to_bytes(&request)
 }
 
-/// Attach ephemeral `cache_control` markers to the tail of the conversation so
-/// the next turn re-reads the whole prior prefix from cache (~0.1x input price)
-/// rather than re-billing it as fresh input. Anthropic caches the prefix up to
-/// and including each marked block.
-///
-/// We mark the last content block of the last *two* messages, not just the
-/// final one. Each Anthropic breakpoint walks back at most 20 content blocks to
-/// find a prior cache entry, and one agentic turn can append ~17 blocks at the
-/// default `max_parallel_tools` (1 assistant text + N `tool_use` +
-/// N `tool_result`). With only a tail marker, consecutive breakpoints sit a
-/// full turn apart, which slips past the 20-block window as soon as parallelism
-/// rises or a turn carries extra blocks — and the miss is silent. Marking the
-/// last two messages halves the gap (to ~N+1 blocks), keeping a live cache
-/// entry comfortably within reach. Uses 2 of the 4 allowed breakpoints; the
-/// static `system` marker is the third.
-///
-/// A no-op for messages whose content is empty or whose tail block is not a
-/// JSON object.
-fn stamp_rolling_cache_breakpoint(messages: &mut [Value]) {
-    let n = messages.len();
-    // The two most-recently-appended messages (the current turn's tool results
-    // and the assistant turn before them). `checked_sub` + `flatten` skips the
-    // second index when there is only one message.
-    for idx in [n.checked_sub(1), n.checked_sub(2)].into_iter().flatten() {
-        if let Some(block) = messages[idx]
-            .get_mut("content")
-            .and_then(Value::as_array_mut)
-            .and_then(|c| c.last_mut())
-            // Thinking blocks must remain byte-for-byte unchanged, and cannot
-            // carry an explicit cache breakpoint.
-            .filter(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
-            .and_then(Value::as_object_mut)
-        {
-            block.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+#[cfg(test)]
+fn anthropic_body(
+    cfg: &Config,
+    system_prompt: &str,
+    history: &[HistoryItem],
+    tools: &[ToolDef],
+    effective_model: &str,
+    effort: Option<ThinkingEffort>,
+    provider: &str,
+) -> Value {
+    let bytes = serialize_anthropic_body(
+        cfg,
+        system_prompt,
+        history,
+        tools,
+        &[],
+        effective_model,
+        effort,
+        provider,
+    )
+    .expect("serialize_anthropic_body must succeed");
+    serde_json::from_slice(&bytes).expect("serialized anthropic body must be valid JSON")
+}
+
+#[derive(Clone, Copy)]
+enum OpenAiBodyMode {
+    Standard {
+        effort: Option<ThinkingEffort>,
+    },
+    OpenRouter {
+        effort: Option<ThinkingEffort>,
+        anthropic_cache: bool,
+    },
+}
+
+#[derive(Serialize)]
+struct OpenAiPlainMessage<'a> {
+    role: &'static str,
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct OpenAiCachedMessage<'a> {
+    role: &'static str,
+    content: [AnthropicTextBlock<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct OpenAiImageUrl<'a> {
+    url: DataUrl<'a>,
+}
+
+#[derive(Serialize)]
+struct OpenAiImagePart<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    image_url: OpenAiImageUrl<'a>,
+}
+
+#[derive(Serialize)]
+struct OpenAiUserImagesMessage<'a> {
+    role: &'static str,
+    content: &'a [OpenAiImagePart<'a>],
+}
+
+#[derive(Serialize)]
+struct OpenAiFunctionCall<'a> {
+    name: &'a str,
+    arguments: String,
+}
+
+struct OpenAiToolCall<'a>(&'a ToolCall);
+
+impl Serialize for OpenAiToolCall<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let c = self.0;
+        let extra_count = c
+            .provider_extra
+            .keys()
+            .filter(|k| !matches!(k.as_str(), "id" | "type" | "function"))
+            .count();
+        let mut map = serializer.serialize_map(Some(3 + extra_count))?;
+        if let Some(id_override) = c.provider_extra.get("id") {
+            map.serialize_entry("id", id_override)?;
+        } else {
+            map.serialize_entry("id", &c.provider_id)?;
+        }
+        if let Some(type_override) = c.provider_extra.get("type") {
+            map.serialize_entry("type", type_override)?;
+        } else {
+            map.serialize_entry("type", "function")?;
+        }
+        // Provider-owned fields go back beside `function` (e.g. Gemini's
+        // `thoughtSignature`). Position is load-bearing.
+        for (k, v) in &c.provider_extra {
+            if !matches!(k.as_str(), "id" | "type" | "function") {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        let arguments = serde_json::to_string(&c.arguments).unwrap_or_else(|_| "{}".into());
+        map.serialize_entry(
+            "function",
+            &OpenAiFunctionCall {
+                name: &c.name,
+                arguments,
+            },
+        )?;
+        map.end()
+    }
+}
+
+struct OpenAiToolCallSeq<'a>(&'a [ToolCall]);
+
+impl Serialize for OpenAiToolCallSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for c in self.0 {
+            seq.serialize_element(&OpenAiToolCall(c))?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct OpenAiAssistantMessage<'a> {
+    role: &'static str,
+    content: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_details: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<OpenAiToolCallSeq<'a>>,
+}
+
+#[derive(Serialize)]
+struct OpenAiToolMessage<'a> {
+    role: &'static str,
+    tool_call_id: &'a str,
+    content: &'a str,
+}
+
+enum OpenAiMessage<'a> {
+    System {
+        content: &'a str,
+        cached: bool,
+    },
+    UserText {
+        content: &'a str,
+        cached: bool,
+    },
+    UserImages(Vec<OpenAiImagePart<'a>>),
+    Assistant {
+        content: &'a str,
+        reasoning_details: Option<&'a Value>,
+        tool_calls: &'a [ToolCall],
+    },
+    Tool {
+        tool_call_id: &'a str,
+        content: Cow<'a, str>,
+    },
+}
+
+impl Serialize for OpenAiMessage<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::System { content, cached } => {
+                if *cached {
+                    OpenAiCachedMessage {
+                        role: "system",
+                        content: [AnthropicTextBlock {
+                            kind: "text",
+                            text: content,
+                            cache_control: Some(EPHEMERAL),
+                        }],
+                    }
+                    .serialize(serializer)
+                } else {
+                    OpenAiPlainMessage {
+                        role: "system",
+                        content,
+                    }
+                    .serialize(serializer)
+                }
+            }
+            Self::UserText { content, cached } => {
+                if *cached {
+                    OpenAiCachedMessage {
+                        role: "user",
+                        content: [AnthropicTextBlock {
+                            kind: "text",
+                            text: content,
+                            cache_control: Some(EPHEMERAL),
+                        }],
+                    }
+                    .serialize(serializer)
+                } else {
+                    OpenAiPlainMessage {
+                        role: "user",
+                        content,
+                    }
+                    .serialize(serializer)
+                }
+            }
+            Self::UserImages(images) => OpenAiUserImagesMessage {
+                role: "user",
+                content: images,
+            }
+            .serialize(serializer),
+            Self::Assistant {
+                content,
+                reasoning_details,
+                tool_calls,
+            } => OpenAiAssistantMessage {
+                role: "assistant",
+                content,
+                reasoning_details: *reasoning_details,
+                tool_calls: (!tool_calls.is_empty()).then_some(OpenAiToolCallSeq(tool_calls)),
+            }
+            .serialize(serializer),
+            Self::Tool {
+                tool_call_id,
+                content,
+            } => OpenAiToolMessage {
+                role: "tool",
+                tool_call_id,
+                content: content.as_ref(),
+            }
+            .serialize(serializer),
         }
     }
 }
 
-fn anthropic_tool_result_content(content: &[ToolResultContent]) -> Vec<Value> {
-    content
-        .iter()
-        .map(|c| match c {
-            ToolResultContent::Text(text) => json!({ "type": "text", "text": text }),
-            ToolResultContent::Image { data, mime_type } => json!({
-                "type": "image",
-                "source": { "type": "base64", "media_type": mime_type, "data": data },
+#[derive(Serialize)]
+struct OpenAiToolFunction<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<EphemeralCacheControl>,
+}
+
+#[derive(Serialize)]
+struct OpenAiToolWire<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: OpenAiToolFunction<'a>,
+}
+
+struct OpenAiTools<'a> {
+    tools: &'a [ToolDef],
+    extra_tools: &'a [ToolDef],
+    cache_last: bool,
+}
+
+impl Serialize for OpenAiTools<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let total = self.tools.len() + self.extra_tools.len();
+        let mut seq = serializer.serialize_seq(Some(total))?;
+        for (idx, t) in self.tools.iter().chain(self.extra_tools.iter()).enumerate() {
+            let cache_control = (self.cache_last && idx + 1 == total).then_some(EPHEMERAL);
+            seq.serialize_element(&OpenAiToolWire {
+                kind: "function",
+                function: OpenAiToolFunction {
+                    name: &t.name,
+                    description: &t.description,
+                    parameters: &t.input_schema,
+                    cache_control,
+                },
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct OpenRouterReasoningEffort {
+    effort: &'static str,
+}
+
+#[derive(Serialize)]
+struct OpenAiRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    messages: &'a [OpenAiMessage<'a>],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<OpenRouterReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<OpenAiTools<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
+}
+
+fn serialize_openai_body(
+    cfg: &Config,
+    system_prompt: &str,
+    history: &[HistoryItem],
+    tools: &[ToolDef],
+    extra_tools: &[ToolDef],
+    model: Option<&str>,
+    mode: OpenAiBodyMode,
+) -> Result<Bytes, AgentError> {
+    let openrouter_cache = matches!(
+        mode,
+        OpenAiBodyMode::OpenRouter {
+            anthropic_cache: true,
+            ..
+        }
+    );
+    let mut messages: Vec<OpenAiMessage<'_>> = Vec::with_capacity(history.len() + 1);
+    messages.push(OpenAiMessage::System {
+        content: system_prompt,
+        cached: openrouter_cache,
+    });
+    // Images returned from tool calls ride on a trailing `role:"user"`
+    // message because OpenAI Chat's `role:"tool"` content is text-only. Batch
+    // them across adjacent ToolResult items so all `role:"tool"` messages stay
+    // contiguous.
+    let mut pending_images: Vec<OpenAiImagePart<'_>> = Vec::new();
+    fn flush_images<'a>(
+        messages: &mut Vec<OpenAiMessage<'a>>,
+        pending: &mut Vec<OpenAiImagePart<'a>>,
+    ) {
+        if !pending.is_empty() {
+            messages.push(OpenAiMessage::UserImages(std::mem::take(pending)));
+        }
+    }
+    for item in history {
+        match item {
+            HistoryItem::User(text) => {
+                flush_images(&mut messages, &mut pending_images);
+                messages.push(OpenAiMessage::UserText {
+                    content: text,
+                    cached: false,
+                });
+            }
+            HistoryItem::Assistant {
+                text,
+                tool_calls,
+                reasoning_details,
+            } => {
+                flush_images(&mut messages, &mut pending_images);
+                // OpenRouter owns the array shape; native Anthropic state must
+                // not leak into Chat requests after a session model switch.
+                let details = reasoning_details.as_ref().filter(|v| v.is_array());
+                messages.push(OpenAiMessage::Assistant {
+                    content: text,
+                    reasoning_details: details,
+                    tool_calls,
+                });
+            }
+            HistoryItem::ToolResult(r) => {
+                messages.push(OpenAiMessage::Tool {
+                    tool_call_id: &r.provider_id,
+                    content: openai_tool_text_content_cow(&r.content),
+                });
+                for c in &r.content {
+                    if let ToolResultContent::Image { data, mime_type } = c {
+                        pending_images.push(OpenAiImagePart {
+                            kind: "image_url",
+                            image_url: OpenAiImageUrl {
+                                url: DataUrl { mime_type, data },
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+    flush_images(&mut messages, &mut pending_images);
+    if openrouter_cache {
+        // Cache last 2 plain-text user messages (skip image-only user messages).
+        let mut user_count = 0usize;
+        for msg in messages.iter_mut().rev() {
+            if let OpenAiMessage::UserText { cached, .. } = msg {
+                *cached = true;
+                user_count += 1;
+                if user_count >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    let has_tools = !(tools.is_empty() && extra_tools.is_empty());
+    let (max_completion_tokens, max_tokens, reasoning_effort, reasoning) = match mode {
+        OpenAiBodyMode::Standard { effort } => (
+            Some(cfg.max_output_tokens),
+            None,
+            effort.map(ThinkingEffort::openai_effort_str),
+            None,
+        ),
+        OpenAiBodyMode::OpenRouter { effort, .. } => (
+            None,
+            Some(cfg.max_output_tokens),
+            None,
+            effort.map(|e| OpenRouterReasoningEffort {
+                effort: e.openai_effort_str(),
             }),
-        })
-        .collect()
+        ),
+    };
+    let request = OpenAiRequest {
+        model,
+        stream: false,
+        max_completion_tokens,
+        max_tokens,
+        messages: &messages,
+        reasoning_effort,
+        reasoning,
+        tools: has_tools.then_some(OpenAiTools {
+            tools,
+            extra_tools,
+            cache_last: openrouter_cache,
+        }),
+        tool_choice: has_tools.then_some("auto"),
+    };
+    serialize_to_bytes(&request)
 }
 
+#[cfg(test)]
 fn openai_body(
     cfg: &Config,
     system_prompt: &str,
@@ -739,124 +1532,44 @@ fn openai_body(
     effective_model: &str,
     effort: Option<ThinkingEffort>,
 ) -> Value {
-    let mut messages: Vec<Value> = vec![json!({ "role": "system", "content": system_prompt })];
-    // Images returned from tool calls ride on a trailing `role:"user"`
-    // message because OpenAI Chat's `role:"tool"` content is text-only. We
-    // batch them across a run of adjacent ToolResult items so that all
-    // `role:"tool"` messages stay contiguous — splitting them with a user
-    // turn breaks OpenAI-Chat-compatible frontends that translate back to
-    // Anthropic `tool_result` (notably Databricks model serving), since
-    // Anthropic requires every `tool_use` in one assistant turn to be
-    // answered by a single immediately-following user message.
-    let mut pending_images: Vec<Value> = Vec::new();
-    let flush_images = |messages: &mut Vec<Value>, pending: &mut Vec<Value>| {
-        if !pending.is_empty() {
-            messages.push(json!({ "role": "user", "content": std::mem::take(pending) }));
-        }
-    };
-    for item in history {
-        match item {
-            HistoryItem::User(text) => {
-                flush_images(&mut messages, &mut pending_images);
-                messages.push(json!({ "role": "user", "content": text }));
-            }
-            HistoryItem::Assistant {
-                text,
-                tool_calls,
-                reasoning_details,
-            } => {
-                flush_images(&mut messages, &mut pending_images);
-                let mut msg = serde_json::Map::new();
-                msg.insert("role".into(), json!("assistant"));
-                msg.insert("content".into(), json!(text.as_str()));
-                // OpenRouter owns the array shape; native Anthropic state must
-                // not leak into Chat requests after a session model switch.
-                if let Some(details) = reasoning_details.as_ref().filter(|v| v.is_array()) {
-                    msg.insert("reasoning_details".into(), details.clone());
-                }
-                if !tool_calls.is_empty() {
-                    let calls: Vec<Value> = tool_calls
-                        .iter()
-                        .map(|c| {
-                            let mut call = serde_json::Map::new();
-                            call.insert("id".into(), json!(c.provider_id));
-                            call.insert("type".into(), json!("function"));
-                            // Provider-owned fields go back beside `function`,
-                            // which is where the provider put them. Position is
-                            // load-bearing, not cosmetic: Gemini rejects a
-                            // `thoughtSignature` nested inside `function{}` with
-                            // the same 400 it gives for one that is missing.
-                            for (k, v) in &c.provider_extra {
-                                call.insert(k.clone(), v.clone());
-                            }
-                            call.insert(
-                                "function".into(),
-                                json!({ "name": c.name,
-                                    "arguments": serde_json::to_string(&c.arguments)
-                                        .unwrap_or_else(|_| "{}".into()) }),
-                            );
-                            Value::Object(call)
-                        })
-                        .collect();
-                    msg.insert("tool_calls".into(), Value::Array(calls));
-                }
-                messages.push(Value::Object(msg));
-            }
-            HistoryItem::ToolResult(r) => {
-                messages.push(json!({
-                    "role": "tool", "tool_call_id": r.provider_id,
-                    "content": openai_tool_text_content(&r.content) }));
-                pending_images.extend(openai_image_user_content(&r.content));
-            }
-        }
-    }
-    flush_images(&mut messages, &mut pending_images);
-    let tools_json: Vec<Value> = tools
-        .iter()
-        .map(|t| {
-            json!({
-        "type": "function",
-        "function": { "name": t.name, "description": t.description,
-            "parameters": t.input_schema } })
-        })
-        .collect();
-    let mut body = json!({ "model": effective_model, "stream": false,
-        "max_completion_tokens": cfg.max_output_tokens, "messages": messages });
-    if let Some(e) = effort {
-        body["reasoning_effort"] = json!(e.openai_effort_str());
-    }
-    if !tools_json.is_empty() {
-        body["tools"] = Value::Array(tools_json);
-        body["tool_choice"] = json!("auto");
-    }
-    body
+    let bytes = serialize_openai_body(
+        cfg,
+        system_prompt,
+        history,
+        tools,
+        &[],
+        Some(effective_model),
+        OpenAiBodyMode::Standard { effort },
+    )
+    .expect("serialize_openai_body must succeed");
+    serde_json::from_slice(&bytes).expect("serialized openai body must be valid JSON")
 }
 
-fn openai_tool_text_content(content: &[ToolResultContent]) -> String {
-    let mut parts = Vec::new();
-    for c in content {
-        match c {
-            ToolResultContent::Text(text) => parts.push(text.clone()),
-            ToolResultContent::Image { data, mime_type } => parts.push(format!(
-                "This tool result included an image ({mime_type}, {} base64 bytes) that is provided in the next user message.",
-                data.len()
-            )),
+fn openai_tool_text_content_cow(content: &[ToolResultContent]) -> Cow<'_, str> {
+    match content {
+        [] => Cow::Borrowed(""),
+        [ToolResultContent::Text(text)] => Cow::Borrowed(text.as_str()),
+        _ => {
+            use std::fmt::Write as _;
+            let mut out = String::new();
+            for (i, c) in content.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                match c {
+                    ToolResultContent::Text(text) => out.push_str(text),
+                    ToolResultContent::Image { data, mime_type } => {
+                        let _ = write!(
+                            out,
+                            "This tool result included an image ({mime_type}, {} base64 bytes) that is provided in the next user message.",
+                            data.len()
+                        );
+                    }
+                }
+            }
+            Cow::Owned(out)
         }
     }
-    parts.join("\n")
-}
-
-fn openai_image_user_content(content: &[ToolResultContent]) -> Vec<Value> {
-    content
-        .iter()
-        .filter_map(|c| match c {
-            ToolResultContent::Image { data, mime_type } => Some(json!({
-                "type": "image_url",
-                "image_url": { "url": format!("data:{mime_type};base64,{data}") },
-            })),
-            ToolResultContent::Text(_) => None,
-        })
-        .collect()
 }
 
 // Spec: https://platform.openai.com/docs/api-reference/responses
@@ -866,6 +1579,186 @@ fn openai_image_user_content(content: &[ToolResultContent]) -> Vec<Value> {
 // "No tool call found for call_id ...". `HistoryItem` ordering already
 // guarantees this.
 
+#[derive(Serialize)]
+struct ResponsesTextPart<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct ResponsesInputImage<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    image_url: DataUrl<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ResponsesInputItem<'a> {
+    UserText {
+        role: &'static str,
+        content: [ResponsesTextPart<'a>; 1],
+    },
+    AssistantText {
+        role: &'static str,
+        content: [ResponsesTextPart<'a>; 1],
+    },
+    FunctionCall {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        call_id: &'a str,
+        name: &'a str,
+        arguments: String,
+    },
+    FunctionCallOutput {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        call_id: &'a str,
+        output: Cow<'a, str>,
+    },
+    UserImages {
+        role: &'static str,
+        content: Vec<ResponsesInputImage<'a>>,
+    },
+}
+
+#[derive(Serialize)]
+struct ResponsesToolWire<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a Value,
+}
+
+struct ResponsesTools<'a>(&'a [ToolDef], &'a [ToolDef]);
+
+impl Serialize for ResponsesTools<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len() + self.1.len()))?;
+        for t in self.0.iter().chain(self.1.iter()) {
+            seq.serialize_element(&ResponsesToolWire {
+                kind: "function",
+                name: &t.name,
+                description: &t.description,
+                parameters: &t.input_schema,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct ResponsesReasoning<'a> {
+    effort: &'static str,
+    summary: &'a str,
+}
+
+#[derive(Serialize)]
+struct ResponsesRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    instructions: &'a str,
+    max_output_tokens: u32,
+    input: &'a [ResponsesInputItem<'a>],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<ResponsesReasoning<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<ResponsesTools<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
+}
+
+fn serialize_responses_body(
+    cfg: &Config,
+    system_prompt: &str,
+    history: &[HistoryItem],
+    tools: &[ToolDef],
+    extra_tools: &[ToolDef],
+    model: Option<&str>,
+    effort: Option<ThinkingEffort>,
+) -> Result<Bytes, AgentError> {
+    let mut input: Vec<ResponsesInputItem<'_>> = Vec::with_capacity(history.len());
+    for item in history {
+        match item {
+            HistoryItem::User(text) => input.push(ResponsesInputItem::UserText {
+                role: "user",
+                content: [ResponsesTextPart {
+                    kind: "input_text",
+                    text,
+                }],
+            }),
+            HistoryItem::Assistant {
+                text,
+                tool_calls,
+                reasoning_details: _,
+            } => {
+                if !text.is_empty() {
+                    input.push(ResponsesInputItem::AssistantText {
+                        role: "assistant",
+                        content: [ResponsesTextPart {
+                            kind: "output_text",
+                            text,
+                        }],
+                    });
+                }
+                for c in tool_calls {
+                    input.push(ResponsesInputItem::FunctionCall {
+                        kind: "function_call",
+                        call_id: &c.provider_id,
+                        name: &c.name,
+                        arguments: serde_json::to_string(&c.arguments)
+                            .unwrap_or_else(|_| "{}".into()),
+                    });
+                }
+            }
+            HistoryItem::ToolResult(r) => {
+                input.push(ResponsesInputItem::FunctionCallOutput {
+                    kind: "function_call_output",
+                    call_id: &r.provider_id,
+                    output: openai_tool_text_content_cow(&r.content),
+                });
+                // Responses takes images as `input_image` parts on a user message.
+                let images: Vec<ResponsesInputImage<'_>> = r
+                    .content
+                    .iter()
+                    .filter_map(|c| match c {
+                        ToolResultContent::Image { data, mime_type } => Some(ResponsesInputImage {
+                            kind: "input_image",
+                            image_url: DataUrl { mime_type, data },
+                        }),
+                        ToolResultContent::Text(_) => None,
+                    })
+                    .collect();
+                if !images.is_empty() {
+                    input.push(ResponsesInputItem::UserImages {
+                        role: "user",
+                        content: images,
+                    });
+                }
+            }
+        }
+    }
+
+    let has_tools = !(tools.is_empty() && extra_tools.is_empty());
+    let request = ResponsesRequest {
+        model,
+        instructions: system_prompt,
+        max_output_tokens: cfg.max_output_tokens,
+        input: &input,
+        reasoning: effort.map(|e| ResponsesReasoning {
+            effort: e.openai_effort_str(),
+            summary: cfg.thinking_summary.as_str(),
+        }),
+        tools: has_tools.then_some(ResponsesTools(tools, extra_tools)),
+        tool_choice: has_tools.then_some("auto"),
+    };
+    serialize_to_bytes(&request)
+}
+
+#[cfg(test)]
 fn responses_body(
     cfg: &Config,
     system_prompt: &str,
@@ -874,88 +1767,107 @@ fn responses_body(
     effective_model: &str,
     effort: Option<ThinkingEffort>,
 ) -> Value {
-    let mut input: Vec<Value> = Vec::with_capacity(history.len());
-    for item in history {
-        match item {
-            HistoryItem::User(text) => input.push(json!({
-                "role": "user",
-                "content": [{ "type": "input_text", "text": text }],
-            })),
-            HistoryItem::Assistant {
-                text,
-                tool_calls,
-                reasoning_details: _,
-            } => {
-                if !text.is_empty() {
-                    input.push(json!({
-                        "role": "assistant",
-                        "content": [{ "type": "output_text", "text": text }],
-                    }));
-                }
-                for c in tool_calls {
-                    input.push(json!({
-                        "type": "function_call",
-                        "call_id": c.provider_id,
-                        "name": c.name,
-                        "arguments": serde_json::to_string(&c.arguments)
-                            .unwrap_or_else(|_| "{}".into()),
-                    }));
-                }
-            }
-            HistoryItem::ToolResult(r) => {
-                input.push(json!({
-                    "type": "function_call_output",
-                    "call_id": r.provider_id,
-                    "output": openai_tool_text_content(&r.content),
-                }));
-                // Responses takes images as `input_image` parts on a user message.
-                let images: Vec<Value> = r
-                    .content
-                    .iter()
-                    .filter_map(|c| match c {
-                        ToolResultContent::Image { data, mime_type } => Some(json!({
-                            "type": "input_image",
-                            "image_url": format!("data:{mime_type};base64,{data}"),
-                        })),
-                        ToolResultContent::Text(_) => None,
-                    })
-                    .collect();
-                if !images.is_empty() {
-                    input.push(json!({ "role": "user", "content": images }));
-                }
-            }
-        }
-    }
+    let bytes = serialize_responses_body(
+        cfg,
+        system_prompt,
+        history,
+        tools,
+        &[],
+        Some(effective_model),
+        effort,
+    )
+    .expect("serialize_responses_body must succeed");
+    serde_json::from_slice(&bytes).expect("serialized responses body must be valid JSON")
+}
 
-    let tools_json: Vec<Value> = tools
-        .iter()
-        .map(|t| {
-            json!({
-                "type": "function",
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.input_schema,
-            })
-        })
-        .collect();
+#[derive(Serialize)]
+struct AnthropicSummaryUserMsg<'a> {
+    role: &'static str,
+    content: [AnthropicTextBlock<'a>; 1],
+}
 
-    let mut body = json!({
-        "model": effective_model,
-        "instructions": system_prompt,
-        "max_output_tokens": cfg.max_output_tokens,
-        "input": input,
-    });
-    if let Some(e) = effort {
-        body["reasoning"] = json!({
-            "effort": e.openai_effort_str(),
-            "summary": cfg.thinking_summary.as_str(),
-        });
-    }
-    if !tools_json.is_empty() {
-        body["tools"] = Value::Array(tools_json);
-        body["tool_choice"] = json!("auto");
-    }
-    body
+#[derive(Serialize)]
+struct AnthropicSummaryRequest<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    system: &'a str,
+    messages: [AnthropicSummaryUserMsg<'a>; 1],
+}
+
+fn serialize_anthropic_summary_body(
+    effective_model: &str,
+    max_output_tokens: u32,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<Bytes, AgentError> {
+    serialize_to_bytes(&AnthropicSummaryRequest {
+        model: effective_model,
+        max_tokens: max_output_tokens,
+        system: system_prompt,
+        messages: [AnthropicSummaryUserMsg {
+            role: "user",
+            content: [AnthropicTextBlock {
+                kind: "text",
+                text: user_prompt,
+                cache_control: None,
+            }],
+        }],
+    })
+}
+
+#[derive(Serialize)]
+struct ResponsesSummaryRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    max_output_tokens: u32,
+    instructions: &'a str,
+    input: &'a str,
+}
+
+fn serialize_responses_summary_body(
+    model: Option<&str>,
+    max_output_tokens: u32,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<Bytes, AgentError> {
+    serialize_to_bytes(&ResponsesSummaryRequest {
+        model,
+        max_output_tokens,
+        instructions: system_prompt,
+        input: user_prompt,
+    })
+}
+
+#[derive(Serialize)]
+struct ChatSummaryRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    stream: bool,
+    max_completion_tokens: u32,
+    messages: [OpenAiPlainMessage<'a>; 2],
+}
+
+fn serialize_chat_summary_body(
+    model: Option<&str>,
+    max_output_tokens: u32,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<Bytes, AgentError> {
+    serialize_to_bytes(&ChatSummaryRequest {
+        model,
+        stream: false,
+        max_completion_tokens: max_output_tokens,
+        messages: [
+            OpenAiPlainMessage {
+                role: "system",
+                content: system_prompt,
+            },
+            OpenAiPlainMessage {
+                role: "user",
+                content: user_prompt,
+            },
+        ],
+    })
 }
 
 /// Narrow matcher for "the input exceeded the model's context window" provider
@@ -1313,42 +2225,57 @@ fn push_part(buf: &mut String, part: &str) {
     buf.push_str(part);
 }
 
-/// Split an OpenAI-shaped `message.content` into `(text, reasoning)`.
-///
-/// Standard OpenAI sends a string. Several models on the Databricks MLflow route
-/// — Gemini, Qwen35, gpt-oss — send an array of typed blocks instead, and
-/// `as_str()` yields nothing for an array, so their entire answer was being
-/// discarded: no error, no warning, just a turn that looked like the model had
-/// said nothing. `parse_anthropic` already walks a block array; this gives
-/// `parse_openai` the same tolerance.
-fn openai_content_parts(content: Option<&Value>) -> (String, String) {
-    let mut text = String::new();
-    let mut reasoning = String::new();
+fn take_nonempty_str(map: &mut Map<String, Value>, key: &str) -> Option<String> {
+    match map.remove(key) {
+        Some(Value::String(s)) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
+
+/// Split an owned OpenAI-shaped `message.content` into `(text, reasoning)`
+/// without cloning the common string form.
+fn openai_content_parts_owned(content: Option<Value>) -> (String, String) {
     match content {
-        Some(Value::String(s)) => text.push_str(s),
+        Some(Value::String(s)) => (s, String::new()),
         Some(Value::Array(blocks)) => {
+            let mut text = String::new();
+            let mut reasoning = String::new();
             for b in blocks {
                 match b.get("type").and_then(Value::as_str) {
-                    Some("text") => push_part(&mut text, &str_field(b, "text")),
+                    Some("text") => {
+                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            push_part(&mut text, t);
+                        }
+                    }
                     Some("reasoning") => match b.get("summary").and_then(Value::as_array) {
                         // Gemini nests the prose one level down under `summary`.
                         Some(summary) => {
                             for s in summary {
-                                push_part(&mut reasoning, &str_field(s, "text"));
+                                if let Some(t) = s.get("text").and_then(Value::as_str) {
+                                    push_part(&mut reasoning, t);
+                                }
                             }
                         }
-                        None => push_part(&mut reasoning, &str_field(b, "text")),
+                        None => {
+                            if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                push_part(&mut reasoning, t);
+                            }
+                        }
                     },
                     // An untyped block carrying text is still the model talking;
                     // treating it as text loses nothing and keeps one more
                     // provider out of the silent-empty-answer failure mode.
-                    _ => push_part(&mut text, &str_field(b, "text")),
+                    _ => {
+                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            push_part(&mut text, t);
+                        }
+                    }
                 }
             }
+            (text, reasoning)
         }
-        _ => {}
+        _ => (String::new(), String::new()),
     }
-    (text, reasoning)
 }
 
 /// Make `provider_id` unique across one assistant turn's tool calls.
@@ -1372,7 +2299,7 @@ fn dedupe_provider_ids(calls: &mut [ToolCall]) {
     }
 }
 
-fn parse_anthropic(v: Value) -> Result<LlmResponse, AgentError> {
+fn parse_anthropic(mut v: Value) -> Result<LlmResponse, AgentError> {
     let stop = map_stop(v.get("stop_reason").and_then(Value::as_str));
     let mut tool_calls = Vec::new();
     let mut text = String::new();
@@ -1435,6 +2362,21 @@ fn parse_anthropic(v: Value) -> Result<LlmResponse, AgentError> {
     // Anthropic reports cache-creation tokens as `cache_creation_input_tokens`;
     // also a subset of `input_tokens` (already folded in above).
     let cache_write_tokens = usage_first(&v, &["cache_creation_input_tokens"], &[]);
+    // Move `content` out of the owned response instead of cloning the whole
+    // array (including thinking blocks + signatures + tool inputs). Truncated
+    // content is not a valid signed assistant turn, so omit on `MaxTokens`.
+    let reasoning_details = if stop != ProviderStop::MaxTokens {
+        v.as_object_mut()
+            .and_then(|o| o.remove("content"))
+            .filter(Value::is_array)
+            .map(|blocks| {
+                let mut map = Map::with_capacity(1);
+                map.insert("anthropic_content".into(), blocks);
+                Value::Object(map)
+            })
+    } else {
+        None
+    };
     Ok(LlmResponse {
         text,
         tool_calls,
@@ -1448,111 +2390,13 @@ fn parse_anthropic(v: Value) -> Result<LlmResponse, AgentError> {
         // total from them. Always None for this provider.
         total_tokens: None,
         reasoning,
-        // Truncated content is not a valid signed assistant turn; the run loop
-        // keeps only its text and never executes its tool calls.
-        reasoning_details: v
-            .get("content")
-            .filter(|v| v.is_array())
-            .filter(|_| stop != ProviderStop::MaxTokens)
-            .map(|blocks| json!({ "anthropic_content": blocks })),
+        reasoning_details,
         // Stamped by the dispatch layer (complete) after parse.
         request_model: None,
     })
 }
 
-fn parse_openai(v: Value) -> Result<LlmResponse, AgentError> {
-    // A5: error-inside-200 check — choice-level `finish_reason == "error"`
-    if let Some(choice) = v
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-    {
-        if choice.get("finish_reason").and_then(Value::as_str) == Some("error") {
-            let err = choice.get("error").cloned().unwrap_or(Value::Null);
-            // OpenRouter's `error.code` is numeric; other OpenAI-compat hosts
-            // may send a string. Accept either rather than discarding the
-            // typed code as "unknown".
-            let code = err
-                .get("code")
-                .and_then(|c| {
-                    c.as_str()
-                        .map(str::to_string)
-                        .or_else(|| c.as_i64().map(|n| n.to_string()))
-                })
-                .unwrap_or_else(|| "unknown".into());
-            let message = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("provider error in 200 response");
-            let error_type = err
-                .get("metadata")
-                .and_then(|m| m.get("error_type"))
-                .and_then(Value::as_str);
-            return Err(AgentError::Llm(match error_type {
-                Some(et) => format!("provider error ({code}, {et}): {message}"),
-                None => format!("provider error ({code}): {message}"),
-            }));
-        }
-    }
-    let choice = v
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .ok_or_else(|| AgentError::Llm("response missing choices".into()))?;
-    let stop = map_stop(choice.get("finish_reason").and_then(Value::as_str));
-    let msg = choice
-        .get("message")
-        .ok_or_else(|| AgentError::Llm("missing message".into()))?;
-    let (text, block_reasoning) = openai_content_parts(msg.get("content"));
-    // DeepSeek and vLLM-style OpenAI-compat hosts expose reasoning tokens on the
-    // message object. Prefer `reasoning_content` (DeepSeek's field name); fall
-    // back to `reasoning` (some other providers), and last to reasoning blocks
-    // found inside `content`. All three are absent for standard OpenAI
-    // responses, which leaves this empty without any special-casing.
-    let reasoning = {
-        let rc = str_field(msg, "reasoning_content");
-        let rc = if rc.is_empty() {
-            str_field(msg, "reasoning")
-        } else {
-            rc
-        };
-        if rc.is_empty() {
-            block_reasoning
-        } else {
-            rc
-        }
-    };
-    let mut tool_calls = Vec::new();
-    if stop != ProviderStop::MaxTokens {
-        if let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) {
-            for tc in arr {
-                let f = tc
-                    .get("function")
-                    .ok_or_else(|| AgentError::Llm("tool_call missing function".into()))?;
-                let raw = f.get("arguments").and_then(Value::as_str).unwrap_or("{}");
-                let args: Value = serde_json::from_str(raw).map_err(|e| {
-                    AgentError::Llm(format!("tool_call.arguments not valid JSON: {e}"))
-                })?;
-                // Everything on the wire object we do not model, kept for replay.
-                let extra = tc
-                    .as_object()
-                    .map(|o| {
-                        o.iter()
-                            .filter(|(k, _)| !matches!(k.as_str(), "id" | "type" | "function"))
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                tool_calls.push(make_tool_call(
-                    str_field(tc, "id"),
-                    str_field(f, "name"),
-                    args,
-                    extra,
-                )?);
-            }
-        }
-    }
-    dedupe_provider_ids(&mut tool_calls);
+fn parse_openai(mut v: Value) -> Result<LlmResponse, AgentError> {
     let input_tokens = openai_chat_input_tokens(&v);
     let output_tokens = sum_usage(&v, &["completion_tokens"]).and_then(SumUsageResult::into_exact);
     let cached_input_tokens = openai_chat_cached_tokens(&v);
@@ -1563,6 +2407,101 @@ fn parse_openai(v: Value) -> Result<LlmResponse, AgentError> {
     // OpenAI Chat Completions reports a genuine provider total. Read it
     // directly — never derived, so it stays None when the provider omits it.
     let total_tokens = sum_usage(&v, &["total_tokens"]).and_then(SumUsageResult::into_exact);
+
+    let choice = v
+        .as_object_mut()
+        .and_then(|o| o.remove("choices"))
+        .and_then(|c| match c {
+            Value::Array(mut a) if !a.is_empty() => Some(a.swap_remove(0)),
+            _ => None,
+        })
+        .ok_or_else(|| AgentError::Llm("response missing choices".into()))?;
+    // A5: error-inside-200 check — choice-level `finish_reason == "error"`
+    if choice.get("finish_reason").and_then(Value::as_str) == Some("error") {
+        let err = choice.get("error");
+        // OpenRouter's `error.code` is numeric; other OpenAI-compat hosts
+        // may send a string. Accept either rather than discarding the
+        // typed code as "unknown".
+        let code = err
+            .and_then(|e| e.get("code"))
+            .and_then(|c| {
+                c.as_str()
+                    .map(str::to_string)
+                    .or_else(|| c.as_i64().map(|n| n.to_string()))
+            })
+            .unwrap_or_else(|| "unknown".into());
+        let message = err
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("provider error in 200 response");
+        let error_type = err
+            .and_then(|e| e.get("metadata"))
+            .and_then(|m| m.get("error_type"))
+            .and_then(Value::as_str);
+        return Err(AgentError::Llm(match error_type {
+            Some(et) => format!("provider error ({code}, {et}): {message}"),
+            None => format!("provider error ({code}): {message}"),
+        }));
+    }
+    let stop = map_stop(choice.get("finish_reason").and_then(Value::as_str));
+    let msg_val = match choice {
+        Value::Object(mut o) => o.remove("message"),
+        _ => None,
+    }
+    .ok_or_else(|| AgentError::Llm("missing message".into()))?;
+    let (text, reasoning, mut tool_calls) = if let Value::Object(mut msg) = msg_val {
+        let (text, block_reasoning) = openai_content_parts_owned(msg.remove("content"));
+        // DeepSeek and vLLM-style OpenAI-compat hosts expose reasoning tokens on the
+        // message object. Prefer `reasoning_content` (DeepSeek's field name); fall
+        // back to `reasoning` (some other providers), and last to reasoning blocks
+        // found inside `content`.
+        let reasoning = take_nonempty_str(&mut msg, "reasoning_content")
+            .or_else(|| take_nonempty_str(&mut msg, "reasoning"))
+            .unwrap_or(block_reasoning);
+        let mut tool_calls = Vec::new();
+        if stop != ProviderStop::MaxTokens {
+            if let Some(Value::Array(arr)) = msg.remove("tool_calls") {
+                for tc in arr {
+                    let Value::Object(mut tc_map) = tc else {
+                        return Err(AgentError::Llm("tool_call missing function".into()));
+                    };
+                    let func = tc_map
+                        .remove("function")
+                        .ok_or_else(|| AgentError::Llm("tool_call missing function".into()))?;
+                    let (fn_name, raw_args) = match func {
+                        Value::Object(mut f) => {
+                            let name = match f.remove("name") {
+                                Some(Value::String(s)) => s,
+                                _ => String::new(),
+                            };
+                            let args = match f.remove("arguments") {
+                                Some(Value::String(s)) => Some(s),
+                                _ => None,
+                            };
+                            (name, args)
+                        }
+                        _ => (String::new(), None),
+                    };
+                    let raw = raw_args.as_deref().unwrap_or("{}");
+                    let args: Value = serde_json::from_str(raw).map_err(|e| {
+                        AgentError::Llm(format!("tool_call.arguments not valid JSON: {e}"))
+                    })?;
+                    let id = match tc_map.remove("id") {
+                        Some(Value::String(s)) => s,
+                        _ => String::new(),
+                    };
+                    tc_map.remove("type");
+                    // Remaining entries in `tc_map` are everything on the wire
+                    // object we do not model, moved directly without cloning.
+                    tool_calls.push(make_tool_call(id, fn_name, args, tc_map)?);
+                }
+            }
+        }
+        (text, reasoning, tool_calls)
+    } else {
+        (String::new(), String::new(), Vec::new())
+    };
+    dedupe_provider_ids(&mut tool_calls);
     Ok(LlmResponse {
         text,
         tool_calls,
@@ -1580,15 +2519,20 @@ fn parse_openai(v: Value) -> Result<LlmResponse, AgentError> {
     })
 }
 
-fn parse_openai_with_reasoning_details(v: Value) -> Result<LlmResponse, AgentError> {
+fn parse_openai_with_reasoning_details(mut v: Value) -> Result<LlmResponse, AgentError> {
     let reasoning_details = v
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("reasoning_details"))
-        .filter(|rd| rd.is_array())
-        .cloned();
+        .get_mut("choices")
+        .and_then(Value::as_array_mut)
+        .and_then(|a| a.first_mut())
+        .and_then(|c| c.get_mut("message"))
+        .and_then(Value::as_object_mut)
+        .and_then(|m| {
+            if m.get("reasoning_details").is_some_and(Value::is_array) {
+                m.remove("reasoning_details")
+            } else {
+                None
+            }
+        });
     let mut response = parse_openai(v)?;
     response.reasoning_details = reasoning_details;
     Ok(response)
@@ -1866,6 +2810,7 @@ impl From<AgentError> for PostError {
     }
 }
 
+#[cfg(test)]
 async fn post<F>(
     http: &Client,
     url: &str,
@@ -1876,8 +2821,20 @@ async fn post<F>(
 where
     F: Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
 {
-    let body_bytes = serde_json::to_vec(body)
-        .map_err(|e| PostError::Agent(AgentError::Llm(format!("serialize: {e}"))))?;
+    let body_bytes = serialize_to_bytes(body).map_err(PostError::from)?;
+    post_bytes(http, url, body_bytes, base_timeout, apply).await
+}
+
+async fn post_bytes<F>(
+    http: &Client,
+    url: &str,
+    body_bytes: Bytes,
+    base_timeout: std::time::Duration,
+    apply: F,
+) -> Result<Value, PostError>
+where
+    F: Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+{
     let call_start = std::time::Instant::now();
     // Count prior attempts that ended with a timeout so we can double the
     // budget on the next attempt. Non-timeout retryable failures (429, 5xx,
@@ -1888,7 +2845,7 @@ where
         let resp = match apply(
             http.post(url)
                 .header("content-type", "application/json")
-                .body(body_bytes.clone())
+                .body(reqwest::Body::from(body_bytes.clone()))
                 .timeout(per_request_timeout),
         )
         .send()
@@ -2137,48 +3094,73 @@ pub(crate) fn summary_completion_cap(provider: Provider, max_output_tokens: u32)
     }
 }
 
-/// Build the request body for `Llm::summarize` on `Provider::OpenRouter`.
-/// Extracted so tests can assert on the actual wire shape instead of a
-/// hand-rolled literal — summaries never carry config-driven reasoning
-/// *effort* (see `apply_openrouter_mutations`, which the summary path never
-/// calls). It spells the token limit `max_tokens` directly for the same
-/// reason: the mutation that renames it is never applied here.
+#[derive(Serialize)]
+struct OpenRouterSummaryReasoning {
+    max_tokens: u32,
+    exclude: bool,
+}
+
+#[derive(Serialize)]
+struct OpenRouterSummaryRequest<'a> {
+    model: &'a str,
+    stream: bool,
+    max_tokens: u32,
+    reasoning: OpenRouterSummaryReasoning,
+    messages: [OpenAiPlainMessage<'a>; 2],
+}
+
+/// Serialize the request body for `Llm::summarize` on `Provider::OpenRouter`.
+/// Reasoning models spend output tokens thinking before emitting visible text,
+/// so reasoning gets its own equal-sized budget on top of the text budget
+/// (`summary_completion_cap`) with `exclude: true`.
+fn serialize_openrouter_summary_body(
+    effective_model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_output_tokens: u32,
+) -> Result<Bytes, AgentError> {
+    serialize_to_bytes(&OpenRouterSummaryRequest {
+        model: effective_model,
+        stream: false,
+        max_tokens: summary_completion_cap(Provider::OpenRouter, max_output_tokens),
+        reasoning: OpenRouterSummaryReasoning {
+            max_tokens: max_output_tokens,
+            exclude: true,
+        },
+        messages: [
+            OpenAiPlainMessage {
+                role: "system",
+                content: system_prompt,
+            },
+            OpenAiPlainMessage {
+                role: "user",
+                content: user_prompt,
+            },
+        ],
+    })
+}
+
+#[cfg(test)]
 fn openrouter_summary_body(
     effective_model: &str,
     system_prompt: &str,
     user_prompt: &str,
     max_output_tokens: u32,
 ) -> Value {
-    // Reasoning models spend output tokens thinking before emitting any
-    // visible text, and that spend counts against `max_tokens`. Left
-    // unseparated, a model can burn the entire cap mid-reasoning and return an
-    // empty `content` — observed with deepseek-v4-flash, where 13 consecutive
-    // handoff attempts length-stopped inside the reasoning channel and every
-    // one degraded to lossy history truncation. Give reasoning its own
-    // equal-sized budget on top of the text budget so `max_output_tokens`
-    // remains what the caller means: visible summary text. `exclude` keeps the
-    // reasoning out of the response body; `summarize()` only reads `content`.
-    // Non-reasoning endpoints ignore the `reasoning` object (see
-    // `apply_openrouter_mutations` on why it is never paired with
-    // `provider.require_parameters`).
-    json!({
-        "model": effective_model,
-        "stream": false,
-        "max_tokens": summary_completion_cap(Provider::OpenRouter, max_output_tokens),
-        "reasoning": {
-            "max_tokens": max_output_tokens,
-            "exclude": true,
-        },
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_prompt },
-        ],
-    })
+    let bytes = serialize_openrouter_summary_body(
+        effective_model,
+        system_prompt,
+        user_prompt,
+        max_output_tokens,
+    )
+    .expect("serialize_openrouter_summary_body must succeed");
+    serde_json::from_slice(&bytes).expect("serialized openrouter summary body must be valid JSON")
 }
 
 /// Return a clone of `body` with any top-level `"model"` field removed.
-/// Used for Databricks model-serving, which encodes the model in the URL
-/// path and rejects the field in the body.
+/// Retained only for unit tests calling `Llm::post_openai` with raw `Value`s;
+/// production paths omit `"model"` at serialization time.
+#[cfg(test)]
 fn strip_model(body: &Value) -> Value {
     match body {
         Value::Object(map) => {
@@ -2262,6 +3244,7 @@ fn openrouter_parameter_routing_error(error_body: &str) -> AgentError {
     ))
 }
 
+#[cfg(test)]
 async fn openrouter_post(
     http: &Client,
     url: &str,
@@ -2269,8 +3252,17 @@ async fn openrouter_post(
     bearer: &str,
     base_timeout: std::time::Duration,
 ) -> Result<Value, AgentError> {
-    let body_bytes =
-        serde_json::to_vec(body).map_err(|e| AgentError::Llm(format!("serialize: {e}")))?;
+    let body_bytes = serialize_to_bytes(body)?;
+    openrouter_post_bytes(http, url, body_bytes, bearer, base_timeout).await
+}
+
+async fn openrouter_post_bytes(
+    http: &Client,
+    url: &str,
+    body_bytes: Bytes,
+    bearer: &str,
+    base_timeout: std::time::Duration,
+) -> Result<Value, AgentError> {
     let call_start = std::time::Instant::now();
     // Count prior timeout failures for per-attempt budget escalation; see
     // `escalated_timeout` for the doubling strategy.
@@ -2286,7 +3278,7 @@ async fn openrouter_post(
             )
             .header("X-OpenRouter-Title", "Buzz")
             .bearer_auth(bearer)
-            .body(body_bytes.clone())
+            .body(reqwest::Body::from(body_bytes.clone()))
             .timeout(per_request_timeout)
             .send()
             .await
@@ -2506,6 +3498,7 @@ async fn openrouter_post(
     ))
 }
 
+#[cfg(test)]
 fn apply_openrouter_mutations(
     body: &mut Value,
     effort: Option<ThinkingEffort>,
@@ -2513,26 +3506,10 @@ fn apply_openrouter_mutations(
     prompt_caching: bool,
 ) {
     if let Some(obj) = body.as_object_mut() {
-        // OpenRouter's Chat Completions API spells the output cap `max_tokens`;
-        // `max_completion_tokens` is OpenAI-native and only 53 of 274
-        // tools-capable OpenRouter models advertise it. Sending the OpenAI
-        // spelling risks the cap being dropped on the floor by the endpoint we
-        // route to, so translate it here rather than at the shared `openai_body`
-        // (which OpenAI and Databricks also use, where the OpenAI spelling is
-        // correct).
         if let Some(max_tokens) = obj.remove("max_completion_tokens") {
             obj.insert("max_tokens".into(), max_tokens);
         }
 
-        // A2/A3: Add OpenRouter reasoning object when effort is configured.
-        // Deliberately NOT paired with `provider.require_parameters`: that filter
-        // routes only to endpoints advertising every parameter in the body, and
-        // 83 of 274 tools-capable models do not advertise `reasoning`, so it turns
-        // an opt-in effort setting into a hard 404 ("No endpoints found that can
-        // handle the requested parameters") on a model id that is perfectly
-        // valid. OpenRouter already best-effort routes on `tools`/`max_tokens`
-        // without the filter, so we accept a request served without reasoning
-        // over a request that cannot be served at all.
         if let Some(e) = effort {
             obj.insert(
                 "reasoning".into(),
@@ -2540,16 +3517,13 @@ fn apply_openrouter_mutations(
             );
         }
 
-        // A7: Anthropic cache_control injection for anthropic/* models. Gated on
-        // `prompt_caching` (`BUZZ_AGENT_PROMPT_CACHING`) for the same reason as
-        // the native Anthropic route: these are Anthropic-dialect breakpoints on
-        // an Anthropic model, so the documented kill switch must reach them too.
         if prompt_caching && effective_model.starts_with("anthropic/") {
             apply_anthropic_cache_control(obj);
         }
     }
 }
 
+#[cfg(test)]
 fn apply_anthropic_cache_control(body: &mut serde_json::Map<String, Value>) {
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
         // Cache the system message
@@ -8048,5 +9022,99 @@ mod tests {
             1,
             "exactly one refresh"
         );
+    }
+
+    #[test]
+    fn direct_openrouter_serializer_matches_legacy_mutations_and_chains_extra_tools() {
+        let mut c = cfg(Provider::OpenRouter);
+        c.prompt_caching = true;
+        let model = "anthropic/claude-opus-4-7";
+        let history = vec![
+            HistoryItem::User("first user".into()),
+            HistoryItem::Assistant {
+                text: "calling tool".into(),
+                tool_calls: vec![ToolCall {
+                    provider_id: "call_1".into(),
+                    name: "dev__shell".into(),
+                    arguments: json!({ "cmd": "ls" }),
+                    provider_extra: Map::new(),
+                }],
+                reasoning_details: Some(json!([{ "type": "reasoning", "text": "plan" }])),
+            },
+            HistoryItem::ToolResult(ToolResult {
+                provider_id: "call_1".into(),
+                content: vec![
+                    ToolResultContent::Text("ok".into()),
+                    ToolResultContent::Image {
+                        data: "AAAA".into(),
+                        mime_type: "image/png".into(),
+                    },
+                ],
+                is_error: false,
+            }),
+            HistoryItem::User("second user".into()),
+            HistoryItem::User("third user".into()),
+        ];
+        let base_tools = vec![ToolDef {
+            name: "dev__shell".into(),
+            description: "run shell".into(),
+            input_schema: json!({ "type": "object" }),
+        }];
+        let extra_tools = vec![ToolDef {
+            name: "load_skill".into(),
+            description: "load skill".into(),
+            input_schema: json!({ "type": "object" }),
+        }];
+        let combined_tools = vec![base_tools[0].clone(), extra_tools[0].clone()];
+
+        let direct_bytes = serialize_openai_body(
+            &c,
+            "sys prompt",
+            &history,
+            &base_tools,
+            &extra_tools,
+            Some(model),
+            OpenAiBodyMode::OpenRouter {
+                effort: Some(ThinkingEffort::High),
+                anthropic_cache: true,
+            },
+        )
+        .unwrap();
+        let direct: Value = serde_json::from_slice(&direct_bytes).unwrap();
+
+        let mut legacy = openai_body(&c, "sys prompt", &history, &combined_tools, model, None);
+        apply_openrouter_mutations(&mut legacy, Some(ThinkingEffort::High), model, true);
+
+        assert_eq!(direct, legacy);
+        // Last tool (from extra_tools) carries cache_control; first tool does not.
+        assert!(direct["tools"][0]["function"]["cache_control"].is_null());
+        assert_eq!(
+            direct["tools"][1]["function"]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+    }
+
+    #[test]
+    fn direct_databricks_serializers_omit_model_field() {
+        let c = cfg(Provider::Databricks);
+        let history = vec![HistoryItem::User("hello".into())];
+
+        let chat_bytes = serialize_openai_body(
+            &c,
+            "sys",
+            &history,
+            &[],
+            &[],
+            None,
+            OpenAiBodyMode::Standard { effort: None },
+        )
+        .unwrap();
+        let chat: Value = serde_json::from_slice(&chat_bytes).unwrap();
+        assert!(chat.get("model").is_none());
+
+        let resp_bytes =
+            serialize_responses_body(&c, "sys", &history, &[], &[], None, None).unwrap();
+        let resp: Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert!(resp.get("model").is_none());
     }
 }

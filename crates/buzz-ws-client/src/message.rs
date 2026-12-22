@@ -1,4 +1,5 @@
 use nostr::{Event, EventBuilder, Keys, RelayUrl, Tag};
+use serde_json::value::RawValue;
 use serde_json::Value;
 
 use crate::error::WsClientError;
@@ -57,28 +58,32 @@ pub struct OkResponse {
     pub message: String,
 }
 
+fn parse_raw_string(raw: &RawValue) -> Option<String> {
+    serde_json::from_str::<String>(raw.get()).ok()
+}
+
 /// Parse a raw relay text frame into a typed [`RelayMessage`].
 #[allow(clippy::result_large_err)]
 pub fn parse_relay_message(text: &str) -> Result<RelayMessage, WsClientError> {
-    let arr: Vec<Value> = serde_json::from_str(text)?;
+    let arr: Vec<&RawValue> = serde_json::from_str(text)?;
 
     let msg_type = arr
         .first()
-        .and_then(|v| v.as_str())
+        .copied()
+        .and_then(parse_raw_string)
         .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?;
 
-    match msg_type {
+    match msg_type.as_str() {
         "EVENT" => {
             let sub_id = arr
                 .get(1)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?
-                .to_string();
-            let event: Event = serde_json::from_value(
-                arr.get(2)
-                    .cloned()
-                    .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?,
-            )?;
+                .copied()
+                .and_then(parse_raw_string)
+                .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?;
+            let event_raw = arr
+                .get(2)
+                .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?;
+            let event: Event = serde_json::from_str(event_raw.get())?;
             Ok(RelayMessage::Event {
                 subscription_id: sub_id,
                 event: Box::new(event),
@@ -87,15 +92,18 @@ pub fn parse_relay_message(text: &str) -> Result<RelayMessage, WsClientError> {
         "OK" => {
             let event_id = arr
                 .get(1)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?
-                .to_string();
-            let accepted = arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
+                .copied()
+                .and_then(parse_raw_string)
+                .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?;
+            let accepted = arr
+                .get(2)
+                .and_then(|v| serde_json::from_str::<bool>(v.get()).ok())
+                .unwrap_or(false);
             let message = arr
                 .get(3)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+                .copied()
+                .and_then(parse_raw_string)
+                .unwrap_or_default();
             Ok(RelayMessage::Ok(OkResponse {
                 event_id,
                 accepted,
@@ -105,9 +113,9 @@ pub fn parse_relay_message(text: &str) -> Result<RelayMessage, WsClientError> {
         "EOSE" => {
             let sub_id = arr
                 .get(1)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?
-                .to_string();
+                .copied()
+                .and_then(parse_raw_string)
+                .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?;
             Ok(RelayMessage::Eose {
                 subscription_id: sub_id,
             })
@@ -115,14 +123,14 @@ pub fn parse_relay_message(text: &str) -> Result<RelayMessage, WsClientError> {
         "CLOSED" => {
             let sub_id = arr
                 .get(1)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?
-                .to_string();
+                .copied()
+                .and_then(parse_raw_string)
+                .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?;
             let message = arr
                 .get(2)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+                .copied()
+                .and_then(parse_raw_string)
+                .unwrap_or_default();
             Ok(RelayMessage::Closed {
                 subscription_id: sub_id,
                 message,
@@ -131,29 +139,29 @@ pub fn parse_relay_message(text: &str) -> Result<RelayMessage, WsClientError> {
         "NOTICE" => {
             let message = arr
                 .get(1)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+                .copied()
+                .and_then(parse_raw_string)
+                .unwrap_or_default();
             Ok(RelayMessage::Notice { message })
         }
         "AUTH" => {
             let challenge = arr
                 .get(1)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?
-                .to_string();
+                .copied()
+                .and_then(parse_raw_string)
+                .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?;
             Ok(RelayMessage::Auth { challenge })
         }
         "COUNT" => {
             let sub_id = arr
                 .get(1)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?
-                .to_string();
+                .copied()
+                .and_then(parse_raw_string)
+                .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?;
             let count = arr
                 .get(2)
-                .and_then(|o| o.get("count"))
-                .and_then(|c| c.as_u64())
+                .and_then(|v| serde_json::from_str::<Value>(v.get()).ok())
+                .and_then(|o| o.get("count").and_then(Value::as_u64))
                 .ok_or_else(|| WsClientError::UnexpectedMessage(text.to_string()))?;
             Ok(RelayMessage::Count {
                 subscription_id: sub_id,
@@ -187,4 +195,70 @@ pub fn build_auth_event(
     builder
         .sign_with_keys(keys)
         .map_err(|e| WsClientError::EventBuilder(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_relay_message_direct_event_round_trips() {
+        let keys = Keys::generate();
+        let event = EventBuilder::text_note("hello \"world\"\nline2")
+            .sign_with_keys(&keys)
+            .unwrap();
+        let frame = serde_json::to_string(&("EVENT", "sub-1", &event)).unwrap();
+        match parse_relay_message(&frame).unwrap() {
+            RelayMessage::Event {
+                subscription_id,
+                event: parsed,
+            } => {
+                assert_eq!(subscription_id, "sub-1");
+                assert_eq!(parsed.id, event.id);
+                assert_eq!(parsed.content, "hello \"world\"\nline2");
+            }
+            other => panic!("expected Event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_relay_message_handles_all_control_frames_and_errors() {
+        match parse_relay_message(r#"["OK","deadbeef",true,"stored \"ok\""]"#).unwrap() {
+            RelayMessage::Ok(ok) => {
+                assert_eq!(ok.event_id, "deadbeef");
+                assert!(ok.accepted);
+                assert_eq!(ok.message, "stored \"ok\"");
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        assert!(matches!(
+            parse_relay_message(r#"["EOSE","s1"]"#).unwrap(),
+            RelayMessage::Eose { ref subscription_id } if subscription_id == "s1"
+        ));
+        assert!(matches!(
+            parse_relay_message(r#"["CLOSED","s1","rate-limited"]"#).unwrap(),
+            RelayMessage::Closed { ref subscription_id, ref message }
+                if subscription_id == "s1" && message == "rate-limited"
+        ));
+        assert!(matches!(
+            parse_relay_message(r#"["NOTICE","hi"]"#).unwrap(),
+            RelayMessage::Notice { ref message } if message == "hi"
+        ));
+        assert!(matches!(
+            parse_relay_message(r#"["AUTH","chal-1"]"#).unwrap(),
+            RelayMessage::Auth { ref challenge } if challenge == "chal-1"
+        ));
+        assert!(matches!(
+            parse_relay_message(r#"["COUNT","s1",{"count":42}]"#).unwrap(),
+            RelayMessage::Count { ref subscription_id, count: 42 } if subscription_id == "s1"
+        ));
+        assert!(matches!(
+            parse_relay_message(r#"["EVENT","s1"]"#).unwrap_err(),
+            WsClientError::UnexpectedMessage(_)
+        ));
+        assert!(matches!(
+            parse_relay_message(r#"["BOGUS"]"#).unwrap_err(),
+            WsClientError::UnexpectedMessage(ref m) if m.contains("BOGUS")
+        ));
+    }
 }

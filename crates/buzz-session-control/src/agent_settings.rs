@@ -135,12 +135,27 @@ impl Stored {
     }
 }
 
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Whether `instructions` can be saved and carried in one envelope.
 pub fn instructions_fit(instructions: &str) -> bool {
-    instructions.len() <= MAX_INSTRUCTIONS_BYTES
-        && !instructions.contains('\0')
-        && serde_json::to_string(instructions)
-            .is_ok_and(|text| text.len() <= MAX_INSTRUCTIONS_WIRE_BYTES)
+    if instructions.len() > MAX_INSTRUCTIONS_BYTES || instructions.contains('\0') {
+        return false;
+    }
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, instructions).is_ok()
+        && counter.0 <= MAX_INSTRUCTIONS_WIRE_BYTES
 }
 
 /// Payload for [`AgentConfigRequest::List`]: list this owner's registrations
@@ -408,5 +423,21 @@ mod tests {
             Timestamp::now(),
         )
         .is_ok());
+    }
+
+    #[test]
+    fn instructions_fit_byte_counter_matches_serde_json_len() {
+        for sample in [
+            "",
+            "plain ascii",
+            "quotes \" and backslashes \\ and newlines\n\t",
+            "unicode: 日本語 🚀",
+            "\0nul",
+        ] {
+            let expected = sample.len() <= MAX_INSTRUCTIONS_BYTES
+                && !sample.contains('\0')
+                && serde_json::to_string(sample).unwrap().len() <= MAX_INSTRUCTIONS_WIRE_BYTES;
+            assert_eq!(instructions_fit(sample), expected, "sample={sample:?}");
+        }
     }
 }

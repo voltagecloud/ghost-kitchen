@@ -63,7 +63,10 @@ impl DevMcp {
         &self,
         Parameters(p): Parameters<read_file::ReadFileParams>,
     ) -> Result<String, ErrorData> {
-        read_file::run(&self.state, p)
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || read_file::run(&state, p))
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("read_file task failed: {e}"), None))?
     }
 
     #[tool(
@@ -85,7 +88,10 @@ impl DevMcp {
         &self,
         Parameters(p): Parameters<str_replace::StrReplaceParams>,
     ) -> Result<String, ErrorData> {
-        str_replace::run(&self.state, p)
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || str_replace::run(&state, p))
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("str_replace task failed: {e}"), None))?
     }
 
     #[tool(

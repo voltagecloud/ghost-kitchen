@@ -263,7 +263,6 @@ impl RunCtx<'_> {
     }
 
     fn projected_handoff_input_tokens(&self) -> u64 {
-        let current_tokens = estimate_history_tokens(self.history);
         match *self.last_request_input_tokens {
             // Token-first: the provider told us exactly how many input tokens
             // the PREVIOUS request used. But history has grown since that
@@ -294,7 +293,7 @@ impl RunCtx<'_> {
             // Caveat: this can't shrink a single oversized current prompt,
             // since a handoff re-adds the current prompt verbatim — that is a
             // prompt-cap concern (MAX_PROMPT_BYTES), not this gate.
-            None => current_tokens,
+            None => estimate_history_tokens(self.history),
         }
     }
 
@@ -311,7 +310,7 @@ impl RunCtx<'_> {
         let task = self.original_task.as_deref().unwrap_or("(unknown)");
         head.push_str(&clamp_bytes(task, HANDOFF_ORIGINAL_TASK_MAX_BYTES));
         head.push_str("\n\n# Available Tools\n");
-        let all_tools = self.mcp.tools();
+        let all_tools = self.mcp.tools_arc();
         let total = all_tools.len();
         if total == 0 {
             head.push_str("(none)\n");

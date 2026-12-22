@@ -168,17 +168,69 @@ fn parse(args: Vec<String>) -> Result<(PathBuf, usize), String> {
 }
 
 fn line_count(path: &Path) -> usize {
-    std::fs::metadata(path)
-        .ok()
-        .filter(|m| m.is_file() && m.len() <= MAX_FILE_BYTES)
-        .and_then(|_| std::fs::read(path).ok())
-        .map(|b| {
-            if b.is_empty() {
-                0
-            } else {
-                b.iter().filter(|&&c| c == b'\n').count()
-                    + if b.last() != Some(&b'\n') { 1 } else { 0 }
+    use std::io::Read as _;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return 0;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let mut buf = [0u8; 8192];
+    let mut lines = 0usize;
+    let mut total_read = 0u64;
+    let mut last_byte: Option<u8> = None;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total_read += n as u64;
+                if total_read > MAX_FILE_BYTES {
+                    return 0;
+                }
+                lines += buf[..n].iter().filter(|&&c| c == b'\n').count();
+                last_byte = Some(buf[n - 1]);
             }
-        })
-        .unwrap_or(0)
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return 0,
+        }
+    }
+    match last_byte {
+        None => 0,
+        Some(b'\n') => lines,
+        Some(_) => lines + 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn line_count_streams_empty_trailing_and_multichunk_files() {
+        let dir = tempdir().unwrap();
+
+        let empty = dir.path().join("empty.txt");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(line_count(&empty), 0);
+
+        let trailing = dir.path().join("trailing.txt");
+        std::fs::write(&trailing, b"a\nb\nc\n").unwrap();
+        assert_eq!(line_count(&trailing), 3);
+
+        let no_trailing = dir.path().join("no_trailing.txt");
+        std::fs::write(&no_trailing, b"a\nb\nc").unwrap();
+        assert_eq!(line_count(&no_trailing), 3);
+
+        // Multi-chunk file (> 8 KiB) without trailing newline.
+        let large = dir.path().join("large.txt");
+        let mut content = "line\n".repeat(2500);
+        content.push_str("tail");
+        assert!(content.len() > 8192);
+        std::fs::write(&large, content.as_bytes()).unwrap();
+        assert_eq!(line_count(&large), 2501);
+    }
 }

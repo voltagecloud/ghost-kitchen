@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use base64::Engine;
 use fs2::FileExt;
@@ -29,9 +30,18 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Digest;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{mpsc, watch};
 
 use crate::{auth_http::read_oauth_json, databricks::StrictWorkspace, types::AgentError};
+
+/// Hard cap on on-disk OAuth sidecar JSON files (`attempt`, `cooldown`).
+const MAX_SIDECAR_FILE_BYTES: u64 = 64 * 1024;
+
+/// Hard cap on on-disk OAuth token cache files, shared by both
+/// [`PkceOAuthTokenSource::persist_async`] and [`read_private_cache`].
+/// Sized to `2 * MAX_OAUTH_RESPONSE_BYTES` so any valid provider token
+/// response can be pretty-printed, persisted, and reopened across restarts.
+const MAX_TOKEN_CACHE_FILE_BYTES: u64 = (crate::auth_http::MAX_OAUTH_RESPONSE_BYTES as u64) * 2;
 
 /// Buffer before `expires_at` to consider a cached token "still good".
 /// Keeps us off the cliff if the clock or the server's clock drifts.
@@ -376,10 +386,10 @@ pub struct PkceOAuthTokenSource {
     /// localhost listener is live. Production uses [`DefaultBrowserOpener`];
     /// Phase 2 supplies the Tauri opener.
     opener: Arc<dyn BrowserOpener>,
-    /// In-memory single-flight *and* fast-path cache. The cross-process file
-    /// lock serializes slow-path work; this cell keeps the fast path off disk
-    /// during a turn and off the lock entirely.
-    state: Mutex<Option<CachedToken>>,
+    /// Lock-free in-memory fast-path cache. Slow-path work is serialized by
+    /// `INFLIGHT` (in-process) and the advisory file lock (cross-process), so
+    /// fast-path readers never block behind HTTP refreshes or browser flows.
+    state: ArcSwapOption<CachedToken>,
 }
 
 impl PkceOAuthTokenSource {
@@ -453,7 +463,7 @@ impl PkceOAuthTokenSource {
             workspace,
             cache_path,
             opener,
-            state: Mutex::new(initial),
+            state: ArcSwapOption::from(initial.map(Arc::new)),
         }))
     }
 
@@ -530,21 +540,50 @@ impl PkceOAuthTokenSource {
     /// reading the winner's token. Cross-process *failure* adoption still works
     /// because it uses the attempt sidecar (no token bytes). Correct and
     /// safe until owner-only DACL persistence exists.
-    fn save(&self, state: &mut Option<CachedToken>, token: CachedToken) -> Result<(), AgentError> {
-        self.persist(&token)?;
-        *state = Some(token);
+    #[cfg(test)]
+    async fn save(&self, token: CachedToken) -> Result<(), AgentError> {
+        self.save_with_lock(token, None).await
+    }
+
+    async fn save_with_lock(
+        &self,
+        token: CachedToken,
+        lock: Option<Arc<AuthLockGuard>>,
+    ) -> Result<(), AgentError> {
+        self.persist_async(&token, lock).await?;
+        self.state.store(Some(Arc::new(token)));
         Ok(())
     }
 
-    /// Write `token` to the on-disk cache. Split out of [`save`](Self::save) so
-    /// the 401 neutralization path can rewrite the disk layer without clobbering
-    /// a distinct in-memory entry. No-op on non-Unix (see [`save`](Self::save)).
-    fn persist(&self, token: &CachedToken) -> Result<(), AgentError> {
+    /// Write `token` to the on-disk cache off the Tokio worker thread. Split
+    /// out of [`save_with_lock`](Self::save_with_lock) so disk neutralization
+    /// can rewrite the disk layer without clobbering a distinct in-memory
+    /// entry. Holding `lock` inside the blocking closure guarantees the
+    /// cross-process advisory lock outlives caller cancellation until the
+    /// rename completes. No-op on non-Unix (after size validation).
+    async fn persist_async(
+        &self,
+        token: &CachedToken,
+        lock: Option<Arc<AuthLockGuard>>,
+    ) -> Result<(), AgentError> {
+        let body = serde_json::to_vec_pretty(token)
+            .map_err(|e| AgentError::Llm(format!("oauth cache serialize: {e}")))?;
+        if body.len() as u64 > MAX_TOKEN_CACHE_FILE_BYTES {
+            return Err(AgentError::Llm(format!(
+                "oauth cache exceeds size limit ({} > {MAX_TOKEN_CACHE_FILE_BYTES} bytes)",
+                body.len()
+            )));
+        }
         #[cfg(unix)]
         {
-            let body = serde_json::to_vec_pretty(token)
-                .map_err(|e| AgentError::Llm(format!("oauth cache serialize: {e}")))?;
-            write_private_cache(&self.cache_path, &body).map_err(|e| {
+            let path = self.cache_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let _lock = lock;
+                write_private_cache(&path, &body)
+            })
+            .await
+            .map_err(|e| AgentError::Llm(format!("oauth cache write task failed: {e}")))?
+            .map_err(|e| {
                 AgentError::Llm(format!("oauth cache write {:?}: {e}", self.cache_path))
             })?;
         }
@@ -552,9 +591,26 @@ impl PkceOAuthTokenSource {
         {
             // Disk persistence disabled on non-Unix: owner-only file
             // permissions require a DACL that is not yet implemented.
-            let _ = token;
+            let _ = (body, lock);
         }
         Ok(())
+    }
+
+    /// Conditionally install `token` into the lock-free `state` cell via RCU:
+    /// adopt when `state` is absent, expired, or still pointing at `rejected`;
+    /// preserve any distinct usable credential concurrently written to `state`.
+    fn reconcile_memory_token(&self, token: &CachedToken, rejected: Option<&str>) {
+        let candidate = Arc::new(token.clone());
+        self.state.rcu(|cur| {
+            let adopt = cur
+                .as_deref()
+                .is_none_or(|c| is_expired(c) || rejected.is_some_and(|rej| c.access_token == rej));
+            if adopt {
+                Some(Arc::clone(&candidate))
+            } else {
+                cur.clone()
+            }
+        });
     }
 
     /// Neutralize the matching rejected credential in B's own in-memory `state`
@@ -579,21 +635,24 @@ impl PkceOAuthTokenSource {
     /// the disk entry. This is a known bounded limitation: in-memory
     /// neutralization is applied without a guarantee that the durable copy is
     /// also gone.
-    fn expire_rejected_memory(&self, state: &mut Option<CachedToken>, rejected: Option<&str>) {
+    fn expire_rejected_memory(&self, rejected: Option<&str>) {
         let Some(rej) = rejected else { return };
-        if let Some(tok) = state.as_mut() {
-            if tok.access_token == rej {
-                tok.expires_at = Some(0);
+        self.state.rcu(|cur| match cur.as_deref() {
+            Some(tok) if tok.access_token == rej && tok.expires_at != Some(0) => {
+                let mut expired = tok.clone();
+                expired.expires_at = Some(0);
+                Some(Arc::new(expired))
             }
-        }
+            _ => cur.clone(),
+        });
     }
 
     /// Neutralize a cached token the caller just reported 401-rejected.
     ///
     /// A 401 means the cached access token is dead even though its local expiry
     /// clock still looks fresh. [`cached_hit`](Self::cached_hit) and
-    /// [`usable_from_disk`](Self::usable_from_disk) already exclude it for a
-    /// caller carrying `rejected`, but a *later* plain `bearer()`
+    /// [`usable_from_disk_async`](Self::usable_from_disk_async) already exclude
+    /// it for a caller carrying `rejected`, but a *later* plain `bearer()`
     /// (`rejected = None`) trusts the clock and would serve it, and a freshly
     /// constructed source would restore it from disk. Force it expired in both
     /// layers so [`is_expired`] excludes it for every future caller and every
@@ -601,66 +660,19 @@ impl PkceOAuthTokenSource {
     /// drives this very recovery — stays intact. Each layer is neutralized only
     /// when its access token byte-equals `rejected`, so a sibling's
     /// concurrently-written distinct replacement is preserved.
-    ///
-    /// Disk neutralization is a bounded three-stage process: on atomic-rewrite
-    /// failure (e.g. non-writable parent directory), the implementation falls
-    /// back to an in-place truncating overwrite of the existing file (no
-    /// parent-dir perms required), and finally to `remove_file`. If all three
-    /// fail the file survives; `cached_hit`'s `rejected`-aware filter protects
-    /// this caller's path, but a later plain `bearer()` could re-read the
-    /// unexpired file. That residual corner is outside the normal threat model
-    /// (owner actively hardening their own cache file to 0400 against their own
-    /// process).
-    fn expire_rejected(&self, state: &mut Option<CachedToken>, rejected: Option<&str>) {
+    async fn expire_rejected(&self, rejected: Option<&str>, lock: Arc<AuthLockGuard>) {
         let Some(rej) = rejected else { return };
-        // Neutralize the in-memory entry: force-expire so `is_expired` excludes
-        // it for every subsequent in-process caller, while the refresh token
-        // (which was not rejected) stays intact for the recovery below.
-        if let Some(tok) = state.as_mut() {
-            if tok.access_token == rej {
-                tok.expires_at = Some(0);
-            }
-        }
-        // Neutralize the on-disk copy. Prefer atomic rewrite via `persist()`
-        // (temp-file + rename, owner-only permissions). If the atomic rewrite
-        // fails (e.g. the parent directory denies temp-file creation), fall back
-        // to in-place truncating overwrite: `OpenOptions::write().truncate(true)`
-        // on the existing file does not require parent-directory write permission,
-        // only that the file itself is owner-writable (0600, which our cache files
-        // always are). As a last resort, attempt `remove_file`. The two-stage
-        // fallback covers the proven hostile case: a 0600 token file under a
-        // 0500 parent — the atomic path cannot create the temp file (EACCES), but
-        // the in-place write succeeds because the file's own mode permits it.
-        // Residual out of threat model: if the owner explicitly chmodded their own
-        // cache file to 0400 before this runs, the in-place write also fails and
-        // we fall through to `remove_file`; if that too fails, the file survives
-        // with `expires_at = 0` still NOT written — `cached_hit`'s
-        // `rejected`-aware filter still protects the calling 401-recovery path,
-        // but a later plain `bearer()` could re-adopt the file. That corner is
-        // not in the normal threat model (a user actively hardening their own
-        // cache file against their own process).
-        if let Some(mut disk) = read_cache(&self.cache_path) {
-            if disk.access_token == rej {
-                disk.expires_at = Some(0);
-                if self.persist(&disk).is_err() {
-                    // Atomic rewrite failed. Try in-place truncating overwrite —
-                    // does not need parent-dir write permission, only the file's
-                    // own mode.
-                    let inplace_ok = serde_json::to_vec_pretty(&disk).ok().is_some_and(|body| {
-                        use std::io::Write as _;
-                        fs::OpenOptions::new()
-                            .write(true)
-                            .truncate(true)
-                            .open(&self.cache_path)
-                            .and_then(|mut f| f.write_all(&body))
-                            .is_ok()
-                    });
-                    if !inplace_ok {
-                        let _ = fs::remove_file(&self.cache_path);
-                    }
-                }
-            }
-        }
+        // Neutralize the in-memory entry via lock-free RCU.
+        self.expire_rejected_memory(Some(rej));
+        // Neutralize the on-disk copy off the Tokio worker thread, retaining
+        // `lock` inside the blocking closure across caller cancellation.
+        let path = self.cache_path.clone();
+        let rej_owned = rej.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            expire_rejected_on_disk(&path, &rej_owned);
+        })
+        .await;
     }
 
     /// Exchange a refresh token for a fresh access token.
@@ -774,49 +786,49 @@ impl PkceOAuthTokenSource {
         self.acquire(intent, rejected).await
     }
 
-    /// Return a usable cached bearer, applying the identity rule for a
-    /// 401-driven acquisition.
-    ///
-    /// `rejected = None` (normal): a not-yet-expired cached token is a hit.
-    /// `rejected = Some(t)`: the expiry clock is untrustworthy — the rejected
-    /// token looked locally fresh — so a hit requires the cached token to
-    /// *differ* from `t` (a sibling already replaced it) **and** still be
-    /// unexpired. Without the expiry check an expired sibling token B could be
-    /// returned as A's replacement, skipping the refresh the 401 demanded.
-    /// Checks the in-memory cell first, then re-reads disk (a sibling process
-    /// may have written a newer token) and adopts it into the cell on a hit.
-    fn cached_hit(
-        &self,
-        state: &mut Option<CachedToken>,
-        rejected: Option<&str>,
-    ) -> Option<String> {
+    /// Synchronous, lock-free in-memory cache check.
+    fn memory_cached_hit(&self, rejected: Option<&str>) -> Option<String> {
+        let guard = self.state.load();
+        let tok = guard.as_deref()?;
+        (!is_expired(tok) && rejected != Some(tok.access_token.as_str()))
+            .then(|| tok.access_token.clone())
+    }
+
+    /// Read the on-disk token cache off the Tokio worker thread.
+    async fn read_cache_async(&self) -> Option<CachedToken> {
+        let path = self.cache_path.clone();
+        tokio::task::spawn_blocking(move || read_cache(&path))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Return a usable cached token, applying the identity rule for a
+    /// 401-driven acquisition. Checks the lock-free in-memory cell first, then
+    /// re-reads disk off the runtime thread (a sibling process may have written
+    /// a newer token) and conditionally adopts it into the cell on a hit.
+    async fn cached_hit(&self, rejected: Option<&str>) -> Option<CachedToken> {
         let usable =
             |tok: &CachedToken| !is_expired(tok) && rejected != Some(tok.access_token.as_str());
-        if let Some(tok) = state.as_ref() {
+        if let Some(tok) = self.state.load().as_deref() {
             if usable(tok) {
-                return Some(tok.access_token.clone());
+                return Some(tok.clone());
             }
         }
-        if let Some(disk) = read_cache(&self.cache_path) {
+        if let Some(disk) = self.read_cache_async().await {
             if usable(&disk) {
-                let bearer = disk.access_token.clone();
-                *state = Some(disk);
-                return Some(bearer);
+                self.reconcile_memory_token(&disk, rejected);
+                return Some(disk);
             }
         }
         None
     }
 
-    /// Lock-free variant of [`cached_hit`]'s disk branch: read the on-disk
-    /// cache and return its bearer if a sibling wrote a usable replacement for
-    /// `rejected`. Used by the joiner's shared-failure recheck, where every
-    /// waiter wakes at once — taking `self.state` (even with `try_lock`) would
-    /// either drop the replacement for `try_lock` losers or serialize the read
-    /// behind a new leader holding `state` across its browser flow. The
-    /// in-memory memo is intentionally not updated; the next real acquisition
-    /// re-reads and adopts under the lock.
-    fn usable_from_disk(&self, rejected: Option<&str>) -> Option<String> {
-        let disk = read_cache(&self.cache_path)?;
+    /// Lock-free disk recheck used by the joiner's shared-failure recovery:
+    /// reads the on-disk cache off the runtime thread and returns its bearer if
+    /// a sibling wrote a usable replacement for `rejected`.
+    async fn usable_from_disk_async(&self, rejected: Option<&str>) -> Option<String> {
+        let disk = self.read_cache_async().await?;
         (!is_expired(&disk) && rejected != Some(disk.access_token.as_str()))
             .then_some(disk.access_token)
     }
@@ -855,29 +867,16 @@ impl PkceOAuthTokenSource {
         intent: AuthIntent,
         rejected: Option<&str>,
     ) -> Result<String, AuthError> {
-        // Fast path: no lock, no network. `try_lock` rather than `lock().await`
-        // so a caller arriving while a leader holds `state` across its browser
-        // flow does not block here — it falls through to the in-process
-        // registry below and joins the leader instead of waiting out the whole
-        // flow and then racing in as a second leader. A cache hit is still
-        // served without the file lock; a miss (or contention) coalesces.
-        {
-            if let Ok(mut state) = self.state.try_lock() {
-                if let Some(hit) = self.cached_hit(&mut state, rejected) {
-                    return Ok(hit);
-                }
-            }
+        // Lock-free in-memory fast path: no mutex, no disk I/O, no network.
+        if let Some(hit) = self.memory_cached_hit(rejected) {
+            return Ok(hit);
         }
 
-        // In-process single-flight (see [`INFLIGHT`]). Keyed by (lock path,
-        // intent): callers with the same intent coalesce, so a caller already
-        // waiting when the leader's attempt is in flight shares the leader's
-        // result instead of taking the lock after it and launching a second
-        // browser. Distinct intents key separately: a `Headless` caller never
-        // shares a browser-capable slot, and — critically — a `UserInitiated`
-        // caller never inherits an `Auto` leader's cooldown-suppressed result,
-        // since the two disagree on cooldown and browser policy. Those cases
-        // still coordinate through the cross-process file lock.
+        // In-process single-flight (see [`INFLIGHT`]). Claim or join a slot
+        // synchronously *before* consulting disk so a caller arriving while an
+        // active or recently-cancelled leader is expiring a 401-rejected disk
+        // token cannot read and reinstall that stale copy; disk rechecks happen
+        // under the cross-process advisory lock in `acquire_locked`.
         let key: InflightKey = (self.lock_path(), intent);
         let (slot, is_leader) = {
             let mut reg = inflight_registry();
@@ -891,75 +890,14 @@ impl PkceOAuthTokenSource {
             }
         };
         if !is_leader {
-            // Pre-existing joiner: observe the leader's outcome, but do not
-            // adopt a result that violates *this* caller's contract. The slot
-            // is keyed only by (lock path, intent), so a joiner shares a leader
-            // that ran with a *different* `rejected` value — and the leader's
-            // result can be wrong for us in two ways:
-            //
-            //   * It may publish a token equal to THIS caller's `rejected`
-            //     bytes — e.g. its cache re-read adopted a sibling write we
-            //     just reported 401-rejected. Returning it would retry the
-            //     provider with the exact credentials it refused. We instead
-            //     run our own acquisition: the slot is evicted before publish
-            //     (see [`LeaderGuard::complete`]), so this is a fresh, bounded,
-            //     leader-eligible attempt — not a re-join of the dead
-            //     generation, and not a loop. Its cache re-read excludes our
-            //     `rejected`, and `finish`'s persistence-boundary guard rejects
-            //     any refresh- or browser-issued token equal to our `rejected`
-            //     with a typed error before caching it — so the rerun never
-            //     hands us back our `rejected` on any path.
-            //
-            //   * It may publish a terminal failure from a *rejection-relative*
-            //     cause — e.g. refresh reissued the leader's own `rejected` bytes
-            //     and `finish()` returned `RefreshRejected`. That failure is valid
-            //     only for the leader's specific rejected token; a joiner with a
-            //     *different* `rejected` (or none) should rerun: its refresh may
-            //     yield a valid token. The leader publishes its rejected-token
-            //     SHA-256 digest so joiners can compare without inspecting the
-            //     token bytes directly. A digest mismatch triggers an `acquire_leader`
-            //     rerun (the slot is already evicted). A false rerun (non-rejection
-            //     failure with digest mismatch) costs one network round-trip and
-            //     stays headless — far better than silently adopting a wrong denial.
-            //
-            //   * It may publish a terminal failure even though a sibling wrote
-            //     a valid replacement into the cache while we waited. We
-            //     re-check the cache cheaply before adopting the failure — a
-            //     lock-free disk read, never a browser or refresh — so a shared
-            //     failure can never fan out into an N-way browser storm. The
-            //     disk read is lock-free (`usable_from_disk`, not under `state`)
-            //     because all waiters wake together and the in-memory memo is
-            //     not load-bearing here — the next real acquisition re-reads and
-            //     adopts under the lock.
             let (leader_rejected_digest, outcome) = slot.wait().await;
             match outcome {
                 Ok(token) if Some(token.access_token.as_str()) != rejected => {
-                    // Conditionally reconcile this source's own credential
-                    // state so a subsequent plain `bearer()` on this source
-                    // returns the newly-acquired token rather than a stale or
-                    // absent credential. Adopt when B's state is absent,
-                    // expired, or still pointing at B's own rejected token.
-                    // Preserve a distinct newer usable credential — if another
-                    // task independently installed a valid token into B's state
-                    // between B joining and B waking, that token is better than
-                    // the shared result and must not be overwritten.
-                    //
-                    // `lock().await` rather than `try_lock`: the reconciliation
-                    // must complete before returning. The joiner holds neither
-                    // the INFLIGHT registry mutex nor the cross-process file
-                    // lock at this point, so awaiting `state` cannot deadlock
-                    // and skipping the write would leave stale or empty state,
-                    // recreating the original P1 regression on the next plain
-                    // `bearer()` call.
-                    {
-                        let mut state = self.state.lock().await;
-                        let adopt = state.as_ref().is_none_or(|cur| {
-                            is_expired(cur) || rejected.is_some_and(|rej| cur.access_token == rej)
-                        });
-                        if adopt {
-                            *state = Some(token.clone());
-                        }
-                    }
+                    // Conditionally reconcile this source's lock-free `state`
+                    // cell via RCU so a subsequent plain `bearer()` returns the
+                    // newly-acquired token while preserving any distinct newer
+                    // usable credential installed concurrently.
+                    self.reconcile_memory_token(&token, rejected);
                     return Ok(token.access_token);
                 }
                 Ok(_) => {
@@ -978,32 +916,19 @@ impl PkceOAuthTokenSource {
                             .await
                             .map(|t| t.access_token);
                     }
-                    // Neutralize B's matching rejected in-memory state so a
-                    // subsequent plain `bearer()` on this source does not
-                    // resurface the rejected credential.
-                    //
-                    // `lock().await` rather than `try_lock`: expiry must
-                    // complete before returning. The joiner holds neither the
-                    // INFLIGHT registry mutex nor the cross-process file lock
-                    // here, so awaiting `state` cannot deadlock. Skipping the
-                    // expiry would leave matching rejected X live, recreating
-                    // the original P1 regression on the next plain `bearer()`.
-                    //
-                    // In-memory only (`expire_rejected_memory`, not
-                    // `expire_rejected`): the leader already ran the durable
-                    // disk invalidation under the file lock. Re-running disk
-                    // writes here is lockless — process C may have persisted a
-                    // valid replacement under the same lock between A's failure
-                    // and this rename, and B's unfenced rename would overwrite
-                    // it. Note: a subsequent plain `bearer()` (`rejected=None`)
-                    // calls `cached_hit` before the cross-process lock and can
-                    // therefore re-read the disk copy without acquiring the lock.
-                    {
-                        let mut state = self.state.lock().await;
-                        self.expire_rejected_memory(&mut state, rejected);
-                    }
-                    if let Some(hit) = self.usable_from_disk(rejected) {
-                        return Ok(hit);
+                    // Neutralize B's matching rejected in-memory state only
+                    // (lock-free RCU; never touches disk so a concurrent process
+                    // C write under the file lock cannot be clobbered).
+                    self.expire_rejected_memory(rejected);
+                    // Acquire the cross-process advisory lock before the
+                    // recovery disk read so a joiner woken by a cancelled
+                    // leader waits for any pending blocking invalidation worker
+                    // instead of reading and returning the stale rejected token.
+                    let deadline = std::time::Instant::now() + LOCK_WAIT_TIMEOUT;
+                    if let Ok(_lock) = acquire_auth_lock(&self.lock_path(), deadline).await {
+                        if let Some(hit) = self.usable_from_disk_async(rejected).await {
+                            return Ok(hit);
+                        }
                     }
                     return Err(shared);
                 }
@@ -1049,7 +974,7 @@ impl PkceOAuthTokenSource {
         // exceeds a healthy holder's attempt deadline, so it never gives up on
         // a live holder.
         let deadline = std::time::Instant::now() + LOCK_WAIT_TIMEOUT;
-        let _guard = acquire_auth_lock(&self.lock_path(), deadline).await?;
+        let lock = acquire_auth_lock(&self.lock_path(), deadline).await?;
 
         // Bound the whole locked attempt so a wedged flow can't hold the lock
         // past the waiters' patience. The deadline is passed *into*
@@ -1066,27 +991,12 @@ impl PkceOAuthTokenSource {
             attempt_deadline,
             &attempt_path,
             snapshot_gen,
+            &lock,
         )
         .await
     }
 
     /// Slow-path body, run while holding the cross-process auth lock.
-    ///
-    /// `attempt_deadline` bounds the whole locked flow. Discovery and refresh
-    /// are each bounded by the HTTP client's per-request timeout; the browser
-    /// flow is wrapped in the *remaining* budget so a total-deadline expiry
-    /// during the interactive step surfaces as [`AuthError::TimedOut`] through
-    /// the same arm that records the cooldown — never as a cancellation that
-    /// drops the guard without writing it.
-    ///
-    /// `attempt_path` + `snapshot_gen` implement cross-process failure
-    /// single-flight: the caller snapshotted `snapshot_gen` before queueing on
-    /// the lock; if the generation has since advanced, a predecessor completed
-    /// while we waited. A caller already queued when the predecessor ran adopts
-    /// its same-intent terminal failure rather than re-running — including
-    /// `UserInitiated` callers, mirroring what [`INFLIGHT`] does within one
-    /// process. A `UserInitiated` caller arriving *after* the failure snapshots
-    /// the new generation and naturally does not adopt.
     async fn acquire_locked(
         &self,
         intent: AuthIntent,
@@ -1094,62 +1004,21 @@ impl PkceOAuthTokenSource {
         attempt_deadline: std::time::Instant,
         attempt_path: &Path,
         snapshot_gen: u64,
+        lock: &Arc<AuthLockGuard>,
     ) -> Result<CachedToken, AuthError> {
-        let mut state = self.state.lock().await;
-
         // A 401 (`rejected = Some`) proves the cached access token is dead even
         // though its local expiry clock still looks fresh. Neutralize it now,
-        // under the lock, so it can never be served again: cache_hit already
-        // excludes it for callers carrying `rejected`, but a later plain
-        // `bearer()` (`rejected = None`) or a freshly constructed source would
-        // otherwise trust the clock and hand back the proven-dead bytes. The
-        // refresh token is untouched — it was not rejected and drives the
-        // recovery below.
-        self.expire_rejected(&mut state, rejected);
+        // under the cross-process lock, so it can never be served again.
+        self.expire_rejected(rejected, Arc::clone(lock)).await;
 
-        // Re-check under the lock: a holder we queued behind may have already
-        // produced a token (this process or a sibling wrote the cache).
-        if self.cached_hit(&mut state, rejected).is_some() {
-            // `cached_hit` guarantees state is populated on a hit (memory entry
-            // was already there, or disk token was adopted into state).
-            return Ok(state.clone().expect("cached_hit confirmed token in state"));
+        // Re-check under the cross-process lock: a holder we queued behind may
+        // have already produced a token (this process or a sibling wrote disk).
+        if let Some(hit) = self.cached_hit(rejected).await {
+            return Ok(hit);
         }
 
-        // Cross-process failure single-flight. A predecessor completed while
-        // this caller was waiting on the lock: check whether its outcome was a
-        // terminal failure we should adopt rather than re-run. The contract is
-        // *temporal*, not intent-based: a caller whose pre-queue snapshot is
-        // older than the current generation was already queued while the
-        // predecessor ran and may adopt its failure, mirroring how the
-        // in-process [`INFLIGHT`] registry coalesces same-intent callers
-        // (including `UserInitiated`) within a single process. A `UserInitiated`
-        // caller arriving *after* a failure naturally snapshots the new
-        // generation and does not adopt, so "later explicit user retry bypasses"
-        // falls out without a special case. The conditions are:
-        //   (a) the attempt generation advanced past our snapshot — we were
-        //       queued while the predecessor ran, not a fresh arrival after it;
-        //   (b) the recorded intent matches ours — cross-process adoption
-        //       respects the same (path, intent) boundary as INFLIGHT, so a
-        //       `UserInitiated` waiter never inherits an `Auto`/`Headless`
-        //       failure (different intent, different promise to the user);
-        //   (c) the recorded result is a recognized terminal failure — `"ok"`
-        //       and unrecognized codes fall through to a normal attempt;
-        //   (d) the recorded rejected_digest matches ours — a failure caused by
-        //       the predecessor's specific rejected token is not valid for a
-        //       caller with a *different* rejected token (both-`None` matches).
-        //       A digest mismatch triggers a normal attempt; a false rerun on a
-        //       non-rejection-relative failure costs one network round-trip and
-        //       stays headless — preferable to silently serving a wrong denial.
-        //
-        // Adoptors do NOT write a new attempt record: adopting does not
-        // represent new work. Writing one would advance the generation so a
-        // third caller that arrives after the adoption (snapshot = new gen) sees
-        // no advance and tries its own attempt — but a fourth arriving while the
-        // third runs would inherit the adopter's re-written record, relaying the
-        // original failure indefinitely. The original record already has the
-        // correct generation; subsequent waiters with snapshot < original gen
-        // still adopt from it directly.
-        if let Some(rec) = read_attempt(attempt_path) {
+        // Cross-process failure single-flight (see [`AttemptRecord`]).
+        if let Some(rec) = read_attempt_async(attempt_path).await {
             if rec.generation > snapshot_gen
                 && rec.intent == intent.as_str()
                 && rec.rejected_digest == digest_of(rejected)
@@ -1165,39 +1034,37 @@ impl PkceOAuthTokenSource {
         // failure never depends on reaching the discovery URL.
         let mut endpoints: Option<OidcEndpoints> = None;
         let mut refresh_failed = false;
-        if let Some(rt) = state.as_ref().and_then(|t| t.refresh_token.clone()) {
+        let refresh_token = self
+            .state
+            .load()
+            .as_deref()
+            .and_then(|t| t.refresh_token.clone());
+        if let Some(rt) = refresh_token {
             let eps = self.discover(&mut endpoints).await?;
             match self.refresh(eps, &rt).await {
                 RefreshOutcome::Refreshed(fresh) => {
-                    let result = self.finish(&mut state, fresh, intent, rejected);
-                    // Record recognized terminal failures (rejected-equal reissuance)
-                    // so a cross-process headless waiter can adopt them rather than
-                    // re-running the same dead refresh. Successes are shared through
-                    // the token cache — a waiter that wins the lock after us finds
-                    // the token via `cached_hit` without reaching the adoption check.
+                    let result = self.finish(fresh, intent, rejected, lock).await;
                     if let Err(ref e) = result {
-                        write_attempt(attempt_path, intent, e.code(), rejected);
+                        write_attempt_async(
+                            attempt_path,
+                            intent,
+                            e.code(),
+                            rejected,
+                            Arc::clone(lock),
+                        )
+                        .await;
                     }
                     return result;
                 }
-                // A transient fault (transport/timeout/5xx/decode) is not a
-                // credential decision: never fall through to a browser or
-                // report RefreshRejected. A sibling may have written a fresh
-                // token while we ran, so honor that first; otherwise this is
-                // infrastructural and surfaces as NetworkUnavailable.
                 RefreshOutcome::Network => {
-                    if self.cached_hit(&mut state, rejected).is_some() {
-                        return Ok(state.clone().expect("cached_hit confirmed token in state"));
+                    if let Some(hit) = self.cached_hit(rejected).await {
+                        return Ok(hit);
                     }
                     return Err(AuthError::NetworkUnavailable);
                 }
-                // The token endpoint rejected the grant: a dead refresh token.
-                // A sibling may still have won the race while we ran; if not,
-                // fall through to a browser (interactive) or RefreshRejected
-                // (headless).
                 RefreshOutcome::Rejected => {
-                    if self.cached_hit(&mut state, rejected).is_some() {
-                        return Ok(state.clone().expect("cached_hit confirmed token in state"));
+                    if let Some(hit) = self.cached_hit(rejected).await {
+                        return Ok(hit);
                     }
                     refresh_failed = true;
                 }
@@ -1211,7 +1078,7 @@ impl PkceOAuthTokenSource {
             } else {
                 AuthError::NoCredential
             };
-            write_attempt(attempt_path, intent, err.code(), rejected);
+            write_attempt_async(attempt_path, intent, err.code(), rejected, Arc::clone(lock)).await;
             return Err(err);
         }
 
@@ -1219,21 +1086,15 @@ impl PkceOAuthTokenSource {
         if intent.honors_cooldown() {
             // A recent browser attempt failed; surface its recorded outcome
             // instead of re-popping a browser on this automatic attempt.
-            if let Some(recorded) = read_cooldown(&cooldown_path) {
+            if let Some(recorded) = read_cooldown_async(&cooldown_path, Arc::clone(lock)).await {
                 return Err(recorded);
             }
         } else {
             // An explicit user retry clears any prior suppression.
-            clear_cooldown(&cooldown_path);
+            clear_cooldown_async(&cooldown_path, Arc::clone(lock)).await;
         }
 
         let eps = self.discover(&mut endpoints).await?;
-        // Wrap the browser flow in the *remaining* attempt budget so the total
-        // locked time never exceeds `attempt_deadline` (and thus never
-        // outlasts a waiter's `LOCK_WAIT_TIMEOUT`). A deadline expiry maps to
-        // `TimedOut`, which is cooldown-worthy, so it flows through the same
-        // writer arm below instead of being dropped by a cancel that would
-        // release the lock without recording the cooldown.
         let remaining = attempt_deadline.saturating_duration_since(std::time::Instant::now());
         let flow = browser_pkce_flow(&self.http, &self.cfg, eps, self.opener.as_ref());
         let outcome = match tokio::time::timeout(remaining, flow).await {
@@ -1244,54 +1105,31 @@ impl PkceOAuthTokenSource {
             // `finish` clears the cooldown on success and rejects a re-issued
             // 401'd token before persisting it.
             Ok(fresh) => {
-                let result = self.finish(&mut state, fresh, intent, rejected);
+                let result = self.finish(fresh, intent, rejected, lock).await;
                 let code = match &result {
                     Ok(_) => "ok",
                     Err(e) => e.code(),
                 };
-                write_attempt(attempt_path, intent, code, rejected);
+                write_attempt_async(attempt_path, intent, code, rejected, Arc::clone(lock)).await;
                 result
             }
             Err(e) => {
                 if e.is_cooldown_worthy() {
-                    write_cooldown(&cooldown_path, &e);
+                    write_cooldown_async(&cooldown_path, &e, Arc::clone(lock)).await;
                 }
-                write_attempt(attempt_path, intent, e.code(), rejected);
+                write_attempt_async(attempt_path, intent, e.code(), rejected, Arc::clone(lock))
+                    .await;
                 Err(e)
             }
         }
     }
 
-    /// Persist a freshly-obtained token, clear any cooldown, and return the
-    /// full [`CachedToken`] on success. A cache-write failure maps to
-    /// [`AuthError::NetworkUnavailable`] (the infrastructural bucket) — the
-    /// token was valid but couldn't be persisted, which the caller should treat
-    /// as transient, not as a credential rejection.
-    ///
-    /// The candidate-token persistence boundary for refresh and browser results.
-    /// Cache-hit paths bypass this function, but every refresh- or browser-issued
-    /// token flows through here before being written to memory or disk. This is
-    /// where the 401-recovery invariant is enforced: a token equal to the
-    /// caller's `rejected` bytes must never be committed — doing so would cache
-    /// the proven-dead token as fresh, so a later plain `bearer()` (`rejected =
-    /// None`) or a freshly constructed source reading the same cache would serve
-    /// it back. Validating *before* the write keeps the dead token out of the
-    /// cache and off disk entirely: we fail typed (`NetworkUnavailable` interactive
-    /// / `RefreshRejected` headless) without caching it or clearing the cooldown.
-    /// `cached_hit` and `usable_from_disk` already exclude `rejected`, so guarding
-    /// the two live-token sites (refresh and browser exchange) here covers every
-    /// path that can produce the rejected bytes.
-    ///
-    /// Returning the full [`CachedToken`] (rather than just the bearer string)
-    /// lets `acquire_locked` → `acquire_leader` propagate it all the way to
-    /// [`LeaderGuard::complete`], which publishes it through the [`InflightSlot`]
-    /// so every joiner can reconcile its own independent `state` cell.
-    fn finish(
+    async fn finish(
         &self,
-        state: &mut Option<CachedToken>,
         token: CachedToken,
         intent: AuthIntent,
         rejected: Option<&str>,
+        lock: &Arc<AuthLockGuard>,
     ) -> Result<CachedToken, AuthError> {
         if rejected == Some(token.access_token.as_str()) {
             return Err(if intent.may_open_browser() {
@@ -1300,9 +1138,10 @@ impl PkceOAuthTokenSource {
                 AuthError::RefreshRejected
             });
         }
-        self.save(state, token.clone())
+        self.save_with_lock(token.clone(), Some(Arc::clone(lock)))
+            .await
             .map_err(|_| AuthError::NetworkUnavailable)?;
-        clear_cooldown(&self.cooldown_path());
+        clear_cooldown_async(&self.cooldown_path(), Arc::clone(lock)).await;
         Ok(token)
     }
 }
@@ -1498,12 +1337,70 @@ struct AttemptRecord {
     rejected_digest: Option<String>,
 }
 
+fn read_bounded_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = fs::File::open(path)?;
+    let mut body = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut body)?;
+    if body.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oauth sidecar file exceeds size limit",
+        ));
+    }
+    Ok(body)
+}
+
+/// Neutralize an on-disk token matching `rej` via the three-stage fallback:
+/// atomic private rewrite → in-place truncating overwrite → remove_file.
+fn expire_rejected_on_disk(path: &Path, rej: &str) {
+    let Some(mut disk) = read_cache(path) else {
+        return;
+    };
+    if disk.access_token != rej {
+        return;
+    }
+    disk.expires_at = Some(0);
+    #[cfg(unix)]
+    let persisted = serde_json::to_vec_pretty(&disk)
+        .ok()
+        .is_some_and(|body| write_private_cache(path, &body).is_ok());
+    #[cfg(not(unix))]
+    let persisted = true;
+    if !persisted {
+        // Atomic rewrite failed. Try in-place truncating overwrite —
+        // does not need parent-dir write permission, only the file's
+        // own mode.
+        let inplace_ok = serde_json::to_vec_pretty(&disk).ok().is_some_and(|body| {
+            use std::io::Write as _;
+            fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .and_then(|mut f| f.write_all(&body))
+                .is_ok()
+        });
+        if !inplace_ok {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Read the attempt sidecar at `path`, if any. Returns `None` when absent,
-/// unparseable, or the generation is 0 (no attempt has completed yet).
+/// oversized, unparseable, or the generation is 0 (no attempt has completed yet).
 fn read_attempt(path: &Path) -> Option<AttemptRecord> {
-    let body = fs::read(path).ok()?;
+    let body = read_bounded_file(path, MAX_SIDECAR_FILE_BYTES).ok()?;
     let record: AttemptRecord = serde_json::from_slice(&body).ok()?;
     Some(record)
+}
+
+async fn read_attempt_async(path: &Path) -> Option<AttemptRecord> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_attempt(&path))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Write a fresh attempt record at `path`. Called under the auth lock.
@@ -1528,6 +1425,23 @@ fn write_attempt(path: &Path, intent: AuthIntent, result: &str, rejected: Option
     }
 }
 
+async fn write_attempt_async(
+    path: &Path,
+    intent: AuthIntent,
+    result: &str,
+    rejected: Option<&str>,
+    lock: Arc<AuthLockGuard>,
+) {
+    let path = path.to_path_buf();
+    let result = result.to_owned();
+    let rejected = rejected.map(str::to_owned);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        write_attempt(&path, intent, &result, rejected.as_deref());
+    })
+    .await;
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1537,12 +1451,13 @@ fn now_secs() -> u64 {
 
 /// Return the still-active cooldown outcome for `path`, if any.
 ///
-/// `None` when the sidecar is absent, unparseable, expired, or records a code
-/// this build doesn't recognize — every one of those means "no active
-/// cooldown", so the caller proceeds to a normal attempt. An expired record is
-/// removed opportunistically so the directory doesn't accumulate stale files.
+/// `None` when the sidecar is absent, oversized, unparseable, expired, or
+/// records a code this build doesn't recognize — every one of those means "no
+/// active cooldown", so the caller proceeds to a normal attempt. An expired
+/// record is removed opportunistically so the directory doesn't accumulate
+/// stale files.
 fn read_cooldown(path: &Path) -> Option<AuthError> {
-    let body = fs::read(path).ok()?;
+    let body = read_bounded_file(path, MAX_SIDECAR_FILE_BYTES).ok()?;
     let record: CooldownRecord = serde_json::from_slice(&body).ok()?;
     if record.until > now_secs() {
         AuthError::from_code(&record.code)
@@ -1550,6 +1465,17 @@ fn read_cooldown(path: &Path) -> Option<AuthError> {
         let _ = fs::remove_file(path);
         None
     }
+}
+
+async fn read_cooldown_async(path: &Path, lock: Arc<AuthLockGuard>) -> Option<AuthError> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        read_cooldown(&path)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Record `err` as a fresh cooldown at `path`, expiring [`COOLDOWN_DURATION`]
@@ -1566,11 +1492,30 @@ fn write_cooldown(path: &Path, err: &AuthError) {
     }
 }
 
+async fn write_cooldown_async(path: &Path, err: &AuthError, lock: Arc<AuthLockGuard>) {
+    let path = path.to_path_buf();
+    let err = err.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        write_cooldown(&path, &err);
+    })
+    .await;
+}
+
 /// Remove any cooldown sidecar at `path`. Called on a successful acquisition
 /// (the problem is resolved) and by `UserInitiated` callers that bypass the
 /// cooldown (an explicit retry clears the suppression). Best-effort.
 fn clear_cooldown(path: &Path) {
     let _ = fs::remove_file(path);
+}
+
+async fn clear_cooldown_async(path: &Path, lock: Arc<AuthLockGuard>) {
+    let path = path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        clear_cooldown(&path);
+    })
+    .await;
 }
 
 /// Hold on the cross-process auth lock. Dropping it (or the owning process
@@ -1602,7 +1547,7 @@ impl Drop for AuthLockGuard {
 async fn acquire_auth_lock(
     path: &Path,
     deadline: std::time::Instant,
-) -> Result<AuthLockGuard, AuthError> {
+) -> Result<Arc<AuthLockGuard>, AuthError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|_| AuthError::LockTimeout)?;
     }
@@ -1615,7 +1560,7 @@ async fn acquire_auth_lock(
     let contended = fs2::lock_contended_error().raw_os_error();
     loop {
         match file.try_lock_exclusive() {
-            Ok(()) => return Ok(AuthLockGuard(file)),
+            Ok(()) => return Ok(Arc::new(AuthLockGuard(file))),
             Err(e) if e.raw_os_error() == contended => {
                 if std::time::Instant::now() >= deadline {
                     return Err(AuthError::LockTimeout);
@@ -1816,7 +1761,7 @@ fn read_private_cache(path: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(path)?;
@@ -1836,7 +1781,14 @@ fn read_private_cache(path: &Path) -> io::Result<Vec<u8>> {
     }
 
     let mut body = Vec::new();
-    file.read_to_end(&mut body)?;
+    file.take(MAX_TOKEN_CACHE_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut body)?;
+    if body.len() as u64 > MAX_TOKEN_CACHE_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oauth cache exceeds size limit",
+        ));
+    }
     Ok(body)
 }
 
@@ -2079,25 +2031,21 @@ async fn browser_pkce_flow(
     use axum::{extract::Query, response::Html, routing::get, Router};
     use std::collections::HashMap;
     use std::net::SocketAddr;
-    use tokio::sync::oneshot;
 
     let (verifier, challenge) = pkce_pair().map_err(|_| AuthError::NetworkUnavailable)?;
     let state = random_state().map_err(|_| AuthError::NetworkUnavailable)?;
 
-    let (tx, rx) = oneshot::channel::<Result<String, String>>();
-    let tx = Arc::new(Mutex::new(Some(tx)));
+    let (tx, mut rx) = mpsc::channel::<Result<String, String>>(1);
 
     let expected_state = state.clone();
     let app = Router::new().route(
         "/",
         get(move |Query(params): Query<HashMap<String, String>>| {
-            let tx = Arc::clone(&tx);
+            let tx = tx.clone();
             let expected = expected_state.clone();
             async move {
                 let (result, page) = callback_outcome(&params, &expected);
-                if let Some(sender) = tx.lock().await.take() {
-                    let _ = sender.send(result);
-                }
+                let _ = tx.try_send(result);
                 Html(page)
             }
         }),
@@ -2137,17 +2085,17 @@ async fn browser_pkce_flow(
         AuthError::BrowserOpenFailed
     })?;
 
-    let code = match tokio::time::timeout(BROWSER_AUTH_TIMEOUT, rx).await {
+    let code = match tokio::time::timeout(BROWSER_AUTH_TIMEOUT, rx.recv()).await {
         // Timed out waiting for the redirect.
         Err(_) => return Err(AuthError::TimedOut),
         // Callback task dropped the sender without sending — treat as timeout.
-        Ok(Err(_)) => return Err(AuthError::TimedOut),
+        Ok(None) => return Err(AuthError::TimedOut),
         // Provider/user reported an error (denial, state mismatch, missing code).
-        Ok(Ok(Err(_))) => {
+        Ok(Some(Err(_))) => {
             tracing::warn!("oauth callback reported failure");
             return Err(AuthError::Denied);
         }
-        Ok(Ok(Ok(code))) => code,
+        Ok(Some(Ok(code))) => code,
     };
 
     // Exchange code for token.
@@ -2341,14 +2289,11 @@ mod tests {
         let source = PkceOAuthTokenSource::new(cfg).unwrap();
 
         // Expire the in-memory state.
-        {
-            let mut state = source.state.lock().await;
-            *state = Some(CachedToken {
-                access_token: "stale".into(),
-                refresh_token: None,
-                expires_at: Some(0), // long expired
-            });
-        }
+        source.state.store(Some(Arc::new(CachedToken {
+            access_token: "stale".into(),
+            refresh_token: None,
+            expires_at: Some(0), // long expired
+        })));
 
         // Write a valid token to disk (simulating another process refreshing).
         let future_exp = SystemTime::now()
@@ -2412,51 +2357,36 @@ mod tests {
             expires_at: Some(future_exp),
         };
 
-        // Pre-install a slot for this key and publish the leader's terminal
-        // failure — digest matches "rejected-bytes" so the joiner enters the
-        // in-memory neutralization branch.
+        // Pre-install an unpublished slot for this key so B deterministically
+        // takes the joiner path and parks at `slot.wait()` on Poll 1.
         let key: InflightKey = (source.lock_path(), AuthIntent::Headless);
         let slot = Arc::new(InflightSlot::new());
         inflight_registry().insert(key.clone(), slot.clone());
-        slot.publish(
-            digest_of(Some("rejected-bytes")),
-            Err(AuthError::RefreshRejected),
-        );
-
-        // Hold the state mutex so the fast-path `try_lock` fails and B is
-        // forced down the joiner path. The slot is already published, so
-        // `slot.wait()` returns immediately; B then calls `state.lock().await`
-        // and suspends while we hold the guard.
-        let state_guard = source.state.lock().await;
 
         let mut b_fut = pin!(source.acquire(AuthIntent::Headless, Some("rejected-bytes")));
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
 
-        // Poll 1: B falls through fast-path (try_lock fails), joins the
-        // pre-published slot, enters the Err match arm, and blocks on
-        // `state.lock().await` — structural proof B is on the joiner path.
+        // Poll 1: B misses empty in-memory state, joins the unpublished slot,
+        // and parks at `slot.wait()` — structural proof B is on the joiner path.
         assert!(
             matches!(b_fut.as_mut().poll(&mut cx), Poll::Pending),
-            "poll 1 must be Pending: B is blocked at state.lock().await after waking to Err"
+            "poll 1 must be Pending: B is parked at slot.wait()"
         );
 
-        // Now install the disk replacement. B is definitely past the initial
-        // fast-path and will only see this token via `usable_from_disk` after
-        // reconciliation — the recovery branch we are testing.
+        // Now install the disk replacement and publish the leader's failure.
+        // B is definitely past the initial fast-path and will only see this
+        // token via `usable_from_disk_async` after reconciliation — the recovery
+        // branch we are testing.
         fs::write(
             &source.cache_path,
             serde_json::to_vec(&replacement).unwrap(),
         )
         .unwrap();
-
-        // Release the mutex. B acquires the lock, calls expire_rejected_memory
-        // (empty state — no-op), then reads the disk replacement via
-        // `usable_from_disk` and returns Ok("sibling-replacement").
-        //
-        // Mutation check: removing the `usable_from_disk` recovery branch
-        // makes B return Err(RefreshRejected) instead — the assertion fails.
-        drop(state_guard);
+        slot.publish(
+            digest_of(Some("rejected-bytes")),
+            Err(AuthError::RefreshRejected),
+        );
 
         let result = b_fut.await;
         inflight_registry().remove(&key);
@@ -2523,36 +2453,31 @@ mod tests {
         let disk_before = serde_json::to_vec(&token_x).unwrap();
         fs::write(&b.cache_path, &disk_before).unwrap();
 
-        // Pre-install a matching-failure slot (digest matches "rejected-X").
+        // Pre-install an unpublished slot so B parks at `slot.wait()` on Poll 1.
         let key: InflightKey = (b.lock_path(), AuthIntent::Headless);
         let slot = Arc::new(InflightSlot::new());
         inflight_registry().insert(key.clone(), slot.clone());
-        slot.publish(
-            digest_of(Some("rejected-X")),
-            Err(AuthError::RefreshRejected),
-        );
-
-        // Hold B's state mutex: fast-path try_lock fails → joiner path;
-        // state.lock().await during reconciliation blocks until we drop.
-        let state_guard = b.state.lock().await;
 
         let mut b_fut = pin!(b.acquire(AuthIntent::Headless, Some("rejected-X")));
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
 
-        // Poll 1: B falls through fast-path, joins the pre-published slot,
-        // wakes to Err, and parks at state.lock().await.
+        // Poll 1: B misses empty in-memory state, joins the unpublished slot,
+        // and parks at `slot.wait()`.
         assert!(
             matches!(b_fut.as_mut().poll(&mut cx), Poll::Pending),
-            "poll 1 must be Pending: B is parked at state.lock().await after waking to Err"
+            "poll 1 must be Pending: B is parked at slot.wait()"
         );
 
-        // Release the state guard. B acquires the lock, calls
-        // expire_rejected_memory (in-memory neutralization only — no disk I/O),
-        // then checks usable_from_disk. The disk token's access_token is
-        // "rejected-X" which equals `rejected`, so usable_from_disk filters it
-        // and returns None. B returns Err(RefreshRejected).
-        drop(state_guard);
+        // Publish the leader's matching failure (digest matches "rejected-X").
+        // B wakes, calls expire_rejected_memory (in-memory neutralization only —
+        // no disk I/O), then checks usable_from_disk_async. The disk token's
+        // access_token equals `rejected`, so usable_from_disk_async returns None
+        // and B returns Err(RefreshRejected).
+        slot.publish(
+            digest_of(Some("rejected-X")),
+            Err(AuthError::RefreshRejected),
+        );
 
         let result = b_fut.await;
         inflight_registry().remove(&key);
@@ -2596,14 +2521,11 @@ mod tests {
         let source = PkceOAuthTokenSource::new(cfg).unwrap();
 
         // Expire the in-memory state with no refresh token.
-        {
-            let mut state = source.state.lock().await;
-            *state = Some(CachedToken {
-                access_token: "stale".into(),
-                refresh_token: None,
-                expires_at: Some(0),
-            });
-        }
+        source.state.store(Some(Arc::new(CachedToken {
+            access_token: "stale".into(),
+            refresh_token: None,
+            expires_at: Some(0),
+        })));
 
         // Write an expired, refresh-less token to disk too.
         let expired_token = CachedToken {
@@ -2647,10 +2569,7 @@ mod tests {
         let source = PkceOAuthTokenSource::new(cfg).unwrap();
 
         // Empty in-memory state (no token, no refresh token).
-        {
-            let mut state = source.state.lock().await;
-            *state = None;
-        }
+        source.state.store(None);
 
         // No disk cache file either — dir is empty.
 
@@ -2781,19 +2700,14 @@ mod tests {
         };
         let source = PkceOAuthTokenSource::new(cfg).unwrap();
 
-        {
-            let mut state = source.state.lock().await;
-            source
-                .save(
-                    &mut state,
-                    CachedToken {
-                        access_token: "secret-access".into(),
-                        refresh_token: Some("secret-refresh".into()),
-                        expires_at: None,
-                    },
-                )
-                .unwrap();
-        }
+        source
+            .save(CachedToken {
+                access_token: "secret-access".into(),
+                refresh_token: Some("secret-refresh".into()),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
 
         let mode = fs::metadata(&source.cache_path)
             .unwrap()
@@ -2835,19 +2749,14 @@ mod tests {
         fs::set_permissions(&source.cache_path, fs::Permissions::from_mode(0o644)).unwrap();
         let old_inode = fs::metadata(&source.cache_path).unwrap().ino();
 
-        {
-            let mut state = source.state.lock().await;
-            source
-                .save(
-                    &mut state,
-                    CachedToken {
-                        access_token: "new-access".into(),
-                        refresh_token: Some("new-refresh".into()),
-                        expires_at: None,
-                    },
-                )
-                .unwrap();
-        }
+        source
+            .save(CachedToken {
+                access_token: "new-access".into(),
+                refresh_token: Some("new-refresh".into()),
+                expires_at: None,
+            })
+            .await
+            .unwrap();
 
         let meta = fs::metadata(&source.cache_path).unwrap();
         assert_eq!(
@@ -3118,20 +3027,12 @@ mod tests {
         let token_y = make_token("token-Y"); // shared leader result — must replace X.
 
         // Seed B's state with stale X.
-        {
-            let mut state = b.state.lock().await;
-            *state = Some(token_x.clone());
-        }
+        b.state.store(Some(Arc::new(token_x.clone())));
 
         // Register an unpublished slot so B will join it.
         let key: InflightKey = (b.lock_path(), AuthIntent::Headless);
         let slot = Arc::new(InflightSlot::new());
         inflight_registry().insert(key.clone(), slot.clone());
-
-        // Hold B's state mutex.
-        //   (a) The fast-path `try_lock` fails → B falls through to the joiner path.
-        //   (b) `state.lock().await` during reconciliation will block until we drop.
-        let state_guard = b.state.lock().await;
 
         // Pin B's acquire() future in this stack frame for manual polling.
         let mut b_fut = pin!(b.acquire(AuthIntent::Headless, Some("token-X")));
@@ -3146,31 +3047,12 @@ mod tests {
             "poll 1 must be Pending: B is parked at slot.wait() awaiting publication"
         );
 
-        // Publish Y. `rx.changed()` wakes; on the next poll B exits slot.wait(),
-        // enters reconciliation, and calls `state.lock().await`.
+        // Publish Y. `rx.changed()` wakes; B exits slot.wait(), atomically
+        // reconciles its lock-free `ArcSwapOption` state via RCU (replacing
+        // stale X with Y), and returns Ok("token-Y").
         slot.publish(None, Ok(token_y.clone()));
         inflight_registry().remove(&key);
 
-        // Poll 2: `slot.wait()` returns Y; B calls `state.lock().await`.
-        // With `lock().await`: the mutex is held → parks → Pending.
-        // Mutation (`try_lock`): try_lock fails → adopt skipped → B returns
-        // Ok("token-Y") immediately → Ready, not Pending.
-        //
-        // This poll is the exact mutation discriminator: Ready here is the
-        // bug (B completed without awaited reconciliation).
-        assert!(
-            matches!(b_fut.as_mut().poll(&mut cx), Poll::Pending),
-            "poll 2 must be Pending: B must not return while state mutex is held — \
-             mutation check: `try_lock()` returns Ready here, proving early completion \
-             without reconciliation (the P1 regression)"
-        );
-
-        // Release the mutex. B acquires the lock, evaluates the adoption
-        // predicate (state == stale X, matches the rejected token), writes Y,
-        // and returns Ok("token-Y").
-        drop(state_guard);
-
-        // Await completion (B now owns the mutex).
         let result = b_fut.await;
         assert_eq!(
             result,
@@ -3179,16 +3061,14 @@ mod tests {
         );
 
         // Subsequent plain acquire must return Y from the in-memory cache —
-        // the P1 contract. With the `try_lock` mutation, state still holds X
-        // and this acquire returns X (stale-credential regression).
+        // the P1 contract.
         let rb_next = b
             .acquire(AuthIntent::Headless, None)
             .await
             .expect("subsequent acquire must return Y from in-memory state");
         assert_eq!(
             rb_next, "token-Y",
-            "subsequent in-memory read must return Y, not stale X — \
-             mutation check: `try_lock()` leaves state == X, returning X"
+            "subsequent in-memory read must return Y, not stale X"
         );
     }
 
@@ -3256,13 +3136,10 @@ mod tests {
         // B is now suspended in slot.wait(). Write Z into B's state — this is an
         // intervening write that B will observe when it evaluates the
         // reconciliation predicate after waking.
-        {
-            let mut state = b.state.lock().await;
-            *state = Some(token_z.clone());
-        }
+        b.state.store(Some(Arc::new(token_z.clone())));
 
-        // Publish Y to wake B. B will call lock().await, see Z (not expired, not
-        // matching "token-X"), evaluate the predicate as false, and preserve Z.
+        // Publish Y to wake B. B evaluates the RCU reconciliation predicate, sees
+        // Z (not expired, not matching "token-X"), and preserves Z.
         slot.publish(None, Ok(token_y.clone()));
         inflight_registry().remove(&key);
 
@@ -3276,15 +3153,211 @@ mod tests {
 
         // B.state must still hold Z — the adoption predicate correctly skipped
         // the write because Z is usable and distinct from the rejected token.
-        {
-            let state = b.state.lock().await;
-            assert_eq!(
-                state.as_ref().map(|t| t.access_token.as_str()),
-                Some("token-Z"),
-                "B.state must not be overwritten when it holds a distinct usable credential — \
-                 mutation check: fails if reconciliation is unconditional \
-                 (overwrites Z with Y regardless of predicate)"
-            );
+        let state = b.state.load();
+        assert_eq!(
+            state.as_deref().map(|t| t.access_token.as_str()),
+            Some("token-Z"),
+            "B.state must not be overwritten when it holds a distinct usable credential — \
+             mutation check: fails if reconciliation is unconditional \
+             (overwrites Z with Y regardless of predicate)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_save_and_read_cache_align_size_limits_for_large_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PkceOAuthConfig {
+            discovery_url: "https://example.com/.well-known".into(),
+            client_id: "test-client".into(),
+            scopes: vec!["offline_access".into()],
+            cache_namespace: "test".into(),
+            cache_dir_override: Some(dir.path().to_path_buf()),
+        };
+        let source = PkceOAuthTokenSource::new(cfg).unwrap();
+
+        // A 128 KiB token (valid under MAX_OAUTH_RESPONSE_BYTES = 1 MiB) must
+        // persist and round-trip through read_cache cleanly.
+        let large_access = "a".repeat(128 * 1024);
+        source
+            .save(CachedToken {
+                access_token: large_access.clone(),
+                refresh_token: Some("refresh".into()),
+                expires_at: None,
+            })
+            .await
+            .expect("128 KiB token must save");
+        let reloaded = read_cache(&source.cache_path).expect("128 KiB token must reload");
+        assert_eq!(reloaded.access_token, large_access);
+
+        // A token exceeding MAX_TOKEN_CACHE_FILE_BYTES must fail save before
+        // overwriting the cache or updating in-memory state.
+        let too_large = "z".repeat(MAX_TOKEN_CACHE_FILE_BYTES as usize + 64);
+        let err = source
+            .save(CachedToken {
+                access_token: too_large,
+                refresh_token: None,
+                expires_at: None,
+            })
+            .await
+            .expect_err("oversized token must fail save");
+        assert!(
+            err.to_string().contains("exceeds size limit"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            source
+                .state
+                .load()
+                .as_deref()
+                .map(|t| t.access_token.as_str()),
+            Some(large_access.as_str()),
+            "failed save must not clobber prior in-memory token"
+        );
+        assert_eq!(
+            read_cache(&source.cache_path)
+                .expect("prior cache intact")
+                .access_token,
+            large_access
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_shared_auth_lock_stays_held_until_blocking_task_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("auth.lock");
+        let lock = acquire_auth_lock(
+            &lock_path,
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("acquire lock");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_lock = Arc::clone(&lock);
+        let worker = tokio::task::spawn_blocking(move || {
+            let _lock = worker_lock;
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx.await.unwrap();
+        // Simulate caller cancellation dropping the caller's Arc<AuthLockGuard>.
+        drop(lock);
+
+        let contended = acquire_auth_lock(
+            &lock_path,
+            std::time::Instant::now() + Duration::from_millis(60),
+        )
+        .await;
+        assert!(
+            matches!(contended, Err(AuthError::LockTimeout)),
+            "advisory lock must remain held while blocking worker still owns its Arc clone"
+        );
+
+        let _ = release_tx.send(());
+        worker.await.unwrap();
+
+        let reacquired = acquire_auth_lock(
+            &lock_path,
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            reacquired.is_ok(),
+            "lock must be acquirable once blocking worker finishes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_joiner_waits_for_cancelled_leader_invalidation_under_lock() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PkceOAuthConfig {
+            discovery_url: "https://invalid.example.test/.well-known".into(),
+            client_id: "test-client".into(),
+            scopes: vec!["offline_access".into()],
+            cache_namespace: "test".into(),
+            cache_dir_override: Some(dir.path().to_path_buf()),
+        };
+        let source = Arc::new(PkceOAuthTokenSource::new(cfg).unwrap());
+        let future_exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 7200;
+        let stale = CachedToken {
+            access_token: "stale-rejected".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Some(future_exp),
+        };
+        if let Some(parent) = source.cache_path.parent() {
+            fs::create_dir_all(parent).unwrap();
         }
+        fs::write(&source.cache_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+
+        // Simulate an active leader whose blocking invalidation worker holds
+        // the advisory lock and has not yet expired the on-disk token.
+        let lock = acquire_auth_lock(
+            &source.lock_path(),
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("acquire lock");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_path = source.cache_path.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            let expired = CachedToken {
+                access_token: String::new(),
+                refresh_token: Some("rt".into()),
+                expires_at: Some(0),
+            };
+            fs::write(&worker_path, serde_json::to_vec(&expired).unwrap()).unwrap();
+        });
+        entered_rx.await.unwrap();
+
+        let key: InflightKey = (source.lock_path(), AuthIntent::Headless);
+        let slot = Arc::new(InflightSlot::new());
+        inflight_registry().insert(key.clone(), slot.clone());
+        let leader_guard = LeaderGuard::new(key, slot);
+
+        // Plain bearer joiner (`rejected = None`) parks on `slot.wait()`.
+        let joiner_source = Arc::clone(&source);
+        let mut joiner_fut =
+            Box::pin(async move { joiner_source.acquire(AuthIntent::Headless, None).await });
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            matches!(joiner_fut.as_mut().poll(&mut cx), Poll::Pending),
+            "joiner must park on slot.wait()"
+        );
+
+        // Cancel the leader while its invalidation worker still holds the lock.
+        drop(leader_guard);
+
+        let joiner_handle = tokio::spawn(joiner_fut);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !joiner_handle.is_finished(),
+            "joiner must wait on the advisory lock rather than reading the stale disk token"
+        );
+
+        // Finish invalidation and release the lock.
+        let _ = release_tx.send(());
+        worker.await.unwrap();
+
+        let result = joiner_handle.await.unwrap();
+        assert_eq!(
+            result,
+            Err(AuthError::NetworkUnavailable),
+            "joiner must not return the stale rejected bearer after leader cancellation"
+        );
     }
 }

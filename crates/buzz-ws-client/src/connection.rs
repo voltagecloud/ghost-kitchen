@@ -3,12 +3,14 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use nostr::{Event, Keys, Tag};
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderMap;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{
-    client_async, connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream,
+    client_async_with_config, connect_async_with_config, tungstenite::Message, MaybeTlsStream,
+    WebSocketStream,
 };
 use tracing::debug;
 
@@ -26,12 +28,34 @@ pub const AUTH_OK_TIMEOUT_SECS: u64 = 20;
 /// Seconds to wait for the relay's OK response to a published event.
 pub const PUBLISH_OK_TIMEOUT_SECS: u64 = 30;
 
+/// Maximum incoming WebSocket message size accepted from a relay (16 MiB).
+pub const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum incoming WebSocket frame payload size accepted from a relay (4 MiB).
+pub const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of unread relay messages buffered while waiting for AUTH or OK.
+/// Sized to comfortably hold multi-REQ initial sync bursts while still bounding
+/// memory alongside [`MAX_BUFFERED_BYTES`].
+pub const MAX_BUFFERED_MESSAGES: usize = 16_384;
+
+/// Maximum total wire bytes of unread relay messages buffered while waiting for AUTH or OK.
+pub const MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
+
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_WS_FRAME_BYTES))
+        .max_write_buffer_size(MAX_WS_MESSAGE_BYTES)
+}
+
 /// A NIP-42-capable WebSocket connection to a Nostr relay.
 pub struct NostrWsConnection {
     ws: WsStream,
     /// Messages read while waiting for something else, each with when it
-    /// was read.
-    buffer: VecDeque<(Instant, RelayMessage)>,
+    /// was read and its wire byte length.
+    buffer: VecDeque<(Instant, RelayMessage, usize)>,
+    buffered_bytes: usize,
     last_read: Instant,
     pending_challenge: Option<String>,
     relay_url: String,
@@ -84,7 +108,7 @@ impl NostrWsConnection {
         let mut request = parsed.as_str().into_client_request()?;
         request.headers_mut().extend(headers);
 
-        let (ws, _response) = connect_async(request)
+        let (ws, _response) = connect_async_with_config(request, Some(ws_config()), false)
             .await
             .map_err(WsClientError::WebSocket)?;
 
@@ -108,9 +132,10 @@ impl NostrWsConnection {
         let tcp = tokio::net::TcpStream::connect(addr)
             .await
             .map_err(|e| WsClientError::WebSocket(e.into()))?;
-        let (ws, _response) = client_async(request, MaybeTlsStream::Plain(tcp))
-            .await
-            .map_err(WsClientError::WebSocket)?;
+        let (ws, _response) =
+            client_async_with_config(request, MaybeTlsStream::Plain(tcp), Some(ws_config()))
+                .await
+                .map_err(WsClientError::WebSocket)?;
 
         debug!("connected to relay at {url} via {addr}");
 
@@ -121,10 +146,40 @@ impl NostrWsConnection {
         Self {
             ws,
             buffer: VecDeque::new(),
+            buffered_bytes: 0,
             last_read: Instant::now(),
             pending_challenge: None,
             relay_url: url.to_string(),
         }
+    }
+
+    fn push_buffered(&mut self, msg: RelayMessage, bytes: usize) -> Result<(), WsClientError> {
+        if self.buffer.len() >= MAX_BUFFERED_MESSAGES
+            || self.buffered_bytes.saturating_add(bytes) > MAX_BUFFERED_BYTES
+        {
+            return Err(WsClientError::UnexpectedMessage(format!(
+                "relay receive buffer exceeded limit ({} messages, {} bytes)",
+                self.buffer.len(),
+                self.buffered_bytes,
+            )));
+        }
+        self.buffered_bytes = self.buffered_bytes.saturating_add(bytes);
+        self.buffer.push_back((Instant::now(), msg, bytes));
+        Ok(())
+    }
+
+    fn pop_buffered(&mut self) -> Option<(Instant, RelayMessage)> {
+        self.buffer.pop_front().map(|(at, msg, bytes)| {
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(bytes);
+            (at, msg)
+        })
+    }
+
+    fn remove_buffered(&mut self, idx: usize) -> Option<(Instant, RelayMessage)> {
+        self.buffer.remove(idx).map(|(at, msg, bytes)| {
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(bytes);
+            (at, msg)
+        })
     }
 
     /// Performs NIP-42 authentication using `keys` against the connected relay.
@@ -142,7 +197,8 @@ impl NostrWsConnection {
         let auth_event = build_auth_event(&challenge, &self.relay_url, keys, auth_tag)?;
         let event_id = auth_event.id.to_hex();
 
-        self.send_raw(&json!(["AUTH", auth_event])).await?;
+        let frame = serde_json::to_string(&("AUTH", &auth_event))?;
+        self.send_text(frame).await?;
 
         let ok = self
             .wait_for_ok(&event_id, Duration::from_secs(AUTH_OK_TIMEOUT_SECS))
@@ -158,7 +214,8 @@ impl NostrWsConnection {
     /// Sends a signed event to the relay and waits for the OK response.
     pub async fn send_event(&mut self, event: Event) -> Result<OkResponse, WsClientError> {
         let event_id = event.id.to_hex();
-        self.send_raw(&json!(["EVENT", event])).await?;
+        let frame = serde_json::to_string(&("EVENT", &event))?;
+        self.send_text(frame).await?;
         self.wait_for_ok(&event_id, Duration::from_secs(PUBLISH_OK_TIMEOUT_SECS))
             .await
     }
@@ -180,7 +237,7 @@ impl NostrWsConnection {
         &mut self,
         timeout_dur: Duration,
     ) -> Result<(Instant, RelayMessage), WsClientError> {
-        if let Some(entry) = self.buffer.pop_front() {
+        if let Some(entry) = self.pop_buffered() {
             return Ok(entry);
         }
         let msg = self.recv_one(timeout_dur).await?;
@@ -199,13 +256,18 @@ impl NostrWsConnection {
         Ok(())
     }
 
-    /// Sends a raw JSON value as a WebSocket text frame.
-    pub async fn send_raw(&mut self, value: &Value) -> Result<(), WsClientError> {
-        let text = serde_json::to_string(value)?;
+    /// Sends a pre-serialized JSON string as a WebSocket text frame.
+    pub async fn send_text(&mut self, text: String) -> Result<(), WsClientError> {
         // Even encrypted events can carry signed grants and private routing tags.
         debug!(frame_bytes = text.len(), "sending frame to relay");
         self.ws.send(Message::Text(text.into())).await?;
         Ok(())
+    }
+
+    /// Sends a raw JSON value as a WebSocket text frame.
+    pub async fn send_raw(&mut self, value: &Value) -> Result<(), WsClientError> {
+        let text = serde_json::to_string(value)?;
+        self.send_text(text).await
     }
 
     async fn recv_one(&mut self, timeout_dur: Duration) -> Result<RelayMessage, WsClientError> {
@@ -245,9 +307,9 @@ impl NostrWsConnection {
         if let Some(idx) = self
             .buffer
             .iter()
-            .position(|(_, m)| matches!(m, RelayMessage::Auth { .. }))
+            .position(|(_, m, _)| matches!(m, RelayMessage::Auth { .. }))
         {
-            match self.buffer.remove(idx).unwrap().1 {
+            match self.remove_buffered(idx).unwrap().1 {
                 RelayMessage::Auth { challenge } => return Ok(challenge),
                 _ => unreachable!(),
             }
@@ -273,6 +335,7 @@ impl NostrWsConnection {
 
             match raw {
                 Message::Text(text) => {
+                    let frame_bytes = text.len();
                     let msg = parse_relay_message(&text)?;
                     match msg {
                         RelayMessage::Auth { challenge } => {
@@ -283,7 +346,7 @@ impl NostrWsConnection {
                             }
                             return Ok(challenge);
                         }
-                        other => self.buffer.push_back((Instant::now(), other)),
+                        other => self.push_buffered(other, frame_bytes)?,
                     }
                 }
                 Message::Ping(data) => {
@@ -305,9 +368,9 @@ impl NostrWsConnection {
         if let Some(idx) = self
             .buffer
             .iter()
-            .position(|(_, m)| matches!(m, RelayMessage::Ok(ok) if ok.event_id == event_id))
+            .position(|(_, m, _)| matches!(m, RelayMessage::Ok(ok) if ok.event_id == event_id))
         {
-            match self.buffer.remove(idx).unwrap().1 {
+            match self.remove_buffered(idx).unwrap().1 {
                 RelayMessage::Ok(ok) => return Ok(ok),
                 _ => unreachable!(),
             }
@@ -331,14 +394,15 @@ impl NostrWsConnection {
 
             match raw {
                 Message::Text(text) => {
+                    let frame_bytes = text.len();
                     let msg = parse_relay_message(&text)?;
                     match msg {
                         RelayMessage::Ok(ok) if ok.event_id == event_id => return Ok(ok),
                         RelayMessage::Auth { ref challenge } => {
                             self.pending_challenge = Some(challenge.clone());
-                            self.buffer.push_back((Instant::now(), msg));
+                            self.push_buffered(msg, frame_bytes)?;
                         }
-                        other => self.buffer.push_back((Instant::now(), other)),
+                        other => self.push_buffered(other, frame_bytes)?,
                     }
                 }
                 Message::Ping(data) => {
@@ -388,8 +452,8 @@ pub async fn publish_gateway_renewal(
 ) -> Result<OkResponse, WsClientError> {
     tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         let mut conn = NostrWsConnection::connect_authenticated(relay_url, owner, None).await?;
-        conn.send_raw(&json!(["GATEWAY_RENEW", expected, event]))
-            .await?;
+        let frame = serde_json::to_string(&("GATEWAY_RENEW", expected, event))?;
+        conn.send_text(frame).await?;
         let event_id = event.id.to_hex();
         loop {
             match conn.next_event(Duration::from_secs(timeout_secs)).await? {
@@ -461,5 +525,68 @@ mod tests {
             server.await.unwrap(),
             Some(HeaderValue::from_static("Bearer header.payload.signature"))
         );
+    }
+
+    #[tokio::test]
+    async fn wait_for_auth_challenge_rejects_buffer_entry_overflow() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for _ in 0..=MAX_BUFFERED_MESSAGES {
+                if ws
+                    .send(Message::Text(r#"["NOTICE","spam"]"#.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut conn = NostrWsConnection::connect(&url).await.unwrap();
+        let err = conn
+            .wait_for_auth_challenge(Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, WsClientError::UnexpectedMessage(ref m) if m.contains("buffer exceeded")),
+            "expected buffer overflow error, got: {err:?}"
+        );
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn wait_for_auth_challenge_rejects_buffer_byte_overflow() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        // Each NOTICE payload is ~1 MiB (well below MAX_WS_FRAME_BYTES), so 17
+        // frames exceed MAX_BUFFERED_BYTES (16 MiB) long before MAX_BUFFERED_MESSAGES.
+        let big_notice = format!(r#"["NOTICE","{}"]"#, "x".repeat(1024 * 1024));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for _ in 0..20 {
+                if ws
+                    .send(Message::Text(big_notice.clone().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut conn = NostrWsConnection::connect(&url).await.unwrap();
+        let err = conn
+            .wait_for_auth_challenge(Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, WsClientError::UnexpectedMessage(ref m) if m.contains("buffer exceeded")),
+            "expected byte buffer overflow error, got: {err:?}"
+        );
+        let _ = server.await;
     }
 }

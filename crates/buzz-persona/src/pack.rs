@@ -15,11 +15,12 @@
 /// ```
 use std::{
     collections::HashMap,
+    io::Read as _,
     path::{Component, Path, PathBuf},
 };
 
-use crate::manifest::{self, ManifestError};
-use crate::merge::{resolve_persona_config, HooksData, TriggersData};
+use crate::manifest::{self, BehavioralDefaults, ManifestError, PackManifest};
+use crate::merge::{resolve_persona_fields, HooksData, TriggersData};
 use crate::persona::{self, PersonaConfig};
 
 #[derive(Debug, thiserror::Error)]
@@ -133,8 +134,38 @@ pub fn load_pack(pack_dir: &Path) -> Result<LoadedPack, PackError> {
     if !manifest_path.exists() {
         return Err(PackError::ManifestNotFound(manifest_path));
     }
-    let manifest_raw = read_file(&manifest_path)?;
+    let manifest_raw = read_bounded_file(&manifest_path, manifest::MAX_MANIFEST_BYTES)?;
     let pm = manifest::parse_manifest(&manifest_raw)?;
+    load_pack_body(&pack_root, pm)
+}
+
+/// Load a pack while also returning the raw parsed `plugin.json` value so
+/// [`crate::validate::validate_pack`] reads `plugin.json` once and enforces
+/// the exact same strict manifest parsing semantics as [`load_pack`].
+pub(crate) fn load_pack_with_manifest_json(
+    pack_dir: &Path,
+) -> Result<(LoadedPack, serde_json::Value), PackError> {
+    let pack_root = pack_dir.canonicalize().map_err(|e| PackError::Io {
+        path: pack_dir.to_path_buf(),
+        source: e,
+    })?;
+
+    let manifest_path = pack_root.join(".plugin").join("plugin.json");
+    if !manifest_path.exists() {
+        return Err(PackError::ManifestNotFound(manifest_path));
+    }
+    let manifest_raw = read_bounded_file(&manifest_path, manifest::MAX_MANIFEST_BYTES)?;
+    // Parse strictly via `parse_manifest` first so duplicate known keys fail
+    // validation identically to `load_pack`.
+    let pm = manifest::parse_manifest(&manifest_raw)?;
+    let manifest_json: serde_json::Value = serde_json::from_str(&manifest_raw)
+        .map_err(|e| PackError::ManifestParse(ManifestError::Json(e).to_string()))?;
+    let loaded = load_pack_body(&pack_root, pm)?;
+    Ok((loaded, manifest_json))
+}
+
+fn load_pack_body(pack_root: &Path, pm: PackManifest) -> Result<LoadedPack, PackError> {
+    let pack_defaults = pm.defaults.clone();
     let manifest = PackManifestData {
         id: pm.id,
         name: pm.name,
@@ -150,14 +181,12 @@ pub fn load_pack(pack_dir: &Path) -> Result<LoadedPack, PackError> {
             .map_err(|e| PackError::ManifestParse(format!("failed to serialize defaults: {e}")))?,
     };
 
-    let pack_defaults = manifest.defaults.clone();
-
     // 2 & 3. Personas
     let persona_size_limit =
         (persona::MAX_FRONTMATTER_BYTES + persona::MAX_BODY_BYTES + 200) as u64;
     let mut personas = Vec::with_capacity(manifest.personas.len());
     for rel_path in &manifest.personas {
-        let abs_path = safe_resolve(&pack_root, rel_path)?;
+        let abs_path = safe_resolve(pack_root, rel_path)?;
         if !abs_path.exists() {
             return Err(PackError::PersonaNotFound(abs_path));
         }
@@ -172,7 +201,7 @@ pub fn load_pack(pack_dir: &Path) -> Result<LoadedPack, PackError> {
 
     let pack_instructions = match &manifest.pack_instructions {
         Some(rel) => {
-            let abs = safe_resolve(&pack_root, rel)?;
+            let abs = safe_resolve(pack_root, rel)?;
             if !abs.exists() {
                 return Err(PackError::FileParse {
                     path: abs,
@@ -200,7 +229,7 @@ pub fn load_pack(pack_dir: &Path) -> Result<LoadedPack, PackError> {
     };
     let shared_mcp_config = match &manifest.mcp_config {
         Some(rel) => {
-            let abs = safe_resolve(&pack_root, rel)?;
+            let abs = safe_resolve(pack_root, rel)?;
             if !abs.exists() {
                 return Err(PackError::FileParse {
                     path: abs,
@@ -363,51 +392,48 @@ fn safe_resolve(pack_root: &Path, relative: &str) -> Result<PathBuf, PackError> 
     Ok(canonical)
 }
 
-fn read_file(path: &Path) -> Result<String, PackError> {
-    std::fs::read_to_string(path).map_err(|e| PackError::Io {
+/// Read a file with a hard byte cap (`take(max_bytes + 1)`).
+/// Returns an error if the file exceeds `max_bytes`.
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<String, PackError> {
+    let file = std::fs::File::open(path).map_err(|e| PackError::Io {
         path: path.to_path_buf(),
         source: e,
-    })
-}
-
-/// Read a file with a size limit. Returns an error if the file exceeds `max_bytes`.
-fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<String, PackError> {
-    let meta = std::fs::metadata(path).map_err(|e| PackError::FileParse {
-        path: path.to_path_buf(),
-        reason: format!("cannot stat file: {e}"),
     })?;
-    if meta.len() > max_bytes {
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| PackError::Io {
+            path: path.to_path_buf(),
+            source: e,
+        })?;
+    if bytes.len() as u64 > max_bytes {
         return Err(PackError::FileParse {
             path: path.to_path_buf(),
-            reason: format!("file too large: {} bytes (max {max_bytes})", meta.len()),
+            reason: format!("file too large: exceeds {max_bytes} bytes"),
         });
     }
-    read_file(path)
+    String::from_utf8(bytes).map_err(|e| PackError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+    })
 }
 
 /// Parse a `.persona.md` file.
 ///
 /// Delegates identity and prompt parsing to [`persona::parse_persona_md`],
-/// then applies pack-level behavioral defaults via the merge layer.
+/// then applies pack-level behavioral defaults directly onto typed fields.
 fn parse_persona_file(
     path: &Path,
     content: &str,
-    pack_defaults: Option<&serde_json::Value>,
+    pack_defaults: Option<&BehavioralDefaults>,
 ) -> Result<LoadedPersona, PackError> {
-    let pc: PersonaConfig =
+    let mut pc: PersonaConfig =
         persona::parse_persona_md(content).map_err(|e| PackError::FileParse {
             path: path.to_path_buf(),
             reason: e.to_string(),
         })?;
 
-    // Serialize the behavioral fields of PersonaConfig to JSON so the
-    // existing merge logic can do precedence resolution unchanged.
-    let fm_json = serde_json::to_value(&pc).map_err(|e| PackError::FileParse {
-        path: path.to_path_buf(),
-        reason: e.to_string(),
-    })?;
-
-    let resolved = resolve_persona_config(&fm_json, pack_defaults);
+    let resolved = resolve_persona_fields(&mut pc, pack_defaults);
 
     // Convert typed MCP server configs back to raw JSON values.
     let mcp_servers: Vec<serde_json::Value> = pc
@@ -430,7 +456,7 @@ fn parse_persona_file(
         description: pc.description,
         avatar: pc.avatar,
         model: resolved.model,
-        runtime: pc.runtime.clone(),
+        runtime: pc.runtime,
         temperature: resolved.temperature,
         max_context_tokens: resolved.max_context_tokens,
         subscribe: resolved.subscribe.unwrap_or_default(),
@@ -730,5 +756,67 @@ You are Berry, a fast and direct worker.
         let p = &pack.personas[0];
         assert_eq!(p.model.as_deref(), Some("claude-3-sonnet"));
         assert!(!p.thread_replies);
+    }
+
+    #[test]
+    fn direct_defaults_merge_handles_precedence_and_shallow_triggers() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join(".plugin")).unwrap();
+        let manifest = serde_json::json!({
+            "id": "defaults-pack",
+            "name": "Defaults Pack",
+            "version": "0.1.0",
+            "personas": ["personas/inherit.persona.md", "personas/override.persona.md"],
+            "defaults": {
+                "model": "default:model",
+                "temperature": 0.4,
+                "max_context_tokens": 32000,
+                "subscribe": ["#general"],
+                "triggers": { "mentions": false, "keywords": ["alert"], "all_messages": true },
+                "thread_replies": false,
+                "broadcast_replies": true
+            }
+        });
+        fs::write(
+            root.join(".plugin/plugin.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("personas")).unwrap();
+        fs::write(
+            root.join("personas/inherit.persona.md"),
+            "---\nname: inherit\ndisplay_name: Inherit\ndescription: Inherits defaults\n---\nPrompt A.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("personas/override.persona.md"),
+            "---\nname: override\ndisplay_name: Override\ndescription: Overrides defaults\nmodel: custom:model\nsubscribe: []\ntriggers:\n  mentions: false\n---\nPrompt B.\n",
+        )
+        .unwrap();
+
+        let pack = load_pack(root).unwrap();
+        let inherited = &pack.personas[0];
+        assert_eq!(inherited.model.as_deref(), Some("default:model"));
+        assert_eq!(inherited.temperature, Some(0.4));
+        assert_eq!(inherited.max_context_tokens, Some(32000));
+        assert_eq!(inherited.subscribe, vec!["#general"]);
+        let t_in = inherited.triggers.as_ref().unwrap();
+        assert!(!t_in.mentions);
+        assert_eq!(t_in.keywords, vec!["alert"]);
+        assert!(t_in.all_messages);
+        assert!(!inherited.thread_replies);
+        assert!(inherited.broadcast_replies);
+
+        let overridden = &pack.personas[1];
+        assert_eq!(overridden.model.as_deref(), Some("custom:model"));
+        assert!(overridden.subscribe.is_empty());
+        // Shallow replacement: pack default keywords & all_messages are NOT merged in.
+        let t_ov = overridden.triggers.as_ref().unwrap();
+        assert!(!t_ov.mentions);
+        assert!(t_ov.keywords.is_empty());
+        assert!(!t_ov.all_messages);
     }
 }

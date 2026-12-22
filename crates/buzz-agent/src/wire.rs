@@ -102,25 +102,42 @@ pub struct SessionSetModelParams {
     pub model_id: String,
 }
 
-pub fn classify(msg: &Value) -> Inbound {
-    if !msg.is_object() || msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+pub fn classify(msg: Value) -> Inbound {
+    let mut obj = match msg {
+        Value::Object(map) => map,
+        _ => {
+            return Inbound::Invalid {
+                id: Value::Null,
+                code: INVALID_REQUEST,
+                message: "jsonrpc: missing or invalid version".into(),
+            };
+        }
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Inbound::Invalid {
-            id: msg.get("id").cloned().unwrap_or(Value::Null),
+            id: obj.remove("id").unwrap_or(Value::Null),
             code: INVALID_REQUEST,
             message: "jsonrpc: missing or invalid version".into(),
         };
     }
-    let id = msg.get("id").cloned();
-    let method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let id = obj.remove("id");
+    let method_val = obj.remove("method");
+    let has_any_method = method_val.is_some();
+    let method = match method_val {
+        Some(Value::String(s)) => Some(s),
+        _ => None,
+    };
 
     match (method, id) {
         (Some(m), Some(id)) => Inbound::Request {
             id,
             method: m,
-            params,
+            params: obj.remove("params").unwrap_or(Value::Null),
         },
-        (Some(m), None) => Inbound::Notification { method: m, params },
+        (Some(m), None) => Inbound::Notification {
+            method: m,
+            params: obj.remove("params").unwrap_or(Value::Null),
+        },
         // Bare responses (id present, no method) answer a request buzz-agent
         // issued — today only `session/request_permission`. Route to the
         // permission broker, which matches a live correlation id or ignores an
@@ -132,11 +149,10 @@ pub fn classify(msg: &Value) -> Inbound {
         // `Null` so the broker fails closed (deny) rather than laundering a
         // possibly-`selected` payload into an approval.
         (None, Some(id)) => {
-            let well_formed = msg.get("method").is_none()
-                && msg.get("result").is_some()
-                && msg.get("error").is_none();
+            let well_formed =
+                !has_any_method && obj.contains_key("result") && !obj.contains_key("error");
             let result = if well_formed {
-                msg.get("result").cloned().unwrap_or(Value::Null)
+                obj.remove("result").unwrap_or(Value::Null)
             } else {
                 Value::Null
             };
@@ -741,7 +757,7 @@ mod tests {
             "id": "perm-3",
             "result": { "outcome": { "outcome": "selected", "optionId": ALLOW_OPTION_ID } },
         });
-        match classify(&msg) {
+        match classify(msg) {
             Inbound::Response { id, result } => {
                 assert_eq!(id, json!("perm-3"));
                 assert_eq!(result["outcome"]["outcome"], "selected");
@@ -760,7 +776,7 @@ mod tests {
             "id": "perm-3",
             "error": { "code": -32601, "message": "method not found" },
         });
-        match classify(&msg) {
+        match classify(msg) {
             Inbound::Response { id, result } => {
                 assert_eq!(id, json!("perm-3"));
                 assert_eq!(result, Value::Null, "error/absent result → Null → deny");
@@ -782,7 +798,7 @@ mod tests {
             "result": { "outcome": { "outcome": "selected", "optionId": ALLOW_OPTION_ID } },
             "error": { "code": -32603, "message": "internal" },
         });
-        match classify(&msg) {
+        match classify(msg) {
             Inbound::Response { id, result } => {
                 assert_eq!(id, json!("perm-3"));
                 assert_eq!(
@@ -808,7 +824,7 @@ mod tests {
             "method": 7,
             "result": { "outcome": { "outcome": "selected", "optionId": ALLOW_OPTION_ID } },
         });
-        match classify(&msg) {
+        match classify(msg) {
             Inbound::Response { id, result } => {
                 assert_eq!(id, json!("perm-3"));
                 assert_eq!(
