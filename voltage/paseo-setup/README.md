@@ -108,6 +108,17 @@ For publication, supply the official helper archive so verification can compare 
 From a checkout, `bash voltage/paseo-setup/install.sh` with no flags finds and downloads the newest published buzz-cli Setup bundle for this platform from `voltagecloud/ghost-kitchen-releases`. Set `BUZZ_SETUP_REPO=<mirror>` to use another repository. To pin a release, run
 `BUZZ_SETUP_REPO=<repo> install.sh --tag buzz-cli-<first-12-hex> --revision <full-sha>`.
 
+## Permissions journey
+
+A returning user opens **Channels and agents → Review permissions**, which
+opens the same guarded form as **Credentials & API keys → Edit enrollment and
+credentials → Hosted channel permissions**. The save button reads **Save
+permissions**, **Save credentials and permissions** or **Save credential
+changes** to match the draft, and **Run setup** only for first enrollment or
+renewal. `test-credential-form.mjs` covers each label, untouched-grant
+preservation and unknown versus none; `test-channel-members.mjs` covers the
+hosted recovery text. See [developer onboarding](../onboarding.md#review-and-save-hosted-permissions).
+
 ## Phone-viewport check
 
 `test-channel-members-phone.mjs` mounts the real Accounts, Routing & personas and

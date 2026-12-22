@@ -1,5 +1,17 @@
 # Developer onboarding
 
+Ghost Kitchen has two places you work in. Keep them apart:
+
+- **Personal host** is your own computer running Paseo with **Ghost Kitchen
+  Setup**. It holds your owner key and decides what is delegated.
+- **Hosted Paseo** is the daemon that runs your agents, on phone or desktop.
+  It acts only within what you allow from the personal host.
+
+New here? Do the [personal host setup](#personal-host-setup-and-recovery)
+first, then follow the hosted path below. Every button name in this guide is
+the label on screen. Screenshots are not included yet; the screens named here
+are the ones the plugin tests exercise.
+
 ## Hosted Paseo
 
 Sign in with the identity that received the invitation. Confirm the host
@@ -19,6 +31,61 @@ In the workspace, start a new conversation and choose your agent in the
 agent picker. Send “What can you help me with here?” Reopen the conversation
 and check for the reply. Choosing the threads provider alone starts a
 channel thread without addressing an agent.
+
+### Channels, sharing and permissions
+
+Four things are separate. Check the right one before changing anything:
+
+| Question | Where it is decided |
+| --- | --- |
+| Who is in a channel? | **People in channels**. Membership puts someone in the channel; what they can read depends on the channel. |
+| Who can change members and settings? | Admin rights, set in **People in channels** within your role. |
+| Who can invoke an agent? | Sharing, set on your personal host under **Manage channels and agents → Agents in channels**. Adding someone to a channel does not share an agent. |
+| What can the hosted daemon do for you? | The hosted channel permissions grant, set on your personal host. |
+
+To add one agent to just one channel, use **Manage channels and agents →
+Agents in channels** on the personal host. Choose the channel, change only
+that agent, then check the pending changes and choose **Apply changes**. Membership
+lets an agent participate; sharing controls who can invoke it. Other channels
+are unchanged.
+
+**Model defaults and one agent’s level.** Account and routing defaults under
+**Routing & personas** apply to your agents by default. One agent’s own level
+under **Remote agent settings** (**Save settings**) applies to that agent only.
+Check **Ready for workers** on the account before relying on either.
+
+### Review and save hosted permissions
+
+On your personal host, open **Ghost Kitchen Setup**. Under **Channels and
+agents**, choose **Review permissions**. (It is the same form as **Credentials
+& API keys → Edit enrollment and credentials → Hosted channel permissions**.)
+The form shows:
+
+- The **current grant**. “none” means a grant with no permissions; “unknown”
+  means it could not be read. Unknown is never treated as none.
+- Three switches: create private channels, manage channel members, and manage
+  admins. **What your hosted assistant can do** summarizes the switches you
+  have now. Ownership, agent sharing and gateways are never delegated.
+- **What changes on save**, and **Also saving** if you have pending credential
+  edits.
+
+Switches you do not touch keep the current grant. The save button says what it
+will save: **Save permissions** for a permission-only edit, **Save credentials
+and permissions** for both, **Save credential changes** when permissions are
+unchanged, and **Run setup** only for first enrollment or renewal. If the
+grant could not be read, changing a switch warns that saving replaces it with
+exactly the switches shown.
+
+Then return to hosted **People in channels** and choose **Refresh**.
+
+- **Missing permission** — the grant lacks **Manage channel members**. Open
+  Ghost Kitchen Setup → Channels and agents → Review permissions, turn it on,
+  save, then **Refresh**.
+- **Inactive delegation** — the grant is not active; this is not a missing
+  permission. Open Ghost Kitchen Setup → Hosted daemon → Edit enrollment and
+  credentials → **Run setup**, then **Refresh**.
+- **The last read failed** — nobody is shown as in or out of any channel. Choose
+  **Refresh** to retry.
 
 ### Another account
 
@@ -44,6 +111,9 @@ sign-in link, or token in chat.
 Once your hosted daemon is enrolled, open **Ghost Kitchen Setup → Credentials &
 API keys** on your personal host and choose **Edit enrollment and credentials**.
 Leave fields blank to keep their stored values.
+Pending credential changes are listed under **Credential change preview**. The
+save button reads **Save credential changes**, or **Save credentials and
+permissions** if you also changed hosted permissions.
 
 - **Agent GitHub, Git identity, and 1Password tokens** take effect in new
   Sandbox sessions.

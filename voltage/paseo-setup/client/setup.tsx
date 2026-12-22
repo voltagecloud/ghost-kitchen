@@ -442,6 +442,13 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
     removeModels, removeDaemonVia, removeDaemonGithub, disconnectChatgpt, useChatgptLogin, replaceSigningKey,
   }) : [];
   const changedCredentials = preview.filter(([, change]) => change !== "keep");
+  const grantNow = gateway?.permissions ?? null;
+  const permissionsChanged = hostedPermissions !== null && (grantNow === null ||
+    hostedPermissions.length !== grantNow.length || !hostedPermissions.every(permission => grantNow.includes(permission)));
+  // One draft, one save path: the label says what this press will really save.
+  const saveLabel = !day2Ready ? "Run setup"
+    : permissionsChanged ? (changedCredentials.length > 0 ? "Save credentials and permissions" : "Save permissions")
+    : "Save credential changes";
   const daemonRestartNeeded = preview.some(([label, change]) =>
     change !== "keep" && ["Paseo GitHub read token", "Claude subscription token", "Codex workspace access token"].includes(label)
   );
@@ -645,12 +652,17 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
                   ? `Current grant: ${gateway?.permissions ? (gateway.permissions.map(gatewayPermissionLabel).join(", ") || "none") : "unknown"}. Optional: change what your hosted daemon can do while you’re offline.`
                   : "Optional. Keep the current grant or choose what your hosted daemon can do while you’re offline."}
                 actionLabel="Review permissions" disabled={disabled} onPress={() => setPermissionOptions(true)} /> :
-              <HostedPermissions current={gateway?.permissions ?? null} chosen={hostedPermissions} onChange={setHostedPermissions} disabled={!!disabled} textStyle={textStyle} />}
+              <HostedPermissions current={gateway?.permissions ?? null} chosen={hostedPermissions} onChange={setHostedPermissions} disabled={!!disabled} textStyle={textStyle}
+                saveLabel={saveLabel} changed={permissionsChanged} pending={changedCredentials.map(([label, change]) => `${label} · ${change}`)} />}
             {!pairError && missing.length > 0 && <SettingsRow label="Still needed" hint={missing.join(", ")} />}
             {pairError && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={textStyle}>{pairError}</Text>}
             <SettingsAction
-              label={day2Ready ? "Save credential changes to your stored profile" : "Enroll the daemon or renew its Ghost Kitchen access"}
-              actionLabel={day2Ready ? "Save credential changes" : "Run setup"}
+              label={!day2Ready ? "Enroll the daemon or renew its Ghost Kitchen access"
+                : permissionsChanged ? (changedCredentials.length > 0
+                  ? "Save the credential changes listed above and the hosted channel permissions you chose"
+                  : "Save the hosted channel permissions you chose. Stored credentials stay as they are.")
+                : "Save credential changes to your stored profile"}
+              actionLabel={saveLabel}
               disabled={disabled || !!pairError || missing.length > 0}
               onPress={() => {
                 if (disabled || pairError || missing.length > 0) return;
@@ -949,6 +961,10 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
           <SettingsAction label="Add one agent, manage channel access, or deploy or import a team"
             actionLabel={peopleTools ? "Hide channel and agent tools" : "Manage channels and agents"}
             onPress={() => setPeopleTools(value => !value)} />
+          {day2Ready && <SettingsAction label="Review what your hosted daemon can do for you while you’re offline"
+            hint={`Current grant: ${grantNow ? (grantNow.map(gatewayPermissionLabel).join(", ") || "none") : "unknown"}. Opens the same form under Credentials & API keys. Nothing changes until you save.`}
+            actionLabel="Review permissions" disabled={disabled}
+            onPress={() => { setCredentialsOpen(true); setPermissionOptions(true); }} />}
         </SettingsCard>
       </SettingsSection>}
       {peopleTools && <>
@@ -1097,25 +1113,36 @@ const permissionHints: Record<GatewayPermission, string> = {
   "channel-admins": "Optional. Promote members to admin and demote admins, within your role in each channel.",
 };
 
+const permissionCan: Record<GatewayPermission, string> = {
+  "channel-create": "create private channels you own",
+  "channel-members": "see and change who is in your channels, within your role",
+  "channel-admins": "promote and demote admins, within your role",
+};
+
 /**
  * What the next grant delegates to the hosted daemon. The switches start
  * from the current grant; leaving them untouched keeps it on renewal.
  */
-function HostedPermissions({ current, chosen, onChange, disabled, textStyle }: {
+function HostedPermissions({ current, chosen, onChange, disabled, textStyle, saveLabel, changed, pending }: {
   current: GatewayPermission[] | null;
   chosen: GatewayPermission[] | null;
   onChange: (next: GatewayPermission[]) => void;
   disabled: boolean;
   textStyle: object;
+  saveLabel: string;
+  changed: boolean;
+  pending: string[];
 }) {
   const shown = chosen ?? current ?? [];
-  const now = current === null ? "unknown" : current.map(gatewayPermissionLabel).join(", ") || "none";
+  const names = (list: GatewayPermission[]) => list.map(gatewayPermissionLabel).join(", ") || "none";
+  const now = current === null ? "unknown" : names(current);
+  const can = shown.length ? shown.map(value => permissionCan[value]).join("; ") : "nothing while this host is offline";
   return (
     <>
       <Text accessibilityRole="header" style={textStyle}>Hosted channel permissions</Text>
       <SettingsRow
-        label="Let your hosted Paseo daemon act for you while this host is offline. Your owner key stays here; the relay checks each request against this grant. Ownership, agent sharing and gateways are never delegated."
-        hint={`Current grant: ${now}. ${chosen === null ? "Run setup keeps it unless you change a switch." : "Run setup replaces it with the switches below."}`}
+        label="Let your hosted Paseo daemon act for you while this host is offline. The relay checks each request against this grant."
+        hint={`Current grant: ${now}. ${chosen === null ? `${saveLabel} keeps it unless you change a switch.` : `${saveLabel} replaces it with the switches below.`}`}
       />
       {gatewayPermissions.map(([value, label]) => (
         <SettingsSwitch
@@ -1127,6 +1154,16 @@ function HostedPermissions({ current, chosen, onChange, disabled, textStyle }: {
           disabled={disabled}
         />
       ))}
+      <SettingsRow label="What your hosted assistant can do" hint={`${can}. Ownership, agent sharing and gateways are never delegated.`} />
+      <SettingsRow label="What changes on save"
+        hint={chosen === null || !changed
+          ? `Nothing about channel permissions. The current grant (${now}) stays as it is.`
+          : `The grant changes from ${now} to ${names(chosen)}.`} />
+      {chosen !== null && current === null && <SettingsRow label="Your current grant could not be read."
+        error="Saving replaces it with exactly the switches above. Refresh Ghost Kitchen access first if you want to keep what it had." />}
+      {pending.length > 0 && <SettingsRow label="Also saving" hint={pending.join("; ")} />}
+      <SettingsRow label="Where to change access later"
+        hint="Ghost Kitchen Setup → Channels and agents → Review permissions. Who is in a channel, who is an admin and who can invoke an agent are set under People in channels and Agents in channels." />
     </>
   );
 }

@@ -893,3 +893,22 @@ test("personal host: the roster view is unchanged and points to Agents in channe
   assert.match(hostedText, SHARING);
   assert.doesNotMatch(hostedText, /Your own agents are managed in Agents in channels/);
 });
+
+test("hosted: unavailable states are short, name the exact personal-host path, and separate the four access ideas", async () => {
+  const h = harness();
+  await h.answer("read", { unavailable: "permission_missing" });
+  let shown = render(h, { hosted: true });
+  assert.match(shown.text, /Missing permission/);
+  assert.match(shown.text, /on your personal host open Ghost Kitchen Setup → Channels and agents → Review permissions/);
+  assert.match(shown.text, /Advanced: the same form is under Credentials & API keys/);
+  assert.match(shown.text, /Channel membership puts someone in a channel.*Admin rights.*Who may invoke an agent/s);
+  assert.ok(shown.action("Refresh"), "a refresh action is on screen");
+  assert.match(shown.nodes.find(({ props }) => props.actionLabel === "Refresh").props.label, /After fixing this on your personal host/);
+  h.controller.refresh();
+  await h.answer("read", { unavailable: "delegation_inactive" });
+  shown = render(h, { hosted: true });
+  assert.match(shown.text, /Inactive delegation/);
+  assert.match(shown.text, /Hosted daemon → Edit enrollment and credentials → Run setup\. Then come back here and press Refresh/);
+  assert.doesNotMatch(shown.text, /Channels and agents → Review permissions/);
+  assert.ok(shown.text.length < 1400, "no wall of text");
+});

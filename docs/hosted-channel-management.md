@@ -38,10 +38,13 @@ buzz paseo setup ... --gateway-permission channel-members
 ### Upgrade an existing installation
 
 Existing grants carry no permissions. To authorize once, open **Ghost Kitchen Setup**
-on your personal host and choose **Edit enrollment and credentials**. Under
-**Hosted channel permissions**, turn on the permissions you want, then choose
-**Run setup**. Setup signs a new grant through the renewal journal. Later
-renewals keep your choice.
+on your personal host. Under **Channels and agents**, choose **Review
+permissions** (the same form is under **Credentials & API keys → Edit enrollment
+and credentials → Hosted channel permissions**). Turn on the permissions you
+want, then choose **Save permissions**. With pending credential edits the
+button reads **Save credentials and permissions**. Before enrollment completes
+it reads **Run setup**. Setup signs a new grant through the renewal journal.
+Later renewals keep your choice.
 
 ## Requests
 
@@ -177,7 +180,8 @@ reports each workspace's `signer`.
   only the transitions above. Channel settings stay on the personal host.
 - **Personal-host Ghost Kitchen Setup.** It shows the current grant's permissions
   (`buzz paseo onboarding --gateway` reports `gateway_permissions`). It also
-  offers one switch for each permission next to **Run setup**.
+  offers one switch for each permission, a summary of what the daemon can do
+  and what changes on save, and the save button described above.
 
 ## Approval requests
 

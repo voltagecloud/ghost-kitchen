@@ -441,3 +441,70 @@ test("Day-2 ready daemon uses Save credential changes and flags daemon-restart e
   await form.press("Save credential changes");
   assert.deepEqual(form.requests[0].credentials, { paseo_github_read_token: "github_pat_daemon_fixture" });
 });
+
+const readyDaemon = async (t, permissions = ["channel-create"]) => {
+  const form = await setupFixture(t);
+  form.current.gatewayState = "ready";
+  form.current.gateway = { pubkey: "d".repeat(64), admitted: true, permissions };
+  await form.refresh();
+  return form;
+};
+const reviewFromChannels = form => form.press("Review permissions", "hosted daemon can do for you");
+
+test("returning user reaches Review permissions from channel management and saves a permission-only edit", async t => {
+  const form = await readyDaemon(t);
+  assert.match(form.action("Review permissions", "hosted daemon can do").props.hint, /Current grant: Create channels/i);
+  await reviewFromChannels(form);
+  assert.match(form.text(), /Hosted channel permissions/);
+  assert.ok(form.action("Save credential changes"), "nothing changed yet");
+  await form.toggle("Manage channel members", true);
+  assert.equal(form.action("Save credential changes"), undefined);
+  assert.equal(form.action("Run setup"), undefined);
+  assert.match(form.action("Save permissions").props.label, /Stored credentials stay as they are/);
+  assert.match(form.row("What changes on save").props.hint, /The grant changes from Create channels and workspaces to Create channels and workspaces, Manage channel members/);
+  await form.press("Save permissions");
+  assert.deepEqual(form.requests[0].gatewayPermissions, ["channel-create", "channel-members"]);
+  assert.deepEqual(form.requests[0].credentials, {});
+  assert.equal(form.requests[0].update, false);
+});
+
+test("a mixed draft is labeled as both and lists pending credential changes before save", async t => {
+  const form = await readyDaemon(t);
+  await reviewFromChannels(form);
+  await form.press("Show read-only credentials");
+  await form.type("Paseo GitHub read token", "github_pat_daemon_fixture");
+  assert.ok(form.action("Save credential changes"), "credentials only keeps its label");
+  await form.toggle("Manage channel members", true);
+  assert.equal(form.action("Save permissions"), undefined);
+  assert.match(form.row("Also saving").props.hint, /Paseo GitHub read token · set/);
+  await form.press("Save credentials and permissions");
+  assert.deepEqual(form.requests[0].credentials, { paseo_github_read_token: "github_pat_daemon_fixture" });
+  assert.deepEqual(form.requests[0].gatewayPermissions, ["channel-create", "channel-members"]);
+});
+
+test("reviewing without changing, and undoing a change, keep the grant and the credential label", async t => {
+  const form = await readyDaemon(t, ["channel-create", "channel-members"]);
+  await reviewFromChannels(form);
+  assert.match(form.row("What changes on save").props.hint, /Nothing about channel permissions/);
+  await form.toggle("Manage channel members", false);
+  assert.ok(form.action("Save permissions"));
+  await form.toggle("Manage channel members", true);
+  assert.ok(form.action("Save credential changes"), "same set again is no permission change");
+  await form.press("Save credential changes");
+  assert.deepEqual(form.requests[0].credentials, {});
+  assert.deepEqual(form.requests[0].gatewayPermissions, ["channel-create", "channel-members"], "untouched grants survive");
+});
+
+test("an unreadable grant is shown as unknown, not none, and replacing it is called out", async t => {
+  const none = await readyDaemon(t, []);
+  assert.match(none.action("Review permissions", "hosted daemon can do").props.hint, /Current grant: none/);
+  const form = none;
+  form.current.gateway = { pubkey: "d".repeat(64), admitted: true };
+  await form.refresh();
+  assert.match(form.action("Review permissions", "hosted daemon can do").props.hint, /Current grant: unknown/);
+  await reviewFromChannels(form);
+  assert.equal(form.row("Your current grant could not be read."), undefined, "no warning while untouched");
+  await form.toggle("Manage channel members", true);
+  assert.ok(form.row("Your current grant could not be read."));
+  assert.ok(form.action("Save permissions"));
+});
