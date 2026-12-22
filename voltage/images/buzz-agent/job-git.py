@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import resource
+import select
+import shutil
 import socket
 import stat
 import struct
@@ -30,6 +32,9 @@ SOURCE_ID = r'[a-z0-9][a-z0-9-]{0,62}'
 BASE_REF = r'[A-Za-z0-9][A-Za-z0-9._/-]{0,99}'
 MAX_SOURCES = 32
 MAX_SOURCE_PACK = 256 * 1024 * 1024
+MAX_CHECKOUT_BYTES = 512 * 1024 * 1024
+MAX_CHECKOUT_ENTRIES = 100000
+MAX_TREE_LISTING = 32 * 1024 * 1024
 MAX_SOURCE_DIFF = 256 * 1024 * 1024
 MAX_SOURCE_COMMITS = 1000
 SOURCE_DEPTHS = (64, 512, 4096)
@@ -322,6 +327,7 @@ class Forge:
             if 'pull' in entry:
                 # The pack is released only if the PR is still the approved, open snapshot.
                 pull_current()
+            self.live()
             return dict(info, size=pack.tell())
 
     def dispatch(self, req, patch, pack):
@@ -464,6 +470,32 @@ def transfer(src, dest, size, limit=MAX_PACK):
         size -= len(block)
 
 
+def send_source(conn, forge, info, pack):
+    # Never buffer private bytes for a later flush on close. Recheck after
+    # every wait and partial write, even when the reader keeps making progress.
+    deadline = time.monotonic() + (forge.expires - time.time())
+    conn.setblocking(False)
+
+    def write(data):
+        pending = memoryview(data)
+        while pending:
+            remaining = min(deadline - time.monotonic(), forge.expires - time.time())
+            check(remaining > 0, 'job grant expired')
+            forge.live()
+            try:
+                sent = conn.send(pending)
+            except BlockingIOError:
+                check(select.select([], [conn], [], min(30, remaining))[1], 'source send timed out')
+                continue
+            check(sent > 0, 'incomplete checkout')
+            pending = pending[sent:]
+
+    pack.seek(0)
+    write(json.dumps(info).encode() + b'\n')
+    for block in iter(lambda: pack.read(262144), b''):
+        write(block)
+
+
 def handle(conn, forge):
     peer(conn, 10002)
     conn.settimeout(30)
@@ -481,6 +513,8 @@ def handle(conn, forge):
         except Exception:
             send(stream, {'error': 'invalid job request or unavailable forge'})
             return
+        if req['action'] == 'source':
+            return send_source(conn, forge, info, pack)
         send(stream, info)
         if 'size' in info:
             pack.seek(0)
@@ -526,6 +560,25 @@ def install(path, info, stream):
     git('checkout', '--quiet', '-b', info['branch'], info['head'])
 
 
+def check_tree(listing):
+    check(len(listing) <= MAX_TREE_LISTING and (not listing or listing.endswith(b'\0')),
+          'invalid source listing')
+    check(listing.count(b'\0') <= MAX_CHECKOUT_ENTRIES, 'too many source entries')
+    total = 0
+    for record in listing.split(b'\0')[:-1]:
+        header, _, name = record.partition(b'\t')
+        match = re.fullmatch(rb'(100644 blob|100755 blob|120000 blob|040000 tree|160000 commit) '
+                             rb'[0-9a-f]{40} +(-|[0-9]{1,20})', header)
+        check(match and name and len(name) < 4096, 'invalid source listing')
+        size = match[2]
+        if match[1].endswith(b'blob'):
+            check(size != b'-', 'invalid source size')
+            total += int(size)
+            check(total <= MAX_CHECKOUT_BYTES, 'expanded source too large')
+        else:
+            check(size == b'-', 'invalid source size')
+
+
 def install_source(path, info, stream):
     """Materialize a verified read-only snapshot. Nothing here can publish."""
     check(re.fullmatch(OID, info.get('tree', '')) and info.get('kind') in ('commit', 'pull')
@@ -536,6 +589,14 @@ def install_source(path, info, stream):
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=os.environ)
     check(inside.returncode != 0, 'do not place a source checkout inside a Git work tree')
     path.mkdir()
+    try:
+        materialize_source(path, info, stream)
+    except BaseException:
+        shutil.rmtree(path)
+        raise
+
+
+def materialize_source(path, info, stream):
     env = dict(PATH=os.environ.get('PATH', '/usr/bin:/bin'), LANG='C.UTF-8', HOME=str(path),
                GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_TERMINAL_PROMPT='0')
 
@@ -554,6 +615,13 @@ def install_source(path, info, stream):
     head = info['commit'] if info['kind'] == 'commit' else info['head']
     check(re.fullmatch(OID, head) and git('cat-file', '-t', head).strip() == b'commit'
           and git('rev-parse', head + '^{tree}').decode().strip() == info['tree'], 'source verification failed')
+    # Count paths, including directories and repeated object IDs. Bound
+    # Git's output file as well as the parser's input.
+    with tempfile.TemporaryFile() as listing:
+        execute(['git', 'ls-tree', '-rtlz', '--full-tree', head], env, path,
+                output=listing, limit=MAX_TREE_LISTING + 1)
+        listing.seek(0)
+        check_tree(listing.read(MAX_TREE_LISTING + 1))
     if info['kind'] == 'pull':
         base = info['merge_base']
         check(re.fullmatch(OID, base) and git('rev-parse', base + '^{tree}').decode().strip() == info['merge_base_tree']
@@ -571,6 +639,10 @@ def install_source(path, info, stream):
                 size += len(block)
         check(digest.hexdigest() == info['diff_sha256'] and size == info['diff_bytes'], 'source verification failed')
     git('update-ref', 'refs/source/head', head)
+    # Keep checkout bytes equal to blob bytes even with repository attributes.
+    attributes = path / '.git/info/attributes'
+    attributes.parent.mkdir(exist_ok=True)
+    attributes.write_text('* -text -ident -filter !working-tree-encoding !eol\n')
     git('checkout', '--quiet', '--detach', head)
 
 

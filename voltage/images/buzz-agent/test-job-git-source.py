@@ -451,6 +451,88 @@ with tempfile.TemporaryDirectory() as tmp:
         pack.seek(0)
         return info, pack
 
+    # Expire during the last operation, after its own entry-time grant check.
+    for sid in ('tf-head', 'tf-pr'):
+        late = make('late-' + sid, sources=sources)
+        original_git, original_api = late.git, late.api
+        packed = False
+
+        def finish_git(*args, **kwargs):
+            global packed
+            result = original_git(*args, **kwargs)
+            if args[0] == 'pack-objects':
+                packed = True
+                if sid == 'tf-head':
+                    late.expires = 0
+            return result
+
+        def finish_api(*args, **kwargs):
+            result = original_api(*args, **kwargs)
+            if packed:
+                late.expires = 0
+            return result
+
+        late.git, late.api = finish_git, finish_api
+        with tempfile.TemporaryFile() as pack:
+            refused(late.dispatch, dict(action='source', id=sid), b'', pack)
+            assert packed and late.expires == 0 and pack.tell() > 0
+
+    # Simulate a slow reader and a reader that stops entirely. A short pack
+    # must never leave even a .git directory on the client.
+    for blocked in (False, True):
+        slow = make('slow-' + str(blocked), sources=sources)
+        info, pack = fresh('tf-head', 'slow')
+        wire = io.BytesIO()
+
+        class Reader:
+            def setblocking(self, enabled):
+                assert not enabled
+
+            def send(self, data):
+                if wire.tell() == 0:
+                    return wire.write(data)
+                if blocked:
+                    raise BlockingIOError
+                slow.expires = 0
+                return wire.write(data[:8])
+
+        def wait(read, write, errors, timeout):
+            assert 0 < timeout <= 2
+            slow.expires = 0
+            return [], write, []
+
+        slow.expires = time.time() + 2
+        with patch('select.select', side_effect=wait) as poll:
+            refused(lib['send_source'], Reader(), slow, info, pack)
+            assert poll.call_count == int(blocked)
+        wire.seek(0)
+        assert lib['receive'](wire) == info
+        assert len(wire.getbuffer()) - wire.tell() == (0 if blocked else 8)
+        refused(install_source, root / 'partial', info, wire)
+        assert not (root / 'partial').exists()
+
+    shared = root / 'shared'
+    shared.mkdir()
+    git(shared, 'init', '-q')
+    (shared / 'dir').mkdir()
+    for i in range(32):
+        (shared / 'dir' / str(i)).write_bytes(b'abc')
+    shared_head = commit(shared, 'shared blob')
+    data = git(shared, 'pack-objects', '--stdout', '--revs', data=(shared_head + '\n').encode())
+    snapshot = dict(kind='commit', commit=shared_head, shallow=[shared_head], size=len(data),
+                    tree=sha(shared, 'rev-parse', 'HEAD^{tree}'))
+    target = root / 'bounded'
+    for limits in (dict(MAX_CHECKOUT_BYTES=95), dict(MAX_CHECKOUT_ENTRIES=32), dict(MAX_TREE_LISTING=128)):
+        with patch.dict(install_source.__globals__, limits):
+            refused(install_source, target, snapshot, io.BytesIO(data))
+            assert not target.exists()
+    with patch.dict(install_source.__globals__, MAX_CHECKOUT_BYTES=96, MAX_CHECKOUT_ENTRIES=33):
+        install_source(target, snapshot, io.BytesIO(data))
+        assert sum(p.stat().st_size for p in (target / 'dir').iterdir()) == 96
+    for invalid in (b'broken', b'bad\0', b'100644 blob ' + b'a' * 40 + b' -\tx\0',
+                    b'100644 blob ' + b'a' * 40 + b' 1\t\0'):
+        refused(lib['check_tree'], invalid)
+
     for field, value in (('tree', '4' * 40), ('diff_sha256', '5' * 64), ('commits', 9), ('merge_base_tree', '6' * 40)):
         info2, pack2 = fresh('tf-pr', field)
         refused(install_source, root / ('tamper-' + field), dict(info2, **{field: value}), pack2)

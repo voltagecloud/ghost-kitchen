@@ -492,7 +492,10 @@ on any difference. To verify the base independently, compare with GitHub:
 
 Bounds: a pack is at most 256 MiB, a PR diff at most 256 MiB, a PR range at
 most 1000 commits, and each Git process has a 240-second limit and a file-size
-limit. Redirects, hooks, submodule fetching and non-HTTPS protocols are off.
+limit. The client rejects tree listings over 32 MiB, more than 100,000 entries
+(including directories), or more than 512 MiB of blob content counted per path.
+It disables checkout conversions so the files match the approved blob bytes.
+Redirects, hooks, submodule fetching and non-HTTPS protocols are off.
 The checkout has no remote, `core.hooksPath=/dev/null`, and the tools shell
 never sees the token or a provider path. Errors are fixed strings.
 
@@ -564,7 +567,9 @@ sh terraform-helm.sh /path/to/helm-v3.17.3-linux-arm64.tar.gz "$HOME/.local/helm
 The script copies the input, checks the pinned checksum on the copy, and only then
 extracts the single `helm` member and runs it. A missing, symlinked, corrupt or
 wrong-architecture input exits non-zero before anything is extracted or run. The
-destination must be under `$HOME`; nothing is placed on the image `PATH`.
+destination must be under `$HOME` with no symlink components. The installer
+requires Python 3 and refuses directory, symlink and hard-linked binary targets.
+Nothing is placed on the image `PATH`.
 `test-terraform-helm.py` covers these cases offline. The script is not copied
 into the image by this change.
 

@@ -56,6 +56,38 @@ with tempfile.TemporaryDirectory() as tmp:
     assert run(patched, str(tarball), home=home).returncode != 0
     assert not marker.exists() and not dest.exists()
 
+    outside = Path(tmp) / 'outside'
+    outside.mkdir()
+    sentinel = outside / 'original'
+    sentinel.write_text('unchanged')
+
+    def unsafe(directory):
+        assert run(patched, str(tarball), str(directory), home=home).returncode != 0
+        assert not marker.exists() and list(outside.iterdir()) == [sentinel]
+        assert sentinel.read_text() == 'unchanged' and not os.access(sentinel, os.X_OK)
+
+    dest.parent.symlink_to(outside)
+    unsafe(dest)
+    dest.parent.unlink()
+    dest.parent.mkdir()
+    dest.symlink_to(outside)
+    unsafe(dest / 'nested')
+    dest.unlink()
+    dest.mkdir()
+    target = dest / 'helm'
+    target.mkdir()
+    unsafe(dest)
+    assert not list(target.iterdir())
+    target.rmdir()
+    for link in (sentinel, outside, outside / 'missing'):
+        target.symlink_to(link)
+        unsafe(dest)
+        assert target.is_symlink()
+        target.unlink()
+    os.link(sentinel, target)
+    unsafe(dest)
+    target.unlink()
+
     # A matching artifact extracts only the helm binary under the destination and runs it.
     ok = run(patched, str(tarball), str(dest), home=home)
     assert ok.returncode == 0 and ok.stdout.strip() == 'v3.17.3+gfixture', ok.stderr

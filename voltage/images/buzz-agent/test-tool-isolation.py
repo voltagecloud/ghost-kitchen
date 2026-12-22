@@ -474,6 +474,8 @@ class ProjectedProfileFile(unittest.TestCase):
                 self.profile.verified_profile()
 
             # Untrusted UID refused; UID 0 accepted.
+            # The offline runner can itself be the tools user.
+            untrusted = 10002 if os.getuid() != 10002 else 10003
             real_fstat = os.fstat
 
             def fake_fstat(uid):
@@ -484,7 +486,7 @@ class ProjectedProfileFile(unittest.TestCase):
                 return _inner
 
             with patch.dict(os.environ, {**self.base_env, 'BUZZ_DEVELOPER_PROFILE_FILE': str(valid)}, clear=True), \
-                    patch.object(self.profile.os, 'fstat', side_effect=fake_fstat(10002)), \
+                    patch.object(self.profile.os, 'fstat', side_effect=fake_fstat(untrusted)), \
                     self.assertRaises(self.profile.Refused):
                 self.profile.verified_profile()
             with patch.dict(os.environ, {**self.base_env, 'BUZZ_DEVELOPER_PROFILE_FILE': str(valid)}, clear=True), \
