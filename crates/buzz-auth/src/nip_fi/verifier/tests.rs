@@ -2156,3 +2156,31 @@ fn public_profile_is_output_only_and_malformed_claims_do_not_deny() {
     assert!(verified.capabilities().is_empty());
     assert!(!format!("{verified:?}").contains("Alice"));
 }
+
+#[test]
+fn malformed_typed_jose_header_cty_is_rejected() {
+    let verifier = verifier_with(dedicated_policy(ISSUER));
+    let header_seg = b64_segment(&format!(
+        r#"{{"alg":"ES256","kid":"{TEST_KID}","typ":"nip-fi+jwt","cty":123}}"#
+    ));
+    let claims = json!({
+        "iss": ISSUER,
+        "aud": AUDIENCE,
+        "sub": "user-123",
+        "iat": now(),
+        "exp": now() + 600,
+        NOSTR_PUBKEY_CLAIM: TEST_NOSTR_PUBKEY,
+    });
+    let claims_seg = b64_segment(&claims.to_string());
+    let signing_input = format!("{header_seg}.{claims_seg}");
+    let key = EncodingKey::from_ec_pem(TEST_EC_PKCS8_PEM.as_bytes()).expect("valid EC PEM");
+    let sig_seg =
+        jsonwebtoken::crypto::sign(signing_input.as_bytes(), &key, Algorithm::ES256).expect("sign");
+    let token = format!("{signing_input}.{sig_seg}");
+
+    assert_eq!(
+        verifier.verify_for_aud(&token, AUDIENCE).unwrap_err(),
+        VerifierError::MalformedToken,
+        "numeric cty in JOSE header must be rejected to preserve jsonwebtoken::Header parity"
+    );
+}

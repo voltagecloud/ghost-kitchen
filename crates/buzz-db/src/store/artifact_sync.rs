@@ -144,10 +144,7 @@ impl Db {
             let mut rows = qb.build().fetch(&mut *tx);
             while let Some(row) = rows.try_next().await? {
                 if let Some(event) = crate::event::row_to_stored_event(row)? {
-                    bytes += serde_json::to_vec(&event.event)
-                        .map_err(|e| DbError::InvalidData(e.to_string()))?
-                        .len()
-                        + 512;
+                    bytes += serialized_json_len(&event.event)? + 512;
                     if bytes > 8_388_608 {
                         return Err(DbError::ArtifactSyncLimit);
                     }
@@ -203,3 +200,65 @@ WITH readable AS NOT MATERIALIZED (
 SELECT * FROM changes WHERE $5::timestamptz IS NULL OR (at,source,id)>($5,$6,$7)
 ORDER BY at,source,id LIMIT $10
 "#;
+
+/// Zero-allocation `Write` sink that counts serialized bytes.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_len<T: serde::Serialize>(value: &T) -> Result<usize> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value).map_err(|e| DbError::InvalidData(e.to_string()))?;
+    Ok(counter.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_counter_matches_serde_json_to_vec_len() {
+        let keys = nostr::Keys::generate();
+        let simple = nostr::EventBuilder::new(nostr::Kind::Custom(45010), "")
+            .sign_with_keys(&keys)
+            .expect("sign simple event");
+        assert_eq!(
+            serialized_json_len(&simple).expect("count simple"),
+            serde_json::to_vec(&simple).expect("vec simple").len()
+        );
+
+        let rich = nostr::EventBuilder::new(
+            nostr::Kind::Custom(45010),
+            "unicode 🚀 \"quotes\" \\ backslash \n newline",
+        )
+        .tags([
+            nostr::Tag::custom(
+                nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(nostr::Alphabet::D)),
+                ["doc-1"],
+            ),
+            nostr::Tag::custom(
+                nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H)),
+                ["00000000-0000-0000-0000-000000000001"],
+            ),
+            nostr::Tag::custom(
+                nostr::TagKind::Custom("title".into()),
+                ["Artifact \"Alpha\""],
+            ),
+        ])
+        .sign_with_keys(&keys)
+        .expect("sign rich event");
+        assert_eq!(
+            serialized_json_len(&rich).expect("count rich"),
+            serde_json::to_vec(&rich).expect("vec rich").len()
+        );
+    }
+}

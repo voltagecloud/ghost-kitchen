@@ -345,12 +345,12 @@ pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, 
         }
         ChannelScope::Channels(ids) => {
             qb.push(" AND channel_id = ANY(");
-            qb.push_bind(ids.clone());
+            qb.push_bind(ids.as_slice());
             qb.push(")");
         }
         ChannelScope::ChannelsOrChannelLess(ids) => {
             qb.push(" AND (channel_id = ANY(");
-            qb.push_bind(ids.clone());
+            qb.push_bind(ids.as_slice());
             qb.push(") OR channel_id IS NULL)");
         }
     }
@@ -358,7 +358,7 @@ pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, 
     if let Some(ref kinds) = query.kinds {
         if !kinds.is_empty() {
             qb.push(" AND kind = ANY(");
-            qb.push_bind(kinds.clone());
+            qb.push_bind(kinds.as_slice());
             qb.push(")");
         }
     }
@@ -366,7 +366,7 @@ pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, 
     if let Some(ref authors) = query.authors {
         if !authors.is_empty() {
             qb.push(" AND pubkey = ANY(");
-            qb.push_bind(authors.clone());
+            qb.push_bind(authors.as_slice());
             qb.push(")");
         }
     }
@@ -410,34 +410,38 @@ pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, 
 
     let mut hits = Vec::with_capacity(rows.len());
     for row in rows {
-        let id_bytes: Vec<u8> = row.try_get("id")?;
-        let pk_bytes: Vec<u8> = row.try_get("pubkey")?;
-        let id: [u8; 32] = id_bytes.try_into().map_err(|v: Vec<u8>| {
-            sqlx::Error::Decode(format!("event id column is {} bytes, expected 32", v.len()).into())
-        })?;
-        let pubkey: [u8; 32] = pk_bytes.try_into().map_err(|v: Vec<u8>| {
-            sqlx::Error::Decode(format!("pubkey column is {} bytes, expected 32", v.len()).into())
-        })?;
-        hits.push(SearchHit {
-            event_id: id,
-            kind: row.try_get("kind")?,
-            pubkey,
-            channel_id: row.try_get("channel_id")?,
-            created_at: row.try_get("created_at_s")?,
-            rank: row.try_get("rank")?,
-        });
+        hits.push(decode_search_hit(&row)?);
     }
 
     Ok(SearchResult { hits, page })
 }
 
+fn decode_search_hit(row: &sqlx::postgres::PgRow) -> Result<SearchHit, sqlx::Error> {
+    let id_bytes: &[u8] = row.try_get("id")?;
+    let pk_bytes: &[u8] = row.try_get("pubkey")?;
+    let event_id: [u8; 32] = id_bytes.try_into().map_err(|_| {
+        sqlx::Error::Decode(
+            format!("event id column is {} bytes, expected 32", id_bytes.len()).into(),
+        )
+    })?;
+    let pubkey: [u8; 32] = pk_bytes.try_into().map_err(|_| {
+        sqlx::Error::Decode(
+            format!("pubkey column is {} bytes, expected 32", pk_bytes.len()).into(),
+        )
+    })?;
+    Ok(SearchHit {
+        event_id,
+        kind: row.try_get("kind")?,
+        pubkey,
+        channel_id: row.try_get("channel_id")?,
+        created_at: row.try_get("created_at_s")?,
+        rank: row.try_get("rank")?,
+    })
+}
+
 /// The SQL that normalizes a name, and the query, for result tiers, around
 /// its argument: lower-cased, whitespace runs collapsed to one space, trimmed.
 const TIER_TEXT: [&str; 2] = ["btrim(regexp_replace(lower(", "), '\\s+', ' ', 'g'))"];
-
-fn tier_name(column: &str) -> String {
-    format!("{}{column}{}", TIER_TEXT[0], TIER_TEXT[1])
-}
 
 /// Largest page size [`search_profile_names`] accepts.
 pub const PROFILE_NAMES_PER_PAGE_MAX: u32 = 100;
@@ -491,7 +495,7 @@ pub async fn search_profile_names(
     push_tsquery(&mut qb, SearchMode::Prefix, &search_text, PREFIX_MIN_CHARS);
     qb.push(" AS verified_query, ");
     qb.push(TIER_TEXT[0]);
-    qb.push_bind(search_text.clone());
+    qb.push_bind(search_text.as_str());
     qb.push(TIER_TEXT[1]);
     qb.push(" AS typed), matches AS (SELECT e.pubkey AS person, ");
     push_name_match(&mut qb, &["name", "display_name"], "e.created_at");
@@ -519,16 +523,16 @@ pub async fn search_profile_names(
             if i > 0 {
                 qb.push(", ");
             }
-            qb.push(format!("{} AS {tag}", verified_name(tag)));
+            push_verified_name(&mut qb, tag);
+            qb.push(" AS ").push(*tag);
         }
         qb.push(") AS fields");
         push_name_columns(&mut qb, &VERIFIED_NAME_TAGS);
         qb.push(" WHERE community_id = ");
         qb.push_bind(*community.as_uuid());
-        qb.push(format!(
-            " AND pubkey ~ '^[0-9a-f]{{64}}$' AND {} @@ search_query.verified_query",
-            verified_names_tsv()
-        ));
+        qb.push(" AND pubkey ~ '^[0-9a-f]{64}$' AND ");
+        push_verified_names_tsv(&mut qb);
+        qb.push(" @@ search_query.verified_query");
         // The head counts only while its event is live and signed by `author`.
         qb.push(" AND EXISTS (SELECT 1 FROM events e WHERE e.community_id = ");
         qb.push_bind(*community.as_uuid());
@@ -538,7 +542,7 @@ pub async fn search_profile_names(
              AND e.created_at = to_timestamp((event ->> 'created_at')::bigint) \
              AND e.kind = 30382 AND e.pubkey = ",
         );
-        qb.push_bind(author.to_vec());
+        qb.push_bind(author.as_slice());
         qb.push(" AND e.channel_id IS NULL AND e.deleted_at IS NULL)");
     }
     qb.push(
@@ -574,7 +578,7 @@ pub async fn search_profile_names(
         );
         qb.push_bind(*community.as_uuid());
         qb.push(" AND h.pubkey = encode(people.person, 'hex') AND e.kind = 30382 AND e.pubkey = ");
-        qb.push_bind(author.to_vec());
+        qb.push_bind(author.as_slice());
         qb.push(" AND e.channel_id IS NULL AND e.deleted_at IS NULL)");
     }
     qb.push(
@@ -585,22 +589,7 @@ pub async fn search_profile_names(
     let rows = crate::cancel::fetch_all(pool, pool.acquire().await?, qb.build()).await?;
     let mut hits = Vec::with_capacity(rows.len());
     for row in rows {
-        let id_bytes: Vec<u8> = row.try_get("id")?;
-        let pk_bytes: Vec<u8> = row.try_get("pubkey")?;
-        let id: [u8; 32] = id_bytes.try_into().map_err(|v: Vec<u8>| {
-            sqlx::Error::Decode(format!("event id column is {} bytes, expected 32", v.len()).into())
-        })?;
-        let pubkey: [u8; 32] = pk_bytes.try_into().map_err(|v: Vec<u8>| {
-            sqlx::Error::Decode(format!("pubkey column is {} bytes, expected 32", v.len()).into())
-        })?;
-        hits.push(SearchHit {
-            event_id: id,
-            kind: row.try_get("kind")?,
-            pubkey,
-            channel_id: row.try_get("channel_id")?,
-            created_at: row.try_get("created_at_s")?,
-            rank: row.try_get("rank")?,
-        });
+        hits.push(decode_search_hit(&row)?);
     }
     Ok(SearchResult { hits, page })
 }
@@ -611,40 +600,44 @@ const VERIFIED_NAME_TAGS: [&str; 3] = ["display_name", "username", "full_name"];
 /// The first value of `tag` in `nip_fi_profile_heads.event`. The relay
 /// writes each name tag at most once. Strict mode keeps a tag's array
 /// shape (lax mode unwraps it), and `silent` makes malformed tags no match.
-fn verified_name(tag: &str) -> String {
-    format!(
-        "(jsonb_path_query_first(event, 'strict $.tags[*] ? (@[0] == \"{tag}\")[1]', '{{}}', true) \
-         #>> '{{}}')"
-    )
+fn push_verified_name(qb: &mut QueryBuilder<sqlx::Postgres>, tag: &str) {
+    qb.push("(jsonb_path_query_first(event, 'strict $.tags[*] ? (@[0] == \"")
+        .push(tag)
+        .push("\")[1]', '{}', true) #>> '{}')");
 }
 
 /// The expression `idx_nip_fi_profile_heads_names` indexes
 /// (migrations/0081_nip_fi_profile_head_names.sql).
-fn verified_names_tsv() -> String {
-    let names = VERIFIED_NAME_TAGS
-        .iter()
-        .map(|tag| format!("COALESCE({}, '')", verified_name(tag)))
-        .collect::<Vec<_>>()
-        .join(" || ' ' || ");
-    format!("to_tsvector('simple', {names})")
+fn push_verified_names_tsv(qb: &mut QueryBuilder<sqlx::Postgres>) {
+    qb.push("to_tsvector('simple', ");
+    for (i, tag) in VERIFIED_NAME_TAGS.iter().enumerate() {
+        if i > 0 {
+            qb.push(" || ' ' || ");
+        }
+        qb.push("COALESCE(");
+        push_verified_name(qb, tag);
+        qb.push(", '')");
+    }
+    qb.push(")");
 }
 
 /// Pushes `rank, created_at, tier` for one match over the `names` columns
 /// built by [`push_name_columns`] from the same `fields`.
 fn push_name_match(qb: &mut QueryBuilder<sqlx::Postgres>, fields: &[&str], created_at: &str) {
-    qb.push(format!(
-        "ts_rank_cd(names.tsv, search_query.query) AS rank, {created_at} AS created_at, LEAST("
-    ));
+    qb.push("ts_rank_cd(names.tsv, search_query.query) AS rank, ")
+        .push(created_at)
+        .push(" AS created_at, LEAST(");
     for (i, field) in fields.iter().enumerate() {
         if i > 0 {
             qb.push(", ");
         }
-        let column = format!("names.{field}");
-        qb.push(format!(
-            "CASE WHEN {column} = search_query.typed THEN 0 \
-             WHEN starts_with({column}, search_query.typed) THEN 1 \
-             WHEN strpos({column}, ' ' || search_query.typed) > 0 THEN 2 ELSE 3 END"
-        ));
+        qb.push("CASE WHEN names.")
+            .push(*field)
+            .push(" = search_query.typed THEN 0 WHEN starts_with(names.")
+            .push(*field)
+            .push(", search_query.typed) THEN 1 WHEN strpos(names.")
+            .push(*field)
+            .push(", ' ' || search_query.typed) > 0 THEN 2 ELSE 3 END");
     }
     qb.push(") AS tier");
 }
@@ -652,19 +645,22 @@ fn push_name_match(qb: &mut QueryBuilder<sqlx::Postgres>, fields: &[&str], creat
 /// Pushes the `names` lateral: the `simple` tsvector of `fields` and each
 /// field normalized for tiers ([`TIER_TEXT`]).
 fn push_name_columns(qb: &mut QueryBuilder<sqlx::Postgres>, fields: &[&str]) {
-    let joined = fields
-        .iter()
-        .map(|field| format!("fields.{field}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    qb.push(format!(
-        " CROSS JOIN LATERAL (SELECT to_tsvector('simple', concat_ws(' ', {joined})) AS tsv"
-    ));
+    qb.push(" CROSS JOIN LATERAL (SELECT to_tsvector('simple', concat_ws(' ', ");
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            qb.push(", ");
+        }
+        qb.push("fields.").push(*field);
+    }
+    qb.push(")) AS tsv");
     for field in fields {
-        qb.push(format!(
-            ", {} AS {field}",
-            tier_name(&format!("fields.{field}"))
-        ));
+        qb.push(", ")
+            .push(TIER_TEXT[0])
+            .push("fields.")
+            .push(*field)
+            .push(TIER_TEXT[1])
+            .push(" AS ")
+            .push(*field);
     }
     qb.push(") AS names");
 }
@@ -695,5 +691,37 @@ mod tests {
         let long = "x".repeat(SEARCH_TEXT_MAX_CHARS + 10);
         let cleaned = normalized_search_text(&long).expect("non-empty");
         assert_eq!(cleaned.chars().count(), SEARCH_TEXT_MAX_CHARS);
+    }
+
+    #[test]
+    fn static_sql_fragment_helpers_emit_expected_expressions() {
+        let mut tsv_qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new("");
+        push_verified_names_tsv(&mut tsv_qb);
+        assert_eq!(
+            tsv_qb.sql().as_str(),
+            "to_tsvector('simple', \
+             COALESCE((jsonb_path_query_first(event, 'strict $.tags[*] ? (@[0] == \"display_name\")[1]', '{}', true) #>> '{}'), '') || ' ' || \
+             COALESCE((jsonb_path_query_first(event, 'strict $.tags[*] ? (@[0] == \"username\")[1]', '{}', true) #>> '{}'), '') || ' ' || \
+             COALESCE((jsonb_path_query_first(event, 'strict $.tags[*] ? (@[0] == \"full_name\")[1]', '{}', true) #>> '{}'), ''))"
+        );
+
+        let mut match_qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new("");
+        push_name_match(&mut match_qb, &["name", "display_name"], "e.created_at");
+        assert_eq!(
+            match_qb.sql().as_str(),
+            "ts_rank_cd(names.tsv, search_query.query) AS rank, e.created_at AS created_at, LEAST(\
+             CASE WHEN names.name = search_query.typed THEN 0 WHEN starts_with(names.name, search_query.typed) THEN 1 WHEN strpos(names.name, ' ' || search_query.typed) > 0 THEN 2 ELSE 3 END, \
+             CASE WHEN names.display_name = search_query.typed THEN 0 WHEN starts_with(names.display_name, search_query.typed) THEN 1 WHEN strpos(names.display_name, ' ' || search_query.typed) > 0 THEN 2 ELSE 3 END\
+             ) AS tier"
+        );
+
+        let mut cols_qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new("");
+        push_name_columns(&mut cols_qb, &["name", "display_name"]);
+        assert_eq!(
+            cols_qb.sql().as_str(),
+            " CROSS JOIN LATERAL (SELECT to_tsvector('simple', concat_ws(' ', fields.name, fields.display_name)) AS tsv, \
+             btrim(regexp_replace(lower(fields.name), '\\s+', ' ', 'g')) AS name, \
+             btrim(regexp_replace(lower(fields.display_name), '\\s+', ' ', 'g')) AS display_name) AS names"
+        );
     }
 }

@@ -84,27 +84,44 @@ pub fn verify_nip98_event(
         )));
     }
 
-    // 5. Verify `u` tag — exactly one, matching expected_url (normalised).
-    // NIP-98 uses the single-letter "u" tag, not the multi-letter "url" tag.
-    {
-        let count = event
-            .tags
-            .iter()
-            .filter(|t| t.kind() == TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::U)))
-            .count();
-        if count != 1 {
-            return Err(AuthError::Nip98Invalid(format!(
-                "expected exactly one `u` tag, got {count}"
-            )));
+    // Single scan over `event.tags` to collect cardinality and first values
+    // for `u`, `method`, and `payload` while preserving exact step 5 -> 6 -> 7
+    // error precedence below.
+    let u_kind = TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::U));
+    let mut u_count: usize = 0;
+    let mut u_tag: Option<&str> = None;
+    let mut method_count: usize = 0;
+    let mut method_tag: Option<&str> = None;
+    let mut payload_count: usize = 0;
+    let mut payload_entry: Option<&nostr::Tag> = None;
+    for tag in event.tags.iter() {
+        let kind = tag.kind();
+        if kind == u_kind {
+            u_count += 1;
+            if u_tag.is_none() {
+                u_tag = tag.content();
+            }
+        } else if kind == TagKind::Method {
+            method_count += 1;
+            if method_tag.is_none() {
+                method_tag = tag.content();
+            }
+        } else if kind == TagKind::Payload {
+            payload_count += 1;
+            if payload_entry.is_none() {
+                payload_entry = Some(tag);
+            }
         }
     }
-    let u_tag = event
-        .tags
-        .find(TagKind::SingleLetter(SingleLetterTag::lowercase(
-            Alphabet::U,
-        )))
-        .and_then(|t| t.content())
-        .ok_or_else(|| AuthError::Nip98Invalid("missing `u` tag".to_string()))?;
+
+    // 5. Verify `u` tag — exactly one, matching expected_url (normalised).
+    // NIP-98 uses the single-letter "u" tag, not the multi-letter "url" tag.
+    if u_count != 1 {
+        return Err(AuthError::Nip98Invalid(format!(
+            "expected exactly one `u` tag, got {u_count}"
+        )));
+    }
+    let u_tag = u_tag.ok_or_else(|| AuthError::Nip98Invalid("missing `u` tag".to_string()))?;
 
     if normalize_url(u_tag) != normalize_url(expected_url) {
         return Err(AuthError::Nip98Invalid(format!(
@@ -113,23 +130,13 @@ pub fn verify_nip98_event(
     }
 
     // 6. Verify `method` tag — exactly one, matching expected_method (case-insensitive).
-    {
-        let count = event
-            .tags
-            .iter()
-            .filter(|t| t.kind() == TagKind::Method)
-            .count();
-        if count != 1 {
-            return Err(AuthError::Nip98Invalid(format!(
-                "expected exactly one `method` tag, got {count}"
-            )));
-        }
+    if method_count != 1 {
+        return Err(AuthError::Nip98Invalid(format!(
+            "expected exactly one `method` tag, got {method_count}"
+        )));
     }
-    let method_tag = event
-        .tags
-        .find(TagKind::Method)
-        .and_then(|t| t.content())
-        .ok_or_else(|| AuthError::Nip98Invalid("missing `method` tag".to_string()))?;
+    let method_tag =
+        method_tag.ok_or_else(|| AuthError::Nip98Invalid("missing `method` tag".to_string()))?;
 
     if !method_tag.eq_ignore_ascii_case(expected_method) {
         return Err(AuthError::Nip98Invalid(format!(
@@ -156,17 +163,10 @@ pub fn verify_nip98_event(
     // *claims* body-hash binding but provides no valid digest.  An absent tag
     // makes no claim; body-bearing routes that opt out of payload binding
     // (e.g. `/events`, `/query`, `/count`) fall here legitimately.
-    {
-        let count = event
-            .tags
-            .iter()
-            .filter(|t| t.kind() == TagKind::Payload)
-            .count();
-        if count > 1 {
-            return Err(AuthError::Nip98Invalid(format!(
-                "at most one `payload` tag allowed, got {count}"
-            )));
-        }
+    if payload_count > 1 {
+        return Err(AuthError::Nip98Invalid(format!(
+            "at most one `payload` tag allowed, got {payload_count}"
+        )));
     }
     // Validate the payload tag digest when the tag is present.
     //
@@ -177,7 +177,7 @@ pub fn verify_nip98_event(
     // `/count`) fall here legitimately.
     //
     // When the tag is present, the content must be exactly 64 lowercase hex chars.
-    let payload_tag = if let Some(tag) = event.tags.find(TagKind::Payload) {
+    let payload_tag = if let Some(tag) = payload_entry {
         let hex_str = tag.content().unwrap_or("");
         if hex_str.is_empty() {
             return Err(AuthError::Nip98Invalid(
@@ -189,8 +189,9 @@ pub fn verify_nip98_event(
         // appear in error messages (length, format code, or unicode boundary
         // slicing could panic or leak attacker data).
         if hex_str.len() != 64
-            || !hex_str.chars().all(|c| c.is_ascii_hexdigit())
-            || hex_str.chars().any(|c| c.is_ascii_uppercase())
+            || !hex_str
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         {
             return Err(AuthError::Nip98Invalid(
                 "payload tag digest must be exactly 64 lowercase hex chars (sha256)".to_string(),

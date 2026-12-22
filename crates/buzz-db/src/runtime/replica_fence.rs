@@ -63,6 +63,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool, Row};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use buzz_datastore_tracing::datastore_span;
@@ -143,7 +144,7 @@ pub struct TokenEntry {
     pub fence_wall: DateTime<Utc>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct FenceInner {
     /// Epoch the retained ring belongs to. `None` until the first probe —
     /// or after the test hook, whose injected entry deliberately bypasses
@@ -193,9 +194,25 @@ impl ResolveOutcome {
 
 /// Shared fence state. `Db` holds an `Arc` of this; the probe task records
 /// entries and per-request routing resolves proofs against it.
-#[derive(Debug, Default)]
+///
+/// Snapshots are published via a `watch::Sender<Arc<FenceInner>>` so hot-path
+/// readers (`resolve`, `newest`, `heartbeat_age`) take only a shared borrow
+/// without exclusive lock contention on every routed DB read. Writers serialize
+/// through `writer` so concurrent mutations never lose updates.
+#[derive(Debug)]
 pub struct ReplicaFence {
-    inner: Mutex<FenceInner>,
+    writer: Mutex<()>,
+    published: watch::Sender<Arc<FenceInner>>,
+}
+
+impl Default for ReplicaFence {
+    fn default() -> Self {
+        let (published, _rx) = watch::channel(Arc::new(FenceInner::default()));
+        Self {
+            writer: Mutex::new(()),
+            published,
+        }
+    }
 }
 
 impl ReplicaFence {
@@ -206,8 +223,16 @@ impl ReplicaFence {
 
     /// Close the fence: drop all retained proofs; reads route to the writer.
     pub fn close(&self) {
-        let mut inner = self.inner.lock().expect("fence lock poisoned");
-        inner.ring.clear();
+        let _guard = self.writer.lock().expect("fence lock poisoned");
+        let current = Arc::clone(&*self.published.borrow());
+        if current.ring.is_empty() {
+            return;
+        }
+        let next = FenceInner {
+            epoch: current.epoch,
+            ring: VecDeque::new(),
+        };
+        self.published.send_replace(Arc::new(next));
     }
 
     /// Record one probe sample. Epoch changes (re-seed) clear the ring and
@@ -222,22 +247,26 @@ impl ReplicaFence {
         committed_at: Instant,
         fence_wall: DateTime<Utc>,
     ) -> RecordOutcome {
-        let mut inner = self.inner.lock().expect("fence lock poisoned");
-        if inner.epoch != Some(epoch) {
-            inner.ring.clear();
-            inner.epoch = Some(epoch);
-        } else if inner.ring.back().is_some_and(|last| token <= last.token) {
-            inner.ring.clear();
+        let _guard = self.writer.lock().expect("fence lock poisoned");
+        let current = Arc::clone(&*self.published.borrow());
+        let mut next = (*current).clone();
+        if next.epoch != Some(epoch) {
+            next.ring.clear();
+            next.epoch = Some(epoch);
+        } else if next.ring.back().is_some_and(|last| token <= last.token) {
+            next.ring.clear();
+            self.published.send_replace(Arc::new(next));
             return RecordOutcome::TokenRegression;
         }
-        if inner.ring.len() == RING_CAPACITY {
-            inner.ring.pop_front();
+        if next.ring.len() == RING_CAPACITY {
+            next.ring.pop_front();
         }
-        inner.ring.push_back(TokenEntry {
+        next.ring.push_back(TokenEntry {
             token,
             committed_at,
             fence_wall,
         });
+        self.published.send_replace(Arc::new(next));
         RecordOutcome::Recorded
     }
 
@@ -246,7 +275,7 @@ impl ReplicaFence {
     /// provided the observed epoch matches the ring's. Non-`Proved` outcomes
     /// fail closed; they are distinguished only for route metrics.
     pub fn resolve(&self, observed_token: i64, observed_epoch: Uuid) -> ResolveOutcome {
-        let inner = self.inner.lock().expect("fence lock poisoned");
+        let inner = Arc::clone(&*self.published.borrow());
         match inner.epoch {
             Some(e) if e != observed_epoch => return ResolveOutcome::EpochMismatch,
             // `None` with a non-empty ring only happens via the test hook;
@@ -265,7 +294,7 @@ impl ReplicaFence {
     /// The newest retained entry, staleness-gated. Used as the cheap
     /// pre-check before spending a reader checkout, and for observability.
     pub fn newest(&self) -> Option<TokenEntry> {
-        let inner = self.inner.lock().expect("fence lock poisoned");
+        let inner = self.published.borrow();
         inner
             .ring
             .back()
@@ -276,7 +305,7 @@ impl ReplicaFence {
     /// Age of the newest retained entry, ungated (observability: how long
     /// since the probe last committed a token).
     pub fn heartbeat_age(&self) -> Option<Duration> {
-        let inner = self.inner.lock().expect("fence lock poisoned");
+        let inner = self.published.borrow();
         inner.ring.back().map(|entry| entry.committed_at.elapsed())
     }
 
@@ -308,14 +337,15 @@ impl ReplicaFence {
     /// instant, for pinning age-gated behavior (head-budget and staleness
     /// tests inject entries "committed" in the past).
     pub fn force_open_for_tests_at(&self, ts: DateTime<Utc>, committed_at: Instant) {
-        let mut inner = self.inner.lock().expect("fence lock poisoned");
-        inner.epoch = None;
-        inner.ring.clear();
-        inner.ring.push_back(TokenEntry {
+        let _guard = self.writer.lock().expect("fence lock poisoned");
+        let mut ring = VecDeque::with_capacity(1);
+        ring.push_back(TokenEntry {
             token: i64::MIN,
             committed_at,
             fence_wall: ts,
         });
+        self.published
+            .send_replace(Arc::new(FenceInner { epoch: None, ring }));
     }
 }
 
@@ -1255,5 +1285,91 @@ mod postgres_tests {
         );
 
         drop(conn);
+    }
+
+    #[test]
+    fn concurrent_readers_observe_monotonic_snapshots_while_writer_records() {
+        use std::sync::Barrier;
+
+        let fence = Arc::new(ReplicaFence::new());
+        let epoch = Uuid::new_v4();
+        let base_wall = Utc::now();
+        assert_eq!(
+            fence.record(1, epoch, Instant::now(), base_wall),
+            RecordOutcome::Recorded
+        );
+
+        let n_readers = 6usize;
+        let barrier = Arc::new(Barrier::new(n_readers + 1));
+        std::thread::scope(|s| {
+            for _ in 0..n_readers {
+                let fence = Arc::clone(&fence);
+                let barrier = Arc::clone(&barrier);
+                s.spawn(move || {
+                    barrier.wait();
+                    let mut last_seen = 1_i64;
+                    for _ in 0..500 {
+                        let newest = fence.newest().expect("ring stays open");
+                        assert!(
+                            newest.token >= last_seen,
+                            "observed newest token went backwards: {} < {}",
+                            newest.token,
+                            last_seen
+                        );
+                        last_seen = newest.token;
+                        let proved = fence
+                            .resolve(last_seen, epoch)
+                            .proved()
+                            .expect("observed newest token must resolve");
+                        assert!(proved.token <= last_seen);
+                        assert!(fence.heartbeat_age().is_some());
+                    }
+                });
+            }
+
+            barrier.wait();
+            // Stay within the 120-entry ring capacity so every token observed
+            // by a concurrent reader remains resolvable even if the reader
+            // pauses while the writer finishes.
+            for token in 2_i64..=100 {
+                let wall = base_wall + chrono::Duration::seconds(token);
+                assert_eq!(
+                    fence.record(token, epoch, Instant::now(), wall),
+                    RecordOutcome::Recorded
+                );
+            }
+        });
+
+        assert_eq!(fence.newest().expect("final entry").token, 100);
+        assert_eq!(
+            fence
+                .resolve(100, epoch)
+                .proved()
+                .expect("final proof")
+                .token,
+            100
+        );
+
+        // Separately verify deterministic eviction past the 120-entry ring cap.
+        for token in 101_i64..=200 {
+            let wall = base_wall + chrono::Duration::seconds(token);
+            assert_eq!(
+                fence.record(token, epoch, Instant::now(), wall),
+                RecordOutcome::Recorded
+            );
+        }
+        assert_eq!(
+            fence.resolve(1, epoch),
+            ResolveOutcome::TokenBehind,
+            "evicted token outside the 120-entry ring must deterministically return TokenBehind"
+        );
+        assert_eq!(
+            fence
+                .resolve(200, epoch)
+                .proved()
+                .expect("latest proof after eviction")
+                .token,
+            200
+        );
     }
 }

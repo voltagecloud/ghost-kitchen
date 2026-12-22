@@ -428,7 +428,7 @@ pub async fn accept_lease_event(
     .bind(event.id.as_bytes().as_slice())
     .bind(author)
     .bind(created_at)
-    .bind(serde_json::to_value(&event.tags)?)
+    .bind(sqlx::types::Json(&event.tags))
     .bind(&event.content)
     .bind(event.sig.serialize().as_slice())
     .bind(installation_id)
@@ -751,9 +751,9 @@ pub async fn enqueue_wakes(
     .bind(&lock_installs)
     .fetch_all(tx.conn())
     .await?;
-    let mut leases: std::collections::HashMap<(Vec<u8>, String), (i64, Vec<u8>)> =
-        std::collections::HashMap::with_capacity(lease_rows.len());
-    for row in lease_rows {
+    type LeaseLookupMap<'a> = std::collections::HashMap<(&'a [u8], &'a str), (i64, &'a [u8])>;
+    let mut leases: LeaseLookupMap<'_> = std::collections::HashMap::with_capacity(lease_rows.len());
+    for row in &lease_rows {
         leases.insert(
             (row.try_get("author")?, row.try_get("installation_id")?),
             (row.try_get("generation")?, row.try_get("endpoint_hash")?),
@@ -763,13 +763,13 @@ pub async fn enqueue_wakes(
     // 2. Resolve per-request eligibility; collect the insert arrays.
     // `None` marks InactiveLease; `Some(endpoint_hash)` carries the key half
     // that maps insert/duplicate rows back to their requests.
-    let resolved: Vec<Option<Vec<u8>>> = requests
+    let resolved: Vec<Option<&[u8]>> = requests
         .iter()
         .map(|r| {
             leases
-                .get(&(r.author.clone(), r.installation_id.clone()))
+                .get(&(r.author.as_slice(), r.installation_id.as_str()))
                 .filter(|(generation, _)| *generation == r.lease_generation)
-                .map(|(_, endpoint_hash)| endpoint_hash.clone())
+                .map(|(_, endpoint_hash)| *endpoint_hash)
         })
         .collect();
     let mut ins_authors: Vec<&[u8]> = Vec::new();
@@ -780,7 +780,7 @@ pub async fn enqueue_wakes(
     let mut ins_classes: Vec<&str> = Vec::new();
     let mut ins_expires: Vec<i64> = Vec::new();
     for (request, endpoint_hash) in requests.iter().zip(&resolved) {
-        let Some(endpoint_hash) = endpoint_hash else {
+        let Some(endpoint_hash) = *endpoint_hash else {
             continue;
         };
         ins_authors.push(&request.author);
@@ -794,12 +794,8 @@ pub async fn enqueue_wakes(
 
     // 3. One multi-row insert. ON CONFLICT covers both pre-existing jobs and
     //    dedup-key collisions between rows of this same statement.
-    let mut job_ids: std::collections::HashMap<(Vec<u8>, Vec<u8>), Uuid> =
-        std::collections::HashMap::new();
-    let mut inserted_keys: std::collections::HashSet<(Vec<u8>, Vec<u8>)> =
-        std::collections::HashSet::new();
-    if !ins_events.is_empty() {
-        let inserted = sqlx::query(
+    let inserted_rows: Vec<sqlx::postgres::PgRow> = if !ins_events.is_empty() {
+        sqlx::query(
             r#"
             INSERT INTO push_wake_outbox (
                 community_id, author, installation_id, lease_generation,
@@ -823,52 +819,60 @@ pub async fn enqueue_wakes(
         .bind(&ins_classes)
         .bind(&ins_expires)
         .fetch_all(tx.conn())
-        .await?;
-        for row in inserted {
-            let key: (Vec<u8>, Vec<u8>) = (row.try_get("endpoint_hash")?, row.try_get("event_id")?);
-            job_ids.insert(key.clone(), row.try_get("id")?);
-            inserted_keys.insert(key);
-        }
-        // 4. Set-wise duplicate lookup for eligible requests the insert
-        //    skipped. A separate statement so READ COMMITTED observes a
-        //    competing transaction whose unique-key insert completed while
-        //    ours waited.
-        if inserted_keys.len() < ins_events.len() {
-            let dup_rows = sqlx::query(
-                r#"
-                SELECT endpoint_hash, event_id, id FROM push_wake_outbox
-                WHERE community_id = $1
-                  AND (endpoint_hash, event_id) IN
-                      (SELECT eh, ev FROM UNNEST($2::bytea[], $3::bytea[]) AS t(eh, ev))
-                "#,
-            )
-            .bind(community.as_uuid())
-            .bind(&ins_endpoints)
-            .bind(&ins_events)
-            .fetch_all(tx.conn())
-            .await?;
-            for row in dup_rows {
-                let key: (Vec<u8>, Vec<u8>) =
-                    (row.try_get("endpoint_hash")?, row.try_get("event_id")?);
-                job_ids.entry(key).or_insert(row.try_get("id")?);
-            }
-        }
+        .await?
+    } else {
+        Vec::new()
+    };
+    // 4. Set-wise duplicate lookup for eligible requests the insert
+    //    skipped. ON CONFLICT DO NOTHING guarantees every returned row has a
+    //    distinct (endpoint_hash, event_id), so inserted_rows.len() equals the
+    //    number of distinct keys inserted. A separate statement lets READ
+    //    COMMITTED observe a competing transaction whose unique-key insert
+    //    completed while ours waited.
+    let dup_rows: Vec<sqlx::postgres::PgRow> = if inserted_rows.len() < ins_events.len() {
+        sqlx::query(
+            r#"
+            SELECT endpoint_hash, event_id, id FROM push_wake_outbox
+            WHERE community_id = $1
+              AND (endpoint_hash, event_id) IN
+                  (SELECT eh, ev FROM UNNEST($2::bytea[], $3::bytea[]) AS t(eh, ev))
+            "#,
+        )
+        .bind(community.as_uuid())
+        .bind(&ins_endpoints)
+        .bind(&ins_events)
+        .fetch_all(tx.conn())
+        .await?
+    } else {
+        Vec::new()
+    };
+    let mut job_ids: std::collections::HashMap<(&[u8], &[u8]), Uuid> =
+        std::collections::HashMap::with_capacity(inserted_rows.len() + dup_rows.len());
+    let mut inserted_keys: std::collections::HashSet<(&[u8], &[u8])> =
+        std::collections::HashSet::with_capacity(inserted_rows.len());
+    for row in &inserted_rows {
+        let key: (&[u8], &[u8]) = (row.try_get("endpoint_hash")?, row.try_get("event_id")?);
+        job_ids.insert(key, row.try_get("id")?);
+        inserted_keys.insert(key);
+    }
+    for row in &dup_rows {
+        let key: (&[u8], &[u8]) = (row.try_get("endpoint_hash")?, row.try_get("event_id")?);
+        job_ids.entry(key).or_insert(row.try_get("id")?);
     }
     tx.commit().await?;
 
     // First request to claim an inserted key reports Enqueued; later
     // same-key requests in this batch report Duplicate, matching what
     // sequential single-request calls would have returned.
-    let mut reported: std::collections::HashSet<(Vec<u8>, Vec<u8>)> =
-        std::collections::HashSet::new();
+    let mut reported: std::collections::HashSet<(&[u8], &[u8])> = std::collections::HashSet::new();
     requests
         .iter()
         .zip(&resolved)
         .map(|(request, endpoint_hash)| {
-            let Some(endpoint_hash) = endpoint_hash else {
+            let Some(endpoint_hash) = *endpoint_hash else {
                 return Ok(EnqueueWakeOutcome::InactiveLease);
             };
-            let key = (endpoint_hash.clone(), request.event_id.clone());
+            let key = (endpoint_hash, request.event_id.as_slice());
             let id = *job_ids.get(&key).ok_or_else(|| {
                 crate::error::DbError::InvalidData(
                     "wake enqueue resolved neither insert nor duplicate".into(),

@@ -36,14 +36,15 @@ use super::config::{
 use super::denial::DenialClass;
 use chrono::{DateTime, TimeZone, Utc};
 use jsonwebtoken::jwk::{
-    AlgorithmParameters, EllipticCurve, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse,
+    AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse,
 };
-use jsonwebtoken::{decode, jwk::Jwk, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::{Algorithm, DecodingKey};
 use nostr::PublicKey;
 use serde::de::{Deserializer, Error as _, MapAccess, Visitor};
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 /// Sealing for [`IssuerKeySource`]: only types defined in this crate can name
 /// this private supertrait, so no external `buzz_auth` consumer can implement
@@ -57,6 +58,125 @@ pub(crate) mod sealed {
     // Blanket seal for `Arc<S>` so `Arc<ProductionJwksSource>` satisfies
     // the sealed supertrait without requiring callers to implement it.
     impl<S: Sealed> Sealed for std::sync::Arc<S> {}
+}
+
+#[derive(Clone, Copy)]
+enum CompiledKeyMaterial {
+    EcP256,
+    EcP384,
+    Ed25519,
+    Rsa,
+}
+
+impl CompiledKeyMaterial {
+    fn from_params(params: &AlgorithmParameters) -> Option<Self> {
+        match params {
+            AlgorithmParameters::EllipticCurve(ec) if ec.curve == EllipticCurve::P256 => {
+                Some(Self::EcP256)
+            }
+            AlgorithmParameters::EllipticCurve(ec) if ec.curve == EllipticCurve::P384 => {
+                Some(Self::EcP384)
+            }
+            AlgorithmParameters::OctetKeyPair(okp) if okp.curve == EllipticCurve::Ed25519 => {
+                Some(Self::Ed25519)
+            }
+            AlgorithmParameters::RSA(_) => Some(Self::Rsa),
+            _ => None,
+        }
+    }
+
+    fn matches(self, token: Algorithm) -> bool {
+        matches!(
+            (self, token),
+            (Self::EcP256, Algorithm::ES256)
+                | (Self::EcP384, Algorithm::ES384)
+                | (Self::Ed25519, Algorithm::EdDSA)
+                | (
+                    Self::Rsa,
+                    Algorithm::RS256
+                        | Algorithm::RS384
+                        | Algorithm::RS512
+                        | Algorithm::PS256
+                        | Algorithm::PS384
+                        | Algorithm::PS512
+                )
+        )
+    }
+}
+
+#[cfg(test)]
+fn key_material_matches(params: &AlgorithmParameters, token: Algorithm) -> bool {
+    CompiledKeyMaterial::from_params(params).is_some_and(|km| km.matches(token))
+}
+
+enum CompiledKidEntry {
+    /// More than one JWK in the snapshot declared this `kid`.
+    Ambiguous,
+    /// A single JWK declared this `kid`, but failed static validity checks
+    /// (`use`, `key_ops`, unsupported key family, or `DecodingKey::from_jwk`).
+    Invalid,
+    /// A single statically valid JWK with its pre-built `DecodingKey`.
+    Valid {
+        key_algorithm: Option<KeyAlgorithm>,
+        key_material: CompiledKeyMaterial,
+        decoding_key: DecodingKey,
+    },
+}
+
+fn compile_jwk(jwk: &Jwk) -> CompiledKidEntry {
+    let usage_ok = jwk
+        .common
+        .public_key_use
+        .as_ref()
+        .is_none_or(|use_| use_ == &PublicKeyUse::Signature);
+    // NIP-FI.md:166-169 rejects incompatible JWK usage. When `key_ops` is
+    // present it MUST authorize `verify`; a key restricted to other operations
+    // (for example `encrypt`) cannot validate an assertion signature.
+    let key_ops_ok = jwk
+        .common
+        .key_operations
+        .as_ref()
+        .is_none_or(|ops| ops.contains(&KeyOperations::Verify));
+    if !usage_ok || !key_ops_ok {
+        return CompiledKidEntry::Invalid;
+    }
+    let Some(key_material) = CompiledKeyMaterial::from_params(&jwk.algorithm) else {
+        return CompiledKidEntry::Invalid;
+    };
+    let Ok(decoding_key) = DecodingKey::from_jwk(jwk) else {
+        return CompiledKidEntry::Invalid;
+    };
+    CompiledKidEntry::Valid {
+        key_algorithm: jwk.common.key_algorithm,
+        key_material,
+        decoding_key,
+    }
+}
+
+fn compile_jwks(jwks: &JwkSet) -> HashMap<String, CompiledKidEntry> {
+    use std::collections::hash_map::Entry;
+
+    let mut keys = HashMap::with_capacity(jwks.keys.len());
+    for jwk in &jwks.keys {
+        let Some(kid) = jwk.common.key_id.as_deref() else {
+            continue;
+        };
+        match keys.entry(kid.to_owned()) {
+            Entry::Occupied(mut occupied) => {
+                occupied.insert(CompiledKidEntry::Ambiguous);
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(compile_jwk(jwk));
+            }
+        }
+    }
+    keys
+}
+
+struct AssertionKeySetInner {
+    issuer: String,
+    keys: HashMap<String, CompiledKidEntry>,
+    hard_deadline: DateTime<Utc>,
 }
 
 /// One issuer's key source: a JWKS snapshot bound to the exact `iss` it
@@ -84,10 +204,8 @@ pub(crate) mod sealed {
 /// [`verify`]: FederatedAssertionVerifier::verify
 #[derive(Clone)]
 pub struct AssertionKeySet {
-    issuer: String,
     generation: u64,
-    jwks: JwkSet,
-    hard_deadline: DateTime<Utc>,
+    inner: Arc<AssertionKeySetInner>,
 }
 
 impl AssertionKeySet {
@@ -99,11 +217,12 @@ impl AssertionKeySet {
     /// material to an issuer.
     ///
     /// Bounding the key count here is the pre-lookup control (NIP-FI.md:166-171):
-    /// [`verify`] scans this snapshot by an attacker-controlled `kid` on every
+    /// [`verify`] looks up keys by an attacker-controlled `kid` on every
     /// token naming the issuer, so an unbounded snapshot would let an oversized
-    /// JWKS turn each lookup into an attacker-driven O(keys) scan. The deadline
-    /// is required rather than optional so every sealed assertion carries a
-    /// finite key-snapshot bound into `revalidation_dependencies`
+    /// JWKS turn each lookup into unbounded work. Keys are compiled once into a
+    /// `kid`-indexed map of pre-built [`DecodingKey`]s on construction. The
+    /// deadline is required rather than optional so every sealed assertion
+    /// carries a finite key-snapshot bound into `revalidation_dependencies`
     /// (NIP-FI.md:240-249).
     ///
     pub(crate) fn new(
@@ -120,11 +239,14 @@ impl AssertionKeySet {
         {
             return None;
         }
+        let keys = compile_jwks(&jwks);
         Some(Self {
-            issuer,
             generation,
-            jwks,
-            hard_deadline,
+            inner: Arc::new(AssertionKeySetInner {
+                issuer,
+                keys,
+                hard_deadline,
+            }),
         })
     }
 
@@ -144,7 +266,7 @@ impl AssertionKeySet {
 
     /// The exact `iss` this snapshot authenticates.
     pub fn issuer(&self) -> &str {
-        &self.issuer
+        &self.inner.issuer
     }
 
     /// The positive snapshot generation carried into `revalidation_dependencies`.
@@ -156,16 +278,40 @@ impl AssertionKeySet {
     /// oracles; not compiled into production builds.
     #[cfg(test)]
     pub(crate) fn hard_deadline(&self) -> chrono::DateTime<chrono::Utc> {
-        self.hard_deadline
+        self.inner.hard_deadline
     }
 
-    /// The authenticated JWKS for this issuer snapshot.
+    /// Look up the unique pre-compiled [`DecodingKey`] for `kid` and check its
+    /// algorithm/material compatibility with `token_algorithm`.
     ///
-    /// `pub(super)` so the command verifier in the same `nip_fi` module can
-    /// look up keys by `kid` without duplicating the key-selection logic.
-    /// External consumers cannot access key material through this path.
-    pub(super) fn jwks(&self) -> &JwkSet {
-        &self.jwks
+    /// `pub(super)` so the command verifier in the same `nip_fi` module shares
+    /// the exact same O(1) lookup and validation semantics. External consumers
+    /// cannot access key material through this path.
+    pub(super) fn decoding_key(
+        &self,
+        kid: &str,
+        token_algorithm: Algorithm,
+    ) -> Result<&DecodingKey, VerifierError> {
+        match self.inner.keys.get(kid) {
+            None | Some(CompiledKidEntry::Ambiguous) => Err(VerifierError::AmbiguousKeyId),
+            Some(CompiledKidEntry::Invalid) => Err(VerifierError::InvalidKey),
+            Some(CompiledKidEntry::Valid {
+                key_algorithm,
+                key_material,
+                decoding_key,
+            }) => {
+                // NIP-FI.md:166-169 rejects algorithm/key mismatch. The optional
+                // `alg` header is advisory; the key's actual material (`kty`/`crv`)
+                // is what signs.
+                let algorithm_ok =
+                    key_algorithm.is_none_or(|alg| jwk_algorithm_matches(alg, token_algorithm));
+                if algorithm_ok && key_material.matches(token_algorithm) {
+                    Ok(decoding_key)
+                } else {
+                    Err(VerifierError::InvalidKey)
+                }
+            }
+        }
     }
 }
 
@@ -374,13 +520,15 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
         // all precede key resolution (NIP-FI.md:151-171, :458-475). This is
         // round-3's offline-before-deferral guarantee at the pipeline's front
         // end.
-        enforce_compact_structure(token)?;
-        let header = parse_header(token)?;
-        enforce_signature_shape(token)?;
-        let signed_issuer = self.unverified_issuer(token)?;
+        let (header_seg, claims_seg, sig_seg) = split_compact_jws(token)?;
+        let header = parse_header_segment(header_seg)?;
+        enforce_signature_segment(sig_seg)?;
+        let (claims_bytes, claims) = decode_claims_segment(claims_seg)?;
+        let signed_issuer =
+            claim_str(&claims, "iss", MAX_SUBJECT_BYTES).ok_or(VerifierError::MalformedToken)?;
         let policy = self
             .registry
-            .policy_for_issuer(&signed_issuer)
+            .policy_for_issuer(signed_issuer)
             .ok_or(VerifierError::UnknownIssuer)?;
         // AssertIssuerAuthorized: an issuer not authorized for this community
         // is indistinguishable from an unknown one, and is rejected before
@@ -415,26 +563,23 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
         // masquerading as an availability failure (503) — see the deferral just
         // before sealing.
 
-        // Select exactly one matching key by `kid`.
-        let jwk = select_unique_jwk(&key_set.jwks, &header.kid)?;
-        validate_jwk(jwk, header.algorithm)?;
-        let key = DecodingKey::from_jwk(jwk).map_err(|_| VerifierError::InvalidKey)?;
+        // Select the unique pre-compiled key by `kid` and check algorithm/material.
+        let key = key_set.decoding_key(&header.kid, header.algorithm)?;
 
-        // Verify signature, `iss`, and `aud`. jsonwebtoken deserializes claims
-        // with last-wins duplicate handling, so its map is used only for the
-        // signature/iss/aud gate; every value the result depends on is read
-        // from `claims` below, our duplicate-rejecting parse of the same
-        // signature-authenticated payload bytes. A duplicate member fails that
-        // parse, so the two parses can never disagree on an accepted token.
-        let mut validation = Validation::new(header.algorithm);
-        validation.set_issuer(&[policy.issuer()]);
-        validation.set_audience(&[community.expected_aud()]);
-        validation.set_required_spec_claims(&["exp", "iat", "iss", "aud"]);
-        validation.validate_exp = false;
-        validation.validate_nbf = false;
-        decode::<Map<String, Value>>(token, &key, &validation)
-            .map_err(|_| VerifierError::InvalidSignatureOrClaims)?;
-        let claims = parse_unique_claims(token)?;
+        // Verify cryptographic signature and core spec claims (`iss`, `aud`,
+        // `exp`) directly against the already duplicate-checked `claims` map,
+        // without base64url-decoding or JSON-parsing the token a second time.
+        verify_signature_and_core_claims(
+            token,
+            header_seg,
+            claims_seg,
+            sig_seg,
+            &claims,
+            policy.issuer(),
+            &[community.expected_aud()],
+            key,
+            header.algorithm,
+        )?;
 
         enforce_claim_semantics(policy, &claims)?;
 
@@ -473,24 +618,10 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
         let profile_assertion = if profile_eligible {
             Some(super::public_profile::ProfileAssertion {
                 issued_at: parse_numeric_date(&claims["iat"])?,
-                profile: if owner.is_some() {
+                profile: if owner.is_some() || !claims.contains_key("nostr_public_profile") {
                     None
                 } else {
-                    token
-                        .split('.')
-                        .nth(1)
-                        .and_then(|segment| base64url_decode(segment).ok())
-                        .and_then(|bytes| {
-                            serde_json::from_slice::<
-                                std::collections::HashMap<String, Box<serde_json::value::RawValue>>,
-                            >(&bytes)
-                            .ok()
-                        })
-                        .and_then(|raw| {
-                            raw.get("nostr_public_profile").and_then(|value| {
-                                super::public_profile::PublicProfile::from_json(value.get())
-                            })
-                        })
+                    extract_public_profile(&claims_bytes)
                 },
             })
         } else {
@@ -509,16 +640,11 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
             RevalidationDependencies::new(
                 header.kid,
                 key_set.generation(),
-                key_set.hard_deadline,
+                key_set.inner.hard_deadline,
                 token.to_owned(),
             ),
         )
         .with_profile_assertion(profile_assertion))
-    }
-
-    fn unverified_issuer(&self, token: &str) -> Result<String, VerifierError> {
-        let claims = parse_unique_claims(token)?;
-        claim_string(&claims, "iss", MAX_SUBJECT_BYTES).map_err(|_| VerifierError::MalformedToken)
     }
 
     fn check_time_and_deadlines(
@@ -554,10 +680,10 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
 
         // offline authority deadline = min(exp, iat + max_age, key hard deadline).
         let mut deadlines = vec![exp, checked_add(iat, max_age)?];
-        if now >= key_set.hard_deadline {
+        if now >= key_set.inner.hard_deadline {
             return Err(VerifierError::Expired);
         }
-        deadlines.push(key_set.hard_deadline);
+        deadlines.push(key_set.inner.hard_deadline);
         // `current-status` adds a runtime status deadline in a later PR; the
         // offline deadlines computed here always bound it.
         debug_assert!(matches!(
@@ -691,22 +817,27 @@ pub(super) struct ParsedHeader {
     pub(super) typ: Option<String>,
 }
 
-/// Reject any token that is not exactly three compact-JWS segments.
+/// Split a compact JWS into its exact three dot-separated segments
+/// `(header, claims, signature)`.
 ///
 /// This is a bounded, dependency-independent shape check run before key-source
-/// lookup: two- or four-segment garbage (which the header/claims parsers, each
-/// reading a single fixed segment, would otherwise carry past the outage seam)
-/// is classified as malformed evidence (403), never as an unreadable snapshot
-/// (503). The signature segment's well-formedness — non-empty and valid
-/// base64url — is validated separately by [`enforce_signature_shape`] after
-/// header parsing, so that no structurally malformed token can defer to the
-/// key-source lookup and masquerade as a 503 outage (NIP-FI.md:151-171).
-pub(super) fn enforce_compact_structure(token: &str) -> Result<(), VerifierError> {
-    if token.split('.').count() == 3 {
-        Ok(())
-    } else {
-        Err(VerifierError::MalformedToken)
+/// lookup: two- or four-segment garbage is classified as malformed evidence
+/// (403), never as an unreadable snapshot (503). The signature segment's
+/// well-formedness — non-empty and valid base64url — is validated separately by
+/// [`enforce_signature_segment`] after header parsing, so that no structurally
+/// malformed token can defer to the key-source lookup and masquerade as a 503
+/// outage (NIP-FI.md:151-171).
+pub(super) fn split_compact_jws(token: &str) -> Result<(&str, &str, &str), VerifierError> {
+    let (signing_input, signature) = token
+        .rsplit_once('.')
+        .ok_or(VerifierError::MalformedToken)?;
+    let (header, claims) = signing_input
+        .split_once('.')
+        .ok_or(VerifierError::MalformedToken)?;
+    if claims.contains('.') {
+        return Err(VerifierError::MalformedToken);
     }
+    Ok((header, claims, signature))
 }
 
 /// Reject a missing or malformed signature segment before key-source lookup.
@@ -715,24 +846,20 @@ pub(super) fn enforce_compact_structure(token: &str) -> Result<(), VerifierError
 /// non-empty and valid base64url. Only cryptographic *validity* of the
 /// signature needs the resolved key, so an empty or non-base64url signature is
 /// malformed evidence (403) and must not defer to the outage seam (503). Run
-/// after [`parse_header`], so `alg=none`'s empty-signature token is already
-/// rejected at header parsing (unsupported algorithm) before this distinction
-/// matters (NIP-FI.md:151-171).
-pub(super) fn enforce_signature_shape(token: &str) -> Result<(), VerifierError> {
-    let signature = token
-        .split('.')
-        .nth(2)
-        .filter(|s| !s.is_empty())
-        .ok_or(VerifierError::MalformedToken)?;
+/// after [`parse_header_segment`], so `alg=none`'s empty-signature token is
+/// already rejected at header parsing (unsupported algorithm) before this
+/// distinction matters (NIP-FI.md:151-171).
+pub(super) fn enforce_signature_segment(signature: &str) -> Result<(), VerifierError> {
+    if signature.is_empty() {
+        return Err(VerifierError::MalformedToken);
+    }
     base64url_decode(signature).map(|_| ())
 }
 
-pub(super) fn parse_header(token: &str) -> Result<ParsedHeader, VerifierError> {
-    let segment = token
-        .split('.')
-        .next()
-        .filter(|s| !s.is_empty())
-        .ok_or(VerifierError::MalformedToken)?;
+pub(super) fn parse_header_segment(segment: &str) -> Result<ParsedHeader, VerifierError> {
+    if segment.is_empty() {
+        return Err(VerifierError::MalformedToken);
+    }
     let bytes = base64url_decode(segment)?;
     let header = parse_unique_object(&bytes)?;
 
@@ -764,11 +891,110 @@ pub(super) fn parse_header(token: &str) -> Result<ParsedHeader, VerifierError> {
         Some(_) => return Err(VerifierError::MalformedToken),
     };
 
+    // Enforce typed JOSE header parity with `jsonwebtoken::Header` (for example,
+    // rejecting non-string `cty`/`jku`/`x5u` or malformed `jwk`/`x5c` fields)
+    // after NIP-FI-specific header checks so existing error precedence stays intact.
+    serde_json::from_slice::<jsonwebtoken::Header>(&bytes)
+        .map_err(|_| VerifierError::MalformedToken)?;
+
     Ok(ParsedHeader {
         algorithm,
         kid,
         typ,
     })
+}
+
+/// Base64url-decode the claims segment once and parse it as a JSON object with
+/// unique member names, returning both the raw decoded JSON bytes (for
+/// duplicate-checked nested profile extraction) and the parsed claims map.
+pub(super) fn decode_claims_segment(
+    segment: &str,
+) -> Result<(Vec<u8>, Map<String, Value>), VerifierError> {
+    if segment.is_empty() {
+        return Err(VerifierError::MalformedToken);
+    }
+    let bytes = base64url_decode(segment)?;
+    let claims = parse_unique_object(&bytes)?;
+    Ok((bytes, claims))
+}
+
+/// Verify the cryptographic signature over `header_seg.claims_seg` and enforce
+/// the required core spec claims (`iss`, `aud`, `exp`) against the already
+/// duplicate-checked `claims` map.
+///
+/// Uses [`jsonwebtoken::crypto::verify`] directly instead of
+/// `jsonwebtoken::decode` so the header and claims are not base64url-decoded
+/// or JSON-parsed a second time.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_signature_and_core_claims<S: AsRef<str>>(
+    token: &str,
+    header_seg: &str,
+    claims_seg: &str,
+    sig_seg: &str,
+    claims: &Map<String, Value>,
+    expected_iss: &str,
+    expected_auds: &[S],
+    key: &DecodingKey,
+    algorithm: Algorithm,
+) -> Result<(), VerifierError> {
+    let signing_input = &token.as_bytes()[..header_seg.len() + 1 + claims_seg.len()];
+    debug_assert_eq!(signing_input[header_seg.len()], b'.');
+    let sig_valid = jsonwebtoken::crypto::verify(sig_seg, signing_input, key, algorithm)
+        .map_err(|_| VerifierError::InvalidSignatureOrClaims)?;
+    if !sig_valid {
+        return Err(VerifierError::InvalidSignatureOrClaims);
+    }
+
+    // Core spec claims previously checked by `jsonwebtoken::decode` with
+    // `required_spec_claims = {"exp", "iat", "iss", "aud"}`, `validate_exp = false`,
+    // `validate_nbf = false`:
+    //   - `exp` must be present and representable as a non-negative finite
+    //     NumericDate in `[0, u64::MAX]`, matching `jsonwebtoken::validation::numeric_type`.
+    //   - `iss` must equal `expected_iss`.
+    //   - `aud` must be a string or array of strings intersecting `expected_auds`.
+    let exp_ok = claims.get("exp").is_some_and(|v| {
+        v.as_u64().is_some()
+            || v.as_f64()
+                .is_some_and(|f| f.is_finite() && f >= 0.0 && f < (u64::MAX as f64))
+    });
+    if !exp_ok {
+        return Err(VerifierError::InvalidSignatureOrClaims);
+    }
+
+    if claims.get("iss").and_then(Value::as_str) != Some(expected_iss) {
+        return Err(VerifierError::InvalidSignatureOrClaims);
+    }
+
+    let aud_ok = match claims.get("aud") {
+        Some(Value::String(s)) => expected_auds.iter().any(|a| a.as_ref() == s),
+        Some(Value::Array(arr)) => {
+            arr.iter().all(Value::is_string)
+                && arr.iter().any(|v| {
+                    v.as_str()
+                        .is_some_and(|s| expected_auds.iter().any(|a| a.as_ref() == s))
+                })
+        }
+        _ => false,
+    };
+    if !aud_ok {
+        return Err(VerifierError::InvalidSignatureOrClaims);
+    }
+
+    Ok(())
+}
+
+/// Extract the optional `nostr_public_profile` raw JSON subslice directly from
+/// the already-decoded claims bytes without allocating a map of all claims.
+fn extract_public_profile(claims_bytes: &[u8]) -> Option<super::public_profile::PublicProfile> {
+    #[derive(serde::Deserialize)]
+    struct RawPublicProfileClaim<'a> {
+        #[serde(default, borrow)]
+        nostr_public_profile: Option<&'a serde_json::value::RawValue>,
+    }
+
+    let raw = serde_json::from_slice::<RawPublicProfileClaim<'_>>(claims_bytes).ok()?;
+    let value = raw.nostr_public_profile?;
+    super::public_profile::PublicProfile::from_json(value.get())
 }
 
 fn parse_algorithm(alg: &str) -> Result<Algorithm, VerifierError> {
@@ -910,80 +1136,6 @@ fn capture_capabilities(
     CanonicalCapabilities::from_pairs(entries)
 }
 
-pub(super) fn select_unique_jwk<'a>(jwks: &'a JwkSet, kid: &str) -> Result<&'a Jwk, VerifierError> {
-    let mut matching = jwks
-        .keys
-        .iter()
-        .filter(|jwk| jwk.common.key_id.as_deref() == Some(kid));
-    let jwk = matching.next().ok_or(VerifierError::AmbiguousKeyId)?;
-    if matching.next().is_some() {
-        return Err(VerifierError::AmbiguousKeyId);
-    }
-    Ok(jwk)
-}
-
-pub(super) fn validate_jwk(jwk: &Jwk, token_algorithm: Algorithm) -> Result<(), VerifierError> {
-    let usage_ok = jwk
-        .common
-        .public_key_use
-        .as_ref()
-        .is_none_or(|use_| use_ == &PublicKeyUse::Signature);
-    // NIP-FI.md:166-169 rejects incompatible JWK usage. When `key_ops` is
-    // present it MUST authorize `verify`; a key restricted to other operations
-    // (for example `encrypt`) cannot validate an assertion signature.
-    let key_ops_ok = jwk
-        .common
-        .key_operations
-        .as_ref()
-        .is_none_or(|ops| ops.contains(&KeyOperations::Verify));
-    let algorithm_ok = jwk
-        .common
-        .key_algorithm
-        .is_none_or(|alg| jwk_algorithm_matches(alg, token_algorithm));
-    // NIP-FI.md:166-169 rejects algorithm/key mismatch. The optional `alg`
-    // header is advisory; the key's actual material (`kty`/`crv`) is what
-    // signs. Bind the selected JOSE algorithm to the required key family and
-    // curve so a JWK declaring, say, `alg=ES256` over P-384 material (or any
-    // cross-family/cross-curve substitution) cannot verify an ES256 token.
-    if usage_ok
-        && key_ops_ok
-        && algorithm_ok
-        && key_material_matches(&jwk.algorithm, token_algorithm)
-    {
-        Ok(())
-    } else {
-        Err(VerifierError::InvalidKey)
-    }
-}
-
-/// Bind a JOSE signature algorithm to the JWK key family and curve it requires.
-/// Every algorithm the policy can accept (`is_asymmetric_algorithm`) has an
-/// exact key-material shape; anything else denies.
-fn key_material_matches(params: &AlgorithmParameters, token: Algorithm) -> bool {
-    match token {
-        Algorithm::ES256 => is_ec_curve(params, EllipticCurve::P256),
-        Algorithm::ES384 => is_ec_curve(params, EllipticCurve::P384),
-        Algorithm::EdDSA => is_okp_curve(params, EllipticCurve::Ed25519),
-        Algorithm::RS256
-        | Algorithm::RS384
-        | Algorithm::RS512
-        | Algorithm::PS256
-        | Algorithm::PS384
-        | Algorithm::PS512 => matches!(params, AlgorithmParameters::RSA(_)),
-        // Symmetric and `none` never reach key selection (rejected at header
-        // parse); deny defensively rather than accept unknown material.
-        Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => false,
-    }
-}
-
-fn is_ec_curve(params: &AlgorithmParameters, curve: EllipticCurve) -> bool {
-    matches!(params, AlgorithmParameters::EllipticCurve(ec) if ec.curve == curve)
-}
-
-fn is_okp_curve(params: &AlgorithmParameters, curve: EllipticCurve) -> bool {
-    matches!(params, AlgorithmParameters::OctetKeyPair(okp) if okp.curve == curve)
-}
-
 fn jwk_algorithm_matches(key: KeyAlgorithm, token: Algorithm) -> bool {
     matches!(
         (key, token),
@@ -999,17 +1151,21 @@ fn jwk_algorithm_matches(key: KeyAlgorithm, token: Algorithm) -> bool {
     )
 }
 
-fn claim_string(
-    claims: &Map<String, Value>,
-    claim: &str,
-    max_len: usize,
-) -> Result<String, VerifierError> {
+fn claim_str<'a>(claims: &'a Map<String, Value>, claim: &str, max_len: usize) -> Option<&'a str> {
     // Exact bytes: no trimming or canonicalization. `iss`/`sub` are identity
     // components; distinct byte strings must stay distinct.
     claims
         .get(claim)
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty() && v.len() <= max_len)
+}
+
+fn claim_string(
+    claims: &Map<String, Value>,
+    claim: &str,
+    max_len: usize,
+) -> Result<String, VerifierError> {
+    claim_str(claims, claim, max_len)
         .map(str::to_owned)
         .ok_or(VerifierError::ClaimRejected)
 }
@@ -1077,23 +1233,13 @@ fn checked_add(at: DateTime<Utc>, delta: chrono::Duration) -> Result<DateTime<Ut
         .ok_or(VerifierError::InvalidTimeBounds)
 }
 
-/// Parse the claims segment as a JSON object, rejecting any duplicate member.
-pub(super) fn parse_unique_claims(token: &str) -> Result<Map<String, Value>, VerifierError> {
-    let segment = token
-        .split('.')
-        .nth(1)
-        .filter(|s| !s.is_empty())
-        .ok_or(VerifierError::MalformedToken)?;
-    let bytes = base64url_decode(segment)?;
-    parse_unique_object(&bytes)
-}
-
 /// Deserialize a JSON object, denying a repeated key. `serde_json`'s default
 /// `Map` deserialization is last-wins, which would let a duplicate `alg`,
 /// `typ`, `iss`, `sub`, or time member be interpreted differently than a
 /// verifier that reads the first occurrence — a parser-differential ambiguity
 /// (NIP-FI.md, "rejects ambiguous protected-header or claim members"). This
-/// visitor rejects the second occurrence outright.
+/// visitor rejects the second occurrence outright without maintaining a second
+/// key set or cloning keys.
 fn parse_unique_object(bytes: &[u8]) -> Result<Map<String, Value>, VerifierError> {
     struct UniqueObject;
 
@@ -1106,9 +1252,8 @@ fn parse_unique_object(bytes: &[u8]) -> Result<Map<String, Value>, VerifierError
 
         fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
             let mut map = Map::new();
-            let mut seen = BTreeSet::new();
             while let Some(key) = access.next_key::<String>()? {
-                if !seen.insert(key.clone()) {
+                if map.contains_key(&key) {
                     return Err(A::Error::custom("duplicate member"));
                 }
                 let value = access.next_value::<Value>()?;

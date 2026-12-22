@@ -41,34 +41,31 @@ pub fn compute_hash(entry: &AuditEntry) -> Result<[u8; 32], AuditError> {
 }
 
 fn compute_tlv_hash(entry: &AuditEntry) -> Result<[u8; 32], AuditError> {
-    let mut encoded = b"buzz:audit:v2\0".to_vec();
-    append_tlv(&mut encoded, 1, entry.community_id.as_bytes());
-    append_tlv(&mut encoded, 2, &entry.seq.to_be_bytes());
-    append_tlv(
-        &mut encoded,
-        3,
-        to_storage_precision(entry.created_at)
-            .to_rfc3339()
-            .as_bytes(),
-    );
-    append_tlv(&mut encoded, 4, entry.action.as_str().as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(b"buzz:audit:v2\0");
+    hash_tlv(&mut hasher, 1, entry.community_id.as_bytes());
+    hash_tlv(&mut hasher, 2, &entry.seq.to_be_bytes());
+    let created_at = to_storage_precision(entry.created_at).to_rfc3339();
+    hash_tlv(&mut hasher, 3, created_at.as_bytes());
+    hash_tlv(&mut hasher, 4, entry.action.as_str().as_bytes());
     if let Some(pk) = &entry.actor_pubkey {
-        append_tlv(&mut encoded, 5, pk);
+        hash_tlv(&mut hasher, 5, pk);
     }
     if let Some(id) = &entry.object_id {
-        append_tlv(&mut encoded, 6, id.as_bytes());
+        hash_tlv(&mut hasher, 6, id.as_bytes());
     }
-    append_tlv(&mut encoded, 7, canonical_json(&entry.detail)?.as_bytes());
+    let detail = canonical_json_bytes(&entry.detail)?;
+    hash_tlv(&mut hasher, 7, &detail);
     if let Some(hash) = &entry.prev_hash {
-        append_tlv(&mut encoded, 8, hash);
+        hash_tlv(&mut hasher, 8, hash);
     }
-    Ok(Sha256::digest(encoded).into())
+    Ok(hasher.finalize().into())
 }
 
-fn append_tlv(encoded: &mut Vec<u8>, tag: u8, value: &[u8]) {
-    encoded.push(tag);
-    encoded.extend_from_slice(&(value.len() as u64).to_be_bytes());
-    encoded.extend_from_slice(value);
+fn hash_tlv(hasher: &mut Sha256, tag: u8, value: &[u8]) {
+    hasher.update([tag]);
+    hasher.update((value.len() as u64).to_be_bytes());
+    hasher.update(value);
 }
 
 // Preserve historical digests. This encoding retains its original ambiguity;
@@ -98,7 +95,8 @@ fn compute_legacy_hash(entry: &AuditEntry) -> Result<[u8; 32], AuditError> {
         }
         None => hasher.update([0u8]),
     }
-    hasher.update(canonical_json(&entry.detail)?.as_bytes());
+    let detail = canonical_json_bytes(&entry.detail)?;
+    hasher.update(&detail);
     match &entry.prev_hash {
         Some(h) => hasher.update(h),
         None => hasher.update(GENESIS_HASH),
@@ -106,46 +104,59 @@ fn compute_legacy_hash(entry: &AuditEntry) -> Result<[u8; 32], AuditError> {
     Ok(hasher.finalize().into())
 }
 
-/// Serialize a JSON value with sorted object keys for deterministic output.
+/// Serialize a JSON value with sorted object keys into a single reusable byte
+/// buffer for deterministic output.
 ///
 /// Propagates any scalar serialization error rather than substituting a
 /// placeholder — a hash must never silently stand in an empty value for a real
 /// payload.
+fn canonical_json_bytes(value: &serde_json::Value) -> Result<Vec<u8>, serde_json::Error> {
+    let mut out = Vec::new();
+    write_canonical_json(&mut out, value)?;
+    Ok(out)
+}
+
+#[cfg(test)]
 fn canonical_json(value: &serde_json::Value) -> Result<String, serde_json::Error> {
+    let bytes = canonical_json_bytes(value)?;
+    Ok(String::from_utf8(bytes).expect("serde_json emits valid UTF-8"))
+}
+
+fn write_canonical_json(
+    out: &mut Vec<u8>,
+    value: &serde_json::Value,
+) -> Result<(), serde_json::Error> {
     use serde_json::Value;
-    use std::collections::BTreeMap;
 
     match value {
         Value::Object(map) => {
-            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            let mut out = String::from("{");
-            let mut first = true;
-            for (k, v) in &sorted {
-                if !first {
-                    out.push(',');
+            let mut entries: Vec<(&str, &Value)> = Vec::with_capacity(map.len());
+            entries.extend(map.iter().map(|(k, v)| (k.as_str(), v)));
+            entries.sort_unstable_by_key(|(a, _)| *a);
+            out.push(b'{');
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
                 }
-                first = false;
-                out.push_str(&serde_json::to_string(k)?);
-                out.push(':');
-                out.push_str(&canonical_json(v)?);
+                serde_json::to_writer(&mut *out, k)?;
+                out.push(b':');
+                write_canonical_json(out, v)?;
             }
-            out.push('}');
-            Ok(out)
+            out.push(b'}');
+            Ok(())
         }
         Value::Array(arr) => {
-            let mut out = String::from("[");
-            let mut first = true;
-            for v in arr {
-                if !first {
-                    out.push(',');
+            out.push(b'[');
+            for (i, v) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
                 }
-                first = false;
-                out.push_str(&canonical_json(v)?);
+                write_canonical_json(out, v)?;
             }
-            out.push(']');
-            Ok(out)
+            out.push(b']');
+            Ok(())
         }
-        other => serde_json::to_string(other),
+        other => serde_json::to_writer(&mut *out, other),
     }
 }
 
@@ -355,5 +366,43 @@ mod tests {
         let a = serde_json::json!({"z": 1, "a": 2, "m": 3});
         let b = serde_json::json!({"a": 2, "m": 3, "z": 1});
         assert_eq!(canonical_json(&a).unwrap(), canonical_json(&b).unwrap());
+    }
+
+    #[test]
+    fn canonical_json_and_streaming_tlv_match_reference_encoding() {
+        let detail = serde_json::json!({
+            "z": [true, false, null, -42, 3.5, "line1\n\"quoted\"\\é🦀"],
+            "a": {"c": 1, "b": {"y": "yes", "x": []}},
+            "m\"k": {}
+        });
+        let canonical = canonical_json(&detail).unwrap();
+        assert_eq!(
+            canonical,
+            r#"{"a":{"b":{"x":[],"y":"yes"},"c":1},"m\"k":{},"z":[true,false,null,-42,3.5,"line1\n\"quoted\"\\é🦀"]}"#
+        );
+
+        let mut entry = sample_entry();
+        entry.detail = detail;
+        entry.prev_hash = Some(vec![0x42; 32]);
+
+        // Reference buffered TLV preimage to prove byte-for-byte streaming equivalence.
+        let mut expected_preimage = b"buzz:audit:v2\0".to_vec();
+        let mut push_tlv = |tag: u8, val: &[u8]| {
+            expected_preimage.push(tag);
+            expected_preimage.extend_from_slice(&(val.len() as u64).to_be_bytes());
+            expected_preimage.extend_from_slice(val);
+        };
+        push_tlv(1, entry.community_id.as_bytes());
+        push_tlv(2, &entry.seq.to_be_bytes());
+        let ts = to_storage_precision(entry.created_at).to_rfc3339();
+        push_tlv(3, ts.as_bytes());
+        push_tlv(4, entry.action.as_str().as_bytes());
+        push_tlv(5, entry.actor_pubkey.as_deref().unwrap());
+        push_tlv(6, entry.object_id.as_deref().unwrap().as_bytes());
+        push_tlv(7, canonical.as_bytes());
+        push_tlv(8, entry.prev_hash.as_deref().unwrap());
+
+        let expected_hash: [u8; 32] = Sha256::digest(&expected_preimage).into();
+        assert_eq!(compute_hash(&entry).unwrap(), expected_hash);
     }
 }

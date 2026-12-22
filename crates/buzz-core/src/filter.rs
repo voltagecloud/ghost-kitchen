@@ -7,6 +7,21 @@ use nostr::Filter;
 use crate::channel::LEGACY_CHANNEL_TYPES;
 use crate::event::StoredEvent;
 
+const H_TAG: nostr::SingleLetterTag = nostr::SingleLetterTag::lowercase(nostr::Alphabet::H);
+const P_TAG: nostr::SingleLetterTag = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
+const T_TAG: nostr::SingleLetterTag = nostr::SingleLetterTag::lowercase(nostr::Alphabet::T);
+
+fn is_workflow_owner_attribution_tag(tag: &nostr::Tag) -> bool {
+    matches!(tag.as_slice(), [name, _, _, marker, ..] if name == "p" && marker == "owner")
+}
+
+fn event_has_workflow_marker(event: &nostr::Event) -> bool {
+    event
+        .tags
+        .iter()
+        .any(|tag| tag.as_slice() == ["buzz:workflow", "true"])
+}
+
 /// Whether `tag` attributes a workflow message to its owner instead of
 /// mentioning them: `["p", <owner>, "", "owner"]` on an event marked
 /// `["buzz:workflow", "true"]`. The relay names the owner that way so clients
@@ -16,11 +31,7 @@ use crate::event::StoredEvent;
 /// other `p` tags with a fourth field, such as NIP-29 roster roles. An author
 /// who marks a tag only withholds a mention they could have left out.
 pub fn is_workflow_owner_attribution(event: &nostr::Event, tag: &nostr::Tag) -> bool {
-    matches!(tag.as_slice(), [name, _, _, marker, ..] if name == "p" && marker == "owner")
-        && event
-            .tags
-            .iter()
-            .any(|tag| tag.as_slice() == ["buzz:workflow", "true"])
+    is_workflow_owner_attribution_tag(tag) && event_has_workflow_marker(event)
 }
 
 /// Returns `true` if the event matches any of the provided NIP-01 filters.
@@ -78,16 +89,7 @@ pub fn notice_channel_types(filter: &Filter) -> Option<Vec<String>> {
         .map(|values| values.iter().map(ToString::to_string).collect())
 }
 
-/// Whether a filter whose visible types are `visible` (see
-/// [`notice_channel_types`]) may see membership notice `event`.
-///
-/// A tagged notice matches when one of its types is visible. An untagged
-/// notice is a legacy type, so it matches when a legacy type is visible.
-pub fn notice_visible(visible: Option<&[String]>, event: &nostr::Event) -> bool {
-    let is_visible = |channel_type: &str| match visible {
-        Some(types) => types.iter().any(|t| t == channel_type),
-        None => LEGACY_CHANNEL_TYPES.contains(&channel_type),
-    };
+fn notice_visible_with(is_visible: impl Fn(&str) -> bool, event: &nostr::Event) -> bool {
     let mut tagged = false;
     for tag in event.tags.iter() {
         let tag = tag.as_slice();
@@ -105,6 +107,21 @@ pub fn notice_visible(visible: Option<&[String]>, event: &nostr::Event) -> bool 
     !tagged && LEGACY_CHANNEL_TYPES.iter().any(|t| is_visible(t))
 }
 
+/// Whether a filter whose visible types are `visible` (see
+/// [`notice_channel_types`]) may see membership notice `event`.
+///
+/// A tagged notice matches when one of its types is visible. An untagged
+/// notice is a legacy type, so it matches when a legacy type is visible.
+pub fn notice_visible(visible: Option<&[String]>, event: &nostr::Event) -> bool {
+    notice_visible_with(
+        |channel_type| match visible {
+            Some(types) => types.iter().any(|t| t == channel_type),
+            None => LEGACY_CHANNEL_TYPES.contains(&channel_type),
+        },
+        event,
+    )
+}
+
 fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
     // Team status is opt-in structured state, never an ordinary message feed.
     if crate::kind::event_kind_u32(&ev.event) == crate::kind::KIND_TEAM_AGENT_STATUS
@@ -119,8 +136,18 @@ fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
     // A membership notice's `#t` is its channel type, matched by the notice
     // rule above instead of the plain tag match below.
     let notice = is_membership_notice(&ev.event);
-    if notice && !notice_visible(notice_channel_types(f).as_deref(), &ev.event) {
-        return false;
+    if notice {
+        let visible_types = f.generic_tags.get(&T_TAG);
+        let visible = notice_visible_with(
+            |channel_type| match visible_types {
+                Some(types) => types.contains(channel_type),
+                None => LEGACY_CHANNEL_TYPES.contains(&channel_type),
+            },
+            &ev.event,
+        );
+        if !visible {
+            return false;
+        }
     }
 
     if let Some(kinds) = &f.kinds {
@@ -147,41 +174,48 @@ fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
         }
     }
 
-    // NIP-01 allows prefix matching on event IDs.
     if let Some(ids) = &f.ids {
-        let event_id_hex = ev.event.id.to_hex();
-        if !ids.iter().any(|id| event_id_hex.starts_with(&id.to_hex())) {
+        if !ids.contains(&ev.event.id) {
             return false;
         }
     }
 
+    let has_workflow_marker =
+        f.generic_tags.contains_key(&P_TAG) && event_has_workflow_marker(&ev.event);
+
     for (tag_key, tag_values) in f.generic_tags.iter() {
-        let tag_key_str = tag_key.to_string();
-        if notice && tag_key_str == NOTICE_CHANNEL_TYPE_TAG {
+        if notice && *tag_key == T_TAG {
             continue;
         }
-        let has_match = tag_values.iter().any(|filter_val| {
-            ev.event
+        let target_kind = nostr::TagKind::SingleLetter(*tag_key);
+        let skip_owner_attribution = has_workflow_marker && *tag_key == P_TAG;
+        let has_match = !tag_values.is_empty()
+            && ev
+                .event
                 .tags
                 .iter()
                 .filter(|t| {
-                    t.kind().to_string() == tag_key_str
-                        && !is_workflow_owner_attribution(&ev.event, t)
+                    t.kind() == target_kind
+                        && !(skip_owner_attribution && is_workflow_owner_attribution_tag(t))
                 })
                 .filter_map(|t| t.content())
-                .any(|event_val| event_val == filter_val.as_str())
-        });
+                .any(|event_val| tag_values.contains(event_val));
         // Fallback for #h (channel) filters: some events (reactions kind:7,
         // deletions kind:5) derive their channel from the target event and
         // don't carry an h-tag themselves. Use StoredEvent.channel_id as a
         // fallback ONLY when the event has no h-tags at all — if the event
         // has explicit h-tags, those are authoritative and must match.
-        if !has_match && tag_key_str == "h" {
-            let event_has_h_tags = ev.event.tags.iter().any(|t| t.kind().to_string() == "h");
+        if !has_match && *tag_key == H_TAG {
+            let event_has_h_tags = ev
+                .event
+                .tags
+                .iter()
+                .any(|t| t.as_slice().first().map(String::as_str) == Some("h"));
             if !event_has_h_tags {
                 if let Some(ch_id) = ev.channel_id {
-                    let ch_str = ch_id.to_string();
-                    if !tag_values.iter().any(|v| v.as_str() == ch_str) {
+                    let mut buf = uuid::Uuid::encode_buffer();
+                    let ch_str: &str = ch_id.hyphenated().encode_lower(&mut buf);
+                    if !tag_values.contains(ch_str) {
                         return false;
                     }
                 } else {
@@ -581,5 +615,69 @@ mod tests {
         ));
         // Untagged, it reaches no one.
         assert!(!reader_authorized_for_event(&control(vec![]), &recipient));
+    }
+
+    #[test]
+    fn filter_match_one_ids_and_case_sensitive_single_letter_tags() {
+        let keys = Keys::generate();
+        let event = EventBuilder::new(Kind::TextNote, "hello")
+            .tags([
+                Tag::parse(["t", "rust"]).unwrap(),
+                Tag::parse(["T", "RUST"]).unwrap(),
+            ])
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let id = event.id;
+        let stored = StoredEvent::with_received_at(event, Utc::now(), None, true);
+
+        // Exact EventId matching via BTreeSet::contains.
+        assert!(filters_match(&[Filter::new().id(id)], &stored));
+        assert!(!filters_match(
+            &[Filter::new().id(nostr::EventId::all_zeros())],
+            &stored
+        ));
+
+        // Lowercase vs uppercase single-letter tag kinds remain distinct.
+        let lower_hit = Filter::new().custom_tags(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::T),
+            ["rust"],
+        );
+        let lower_miss = Filter::new().custom_tags(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::T),
+            ["RUST"],
+        );
+        let upper_hit = Filter::new().custom_tags(
+            nostr::SingleLetterTag::uppercase(nostr::Alphabet::T),
+            ["RUST"],
+        );
+        let upper_miss = Filter::new().custom_tags(
+            nostr::SingleLetterTag::uppercase(nostr::Alphabet::T),
+            ["rust"],
+        );
+        assert!(filters_match(&[lower_hit], &stored));
+        assert!(!filters_match(&[lower_miss], &stored));
+        assert!(filters_match(&[upper_hit], &stored));
+        assert!(!filters_match(&[upper_miss], &stored));
+    }
+
+    #[test]
+    fn h_tag_fallback_matches_canonical_lowercase_uuid_only() {
+        let channel_id = uuid::Uuid::parse_str("0b6c1f0e-2a7d-4c1e-9f3a-5d2b8e4c7a10").unwrap();
+        let keys = Keys::generate();
+        let reaction = EventBuilder::new(Kind::Reaction, "+")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let stored = StoredEvent::with_received_at(reaction, Utc::now(), Some(channel_id), true);
+
+        let lower = Filter::new().custom_tags(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
+            ["0b6c1f0e-2a7d-4c1e-9f3a-5d2b8e4c7a10"],
+        );
+        let upper = Filter::new().custom_tags(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
+            ["0B6C1F0E-2A7D-4C1E-9F3A-5D2B8E4C7A10"],
+        );
+        assert!(filters_match(&[lower], &stored));
+        assert!(!filters_match(&[upper], &stored));
     }
 }

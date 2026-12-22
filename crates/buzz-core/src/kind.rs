@@ -156,12 +156,20 @@ pub fn is_author_only_event_kind(event: &nostr::Event) -> bool {
 /// `"+30300"`), so this agrees with SQL that matches the tag value as text.
 pub fn k_tag_kinds(event: &nostr::Event) -> impl Iterator<Item = u32> + '_ {
     event.tags.iter().filter_map(|tag| match tag.as_slice() {
-        [name, value, ..] if name == "k" => value
-            .parse::<u32>()
-            .ok()
-            .filter(|kind| kind.to_string() == *value),
+        [name, value, ..] if name == "k" => parse_canonical_u32(value),
         _ => None,
     })
+}
+
+fn parse_canonical_u32(value: &str) -> Option<u32> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return None;
+    }
+    value.parse::<u32>().ok()
 }
 
 /// Kinds that require a result-level read gate beyond the filter-layer
@@ -1380,6 +1388,33 @@ mod tests {
         assert!(is_parameterized_replaceable(KIND_AGENT_SHARING_CHOICE));
         assert!(!is_shared_gated_kind(KIND_AGENT_SHARING_CHOICE));
         assert!(!P_GATED_KINDS.contains(&KIND_AGENT_SHARING_CHOICE));
+    }
+
+    #[test]
+    fn k_tag_kinds_canonical_decimal_edge_cases() {
+        let ev = make_event_of_kind(
+            KIND_DELETION,
+            &[
+                &["k", "0"],
+                &["k", "9", "extra"],
+                &["k", "30300"],
+                &["k", "4294967295"],
+                &["k", ""],
+                &["k", "00"],
+                &["k", "01"],
+                &["k", "030300"],
+                &["k", "+1"],
+                &["k", "-1"],
+                &["k", " 1"],
+                &["k", "1 "],
+                &["k", "4294967296"],
+                &["k", "not-a-kind"],
+                &["k"],
+                &["p", "30300"],
+            ],
+        );
+        let kinds: Vec<u32> = k_tag_kinds(&ev).collect();
+        assert_eq!(kinds, vec![0, 9, 30300, u32::MAX]);
     }
 
     #[test]

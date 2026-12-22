@@ -108,17 +108,27 @@ pub(crate) fn push_visibility(qb: &mut QueryBuilder<Postgres>, prefix: &str, q: 
     let table = if prefix.is_empty() { "events" } else { "e" };
     let explicit = q.ids.is_some() || q.kinds.as_ref().is_some_and(|k| k.contains(&30623));
     let Some(reader) = q.team_status_reader.as_ref().filter(|_| explicit) else {
-        qb.push(format!(" AND {table}.kind <> 30623"));
+        qb.push(format_args!(" AND {table}.kind <> 30623"));
         return;
     };
-    qb.push(format!(" AND ({table}.kind <> 30623 OR ("));
-    qb.push(format!("{table}.tags @> jsonb_build_array(jsonb_build_array('community', {table}.community_id::text)) "));
-    qb.push(format!("AND EXISTS(SELECT 1 FROM channels c WHERE c.community_id={table}.community_id AND c.id={table}.channel_id AND c.deleted_at IS NULL AND c.archived_at IS NULL AND c.channel_type IN ('stream','forum') AND (c.visibility <> 'private' OR EXISTS(SELECT 1 FROM channel_members cm WHERE cm.community_id=c.community_id AND cm.channel_id=c.id AND cm.removed_at IS NULL AND cm.pubkey="));
-    qb.push_bind(reader.clone());
+    qb.push(format_args!(" AND ({table}.kind <> 30623 OR ("));
+    qb.push(format_args!(
+        "{table}.tags @> jsonb_build_array(jsonb_build_array('community', {table}.community_id::text)) "
+    ));
+    qb.push(format_args!(
+        "AND EXISTS(SELECT 1 FROM channels c WHERE c.community_id={table}.community_id AND c.id={table}.channel_id AND c.deleted_at IS NULL AND c.archived_at IS NULL AND c.channel_type IN ('stream','forum') AND (c.visibility <> 'private' OR EXISTS(SELECT 1 FROM channel_members cm WHERE cm.community_id=c.community_id AND cm.channel_id=c.id AND cm.removed_at IS NULL AND cm.pubkey="
+    ));
+    qb.push_bind(reader.as_slice());
     qb.push("))) ");
-    qb.push(format!("AND EXISTS(SELECT 1 FROM events root WHERE root.community_id={table}.community_id AND root.channel_id={table}.channel_id AND root.deleted_at IS NULL AND root.kind IN (9,40002,40008,45001) AND root.id=decode((SELECT t->>1 FROM jsonb_array_elements({table}.tags) t WHERE t->>0='e' AND t->>3='root' LIMIT 1),'hex'))"));
-    qb.push(format!(" AND EXISTS(SELECT 1 FROM channel_members owner_member WHERE owner_member.community_id={table}.community_id AND owner_member.channel_id={table}.channel_id AND owner_member.pubkey={table}.pubkey AND owner_member.removed_at IS NULL)"));
-    qb.push(format!(" AND EXISTS(SELECT 1 FROM channel_members agent_member JOIN users agent ON agent.community_id=agent_member.community_id AND agent.pubkey=agent_member.pubkey WHERE agent_member.community_id={table}.community_id AND agent_member.channel_id={table}.channel_id AND agent_member.removed_at IS NULL AND agent.agent_owner_pubkey={table}.pubkey AND {table}.tags @> jsonb_build_array(jsonb_build_array('p',encode(agent_member.pubkey,'hex'))))"));
+    qb.push(format_args!(
+        "AND EXISTS(SELECT 1 FROM events root WHERE root.community_id={table}.community_id AND root.channel_id={table}.channel_id AND root.deleted_at IS NULL AND root.kind IN (9,40002,40008,45001) AND root.id=decode((SELECT t->>1 FROM jsonb_array_elements({table}.tags) t WHERE t->>0='e' AND t->>3='root' LIMIT 1),'hex'))"
+    ));
+    qb.push(format_args!(
+        " AND EXISTS(SELECT 1 FROM channel_members owner_member WHERE owner_member.community_id={table}.community_id AND owner_member.channel_id={table}.channel_id AND owner_member.pubkey={table}.pubkey AND owner_member.removed_at IS NULL)"
+    ));
+    qb.push(format_args!(
+        " AND EXISTS(SELECT 1 FROM channel_members agent_member JOIN users agent ON agent.community_id=agent_member.community_id AND agent.pubkey=agent_member.pubkey WHERE agent_member.community_id={table}.community_id AND agent_member.channel_id={table}.channel_id AND agent_member.removed_at IS NULL AND agent.agent_owner_pubkey={table}.pubkey AND {table}.tags @> jsonb_build_array(jsonb_build_array('p',encode(agent_member.pubkey,'hex'))))"
+    ));
     qb.push("))");
 }
 

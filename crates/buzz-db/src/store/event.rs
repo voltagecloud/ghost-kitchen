@@ -494,7 +494,6 @@ async fn insert_event_on(
     let id_bytes = event.id.as_bytes();
     let pubkey_bytes = event.pubkey.to_bytes();
     let sig_bytes = event.sig.serialize();
-    let tags_json = serde_json::to_value(&event.tags)?;
     // Cast chain: nostr Kind (u16) → i32 (Postgres INT column). Safe: all Buzz kinds fit in i32.
     let kind_i32 = event_kind_i32(event);
     let created_at_secs = event.created_at.as_secs() as i64;
@@ -503,7 +502,7 @@ async fn insert_event_on(
     let received_at = Utc::now();
     let d_tag = extract_d_tag(event);
     let not_before = extract_not_before(event);
-    crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
+    crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &event.tags)
         .await?;
     let result = sqlx::query(
         r#"
@@ -517,7 +516,7 @@ async fn insert_event_on(
     .bind(pubkey_bytes.as_slice())
     .bind(created_at)
     .bind(kind_i32)
-    .bind(&tags_json)
+    .bind(sqlx::types::Json(&event.tags))
     .bind(&event.content)
     .bind(sig_bytes.as_slice())
     .bind(received_at)
@@ -675,22 +674,24 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     // tombstones; explicit revision IDs also read earlier revisions.
     if q.ids.is_none() {
         let table = if q.p_tag_hex.is_some() { "e" } else { "events" };
-        qb.push(format!(" AND NOT ({table}.kind = 45010 AND NOT EXISTS (SELECT 1 FROM artifact_heads ah WHERE ah.community_id={table}.community_id AND ah.event_id={table}.id))"));
+        qb.push(format_args!(
+            " AND NOT ({table}.kind = 45010 AND NOT EXISTS (SELECT 1 FROM artifact_heads ah WHERE ah.community_id={table}.community_id AND ah.event_id={table}.id))"
+        ));
     }
     push_notice_visibility(&mut qb, col_prefix, q);
     super::team_status::push_visibility(&mut qb, col_prefix, q);
 
     if let Some(ch) = q.channel_id {
-        qb.push(format!(" AND {col_prefix}channel_id = "))
+        qb.push(format_args!(" AND {col_prefix}channel_id = "))
             .push_bind(ch);
     } else if q.global_only {
-        qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
+        qb.push(format_args!(" AND {col_prefix}channel_id IS NULL"));
     }
 
     push_channel_scope(&mut qb, col_prefix, q);
 
     if let Some(ks) = q.kinds.as_deref().filter(|k| !k.is_empty()) {
-        qb.push(format!(" AND {col_prefix}kind IN ("));
+        qb.push(format_args!(" AND {col_prefix}kind IN ("));
         let mut sep = qb.separated(", ");
         for k in ks {
             sep.push_bind(*k);
@@ -699,17 +700,17 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     }
 
     if let Some(ref pk) = q.pubkey {
-        qb.push(format!(" AND {col_prefix}pubkey = "))
-            .push_bind(pk.clone());
+        qb.push(format_args!(" AND {col_prefix}pubkey = "))
+            .push_bind(pk.as_slice());
     }
 
     // Multi-author IN pushdown (mutually exclusive with single pubkey in practice).
     if let Some(ref authors) = q.authors {
         if !authors.is_empty() {
-            qb.push(format!(" AND {col_prefix}pubkey IN ("));
+            qb.push(format_args!(" AND {col_prefix}pubkey IN ("));
             let mut sep = qb.separated(", ");
             for a in authors {
-                sep.push_bind(a.clone());
+                sep.push_bind(a.as_slice());
             }
             qb.push(")");
         }
@@ -718,10 +719,10 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     // Multi-id IN pushdown.
     if let Some(ref ids) = q.ids {
         if !ids.is_empty() {
-            qb.push(format!(" AND {col_prefix}id IN ("));
+            qb.push(format_args!(" AND {col_prefix}id IN ("));
             let mut sep = qb.separated(", ");
             for id in ids {
-                sep.push_bind(id.clone());
+                sep.push_bind(id.as_slice());
             }
             qb.push(")");
         }
@@ -751,7 +752,7 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     push_tag_value_filters(&mut qb, col_prefix, &q.tag_values);
 
     if let Some(s) = q.since {
-        qb.push(format!(" AND {col_prefix}created_at >= "))
+        qb.push(format_args!(" AND {col_prefix}created_at >= "))
             .push_bind(s);
     }
     if let Some(u) = q.until {
@@ -759,28 +760,28 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
             // Composite keyset cursor for stable pagination.
             // With ORDER BY created_at DESC, id ASC, "next page" means:
             //   created_at < cursor_ts OR (created_at = cursor_ts AND id > cursor_id)
-            qb.push(format!(" AND ({col_prefix}created_at < "));
+            qb.push(format_args!(" AND ({col_prefix}created_at < "));
             qb.push_bind(u);
-            qb.push(format!(" OR ({col_prefix}created_at = "));
+            qb.push(format_args!(" OR ({col_prefix}created_at = "));
             qb.push_bind(u);
-            qb.push(format!(" AND {col_prefix}id > "));
-            qb.push_bind(bid.clone());
+            qb.push(format_args!(" AND {col_prefix}id > "));
+            qb.push_bind(bid.as_slice());
             qb.push("))");
         } else {
-            qb.push(format!(" AND {col_prefix}created_at <= "))
+            qb.push(format_args!(" AND {col_prefix}created_at <= "))
                 .push_bind(u);
         }
     }
 
     if let Some(ref d) = q.d_tag {
-        qb.push(format!(" AND {col_prefix}d_tag = "))
-            .push_bind(d.clone());
+        qb.push(format_args!(" AND {col_prefix}d_tag = "))
+            .push_bind(d.as_str());
     } else if let Some(ref ds) = q.d_tags {
         if !ds.is_empty() {
-            qb.push(format!(" AND {col_prefix}d_tag IN ("));
+            qb.push(format_args!(" AND {col_prefix}d_tag IN ("));
             let mut sep = qb.separated(", ");
             for d in ds {
-                sep.push_bind(d.clone());
+                sep.push_bind(d.as_str());
             }
             qb.push(")");
         }
@@ -798,15 +799,15 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     // containment would admit a private event carrying ["x","shared","true"],
     // which then wastes a page slot before the post-filter drops it.
     if let Some(ref reader_bytes) = q.shared_gated_reader {
-        qb.push(format!(" AND ({col_prefix}kind NOT IN ("));
+        qb.push(format_args!(" AND ({col_prefix}kind NOT IN ("));
         let mut sep = qb.separated(", ");
         for kind in SHARED_GATED_KINDS {
             sep.push_bind(*kind as i32);
         }
-        qb.push(format!(") OR {col_prefix}pubkey = "));
-        qb.push_bind(reader_bytes.clone());
+        qb.push(format_args!(") OR {col_prefix}pubkey = "));
+        qb.push_bind(reader_bytes.as_slice());
         qb.push(" OR ");
-        push_exact_tag_match(&mut qb, col_prefix, "shared", &["true".to_owned()]);
+        push_exact_tag_match(&mut qb, col_prefix, "shared", &["true"]);
         qb.push(")");
     }
 
@@ -819,7 +820,7 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     if e_tag_fence {
         qb.push(") SELECT * FROM m ORDER BY created_at DESC, id ASC LIMIT ");
     } else {
-        qb.push(format!(
+        qb.push(format_args!(
             " ORDER BY {col_prefix}created_at DESC, {col_prefix}id ASC LIMIT "
         ));
     }
@@ -849,7 +850,11 @@ fn push_mention_join(b: &mut QueryBuilder<sqlx::Postgres>, q: &EventQuery, p_hex
     b.push(" AND m.community_id = ");
     b.push_bind(q.community_id.as_uuid());
     b.push(" AND e.deleted_at IS NULL AND m.pubkey_hex = ");
-    b.push_bind(p_hex.to_ascii_lowercase());
+    if p_hex.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        b.push_bind(p_hex.to_ascii_lowercase());
+    } else {
+        b.push_bind(p_hex);
+    }
     if let Some(s) = q.since {
         b.push(" AND m.event_created_at >= ").push_bind(s);
     }
@@ -983,29 +988,34 @@ async fn fetch_with_read_deadline(
 /// take the slot, so containment stays only as the GIN-indexed prefilter
 /// (one array-bound test, so planner cost does not scale with `values`) and
 /// the positional check makes the predicate exact.
-fn push_exact_tag_match(
+fn push_exact_tag_match<'a, S>(
     qb: &mut QueryBuilder<sqlx::Postgres>,
     col_prefix: &str,
     name: &str,
-    values: &[String],
-) {
-    let containments: Vec<serde_json::Value> = values
+    values: &'a [S],
+) where
+    S: AsRef<str>
+        + sqlx::Encode<'a, sqlx::Postgres>
+        + sqlx::Type<sqlx::Postgres>
+        + sqlx::postgres::PgHasArrayType,
+{
+    let containments: Vec<sqlx::types::Json<[[&str; 2]; 1]>> = values
         .iter()
-        .map(|value| serde_json::json!([[name, value]]))
+        .map(|value| sqlx::types::Json([[name, value.as_ref()]]))
         .collect();
-    qb.push(format!("({col_prefix}tags @> ANY("))
+    qb.push(format_args!("({col_prefix}tags @> ANY("))
         .push_bind(containments)
-        .push(format!(
+        .push(format_args!(
             "::jsonb[]) AND EXISTS (SELECT 1 FROM jsonb_array_elements({col_prefix}tags) AS tag \
              WHERE tag->>0 = "
         ))
-        .push_bind(name.to_owned())
+        .push_bind(name)
         .push(" AND tag->>1 = ANY(")
-        .push_bind(values.to_vec())
+        .push_bind(values)
         .push(")");
     if name == "p" {
         // Match the core filter and mention index: workflow ownership is not a mention.
-        qb.push(format!(" AND NOT (coalesce(tag->>3 = 'owner', false) AND {col_prefix}tags @> '[[\"buzz:workflow\",\"true\"]]'::jsonb)"));
+        qb.push(format_args!(" AND NOT (coalesce(tag->>3 = 'owner', false) AND {col_prefix}tags @> '[[\"buzz:workflow\",\"true\"]]'::jsonb)"));
     }
     qb.push("))");
 }
@@ -1051,7 +1061,7 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
     };
     if ch_ids.is_empty() {
         if q.channel_ids_include_global {
-            qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
+            qb.push(format_args!(" AND {col_prefix}channel_id IS NULL"));
         } else {
             qb.push(" AND FALSE");
         }
@@ -1059,10 +1069,10 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
     }
     qb.push(" AND (");
     if q.channel_ids_include_global {
-        qb.push(format!("{col_prefix}channel_id IS NULL OR "));
+        qb.push(format_args!("{col_prefix}channel_id IS NULL OR "));
     }
-    qb.push(format!("{col_prefix}channel_id = ANY("))
-        .push_bind(ch_ids.clone())
+    qb.push(format_args!("{col_prefix}channel_id = ANY("))
+        .push_bind(ch_ids.as_slice())
         .push("))");
 }
 
@@ -1075,7 +1085,7 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
 /// notice.
 fn push_notice_visibility(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
     use buzz_core::channel::LEGACY_CHANNEL_TYPES;
-    use buzz_core::filter::{MEMBERSHIP_NOTICE_KINDS, NOTICE_CHANNEL_TYPE_TAG};
+    use buzz_core::filter::MEMBERSHIP_NOTICE_KINDS;
     if let Some(kinds) = q.kinds.as_deref() {
         if !kinds
             .iter()
@@ -1084,31 +1094,46 @@ fn push_notice_visibility(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &st
             return;
         }
     }
-    let visible: Vec<String> = match &q.notice_channel_types {
-        Some(types) => types.clone(),
-        None => LEGACY_CHANNEL_TYPES
-            .iter()
-            .map(|t| (*t).to_owned())
-            .collect(),
-    };
-    let untagged_visible = visible
-        .iter()
-        .any(|t| LEGACY_CHANNEL_TYPES.contains(&t.as_str()));
+    match &q.notice_channel_types {
+        Some(types) => {
+            let untagged_visible = types
+                .iter()
+                .any(|t| LEGACY_CHANNEL_TYPES.contains(&t.as_str()));
+            push_notice_visibility_values(qb, col_prefix, types.as_slice(), untagged_visible);
+        }
+        None => {
+            push_notice_visibility_values(qb, col_prefix, &LEGACY_CHANNEL_TYPES, true);
+        }
+    }
+}
+
+fn push_notice_visibility_values<'a, S>(
+    qb: &mut QueryBuilder<sqlx::Postgres>,
+    col_prefix: &str,
+    visible: &'a [S],
+    untagged_visible: bool,
+) where
+    S: AsRef<str>
+        + sqlx::Encode<'a, sqlx::Postgres>
+        + sqlx::Type<sqlx::Postgres>
+        + sqlx::postgres::PgHasArrayType,
+{
+    use buzz_core::filter::{MEMBERSHIP_NOTICE_KINDS, NOTICE_CHANNEL_TYPE_TAG};
     let [added, removed] = MEMBERSHIP_NOTICE_KINDS;
-    qb.push(format!(
+    qb.push(format_args!(
         " AND ({col_prefix}kind NOT IN ({added}, {removed}) OR "
     ));
     if visible.is_empty() {
         qb.push("FALSE");
     } else {
-        push_exact_tag_match(qb, col_prefix, NOTICE_CHANNEL_TYPE_TAG, &visible);
+        push_exact_tag_match(qb, col_prefix, NOTICE_CHANNEL_TYPE_TAG, visible);
     }
     if untagged_visible {
-        qb.push(format!(
+        qb.push(format_args!(
             " OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements({col_prefix}tags) AS tag \
              WHERE tag->>0 = "
         ))
-        .push_bind(NOTICE_CHANNEL_TYPE_TAG.to_owned())
+        .push_bind(NOTICE_CHANNEL_TYPE_TAG)
         .push(")");
     }
     qb.push(")");
@@ -1125,21 +1150,48 @@ fn push_artifact_d_tag_predicate(
         return;
     }
     let [revision, removal] = ARTIFACT_KINDS;
-    qb.push(format!(
+    qb.push(format_args!(
         " AND ({col_prefix}kind NOT IN ({revision}, {removal}) OR "
     ));
     push_exact_tag_match(qb, col_prefix, "d", values);
     qb.push(")");
 }
 
+/// Construct a [`nostr::Event`] directly from binary column slices and decoded
+/// tags without a `serde_json::Value` DOM or hex encode/decode round-trip.
+fn reconstruct_event(
+    id_bytes: &[u8],
+    pubkey_bytes: &[u8],
+    created_at: DateTime<Utc>,
+    kind_u16: u16,
+    tags: nostr::Tags,
+    content: String,
+    sig_bytes: &[u8],
+) -> std::result::Result<Event, &'static str> {
+    let id = nostr::EventId::from_slice(id_bytes).map_err(|_| "invalid event id bytes")?;
+    let pubkey = nostr::PublicKey::from_slice(pubkey_bytes).map_err(|_| "invalid pubkey bytes")?;
+    let created_at_secs =
+        u64::try_from(created_at.timestamp()).map_err(|_| "negative created_at timestamp")?;
+    let sig = nostr::secp256k1::schnorr::Signature::from_slice(sig_bytes)
+        .map_err(|_| "invalid signature bytes")?;
+    Ok(Event::new(
+        id,
+        pubkey,
+        nostr::Timestamp::from_secs(created_at_secs),
+        nostr::Kind::from(kind_u16),
+        tags,
+        content,
+        sig,
+    ))
+}
+
 pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<StoredEvent>> {
-    let id_bytes: Vec<u8> = row.try_get("id")?;
-    let pubkey_bytes: Vec<u8> = row.try_get("pubkey")?;
+    let id_bytes: &[u8] = row.try_get("id")?;
+    let pubkey_bytes: &[u8] = row.try_get("pubkey")?;
     let created_at: DateTime<Utc> = row.try_get("created_at")?;
     let kind_i32: i32 = row.try_get("kind")?;
-    let tags_json: serde_json::Value = row.try_get("tags")?;
     let content: String = row.try_get("content")?;
-    let sig_bytes: Vec<u8> = row.try_get("sig")?;
+    let sig_bytes: &[u8] = row.try_get("sig")?;
     let received_at: DateTime<Utc> = row.try_get("received_at")?;
 
     let channel_id: Option<Uuid> = row.try_get("channel_id")?;
@@ -1148,21 +1200,27 @@ pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<S
     let kind_u16 = u16::try_from(kind_i32)
         .map_err(|_| DbError::InvalidData(format!("kind out of u16 range: {kind_i32}")))?;
 
-    let event_json = serde_json::json!({
-        "id": hex::encode(&id_bytes),
-        "pubkey": hex::encode(&pubkey_bytes),
-        "created_at": created_at.timestamp(),
-        "kind": kind_u16,
-        "tags": tags_json,
-        "content": content,
-        "sig": hex::encode(&sig_bytes),
-    });
+    let tags: nostr::Tags = match row.try_get::<sqlx::types::Json<nostr::Tags>, _>("tags") {
+        Ok(sqlx::types::Json(tags)) => tags,
+        Err(sqlx::Error::ColumnDecode { source, .. }) => {
+            tracing::warn!("failed to reconstruct event tags from DB row: {source}");
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
 
-    // Avoid the Value → String → parse round-trip: deserialize directly from the Value.
-    let event: nostr::Event = match serde_json::from_value(event_json) {
+    let event = match reconstruct_event(
+        id_bytes,
+        pubkey_bytes,
+        created_at,
+        kind_u16,
+        tags,
+        content,
+        sig_bytes,
+    ) {
         Ok(e) => e,
-        Err(e) => {
-            tracing::warn!("failed to reconstruct event from DB row: {e}");
+        Err(reason) => {
+            tracing::warn!("failed to reconstruct event from DB row: {reason}");
             return Ok(None);
         }
     };
@@ -1243,22 +1301,24 @@ fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     // tombstones; explicit revision IDs also read earlier revisions.
     if q.ids.is_none() {
         let table = if q.p_tag_hex.is_some() { "e" } else { "events" };
-        qb.push(format!(" AND NOT ({table}.kind = 45010 AND NOT EXISTS (SELECT 1 FROM artifact_heads ah WHERE ah.community_id={table}.community_id AND ah.event_id={table}.id))"));
+        qb.push(format_args!(
+            " AND NOT ({table}.kind = 45010 AND NOT EXISTS (SELECT 1 FROM artifact_heads ah WHERE ah.community_id={table}.community_id AND ah.event_id={table}.id))"
+        ));
     }
     push_notice_visibility(&mut qb, col_prefix, q);
     super::team_status::push_visibility(&mut qb, col_prefix, q);
 
     if let Some(ch) = q.channel_id {
-        qb.push(format!(" AND {col_prefix}channel_id = "))
+        qb.push(format_args!(" AND {col_prefix}channel_id = "))
             .push_bind(ch);
     } else if q.global_only {
-        qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
+        qb.push(format_args!(" AND {col_prefix}channel_id IS NULL"));
     }
 
     push_channel_scope(&mut qb, col_prefix, q);
 
     if let Some(ks) = q.kinds.as_deref().filter(|k| !k.is_empty()) {
-        qb.push(format!(" AND {col_prefix}kind IN ("));
+        qb.push(format_args!(" AND {col_prefix}kind IN ("));
         let mut sep = qb.separated(", ");
         for k in ks {
             sep.push_bind(*k);
@@ -1267,16 +1327,16 @@ fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     }
 
     if let Some(ref pk) = q.pubkey {
-        qb.push(format!(" AND {col_prefix}pubkey = "))
-            .push_bind(pk.clone());
+        qb.push(format_args!(" AND {col_prefix}pubkey = "))
+            .push_bind(pk.as_slice());
     }
 
     if let Some(ref authors) = q.authors {
         if !authors.is_empty() {
-            qb.push(format!(" AND {col_prefix}pubkey IN ("));
+            qb.push(format_args!(" AND {col_prefix}pubkey IN ("));
             let mut sep = qb.separated(", ");
             for a in authors {
-                sep.push_bind(a.clone());
+                sep.push_bind(a.as_slice());
             }
             qb.push(")");
         }
@@ -1284,10 +1344,10 @@ fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
 
     if let Some(ref ids) = q.ids {
         if !ids.is_empty() {
-            qb.push(format!(" AND {col_prefix}id IN ("));
+            qb.push(format_args!(" AND {col_prefix}id IN ("));
             let mut sep = qb.separated(", ");
             for id in ids {
-                sep.push_bind(id.clone());
+                sep.push_bind(id.as_slice());
             }
             qb.push(")");
         }
@@ -1312,23 +1372,23 @@ fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     push_tag_value_filters(&mut qb, col_prefix, &q.tag_values);
 
     if let Some(s) = q.since {
-        qb.push(format!(" AND {col_prefix}created_at >= "))
+        qb.push(format_args!(" AND {col_prefix}created_at >= "))
             .push_bind(s);
     }
     if let Some(u) = q.until {
-        qb.push(format!(" AND {col_prefix}created_at <= "))
+        qb.push(format_args!(" AND {col_prefix}created_at <= "))
             .push_bind(u);
     }
 
     if let Some(ref d) = q.d_tag {
-        qb.push(format!(" AND {col_prefix}d_tag = "))
-            .push_bind(d.clone());
+        qb.push(format_args!(" AND {col_prefix}d_tag = "))
+            .push_bind(d.as_str());
     } else if let Some(ref ds) = q.d_tags {
         if !ds.is_empty() {
-            qb.push(format!(" AND {col_prefix}d_tag IN ("));
+            qb.push(format_args!(" AND {col_prefix}d_tag IN ("));
             let mut sep = qb.separated(", ");
             for d in ds {
-                sep.push_bind(d.clone());
+                sep.push_bind(d.as_str());
             }
             qb.push(")");
         }
@@ -2103,7 +2163,6 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     let id_bytes = event.id.as_bytes();
     let pubkey_bytes = event.pubkey.to_bytes();
     let sig_bytes = event.sig.serialize();
-    let tags_json = serde_json::to_value(&event.tags)?;
     let kind_i32 = event_kind_i32(event);
     let created_at_secs = event.created_at.as_secs() as i64;
     let created_at = DateTime::from_timestamp(created_at_secs, 0)
@@ -2112,7 +2171,7 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     let d_tag = extract_d_tag(event);
     let not_before = extract_not_before(event);
 
-    crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
+    crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &event.tags)
         .await?;
 
     let result = sqlx::query(
@@ -2127,7 +2186,7 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     .bind(pubkey_bytes.as_slice())
     .bind(created_at)
     .bind(kind_i32)
-    .bind(&tags_json)
+    .bind(sqlx::types::Json(&event.tags))
     .bind(&event.content)
     .bind(sig_bytes.as_slice())
     .bind(received_at)
@@ -3315,6 +3374,155 @@ mod e_tag_filter_shape_tests {
             9,
             &serde_json::json!([["k", KIND_EVENT_REMINDER.to_string()]])
         ));
+    }
+
+    #[test]
+    fn reconstruct_event_matches_serde_json_round_trip_and_rejects_corrupt_fields() {
+        let keys = nostr::Keys::generate();
+        let original =
+            nostr::EventBuilder::new(nostr::Kind::Custom(9), "hello direct reconstruction")
+                .tags([
+                    nostr::Tag::custom(
+                        nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(
+                            nostr::Alphabet::H,
+                        )),
+                        ["00000000-0000-0000-0000-000000000042"],
+                    ),
+                    nostr::Tag::custom(
+                        nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(
+                            nostr::Alphabet::P,
+                        )),
+                        [keys.public_key().to_hex()],
+                    ),
+                ])
+                .sign_with_keys(&keys)
+                .expect("sign test event");
+
+        let created_at =
+            DateTime::from_timestamp(original.created_at.as_secs() as i64, 0).expect("timestamp");
+        let id_bytes = original.id.as_bytes();
+        let pubkey_bytes = original.pubkey.to_bytes();
+        let sig_bytes = original.sig.serialize();
+        let kind_u16 = original.kind.as_u16();
+        let tags_value = serde_json::to_value(&original.tags).expect("tags json");
+
+        let legacy: Event = serde_json::from_value(serde_json::json!({
+            "id": hex::encode(id_bytes),
+            "pubkey": hex::encode(pubkey_bytes),
+            "created_at": created_at.timestamp(),
+            "kind": kind_u16,
+            "tags": tags_value,
+            "content": original.content,
+            "sig": hex::encode(sig_bytes),
+        }))
+        .expect("legacy serde round trip");
+
+        let direct = reconstruct_event(
+            id_bytes,
+            &pubkey_bytes,
+            created_at,
+            kind_u16,
+            original.tags.clone(),
+            original.content.clone(),
+            &sig_bytes,
+        )
+        .expect("direct reconstruction");
+        assert_eq!(direct, legacy);
+        assert_eq!(direct, original);
+
+        // Corrupt id length
+        assert!(reconstruct_event(
+            &id_bytes[..16],
+            &pubkey_bytes,
+            created_at,
+            kind_u16,
+            original.tags.clone(),
+            original.content.clone(),
+            &sig_bytes,
+        )
+        .is_err());
+
+        // Corrupt pubkey length
+        assert!(reconstruct_event(
+            id_bytes,
+            &pubkey_bytes[..16],
+            created_at,
+            kind_u16,
+            original.tags.clone(),
+            original.content.clone(),
+            &sig_bytes,
+        )
+        .is_err());
+
+        // Corrupt signature length
+        assert!(reconstruct_event(
+            id_bytes,
+            &pubkey_bytes,
+            created_at,
+            kind_u16,
+            original.tags.clone(),
+            original.content.clone(),
+            &sig_bytes[..32],
+        )
+        .is_err());
+
+        // Negative timestamp
+        let negative_ts = DateTime::from_timestamp(-1, 0).expect("negative timestamp");
+        assert!(reconstruct_event(
+            id_bytes,
+            &pubkey_bytes,
+            negative_ts,
+            kind_u16,
+            original.tags.clone(),
+            original.content.clone(),
+            &sig_bytes,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn query_and_count_sql_builders_emit_expected_clauses_with_borrowed_binds() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let ch_id = Uuid::new_v4();
+        let mut q = EventQuery::for_community(community);
+        q.channel_ids = Some(vec![ch_id]);
+        q.channel_ids_include_global = true;
+        q.kinds = Some(vec![9, 44100, 30623]);
+        q.authors = Some(vec![vec![0xAA; 32], vec![0xBB; 32]]);
+        q.e_tags = Some(vec!["deadbeef".to_owned()]);
+        q.d_tags = Some(vec!["doc-a".to_owned(), "doc-b".to_owned()]);
+        q.shared_gated_reader = Some(vec![0xCC; 32]);
+        q.team_status_reader = Some(vec![0xDD; 32]);
+        q.p_tag_hex = Some("ABCDEF01".to_owned());
+        q.since = Some(DateTime::from_timestamp(1_700_000_000, 0).expect("since"));
+        q.until = Some(DateTime::from_timestamp(1_700_000_100, 0).expect("until"));
+        q.before_id = Some(vec![0x11; 32]);
+
+        let query_qb = build_query_events_sql(&q);
+        let query_sql_owned = query_qb.sql();
+        let query_sql = query_sql_owned.as_str();
+        assert!(query_sql.starts_with("WITH m AS MATERIALIZED (SELECT e.id"));
+        assert!(query_sql.contains("e.channel_id = ANY("));
+        assert!(query_sql.contains("e.tags @> ANY("));
+        assert!(query_sql.contains("e.d_tag IN ("));
+        assert!(query_sql.contains("e.id > "));
+
+        let count_qb = count_events_sql(&q);
+        let count_sql_owned = count_qb.sql();
+        let count_sql = count_sql_owned.as_str();
+        assert!(count_sql
+            .starts_with("SELECT COUNT(*) as cnt FROM events e INNER JOIN event_mentions m ON "));
+        assert!(count_sql.contains("e.channel_id = ANY("));
+        assert!(count_sql.contains("e.d_tag IN ("));
+
+        // Exercise explicit notice_channel_types = Some(...) and lowercase p_tag_hex
+        q.notice_channel_types = Some(vec!["stream".to_owned()]);
+        q.p_tag_hex = Some("abcdef01".to_owned());
+        let explicit_sql = build_query_events_sql(&q);
+        assert!(explicit_sql
+            .sql()
+            .as_str()
+            .contains("e.kind NOT IN (44100, 44101)"));
     }
 }
 

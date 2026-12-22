@@ -22,6 +22,9 @@ fn log_timestamp() -> DateTime<Utc> {
     to_storage_precision(Utc::now())
 }
 
+/// Bounded batch size for keyset-paginated audit chain verification.
+const VERIFY_CHAIN_BATCH_SIZE: i64 = 1000;
+
 /// Per-community audit-chain advisory lock key. Admission takes the community
 /// deletion lock first; this key then serializes appends within that community.
 const AUDIT_LOCK_NAMESPACE: &str = "buzz_audit:";
@@ -143,46 +146,77 @@ impl AuditService {
         from_seq: i64,
         to_seq: i64,
     ) -> Result<bool, AuditError> {
-        let rows = sqlx::query(
-            r#"
-            SELECT community_id, seq, hash, prev_hash, action, actor_pubkey,
-                   object_id, detail, created_at, hash_version
-            FROM audit_log
-            WHERE community_id = $1 AND seq BETWEEN $2 AND $3
-            ORDER BY seq ASC
-            "#,
-        )
-        .bind(community.as_uuid())
-        .bind(from_seq)
-        .bind(to_seq)
-        .fetch_all(&self.pool)
-        .await?;
-
-        if rows.is_empty() {
+        if from_seq > to_seq {
             return Ok(false);
         }
 
+        // Run all keyset pages inside one REPEATABLE READ READ ONLY snapshot so
+        // concurrent deletions or mutations between pages cannot hide a corrupt tail.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+
+        let mut next_seq = from_seq;
+        let mut verified_any = false;
         let mut expected_prev: Option<Vec<u8>> = None;
 
-        for row in &rows {
-            let entry = row_to_audit_entry(row)?;
+        loop {
+            let rows = sqlx::query(
+                r#"
+                SELECT community_id, seq, hash, prev_hash, action, actor_pubkey,
+                       object_id, detail, created_at, hash_version
+                FROM audit_log
+                WHERE community_id = $1 AND seq >= $2 AND seq <= $3
+                ORDER BY seq ASC
+                LIMIT $4
+                "#,
+            )
+            .bind(community.as_uuid())
+            .bind(next_seq)
+            .bind(to_seq)
+            .bind(VERIFY_CHAIN_BATCH_SIZE)
+            .fetch_all(&mut *tx)
+            .await?;
 
-            if let Some(ref expected) = expected_prev {
-                // The previous entry's hash must equal this entry's prev_hash.
-                if entry.prev_hash.as_deref() != Some(expected.as_slice()) {
-                    return Err(AuditError::ChainViolation { seq: entry.seq });
+            if rows.is_empty() {
+                break;
+            }
+
+            verified_any = true;
+            let batch_len = rows.len();
+            let mut last_seq = next_seq;
+
+            for row in &rows {
+                let entry = row_to_audit_entry(row)?;
+                last_seq = entry.seq;
+
+                if let Some(ref expected) = expected_prev {
+                    // The previous entry's hash must equal this entry's prev_hash.
+                    if entry.prev_hash.as_deref() != Some(expected.as_slice()) {
+                        return Err(AuditError::ChainViolation { seq: entry.seq });
+                    }
                 }
+
+                let computed = compute_hash(&entry)?;
+                if computed.as_slice() != entry.hash.as_slice() {
+                    return Err(AuditError::HashMismatch { seq: entry.seq });
+                }
+
+                expected_prev = Some(entry.hash);
             }
 
-            let computed = compute_hash(&entry)?;
-            if computed.as_slice() != entry.hash.as_slice() {
-                return Err(AuditError::HashMismatch { seq: entry.seq });
+            if (batch_len as i64) < VERIFY_CHAIN_BATCH_SIZE || last_seq >= to_seq {
+                break;
             }
-
-            expected_prev = Some(entry.hash);
+            next_seq = match last_seq.checked_add(1) {
+                Some(seq) => seq,
+                None => break,
+            };
         }
 
-        Ok(true)
+        tx.commit().await?;
+        Ok(verified_any)
     }
 
     /// Returns up to `limit` entries from one community's chain starting at

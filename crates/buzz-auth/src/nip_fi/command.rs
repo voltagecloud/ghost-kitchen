@@ -22,7 +22,7 @@
 //! retry is then denied.
 
 use chrono::{DateTime, Utc};
-use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::Algorithm;
 use nostr::PublicKey;
 use serde_json::{Map, Value};
 
@@ -32,8 +32,8 @@ use super::config::{
 };
 use super::deny_map::{NipFiDenyMap, Reservation, ReserveError};
 use super::verifier::{
-    enforce_compact_structure, enforce_signature_shape, parse_header, parse_numeric_date,
-    parse_unique_claims, select_unique_jwk, validate_jwk, AssertionKeySet, IssuerKeySource,
+    decode_claims_segment, enforce_signature_segment, parse_header_segment, parse_numeric_date,
+    split_compact_jws, verify_signature_and_core_claims, AssertionKeySet, IssuerKeySource,
     VerifierError,
 };
 
@@ -334,9 +334,11 @@ impl<S: IssuerKeySource + Clone> CommandVerifier<S> {
         if token.is_empty() || token.len() > MAX_TOKEN_BYTES {
             return Err(CommandError::EvidenceRejected);
         }
-        enforce_compact_structure(token).map_err(|_| CommandError::EvidenceRejected)?;
-        let header = parse_header(token).map_err(|_| CommandError::EvidenceRejected)?;
-        enforce_signature_shape(token).map_err(|_| CommandError::EvidenceRejected)?;
+        let (header_seg, claims_seg, sig_seg) =
+            split_compact_jws(token).map_err(|_| CommandError::EvidenceRejected)?;
+        let header =
+            parse_header_segment(header_seg).map_err(|_| CommandError::EvidenceRejected)?;
+        enforce_signature_segment(sig_seg).map_err(|_| CommandError::EvidenceRejected)?;
 
         // typ MUST be exactly "nip-fi-command+jwt".
         if header.typ.as_deref() != Some(COMMAND_JWT_TYP) {
@@ -344,7 +346,8 @@ impl<S: IssuerKeySource + Clone> CommandVerifier<S> {
         }
 
         // ── Step 2: select issuer policy; verify signature ────────────────────
-        let claims = parse_unique_claims(token).map_err(|_| CommandError::EvidenceRejected)?;
+        let (_claims_bytes, claims) =
+            decode_claims_segment(claims_seg).map_err(|_| CommandError::EvidenceRejected)?;
 
         let signed_iss = claim_str(&claims, "iss").ok_or(CommandError::EvidenceRejected)?;
 
@@ -370,14 +373,23 @@ impl<S: IssuerKeySource + Clone> CommandVerifier<S> {
             return Err(CommandError::EvidenceRejected);
         }
 
-        verify_jwt_signature(token, base_policy, &key_set, header.algorithm).map_err(
-            |e| match e {
-                VerifierError::KeySourceUnavailable | VerifierError::StatusWitnessUnavailable => {
-                    CommandError::AuthorizationUnavailable
-                }
-                _ => CommandError::EvidenceRejected,
-            },
-        )?;
+        verify_jwt_signature(
+            token,
+            header_seg,
+            claims_seg,
+            sig_seg,
+            &header.kid,
+            &claims,
+            base_policy,
+            &key_set,
+            header.algorithm,
+        )
+        .map_err(|e| match e {
+            VerifierError::KeySourceUnavailable | VerifierError::StatusWitnessUnavailable => {
+                CommandError::AuthorizationUnavailable
+            }
+            _ => CommandError::EvidenceRejected,
+        })?;
 
         // ── Step 3: validate pure claims ──────────────────────────────────────
 
@@ -550,47 +562,32 @@ fn parse_hex_pubkey(raw: &str) -> Option<PublicKey> {
     PublicKey::from_hex(raw).ok()
 }
 
-/// Verify the JWS signature using the JWKS from `key_set`.
-///
-/// This reuses the same `select_unique_jwk_pub` / `validate_jwk_pub` helpers as
-/// the assertion verifier so key selection and validation semantics are identical.
+/// Verify the JWS signature and core spec claims using the pre-compiled key
+/// from `key_set` and the already-parsed `kid` / `claims`.
+#[allow(clippy::too_many_arguments)]
 fn verify_jwt_signature(
     token: &str,
+    header_seg: &str,
+    claims_seg: &str,
+    sig_seg: &str,
+    kid: &str,
+    claims: &Map<String, Value>,
     policy: &IssuerPolicy,
     key_set: &AssertionKeySet,
     algorithm: Algorithm,
 ) -> Result<(), VerifierError> {
-    use base64::Engine;
-
-    // Decode the header segment to extract `kid`.
-    let header_seg = token
-        .split('.')
-        .next()
-        .ok_or(VerifierError::MalformedToken)?;
-    let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(header_seg)
-        .map_err(|_| VerifierError::MalformedToken)?;
-    let header_obj: serde_json::Map<String, Value> =
-        serde_json::from_slice(&header_bytes).map_err(|_| VerifierError::MalformedToken)?;
-    let kid = header_obj
-        .get("kid")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or(VerifierError::MissingKeyId)?;
-
-    let jwk = select_unique_jwk(key_set.jwks(), kid)?;
-    validate_jwk(jwk, algorithm)?;
-    let key = DecodingKey::from_jwk(jwk).map_err(|_| VerifierError::InvalidKey)?;
-
-    let mut validation = Validation::new(algorithm);
-    validation.set_issuer(&[policy.issuer()]);
-    validation.set_audience(policy.command_audiences());
-    validation.set_required_spec_claims(&["exp", "iat", "iss", "aud"]);
-    validation.validate_exp = false;
-    validation.validate_nbf = false;
-    decode::<Map<String, Value>>(token, &key, &validation)
-        .map_err(|_| VerifierError::InvalidSignatureOrClaims)?;
-    Ok(())
+    let key = key_set.decoding_key(kid, algorithm)?;
+    verify_signature_and_core_claims(
+        token,
+        header_seg,
+        claims_seg,
+        sig_seg,
+        claims,
+        policy.issuer(),
+        policy.command_audiences(),
+        key,
+        algorithm,
+    )
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1660,6 +1657,53 @@ mod tests {
         assert!(
             !deny_map.is_denied(ISS, &target, now_past),
             "must be admitted past the fractional deadline"
+        );
+    }
+
+    #[test]
+    fn malformed_typed_jose_header_cty_is_rejected_for_command() {
+        use base64::Engine;
+
+        let cv = test_command_verifier();
+        let target = target_key();
+        let now = Utc::now();
+        let now_secs = now.timestamp();
+        let header_json =
+            format!(r#"{{"alg":"ES256","kid":"{TEST_KID}","typ":"{COMMAND_JWT_TYP}","cty":123}}"#);
+        let claims = serde_json::json!({
+            "iss": ISS,
+            "aud": AUD,
+            "sub": PRINCIPAL,
+            "iat": now_secs,
+            "exp": now_secs + 55,
+            "jti": uuid::Uuid::new_v4().to_string(),
+            "method": METHOD,
+            "path": PATH,
+            "cmd": "disconnect",
+            "target_pubkey": target.to_hex(),
+            "until": now_secs + 300,
+        });
+        let header_seg = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(header_json);
+        let claims_seg =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let signing_input = format!("{header_seg}.{claims_seg}");
+        let key = jsonwebtoken::EncodingKey::from_ec_pem(TEST_EC_PKCS8_PEM.as_bytes())
+            .expect("valid EC PEM");
+        let sig_seg = jsonwebtoken::crypto::sign(
+            signing_input.as_bytes(),
+            &key,
+            jsonwebtoken::Algorithm::ES256,
+        )
+        .expect("sign");
+        let token = format!("{signing_input}.{sig_seg}");
+
+        let err = cv
+            .verify_at(&token, METHOD, PATH, &target, now)
+            .expect_err("numeric cty in command JOSE header must be rejected");
+        assert_eq!(
+            err,
+            CommandError::EvidenceRejected,
+            "expected EvidenceRejected, got {err:?}"
         );
     }
 }
