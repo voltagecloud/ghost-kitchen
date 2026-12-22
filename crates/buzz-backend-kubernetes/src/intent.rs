@@ -107,13 +107,27 @@ pub struct IntentTemplate {
 /// Current template schema version.
 pub const TEMPLATE_VERSION: u32 = 1;
 
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl IntentTemplate {
     /// Compute the fingerprint. `serde_json` on a struct with declared field
     /// order plus pre-sorted `env_keys` is a canonical serialization: the same
     /// template always produces the same bytes.
     pub fn fingerprint(&self) -> Fingerprint {
-        let canonical = serde_json::to_vec(self).expect("intent template is plain data");
-        Fingerprint(hex::encode(Sha256::digest(&canonical)))
+        let mut writer = Sha256Writer(Sha256::new());
+        serde_json::to_writer(&mut writer, self).expect("intent template is plain data");
+        Fingerprint(hex::encode(writer.0.finalize()))
     }
 
     /// Build from resolved pod-shape inputs. `env_keys` is sorted here rather

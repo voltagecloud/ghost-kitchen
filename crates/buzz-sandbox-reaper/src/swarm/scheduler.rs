@@ -69,12 +69,11 @@ pub(crate) async fn run(manager: Arc<Manager>, stop: CancellationToken) {
 /// Execute a single reconcile + fan-out + fan-in pass across all configured
 /// developers. Also invoked directly by unit tests for deterministic stepping.
 pub(crate) async fn run_once(manager: &Arc<Manager>, permits: &Arc<Semaphore>, prune: bool) {
-    let developers: Vec<Developer> = manager.developers().collect();
-    for developer in developers {
+    for developer in manager.developers_slice() {
         if prune {
             store::prune_expired(&manager.cluster(), &developer.namespace).await;
         }
-        reconcile_namespace(manager, &developer, permits).await;
+        reconcile_namespace(manager, developer, permits).await;
     }
 }
 
@@ -143,19 +142,14 @@ async fn reconcile_namespace(
         };
 
     // 1. Reconcile pending stops, abandoned launches, and Running workers.
-    let mut active_swarms = Vec::new();
+    let mut active_swarms: Vec<Arc<SwarmRecord>> = Vec::new();
     for swarm in relevant {
-        let updated = reconcile_swarm_workers(
-            manager,
-            developer,
-            &swarm,
-            &sandboxes_by_name,
-            &pods_by_name,
-        )
-        .await;
+        let updated =
+            reconcile_swarm_workers(manager, developer, swarm, &sandboxes_by_name, &pods_by_name)
+                .await;
         let updated = flush_parent_notifications(manager, developer, updated).await;
         if !updated.state.is_terminal() && !updated.cancel_requested {
-            active_swarms.push(updated);
+            active_swarms.push(Arc::new(updated));
         }
     }
 
@@ -166,8 +160,8 @@ async fn reconcile_namespace(
     // 2. Fair round-robin selection of Queued workers across all active swarms
     //    for this developer (so multiple swarms from one PA thread share slots).
     let now = Timestamp::now().as_secs();
-    let mut launch_plan: Vec<(SwarmRecord, WorkerRecord)> = Vec::new();
-    let mut planned_per_swarm: HashMap<String, usize> = HashMap::new();
+    let mut launch_plan: Vec<(Arc<SwarmRecord>, WorkerRecord)> = Vec::new();
+    let mut planned_per_swarm: Vec<usize> = vec![0; active_swarms.len()];
     let mut cursors: Vec<usize> = vec![0; active_swarms.len()];
     let max_batch = permits.available_permits().max(1);
 
@@ -182,7 +176,7 @@ async fn reconcile_namespace(
                 .iter()
                 .filter(|w| w.state.is_in_flight())
                 .count()
-                + planned_per_swarm.get(&swarm.swarm_id).copied().unwrap_or(0);
+                + planned_per_swarm[idx];
             let limit = manager
                 .swarm_limits()
                 .effective_concurrency(swarm.max_concurrency);
@@ -197,8 +191,8 @@ async fn reconcile_namespace(
                     && !candidate.stop_requested
                     && candidate.retry_after <= now
                 {
-                    launch_plan.push((swarm.clone(), candidate.clone()));
-                    *planned_per_swarm.entry(swarm.swarm_id.clone()).or_default() += 1;
+                    launch_plan.push((Arc::clone(swarm), candidate.clone()));
+                    planned_per_swarm[idx] += 1;
                     added_any = true;
                     break;
                 }
@@ -569,7 +563,7 @@ enum LaunchingAction {
 async fn reconcile_swarm_workers(
     manager: &Manager,
     developer: &Developer,
-    swarm: &SwarmRecord,
+    swarm: SwarmRecord,
     sandboxes: &HashMap<String, DynamicObject>,
     pods: &HashMap<String, Pod>,
 ) -> SwarmRecord {
@@ -682,7 +676,7 @@ async fn reconcile_swarm_workers(
         //    restart or failed completion CAS).
         if worker.state == WorkerState::Launching {
             if let Some(sb) = sandboxes.get(&det_name) {
-                if !sandbox_matches_worker_identity(sb, &owner_hex, swarm, worker) {
+                if !sandbox_matches_worker_identity(sb, &owner_hex, &swarm, worker) {
                     // A same-name replacement (e.g. carrying RECOVERED_FROM or
                     // a different generation/Pod UID) exists: NEVER adopt it or
                     // record its generation as this launch's!
@@ -727,9 +721,10 @@ async fn reconcile_swarm_workers(
                                 if out.summary_excerpt.is_none()
                                     && out.state == WorkerState::Completed
                                 {
-                                    if let Some((event_id, excerpt)) =
-                                        fetch_latest_worker_reply(manager, developer, swarm, worker)
-                                            .await
+                                    if let Some((event_id, excerpt)) = fetch_latest_worker_reply(
+                                        manager, developer, &swarm, worker,
+                                    )
+                                    .await
                                     {
                                         out.completion_event_id = Some(event_id);
                                         out.summary_excerpt = Some(excerpt);
@@ -766,7 +761,7 @@ async fn reconcile_swarm_workers(
         let sandbox = sandboxes.get(&det_name);
         let pod = pods.get(&det_name);
         if let Some(sb) = sandbox {
-            if !sandbox_matches_worker_identity(sb, &owner_hex, swarm, worker) {
+            if !sandbox_matches_worker_identity(sb, &owner_hex, &swarm, worker) {
                 // Replacement Sandbox does not match this worker's identity:
                 // NEVER save its generation; mark original worker Replaced.
                 running_transitions.insert(
@@ -791,7 +786,7 @@ async fn reconcile_swarm_workers(
         {
             if outcome.summary_excerpt.is_none() && outcome.state == WorkerState::Completed {
                 if let Some((event_id, excerpt)) =
-                    fetch_latest_worker_reply(manager, developer, swarm, worker).await
+                    fetch_latest_worker_reply(manager, developer, &swarm, worker).await
                 {
                     outcome.completion_event_id = Some(event_id);
                     outcome.summary_excerpt = Some(excerpt);
@@ -806,7 +801,7 @@ async fn reconcile_swarm_workers(
         && running_transitions.is_empty()
         && observed_generations.is_empty()
     {
-        return swarm.clone();
+        return swarm;
     }
 
     let updated = store::update_cas(
@@ -920,7 +915,7 @@ async fn reconcile_swarm_workers(
     )
     .await
     .map(|(rec, _)| rec)
-    .unwrap_or_else(|_| swarm.clone());
+    .unwrap_or(swarm);
 
     if updated.state.is_terminal() && !updated.has_pending_stops() {
         store::release_owner_slot(
@@ -1000,12 +995,12 @@ struct SwarmBindObserver {
     swarm_id: String,
     roster_name: String,
     claim_id: String,
-    observed_generation: std::sync::Mutex<Option<String>>,
+    observed_generation: Option<String>,
 }
 
 impl BindObserver for SwarmBindObserver {
     fn record<'a>(
-        &'a self,
+        &'a mut self,
         sandbox: &'a DynamicObject,
     ) -> std::pin::Pin<
         Box<
@@ -1019,9 +1014,7 @@ impl BindObserver for SwarmBindObserver {
             let Some(gen) = annotation(sandbox, GENERATION).map(str::to_owned) else {
                 return Ok(());
             };
-            if let Ok(mut guard) = self.observed_generation.lock() {
-                *guard = Some(gen.clone());
-            }
+            self.observed_generation = Some(gen.clone());
             let _ = store::update_cas(&self.client, &self.namespace, &self.swarm_id, |rec| {
                 if let Some(w) = rec
                     .workers
@@ -1098,13 +1091,13 @@ async fn launch_worker(
         return;
     }
 
-    let observer = SwarmBindObserver {
+    let mut observer = SwarmBindObserver {
         client: manager.cluster(),
         namespace: developer.namespace.clone(),
         swarm_id: swarm.swarm_id.clone(),
         roster_name: worker.roster_name.clone(),
         claim_id: claim_id.clone(),
-        observed_generation: std::sync::Mutex::new(None),
+        observed_generation: None,
     };
 
     let meta = SwarmMeta {
@@ -1144,17 +1137,13 @@ async fn launch_worker(
                     worker.agent_pubkey,
                     launch,
                     swarm,
-                    Some(&observer),
+                    Some(&mut observer),
                 )
                 .await
         }
         Err(refused) => (refused, None),
     };
-    let observed_gen = observer
-        .observed_generation
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
+    let observed_gen = observer.observed_generation;
 
     finalize_worker_launch(
         manager,

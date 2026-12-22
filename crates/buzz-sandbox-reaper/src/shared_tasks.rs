@@ -79,6 +79,13 @@ pub(crate) async fn verify(
     Ok((task, identity))
 }
 
+static RELAY_HTTP: std::sync::LazyLock<Option<reqwest::Client>> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()
+});
+
 pub(crate) async fn relay_key(relay: &str) -> Result<PublicKey, policy::Error> {
     let mut url = url::Url::parse(relay).map_err(|_| policy::Error::Unavailable)?;
     let scheme = match url.scheme() {
@@ -88,10 +95,7 @@ pub(crate) async fn relay_key(relay: &str) -> Result<PublicKey, policy::Error> {
     };
     url.set_scheme(scheme)
         .map_err(|_| policy::Error::Unavailable)?;
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|_| policy::Error::Unavailable)?;
+    let http = RELAY_HTTP.as_ref().ok_or(policy::Error::Unavailable)?;
     let mut response = http
         .get(url)
         .header("accept", "application/nostr+json")

@@ -863,3 +863,38 @@ async fn work_account_credentials_dispatch_without_dynamodb_broker() {
     let legacy_resp = app.oneshot(legacy_req).await.unwrap();
     assert_eq!(legacy_resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[test]
+fn jwt_claims_reject_positional_json_arrays() {
+    let valid = tokens("acct-1", 1_900_000_000, "rt-1");
+    valid.validate().unwrap();
+    assert!(!valid.expiring(1_800_000_000).unwrap());
+
+    let jwt = |payload: &serde_json::Value| {
+        format!(
+            "{}.{}.sig",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#),
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap())
+        )
+    };
+
+    // Positional array at access-token claims root (`[exp]`) must be rejected.
+    let mut bad_access = valid.clone();
+    bad_access.access_token = jwt(&json!([1_900_000_000_i64]));
+    assert!(matches!(bad_access.validate(), Err(Error::InvalidLogin)));
+    assert!(matches!(
+        bad_access.expiring(1_800_000_000),
+        Err(Error::InvalidLogin)
+    ));
+
+    // Positional array at ID-token claims root (`[["acct-1"]]`) must be rejected.
+    let mut bad_id_root = valid.clone();
+    bad_id_root.id_token = jwt(&json!([["acct-1"]]));
+    assert!(matches!(bad_id_root.validate(), Err(Error::InvalidLogin)));
+
+    // Positional array for nested auth claim (`{"https://api.openai.com/auth": ["acct-1"]}`)
+    // must be rejected.
+    let mut bad_id_auth = valid;
+    bad_id_auth.id_token = jwt(&json!({"https://api.openai.com/auth": ["acct-1"]}));
+    assert!(matches!(bad_id_auth.validate(), Err(Error::InvalidLogin)));
+}

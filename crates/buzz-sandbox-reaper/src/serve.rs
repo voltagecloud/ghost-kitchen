@@ -191,8 +191,9 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
     }
     let developers = config.len();
     let owned_namespaces: Vec<(nostr::PublicKey, String)> = config
-        .owned_developers()
-        .map(|(owner, dev)| (owner, dev.namespace.clone()))
+        .owned_developers_slice()
+        .iter()
+        .map(|(owner, dev)| (*owner, dev.namespace.clone()))
         .collect();
     let mut config = config;
     let namespaces = std::env::var("BUZZ_CONNECTOR_ROUTING_NAMESPACES").unwrap_or_default();
@@ -550,8 +551,9 @@ async fn execute(
         });
     tracing::info!(event_id = %first.event, op = op.as_str(), ok = response["ok"].as_bool(),
         code = response["code"].as_str(), "finished a request");
-    for waiter in manager.complete(&key, response.clone(), Timestamp::now()) {
-        let done = Reply::done(request_id.clone(), response.clone());
+    let response = Arc::new(response);
+    for waiter in manager.complete(&key, Arc::clone(&response), Timestamp::now()) {
+        let done = Reply::done(request_id.clone(), (*response).clone());
         if let Some(event) = reply(&manager, waiter, &done) {
             // Closed only at shutdown, when the reply could not be sent anyway.
             let _ = replies.send(event).await;

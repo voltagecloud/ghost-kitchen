@@ -10,12 +10,12 @@
 //! Secret before it runs, so a stale index never grants anything.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_sdk::sharing::policy::ManagedGateway;
 use nostr::PublicKey;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 
 /// How often the index is rebuilt without a reason.
@@ -35,18 +35,24 @@ pub(crate) enum Lookup {
 }
 
 /// Gateway key to owner. Empty until the first rebuild.
-#[derive(Default)]
 pub(crate) struct GatewayIndex {
-    owners: RwLock<Option<HashMap<PublicKey, PublicKey>>>,
+    owners: watch::Sender<Option<Arc<HashMap<PublicKey, PublicKey>>>>,
     wake: Notify,
+}
+
+impl Default for GatewayIndex {
+    fn default() -> Self {
+        Self::new(false)
+    }
 }
 
 impl GatewayIndex {
     /// An index that is `loaded` empty (a manager without hosted daemons),
     /// or waits for its first rebuild.
     pub(crate) fn new(loaded: bool) -> Self {
+        let (owners, _) = watch::channel(loaded.then(|| Arc::new(HashMap::new())));
         Self {
-            owners: RwLock::new(loaded.then(HashMap::new)),
+            owners,
             wake: Notify::new(),
         }
     }
@@ -54,13 +60,15 @@ impl GatewayIndex {
     /// The owner whose hosted gateway `key` is. A miss asks for a rebuild,
     /// at most every [`MIN_GAP`], so a newly enrolled gateway is found soon.
     pub(crate) fn lookup(&self, key: &PublicKey) -> Lookup {
-        let owners = self.owners.read().unwrap_or_else(|e| e.into_inner());
-        let found = match owners.as_ref() {
-            None => Lookup::Loading,
-            Some(owners) => owners
-                .get(key)
-                .copied()
-                .map_or(Lookup::Unknown, Lookup::Owner),
+        let found = {
+            let owners = self.owners.borrow();
+            match owners.as_deref() {
+                None => Lookup::Loading,
+                Some(owners) => owners
+                    .get(key)
+                    .copied()
+                    .map_or(Lookup::Unknown, Lookup::Owner),
+            }
         };
         if !matches!(found, Lookup::Owner(_)) {
             self.wake.notify_one();
@@ -70,14 +78,16 @@ impl GatewayIndex {
 
     /// Drop `key`, which a job found no longer bound to its indexed owner.
     pub(crate) fn forget(&self, key: &PublicKey) {
-        if let Some(owners) = self
-            .owners
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-        {
-            owners.remove(key);
-        }
+        self.owners.send_if_modified(|owners| {
+            let Some(current) = owners.as_mut() else {
+                return false;
+            };
+            if !current.contains_key(key) {
+                return false;
+            }
+            Arc::make_mut(current).remove(key);
+            true
+        });
         self.wake.notify_one();
     }
 
@@ -99,7 +109,7 @@ impl GatewayIndex {
             .into_iter()
             .filter_map(|(key, owner)| owner.map(|owner| (key, owner)))
             .collect();
-        *self.owners.write().unwrap_or_else(|e| e.into_inner()) = Some(owners);
+        self.owners.send_replace(Some(Arc::new(owners)));
     }
 }
 

@@ -409,18 +409,17 @@ pub(crate) async fn apply(
     let Request::Deploy(deploy) = request else {
         return Ok(());
     };
-    let Target::Managed {
-        client,
-        namespace,
-        agent,
-        defaults,
-        env,
-        ..
-    } = target
-    else {
+    let Some((client, namespace, agent, deny_only)) = target.as_managed().map(|managed| {
+        (
+            managed.client.clone(),
+            managed.namespace.to_owned(),
+            managed.agent,
+            managed.env.contains_key("BUZZ_DENY_ONLY"),
+        )
+    }) else {
         return Ok(());
     };
-    if env.contains_key("BUZZ_DENY_ONLY") {
+    if deny_only {
         return Ok(());
     }
     let Some(channel_id) = deploy.provider_config["sandbox"]["channel_id"].as_str() else {
@@ -432,8 +431,8 @@ pub(crate) async fn apply(
     let Ok(relay_url) = crate::mobile_launch::relay_endpoint(&deploy.agent.relay_url) else {
         return Ok(());
     };
-    let secret_name = binding_secret_name(namespace, *agent, channel_id, thread_root, &relay_url)?;
-    let secrets: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let secret_name = binding_secret_name(&namespace, agent, channel_id, thread_root, &relay_url)?;
+    let secrets: Api<Secret> = Api::namespaced(client, &namespace);
     let Some(secret) = secrets
         .get_opt(&secret_name)
         .await
@@ -448,13 +447,13 @@ pub(crate) async fn apply(
     validate_grant(
         developer,
         controller,
-        *agent,
+        agent,
         &stored.scope,
         &stored.grant_tag,
         now,
     )?;
     if stored.controller != controller
-        || stored.agent != *agent
+        || stored.agent != agent
         || stored.channel_id.to_string() != channel_id
         || stored.thread_root.to_hex() != thread_root
         || stored.relay_url != relay_url
@@ -469,6 +468,11 @@ pub(crate) async fn apply(
         .map_err(|_| refused("job_bind_invalid", "could not serialize job grant"))?;
     let scope_json = serde_json::to_string(&stored.scope)
         .map_err(|_| refused("job_bind_invalid", "could not serialize job scope"))?;
+
+    let Some(mut managed) = target.as_managed_mut() else {
+        return Ok(());
+    };
+    let (defaults, env) = managed.defaults_and_env_mut();
 
     env.insert("BUZZ_JOB_EVENT_OWNER".into(), controller.to_hex());
     env.insert("BUZZ_JOB_EVENT_GRANT".into(), grant_json);

@@ -387,7 +387,7 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
 
     let mut pod_options: PodOptions = match cfg.get("pod_options") {
         None => PodOptions::default(),
-        Some(value) => serde_json::from_value(value.clone())
+        Some(value) => <PodOptions as serde::Deserialize>::deserialize(value)
             .map_err(|e| format!("provider_config.pod_options: {e}"))?,
     };
     if let Some(name) = pod_options.priority_class_name.as_mut() {
@@ -511,9 +511,12 @@ pub fn parse(cfg: &serde_json::Value) -> Result<ProviderConfig, String> {
     let routed = claude_account.is_some() || codex_account.is_some() || gemini_account.is_some();
     pod_options.brain_reader_accounts.retain(|entry| {
         routed
-            && service_account
-                .as_ref()
-                .is_some_and(|sa| entry == &format!("{namespace}/{sa}"))
+            && service_account.as_deref().is_some_and(|sa| {
+                entry
+                    .strip_prefix(namespace.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .is_some_and(|account| account == sa)
+            })
     });
     pod_options.brain_reader_accounts.dedup();
 

@@ -171,9 +171,14 @@ impl DaemonSecrets {
                 && verified_legacy_gateway == Some(Keys::new(key.clone()).public_key()) => {}
             None => return Err(Failed("legacy_gateway_adoption_required")),
         }
+        let (active, reservation) = if reserved {
+            (None, Some(secret))
+        } else {
+            (Some(secret), None)
+        };
         Ok(Identity {
-            active: (!reserved).then(|| secret.clone()),
-            reservation: reserved.then_some(secret),
+            active,
+            reservation,
             gateway: Some(key),
         })
     }

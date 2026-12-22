@@ -742,10 +742,10 @@ async fn handle_start(
         );
     }
 
-    let mut defaults = state.manager.defaults().clone();
-    enforce_job_pod_options(&mut defaults);
+    let mut defaults = Arc::clone(state.manager.defaults());
+    enforce_job_pod_options(Arc::make_mut(&mut defaults));
 
-    let mut target = Target::Managed {
+    let mut target = Target::ManagedShared {
         client: state.manager.client().clone(),
         namespace: developer.namespace.clone(),
         agent,
@@ -764,8 +764,8 @@ async fn handle_start(
 
     // Re-assert job isolation invariants after route binding so routed launches
     // can never disable tool_isolation or re-enable subagents.
-    if let Target::Managed { defaults, .. } = &mut target {
-        enforce_job_pod_options(defaults);
+    if let Some(mut managed) = target.as_managed_mut() {
+        enforce_job_pod_options(managed.defaults_mut());
     }
 
     crate::swarm::coder::enable(
@@ -774,7 +774,7 @@ async fn handle_start(
         &mut target,
         launch.authority,
     );
-    let response = provider::run(launch.request, &target).await;
+    let response = provider::run_owned(launch.request, target).await;
     match response {
         ProviderResponse::Deploy(deployed) => {
             let sandbox_name = deployed.agent_id;

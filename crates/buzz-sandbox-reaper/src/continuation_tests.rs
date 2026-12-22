@@ -143,3 +143,67 @@ fn continuation_keeps_the_sanitized_connector_failure() {
     );
     assert!(!notice.contains("private"));
 }
+
+#[test]
+fn prune_seen_retains_live_and_in_flight_pods_and_drops_gone_ones() {
+    let mut seen: BTreeSet<String> = (0..1100).map(|i| format!("gone-{i}")).collect();
+    seen.insert("still-live".into());
+    seen.insert("in-flight".into());
+    seen.insert("both".into());
+
+    let live: BTreeSet<String> = ["still-live".into(), "both".into()].into_iter().collect();
+    let in_flight: BTreeSet<String> = ["in-flight".into(), "both".into()].into_iter().collect();
+
+    prune_seen(&mut seen, &live, &in_flight);
+
+    assert_eq!(seen.len(), 3);
+    assert!(seen.contains("still-live"));
+    assert!(seen.contains("in-flight"));
+    assert!(seen.contains("both"));
+    assert!(!seen.contains("gone-0"));
+}
+
+#[tokio::test]
+async fn panicking_worker_clears_in_flight_and_seen_for_retry() {
+    let mut tasks: tokio::task::JoinSet<(String, Outcome)> = tokio::task::JoinSet::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut in_flight = InFlight::default();
+
+    let uid = "pod-panic".to_owned();
+    seen.insert(uid.clone());
+    let handle = tasks.spawn(async move {
+        panic!("simulated continuation worker unwind");
+    });
+    in_flight.insert(handle.id(), uid.clone());
+
+    drain_in_flight(&mut tasks, &mut seen, &mut in_flight).await;
+
+    assert!(!in_flight.uids.contains(&uid));
+    assert!(in_flight.by_task.is_empty());
+    assert!(!seen.contains(&uid));
+}
+
+#[tokio::test]
+async fn drain_in_flight_waits_for_claimed_worker_to_finish() {
+    let mut tasks: tokio::task::JoinSet<(String, Outcome)> = tokio::task::JoinSet::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut in_flight = InFlight::default();
+    let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&completed);
+
+    let uid = "pod-claimed".to_owned();
+    seen.insert(uid.clone());
+    let uid_task = uid.clone();
+    let handle = tasks.spawn(async move {
+        tokio::task::yield_now().await;
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        (uid_task, Outcome::Continued)
+    });
+    in_flight.insert(handle.id(), uid.clone());
+
+    drain_in_flight(&mut tasks, &mut seen, &mut in_flight).await;
+
+    assert!(completed.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!in_flight.uids.contains(&uid));
+    assert!(seen.contains(&uid));
+}

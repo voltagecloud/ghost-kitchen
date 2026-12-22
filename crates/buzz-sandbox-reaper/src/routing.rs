@@ -713,19 +713,23 @@ pub(crate) fn pin_name(
     format!("buzz-work-pin-{}", hex(&hash[..20]))
 }
 
-/// The pin in `secret`, if it binds exactly this worker and thread.
-fn parse_pin(secret: &Secret, expected: &Pin, name: &str) -> Option<Pin> {
-    let labelled = secret
+fn is_pin_labelled(secret: &Secret) -> bool {
+    secret
         .metadata
         .labels
         .as_ref()
         .and_then(|labels| labels.get(PIN_LABEL))
         .map(String::as_str)
-        == Some("v1");
+        == Some("v1")
+}
+
+/// The pin in `secret`, if it binds exactly this worker and thread.
+fn parse_pin(secret: &Secret, expected: &Pin, name: &str) -> Option<Pin> {
+    if !is_pin_labelled(secret) || secret.metadata.name.as_deref() != Some(name) {
+        return None;
+    }
     let pin: Pin = serde_json::from_slice(&secret.data.as_ref()?.get(PIN_KEY)?.0).ok()?;
-    let bound = labelled
-        && secret.metadata.name.as_deref() == Some(name)
-        && pin.version == 1
+    let bound = pin.version == 1
         && pin.owner == expected.owner
         && pin.agent == expected.agent
         && pin.relay == expected.relay
@@ -775,6 +779,29 @@ pub(crate) async fn resolve_binding(
     client: &kube::Client,
     namespace: &str,
     policy: &Policy,
+    saved: &Registration,
+    scope: &Value,
+    requester: Requester,
+    expected: Option<&Pinned>,
+    bound: &mut Option<crate::auto_routing::Binding>,
+) -> Result<Option<Pinned>, Value> {
+    resolve_binding_with_apps(
+        client, namespace, policy, None, saved, scope, requester, expected, bound,
+    )
+    .await
+}
+
+/// [`resolve_binding`] with an optional per-launch connector app override,
+/// avoiding cloning the cluster [`Policy`] on every mention with requested apps.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolve's inputs plus optional per-launch apps and reported binding"
+)]
+pub(crate) async fn resolve_binding_with_apps(
+    client: &kube::Client,
+    namespace: &str,
+    policy: &Policy,
+    requested: Option<&crate::connectors::Apps>,
     saved: &Registration,
     scope: &Value,
     requester: Requester,
@@ -917,12 +944,13 @@ pub(crate) async fn resolve_binding(
         .as_ref()
         .map(|secret| parse_pin(secret, &template, &name).ok_or_else(|| Refusal::Store.reply(None)))
         .transpose()?;
+    let empty_apps = crate::connectors::Apps::default();
     let required = match current.as_ref() {
         Some(pin) => &pin.apps,
         None if auto && requester == Requester::Owner && policy.connectors.enabled(namespace) => {
-            &policy.requested
+            requested.unwrap_or(&policy.requested)
         }
-        _ => &Default::default(),
+        _ => &empty_apps,
     };
     let filtered;
     let selecting = current
@@ -1569,31 +1597,23 @@ impl Delivery {
         request: &mut wire::Request,
         target: &mut Target,
     ) -> Result<(), Value> {
-        let (
-            wire::Request::Deploy(deploy),
-            Target::Managed {
-                client,
-                namespace,
-                defaults,
-                env,
-                gate,
-                ..
-            },
-        ) = (request, target)
+        let (wire::Request::Deploy(deploy), Some(mut managed)) = (request, target.as_managed_mut())
         else {
             return Err(Refusal::Undeliverable.reply(None));
         };
         let (Self::Gemini { admission, .. }
         | Self::Claude { admission, .. }
         | Self::Codex { admission, .. }) = self;
-        *gate = Some(admission.gate(client, namespace));
-        if defaults
+        *managed.gate = Some(admission.gate(managed.client, managed.namespace));
+        if managed
+            .defaults()
             .get("service_account")
             .and_then(Value::as_str)
             .is_some_and(|account| account.starts_with("silverbullet-"))
         {
             return Err(Refusal::Undeliverable.reply(None));
         }
+        let (defaults, env) = managed.defaults_and_env_mut();
         if let Self::Codex {
             key,
             service_account,
@@ -2002,12 +2022,13 @@ fn mounts_claude_volume(pod: &Pod, key: &str) -> bool {
 /// The account key a live Pod holds on its volume, unless the Pod is this
 /// thread's own session. A sign-in runner always counts; a token-shared Claude
 /// Pod mounts no volume and never counts.
-fn held_key(pod: &Pod, own: Option<(PublicKey, &str, &str)>) -> Option<String> {
+fn held_key_ref<'a>(pod: &'a Pod, own: Option<(&str, &str, &str)>) -> Option<&'a str> {
     let key = pod
         .metadata
         .labels
         .as_ref()
-        .and_then(|labels| labels.get(buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL))?;
+        .and_then(|labels| labels.get(buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL))
+        .map(String::as_str)?;
     if !mounts_claude_volume(pod, key) {
         return None;
     }
@@ -2016,13 +2037,30 @@ fn held_key(pod: &Pod, own: Option<(PublicKey, &str, &str)>) -> Option<String> {
         .as_ref()
         .and_then(|status| status.phase.as_deref())
         .is_some_and(|phase| matches!(phase, "Succeeded" | "Failed"));
-    let annotations = pod.metadata.annotations.clone().unwrap_or_default();
-    let mine = own.is_some_and(|(agent, channel, root)| {
-        annotations.get(lifecycle::ANNOTATION_PUBKEY_FULL) == Some(&agent.to_hex())
-            && annotations.get(lifecycle::CHANNEL).map(String::as_str) == Some(channel)
-            && annotations.get(lifecycle::THREAD).map(String::as_str) == Some(root)
+    if ended {
+        return None;
+    }
+    let annotations = pod.metadata.annotations.as_ref();
+    let mine = own.is_some_and(|(agent_hex, channel, root)| {
+        annotations.is_some_and(|annotations| {
+            annotations
+                .get(lifecycle::ANNOTATION_PUBKEY_FULL)
+                .map(String::as_str)
+                == Some(agent_hex)
+                && annotations.get(lifecycle::CHANNEL).map(String::as_str) == Some(channel)
+                && annotations.get(lifecycle::THREAD).map(String::as_str) == Some(root)
+        })
     });
-    (!ended && !mine).then(|| key.clone())
+    (!mine).then_some(key)
+}
+
+#[cfg(test)]
+fn held_key(pod: &Pod, own: Option<(PublicKey, &str, &str)>) -> Option<String> {
+    let agent_hex = own.map(|(agent, _, _)| agent.to_hex());
+    let own_ref = own
+        .zip(agent_hex.as_deref())
+        .map(|((_, c, r), hex)| (hex, c, r));
+    held_key_ref(pod, own_ref).map(str::to_owned)
 }
 
 /// Whether a live Pod other than this thread's own session holds the
@@ -2041,10 +2079,14 @@ pub(crate) async fn runner_busy(
         )))
         .await
         .map_err(|_| Refusal::Store.reply(None))?;
+    let agent_hex = own.map(|(agent, _, _)| agent.to_hex());
+    let own_ref = own
+        .zip(agent_hex.as_deref())
+        .map(|((_, c, r), hex)| (hex, c, r));
     Ok(pods
         .items
         .iter()
-        .any(|pod| held_key(pod, own).as_deref() == Some(key)))
+        .any(|pod| held_key_ref(pod, own_ref) == Some(key)))
 }
 
 /// The legacy PVC-backed Claude accounts that a selection of `routes` can
@@ -2092,14 +2134,16 @@ async fn busy_accounts(
         .list(&ListParams::default().labels(buzz_backend_kubernetes::CLAUDE_ACCOUNT_LABEL))
         .await
         .map_err(|_| Refusal::Store.reply(None))?;
-    let held: std::collections::BTreeSet<String> = pods
+    let agent_hex = own.0.to_hex();
+    let own_ref = Some((agent_hex.as_str(), own.1, own.2));
+    let held: std::collections::BTreeSet<&str> = pods
         .items
         .iter()
-        .filter_map(|pod| held_key(pod, Some(own)))
+        .filter_map(|pod| held_key_ref(pod, own_ref))
         .collect();
     Ok(claude
         .into_iter()
-        .filter(|(_, key)| held.contains(*key))
+        .filter(|(_, key)| held.contains(key))
         .map(|(account, _)| account.to_owned())
         .collect())
 }
@@ -2296,6 +2340,34 @@ pub(crate) async fn route_launch(
     }
 }
 
+/// [`route_launch`] with an optional per-launch connector app override.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "route_launch inputs plus optional per-launch requested apps"
+)]
+pub(crate) async fn route_launch_for_apps(
+    client: &kube::Client,
+    namespace: &str,
+    policy: &Policy,
+    requested: Option<&crate::connectors::Apps>,
+    saved: &Registration,
+    scope: &Value,
+    requester: Requester,
+    expected: Option<&Pinned>,
+) -> Result<Option<Delivery>, Value> {
+    let mut bound = None;
+    match resolve_binding_with_apps(
+        client, namespace, policy, requested, saved, scope, requester, expected, &mut bound,
+    )
+    .await?
+    {
+        Some(pinned) => deliver(client, namespace, policy, saved, scope, &pinned)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
 /// The refusal for a shared turn pinned to an owner's subscription.
 pub(crate) fn owner_only() -> Value {
     Refusal::OwnerOnly.reply(None)
@@ -2355,10 +2427,20 @@ pub(crate) async fn list_pins(
         .items
         .iter()
         .filter_map(|secret| {
+            if !is_pin_labelled(secret) {
+                return None;
+            }
             let pin: Pin = serde_json::from_slice(&secret.data.as_ref()?.get(PIN_KEY)?.0).ok()?;
+            if pin.version != 1
+                || pin.owner != owner
+                || pin.agent != agent
+                || pin.relay != relay
+                || !pin.route().valid()
+            {
+                return None;
+            }
             let name = pin_name(owner, agent, relay, &pin.channel_id, &pin.thread_root);
-            parse_pin(secret, &pin, &name)
-                .filter(|pin| pin.owner == owner && pin.agent == agent && pin.relay == relay)
+            (secret.metadata.name.as_deref() == Some(name.as_str())).then_some(pin)
         })
         .collect())
 }
@@ -2451,7 +2533,9 @@ pub(crate) async fn plan_provider_deploy(
     let mut routed = None;
     let mut bound = None;
     for secret in &list_registrations(&api, 2).await? {
-        // A `v2` body that cannot be read might be this worker's.
+        // A `v2` body that cannot be read might be this worker's; validate the
+        // full registration (including `payload` JSON recursion depth) so the
+        // fail-closed scan never skips or trusts an unreadable Secret.
         let saved: Registration = secret
             .data
             .as_ref()
@@ -2466,7 +2550,7 @@ pub(crate) async fn plan_provider_deploy(
         };
         if !crate::mobile_launch::labelled(secret, &saved)
             || secret.metadata.name.as_deref()
-                != Some(&Registration::name(owner, agent, &saved.relay))
+                != Some(Registration::name(owner, agent, &saved.relay).as_str())
         {
             return Err(Refusal::Store.reply(None));
         }

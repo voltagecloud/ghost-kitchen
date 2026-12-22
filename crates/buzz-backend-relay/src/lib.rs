@@ -67,25 +67,34 @@ pub fn respond(input: &str) -> Value {
         Ok(raw) => raw,
         Err(_) => return value(Response::error("request is not valid JSON")),
     };
+    let prepared = match prepare(raw) {
+        Ok(prepared) => prepared,
+        Err(response) => return response,
+    };
     match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
-        Ok(runtime) => runtime.block_on(run(raw, ACCEPT_WITHIN)),
+        Ok(runtime) => runtime.block_on(run_prepared(prepared, ACCEPT_WITHIN)),
         Err(_) => value(Response::error("could not start the runtime")),
     }
 }
 
-/// Run one request to its single response. A forwarded request's response
-/// is the manager's, verbatim; `accept_within` bounds the wait for the
-/// manager to accept it.
-pub async fn run(raw: Value, accept_within: Duration) -> Value {
-    let request = match provider::parse(raw.clone()) {
+struct Prepared {
+    op: Op,
+    config: RelayConfig,
+    keys: Keys,
+    auth_tag: String,
+    payload: Value,
+}
+
+fn prepare(raw: Value) -> Result<Prepared, Value> {
+    let request = match provider::parse(&raw) {
         Ok(request) => request,
-        Err(refusal) => return value(refusal),
+        Err(refusal) => return Err(value(refusal)),
     };
     let (op, request) = match request {
-        Request::Info => return value(info()),
+        Request::Info => return Err(value(info())),
         Request::Deploy(request) => (Op::Deploy, request),
         Request::Stop(request) => (Op::Stop, request),
     };
@@ -94,41 +103,62 @@ pub async fn run(raw: Value, accept_within: Duration) -> Value {
         .and_then(|config| check_sandbox_request(&request).map(|()| config));
     let config = match checked {
         Ok(config) => config,
-        Err(error) => return value(Response::failed(error)),
+        Err(error) => return Err(value(Response::failed(error))),
     };
     let keys = match Keys::parse(&request.agent.private_key_nsec) {
         Ok(keys) => keys,
-        Err(_) => return value(Response::error("the agent private key is invalid")),
+        Err(_) => return Err(value(Response::error("the agent private key is invalid"))),
     };
     // Verified by the identity check above.
-    let auth_tag = request.agent.auth_tag.clone().unwrap_or_default();
+    let auth_tag = request.agent.auth_tag.unwrap_or_default();
+    Ok(Prepared {
+        op,
+        config,
+        keys,
+        auth_tag,
+        payload: forwarded(raw),
+    })
+}
+
+async fn run_prepared(prepared: Prepared, accept_within: Duration) -> Value {
     let exchange = Exchange {
-        config: &config,
-        keys: &keys,
-        auth_tag: &auth_tag,
+        config: &prepared.config,
+        keys: &prepared.keys,
+        auth_tag: &prepared.auth_tag,
         accept_within,
     };
-    match exchange.run(op, forwarded(raw)).await {
+    match exchange.run(prepared.op, prepared.payload).await {
         Ok(response) => response,
         Err(error) => value(Response::failed(error)),
+    }
+}
+
+/// Run one request to its single response. A forwarded request's response
+/// is the manager's, verbatim; `accept_within` bounds the wait for the
+/// manager to accept it.
+pub async fn run(raw: Value, accept_within: Duration) -> Value {
+    match prepare(raw) {
+        Ok(prepared) => run_prepared(prepared, accept_within).await,
+        Err(response) => response,
     }
 }
 
 /// The payload the manager receives: the stdin request, with only the
 /// `provider_config` fields the manager reads.
 fn forwarded(mut raw: Value) -> Value {
-    let config = raw
-        .get("provider_config")
-        .and_then(Value::as_object)
-        .map(|config| {
-            config
-                .iter()
-                .filter(|(field, _)| config::FORWARDED.contains(&field.as_str()))
-                .map(|(field, value)| (field.clone(), value.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    raw["provider_config"] = Value::Object(config);
+    if let Some(config) = raw
+        .get_mut("provider_config")
+        .and_then(Value::as_object_mut)
+    {
+        config.retain(|field, _| config::FORWARDED.contains(&field.as_str()));
+    } else if let Some(obj) = raw.as_object_mut() {
+        obj.insert(
+            "provider_config".to_owned(),
+            Value::Object(serde_json::Map::new()),
+        );
+    } else {
+        raw["provider_config"] = Value::Object(serde_json::Map::new());
+    }
     raw
 }
 

@@ -8,8 +8,8 @@
 //! code, never content.
 
 use crate::codex_login::Change;
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use buzz_backend_kubernetes::provider::{self, Target};
 use buzz_backend_kubernetes::wire::{ErrorCode, ProviderError, Request, Response};
@@ -46,9 +46,13 @@ const _: () = assert!(REPLAY_WINDOW_SECS > buzz_session_control::EXPIRATION_SECS
 pub struct ManagerConfig {
     /// Owner pubkey to its developer.
     developers: HashMap<PublicKey, Developer>,
+    /// Shared immutable developer list in deterministic config order.
+    developers_list: Arc<[Developer]>,
+    /// Shared immutable `(owner, developer)` list in deterministic config order.
+    owned_developers_list: Arc<[(PublicKey, Developer)]>,
     /// Job controller pubkey to its developer's owner pubkey.
     job_controllers: HashMap<PublicKey, PublicKey>,
-    private_workers: BTreeMap<String, crate::private_workers::PrivateWorker>,
+    private_workers: BTreeMap<PublicKey, crate::private_workers::PrivateWorker>,
     /// The bucket every developer's checkpoints go to, under `<id>/`.
     checkpoint_bucket: String,
     /// Enable only after deploying a matching shared-task agent image.
@@ -306,6 +310,8 @@ impl ManagerConfig {
             return Err(ManagerConfigError::InvalidCheckpointBucket);
         }
         let mut developers = HashMap::new();
+        let mut developers_list = Vec::with_capacity(file.developers.len());
+        let mut owned_developers_list = Vec::with_capacity(file.developers.len());
         let mut job_controllers = HashMap::new();
         let mut routed_profiles = BTreeMap::new();
         for (id, developer) in file.developers {
@@ -372,9 +378,11 @@ impl ManagerConfig {
                 deny_only: developer.deny_only,
                 job_controller,
             };
-            if developers.insert(owner, entry).is_some() {
+            if developers.insert(owner, entry.clone()).is_some() {
                 return Err(ManagerConfigError::DuplicateOwner { developer: id });
             }
+            owned_developers_list.push((owner, entry.clone()));
+            developers_list.push(entry);
         }
         // A job controller key must never match any developer's chat owner key.
         if job_controllers.keys().any(|k| developers.contains_key(k)) {
@@ -393,15 +401,19 @@ impl ManagerConfig {
                 "swarm_limits contains out-of-range values".into(),
             ));
         }
-        let private = file
-            .private_workers
-            .keys()
-            .filter_map(|agent| PublicKey::from_hex(agent).ok())
-            .collect();
+        let mut private_workers = BTreeMap::new();
+        for (agent, worker) in file.private_workers {
+            if let Ok(key) = PublicKey::from_hex(&agent) {
+                private_workers.insert(key, worker);
+            }
+        }
+        let private = private_workers.keys().copied().collect();
         Ok(Self {
             developers,
+            developers_list: Arc::from(developers_list),
+            owned_developers_list: Arc::from(owned_developers_list),
             job_controllers,
-            private_workers: file.private_workers,
+            private_workers,
             checkpoint_bucket: file.checkpoint_bucket,
             shared_tasks: file.shared_tasks,
             paseo_daemons: file.paseo_daemons,
@@ -507,16 +519,25 @@ impl ManagerConfig {
         self.developers.len()
     }
 
+    /// Borrow the configured developers without cloning.
+    pub fn developers_slice(&self) -> &[Developer] {
+        &self.developers_list
+    }
+
+    /// Borrow each configured developer with its owner key without cloning.
+    pub fn owned_developers_slice(&self) -> &[(PublicKey, Developer)] {
+        &self.owned_developers_list
+    }
+
     /// Bind the broker to the same configured developers as the relay.
     pub fn developers(&self) -> impl Iterator<Item = Developer> + '_ {
-        self.developers.values().cloned()
+        self.developers_list.iter().cloned()
     }
 
     /// Each configured developer with the owner key it is bound to.
+    #[cfg(test)]
     pub fn owned_developers(&self) -> impl Iterator<Item = (PublicKey, Developer)> + '_ {
-        self.developers
-            .iter()
-            .map(|(owner, developer)| (*owner, developer.clone()))
+        self.owned_developers_list.iter().cloned()
     }
 }
 
@@ -608,50 +629,61 @@ pub enum Work {
     },
     /// An owner-level operation signed by `key`, which is no configured
     /// owner. Admission found it in the gateway index as `owner`'s hosted
-    /// gateway and checked it against [`gateway_may`]; the job confirms the
-    /// binding against the owner's daemon Secret before it runs.
+    /// gateway and checked it against [`parse_gateway_payload`]; the job
+    /// confirms the binding against the owner's daemon Secret before it runs.
     Gateway {
         key: PublicKey,
         owner: PublicKey,
-        op: Op,
-        payload: serde_json::Value,
+        payload: GatewayPayload,
     },
+}
+
+/// Pre-parsed payload carried by [`Work::Gateway`], avoiding whole-`Value`
+/// cloning and duplicate deserialization while preserving exact refusal order.
+pub(crate) enum GatewayPayload {
+    Profile { valid: bool },
+    WorkAccounts(Result<crate::work_accounts::Request, ()>),
+    Swarm(Result<buzz_session_control::swarm::Request, ()>),
 }
 
 /// How often the manager brings every hosted Paseo daemon's work accounts
 /// to the owner's account store ([`Manager::deliver_work_accounts`]).
 pub(crate) const WORK_ACCOUNT_DELIVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// What an owner's enrolled hosted gateway may do in the owner's name
-/// Read the profile,
-/// and the work account operations
-/// [`crate::work_accounts::Request::gateway_may`] allows. Revoking an
-/// account, replacing the pool, `agentconfig`, `start`, and `enroll` stay
-/// owner-key only.
-fn gateway_may(op: Op, payload: &serde_json::Value) -> Result<(), serde_json::Value> {
-    let allowed = match op {
-        Op::Profile => true,
+/// What an owner's enrolled hosted gateway may do in the owner's name.
+/// Read the profile, and the work account/swarm operations their
+/// `gateway_may()` allows. Revoking an account, replacing the pool,
+/// `agentconfig`, `start`, and `enroll` stay owner-key only.
+fn parse_gateway_payload(
+    op: Op,
+    payload: &serde_json::Value,
+) -> Result<GatewayPayload, serde_json::Value> {
+    let denied = || {
+        refusal(
+            ErrorCode::SignerMismatch,
+            "this operation needs the owner key; run it from your personal host",
+        )
+    };
+    match op {
+        Op::Profile => Ok(GatewayPayload::Profile {
+            valid: payload.as_object().is_some_and(serde_json::Map::is_empty),
+        }),
         // Replacing credentials stays owner-key only until its hosted write
         // boundary is decided: the default profile holds GitHub, SSH signing,
         // model and vault credentials.
-        // An invalid request is refused by `owner_work` as it is for the owner.
-        Op::WorkAccounts => {
-            serde_json::from_value::<crate::work_accounts::Request>(payload.clone())
-                .map_or(true, |request| request.gateway_may())
-        }
-        Op::Swarm => {
-            serde_json::from_value::<buzz_session_control::swarm::Request>(payload.clone())
-                .map_or(true, |request| request.gateway_may())
-        }
-        _ => false,
-    };
-    if allowed {
-        Ok(())
-    } else {
-        Err(refusal(
-            ErrorCode::SignerMismatch,
-            "this operation needs the owner key; run it from your personal host",
-        ))
+        // An invalid request is refused after enrollment/delegation checks as
+        // it is for the owner.
+        Op::WorkAccounts => match crate::work_accounts::Request::deserialize(payload) {
+            Ok(request) if request.gateway_may() => Ok(GatewayPayload::WorkAccounts(Ok(request))),
+            Ok(_) => Err(denied()),
+            Err(_) => Ok(GatewayPayload::WorkAccounts(Err(()))),
+        },
+        Op::Swarm => match buzz_session_control::swarm::Request::deserialize(payload) {
+            Ok(request) if request.gateway_may() => Ok(GatewayPayload::Swarm(Ok(request))),
+            Ok(_) => Err(denied()),
+            Err(_) => Ok(GatewayPayload::Swarm(Err(()))),
+        },
+        _ => Err(denied()),
     }
 }
 
@@ -694,21 +726,14 @@ impl Work {
                 {
                     return error;
                 }
-                let route = if let (
-                    Request::Deploy(deploy),
-                    Target::Managed {
-                        client,
-                        namespace,
-                        owner,
-                        ..
-                    },
-                ) = (&request, &target)
+                let route = if let (Request::Deploy(deploy), Some(managed)) =
+                    (&request, target.as_managed())
                 {
                     match crate::routing::plan_provider_deploy(
-                        client,
-                        namespace,
+                        managed.client,
+                        managed.namespace,
                         &manager.config.routing,
-                        *owner,
+                        managed.owner,
                         deploy,
                     )
                     .await
@@ -723,17 +748,15 @@ impl Work {
                     route.map_or((None, false), |route| (route.delivery, route.first));
                 // A first deploy that routes automatically binds its
                 // registration before its Sandbox starts.
-                if let (
-                    Some(_),
-                    true,
-                    Some(registration),
-                    Target::Managed {
-                        client, namespace, ..
-                    },
-                ) = (&delivery, first, &registration, &target)
+                if let (Some(_), true, Some(registration), Some(managed)) =
+                    (&delivery, first, &registration, target.as_managed())
                 {
-                    if let Err(error) =
-                        crate::auto_routing::bind_new(client, namespace, registration).await
+                    if let Err(error) = crate::auto_routing::bind_new(
+                        managed.client,
+                        managed.namespace,
+                        registration,
+                    )
+                    .await
                     {
                         return error;
                     }
@@ -767,17 +790,18 @@ impl Work {
                     &mut target,
                     crate::mobile_launch::Authority::inherited(delivery.is_some()),
                 );
-                let mut response = response_value(&provider::run(request, &target).await);
+                let save_target = registration.is_some().then(|| {
+                    target
+                        .as_managed()
+                        .map(|managed| (managed.client.clone(), managed.namespace.to_owned()))
+                });
+                let mut response = response_value(&provider::run_owned(request, target).await);
                 drop(enforce_outcome.hold);
                 if response["ok"] == true && enforce_outcome.allow_registration_save {
-                    if let (
-                        Some(registration),
-                        Target::Managed {
-                            client, namespace, ..
-                        },
-                    ) = (registration, &target)
+                    if let (Some(registration), Some(Some((client, namespace)))) =
+                        (registration, save_target)
                     {
-                        if let Err(error) = registration.save(client.clone(), namespace).await {
+                        if let Err(error) = registration.save(client, &namespace).await {
                             return error;
                         }
                         if let Err(error) = manager.enrollment.agents_changed(&developer).await {
@@ -795,17 +819,17 @@ impl Work {
                 mut target,
                 developer,
             } => {
-                let Target::Managed {
-                    client, namespace, ..
-                } = &target
-                else {
-                    return refusal(
-                        ErrorCode::InvalidStart,
-                        "mobile starts require a managed target",
-                    );
+                let (client, namespace) = match target.as_managed() {
+                    Some(managed) => (managed.client.clone(), managed.namespace.to_owned()),
+                    None => {
+                        return refusal(
+                            ErrorCode::InvalidStart,
+                            "mobile starts require a managed target",
+                        );
+                    }
                 };
                 let mut launch = match start
-                    .request(client.clone(), namespace, &manager.config.routing)
+                    .request(client, &namespace, &manager.config.routing)
                     .await
                 {
                     Ok(launch) => launch,
@@ -844,7 +868,7 @@ impl Work {
                     &mut target,
                     launch.authority,
                 );
-                let response = response_value(&provider::run(launch.request, &target).await);
+                let response = response_value(&provider::run_owned(launch.request, target).await);
                 drop(list_hold);
                 manager.finish_start(&developer, response).await
             }
@@ -872,7 +896,6 @@ impl Work {
             Work::Gateway {
                 key,
                 owner,
-                op,
                 payload,
             } => {
                 // The index may be stale: only the owner's own daemon Secret
@@ -924,21 +947,58 @@ impl Work {
                             "error": "register an agent from your personal host first, so the manager can confirm this daemon's delegation"})
                     }
                 }
-                match manager.owner_work(op, &payload, owner, key, developer) {
-                    Ok(work) => {
-                        let mut response = Box::pin(work.run(manager)).await;
-                        // The pairing credentials belong to whichever daemon
-                        // holds the Secret when it is read; a gateway gets
-                        // the enrollment status only.
-                        if op == Op::Profile {
-                            if let Some(response) = response.as_object_mut() {
-                                response.remove("paseo");
-                            }
-                        }
-                        response
+                let (work, strip_paseo) = match payload {
+                    GatewayPayload::Profile { valid: true } => (
+                        Work::Profile {
+                            developer: developer.clone(),
+                        },
+                        true,
+                    ),
+                    GatewayPayload::Profile { valid: false } => {
+                        return refusal(
+                            ErrorCode::InvalidProfile,
+                            "the profile payload must be {}",
+                        );
                     }
-                    Err(refused) => refused,
+                    GatewayPayload::WorkAccounts(Ok(request)) => (
+                        Work::Accounts {
+                            owner,
+                            developer: developer.clone(),
+                            request,
+                        },
+                        false,
+                    ),
+                    GatewayPayload::WorkAccounts(Err(())) => {
+                        return serde_json::json!({"ok": false, "code": "invalid_work_accounts",
+                            "error": "The work account request is invalid."});
+                    }
+                    GatewayPayload::Swarm(Ok(request)) => (
+                        Work::Swarm {
+                            owner,
+                            requester: key,
+                            developer: developer.clone(),
+                            request,
+                        },
+                        false,
+                    ),
+                    GatewayPayload::Swarm(Err(())) => {
+                        return serde_json::json!({
+                            "ok": false,
+                            "code": "swarm_invalid",
+                            "error": "invalid swarm request payload"
+                        });
+                    }
+                };
+                let mut response = Box::pin(work.run(manager)).await;
+                // The pairing credentials belong to whichever daemon
+                // holds the Secret when it is read; a gateway gets
+                // the enrollment status only.
+                if strip_paseo {
+                    if let Some(response) = response.as_object_mut() {
+                        response.remove("paseo");
+                    }
                 }
+                response
             }
             Work::Delegate {
                 developer,
@@ -1205,7 +1265,7 @@ pub struct Manager {
     config: ManagerConfig,
     client: kube::Client,
     /// `provider_config` fields set on every request (`--sandbox-provider-config`).
-    defaults: serde_json::Map<String, serde_json::Value>,
+    defaults: Arc<serde_json::Map<String, serde_json::Value>>,
     enrollment: Enrollment,
     state: Mutex<State>,
     /// The relay boundary of deny-only reads and list writes.
@@ -1230,7 +1290,12 @@ pub struct Manager {
 struct State {
     /// Received event id to when it was received.
     seen: HashMap<EventId, Timestamp>,
+    /// Expiry queue for `seen`, kept sorted ascending by timestamp for O(1)
+    /// amortized pruning on monotonic clocks and exact parity under clock skew.
+    seen_expiry: VecDeque<(u64, EventId)>,
     requests: HashMap<RequestKey, Tracked>,
+    /// Expiry queue for `Progress::Done` entries in `requests`, sorted ascending.
+    done_expiry: VecDeque<(u64, RequestKey)>,
     running: usize,
 }
 
@@ -1246,7 +1311,7 @@ enum Progress {
         waiters: Vec<Waiter>,
     },
     Done {
-        response: serde_json::Value,
+        response: Arc<serde_json::Value>,
         at: Timestamp,
     },
 }
@@ -1423,35 +1488,40 @@ impl Manager {
         event: &Event,
         delegation: Option<&crate::mobile_launch::GatewayRequest>,
     ) -> serde_json::Value {
-        self.start_observed(owner, agent, relay, event, delegation, None)
-            .await
+        self.start_observed(
+            owner,
+            agent,
+            relay,
+            event,
+            delegation,
+            None::<&mut provider::NoObserver>,
+        )
+        .await
     }
 
-    pub(crate) async fn start_observed(
+    pub(crate) async fn start_observed<O: provider::BindObserver>(
         &self,
         owner: PublicKey,
         agent: PublicKey,
         relay: &str,
         event: &Event,
         delegation: Option<&crate::mobile_launch::GatewayRequest>,
-        observer: Option<&dyn provider::BindObserver>,
+        mut observer: Option<&mut O>,
     ) -> serde_json::Value {
         let Some(developer) = self.config.developer(&owner) else {
             return refusal(ErrorCode::UnauthorizedOwner, "owner is not configured");
         };
-        let payload =
-            serde_json::json!({"agent_pubkey": agent, "relay_url": relay, "trigger": event});
         let delegation = delegation.filter(|request| request.delegation.owner() == owner);
         let (admitted, recovers) = if event.pubkey == owner {
             (
-                Start::admit(payload, owner, Timestamp::now().as_secs()),
+                Start::admit_event(agent, relay, event, owner, Timestamp::now().as_secs()),
                 true,
             )
         } else if let Some(delegation) = delegation {
             // A scheduled workflow prompt is signed by the relay, not the
             // gateway. It is not a person asking to restore the thread.
             (
-                Start::gateway(payload, delegation, Timestamp::now().as_secs()),
+                Start::gateway_event(agent, relay, event, delegation, Timestamp::now().as_secs()),
                 delegation.workflow_relay.is_none(),
             )
         } else {
@@ -1474,17 +1544,16 @@ impl Manager {
             Ok(start) => start,
             Err(error) => return error,
         };
-        let launch = |launch| self.run_observed(developer, owner, agent, launch, observer);
-        let response = launch(
-            start
-                .request(
-                    self.client.clone(),
-                    &developer.namespace,
-                    &self.config.routing,
-                )
-                .await,
-        )
-        .await;
+        let first = start
+            .request(
+                self.client.clone(),
+                &developer.namespace,
+                &self.config.routing,
+            )
+            .await;
+        let response = self
+            .run_observed(developer, owner, agent, first, observer.as_deref_mut())
+            .await;
         // Direct-job Sandboxes carry job-event env + isolated pod options without
         // a `job-bind-*` Secret, so an ordinary mention launch hits `config_differs`
         // against the live job Sandbox. Recognize that already-live direct-job
@@ -1507,16 +1576,15 @@ impl Manager {
         if !(recovers && ended) {
             return response;
         }
-        launch(
-            start
-                .recovery(
-                    self.client.clone(),
-                    &developer.namespace,
-                    &self.config.routing,
-                )
-                .await,
-        )
-        .await
+        let recovery = start
+            .recovery(
+                self.client.clone(),
+                &developer.namespace,
+                &self.config.routing,
+            )
+            .await;
+        self.run_observed(developer, owner, agent, recovery, observer)
+            .await
     }
 
     /// Whether a live, running direct-job Sandbox (`job-journal` volume) already
@@ -1580,17 +1648,23 @@ impl Manager {
         agent: PublicKey,
         launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
     ) -> serde_json::Value {
-        self.run_observed(developer, owner, agent, launch, None)
-            .await
+        self.run_observed(
+            developer,
+            owner,
+            agent,
+            launch,
+            None::<&mut provider::NoObserver>,
+        )
+        .await
     }
 
-    pub(crate) async fn run_observed(
+    pub(crate) async fn run_observed<O: provider::BindObserver>(
         &self,
         developer: &Developer,
         owner: PublicKey,
         agent: PublicKey,
         launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
-        observer: Option<&dyn provider::BindObserver>,
+        observer: Option<&mut O>,
     ) -> serde_json::Value {
         self.run_managed_launch(developer, owner, agent, launch, None, observer)
             .await
@@ -1601,33 +1675,33 @@ impl Manager {
     /// and bind observer, sharing the exact deny-only and controller job-binding
     /// policy path with ordinary launches and returning the bound Sandbox's
     /// exact generation and Pod UID directly from the provider operation.
-    pub(crate) async fn run_swarm_launch(
+    pub(crate) async fn run_swarm_launch<O: provider::BindObserver>(
         &self,
         developer: &Developer,
         owner: PublicKey,
         agent: PublicKey,
         launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
         swarm: &crate::swarm::store::SwarmRecord,
-        observer: Option<&dyn provider::BindObserver>,
+        observer: Option<&mut O>,
     ) -> (serde_json::Value, Option<provider::DeployedSandbox>) {
         self.run_managed_launch(developer, owner, agent, launch, Some(swarm), observer)
             .await
     }
 
-    async fn run_managed_launch(
+    async fn run_managed_launch<O: provider::BindObserver>(
         &self,
         developer: &Developer,
         owner: PublicKey,
         agent: PublicKey,
         launch: Result<crate::mobile_launch::Launch, serde_json::Value>,
         swarm: Option<&crate::swarm::store::SwarmRecord>,
-        observer: Option<&dyn provider::BindObserver>,
+        observer: Option<&mut O>,
     ) -> (serde_json::Value, Option<provider::DeployedSandbox>) {
-        let mut defaults = self.defaults.clone();
+        let mut defaults = Arc::clone(&self.defaults);
         if let Some(secs) = swarm.and_then(|s| s.worker_inactivity_seconds) {
-            defaults.insert("inactivity_seconds".into(), secs.into());
+            Arc::make_mut(&mut defaults).insert("inactivity_seconds".into(), secs.into());
         }
-        let mut target = Target::Managed {
+        let mut target = Target::ManagedShared {
             client: self.client.clone(),
             namespace: developer.namespace.clone(),
             agent,
@@ -1673,7 +1747,7 @@ impl Manager {
             crate::swarm::coder::enable(self, &launch.request, &mut target, launch.authority);
         }
         let (raw_response, deployed) =
-            provider::run_observed_detailed(launch.request, &target, observer).await;
+            provider::run_observed_detailed(launch.request, target, observer).await;
         let response = response_value(&raw_response);
         drop(list_hold);
         (self.finish_start(developer, response).await, deployed)
@@ -1692,6 +1766,11 @@ impl Manager {
         &self.swarm
     }
 
+    pub(crate) fn developers_slice(&self) -> &[Developer] {
+        self.config.developers_slice()
+    }
+
+    #[cfg(test)]
     pub(crate) fn developers(&self) -> impl Iterator<Item = Developer> + '_ {
         self.config.developers()
     }
@@ -1724,7 +1803,7 @@ impl Manager {
             keys,
             config,
             client,
-            defaults: serde_json::Map::new(),
+            defaults: Arc::new(serde_json::Map::new()),
             enrollment,
             state: Mutex::default(),
             deny_relay: std::sync::Arc::new(crate::deny_only::WsRelay),
@@ -1747,7 +1826,7 @@ impl Manager {
         &self.config
     }
 
-    pub(crate) fn defaults(&self) -> &serde_json::Map<String, serde_json::Value> {
+    pub(crate) fn defaults(&self) -> &Arc<serde_json::Map<String, serde_json::Value>> {
         &self.defaults
     }
 
@@ -1757,19 +1836,21 @@ impl Manager {
 
     pub(crate) fn has_job_controllers(&self) -> bool {
         self.config
-            .developers()
+            .developers_slice()
+            .iter()
             .any(|dev| dev.job_controller.is_some())
     }
 
     pub(crate) async fn prune_expired_job_bindings(&self, now_unix: u64) {
-        let namespaces: std::collections::BTreeSet<String> = self
+        let namespaces: std::collections::BTreeSet<&str> = self
             .config
-            .developers()
+            .developers_slice()
+            .iter()
             .filter(|dev| dev.job_controller.is_some())
-            .map(|dev| dev.namespace)
+            .map(|dev| dev.namespace.as_str())
             .collect();
         for namespace in namespaces {
-            crate::job_binding::prune_expired(self.client(), &namespace, now_unix).await;
+            crate::job_binding::prune_expired(self.client(), namespace, now_unix).await;
         }
     }
 
@@ -1780,7 +1861,7 @@ impl Manager {
         mut self,
         defaults: serde_json::Map<String, serde_json::Value>,
     ) -> Self {
-        self.defaults = defaults;
+        self.defaults = Arc::new(defaults);
         self
     }
 
@@ -1830,7 +1911,9 @@ impl Manager {
                     "the signer is not a configured job controller",
                 );
             };
-            let request = match serde_json::from_value(opened.request.payload.clone()) {
+            let request = match crate::job_binding::JobBindRequest::deserialize(
+                &opened.request.payload,
+            ) {
                 Ok(request) => request,
                 Err(_) => {
                     return answer(serde_json::json!({
@@ -1853,14 +1936,14 @@ impl Manager {
                     crate::gateway_index::Lookup::Owner(owner)
                         if self.config.developer(&owner).is_some() =>
                     {
-                        if let Err(refusal) = gateway_may(op, &opened.request.payload) {
-                            return answer(refusal);
-                        }
+                        let payload = match parse_gateway_payload(op, &opened.request.payload) {
+                            Ok(payload) => payload,
+                            Err(refusal) => return answer(refusal),
+                        };
                         Work::Gateway {
                             key: opened.signer,
                             owner,
-                            op,
-                            payload: opened.request.payload.clone(),
+                            payload,
                         }
                     }
                     crate::gateway_index::Lookup::Loading => {
@@ -1889,9 +1972,7 @@ impl Manager {
                 }
                 Some(developer) => {
                     if op == Op::Delegate {
-                        let Ok(proof) =
-                            serde_json::from_value::<nostr::Event>(opened.request.payload.clone())
-                        else {
+                        let Ok(proof) = nostr::Event::deserialize(&opened.request.payload) else {
                             return refused(ErrorCode::SignerMismatch, "invalid coder proof");
                         };
                         if proof.created_at != opened.created_at
@@ -1914,7 +1995,9 @@ impl Manager {
                                 serde_json::json!({"ok":false,"code":"shared_task_denied","error":"shared tasks are not enabled on this manager"}),
                             );
                         }
-                        let request = match serde_json::from_value(opened.request.payload.clone()) {
+                        let request = match crate::shared_tasks::Request::deserialize(
+                            &opened.request.payload,
+                        ) {
                             Ok(request) => request,
                             Err(_) => {
                                 return answer(
@@ -1930,19 +2013,19 @@ impl Manager {
                         }
                     } else if op == Op::Start {
                         let start = match Start::admit(
-                            opened.request.payload.clone(),
+                            &opened.request.payload,
                             owner,
                             opened.created_at.as_secs(),
                         ) {
                             Ok(start) => start,
                             Err(response) => return answer(response),
                         };
-                        let target = Target::Managed {
+                        let target = Target::ManagedShared {
                             client: self.client.clone(),
                             namespace: developer.namespace.clone(),
                             agent: start.agent(),
                             owner,
-                            defaults: self.defaults.clone(),
+                            defaults: Arc::clone(&self.defaults),
                             env: self.shared_env(developer),
                             gate: None,
                         };
@@ -1982,12 +2065,12 @@ impl Manager {
                                     request,
                                     registration,
                                     developer: developer.clone(),
-                                    target: Target::Managed {
+                                    target: Target::ManagedShared {
                                         client: self.client.clone(),
                                         namespace: developer.namespace.clone(),
                                         agent: opened.signer,
                                         owner,
-                                        defaults: self.defaults.clone(),
+                                        defaults: Arc::clone(&self.defaults),
                                         env,
                                         gate: None,
                                     },
@@ -2018,7 +2101,7 @@ impl Manager {
         if state.seen.len() >= MAX_SEEN {
             return refused(ErrorCode::ManagerBusy, "the session manager is busy; retry");
         }
-        state.seen.insert(opened.event_id, now);
+        state.record_seen(opened.event_id, now);
         // Idempotency by request_id, scoped to the signer.
         let key = RequestKey {
             signer: opened.signer,
@@ -2052,7 +2135,7 @@ impl Manager {
                     answer(serde_json::json!({"ok": false, "code": "gateway_retry",
                         "error": "this request already finished; send it again as a new request"}))
                 }
-                Progress::Done { response, .. } => answer(response.clone()),
+                Progress::Done { response, .. } => answer((**response).clone()),
             };
         }
         if state.running >= MAX_RUNNING || state.requests.len() >= MAX_REQUESTS {
@@ -2079,7 +2162,7 @@ impl Manager {
     pub fn complete(
         &self,
         key: &RequestKey,
-        response: serde_json::Value,
+        response: impl Into<Arc<serde_json::Value>>,
         now: Timestamp,
     ) -> Vec<Waiter> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2087,8 +2170,14 @@ impl Manager {
         let Some(tracked) = state.requests.get_mut(key) else {
             return Vec::new();
         };
-        let progress =
-            std::mem::replace(&mut tracked.progress, Progress::Done { response, at: now });
+        let progress = std::mem::replace(
+            &mut tracked.progress,
+            Progress::Done {
+                response: response.into(),
+                at: now,
+            },
+        );
+        state.record_done(key.clone(), now);
         match progress {
             Progress::Running { waiters } => waiters,
             Progress::Done { .. } => Vec::new(),
@@ -2158,7 +2247,7 @@ impl Manager {
                 Err((code, message)) => return Err(refusal(code, message)),
             }
         } else if op == Op::AgentConfig {
-            let request = match serde_json::from_value(payload.clone()) {
+            let request = match crate::agent_config::Request::deserialize(payload) {
                 Ok(request) => request,
                 Err(_) => {
                     return Err(refusal(
@@ -2173,7 +2262,7 @@ impl Manager {
                 request,
             }
         } else if op == Op::WorkAccounts {
-            let request = match serde_json::from_value(payload.clone()) {
+            let request = match crate::work_accounts::Request::deserialize(payload) {
                 Ok(request) => request,
                 Err(_) => {
                     return Err(
@@ -2188,7 +2277,7 @@ impl Manager {
                 request,
             }
         } else if op == Op::Swarm {
-            let request = match serde_json::from_value(payload.clone()) {
+            let request = match buzz_session_control::swarm::Request::deserialize(payload) {
                 Ok(request) => request,
                 Err(_) => {
                     return Err(serde_json::json!({
@@ -2205,7 +2294,7 @@ impl Manager {
                 request,
             }
         } else if op == Op::Profile {
-            if *payload != serde_json::json!({}) {
+            if payload.as_object().is_none_or(|map| !map.is_empty()) {
                 return Err(refusal(
                     ErrorCode::InvalidProfile,
                     "the profile payload must be {}",
@@ -2428,8 +2517,9 @@ impl Manager {
             );
         }
         let result=tokio::time::timeout(std::time::Duration::from_secs(40),async {
-            let developers = self.config.owned_developers().take(crate::paseo::MAX_DAEMON_IDENTITIES + 1).collect::<Vec<_>>();
-            let daemon_keys = self.enrollment.shared_daemon_keys(&developers).await.map_err(|error| ("identity_snapshot", error))?;
+            let owned = self.config.owned_developers_slice();
+            let developers = &owned[..owned.len().min(crate::paseo::MAX_DAEMON_IDENTITIES + 1)];
+            let daemon_keys = self.enrollment.shared_daemon_keys(developers).await.map_err(|error| ("identity_snapshot", error))?;
             let (task,identity)=match crate::shared_tasks::verify(self.client.clone(),namespace,owner,agent,request,&daemon_keys).await {
                 Ok(verified)=>verified,
                 Err(crate::shared_tasks::Failure{stage,error:PolicyError::Denied(reason)})=>return Err((stage,serde_json::json!({"ok":false,"code":"shared_task_denied","error":reason}))),
@@ -2508,7 +2598,7 @@ impl Manager {
     /// Step 3: parse the provider request and bind its agent key to the
     /// signer. The response is the refusal to send otherwise.
     fn payload(&self, opened: &OpenedRequest) -> Result<Request, serde_json::Value> {
-        let request = provider::parse(opened.request.payload.clone())
+        let request = provider::parse(&opened.request.payload)
             .map_err(|response| response_value(&response))?;
         if !op_matches(opened.request.op, &request) {
             return Err(response_value(&Response::error(
@@ -2530,15 +2620,75 @@ impl Manager {
     }
 }
 
+fn push_sorted<K>(queue: &mut VecDeque<(u64, K)>, ts: u64, key: K) {
+    if queue.back().is_none_or(|(last, _)| *last <= ts) {
+        queue.push_back((ts, key));
+    } else {
+        let pos = queue
+            .iter()
+            .rposition(|(existing, _)| *existing <= ts)
+            .map_or(0, |i| i + 1);
+        queue.insert(pos, (ts, key));
+    }
+}
+
 impl State {
+    fn record_seen(&mut self, id: EventId, now: Timestamp) {
+        self.seen.insert(id, now);
+        push_sorted(&mut self.seen_expiry, now.as_secs(), id);
+    }
+
+    fn record_done(&mut self, key: RequestKey, now: Timestamp) {
+        push_sorted(&mut self.done_expiry, now.as_secs(), key);
+    }
+
     /// Forget event ids and finished requests older than the replay window.
     fn prune(&mut self, now: Timestamp) {
         let cutoff = now.as_secs().saturating_sub(REPLAY_WINDOW_SECS);
-        self.seen.retain(|_, received| received.as_secs() >= cutoff);
-        self.requests.retain(|_, tracked| match tracked.progress {
-            Progress::Running { .. } => true,
-            Progress::Done { at, .. } => at.as_secs() >= cutoff,
-        });
+        while let Some(&(ts, _)) = self.seen_expiry.front() {
+            if ts >= cutoff {
+                break;
+            }
+            if let Some((entry_ts, id)) = self.seen_expiry.pop_front() {
+                if self
+                    .seen
+                    .get(&id)
+                    .is_some_and(|recorded| recorded.as_secs() == entry_ts)
+                {
+                    self.seen.remove(&id);
+                }
+            }
+        }
+        while let Some((ts, _)) = self.done_expiry.front() {
+            if *ts >= cutoff {
+                break;
+            }
+            if let Some((entry_ts, key)) = self.done_expiry.pop_front() {
+                let expired = matches!(
+                    self.requests.get(&key),
+                    Some(Tracked {
+                        progress: Progress::Done { at, .. },
+                        ..
+                    }) if at.as_secs() == entry_ts
+                );
+                if expired {
+                    self.requests.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -2547,8 +2697,9 @@ fn fingerprint(opened: &OpenedRequest) -> [u8; 32] {
     hasher.update(opened.request.op.as_str());
     hasher.update([0]);
     // A retry carries the same payload, so it serializes identically.
-    hasher.update(opened.request.payload.to_string());
-    hasher.finalize().into()
+    let mut writer = Sha256Writer(hasher);
+    let _ = serde_json::to_writer(&mut writer, &opened.request.payload);
+    writer.0.finalize().into()
 }
 
 #[cfg(test)]
@@ -2560,7 +2711,7 @@ impl Manager {
         &self,
         agent: PublicKey,
     ) -> Option<&crate::private_workers::PrivateWorker> {
-        self.config.private_workers.get(&agent.to_hex())
+        self.config.private_workers.get(&agent)
     }
 
     /// Refresh the hosted Paseo daemon's work accounts Secret after a store
@@ -2582,7 +2733,7 @@ impl Manager {
         }
         loop {
             self.enrollment
-                .reconcile_work_accounts(self.config.developers())
+                .reconcile_work_accounts(self.config.developers_slice())
                 .await;
             tokio::select! {
                 () = stop.cancelled() => return,
@@ -2601,7 +2752,7 @@ impl Manager {
     /// developer at a time, so one bad Secret leaves only its own gateway
     /// unknown. If nothing could be read, the previous index stays.
     pub(crate) async fn refresh_gateways(&self) -> Result<(), serde_json::Value> {
-        let developers: Vec<_> = self.config.owned_developers().collect();
+        let developers = self.config.owned_developers_slice();
         let (mut gateways, mut read, mut failure) = (Vec::new(), 0usize, None);
         for batch in developers.chunks(crate::paseo::MAX_DAEMON_IDENTITIES) {
             match self.enrollment.shared_daemon_keys(batch).await {

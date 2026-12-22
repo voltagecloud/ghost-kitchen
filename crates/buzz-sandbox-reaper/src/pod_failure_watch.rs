@@ -50,8 +50,8 @@ const MAX_NOTIFIED_ENTRIES: usize = 2048;
 #[derive(Debug)]
 struct RecentNotifications {
     cap: usize,
-    order: VecDeque<(String, String)>,
-    seen: HashSet<(String, String)>,
+    order: VecDeque<Arc<(String, String)>>,
+    seen: HashSet<Arc<(String, String)>>,
 }
 
 impl RecentNotifications {
@@ -68,7 +68,8 @@ impl RecentNotifications {
     }
 
     fn insert(&mut self, key: (String, String)) -> bool {
-        if !self.seen.insert(key.clone()) {
+        let key = Arc::new(key);
+        if !self.seen.insert(Arc::clone(&key)) {
             return false;
         }
         self.order.push_back(key);
@@ -234,13 +235,13 @@ async fn scan_developer(
         if annotation(sb, FAILURE_NOTIFIED) == Some(generation) {
             continue;
         }
+        let Some(detail) = failure_detail(sb, pods.get(name), &owner_hex, now) else {
+            continue;
+        };
         let key = (name.to_owned(), generation.to_owned());
         if notified.contains(&key) {
             continue;
         }
-        let Some(detail) = failure_detail(sb, pods.get(name), &owner_hex, now) else {
-            continue;
-        };
         let (Some(channel_id), Some(thread_root), Some(agent_hex)) = (
             annotation(sb, CHANNEL),
             annotation(sb, THREAD),

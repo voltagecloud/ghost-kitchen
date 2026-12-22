@@ -31,7 +31,7 @@ async fn two_timeouts_follow_only_their_own_committed_abandonment_across_restart
         journal.enqueue(prompt.clone()).await.unwrap();
         journal.state.pending.as_mut().unwrap().attempts = 1;
         // Cancel while the real provider is waiting on the absent Pod.
-        let recorder = abandonment::Recorder::new(&identity, &mut journal);
+        let mut recorder = abandonment::Recorder::new(&identity, &mut journal);
         assert!(tokio::time::timeout(
             Duration::from_secs(1),
             manager.start_observed(
@@ -40,7 +40,7 @@ async fn two_timeouts_follow_only_their_own_committed_abandonment_across_restart
                 &relay.url,
                 prompt,
                 None,
-                Some(&recorder)
+                Some(&mut recorder)
             )
         )
         .await

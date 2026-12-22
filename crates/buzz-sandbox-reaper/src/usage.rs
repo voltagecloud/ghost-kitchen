@@ -165,7 +165,8 @@ pub(crate) async fn run(manager: Arc<Manager>, stop: CancellationToken) {
         return;
     }
     loop {
-        for (owner, developer) in manager.config().owned_developers() {
+        for (owner, developer) in manager.config().owned_developers_slice() {
+            let owner = *owner;
             if stop.is_cancelled() {
                 return;
             }

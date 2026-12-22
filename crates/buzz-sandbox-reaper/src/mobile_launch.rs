@@ -396,7 +396,7 @@ impl Registration {
                 return Err(store_failed());
             }
             let mut secret = Secret {
-                string_data: Some(BTreeMap::from([(DATA_KEY.into(), text.clone())])),
+                string_data: Some(BTreeMap::from([(DATA_KEY.into(), text)])),
                 type_: Some("Opaque".into()),
                 ..Default::default()
             };
@@ -436,42 +436,26 @@ impl Registration {
 /// The account list, policy and automatic setting in a stored
 /// registration's JSON, or None when any cannot be read. A registration
 /// without a list has an empty one and the default policy.
-#[derive(Default)]
+#[derive(Default, Deserialize)]
 struct PriorRegistration {
+    #[serde(default)]
     routes: Vec<Entry>,
+    #[serde(default)]
     policy: ListPolicy,
+    #[serde(default)]
     automatic: Option<crate::auto_routing::Setting>,
+    #[serde(default)]
     level: Option<String>,
 }
 
 fn prior_routes(data: &[u8]) -> Option<PriorRegistration> {
-    let value: Value = serde_json::from_slice(data).ok()?;
-    let routes: Vec<Entry> = match value.get("routes") {
-        None => Vec::new(),
-        Some(routes) => serde_json::from_value(routes.clone()).ok()?,
-    };
-    let policy = match value.get("policy") {
-        None => ListPolicy::default(),
-        Some(policy) => serde_json::from_value(policy.clone()).ok()?,
-    };
-    let automatic = match value.get("automatic") {
-        None => None,
-        Some(automatic) => serde_json::from_value(automatic.clone()).ok()?,
-    };
-    let level: Option<String> = match value.get("level") {
-        None => None,
-        Some(level) => serde_json::from_value(level.clone()).ok()?,
-    };
-    (routes_valid(&routes)
-        && level
+    let prior: PriorRegistration = serde_json::from_slice(data).ok()?;
+    (routes_valid(&prior.routes)
+        && prior
+            .level
             .as_deref()
             .is_none_or(crate::model_policy::is_level_name))
-    .then_some(PriorRegistration {
-        routes,
-        policy,
-        automatic,
-        level,
-    })
+    .then_some(prior)
 }
 
 /// Access to the owner's profile is broader than interactive discovery.
@@ -574,25 +558,59 @@ pub(crate) struct GatewayRequest {
 impl Start {
     /// Verify gateway authority again at the launch boundary. A workflow may
     /// act only for its proven gateway owner, never for an arbitrary tagged key.
+    #[cfg(test)]
     pub(crate) fn gateway(
-        payload: Value,
+        payload: impl std::borrow::Borrow<Value>,
+        request: &GatewayRequest,
+        request_time: u64,
+    ) -> Result<Self, Value> {
+        let parsed = StartPayload::deserialize(payload.borrow()).map_err(|_| invalid())?;
+        Self::gateway_event(
+            parsed.agent_pubkey,
+            &parsed.relay_url,
+            &parsed.trigger,
+            request,
+            request_time,
+        )
+    }
+
+    /// Verify gateway authority again at the launch boundary directly from a
+    /// verified [`Event`], avoiding JSON Value round-trips.
+    pub(crate) fn gateway_event(
+        agent_pubkey: PublicKey,
+        relay_url: &str,
+        trigger: &Event,
         request: &GatewayRequest,
         request_time: u64,
     ) -> Result<Self, Value> {
         let Some(relay) = request.workflow_relay else {
-            return Self::delegated(payload, &request.delegation, request_time);
+            if !request.delegation.is_live_at(request_time) {
+                return Err(invalid());
+            }
+            return Self::admit_signed_event(
+                agent_pubkey,
+                relay_url,
+                trigger,
+                request.delegation.owner(),
+                request.delegation.gateway(),
+                request_time,
+            );
         };
-        let parsed: StartPayload =
-            serde_json::from_value(payload.clone()).map_err(|_| invalid())?;
         if !request.delegation.is_live_at(request_time)
-            || parsed.agent_pubkey == request.delegation.gateway()
-            || buzz_sdk::workflow::gateway_owner(&parsed.trigger, relay, parsed.agent_pubkey)
+            || agent_pubkey == request.delegation.gateway()
+            || buzz_sdk::workflow::gateway_owner(trigger, relay, agent_pubkey)
                 != Some(request.delegation.gateway())
         {
             return Err(invalid());
         }
-        let mut start =
-            Self::admit_signed(payload, request.delegation.owner(), relay, request_time)?;
+        let mut start = Self::admit_signed_event(
+            agent_pubkey,
+            relay_url,
+            trigger,
+            request.delegation.owner(),
+            relay,
+            request_time,
+        )?;
         start.apps.clear();
         start.authority = Authority::Owner;
         Ok(start)
@@ -636,24 +654,51 @@ impl Start {
     }
 
     /// Verify the owner's signed mention and derive its immutable thread scope.
-    pub fn admit(payload: Value, owner: PublicKey, request_time: u64) -> Result<Self, Value> {
-        Self::admit_signed(payload, owner, owner, request_time)
+    pub fn admit(
+        payload: impl std::borrow::Borrow<Value>,
+        owner: PublicKey,
+        request_time: u64,
+    ) -> Result<Self, Value> {
+        let parsed = StartPayload::deserialize(payload.borrow()).map_err(|_| invalid())?;
+        Self::admit_signed_event(
+            parsed.agent_pubkey,
+            &parsed.relay_url,
+            &parsed.trigger,
+            owner,
+            owner,
+            request_time,
+        )
+    }
+
+    /// Direct-event variant of [`Self::admit`] avoiding JSON Value round-trips.
+    pub(crate) fn admit_event(
+        agent_pubkey: PublicKey,
+        relay_url: &str,
+        trigger: &Event,
+        owner: PublicKey,
+        request_time: u64,
+    ) -> Result<Self, Value> {
+        Self::admit_signed_event(agent_pubkey, relay_url, trigger, owner, owner, request_time)
     }
 
     /// Verify a live owner-delegated gateway's signed mention and derive its
     /// immutable thread scope. The launch runs exactly as the owner's own
     /// mention would: same namespace, registration, and identity policy. The
     /// gateway can never address itself or the owner as the agent.
+    #[cfg(test)]
     pub(crate) fn delegated(
-        payload: Value,
+        payload: impl std::borrow::Borrow<Value>,
         delegation: &buzz_sdk::gateway::Live,
         request_time: u64,
     ) -> Result<Self, Value> {
         if !delegation.is_live_at(request_time) {
             return Err(invalid());
         }
-        Self::admit_signed(
-            payload,
+        let parsed = StartPayload::deserialize(payload.borrow()).map_err(|_| invalid())?;
+        Self::admit_signed_event(
+            parsed.agent_pubkey,
+            &parsed.relay_url,
+            &parsed.trigger,
             delegation.owner(),
             delegation.gateway(),
             request_time,
@@ -662,25 +707,35 @@ impl Start {
 
     /// The channel and thread a `signer`'s mention would bind, for replies and
     /// durable journaling only. This confers no launch authority.
-    pub(crate) fn thread_of(
-        payload: Value,
+    pub(crate) fn thread_of_event(
+        agent_pubkey: PublicKey,
+        relay_url: &str,
+        trigger: &Event,
         owner: PublicKey,
         signer: PublicKey,
         request_time: u64,
     ) -> Result<(String, String), Value> {
-        let start = Self::admit_signed(payload, owner, signer, request_time)?;
+        let start = Self::admit_signed_event(
+            agent_pubkey,
+            relay_url,
+            trigger,
+            owner,
+            signer,
+            request_time,
+        )?;
         let (channel, root) = start.conversation();
         Ok((channel.into(), root.into()))
     }
 
-    fn admit_signed(
-        payload: Value,
+    fn admit_signed_event(
+        agent_pubkey: PublicKey,
+        relay_url: &str,
+        event: &Event,
         owner: PublicKey,
         signer: PublicKey,
         request_time: u64,
     ) -> Result<Self, Value> {
-        let payload: StartPayload = serde_json::from_value(payload).map_err(|_| invalid())?;
-        let event = payload.trigger;
+        let agent_hex = agent_pubkey.to_hex();
         let tags: Vec<&[String]> = event.tags.iter().map(|tag| tag.as_slice()).collect();
         let channels: Vec<_> = tags
             .iter()
@@ -688,12 +743,12 @@ impl Start {
             .collect();
         let addressed = tags.iter().any(|t| {
             t.first().map(String::as_str) == Some("p")
-                && t.get(1).map(String::as_str) == Some(payload.agent_pubkey.to_hex().as_str())
+                && t.get(1).map(String::as_str) == Some(agent_hex.as_str())
         });
         if event.verify().is_err()
             || event.pubkey != signer
-            || payload.agent_pubkey == owner
-            || payload.agent_pubkey == signer
+            || agent_pubkey == owner
+            || agent_pubkey == signer
             || !matches!(event.kind.as_u16(), 9 | 40002)
             || event.created_at.as_secs() > request_time.saturating_add(MAX_CLOCK_LEAD_SECS)
             || !addressed
@@ -729,8 +784,8 @@ impl Start {
         provider::check_sandbox_scope(&json!({"sandbox": scope})).map_err(|_| invalid())?;
         Ok(Self {
             owner,
-            agent: payload.agent_pubkey,
-            relay: relay_endpoint(&payload.relay_url)?,
+            agent: agent_pubkey,
+            relay: relay_endpoint(relay_url)?,
             scope,
             replay_floor: event.created_at.as_secs(),
             requester: crate::routing::Requester::Owner,
@@ -1002,14 +1057,12 @@ impl Start {
         }
         // Every start path, recovery included, resolves the same thread pin
         // before anything reaches a provider.
-        let mut policy = std::borrow::Cow::Borrowed(routing);
-        if !self.apps.is_empty() && routing.connectors.enabled(namespace) {
-            policy.to_mut().requested.clone_from(&self.apps);
-        }
-        let delivery = crate::routing::route_launch(
+        let requested = (!self.apps.is_empty()).then_some(&self.apps);
+        let delivery = crate::routing::route_launch_for_apps(
             &client,
             namespace,
-            &policy,
+            routing,
+            requested,
             &saved,
             &self.scope,
             self.requester,
@@ -1051,7 +1104,7 @@ impl Start {
             payload["agent"]["launch"]["env"]["BUZZ_ACP_REPLAY_FLOOR_MAX_AGE"] =
                 max_age.to_string().into();
         }
-        let request = provider::parse(payload).map_err(|_| store_failed())?;
+        let request = provider::parse(&payload).map_err(|_| store_failed())?;
         let wire::Request::Deploy(deploy) = &request else {
             return Err(store_failed());
         };

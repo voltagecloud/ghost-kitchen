@@ -90,13 +90,12 @@ const FORBIDDEN_RUNTIME_PREFIXES: &[&str] = &["LD_", "DYLD_", "GIT_CONFIG_"];
 /// Returns `true` when `key` can hijack dynamic loading, interpreter startup,
 /// shell startup, or Git command execution inside the credentialed agent container.
 fn is_forbidden_runtime_env_key(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    FORBIDDEN_RUNTIME_PREFIXES
+    FORBIDDEN_RUNTIME_PREFIXES.iter().any(|prefix| {
+        key.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    }) || FORBIDDEN_RUNTIME_KEYS
         .iter()
-        .any(|prefix| upper.starts_with(prefix))
-        || FORBIDDEN_RUNTIME_KEYS
-            .iter()
-            .any(|forbidden| upper == *forbidden)
+        .any(|forbidden| key.eq_ignore_ascii_case(forbidden))
 }
 
 /// Kubernetes' own cap on the summed value bytes of a Secret
@@ -229,20 +228,21 @@ pub fn build_env(
     let default_launch = LaunchBlock::default();
     let launch = agent.launch.as_ref().unwrap_or(&default_launch);
 
-    let mut env: BTreeMap<String, String> = BTreeMap::new();
-
     // Tier 1 — overridable behavior defaults.
-    env.extend(launch.policy_env.clone());
+    let mut env: BTreeMap<String, String> = launch.policy_env.clone();
 
     // Tier 2 — user/layered env. The descriptor already merged
     // global < persona < agent, so `agent.env_vars` is NOT re-merged on top
     // (§Launch data tier 2) — doing so would resurrect a layer the desktop
     // already resolved. When the desktop predates the `launch` block we fall
     // back to the legacy field, which is the only case it is the truth.
-    if agent.launch.is_some() {
-        env.extend(launch.env.clone());
+    let tier2 = if agent.launch.is_some() {
+        &launch.env
     } else {
-        env.extend(agent.env_vars.clone());
+        &agent.env_vars
+    };
+    for (k, v) in tier2 {
+        env.insert(k.clone(), v.clone());
     }
 
     // Validate what the lower tiers contributed, before the authoritative

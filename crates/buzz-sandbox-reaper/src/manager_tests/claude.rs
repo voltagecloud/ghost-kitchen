@@ -143,12 +143,14 @@ async fn fixture(routes: Value) -> Fixture {
         private: Default::default(),
     };
     manager.config.shared_tasks = true;
-    manager.defaults = json!({"image": format!("example.invalid/agent@sha256:{}", "a".repeat(64)),
+    manager.defaults = std::sync::Arc::new(
+        json!({"image": format!("example.invalid/agent@sha256:{}", "a".repeat(64)),
         "pod_options": {"active_deadline_seconds": 3600, "enable_subagents": true},
         "service_account": "agent-workspace"})
-    .as_object()
-    .unwrap()
-    .clone();
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
     let client = manager.client.clone();
     Registration::new(owner().public_key(), agent().public_key(), launch_payload())
         .unwrap()

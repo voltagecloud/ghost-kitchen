@@ -205,12 +205,12 @@ impl Options {
             return Ok(None);
         }
         if let Some(recovery) = value.get("recovery") {
-            serde_json::from_value::<Recovery>(recovery.clone()).map_err(|_| {
+            Recovery::deserialize(recovery).map_err(|_| {
                 "sandbox recovery must be {\"mode\":\"checkpoint\"} or {\"mode\":\"fresh\"}"
                     .to_string()
             })?;
         }
-        let options: Self = serde_json::from_value(value.clone()).map_err(|_| {
+        let options = Self::deserialize(value).map_err(|_| {
             "sandbox requires channel_id and thread_root, or dm_channel_id for a direct message"
                 .to_string()
         })?;
@@ -495,22 +495,21 @@ impl Fingerprints {
         // Coder delegation is bound to the first Pod's immutable Secret.
         // A follow-up on a worker thread or a pre-upgrade parent can reuse
         // that Pod without changing its role or granting it a new key.
-        let keys = || {
-            env.keys()
-                .filter(|name| {
-                    !matches!(
-                        name.as_str(),
-                        "BUZZ_CODER_MANAGER"
-                            | "BUZZ_CODER_CONNECTOR_HELP"
-                            | "BUZZ_CODER_CONNECTOR_ACCESS"
-                            | "BUZZ_CODER_SECRET"
-                            | "BUZZ_CODER_PARENT"
-                            | "BUZZ_CODER_VERIFY"
-                    )
-                })
-                .cloned()
-        };
-        let mut template = pod::intent_template(cfg, keys());
+        let keys = env
+            .keys()
+            .filter(|name| {
+                !matches!(
+                    name.as_str(),
+                    "BUZZ_CODER_MANAGER"
+                        | "BUZZ_CODER_CONNECTOR_HELP"
+                        | "BUZZ_CODER_CONNECTOR_ACCESS"
+                        | "BUZZ_CODER_SECRET"
+                        | "BUZZ_CODER_PARENT"
+                        | "BUZZ_CODER_VERIFY"
+                )
+            })
+            .cloned();
+        let mut template = pod::intent_template(cfg, keys);
         template.job_journal = journal.as_ref().map(Journal::intent);
         if journal.is_some() {
             // Jobs never mount the reader. Enrolling an interactive session
@@ -521,7 +520,8 @@ impl Fingerprints {
         let legacy = if journal.is_some() {
             current.clone()
         } else {
-            pod::intent_template(cfg, keys().filter(|key| key != RESTORE_KEY_ENV)).fingerprint()
+            template.env_keys.retain(|key| key != RESTORE_KEY_ENV);
+            template.fingerprint()
         };
         Self {
             journal,
@@ -651,11 +651,21 @@ pub async fn deploy(
     .map(|deployed| deployed.name)
 }
 
-#[derive(Default)]
-pub(crate) struct Admission<'a> {
+pub(crate) struct Admission<'a, 'b, O: crate::provider::BindObserver = crate::provider::NoObserver>
+{
     pub gate: Option<&'a crate::provider::CredentialGate>,
-    pub observer: Option<&'a dyn crate::provider::BindObserver>,
+    pub observer: Option<&'b mut O>,
     pub journal: Option<Journal>,
+}
+
+impl Default for Admission<'_, '_, crate::provider::NoObserver> {
+    fn default() -> Self {
+        Self {
+            gate: None,
+            observer: None,
+            journal: None,
+        }
+    }
 }
 
 /// Identity of the bound Sandbox generation returned directly by [`deploy_gated`].
@@ -668,7 +678,7 @@ pub struct DeployedSandbox {
 
 /// [`deploy`], running `gate` at the credential admission of the generation
 /// it binds and returning the exact bound Sandbox generation and Pod UID.
-pub(crate) async fn deploy_gated(
+pub(crate) async fn deploy_gated<O: crate::provider::BindObserver>(
     client: Client,
     identity: &naming::AgentIdentity,
     cfg: &ProviderConfig,
@@ -679,7 +689,7 @@ pub(crate) async fn deploy_gated(
         gate,
         observer,
         journal,
-    }: Admission<'_>,
+    }: Admission<'_, '_, O>,
 ) -> Result<DeployedSandbox, ProviderError> {
     if cfg.pod_options.active_deadline_seconds.is_none() {
         return Err("Sandbox requires pod_options.active_deadline_seconds".into());
@@ -1225,6 +1235,15 @@ async fn bind(
         .ok_or("Sandbox generation is missing")?
         .to_string();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(DEPLOY_DEADLINE_SECS);
+    let expected_relay = env.get("BUZZ_RELAY_URL").cloned();
+    let expected_job_env: BTreeMap<String, String> = env
+        .iter()
+        .filter(|(key, _)| key.starts_with(JOB_EVENT_PREFIX))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let mut pending_env = Some(env);
+    let mut cached_secret: Option<Secret> = None;
+    let mut expected_pod: Option<Pod> = None;
     loop {
         let expired = tokio::time::Instant::now() >= deadline;
         let Some(child) = session
@@ -1254,7 +1273,15 @@ async fn bind(
             ));
         }
         if session.fingerprints.journal.is_some() {
-            let expected = session_pod(identity, cfg, &generation, &session.fingerprints)?;
+            let expected = match expected_pod.as_ref() {
+                Some(expected) => expected,
+                None => expected_pod.insert(session_pod(
+                    identity,
+                    cfg,
+                    &generation,
+                    &session.fingerprints,
+                )?),
+            };
             crate::job_journal::verify(child.spec.as_ref(), expected.spec.as_ref())?;
         }
         let uid = child.metadata.uid.as_deref().ok_or("Pod UID is missing")?;
@@ -1313,7 +1340,13 @@ async fn bind(
             .as_deref()
             .ok_or("Sandbox UID is missing")?;
         if let Some(secret) = secret {
-            check_secret(&secret, identity, uid, &env)?;
+            check_secret_expected(
+                &secret,
+                identity,
+                uid,
+                expected_relay.as_deref(),
+                &expected_job_env,
+            )?;
             if let Some(token) = session
                 .fingerprints
                 .journal
@@ -1398,12 +1431,18 @@ async fn bind(
                 }
             }
         }
-        let secret = bound_secret(identity, cfg, &sandbox, &generation, name, uid, env.clone());
-        match session
-            .secrets
-            .create(&PostParams::default(), &secret)
-            .await
-        {
+        let secret = cached_secret.get_or_insert_with(|| {
+            bound_secret(
+                identity,
+                cfg,
+                &sandbox,
+                &generation,
+                name,
+                uid,
+                pending_env.take().expect("secret built once per bind"),
+            )
+        });
+        match session.secrets.create(&PostParams::default(), secret).await {
             // Either way, the next pass re-reads and verifies what was stored.
             Ok(_) => {}
             Err(e) if reason_is(&e, "AlreadyExists") => {}
@@ -1515,11 +1554,33 @@ fn bound_secret(
     secret
 }
 
+#[cfg(test)]
 fn check_secret(
     secret: &Secret,
     identity: &naming::AgentIdentity,
     uid: &str,
     env: &BTreeMap<String, String>,
+) -> Result<(), ProviderError> {
+    let job_env: BTreeMap<String, String> = env
+        .iter()
+        .filter(|(key, _)| key.starts_with(JOB_EVENT_PREFIX))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    check_secret_expected(
+        secret,
+        identity,
+        uid,
+        env.get("BUZZ_RELAY_URL").map(String::as_str),
+        &job_env,
+    )
+}
+
+fn check_secret_expected(
+    secret: &Secret,
+    identity: &naming::AgentIdentity,
+    uid: &str,
+    expected_relay: Option<&str>,
+    expected_job_env: &BTreeMap<String, String>,
 ) -> Result<(), ProviderError> {
     if secret.immutable != Some(true)
         || !secret
@@ -1542,7 +1603,7 @@ fn check_secret(
         .as_ref()
         .and_then(|data| data.get("BUZZ_RELAY_URL"))
         .map(|value| value.0.as_slice());
-    if saved_relay != env.get("BUZZ_RELAY_URL").map(|value| value.as_bytes()) {
+    if saved_relay != expected_relay.map(str::as_bytes) {
         return Err(ProviderError::refused(
             ErrorCode::RelayDiffers,
             "Sandbox belongs to a different relay; use a new thread or explicit recovery",
@@ -1556,9 +1617,8 @@ fn check_secret(
         .flatten()
         .filter(|(key, _)| key.starts_with(JOB_EVENT_PREFIX))
         .map(|(key, value)| (key, value.0.as_slice()));
-    let requested = env
+    let requested = expected_job_env
         .iter()
-        .filter(|(key, _)| key.starts_with(JOB_EVENT_PREFIX))
         .map(|(key, value)| (key, value.as_bytes()));
     if !saved.eq(requested) {
         return Err(config_differs());

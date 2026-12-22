@@ -99,9 +99,9 @@ pub fn decode_startup(pod: &Pod) -> StartupObservation {
                     None => Resolved(Startup::NeverStartedRecoverable),
                 },
                 "CreateContainerConfigError" => match referenced_secret(pod) {
-                    Some(secret_name) => {
-                        StartupObservation::ConfigErrorPendingSecretCheck { secret_name }
-                    }
+                    Some(secret_name) => StartupObservation::ConfigErrorPendingSecretCheck {
+                        secret_name: secret_name.to_owned(),
+                    },
                     None => Resolved(Startup::NeverStartedRecoverable),
                 },
                 _ => Resolved(Startup::NeverStartedRecoverable),
@@ -119,13 +119,13 @@ pub fn decode_startup(pod: &Pod) -> StartupObservation {
 }
 
 /// The Secret name this pod's `envFrom` references, if any.
-pub fn referenced_secret(pod: &Pod) -> Option<String> {
+pub fn referenced_secret(pod: &Pod) -> Option<&str> {
     pod.spec
         .as_ref()?
         .containers
         .iter()
         .flat_map(|c| c.env_from.iter().flatten())
-        .find_map(|source| source.secret_ref.as_ref().map(|r| r.name.clone()))
+        .find_map(|source| source.secret_ref.as_ref().map(|r| r.name.as_str()))
 }
 
 /// Classify a pull failure from the kubelet's message.

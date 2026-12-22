@@ -77,6 +77,89 @@ pub enum Target {
         /// binds. Set by the manager's routed delivery.
         gate: Option<CredentialGate>,
     },
+    /// Same as [`Target::Managed`], sharing immutable defaults via `Arc`
+    /// (copy-on-write on mutation) to avoid cloning the manager's defaults map
+    /// on every launch.
+    ManagedShared {
+        client: kube::Client,
+        namespace: String,
+        agent: nostr::PublicKey,
+        owner: nostr::PublicKey,
+        defaults: std::sync::Arc<serde_json::Map<String, serde_json::Value>>,
+        env: std::collections::BTreeMap<String, String>,
+        gate: Option<CredentialGate>,
+    },
+}
+
+/// Read-only view over either managed [`Target`] variant.
+pub struct ManagedRef<'a> {
+    pub client: &'a kube::Client,
+    pub namespace: &'a str,
+    pub agent: nostr::PublicKey,
+    pub owner: nostr::PublicKey,
+    pub defaults: &'a serde_json::Map<String, serde_json::Value>,
+    pub env: &'a std::collections::BTreeMap<String, String>,
+    pub gate: Option<&'a CredentialGate>,
+}
+
+enum DefaultsMut<'a> {
+    Owned(&'a mut serde_json::Map<String, serde_json::Value>),
+    Shared(&'a mut std::sync::Arc<serde_json::Map<String, serde_json::Value>>),
+}
+
+/// Mutable view over either managed [`Target`] variant; defaults mutate
+/// copy-on-write when backed by [`Target::ManagedShared`].
+pub struct ManagedMut<'a> {
+    pub client: &'a kube::Client,
+    pub namespace: &'a str,
+    pub agent: nostr::PublicKey,
+    pub owner: nostr::PublicKey,
+    defaults: DefaultsMut<'a>,
+    pub env: &'a mut std::collections::BTreeMap<String, String>,
+    pub gate: &'a mut Option<CredentialGate>,
+}
+
+impl ManagedMut<'_> {
+    pub fn defaults(&self) -> &serde_json::Map<String, serde_json::Value> {
+        match &self.defaults {
+            DefaultsMut::Owned(map) => map,
+            DefaultsMut::Shared(arc) => arc,
+        }
+    }
+
+    pub fn defaults_mut(&mut self) -> &mut serde_json::Map<String, serde_json::Value> {
+        match &mut self.defaults {
+            DefaultsMut::Owned(map) => map,
+            DefaultsMut::Shared(arc) => std::sync::Arc::make_mut(arc),
+        }
+    }
+
+    pub fn defaults_and_env_mut(
+        &mut self,
+    ) -> (
+        &mut serde_json::Map<String, serde_json::Value>,
+        &mut std::collections::BTreeMap<String, String>,
+    ) {
+        let defaults = match &mut self.defaults {
+            DefaultsMut::Owned(map) => &mut **map,
+            DefaultsMut::Shared(arc) => std::sync::Arc::make_mut(arc),
+        };
+        (defaults, self.env)
+    }
+}
+
+struct Confined {
+    sandbox: Option<sandbox::Options>,
+    journal_env: Option<crate::job_journal::TrustedJournalEnv>,
+}
+
+impl std::fmt::Debug for Confined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Confined")
+            .field("has_sandbox", &self.sandbox.is_some())
+            .field("has_journal_env", &self.journal_env.is_some())
+            .finish()
+    }
 }
 
 /// Fields a managed target decides itself, so its defaults cannot set them.
@@ -124,8 +207,89 @@ pub fn check_sandbox_scope(config: &serde_json::Value) -> Result<(), String> {
 }
 
 impl Target {
-    /// Strip enrolled logins and apply the managed target's launch policy.
-    fn confine(&self, request: &mut wire::DeployRequest) -> Result<(), wire::ProviderError> {
+    /// Borrow the managed target fields, whether owned or `Arc`-shared.
+    pub fn as_managed(&self) -> Option<ManagedRef<'_>> {
+        match self {
+            Target::Kubeconfig => None,
+            Target::Managed {
+                client,
+                namespace,
+                agent,
+                owner,
+                defaults,
+                env,
+                gate,
+            } => Some(ManagedRef {
+                client,
+                namespace,
+                agent: *agent,
+                owner: *owner,
+                defaults,
+                env,
+                gate: gate.as_ref(),
+            }),
+            Target::ManagedShared {
+                client,
+                namespace,
+                agent,
+                owner,
+                defaults,
+                env,
+                gate,
+            } => Some(ManagedRef {
+                client,
+                namespace,
+                agent: *agent,
+                owner: *owner,
+                defaults,
+                env,
+                gate: gate.as_ref(),
+            }),
+        }
+    }
+
+    /// Mutably borrow the managed target fields, whether owned or `Arc`-shared.
+    pub fn as_managed_mut(&mut self) -> Option<ManagedMut<'_>> {
+        match self {
+            Target::Kubeconfig => None,
+            Target::Managed {
+                client,
+                namespace,
+                agent,
+                owner,
+                defaults,
+                env,
+                gate,
+            } => Some(ManagedMut {
+                client,
+                namespace,
+                agent: *agent,
+                owner: *owner,
+                defaults: DefaultsMut::Owned(defaults),
+                env,
+                gate,
+            }),
+            Target::ManagedShared {
+                client,
+                namespace,
+                agent,
+                owner,
+                defaults,
+                env,
+                gate,
+            } => Some(ManagedMut {
+                client,
+                namespace,
+                agent: *agent,
+                owner: *owner,
+                defaults: DefaultsMut::Shared(defaults),
+                env,
+                gate,
+            }),
+        }
+    }
+
+    fn strip_enrolled_logins(request: &mut wire::DeployRequest) {
         // Only a managed target can supply an enrolled login.
         for name in [
             crate::GEMINI_LAUNCH_LOGIN,
@@ -141,17 +305,16 @@ impl Target {
             }
             request.agent.env_vars.remove(name);
         }
-        let Target::Managed {
-            namespace,
-            agent,
-            owner,
-            defaults,
-            env,
-            ..
-        } = self
-        else {
-            return Ok(());
-        };
+    }
+
+    fn apply_managed_confine(
+        namespace: &str,
+        agent: nostr::PublicKey,
+        owner: nostr::PublicKey,
+        defaults: &serde_json::Map<String, serde_json::Value>,
+        request: &mut wire::DeployRequest,
+        extend_user_env: impl FnOnce(&mut std::collections::BTreeMap<String, String>),
+    ) -> Result<sandbox::Options, wire::ProviderError> {
         // The harness starts job reporting when it sees a socket setting.
         // Clear every request tier so reporting stays off unless the manager opts in.
         let keep = |key: &String, _: &mut String| {
@@ -165,7 +328,7 @@ impl Target {
         } else {
             &mut request.agent.env_vars
         };
-        user_env.extend(env.clone());
+        extend_user_env(user_env);
         // Manager-only metadata and raw ingest token material must never enter
         // the Pod's `envFrom` Secret.
         user_env.remove(crate::job_journal::PIN);
@@ -191,23 +354,86 @@ impl Target {
         config.remove("claude_account_volume");
         config.remove("gemini_account");
         config.remove("codex_account");
-        config.extend(defaults.clone());
+        for (key, value) in defaults {
+            config.insert(key.clone(), value.clone());
+        }
         config.remove("context");
-        config.insert("namespace".into(), namespace.as_str().into());
+        config.insert("namespace".into(), namespace.into());
         config.insert(
             "identity_policy".into(),
             serde_json::json!({"agent_pubkey": agent.to_hex(), "owner_pubkey": owner.to_hex()}),
         );
-        if sandbox::Options::parse(&request.provider_config)?.is_none() {
-            return Err("the session manager starts Sandbox sessions only".into());
-        }
-        Ok(())
+        let scope = sandbox::Options::parse(&request.provider_config)?
+            .ok_or("the session manager starts Sandbox sessions only")?;
+        Ok(scope)
+    }
+
+    /// Strip enrolled logins and apply the managed target's launch policy
+    /// (borrowing `self`, cloning `env`).
+    fn confine(&self, request: &mut wire::DeployRequest) -> Result<Confined, wire::ProviderError> {
+        Self::strip_enrolled_logins(request);
+        let Some(managed) = self.as_managed() else {
+            return Ok(Confined {
+                sandbox: None,
+                journal_env: None,
+            });
+        };
+        let journal_env = crate::job_journal::TrustedJournalEnv::from_env_ref(managed.env);
+        let scope = Self::apply_managed_confine(
+            managed.namespace,
+            managed.agent,
+            managed.owner,
+            managed.defaults,
+            request,
+            |user_env| {
+                for (k, v) in managed.env {
+                    user_env.insert(k.clone(), v.clone());
+                }
+            },
+        )?;
+        Ok(Confined {
+            sandbox: Some(scope),
+            journal_env: Some(journal_env),
+        })
+    }
+
+    /// Strip enrolled logins and apply the managed target's launch policy,
+    /// moving `env` entries out of `self` without cloning them.
+    fn confine_owned(
+        &mut self,
+        request: &mut wire::DeployRequest,
+    ) -> Result<Confined, wire::ProviderError> {
+        Self::strip_enrolled_logins(request);
+        let Some(managed) = self.as_managed_mut() else {
+            return Ok(Confined {
+                sandbox: None,
+                journal_env: None,
+            });
+        };
+        let journal_env = crate::job_journal::TrustedJournalEnv::extract_from_env(managed.env);
+        let env = std::mem::take(managed.env);
+        let scope = Self::apply_managed_confine(
+            managed.namespace,
+            managed.agent,
+            managed.owner,
+            managed.defaults(),
+            request,
+            |user_env| {
+                user_env.extend(env);
+            },
+        )?;
+        Ok(Confined {
+            sandbox: Some(scope),
+            journal_env: Some(journal_env),
+        })
     }
 
     async fn client(&self, cfg: &config::ProviderConfig) -> Result<kube::Client, String> {
         match self {
             Target::Kubeconfig => client::connect(cfg.context.as_deref()).await,
-            Target::Managed { client, .. } => Ok(client.clone()),
+            Target::Managed { client, .. } | Target::ManagedShared { client, .. } => {
+                Ok(client.clone())
+            }
         }
     }
 }
@@ -237,7 +463,7 @@ pub fn respond(input: &str) -> Response {
         Ok(value) => value,
         Err(e) => return Response::error(format!("request is not valid JSON: {e}")),
     };
-    match parse(raw) {
+    match parse(&raw) {
         Ok(Request::Info) => Response::info(),
         Ok(request) => match runtime() {
             Ok(runtime) => runtime.block_on(run(request, &Target::Kubeconfig)),
@@ -248,56 +474,98 @@ pub fn respond(input: &str) -> Response {
 }
 
 /// Parse a request from its raw JSON, refusing a relay-mesh agent first.
-pub fn parse(raw: serde_json::Value) -> Result<Request, Response> {
-    if let Some(refusal) = refuse_relay_mesh(&raw) {
+/// Accepts either an owned `Value` or `&Value` to avoid cloning the DOM.
+pub fn parse(raw: impl std::borrow::Borrow<serde_json::Value>) -> Result<Request, Response> {
+    let raw = raw.borrow();
+    if let Some(refusal) = refuse_relay_mesh(raw) {
         return Err(Response::error(refusal));
     }
-    serde_json::from_value(raw)
+    <Request as serde::Deserialize>::deserialize(raw)
         .map_err(|e| Response::error(format!("could not understand the request: {e}")))
 }
 
 /// Run one request to its single response.
 pub async fn run(request: Request, target: &Target) -> Response {
-    run_observed(request, target, None).await
+    match request {
+        Request::Info => Response::info(),
+        Request::Deploy(mut deploy) => match target.confine(&mut deploy) {
+            Ok(confined) => {
+                match deploy_agent(&deploy, target, confined, None::<&mut NoObserver>).await {
+                    Ok((agent_id, _)) => Response::deployed(agent_id),
+                    Err(e) => Response::failed(e),
+                }
+            }
+            Err(e) => Response::failed(e),
+        },
+        Request::Stop(mut stop) => match target.confine(&mut stop) {
+            Ok(confined) => match stop_session(&stop, target, confined.sandbox).await {
+                Ok((agent_id, state)) => Response::stopped(agent_id, state),
+                Err(e) => Response::failed(e),
+            },
+            Err(e) => Response::failed(e),
+        },
+    }
+}
+
+/// Run one request consuming `target` so its managed `env` moves without cloning.
+pub async fn run_owned(request: Request, target: Target) -> Response {
+    run_observed_detailed(request, target, None::<&mut NoObserver>)
+        .await
+        .0
 }
 
 /// A managed mention can journal its exact launch before the cancellable Pod wait.
 /// This hook is local to the manager, never supplied through the wire request.
-pub trait BindObserver: Sync {
+pub trait BindObserver: Send {
     fn record<'a>(
-        &'a self,
+        &'a mut self,
         sandbox: &'a kube::core::DynamicObject,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), wire::ProviderError>> + Send + 'a>,
     >;
 }
 
-pub async fn run_observed(
+/// Zero-sized no-op [`BindObserver`] for unobserved launches.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoObserver;
+
+impl BindObserver for NoObserver {
+    fn record<'a>(
+        &'a mut self,
+        _sandbox: &'a kube::core::DynamicObject,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), wire::ProviderError>> + Send + 'a>,
+    > {
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+pub async fn run_observed<O: BindObserver>(
     request: Request,
-    target: &Target,
-    observer: Option<&dyn BindObserver>,
+    target: Target,
+    observer: Option<&mut O>,
 ) -> Response {
     run_observed_detailed(request, target, observer).await.0
 }
 
 /// Like [`run_observed`], additionally returning the bound Sandbox's exact
 /// generation and Pod UID when a Sandbox deploy succeeded.
-pub async fn run_observed_detailed(
+pub async fn run_observed_detailed<O: BindObserver>(
     request: Request,
-    target: &Target,
-    observer: Option<&dyn BindObserver>,
+    mut target: Target,
+    observer: Option<&mut O>,
 ) -> (Response, Option<DeployedSandbox>) {
     match request {
         Request::Info => (Response::info(), None),
-        Request::Deploy(mut deploy) => match target.confine(&mut deploy) {
-            Ok(()) => match deploy_agent(&deploy, target, observer).await {
+        Request::Deploy(mut deploy) => match target.confine_owned(&mut deploy) {
+            Ok(confined) => match deploy_agent(&deploy, &target, confined, observer).await {
                 Ok((agent_id, deployed)) => (Response::deployed(agent_id), deployed),
                 Err(e) => (Response::failed(e), None),
             },
             Err(e) => (Response::failed(e), None),
         },
-        Request::Stop(mut stop) => match target.confine(&mut stop) {
-            Ok(()) => match stop_session(&stop, target).await {
+        Request::Stop(mut stop) => match target.confine_owned(&mut stop) {
+            Ok(confined) => match stop_session(&stop, &target, confined.sandbox).await {
                 Ok((agent_id, state)) => (Response::stopped(agent_id, state), None),
                 Err(e) => (Response::failed(e), None),
             },
@@ -318,10 +586,14 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 async fn stop_session(
     request: &wire::DeployRequest,
     target: &Target,
+    confined_scope: Option<sandbox::Options>,
 ) -> Result<(String, sandbox::StopState), wire::ProviderError> {
     let cfg = config::parse(&request.provider_config)?;
-    let scope = sandbox::Options::parse(&request.provider_config)?
-        .ok_or("stop requires provider_config.sandbox")?;
+    let scope = match confined_scope {
+        Some(scope) => scope,
+        None => sandbox::Options::parse(&request.provider_config)?
+            .ok_or("stop requires provider_config.sandbox")?,
+    };
     let identity = identity::check(request, true)?;
     let owner = request
         .agent
@@ -352,13 +624,17 @@ fn refuse_relay_mesh(raw: &serde_json::Value) -> Option<String> {
 }
 
 /// Run one deploy to a terminal outcome.
-async fn deploy_agent(
+async fn deploy_agent<O: BindObserver>(
     request: &wire::DeployRequest,
     target: &Target,
-    observer: Option<&dyn BindObserver>,
+    confined: Confined,
+    observer: Option<&mut O>,
 ) -> Result<(String, Option<DeployedSandbox>), wire::ProviderError> {
     let cfg = config::parse(&request.provider_config)?;
-    let sandbox = sandbox::Options::parse(&request.provider_config)?;
+    let sandbox = match confined.sandbox {
+        Some(scope) => Some(scope),
+        None => sandbox::Options::parse(&request.provider_config)?,
+    };
     // Identity before any cluster contact: a malformed nsec is a refusal, not
     // a failed connection (§Deploy State Machine step 0).
     let identity = identity::check(request, sandbox.is_some())?;
@@ -381,11 +657,14 @@ async fn deploy_agent(
             .as_ref()
             .and_then(|launch| launch.owner_pubkey.as_deref())
             .ok_or("Sandbox requires a verified launch owner")?;
-        let gate = match target {
-            Target::Managed { gate, .. } => gate.as_ref(),
-            Target::Kubeconfig => None,
-        };
-        let journal = crate::job_journal::Journal::resolve(target, &cfg, &scope, &env)?;
+        let gate = target.as_managed().and_then(|managed| managed.gate);
+        let journal = crate::job_journal::Journal::resolve(
+            target,
+            confined.journal_env.as_ref(),
+            &cfg,
+            &scope,
+            &env,
+        )?;
         let deployed = sandbox::deploy_gated(
             client,
             &identity,
@@ -894,5 +1173,29 @@ mod tests {
         .unwrap();
         let response = run(request, &managed(&agent, &owner)).await;
         assert!(error_of(&response).contains("approved agent identity"));
+    }
+
+    #[test]
+    fn parse_borrows_value_without_cloning_and_matches_owned() {
+        let raw = serde_json::json!({
+            "op": "deploy",
+            "agent": {"relay_url": "wss://r", "private_key_nsec": "nsec1x"},
+            "provider_config": {"namespace": "test"}
+        });
+        let from_ref = parse(&raw).unwrap();
+        let from_owned = parse(raw.clone()).unwrap();
+        match (from_ref, from_owned) {
+            (Request::Deploy(a), Request::Deploy(b)) => {
+                assert_eq!(a.agent.relay_url, b.agent.relay_url);
+                assert_eq!(a.provider_config, b.provider_config);
+            }
+            _ => panic!("expected deploy requests"),
+        }
+        let mesh = serde_json::json!({
+            "op": "deploy",
+            "agent": {"relay_url": "wss://r", "private_key_nsec": "nsec1x", "provider": "relay-mesh"},
+            "provider_config": {"namespace": "test"}
+        });
+        assert!(error_of(&parse(&mesh).unwrap_err()).contains("relay-mesh"));
     }
 }

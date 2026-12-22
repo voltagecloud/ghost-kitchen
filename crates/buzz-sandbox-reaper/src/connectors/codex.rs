@@ -69,29 +69,31 @@ struct Auth<'a> {
 }
 
 async fn run(binary: &Path, login: &Tokens) -> Probe {
-    let home = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .prefix("buzz-apps-")
-        .tempdir_in("/dev/shm")
-        .map_err(|_| ProbeError::Server)?;
-    {
+    let auth_bytes = zeroize::Zeroizing::new(
+        serde_json::to_vec(&Auth {
+            auth_mode: "chatgpt",
+            tokens: login,
+            last_refresh: chrono::Utc::now().to_rfc3339(),
+        })
+        .map_err(|_| ProbeError::Server)?,
+    );
+    let home = tokio::task::spawn_blocking(move || -> std::io::Result<tempfile::TempDir> {
+        let home = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .prefix("buzz-apps-")
+            .tempdir_in("/dev/shm")?;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(home.path().join("auth.json"))
-            .map_err(|_| ProbeError::Server)?;
-        serde_json::to_writer(
-            &mut file,
-            &Auth {
-                auth_mode: "chatgpt",
-                tokens: login,
-                last_refresh: chrono::Utc::now().to_rfc3339(),
-            },
-        )
-        .map_err(|_| ProbeError::Server)?;
-        file.flush().map_err(|_| ProbeError::Server)?;
-    }
+            .open(home.path().join("auth.json"))?;
+        file.write_all(&auth_bytes)?;
+        file.flush()?;
+        Ok(home)
+    })
+    .await
+    .map_err(|_| ProbeError::Server)?
+    .map_err(|_| ProbeError::Server)?;
     let mut child = Command::new(binary)
         .args(["app-server", "--listen", "stdio://"])
         .env_clear()
@@ -108,8 +110,12 @@ async fn run(binary: &Path, login: &Tokens) -> Probe {
     let output = child.stdout.take().ok_or(ProbeError::Server)?;
     let input = child.stdin.take().ok_or(ProbeError::Server)?;
     let result = timeout(PROBE_TIMEOUT, inventory(output, input)).await;
-    child.kill().await.map_err(|_| ProbeError::Server)?;
-    home.close().map_err(|_| ProbeError::Server)?;
+    let kill = child.kill().await;
+    let close = tokio::task::spawn_blocking(move || home.close()).await;
+    kill.map_err(|_| ProbeError::Server)?;
+    close
+        .map_err(|_| ProbeError::Server)?
+        .map_err(|_| ProbeError::Server)?;
     result.map_err(|_| ProbeError::Timeout)?
 }
 
@@ -153,63 +159,195 @@ impl Item {
     }
 }
 
+#[derive(Default)]
+struct RpcFrame<'a> {
+    id: Option<&'a serde_json::value::RawValue>,
+    method: bool,
+    error: bool,
+    result: Option<&'a serde_json::value::RawValue>,
+}
+
+struct BorrowedKey<'de>(std::borrow::Cow<'de, str>);
+
+impl<'de> Deserialize<'de> for BorrowedKey<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BorrowedKey<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(std::borrow::Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(std::borrow::Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(std::borrow::Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for RpcFrame<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = RpcFrame<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON-RPC object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut frame = RpcFrame::default();
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.0.as_ref() {
+                        "id" => {
+                            frame.id = Some(map.next_value::<&'de serde_json::value::RawValue>()?);
+                        }
+                        "method" => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            frame.method = true;
+                        }
+                        "error" => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            frame.error = true;
+                        }
+                        "result" => {
+                            frame.result =
+                                Some(map.next_value::<&'de serde_json::value::RawValue>()?);
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(frame)
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+enum RpcExpect {
+    Ignore,
+    Installed,
+}
+
+enum RpcReply {
+    Ignored,
+    Installed(Installed),
+}
+
+async fn rpc_call(
+    reader: &mut BufReader<tokio::io::Take<impl AsyncRead + Unpin>>,
+    input: &mut (impl AsyncWrite + Unpin),
+    line: &mut Vec<u8>,
+    id: u32,
+    method: &str,
+    params: Value,
+    expect: RpcExpect,
+) -> Result<RpcReply, ProbeError> {
+    let request = json!({"id":id,"method":method,"params":params});
+    input
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .map_err(|_| ProbeError::Server)?;
+    loop {
+        line.clear();
+        (&mut *reader)
+            .take(MAX_FRAME)
+            .read_until(b'\n', line)
+            .await
+            .map_err(|_| ProbeError::Server)?;
+        if line.last() != Some(&b'\n') {
+            return Err(ProbeError::InvalidReply);
+        }
+        // Scope borrowed `RpcFrame<'_>` strictly before any `.await` so the
+        // future never holds a borrowed slice across suspend points.
+        let parsed = {
+            let frame: RpcFrame<'_> =
+                serde_json::from_slice(line).map_err(|_| ProbeError::InvalidReply)?;
+            if frame.id.is_none() && frame.method {
+                None
+            } else {
+                let frame_id = frame
+                    .id
+                    .and_then(|raw| serde_json::from_str::<u32>(raw.get()).ok());
+                if frame_id != Some(id) {
+                    return Err(ProbeError::InvalidReply);
+                }
+                if frame.error {
+                    return Err(if id == 1 {
+                        ProbeError::Refresh
+                    } else {
+                        ProbeError::Server
+                    });
+                }
+                let Some(result) = frame
+                    .result
+                    .map(serde_json::value::RawValue::get)
+                    .filter(|raw| raw.trim_start().starts_with('{'))
+                else {
+                    return Err(ProbeError::InvalidReply);
+                };
+                let reply = match expect {
+                    RpcExpect::Ignore => RpcReply::Ignored,
+                    RpcExpect::Installed => RpcReply::Installed(
+                        serde_json::from_str(result).map_err(|_| ProbeError::InvalidReply)?,
+                    ),
+                };
+                Some(reply)
+            }
+        };
+        let Some(parsed) = parsed else {
+            continue;
+        };
+        if id == 0 {
+            input
+                .write_all(b"{\"method\":\"initialized\"}\n")
+                .await
+                .map_err(|_| ProbeError::Server)?;
+        }
+        return Ok(parsed);
+    }
+}
+
 async fn inventory(output: impl AsyncRead + Unpin, mut input: impl AsyncWrite + Unpin) -> Probe {
     let mut reader = BufReader::new(output.take(MAX_BYTES));
     let mut line = Vec::new();
-    let mut rpc = async |id: u32, method: &str, params: Value| {
-        let request = json!({"id":id,"method":method,"params":params});
-        input
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .map_err(|_| ProbeError::Server)?;
-        loop {
-            line.clear();
-            (&mut reader)
-                .take(MAX_FRAME)
-                .read_until(b'\n', &mut line)
-                .await
-                .map_err(|_| ProbeError::Server)?;
-            if line.last() != Some(&b'\n') {
-                return Err(ProbeError::InvalidReply);
-            }
-            let mut value: Value =
-                serde_json::from_slice(&line).map_err(|_| ProbeError::InvalidReply)?;
-            if value.get("id").is_none() && value.get("method").is_some() {
-                continue;
-            }
-            if value["id"] != id {
-                return Err(ProbeError::InvalidReply);
-            }
-            if value.get("error").is_some() {
-                return Err(if id == 1 {
-                    ProbeError::Refresh
-                } else {
-                    ProbeError::Server
-                });
-            }
-            if !value["result"].is_object() {
-                return Err(ProbeError::InvalidReply);
-            }
-            if id == 0 {
-                input
-                    .write_all(b"{\"method\":\"initialized\"}\n")
-                    .await
-                    .map_err(|_| ProbeError::Server)?;
-            }
-            return Ok(value["result"].take());
-        }
-    };
-    rpc(
+    rpc_call(
+        &mut reader,
+        &mut input,
+        &mut line,
         0,
         "initialize",
         json!({"clientInfo":{"name":"buzz_inventory","version":env!("CARGO_PKG_VERSION")}}),
+        RpcExpect::Ignore,
     )
     .await?;
     // A directory entry is not evidence of a callable tool. Ask the
     // worker's pinned CLI to refresh the hosted runtime without a thread.
-    let result = rpc(1, "app/installed", json!({"forceRefresh":true})).await?;
-    let installed: Installed =
-        serde_json::from_value(result).map_err(|_| ProbeError::InvalidReply)?;
+    let RpcReply::Installed(installed) = rpc_call(
+        &mut reader,
+        &mut input,
+        &mut line,
+        1,
+        "app/installed",
+        json!({"forceRefresh":true}),
+        RpcExpect::Installed,
+    )
+    .await?
+    else {
+        return Err(ProbeError::InvalidReply);
+    };
     let mut apps = Catalog::new();
     for item in installed.apps {
         if let Some(app) = item.app() {
