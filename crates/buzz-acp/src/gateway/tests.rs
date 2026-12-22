@@ -291,13 +291,13 @@ async fn gateway_access_is_cached_bounded_and_fails_closed() {
         .unwrap()
         .sign_with_keys(&owner)
         .unwrap();
-    *access.cached.lock().await = Cached::Fresh {
+    access.cached.send_replace(Cached::Fresh {
         at: tokio::time::Instant::now(),
-        authority: Authority {
+        authority: Arc::new(Authority {
             gateways: buzz_sdk::gateway::live_heads(owner.public_key(), &[expired], now - 1),
             relay: None,
-        },
-    };
+        }),
+    });
     assert!(
         !access.is_live(&gw).await.unwrap(),
         "a cached grant expired"

@@ -18,6 +18,9 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 
 const OBSERVER_BUFFER_CAP: usize = 1_000;
+/// Hard byte budget on retained observer replay history so multi-megabyte ACP
+/// payloads cannot pin gigabytes in the replay buffer.
+const OBSERVER_BUFFER_MAX_BYTES: usize = 12 * 1024 * 1024;
 
 /// Lightweight lock-free per-pod counters for event throughput, uptime, and
 /// latest checkpoint size.
@@ -164,15 +167,66 @@ pub struct ObserverHandle {
     inner: Arc<ObserverInner>,
 }
 
+struct ReplayBuffer {
+    events: VecDeque<(usize, Arc<ObserverEvent>)>,
+    bytes: usize,
+    max_events: usize,
+    max_bytes: usize,
+    enabled: bool,
+}
+
+impl ReplayBuffer {
+    fn new(enabled: bool, max_events: usize, max_bytes: usize) -> Self {
+        Self {
+            events: VecDeque::new(),
+            bytes: 0,
+            max_events,
+            max_bytes,
+            enabled,
+        }
+    }
+
+    fn push(&mut self, event: &Arc<ObserverEvent>) {
+        if !self.enabled {
+            return;
+        }
+        let event_bytes = crate::activity::json_serialized_len(event.as_ref());
+        if event_bytes > self.max_bytes {
+            // Single event exceeds the entire replay byte budget: drop older
+            // history so retained replay stays strictly within budget (live
+            // broadcast receivers still receive `event`).
+            self.events.clear();
+            self.bytes = 0;
+            return;
+        }
+        while self.events.len() >= self.max_events
+            || self.bytes.saturating_add(event_bytes) > self.max_bytes
+        {
+            let Some((evicted_bytes, _)) = self.events.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(evicted_bytes);
+        }
+        self.bytes = self.bytes.saturating_add(event_bytes);
+        self.events.push_back((event_bytes, Arc::clone(event)));
+    }
+}
+
 struct ObserverInner {
-    tx: broadcast::Sender<ObserverEvent>,
-    buffer: Mutex<VecDeque<ObserverEvent>>,
+    tx: broadcast::Sender<Arc<ObserverEvent>>,
+    buffer: Mutex<ReplayBuffer>,
     seq: AtomicU64,
     counters: Option<Arc<PodEventCounters>>,
     activity: Option<Mutex<crate::activity::ActivityRecorder>>,
 }
 
-fn new_observer_handle(activity: bool, counters: Option<Arc<PodEventCounters>>) -> ObserverHandle {
+fn new_observer_handle(
+    activity: bool,
+    replay: bool,
+    max_events: usize,
+    max_bytes: usize,
+    counters: Option<Arc<PodEventCounters>>,
+) -> ObserverHandle {
     let (tx, _) = broadcast::channel(OBSERVER_BUFFER_CAP);
     let recorder = activity.then(|| {
         let rec = match &counters {
@@ -184,7 +238,7 @@ fn new_observer_handle(activity: bool, counters: Option<Arc<PodEventCounters>>) 
     ObserverHandle {
         inner: Arc::new(ObserverInner {
             tx,
-            buffer: Mutex::new(VecDeque::with_capacity(OBSERVER_BUFFER_CAP)),
+            buffer: Mutex::new(ReplayBuffer::new(replay, max_events, max_bytes)),
             seq: AtomicU64::new(1),
             counters,
             activity: recorder,
@@ -218,20 +272,58 @@ pub struct ObserverEvent {
 }
 
 impl ObserverHandle {
-    /// Create an in-process observer feed.
+    /// Create an in-process observer feed with startup replay buffering enabled.
     pub fn in_process() -> Self {
-        new_observer_handle(false, None)
+        new_observer_handle(
+            false,
+            true,
+            OBSERVER_BUFFER_CAP,
+            OBSERVER_BUFFER_MAX_BYTES,
+            None,
+        )
     }
 
-    /// Create an observer feed with bounded JSONL activity through tracing.
+    /// Create an observer feed with bounded JSONL activity through tracing and
+    /// no replay buffer retention (for activity-log-only consumers).
+    #[cfg(test)]
     pub(crate) fn with_activity_log() -> Self {
-        new_observer_handle(true, None)
+        new_observer_handle(
+            true,
+            false,
+            OBSERVER_BUFFER_CAP,
+            OBSERVER_BUFFER_MAX_BYTES,
+            None,
+        )
+    }
+
+    /// Create a runtime observer feed configuring activity logging and startup
+    /// replay buffering independently.
+    pub(crate) fn for_runtime(activity_log: bool, replay: bool) -> Self {
+        new_observer_handle(
+            activity_log,
+            replay,
+            OBSERVER_BUFFER_CAP,
+            OBSERVER_BUFFER_MAX_BYTES,
+            None,
+        )
     }
 
     /// Create an in-process observer feed backed by explicit counters (for tests).
     #[cfg(test)]
     pub(crate) fn with_counters(counters: Arc<PodEventCounters>, activity: bool) -> Self {
-        new_observer_handle(activity, Some(counters))
+        new_observer_handle(
+            activity,
+            true,
+            OBSERVER_BUFFER_CAP,
+            OBSERVER_BUFFER_MAX_BYTES,
+            Some(counters),
+        )
+    }
+
+    /// Create an in-process observer feed with explicit replay limits (for tests).
+    #[cfg(test)]
+    pub(crate) fn with_replay_budget(max_events: usize, max_bytes: usize) -> Self {
+        new_observer_handle(false, true, max_events, max_bytes, None)
     }
 
     /// Pod telemetry counters associated with this observer handle.
@@ -243,14 +335,38 @@ impl ObserverHandle {
     }
 
     /// Subscribe to live observer events.
-    pub fn subscribe(&self) -> broadcast::Receiver<ObserverEvent> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<ObserverEvent>> {
         self.inner.tx.subscribe()
     }
 
-    /// Return the current replay buffer.
-    pub fn snapshot(&self) -> Vec<ObserverEvent> {
+    /// Return the current replay buffer without disabling further replay retention.
+    #[cfg(test)]
+    pub fn snapshot(&self) -> Vec<Arc<ObserverEvent>> {
         match self.inner.buffer.lock() {
-            Ok(buffer) => buffer.iter().cloned().collect(),
+            Ok(buffer) => buffer
+                .events
+                .iter()
+                .map(|(_, event)| Arc::clone(event))
+                .collect(),
+            Err(error) => {
+                tracing::warn!(target: "observer", "observer replay buffer lock poisoned: {error}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Drain the startup replay buffer once and stop retaining future replay
+    /// history so steady-state live publishing holds zero replay RAM.
+    pub fn take_startup_snapshot(&self) -> Vec<Arc<ObserverEvent>> {
+        match self.inner.buffer.lock() {
+            Ok(mut buffer) => {
+                buffer.enabled = false;
+                buffer.bytes = 0;
+                std::mem::take(&mut buffer.events)
+                    .into_iter()
+                    .map(|(_, event)| event)
+                    .collect()
+            }
             Err(error) => {
                 tracing::warn!(target: "observer", "observer replay buffer lock poisoned: {error}");
                 Vec::new()
@@ -269,7 +385,7 @@ impl ObserverHandle {
         // A Claude account runner's tools can print its OAuth token; the
         // observer feed never carries one.
         crate::transcript::redact_oauth_value(&mut payload);
-        let event = ObserverEvent {
+        let event = Arc::new(ObserverEvent {
             seq: self.inner.seq.fetch_add(1, Ordering::Relaxed),
             timestamp: chrono::Utc::now().to_rfc3339(),
             kind: kind.into(),
@@ -279,7 +395,7 @@ impl ObserverHandle {
             turn_id: context.turn_id.clone(),
             started_at: context.started_at.clone(),
             payload,
-        };
+        });
 
         // Release the recorder before logging so stderr never blocks other emitters.
         let record = self.inner.activity.as_ref().and_then(|activity| {
@@ -287,7 +403,7 @@ impl ObserverHandle {
                 Ok(recorder) => recorder,
                 Err(poisoned) => poisoned.into_inner(),
             }
-            .record(&event)
+            .record(event.as_ref())
         });
         if let Some(record) = record {
             tracing::info!(target: "buzz_acp::activity", schema = "buzz.activity.v1", record = %record);
@@ -295,17 +411,16 @@ impl ObserverHandle {
 
         match self.inner.buffer.lock() {
             Ok(mut buffer) => {
-                if buffer.len() >= OBSERVER_BUFFER_CAP {
-                    buffer.pop_front();
-                }
-                buffer.push_back(event.clone());
+                buffer.push(&event);
             }
             Err(error) => {
                 tracing::warn!(target: "observer", "observer replay buffer lock poisoned: {error}");
             }
         }
 
-        let _ = self.inner.tx.send(event);
+        if self.inner.tx.receiver_count() > 0 {
+            let _ = self.inner.tx.send(event);
+        }
     }
 }
 
@@ -390,5 +505,65 @@ mod oauth_redaction_tests {
         assert_eq!(snap.events_emitted, 4);
         assert_eq!(snap.checkpoint_bytes, Some(204_800));
         assert!(snap.uptime_secs <= 5);
+    }
+
+    #[test]
+    fn replay_buffer_enforces_byte_budget_and_shares_arc_with_broadcast() {
+        let observer = ObserverHandle::with_replay_budget(100, 1_024);
+        let mut feed = observer.subscribe();
+        let ctx = context_for(None, None, None);
+
+        for idx in 0..8 {
+            observer.emit(
+                "acp_read",
+                Some(0),
+                &ctx,
+                serde_json::json!({ "idx": idx, "body": "a".repeat(250) }),
+            );
+        }
+
+        let snap = observer.snapshot();
+        assert!(!snap.is_empty());
+        assert!(snap.len() < 8, "byte budget must evict oldest events");
+        let total_bytes: usize = snap
+            .iter()
+            .map(|e| crate::activity::json_serialized_len(e.as_ref()))
+            .sum();
+        assert!(
+            total_bytes <= 1_024,
+            "retained replay bytes {total_bytes} exceeded 1024-byte cap"
+        );
+        // Most recent event is preserved and shares the exact Arc with broadcast.
+        let mut last_rx = None;
+        while let Ok(ev) = feed.try_recv() {
+            last_rx = Some(ev);
+        }
+        let last_rx = last_rx.expect("broadcast received events");
+        assert!(Arc::ptr_eq(snap.last().unwrap(), &last_rx));
+    }
+
+    #[test]
+    fn take_startup_snapshot_drains_and_disables_further_replay_retention() {
+        let observer = ObserverHandle::in_process();
+        let mut feed = observer.subscribe();
+        let ctx = context_for(None, None, None);
+
+        observer.emit("startup", None, &ctx, serde_json::json!({"n": 1}));
+        let drained = observer.take_startup_snapshot();
+        assert_eq!(drained.len(), 1);
+        assert!(observer.snapshot().is_empty());
+
+        // Subsequent events go to live broadcast subscribers only, not replay.
+        observer.emit("steady", None, &ctx, serde_json::json!({"n": 2}));
+        assert!(observer.snapshot().is_empty());
+        let first = feed.try_recv().unwrap();
+        let second = feed.try_recv().unwrap();
+        assert_eq!(first.kind, "startup");
+        assert_eq!(second.kind, "steady");
+
+        // Activity-log-only observer never populates replay buffer.
+        let activity_only = ObserverHandle::with_activity_log();
+        activity_only.emit("tool", None, &ctx, serde_json::json!({"n": 3}));
+        assert!(activity_only.snapshot().is_empty());
     }
 }

@@ -304,7 +304,7 @@ fn decode_candidates(
     let mut invalid_events_seen = 0usize;
 
     for ev_json in arr {
-        let event: Event = match serde_json::from_value(ev_json.clone()) {
+        let event: Event = match <Event as serde::Deserialize>::deserialize(ev_json) {
             Ok(e) => e,
             Err(_) => {
                 invalid_events_seen += 1;

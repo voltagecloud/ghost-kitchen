@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use buzz_sdk::progress;
+use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -132,7 +133,7 @@ impl<'a> ThreadPages<'a> {
 pub(super) fn summary_lines(marked: &[Value], channel: Uuid, root: &str) -> Vec<ContextMessage> {
     let mut agents: BTreeMap<String, (progress::Summary, usize)> = BTreeMap::new();
     for value in marked {
-        let Ok(event) = serde_json::from_value::<nostr::Event>(value.clone()) else {
+        let Ok(event) = nostr::Event::deserialize(value) else {
             continue;
         };
         let Ok(Some(summary)) = progress::parse(&event) else {

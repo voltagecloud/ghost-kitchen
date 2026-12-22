@@ -1310,7 +1310,11 @@ impl Config {
         let system_prompt = if let Some(text) = args.system_prompt {
             Some(text)
         } else if let Some(ref path) = args.system_prompt_file {
-            Some(std::fs::read_to_string(path)?)
+            Some(read_bounded_to_string(
+                path,
+                MAX_PROMPT_FILE_BYTES,
+                "system prompt file",
+            )?)
         } else {
             None
         };
@@ -1330,7 +1334,11 @@ impl Config {
         let heartbeat_prompt = if let Some(text) = args.heartbeat_prompt {
             Some(text)
         } else if let Some(ref path) = args.heartbeat_prompt_file {
-            Some(std::fs::read_to_string(path)?)
+            Some(read_bounded_to_string(
+                path,
+                MAX_PROMPT_FILE_BYTES,
+                "heartbeat prompt file",
+            )?)
         } else {
             None
         };
@@ -1338,15 +1346,11 @@ impl Config {
         let base_prompt_content = if args.no_base_prompt {
             None
         } else if let Some(ref path) = args.base_prompt_file {
-            let content = std::fs::read_to_string(path)?;
-            if content.len() > 1_048_576 {
-                return Err(ConfigError::ConfigFile(format!(
-                    "base prompt file {} exceeds 1 MB limit ({} bytes)",
-                    path.display(),
-                    content.len()
-                )));
-            }
-            Some(content)
+            Some(read_bounded_to_string(
+                path,
+                MAX_PROMPT_FILE_BYTES,
+                "base prompt file",
+            )?)
         } else {
             None
         };
@@ -1649,6 +1653,34 @@ impl Config {
     }
 }
 
+/// Maximum size accepted for local prompt or rule config files (1 MiB).
+const MAX_PROMPT_FILE_BYTES: usize = 1_048_576;
+const MAX_RULES_FILE_BYTES: usize = 1_048_576;
+
+fn read_bounded_to_string(
+    path: &std::path::Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, ConfigError> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(ConfigError::ConfigFile(format!(
+            "{label} {} exceeds 1 MB limit (>{max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{label} {} is not valid UTF-8", path.display()),
+        ))
+    })
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct TomlConfig {
     #[serde(default)]
@@ -1659,7 +1691,7 @@ pub fn load_rules(path: &std::path::Path) -> Result<Vec<SubscriptionRule>, Confi
     use std::sync::atomic::AtomicU32;
     use std::sync::Arc;
 
-    let content = std::fs::read_to_string(path)?;
+    let content = read_bounded_to_string(path, MAX_RULES_FILE_BYTES, "rules config file")?;
     let mut config: TomlConfig =
         toml::from_str(&content).map_err(|e| ConfigError::ConfigFile(e.to_string()))?;
 

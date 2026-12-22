@@ -209,7 +209,7 @@ pub(crate) fn elide_large_leaves(value: &mut Value) {
 }
 
 fn json_len(value: &Value) -> usize {
-    serde_json::to_string(value).map_or(0, |text| text.len())
+    crate::activity::json_serialized_len(value)
 }
 
 fn is_tool_update(update: &Value) -> bool {
@@ -582,9 +582,13 @@ pub(crate) struct FinishedTurn {
 /// Greedy part count for updates of `sizes` bytes under `budget` bytes of
 /// update array per part, or `None` when one update alone exceeds it.
 fn parts_needed(sizes: &[usize], budget: usize) -> Option<usize> {
+    parts_needed_iter(sizes.iter().copied(), budget)
+}
+
+fn parts_needed_iter(sizes: impl IntoIterator<Item = usize>, budget: usize) -> Option<usize> {
     let mut parts = 1;
     let mut used = 0;
-    for &size in sizes {
+    for size in sizes {
         if size > budget {
             return None;
         }
@@ -612,7 +616,7 @@ fn parts_needed(sizes: &[usize], budget: usize) -> Option<usize> {
 /// chunks and plans before tool updates, and counted in `omitted`.
 pub(crate) fn split_into_parts(
     header: &TranscriptPayload,
-    mut updates: Vec<Value>,
+    updates: Vec<Value>,
     omitted: u64,
 ) -> Vec<TranscriptPayload> {
     let mut sizing = header.clone();
@@ -621,27 +625,36 @@ pub(crate) fn split_into_parts(
     sizing.omitted = u64::MAX;
     // Serialization is compact, so a part is exactly the header (including
     // its `"updates":[]`) plus the updates and the commas between them.
-    let header_len = serde_json::to_string(&sizing).map_or(MAX_PART_PLAINTEXT_BYTES, |s| s.len());
+    let header_len = {
+        let mut counter = crate::activity::ByteCounter(0);
+        if serde_json::to_writer(&mut counter, &sizing).is_ok() {
+            counter.0
+        } else {
+            MAX_PART_PLAINTEXT_BYTES
+        }
+    };
     let budget = MAX_PART_PLAINTEXT_BYTES.saturating_sub(header_len);
-    let mut sizes: Vec<usize> = updates.iter().map(json_len).collect();
     let mut omitted = omitted;
     let fits = |sizes: &[usize]| parts_needed(sizes, budget).is_some_and(|n| n <= MAX_PARTS);
 
     // An update too large for any part is shrunk alone, or dropped and
     // counted, before any pass can evict other updates on its account.
-    let mut index = 0;
-    while index < updates.len() {
-        if sizes[index] > budget {
-            if !shrink_item(&mut updates[index], budget) {
-                updates.remove(index);
-                sizes.remove(index);
+    // Compact in a single linear pass instead of O(N^2) `Vec::remove`.
+    let mut kept_updates = Vec::with_capacity(updates.len());
+    let mut sizes = Vec::with_capacity(updates.len());
+    for mut update in updates {
+        let mut size = json_len(&update);
+        if size > budget {
+            if !shrink_item(&mut update, budget) {
                 omitted += 1;
                 continue;
             }
-            sizes[index] = json_len(&updates[index]);
+            size = json_len(&update);
         }
-        index += 1;
+        kept_updates.push(update);
+        sizes.push(size);
     }
+    let mut updates = kept_updates;
     for outputs in [true, false] {
         for index in 0..updates.len() {
             if fits(&sizes) {
@@ -652,16 +665,27 @@ pub(crate) fn split_into_parts(
             }
         }
     }
-    // Last resort: drop the oldest updates, non-tool ones first.
+    // Last resort: mark the oldest updates dropped (non-tool ones first)
+    // without O(N^2) shifting via `Vec::remove`.
+    let mut dropped = vec![false; updates.len()];
+    let fits_filtered = |sizes: &[usize], dropped: &[bool]| {
+        parts_needed_iter(
+            sizes
+                .iter()
+                .zip(dropped.iter())
+                .filter_map(|(&size, &is_dropped)| (!is_dropped).then_some(size)),
+            budget,
+        )
+        .is_some_and(|n| n <= MAX_PARTS)
+    };
     for drop_tools in [false, true] {
-        let mut index = 0;
-        while index < updates.len() && !fits(&sizes) {
-            if is_tool_update(&updates[index]) == drop_tools {
-                updates.remove(index);
-                sizes.remove(index);
+        for index in 0..updates.len() {
+            if fits_filtered(&sizes, &dropped) {
+                break;
+            }
+            if !dropped[index] && is_tool_update(&updates[index]) == drop_tools {
+                dropped[index] = true;
                 omitted += 1;
-            } else {
-                index += 1;
             }
         }
     }
@@ -669,7 +693,10 @@ pub(crate) fn split_into_parts(
     let mut parts = Vec::new();
     let mut current = Vec::new();
     let mut used = 0;
-    for (update, size) in updates.into_iter().zip(sizes) {
+    for ((update, size), is_dropped) in updates.into_iter().zip(sizes).zip(dropped) {
+        if is_dropped {
+            continue;
+        }
         let added = if current.is_empty() { size } else { size + 1 };
         if !current.is_empty() && used + added > budget {
             parts.push(std::mem::take(&mut current));
@@ -991,11 +1018,28 @@ fn git_command(dir: &Path, args: &[&str]) -> tokio::process::Command {
 /// One local git command's trimmed stdout, or `None` on failure or output
 /// over [`MAX_GIT_OUTPUT_BYTES`].
 async fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = git_command(dir, args).output().await.ok()?;
-    if !output.status.success() || output.stdout.len() > MAX_GIT_OUTPUT_BYTES {
+    use tokio::io::AsyncReadExt;
+
+    let mut child = git_command(dir, args)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?.take((MAX_GIT_OUTPUT_BYTES + 1) as u64);
+    let mut output = Vec::new();
+    if stdout.read_to_end(&mut output).await.is_err() {
+        let _ = child.kill().await;
         return None;
     }
-    Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
+    if output.len() > MAX_GIT_OUTPUT_BYTES {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return None;
+    }
+    let status = child.wait().await.ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some(String::from_utf8(output).ok()?.trim().to_owned())
 }
 
 async fn git_succeeds(dir: &Path, args: &[&str]) -> bool {

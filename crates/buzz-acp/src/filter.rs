@@ -67,7 +67,11 @@ impl ChannelScope {
     pub fn matches(&self, channel_id: &uuid::Uuid) -> bool {
         match self {
             ChannelScope::All(s) => s == "all",
-            ChannelScope::List(ids) => ids.iter().any(|id| id == &channel_id.to_string()),
+            ChannelScope::List(ids) => {
+                let mut buf = uuid::Uuid::encode_buffer();
+                let channel_str = channel_id.hyphenated().encode_lower(&mut buf);
+                ids.iter().any(|id| id == channel_str)
+            }
         }
     }
 }
@@ -379,7 +383,7 @@ pub async fn match_event(
     rules: &[SubscriptionRule],
     agent_pubkey_hex: &str,
 ) -> Option<MatchedRule> {
-    let filter_ctx = FilterContext::from_event(event, channel_id);
+    let mut filter_ctx: Option<FilterContext> = None;
 
     for (index, rule) in rules.iter().enumerate() {
         // 1. Channel scope check.
@@ -422,7 +426,9 @@ pub async fn match_event(
                 return None;
             }
 
-            match evaluate_filter(expr, &filter_ctx, rule.compiled_filter.clone()).await {
+            let ctx =
+                filter_ctx.get_or_insert_with(|| FilterContext::from_event(event, channel_id));
+            match evaluate_filter(expr, ctx, rule.compiled_filter.clone()).await {
                 Ok(true) => {
                     // Successful match — reset timeout counter.
                     rule.consecutive_timeouts.store(0, Ordering::Relaxed);

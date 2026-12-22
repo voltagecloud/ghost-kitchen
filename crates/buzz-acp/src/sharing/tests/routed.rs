@@ -44,6 +44,7 @@ async fn owner_account_checks_a_bound_handoff_at_the_listener_and_again_at_dispa
     };
     let mut client = Client::with_env(&config, &rest, lookup).unwrap().unwrap();
     client.outbox = fixture.outbox;
+    client.wake_receipt_path = fixture.wake_receipt_path;
     assert!(!client.accepts(&plain));
     assert!(client.accepts(&signed));
     let teammate = EventBuilder::new(Kind::Custom(9), "work")

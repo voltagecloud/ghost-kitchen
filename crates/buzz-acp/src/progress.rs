@@ -11,14 +11,14 @@
 //!
 //! Posting never fails a turn: every failure is logged and dropped.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use buzz_sdk::progress::{self, State};
 use futures_util::future::BoxFuture;
 use nostr::{Event, EventId, Keys, PublicKey, Tag, Timestamp};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -26,6 +26,8 @@ use uuid::Uuid;
 pub(crate) const MARKER_TTL: Duration = Duration::from_secs(60);
 /// Interval of the `working` heartbeat while a turn runs.
 pub(crate) const HEARTBEAT: Duration = Duration::from_secs(300);
+const MAX_CACHED_MARKERS: usize = 512;
+const MAX_CACHED_PAUSES: usize = 512;
 
 const START_TEXT: &str = "Started a turn.";
 const HEARTBEAT_TEXT: &str = "Still working.";
@@ -101,6 +103,40 @@ struct Thread {
     pending: Option<(State, String)>,
 }
 
+#[derive(Default)]
+struct BoundedPauses {
+    entries: HashMap<(Uuid, EventId), String>,
+    order: VecDeque<(Uuid, EventId)>,
+}
+
+impl BoundedPauses {
+    fn insert(&mut self, key: (Uuid, EventId), text: String) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = text;
+            return;
+        }
+        self.entries.insert(key, text);
+        self.order.push_back(key);
+        while self.entries.len() > MAX_CACHED_PAUSES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &(Uuid, EventId)) -> Option<String> {
+        let removed = self.entries.remove(key);
+        if removed.is_some() {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+        }
+        removed
+    }
+}
+
 /// Posts this agent's progress summaries. One per harness, shared by turns.
 pub(crate) struct Reporter {
     relay: Arc<dyn Relay>,
@@ -111,7 +147,7 @@ pub(crate) struct Reporter {
     markers: Mutex<HashMap<Uuid, (Instant, bool)>>,
     threads: Mutex<HashMap<(Uuid, EventId), Thread>>,
     /// End text for a running turn that a thread pause cancels.
-    pauses: Mutex<HashMap<(Uuid, EventId), String>>,
+    pauses: Mutex<BoundedPauses>,
 }
 
 impl Reporter {
@@ -174,7 +210,11 @@ impl Reporter {
             tokio::select! {
                 end = &mut end => {
                     let (state, text) = end.unwrap_or((State::Stopped, STOPPED_TEXT.into()));
-                    let paused = self.pauses.lock().await.remove(&(channel, root));
+                    let paused = self
+                        .pauses
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&(channel, root));
                     let (state, text) = match paused {
                         Some(text) => (State::Stopped, text),
                         None => (state, text),
@@ -206,7 +246,10 @@ impl Reporter {
     ) {
         let text = paused_text(by);
         if turn_running {
-            self.pauses.lock().await.insert((channel, root), text);
+            self.pauses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((channel, root), text);
         } else {
             self.report(channel, root, State::Stopped, &text).await;
         }
@@ -215,23 +258,43 @@ impl Reporter {
     /// The thread resumed: forget a pause text that no turn used, so the
     /// next turn ends with its own text.
     pub(crate) async fn resumed(&self, channel: Uuid, root: EventId) {
-        self.pauses.lock().await.remove(&(channel, root));
+        self.pauses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(channel, root));
     }
 
     /// Whether the owner is public in `channel`, cached for [`MARKER_TTL`].
     /// A failed read is private and is not cached, so the next check retries.
     async fn is_public(&self, channel: Uuid) -> bool {
-        if let Some((at, public)) = self.markers.lock().await.get(&channel) {
-            if at.elapsed() < MARKER_TTL {
-                return *public;
+        {
+            let markers = self
+                .markers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((at, public)) = markers.get(&channel) {
+                if at.elapsed() < MARKER_TTL {
+                    return *public;
+                }
             }
         }
         match self.relay.public_owner(self.owner, channel).await {
             Ok(public) => {
-                self.markers
+                let mut markers = self
+                    .markers
                     .lock()
-                    .await
-                    .insert(channel, (Instant::now(), public));
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !markers.contains_key(&channel) && markers.len() >= MAX_CACHED_MARKERS {
+                    markers.retain(|_, (at, _)| at.elapsed() < MARKER_TTL);
+                    while markers.len() >= MAX_CACHED_MARKERS {
+                        let Some((&oldest_key, _)) = markers.iter().min_by_key(|(_, (at, _))| *at)
+                        else {
+                            break;
+                        };
+                        markers.remove(&oldest_key);
+                    }
+                }
+                markers.insert(channel, (Instant::now(), public));
                 public
             }
             Err(error) => {
@@ -256,43 +319,46 @@ impl Reporter {
     ) {
         let public = self.is_public(channel).await;
         let now = (self.clock)();
-        let mut threads = self.threads.lock().await;
-        // Forget threads whose state no longer matters: nothing held, and no
-        // open `working` summary or rate window.
-        threads.retain(|_, thread| {
-            thread.pending.is_some()
-                || thread.last.is_some_and(|(state, at)| {
-                    state == State::Working || now.saturating_sub(at) < progress::RATE_SECS
-                })
-        });
-        let thread = threads.entry((channel, root)).or_default();
-        if !public {
-            let signed = Self::close_private(&self.signer(), thread, channel, root);
-            drop(threads);
-            self.publish(signed).await;
-            return;
-        }
-        let Some(wait) = progress::wait_secs(thread.last, state, now) else {
-            thread.pending = None;
-            let signed = self.signer().sign(thread, channel, root, state, text);
-            drop(threads);
-            self.publish(signed).await;
-            return;
-        };
-        if thread.pending.replace((state, text.to_string())).is_none() {
-            let reporter = Arc::clone(self);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                let pending = reporter
-                    .threads
-                    .lock()
-                    .await
-                    .get_mut(&(channel, root))
-                    .and_then(|thread| thread.pending.take());
-                if let Some((state, text)) = pending {
-                    reporter.report_later(channel, root, state, text).await;
-                }
+        let signed = {
+            let mut threads = self
+                .threads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Forget threads whose state no longer matters: nothing held, and no
+            // open `working` summary or rate window.
+            threads.retain(|_, thread| {
+                thread.pending.is_some()
+                    || thread.last.is_some_and(|(state, at)| {
+                        state == State::Working || now.saturating_sub(at) < progress::RATE_SECS
+                    })
             });
+            let thread = threads.entry((channel, root)).or_default();
+            if !public {
+                Some(Self::close_private(&self.signer(), thread, channel, root))
+            } else if let Some(wait) = progress::wait_secs(thread.last, state, now) {
+                if thread.pending.replace((state, text.to_string())).is_none() {
+                    let reporter = Arc::clone(self);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        let pending = reporter
+                            .threads
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get_mut(&(channel, root))
+                            .and_then(|thread| thread.pending.take());
+                        if let Some((state, text)) = pending {
+                            reporter.report_later(channel, root, state, text).await;
+                        }
+                    });
+                }
+                None
+            } else {
+                thread.pending = None;
+                Some(self.signer().sign(thread, channel, root, state, text))
+            }
+        };
+        if let Some(signed) = signed {
+            self.publish(signed).await;
         }
     }
 
@@ -314,10 +380,14 @@ impl Reporter {
         if self.is_public(channel).await {
             return;
         }
-        let mut threads = self.threads.lock().await;
-        let thread = threads.entry((channel, root)).or_default();
-        let signed = Self::close_private(&self.signer(), thread, channel, root);
-        drop(threads);
+        let signed = {
+            let mut threads = self
+                .threads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let thread = threads.entry((channel, root)).or_default();
+            Self::close_private(&self.signer(), thread, channel, root)
+        };
         self.publish(signed).await;
     }
 
@@ -363,7 +433,12 @@ impl Reporter {
                 state = %last.0,
                 "progress summary not posted: {error}"
             );
-            if let Some(thread) = self.threads.lock().await.get_mut(&(channel, root)) {
+            if let Some(thread) = self
+                .threads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_mut(&(channel, root))
+            {
                 if thread.last == Some(last) {
                     thread.last = previous;
                 }

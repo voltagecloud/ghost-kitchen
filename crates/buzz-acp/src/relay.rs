@@ -282,6 +282,38 @@ const REST_RETRY_BASE_DELAYS: [Duration; 3] = [
     Duration::from_millis(2000),
 ];
 
+/// Response size cap for small HTTP bridge / NIP-11 replies (`/`, `/info`, `/count`, `/events`).
+const MAX_REST_SMALL_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Response size cap for `/query` event array responses.
+const MAX_REST_QUERY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_bounded_response(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, RelayError> {
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(RelayError::Http(format!(
+                "response body too large ({len} bytes > {max_bytes} limit)"
+            )));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| RelayError::Http(e.to_string()))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(RelayError::Http(format!(
+                "response body exceeded {max_bytes}-byte limit"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 fn unix_now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -322,7 +354,14 @@ impl RestClient {
                 continue;
             }
 
-            let document: buzz_core::nip11::RelayInfo = match response.json().await {
+            let bytes = match read_bounded_response(response, MAX_REST_SMALL_RESPONSE_BYTES).await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    failures.push(format!("GET {path} body read failed: {error}"));
+                    continue;
+                }
+            };
+            let document: buzz_core::nip11::RelayInfo = match serde_json::from_slice(&bytes) {
                 Ok(document) => document,
                 Err(error) => {
                     failures.push(format!("GET {path} returned invalid NIP-11 JSON: {error}"));
@@ -471,16 +510,16 @@ impl RestClient {
     async fn bridge_post(
         &self,
         path: &str,
-        body_bytes: &[u8],
+        body_bytes: Vec<u8>,
     ) -> Result<reqwest::Response, RelayError> {
         let url = format!("{}{}", self.base_url, path);
-        let body_owned = body_bytes.to_vec();
+        let body_shared = tokio_util::bytes::Bytes::from(body_bytes);
         let auth_tag_header = self.auth_tag_json.clone();
         self.request_with_retry("POST", path, || {
             // NIP-98 is re-signed each attempt (fresh created_at).
             // sign_nip98 is infallible in practice (key is always valid).
             let auth = self
-                .nip98_header("POST", &url, Some(&body_owned))
+                .nip98_header("POST", &url, Some(body_shared.as_ref()))
                 .unwrap_or_default();
             let mut req = self
                 .http
@@ -490,7 +529,7 @@ impl RestClient {
             if let Some(ref tag) = auth_tag_header {
                 req = req.header("x-auth-tag", tag);
             }
-            req.body(body_owned.clone()).send()
+            req.body(body_shared.clone()).send()
         })
         .await
     }
@@ -502,10 +541,9 @@ impl RestClient {
     pub async fn query(&self, filters: &[nostr::Filter]) -> Result<Value, RelayError> {
         let body_bytes = serde_json::to_vec(filters)
             .map_err(|e| RelayError::Http(format!("filter serialize error: {e}")))?;
-        let resp = self.bridge_post("/query", &body_bytes).await?;
-        resp.json()
-            .await
-            .map_err(|e| RelayError::Http(e.to_string()))
+        let resp = self.bridge_post("/query", body_bytes).await?;
+        let bytes = read_bounded_response(resp, MAX_REST_QUERY_RESPONSE_BYTES).await?;
+        serde_json::from_slice(&bytes).map_err(|e| RelayError::Http(e.to_string()))
     }
 
     /// Query events via `POST /query` with a raw NIP-01 filter document.
@@ -515,11 +553,8 @@ impl RestClient {
     pub async fn query_raw(&self, filters: &[Value]) -> Result<Value, RelayError> {
         let body_bytes = serde_json::to_vec(filters)
             .map_err(|e| RelayError::Http(format!("filter serialize error: {e}")))?;
-        let resp = self.bridge_post("/query", &body_bytes).await?;
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| RelayError::Http(e.to_string()))?;
+        let resp = self.bridge_post("/query", body_bytes).await?;
+        let bytes = read_bounded_response(resp, MAX_REST_QUERY_RESPONSE_BYTES).await?;
         serde_json::from_slice(&bytes).map_err(RelayError::Json)
     }
 
@@ -535,10 +570,10 @@ impl RestClient {
             let remaining_probe = EVENT_BOUND + 1 - events.len();
             let page_limit = PAGE_SIZE.min(remaining_probe);
             filter["limit"] = serde_json::json!(page_limit);
-            let page = self.query_raw(std::slice::from_ref(&filter)).await?;
-            let page = page
-                .as_array()
-                .ok_or_else(|| RelayError::Http("query response is not an array".into()))?;
+            let page = match self.query_raw(std::slice::from_ref(&filter)).await? {
+                Value::Array(arr) => arr,
+                _ => return Err(RelayError::Http("query response is not an array".into())),
+            };
             let done = page.len() < page_limit;
             if events.len() + page.len() > EVENT_BOUND {
                 return Err(RelayError::Http(format!(
@@ -561,7 +596,7 @@ impl RestClient {
                 filter["until"] = serde_json::json!(created_at);
                 filter["before_id"] = serde_json::json!(id);
             }
-            events.extend(page.iter().cloned());
+            events.extend(page);
             if done {
                 return Ok(events);
             }
@@ -575,10 +610,9 @@ impl RestClient {
     pub async fn count(&self, filters: &[nostr::Filter]) -> Result<Value, RelayError> {
         let body_bytes = serde_json::to_vec(filters)
             .map_err(|e| RelayError::Http(format!("filter serialize error: {e}")))?;
-        let resp = self.bridge_post("/count", &body_bytes).await?;
-        resp.json()
-            .await
-            .map_err(|e| RelayError::Http(e.to_string()))
+        let resp = self.bridge_post("/count", body_bytes).await?;
+        let bytes = read_bounded_response(resp, MAX_REST_SMALL_RESPONSE_BYTES).await?;
+        serde_json::from_slice(&bytes).map_err(|e| RelayError::Http(e.to_string()))
     }
 
     /// Submit a signed event via the HTTP bridge: `POST /events` with NIP-98 auth.
@@ -587,16 +621,13 @@ impl RestClient {
     pub async fn submit_event(&self, event: &Event) -> Result<Value, RelayError> {
         let body_bytes = serde_json::to_vec(event)
             .map_err(|e| RelayError::Http(format!("event serialize error: {e}")))?;
-        let resp = self.bridge_post("/events", &body_bytes).await?;
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| RelayError::Http(e.to_string()))?;
-        if text.is_empty() {
+        let resp = self.bridge_post("/events", body_bytes).await?;
+        let bytes = read_bounded_response(resp, MAX_REST_SMALL_RESPONSE_BYTES).await?;
+        if bytes.is_empty() {
             crate::observer::pod_event_counters().record_relay_event();
             return Ok(Value::Null);
         }
-        let parsed = serde_json::from_str(&text).map_err(|e| RelayError::Http(e.to_string()))?;
+        let parsed = serde_json::from_slice(&bytes).map_err(|e| RelayError::Http(e.to_string()))?;
         crate::observer::pod_event_counters().record_relay_event();
         Ok(parsed)
     }

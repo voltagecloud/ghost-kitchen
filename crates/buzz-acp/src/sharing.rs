@@ -9,6 +9,7 @@ use nostr::{Event, EventBuilder, EventId, Keys, Kind, PublicKey, Tag, Timestamp}
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -36,6 +37,22 @@ pub(crate) enum Admission {
     Refused(String),
 }
 
+/// Maximum number of attributed trigger records cached in memory in addition to
+/// TTL pruning.
+const MAX_ATTRIBUTIONS: usize = wake_receipts::MAX_RECEIPTS;
+
+/// Coupled in-flight and carried wake tracking protected by a single mutex so
+/// transitions between the two sets are atomic and cannot leak keys on carry.
+#[derive(Default)]
+struct WakeState {
+    /// Wakes this process reserved whose prompt outcome is not known yet.
+    /// A replay of one of these is still in delivery, not ambiguous.
+    in_flight: BTreeSet<String>,
+    /// Wakes whose prompt the harness cancelled itself and requeued, keyed to
+    /// their expiry. The continuation turn takes over the reservation.
+    carried: BTreeMap<String, u64>,
+}
+
 /// Agent credentials used only for encrypted requests and signed channel replies.
 /// Deliberately has no Debug implementation.
 #[derive(Clone)]
@@ -48,17 +65,18 @@ pub struct Client {
     handoff_owner: Option<PublicKey>,
     scope: buzz_sdk::sharing::task::Scope,
     rest: crate::relay::RestClient,
-    outbox: std::sync::Arc<tokio::sync::Mutex<notices::Outbox>>,
-    /// Wakes this process reserved whose prompt outcome is not known yet.
-    /// A replay of one of these is still in delivery, not ambiguous.
-    in_flight: Arc<Mutex<BTreeSet<String>>>,
-    /// Wakes whose prompt the harness cancelled itself and requeued, keyed to
-    /// their expiry. The continuation turn takes over the reservation.
-    carried: Arc<Mutex<BTreeMap<String, u64>>>,
+    outbox: Arc<Mutex<notices::Outbox>>,
+    /// Immutable path to the durable wake-receipts file, kept outside `outbox`
+    /// so wake lookups, reservations, and acknowledgements never wait on outbox
+    /// I/O or notice flushes.
+    wake_receipt_path: PathBuf,
+    /// Coupled in-flight and carried wake sets under a single lock.
+    wake_state: Arc<Mutex<WakeState>>,
     /// What the manager committed for each admitted trigger, by event ID. The
     /// manager's journal is authoritative: a restart asks it again and gets
     /// the same requester without a second charge. Each entry is dropped
-    /// when its trigger's budget expires (see [`WakeExpiry::Trigger`]).
+    /// when its trigger's budget expires (see [`WakeExpiry::Trigger`]) and
+    /// additionally capped at [`MAX_ATTRIBUTIONS`].
     attributions: Arc<Mutex<BTreeMap<EventId, (Attribution, u64)>>>,
     /// Whether a turn runs in the bound thread, reported with each admission
     /// so the manager can classify a reply as a correction.
@@ -110,8 +128,7 @@ pub(crate) struct PreparedWake {
 /// replay reports an unknown outcome instead of waking the agent again.
 pub(crate) struct WakeHold {
     wakes: Vec<(String, u64)>,
-    in_flight: Arc<Mutex<BTreeSet<String>>>,
-    carried: Arc<Mutex<BTreeMap<String, u64>>>,
+    state: Arc<Mutex<WakeState>>,
 }
 
 impl WakeHold {
@@ -121,23 +138,31 @@ impl WakeHold {
     /// it. A carry that no turn takes over lapses when the wake expires.
     pub(crate) fn carry(mut self) {
         let now = Timestamp::now().as_secs();
-        let mut carried = self
-            .carried
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        carried.retain(|_, expires| now < *expires);
-        carried.extend(self.wakes.drain(..).filter(|(_, expires)| now < *expires));
+        state.carried.retain(|_, expires| now < *expires);
+        for (key, expires) in self.wakes.drain(..) {
+            state.in_flight.remove(&key);
+            if now < expires {
+                state.carried.insert(key, expires);
+            }
+        }
     }
 }
 
 impl Drop for WakeHold {
     fn drop(&mut self) {
-        let mut in_flight = self
-            .in_flight
+        if self.wakes.is_empty() {
+            return;
+        }
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (key, _) in &self.wakes {
-            in_flight.remove(key);
+            state.in_flight.remove(key);
         }
     }
 }
@@ -214,6 +239,7 @@ impl Client {
             .join(".buzz/shared-failures")
             .join(config.keys.public_key().to_hex())
             .join(scope.root.to_hex());
+        let wake_receipt_path = notices::wake_receipt_path_for(&directory);
         Ok(Some(Self {
             keys: config.keys.clone(),
             auth,
@@ -222,9 +248,9 @@ impl Client {
             handoff_owner,
             scope,
             rest: rest.clone(),
-            outbox: std::sync::Arc::new(tokio::sync::Mutex::new(notices::Outbox::new(directory))),
-            in_flight: Arc::default(),
-            carried: Arc::default(),
+            outbox: Arc::new(Mutex::new(notices::Outbox::new(directory))),
+            wake_receipt_path,
+            wake_state: Arc::default(),
             attributions: Arc::default(),
             turn_running: Arc::default(),
         }))
@@ -291,6 +317,12 @@ impl Client {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.retain(|_, (_, expires)| now < *expires);
+        while !map.contains_key(&trigger.id) && map.len() >= MAX_ATTRIBUTIONS {
+            let Some((&oldest_id, _)) = map.iter().min_by_key(|(_, (_, exp))| *exp) else {
+                break;
+            };
+            map.remove(&oldest_id);
+        }
         map.insert(trigger.id, (attribution, expires));
     }
 
@@ -357,7 +389,7 @@ impl Client {
     }
 
     async fn prior_wake(&self, key: &str, now: u64) -> Result<wake_receipts::Lookup, Error> {
-        let path = self.outbox.lock().await.wake_receipt_path();
+        let path = self.wake_receipt_path.clone();
         let key = key.to_owned();
         tokio::task::spawn_blocking(move || wake_receipts::lookup(&path, &key, now))
             .await
@@ -365,17 +397,20 @@ impl Client {
     }
 
     fn is_in_flight(&self, key: &str) -> bool {
-        self.in_flight
+        let now = Timestamp::now().as_secs();
+        let state = self
+            .wake_state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(key)
-            || self.is_carried(key)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.in_flight.contains(key)
+            || state.carried.get(key).is_some_and(|expires| now < *expires)
     }
 
     fn is_carried(&self, key: &str) -> bool {
-        self.carried
+        self.wake_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .carried
             .get(key)
             .is_some_and(|expires| Timestamp::now().as_secs() < *expires)
     }
@@ -534,7 +569,7 @@ impl Client {
             .map(|wake| (wake.key, wake.expires))
             .collect();
         if !fresh.is_empty() {
-            let path = self.outbox.lock().await.wake_receipt_path();
+            let path = self.wake_receipt_path.clone();
             let now = Timestamp::now().as_secs();
             let reserved =
                 tokio::task::spawn_blocking(move || wake_receipts::reserve(&path, &fresh, now))
@@ -544,24 +579,21 @@ impl Client {
                 return Ok(None);
             }
         }
-        // Mark in flight before ending the carry so a concurrent replay
-        // never sees neither.
-        self.in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(wakes.iter().map(|(key, _)| key.clone()));
-        let mut carried = self
-            .carried
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (key, _) in &wakes {
-            carried.remove(key);
+        // Transition in-flight and carried atomically under one lock so a
+        // concurrent replay never observes a gap between them.
+        {
+            let mut state = self
+                .wake_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (key, _) in &wakes {
+                state.in_flight.insert(key.clone());
+                state.carried.remove(key);
+            }
         }
-        drop(carried);
         Ok(Some(WakeHold {
             wakes,
-            in_flight: self.in_flight.clone(),
-            carried: self.carried.clone(),
+            state: Arc::clone(&self.wake_state),
         }))
     }
 
@@ -571,7 +603,7 @@ impl Client {
         if hold.wakes.is_empty() {
             return Ok(());
         }
-        let path = self.outbox.lock().await.wake_receipt_path();
+        let path = self.wake_receipt_path.clone();
         let now = Timestamp::now().as_secs();
         let keys: Vec<String> = hold.wakes.iter().map(|(key, _)| key.clone()).collect();
         tokio::task::spawn_blocking(move || wake_receipts::acknowledge(&path, &keys, now))
@@ -738,20 +770,13 @@ impl Client {
             } else {
                 trigger.id
             };
-            self.outbox.lock().await.reserve(key, notice)?;
+            notices::reserve_blocking(&self.outbox, key, notice).await?;
         }
         self.flush_notice().await
     }
 
     pub(crate) async fn flush_notice(&self) -> Result<(), Error> {
-        let mut outbox = self.outbox.lock().await;
-        let Some(due) = outbox.next(Timestamp::now().as_secs())? else {
-            return Ok(());
-        };
-        if let Some(publication) = due.prepare(self).await? {
-            publication.send().await?;
-        }
-        Ok(())
+        notices::flush(&self.outbox, self).await
     }
 
     pub(crate) fn start_notices(self: std::sync::Arc<Self>) -> NoticeWorker {
@@ -813,18 +838,23 @@ fn committed_attribution(response: &serde_json::Value) -> Result<Option<Attribut
 impl Client {
     /// The prompt section that makes the agent's first reply name its
     /// requester, for the attributed human triggers in `events`.
-    pub(crate) fn attribution_section(&self, events: &[Event]) -> Option<String> {
-        let lines: Vec<String> = events
-            .iter()
-            .filter(|event| {
-                buzz_sdk::sharing::task::origin(event)
-                    .ok()
-                    .flatten()
-                    .is_none()
-            })
-            .filter_map(|event| {
-                let attribution = self.attribution(event)?;
-                Some(format!(
+    pub(crate) fn attribution_section<'a>(
+        &self,
+        events: impl IntoIterator<Item = &'a Event>,
+    ) -> Option<String> {
+        let mut lines = Vec::new();
+        let mut requester = None;
+        for event in events {
+            let Some(attribution) = self.attribution(event) else {
+                continue;
+            };
+            requester = Some(attribution.requester);
+            if buzz_sdk::sharing::task::origin(event)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                lines.push(format!(
                     "- {} ({}): event {}",
                     attribution.requester.to_hex(),
                     match attribution.kind {
@@ -833,14 +863,10 @@ impl Client {
                         AttributionKind::Correction => "sent a correction while you were working",
                     },
                     event.id.to_hex()
-                ))
-            })
-            .collect();
-        let requester = events
-            .iter()
-            .rev()
-            .find_map(|event| self.attribution(event))?
-            .requester;
+                ));
+            }
+        }
+        let requester = requester?;
         (!lines.is_empty()).then(|| {
             format!(
                 "<requester-attribution>\n{}\nYour first reply to this turn must start with the line \"For @name\" (the requester's display name) and must tag the requester: pass `--mention {}` to `buzz messages send`. Do this once, in the first reply of the turn only.\n</requester-attribution>",

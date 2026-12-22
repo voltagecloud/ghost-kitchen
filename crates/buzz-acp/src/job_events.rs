@@ -8,7 +8,7 @@ use std::{
     io::Read,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -65,12 +65,15 @@ impl JobEventsHandle {
         self.producer.wake.notify_one();
         let deadline = tokio::time::Instant::now() + budget;
         while tokio::time::Instant::now() < deadline {
-            let pending = self
-                .producer
-                .outbox
-                .lock()
-                .map(|o| o.pending())
-                .unwrap_or(0);
+            let pending = match tokio::time::timeout_at(
+                deadline,
+                self.producer.journal(|_, outbox| Ok(outbox.pending())),
+            )
+            .await
+            {
+                Ok(Ok(count)) => count,
+                Ok(Err(_)) | Err(_) => break,
+            };
             if pending == 0 {
                 break;
             }
@@ -110,9 +113,7 @@ pub(super) fn start(
     };
     let mut tasks = JoinSet::new();
     if let Some((reports, isolated_path)) = isolated::bind(&producer)? {
-        if let Ok(mut slot) = producer.isolated_socket.lock() {
-            *slot = Some(isolated_path);
-        }
+        let _ = producer.isolated_socket.set(isolated_path);
         // An isolated launch accepts only the restricted, tools-side protocol.
         drop(listener);
         tasks.spawn(
@@ -274,7 +275,7 @@ struct Producer {
     wake: Notify,
     drained: Notify,
     socket: PathBuf,
-    isolated_socket: Mutex<Option<PathBuf>>,
+    isolated_socket: OnceLock<PathBuf>,
     // Keep the directory locked through the last in-flight blocking write.
     _lock: File,
 }
@@ -282,10 +283,8 @@ struct Producer {
 impl Drop for Producer {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.socket);
-        if let Ok(mut slot) = self.isolated_socket.lock() {
-            if let Some(path) = slot.take() {
-                let _ = fs::remove_file(path);
-            }
+        if let Some(path) = self.isolated_socket.get() {
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -562,7 +561,7 @@ impl Producer {
                 wake: Notify::new(),
                 drained: Notify::new(),
                 socket: socket.into(),
-                isolated_socket: Mutex::new(None),
+                isolated_socket: OnceLock::new(),
                 _lock: lock,
             }),
             listener,
@@ -810,7 +809,7 @@ impl Producer {
         let mut header =
             HeaderValue::from_str(bearer.as_str()).context("invalid bearer token header")?;
         header.set_sensitive(true);
-        let response = http
+        let mut response = http
             .client
             .post(&http.url)
             .header(AUTHORIZATION, header)
@@ -822,14 +821,24 @@ impl Producer {
         if !status.is_success() {
             bail!("HTTP job event ingest returned status {}", status.as_u16());
         }
-        let body = response
-            .bytes()
+        if let Some(len) = response.content_length() {
+            ensure!(
+                len <= MAX_HTTP_REPLY_BYTES as u64,
+                "HTTP job event ingest response too large"
+            );
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|_| anyhow::anyhow!("reading HTTP job event ingest response failed"))?;
-        ensure!(
-            body.len() <= MAX_HTTP_REPLY_BYTES,
-            "HTTP job event ingest response too large"
-        );
+            .map_err(|_| anyhow::anyhow!("reading HTTP job event ingest response failed"))?
+        {
+            ensure!(
+                body.len().saturating_add(chunk.len()) <= MAX_HTTP_REPLY_BYTES,
+                "HTTP job event ingest response too large"
+            );
+            body.extend_from_slice(&chunk);
+        }
         let acked = if body.iter().all(|b| b.is_ascii_whitespace()) {
             sent_seqs
         } else {

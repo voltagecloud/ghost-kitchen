@@ -28,6 +28,7 @@ mod inbox_watch;
 
 use crate::pool::DispatchAdmission;
 use std::{
+    collections::{HashSet, VecDeque},
     fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -62,6 +63,60 @@ const RETAINED_RECEIPTS: usize = 64;
 const TURN_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 const RETAINED_TURNS: usize = 512;
 const MAX_TURN_RECORD: u64 = 64 * 1024;
+const MAX_OFFERED_JOBS: usize = 4096;
+
+/// Ring-backed bounded set of offered job IDs so retired IDs never accumulate
+/// unboundedly over long-lived harness sessions.
+///
+/// The lookup set is wrapped in an `Arc` so blocking scan tasks can read a
+/// zero-copy snapshot while `Inbox::run` retains ownership across `JoinError`
+/// retries; once the scan returns, `Arc::make_mut` mutates in place without
+/// cloning.
+struct BoundedJobSet {
+    entries: Arc<HashSet<String>>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl BoundedJobSet {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: Arc::new(HashSet::new()),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn snapshot(&self) -> Arc<HashSet<String>> {
+        Arc::clone(&self.entries)
+    }
+
+    #[cfg(test)]
+    fn contains(&self, id: &str) -> bool {
+        self.entries.contains(id)
+    }
+
+    fn insert(&mut self, id: String) -> bool {
+        let entries = Arc::make_mut(&mut self.entries);
+        if !entries.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        while entries.len() > self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 #[derive(Deserialize)]
 struct Status {
@@ -212,8 +267,15 @@ impl Notifications {
         self.receiver.recv().await
     }
 
-    pub(super) fn queue_event(&self, id: &str, event: Event) -> Option<QueuedEvent> {
-        match self.inbox.reserve_queue(id, event.id) {
+    pub(super) async fn queue_event(&self, id: &str, event: Event) -> Option<QueuedEvent> {
+        let inbox = self.inbox.clone();
+        let job_id = id.to_owned();
+        let event_id = event.id;
+        let reserved = tokio::task::spawn_blocking(move || inbox.reserve_queue(&job_id, event_id))
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|res| res);
+        match reserved {
             Ok(true) => Some(QueuedEvent {
                 channel_id: self.inbox.channel,
                 scope: self.scope(),
@@ -238,39 +300,56 @@ impl Inbox {
         pending: Arc<AtomicBool>,
         ctx: Arc<crate::pool::PromptContext>,
     ) {
-        let mut offered = std::collections::HashSet::new();
+        let mut offered = BoundedJobSet::new(MAX_OFFERED_JOBS);
         let mut watch = inbox_watch::InboxWatch::arm(&self.path);
         loop {
-            self.retire_receipts();
-            let Some(requests) = self.requests() else {
-                // Fail closed: an unreadable inbox may still name a wake.
+            let scan_inbox = self.clone();
+            let offered_snapshot = offered.snapshot();
+            let scanned = tokio::task::spawn_blocking(move || {
+                scan_inbox.retire_receipts();
+                let requests = scan_inbox.requests()?;
+                let now = Timestamp::now().as_secs();
+                let has_requests = !requests.is_empty();
+                let mut active_pending = false;
+                let mut candidates = Vec::new();
+                for (id, expires) in requests {
+                    let queued = scan_inbox.queued_path(&id).exists();
+                    if now < expires.saturating_add(WAKE_GRACE_SECS + HOLD_GRACE_SECS) && !queued {
+                        active_pending = true;
+                    }
+                    if queued || offered_snapshot.contains(&id) {
+                        continue;
+                    }
+                    // This process never offered it, so nothing can queue it now.
+                    if now >= expires.saturating_add(WAKE_GRACE_SECS + HOLD_GRACE_SECS) {
+                        if let Err(error) = scan_inbox.expire(&id) {
+                            tracing::warn!(
+                                job_id = id,
+                                %error,
+                                "could not retire an expired job wake"
+                            );
+                        }
+                        continue;
+                    }
+                    candidates.push(id);
+                }
+                Some((active_pending, has_requests, candidates))
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some((active_pending, retry, candidates)) = scanned else {
+                // Fail closed: an unreadable inbox (or panicked scan task) may
+                // still name a wake. Keep `offered` intact and retry.
                 tracing::error!("job wake inbox could not be read");
                 pending.store(true, Ordering::Relaxed);
                 tokio::time::sleep(POLL_INTERVAL).await;
                 continue;
             };
-            let now = Timestamp::now().as_secs();
             // Hold idle shutdown from registration until the wake is queued,
             // whatever the status helper or relay reports meanwhile.
-            pending.store(
-                requests.iter().any(|(id, expires)| {
-                    now < expires.saturating_add(WAKE_GRACE_SECS + HOLD_GRACE_SECS)
-                        && !self.queued_path(id).exists()
-                }),
-                Ordering::Relaxed,
-            );
-            let retry = !requests.is_empty();
-            for (id, expires) in requests {
-                if offered.contains(&id) || self.queued_path(&id).exists() {
-                    continue;
-                }
-                // This process never offered it, so nothing can queue it now.
-                if now >= expires.saturating_add(WAKE_GRACE_SECS + HOLD_GRACE_SECS) {
-                    if let Err(error) = self.expire(&id) {
-                        tracing::warn!(job_id = id, %error, "could not retire an expired job wake");
-                    }
-                    continue;
-                }
+            pending.store(active_pending, Ordering::Relaxed);
+            for id in candidates {
                 if let Some(event) = self.event(&id, &ctx).await {
                     if !self.publish(&event).await {
                         continue;
@@ -420,8 +499,14 @@ impl Inbox {
     async fn event(&self, id: &str, ctx: &crate::pool::PromptContext) -> Option<Event> {
         let path = self.path.join(format!("{id}.event"));
         let callback = ctx.callback_scope.as_ref()?;
-        match read_regular(&path, MAX_REPLY * 2) {
-            Ok((raw, _)) => {
+        let read_path = path.clone();
+        let cached = tokio::task::spawn_blocking(move || {
+            read_regular(&read_path, MAX_REPLY * 2).map(|(b, _)| b)
+        })
+        .await
+        .ok()?;
+        match cached {
+            Ok(raw) => {
                 let event: Event = serde_json::from_slice(&raw).ok()?;
                 let source = source_id(&event)?;
                 if self.matches(&event, id)
@@ -438,7 +523,15 @@ impl Inbox {
             Err(_) => return None,
         }
         let status = fetch_status(&self.helper, id).await?;
-        if !submitted_in_turn(&self.path, &status) {
+        let inbox_path = self.path.clone();
+        let wake_turn = status.wake_turn.clone();
+        let wake_from = status.wake_from;
+        let in_turn = tokio::task::spawn_blocking(move || {
+            submitted_in_turn_fields(&inbox_path, &wake_turn, wake_from)
+        })
+        .await
+        .ok()?;
+        if !in_turn {
             tracing::warn!(
                 job_id = id,
                 "job wake source is not an event of its submitting turn"
@@ -460,12 +553,20 @@ impl Inbox {
         }
         let outcome = status.summary(id)?;
         let event = self.sign(id, status.wake_from, outcome)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(&self.path).ok()?;
-        serde_json::to_writer(&mut temporary, &event).ok()?;
-        temporary.flush().ok()?;
-        temporary.as_file().sync_all().ok()?;
-        temporary.persist_noclobber(path).ok()?;
-        sync_directory(&self.path).ok()?;
+        let inbox_dir = self.path.clone();
+        let persist_event = event.clone();
+        let persisted = tokio::task::spawn_blocking(move || -> Option<()> {
+            let mut temporary = tempfile::NamedTempFile::new_in(&inbox_dir).ok()?;
+            serde_json::to_writer(&mut temporary, &persist_event).ok()?;
+            temporary.flush().ok()?;
+            temporary.as_file().sync_all().ok()?;
+            temporary.persist_noclobber(path).ok()?;
+            sync_directory(&inbox_dir).ok()?;
+            Some(())
+        })
+        .await
+        .ok()?;
+        persisted?;
         Some(event)
     }
 
@@ -514,7 +615,7 @@ impl Inbox {
         self.relay.query_raw(&[filter]).await.is_ok_and(|raw| {
             raw.as_array().is_some_and(|events| {
                 events.iter().any(|candidate| {
-                    serde_json::from_value::<Event>(candidate.clone()).is_ok_and(|candidate| {
+                    Event::deserialize(candidate).is_ok_and(|candidate| {
                         candidate.id == event.id && candidate.verify().is_ok()
                     })
                 })
@@ -564,7 +665,10 @@ pub(crate) async fn locally_queued(
     let Some(callback) = ctx.callback_scope.as_ref() else {
         return refused();
     };
-    let Ok((receipt, _)) = read_regular(&callback.path.join(format!("{id}.enqueued")), 80) else {
+    let receipt_path = callback.path.join(format!("{id}.enqueued"));
+    let Ok(Ok((receipt, _))) =
+        tokio::task::spawn_blocking(move || read_regular(&receipt_path, 80)).await
+    else {
         return refused();
     };
     if !std::str::from_utf8(&receipt).is_ok_and(|raw| raw.trim() == entry.event.id.to_hex()) {
@@ -589,25 +693,41 @@ pub(crate) async fn locally_queued(
     authorized_source(ctx, callback, source).await
 }
 
-/// The events of one prompt turn in the bound thread. Dropping it marks the
-/// turn ended, so the job tool no longer accepts its events for `--wake-from`.
+/// The events of one prompt turn in the bound thread. Call [`ActiveTurn::end`]
+/// on async turn exits to write `turns/<nonce>.ended` off the Tokio worker
+/// thread; dropping without calling `end` still marks the turn ended as a
+/// synchronous fallback.
 pub(crate) struct ActiveTurn {
-    ended: PathBuf,
+    ended: Option<PathBuf>,
+}
+
+fn mark_turn_ended(path: &Path) {
+    if let Err(error) = write_new(path, b"") {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            tracing::warn!(%error, "could not mark the job wake turn ended");
+        }
+    }
+}
+
+impl ActiveTurn {
+    pub(crate) async fn end(mut self) {
+        if let Some(ended) = self.ended.take() {
+            let _ = tokio::task::spawn_blocking(move || mark_turn_ended(&ended)).await;
+        }
+    }
 }
 
 impl Drop for ActiveTurn {
     fn drop(&mut self) {
-        if let Err(error) = write_new(&self.ended, b"") {
-            if error.kind() != std::io::ErrorKind::AlreadyExists {
-                tracing::warn!(%error, "could not mark the job wake turn ended");
-            }
+        if let Some(ended) = self.ended.take() {
+            mark_turn_ended(&ended);
         }
     }
 }
 
 /// Record the turn's events before the prompt starts. Other scopes return
 /// `None`. On error the turn still runs and its job submissions fail closed.
-pub(crate) fn begin_turn(
+pub(crate) async fn begin_turn(
     callback: &CallbackScope,
     scope: &SessionScope,
     events: &[crate::queue::BatchEvent],
@@ -620,36 +740,41 @@ pub(crate) fn begin_turn(
         return Ok(None);
     }
     let turns = callback.path.join("turns");
-    let mut directory = std::fs::DirBuilder::new();
-    directory.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
-    directory.create(&turns)?;
-    retire_turns(&turns);
-    let nonce = Uuid::new_v4().simple().to_string();
     let ids: Vec<String> = events.iter().map(|entry| entry.event.id.to_hex()).collect();
-    write_new(
-        &turns.join(&nonce),
-        &serde_json::to_vec(&json!({ "events": ids }))?,
-    )?;
-    Ok(Some(ActiveTurn {
-        ended: turns.join(format!("{nonce}.ended")),
-    }))
+    // Construct ActiveTurn inside the blocking closure so cancelling this
+    // future at the join await drops the unclaimed ActiveTurn and marks the
+    // turn ended immediately rather than leaving turns/<nonce> open forever.
+    let active = tokio::task::spawn_blocking(move || -> std::io::Result<ActiveTurn> {
+        let mut directory = std::fs::DirBuilder::new();
+        directory.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+        directory.create(&turns)?;
+        retire_turns(&turns);
+        let nonce = Uuid::new_v4().simple().to_string();
+        write_new(
+            &turns.join(&nonce),
+            &serde_json::to_vec(&json!({ "events": ids }))?,
+        )?;
+        Ok(ActiveTurn {
+            ended: Some(turns.join(format!("{nonce}.ended"))),
+        })
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    Ok(Some(active))
 }
 
-fn submitted_in_turn(inbox: &Path, status: &Status) -> bool {
+fn submitted_in_turn_fields(inbox: &Path, wake_turn: &str, wake_from: EventId) -> bool {
     #[derive(Deserialize)]
     struct Turn {
         events: Vec<EventId>,
     }
-    valid_hex(&status.wake_turn, 32)
-        && read_regular(
-            &inbox.join("turns").join(&status.wake_turn),
-            MAX_TURN_RECORD,
-        )
-        .ok()
-        .and_then(|(raw, _)| serde_json::from_slice::<Turn>(&raw).ok())
-        .is_some_and(|turn| turn.events.contains(&status.wake_from))
+    valid_hex(wake_turn, 32)
+        && read_regular(&inbox.join("turns").join(wake_turn), MAX_TURN_RECORD)
+            .ok()
+            .and_then(|(raw, _)| serde_json::from_slice::<Turn>(&raw).ok())
+            .is_some_and(|turn| turn.events.contains(&wake_from))
 }
 
 /// Keep turn records long enough for every job submitted during them.
@@ -775,7 +900,7 @@ pub(crate) fn is_local_prompt(entry: &crate::queue::BatchEvent) -> bool {
     entry.prompt_tag == PROMPT_TAG
 }
 
-pub(crate) fn acknowledge(
+pub(crate) async fn acknowledge(
     callback: &CallbackScope,
     entry: &crate::queue::BatchEvent,
 ) -> std::io::Result<()> {
@@ -787,15 +912,22 @@ pub(crate) fn acknowledge(
     else {
         return Err(std::io::ErrorKind::InvalidData.into());
     };
-    let mut receipt = tempfile::NamedTempFile::new_in(&callback.path)?;
-    writeln!(receipt, "{}", entry.event.id)?;
-    receipt.as_file().sync_all()?;
-    let path = callback.path.join(format!("{id}.acknowledged"));
-    match receipt.persist_noclobber(path) {
-        Ok(_) => sync_directory(&callback.path),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error.error),
-    }
+    let id = id.to_owned();
+    let callback_path = callback.path.clone();
+    let event_id = entry.event.id;
+    tokio::task::spawn_blocking(move || {
+        let mut receipt = tempfile::NamedTempFile::new_in(&callback_path)?;
+        writeln!(receipt, "{event_id}")?;
+        receipt.as_file().sync_all()?;
+        let path = callback_path.join(format!("{id}.acknowledged"));
+        match receipt.persist_noclobber(path) {
+            Ok(_) => sync_directory(&callback_path),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error.error),
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 fn read_regular(path: &Path, maximum: u64) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
@@ -1039,7 +1171,7 @@ mod tests {
         /// A signed wake for a passed job, admitted to the queue and flushed.
         async fn dispatchable(&self) -> (String, Event, crate::queue::FlushBatch, Notifications) {
             self.request(Timestamp::now().as_secs() + 600);
-            let (_turn, nonce) = self.turn(&self.root);
+            let (_turn, nonce) = self.turn(&self.root).await;
             self.report("passed", 0, &nonce);
             let mut notifications = self.notifications();
             let (job, event) = tokio::time::timeout(Duration::from_secs(12), notifications.next())
@@ -1047,7 +1179,12 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let mut queue = crate::queue::EventQueue::new(crate::config::DedupMode::Queue);
-            assert!(queue.push(notifications.queue_event(&job, event.clone()).unwrap()));
+            assert!(queue.push(
+                notifications
+                    .queue_event(&job, event.clone())
+                    .await
+                    .unwrap()
+            ));
             let batch = queue.flush_next().expect("the wake dispatches");
             (job, event, batch, notifications)
         }
@@ -1132,7 +1269,7 @@ mod tests {
         }
 
         /// Record a turn in the bound thread for `event`, as dispatch does.
-        fn turn(&self, event: &Event) -> (ActiveTurn, String) {
+        async fn turn(&self, event: &Event) -> (ActiveTurn, String) {
             let callback = self.ctx.callback_scope.as_ref().unwrap();
             let batch = [crate::queue::BatchEvent {
                 event: event.clone(),
@@ -1148,9 +1285,18 @@ mod tests {
                 },
                 &batch,
             )
+            .await
             .unwrap()
             .unwrap();
-            let nonce = turn.ended.file_stem().unwrap().to_str().unwrap().to_owned();
+            let nonce = turn
+                .ended
+                .as_ref()
+                .unwrap()
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
             (turn, nonce)
         }
 
@@ -1187,7 +1333,7 @@ mod tests {
         let other = nostr::EventBuilder::new(nostr::Kind::Custom(9), "unrelated request")
             .sign_with_keys(&Keys::generate())
             .unwrap();
-        let (_other_turn, other_nonce) = fixture.turn(&other);
+        let (_other_turn, other_nonce) = fixture.turn(&other).await;
         fixture.report("passed", 0, &other_nonce);
         let mut notifications = fixture.notifications();
         fixture.assert_no_wake(&mut notifications).await;
@@ -1197,7 +1343,7 @@ mod tests {
         fixture.assert_no_wake(&mut notifications).await;
         drop(notifications);
 
-        let (turn, nonce) = fixture.turn(&fixture.root);
+        let (turn, nonce) = fixture.turn(&fixture.root).await;
         drop(turn);
         assert!(fixture
             .workspace
@@ -1219,7 +1365,7 @@ mod tests {
         let fixture = Fixture::new().await;
         let now = Timestamp::now().as_secs();
         fixture.request(now + 600);
-        let (_turn, nonce) = fixture.turn(&fixture.root);
+        let (_turn, nonce) = fixture.turn(&fixture.root).await;
         fixture.report("lost", now + 720, &nonce);
         let mut notifications = fixture.notifications();
         fixture.assert_no_wake(&mut notifications).await;
@@ -1282,14 +1428,20 @@ mod tests {
     async fn a_wake_that_never_queues_is_retired_as_expired_after_its_deadline() {
         let fixture = Fixture::new().await;
         let now = Timestamp::now().as_secs();
-        let (_turn, nonce) = fixture.turn(&fixture.root);
+        let (_turn, nonce) = fixture.turn(&fixture.root).await;
         fixture.report("passed", now + 720, &nonce);
         // The source request is gone, as when the sharer loses access.
         fixture.root_visible.store(false, Ordering::Relaxed);
         fixture.request(now + 600);
         let mut notifications = fixture.notifications();
         fixture.assert_no_wake(&mut notifications).await;
-        assert!(notifications.pending());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !notifications.pending() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pending wake holds shutdown");
         drop(notifications);
 
         let file = |suffix: &str| fixture.workspace.path().join(format!("{JOB}.{suffix}"));
@@ -1298,6 +1450,13 @@ mod tests {
         fixture.request(now - WAKE_GRACE_SECS - HOLD_GRACE_SECS);
         let mut notifications = fixture.notifications();
         fixture.assert_no_wake(&mut notifications).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while file("request").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expired wake request is retired");
         assert!(file("expired").is_file(), "the missed wake has a receipt");
         assert!(!file("request").exists() && !file("event").exists());
         assert!(!notifications.pending());
@@ -1364,7 +1523,7 @@ mod tests {
     async fn ambiguous_publish_confirms_the_stored_wake_in_the_same_attempt() {
         let fixture = Fixture::new().await;
         fixture.request(Timestamp::now().as_secs() + 600);
-        let (_turn, nonce) = fixture.turn(&fixture.root);
+        let (_turn, nonce) = fixture.turn(&fixture.root).await;
         fixture.report("passed", 0, &nonce);
         let event = fixture.inbox.event(JOB, &fixture.ctx).await.unwrap();
         assert!(fixture.inbox.publish(&event).await);
@@ -1377,7 +1536,7 @@ mod tests {
         let fixture = Fixture::new().await;
         let revision = REVISION;
         fixture.request(Timestamp::now().as_secs().saturating_sub(360));
-        let (_turn, nonce) = fixture.turn(&fixture.root);
+        let (_turn, nonce) = fixture.turn(&fixture.root).await;
         fixture.report("passed", 0, &nonce);
         let Fixture {
             workspace,
@@ -1437,7 +1596,12 @@ mod tests {
             replayed.content.contains(revision),
             "expired watch still uses the durable worker result"
         );
-        assert!(queue.push(notifications.queue_event(&job, replayed.clone()).unwrap()));
+        assert!(queue.push(
+            notifications
+                .queue_event(&job, replayed.clone())
+                .await
+                .unwrap()
+        ));
         let batch = queue
             .flush_next()
             .expect("completion can now reach the provider");
@@ -1510,7 +1674,7 @@ mod tests {
 
         drop(notifications);
         let mut restarted = Notifications::spawn(inbox, ctx);
-        assert!(restarted.queue_event(&job, replayed).is_none());
+        assert!(restarted.queue_event(&job, replayed).await.is_none());
         assert!(
             tokio::time::timeout(Duration::from_millis(150), restarted.next())
                 .await
@@ -1704,5 +1868,23 @@ for line in sys.stdin:
             "the continuation delivered the carried wake",
         );
         fixture.server.abort();
+    }
+
+    #[test]
+    fn bounded_offered_job_set_evicts_oldest_at_capacity() {
+        let mut offered = BoundedJobSet::new(3);
+        assert!(offered.insert("job-1".into()));
+        assert!(!offered.insert("job-1".into()));
+        assert!(offered.insert("job-2".into()));
+        assert!(offered.insert("job-3".into()));
+        assert_eq!(offered.len(), 3);
+        assert!(offered.contains("job-1"));
+
+        assert!(offered.insert("job-4".into()));
+        assert_eq!(offered.len(), 3);
+        assert!(!offered.contains("job-1"), "oldest job ID must be evicted");
+        assert!(offered.contains("job-2"));
+        assert!(offered.contains("job-3"));
+        assert!(offered.contains("job-4"));
     }
 }
