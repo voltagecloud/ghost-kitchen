@@ -669,11 +669,13 @@ async fn query(rest: &RestClient, mut filter: Value) -> Result<Vec<Event>, Query
             RelayError::Timeout => QueryError::TimedOut,
             _ => QueryError::Transport,
         })?;
-    response
-        .as_array()
-        .ok_or(QueryError::MalformedResponse)?
-        .iter()
-        .map(|v| serde_json::from_value(v.clone()).map_err(|_| QueryError::MalformedResponse))
+    let events = match response {
+        Value::Array(arr) => arr,
+        _ => return Err(QueryError::MalformedResponse),
+    };
+    events
+        .into_iter()
+        .map(|v| serde_json::from_value(v).map_err(|_| QueryError::MalformedResponse))
         .collect()
 }
 

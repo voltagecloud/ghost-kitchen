@@ -6,48 +6,50 @@ use nostr::{Event, EventId, PublicKey, Tag, Timestamp};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc,
 };
+use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 
 /// Shared by the ACP client and task recovery metadata. Either result handling
 /// or panic recovery takes the owner after deciding the batch's actual fate.
-#[derive(Clone, Default)]
-pub(crate) struct Slot(Arc<Mutex<Option<Arc<State>>>>);
+#[derive(Clone)]
+pub(crate) struct Slot(Arc<watch::Sender<Option<Arc<State>>>>);
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self(Arc::new(watch::channel(None).0))
+    }
+}
+
 impl Slot {
     pub(crate) fn get(&self) -> Option<Arc<State>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.0.borrow().clone()
+    }
+    pub(crate) fn record(&self, message: &Value) {
+        if let Some(state) = self.0.borrow().as_ref() {
+            state.record(message);
+        }
     }
     pub(crate) fn take(&self) -> Option<Arc<State>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        self.0.send_replace(None)
     }
     fn set(&self, state: Arc<State>) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+        self.0.send_replace(Some(state));
     }
 }
 
 pub(crate) struct State {
-    pending: Mutex<Vec<task::IncomingHandoff>>,
+    pending: Arc<[task::IncomingHandoff]>,
+    finished: AtomicBool,
     tool_failed: AtomicBool,
     client: Arc<Client>,
     tasks: TaskTracker,
 }
 impl State {
     fn contains(&self, id: EventId) -> bool {
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|handoff| handoff.trigger() == id)
+        !self.finished.load(Ordering::Acquire)
+            && self.pending.iter().any(|handoff| handoff.trigger() == id)
     }
 
     pub(crate) fn record(&self, message: &Value) {
@@ -64,27 +66,34 @@ impl State {
     }
 
     pub(crate) fn finish(&self, requeued: &[EventId]) {
-        let pending = std::mem::take(
-            &mut *self
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pending = Arc::clone(&self.pending);
         let failed = self.tool_failed.load(Ordering::Relaxed);
         let client = self.client.clone();
         let requeued = requeued.to_vec();
         self.tasks.spawn(async move {
-            client.outbox.lock().await.mark_queued(&requeued);
-            for handoff in pending {
-                if requeued.contains(&handoff.trigger()) { continue; }
-                if client.finish_handoff(&handoff, failed).await.is_err() {
-                    tracing::error!(code = "handoff_completion_journal_failed", category = "storage",
-                        trigger = %handoff.trigger(), "original pending fallback retained for recovery");
+            super::notices::mark_queued_blocking(&client.outbox, requeued.clone()).await;
+            for handoff in pending.iter() {
+                if requeued.contains(&handoff.trigger()) {
+                    continue;
+                }
+                if client.finish_handoff(handoff, failed).await.is_err() {
+                    tracing::error!(
+                        code = "handoff_completion_journal_failed",
+                        category = "storage",
+                        trigger = %handoff.trigger(),
+                        "original pending fallback retained for recovery"
+                    );
                 }
             }
             if client.flush_notice().await.is_err() {
-                tracing::error!(code = "handoff_completion_delivery_retry", category = "transport",
-                    "handoff terminal outcome remains pending");
+                tracing::error!(
+                    code = "handoff_completion_delivery_retry",
+                    category = "transport",
+                    "handoff terminal outcome remains pending"
+                );
             }
         });
     }
@@ -102,7 +111,7 @@ impl Guard {
     ) -> Option<Self> {
         let client = client?;
         let now = Timestamp::now().as_secs();
-        let pending = batch?
+        let pending: Arc<[task::IncomingHandoff]> = batch?
             .events
             .iter()
             .chain(&batch?.cancelled_events)
@@ -110,12 +119,14 @@ impl Guard {
                 task::IncomingHandoff::parse(&item.event, client.keys.public_key(), now).ok()
             })
             .filter(|handoff| handoff.scope() == client.scope)
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+            .into();
         if pending.is_empty() {
             return None;
         }
         let state = Arc::new(State {
-            pending: Mutex::new(pending),
+            pending,
+            finished: AtomicBool::new(false),
             tool_failed: AtomicBool::new(false),
             client: client.clone(),
             tasks,
@@ -124,24 +135,18 @@ impl Guard {
         Some(Self { state })
     }
     pub(crate) async fn reserve(&self) -> Result<(), super::notices::ReservationError> {
-        let pending = self
-            .state
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        for handoff in pending {
+        for handoff in self.state.pending.iter() {
             let notice = self
                 .state
                 .client
-                .fallback(&handoff, false)
+                .fallback(handoff, false)
                 .map_err(|_| super::notices::ReservationError::Storage)?;
-            self.state
-                .client
-                .outbox
-                .lock()
-                .await
-                .reserve_completion(handoff.trigger(), notice)?;
+            super::notices::reserve_completion_blocking(
+                &self.state.client.outbox,
+                handoff.trigger(),
+                notice,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -150,17 +155,17 @@ impl Guard {
 impl Client {
     /// Run at the main loop's stable queue boundary. Limit reconciliation to
     /// the at-most-32 records whose owners explicitly requeued them. Never wait
-    /// for the delivery worker's network lock on the event-processing path.
-    pub(crate) fn recover_abandoned(
+    /// for disk I/O on the event-processing path.
+    pub(crate) async fn recover_abandoned(
         &self,
         queue: &crate::queue::EventQueue,
         pool: &crate::pool::AgentPool,
     ) {
-        let Ok(mut outbox) = self.outbox.try_lock() else {
-            return;
-        };
-        if outbox
-            .recover_abandoned(|id| {
+        let abandoned = {
+            let Ok(outbox) = self.outbox.try_lock() else {
+                return;
+            };
+            outbox.collect_abandoned(|id| {
                 queue.retains_event(id)
                     || pool.task_map().values().any(|meta| {
                         // Registered before spawn, while the completion slot
@@ -177,6 +182,9 @@ impl Client {
                             .is_some_and(|state| state.contains(id))
                     })
             })
+        };
+        if super::notices::recover_abandoned_blocking(&self.outbox, abandoned)
+            .await
             .is_err()
         {
             tracing::error!(
@@ -207,10 +215,7 @@ impl Client {
         tool_failed: bool,
     ) -> Result<(), Error> {
         let notice = self.fallback(handoff, tool_failed)?;
-        self.outbox
-            .lock()
-            .await
-            .release_completion(handoff.trigger(), notice)
+        super::notices::release_completion_blocking(&self.outbox, handoff.trigger(), notice).await
     }
 
     /// The journal may be restored from disk. Bind the signed fallback to
@@ -317,6 +322,7 @@ mod tests {
     };
     use futures_util::StreamExt;
     use nostr::{EventBuilder, Keys, Kind};
+    use std::sync::Mutex;
 
     async fn assert_exhausted_recovery(client: &Client, directory: &std::path::Path) {
         use super::super::notices::Outbox;
@@ -580,11 +586,11 @@ mod tests {
                     keys: agent,
                     auth_tag_json: Some(auth),
                 },
-                outbox: Arc::new(tokio::sync::Mutex::new(super::super::notices::Outbox::new(
+                outbox: Arc::new(Mutex::new(super::super::notices::Outbox::new(
                     outbox_directory.clone(),
                 ))),
-                in_flight: Arc::default(),
-                carried: Arc::default(),
+                wake_receipt_path: super::super::notices::wake_receipt_path_for(&outbox_directory),
+                wake_state: Arc::default(),
                 attributions: Arc::default(),
                 turn_running: Arc::default(),
             });
@@ -622,7 +628,7 @@ mod tests {
                     client
                         .outbox
                         .lock()
-                        .await
+                        .unwrap()
                         .reserve(EventId::from_byte_array([i; 32]), source.clone())
                         .unwrap();
                 }
@@ -785,11 +791,12 @@ mod tests {
                     assert_ne!(source.id, replay_batch.events[0].event.id);
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                     let mut restarted = (*client).clone();
-                    restarted.outbox = Arc::new(tokio::sync::Mutex::new(
-                        super::super::notices::Outbox::new(outbox_directory.clone()),
-                    ));
-                    restarted.in_flight = Arc::default();
-                    restarted.carried = Arc::default();
+                    restarted.outbox = Arc::new(Mutex::new(super::super::notices::Outbox::new(
+                        outbox_directory.clone(),
+                    )));
+                    restarted.wake_receipt_path =
+                        super::super::notices::wake_receipt_path_for(&outbox_directory);
+                    restarted.wake_state = Arc::default();
                     let mut restart_ctx = crate::pool::tests::make_prompt_context_no_owner();
                     restart_ctx.agent_keys = restarted.keys.clone();
                     restart_ctx.rest_client = restarted.rest.clone();
@@ -848,7 +855,13 @@ mod tests {
                         .unwrap();
                     let first: Value = serde_json::from_slice(&saved).unwrap();
                     assert_eq!(first["phase"], "pending");
-                    assert!(client.outbox.lock().await.next(u64::MAX).unwrap().is_none());
+                    assert!(client
+                        .outbox
+                        .lock()
+                        .unwrap()
+                        .next(u64::MAX)
+                        .unwrap()
+                        .is_none());
                     acp.handoff_completion.take();
                     for crash in 0..if matches!(mode, "double_crash" | "returned_double_crash") {
                         3
@@ -864,7 +877,7 @@ mod tests {
                             )
                             .unwrap();
                         }
-                        *client.outbox.lock().await =
+                        *client.outbox.lock().unwrap() =
                             super::super::notices::Outbox::new(outbox_directory.clone());
                         client.flush_notice().await.unwrap();
                         if mode == "double_crash" && crash < 2 {
@@ -901,7 +914,7 @@ mod tests {
                 assert_eq!(saved["event"]["id"], writes.lock().unwrap()[0].id.to_hex());
                 saved["next_try"] = json!(0);
                 std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-                *client.outbox.lock().await =
+                *client.outbox.lock().unwrap() =
                     super::super::notices::Outbox::new(outbox_directory.clone());
                 // A strong lookup must discover the signed return and retire
                 // the journal entry without emitting another completion.
@@ -914,7 +927,7 @@ mod tests {
                 assert_exhausted_recovery(&client, &outbox_directory).await;
             }
             if mode == "lookup_recovers" {
-                let mut outbox = client.outbox.lock().await;
+                let mut outbox = super::super::notices::Outbox::new(outbox_directory.clone());
                 let mut now = outbox.next(u64::MAX).unwrap().unwrap().record().next_try;
                 for failures in 1..=10 {
                     let due = outbox.next(now).unwrap().unwrap();

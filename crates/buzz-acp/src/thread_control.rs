@@ -28,7 +28,7 @@
 //! that arrived before a restart, the open-handoff part of the long-pause
 //! rule, and the `Ended while paused` notice.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use buzz_sdk::sharing::human::{human_principal, Human};
@@ -37,7 +37,7 @@ use buzz_sdk::thread_control::{self, Action, Control, RESUME_INTERVAL_SECS};
 use futures_util::future::BoxFuture;
 use nostr::{Event, EventBuilder, EventId, Keys, Kind, PublicKey, Tag, Timestamp, ToBech32};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -51,6 +51,8 @@ const VERIFY_ATTEMPTS: u32 = 6;
 const VERIFY_RETRY: Duration = Duration::from_secs(2);
 /// Most controls judged at once. A flood beyond this is dropped and logged.
 const MAX_JUDGING: usize = 32;
+/// Maximum refused event IDs queued for a single batched pause notice.
+const MAX_PENDING_NOTICES: usize = 256;
 /// Thread events per startup read page.
 const STARTUP_SCAN: usize = 500;
 /// Startup read pages: the newest page, then older ones until the read
@@ -386,6 +388,28 @@ impl ThreadControls {
         if ids.is_empty() {
             return;
         }
+        let wait = {
+            let mut state = self
+                .notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in ids {
+                if state.pending.len() >= MAX_PENDING_NOTICES {
+                    break;
+                }
+                if !state.pending.contains(&id) {
+                    state.pending.push(id);
+                }
+            }
+            if state.scheduled {
+                return;
+            }
+            state.scheduled = true;
+            state
+                .last
+                .map(|last| NOTICE_EVERY.saturating_sub(last.elapsed()))
+                .unwrap_or_default()
+        };
         let (notices, relay, keys, channel, root) = (
             Arc::clone(&self.notices),
             Arc::clone(&self.relay),
@@ -394,21 +418,11 @@ impl ThreadControls {
             self.root,
         );
         tokio::spawn(async move {
-            let wait = {
-                let mut state = notices.lock().await;
-                state.pending.extend(ids);
-                if state.scheduled {
-                    return;
-                }
-                state.scheduled = true;
-                state
-                    .last
-                    .map(|last| NOTICE_EVERY.saturating_sub(last.elapsed()))
-                    .unwrap_or_default()
-            };
             tokio::time::sleep(wait).await;
             let pending = {
-                let mut state = notices.lock().await;
+                let mut state = notices
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.scheduled = false;
                 state.last = Some(Instant::now());
                 std::mem::take(&mut state.pending)

@@ -75,7 +75,7 @@ where
         tracing::warn!(edit_event_id = %event.id, target_event_id, "edit routing: original event was not returned");
         return None;
     };
-    match serde_json::from_value::<Event>(raw.clone()) {
+    match <Event as serde::Deserialize>::deserialize(raw) {
         Ok(original) if original.id == target_id && original.verify().is_ok() => {
             Some(ResolvedEdit {
                 target_event_id,

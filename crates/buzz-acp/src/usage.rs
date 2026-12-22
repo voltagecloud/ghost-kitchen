@@ -179,7 +179,14 @@ struct SessionState {
     /// Sticky poison flag for the output field: same contract as
     /// `input_ever_poisoned` but for `accumulated_output_tokens`.
     output_ever_poisoned: bool,
+    /// Monotonic access sequence for LRU eviction of idle sessions.
+    last_used_seq: u64,
 }
+
+/// Cap on remembered per-session usage baselines so long-lived daemons never
+/// accumulate unbounded history across retired sessions. Active/in-flight
+/// sessions are never evicted.
+const MAX_TRACKED_USAGE_SESSIONS: usize = 256;
 
 /// Per-turn usage record exposed to `TurnCompletionGuard` for NIP-AM publishing.
 ///
@@ -268,6 +275,7 @@ struct StandardSessionState {
     published_seq: u64,
     last_cost: Option<f64>,
     cost_poisoned: bool,
+    last_used_seq: u64,
 }
 
 #[derive(Debug, Default)]
@@ -276,20 +284,56 @@ pub(crate) struct StandardUsageTracker {
     in_flight_session: Option<String>,
     pending_cost: Option<(String, f64)>,
     pending_prompt: Option<(String, PromptResponseUsage, StandardAdapterKind)>,
+    access_seq: u64,
 }
 
 impl StandardUsageTracker {
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.access_seq
+    }
+
+    fn evict_idle_sessions(&mut self, keep: Option<&str>) {
+        while self.sessions.len() > MAX_TRACKED_USAGE_SESSIONS {
+            let victim = self
+                .sessions
+                .iter()
+                .filter(|(id, _)| {
+                    let id = id.as_str();
+                    keep != Some(id)
+                        && self.in_flight_session.as_deref() != Some(id)
+                        && self.pending_cost.as_ref().map(|(s, _)| s.as_str()) != Some(id)
+                        && self.pending_prompt.as_ref().map(|(s, _, _)| s.as_str()) != Some(id)
+                })
+                .min_by_key(|(_, state)| state.last_used_seq)
+                .map(|(id, _)| id.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.sessions.remove(&victim);
+        }
+    }
+
     pub(crate) fn seed_zero_baseline(&mut self, session_id: &str) {
-        self.sessions
+        let seq = self.next_seq();
+        let entry = self
+            .sessions
             .entry(session_id.to_string())
             .or_insert_with(|| StandardSessionState {
                 published_seq: 0,
                 last_cost: Some(0.0),
                 cost_poisoned: false,
+                last_used_seq: seq,
             });
+        entry.last_used_seq = seq;
+        self.evict_idle_sessions(Some(session_id));
     }
 
     pub(crate) fn begin_turn(&mut self, session_id: &str) {
+        let seq = self.next_seq();
+        if let Some(state) = self.sessions.get_mut(session_id) {
+            state.last_used_seq = seq;
+        }
         self.in_flight_session = Some(session_id.to_string());
         self.pending_cost = None;
         self.pending_prompt = None;
@@ -342,7 +386,9 @@ impl StandardUsageTracker {
             None => (None, None, None, None, None),
         };
 
+        let seq = self.next_seq();
         let state = self.sessions.entry(session_id.clone()).or_default();
+        state.last_used_seq = seq;
         let cumulative_cost = cost.map(|(_, cost)| cost);
         let turn_cost = match (state.cost_poisoned, state.last_cost, cumulative_cost) {
             (false, Some(previous), Some(current)) if current >= previous => {
@@ -367,13 +413,16 @@ impl StandardUsageTracker {
         // another valid signal (normally Claude cost) remains; NIP-AM forbids an
         // otherwise all-null usage record.
         if inclusive_input.is_none() && cumulative_cost.is_none() {
+            self.evict_idle_sessions(Some(&session_id));
             return None;
         }
 
         state.published_seq += 1;
+        let turn_seq = state.published_seq;
+        self.evict_idle_sessions(Some(&session_id));
         Some(TurnUsage {
             session_id,
-            turn_seq: state.published_seq,
+            turn_seq,
             // Standard prompt counters are per-turn already. A cost-only record
             // is reliable only when a seeded/previous cumulative baseline made
             // the cost delta provable.
@@ -451,9 +500,35 @@ pub(crate) struct UsageTracker {
     /// Per-in-flight-turn fold accumulator for output-field absence.
     /// Symmetric contract to `input_absence_observed`.
     output_absence_observed: bool,
+    /// Monotonic access sequence for LRU eviction of idle session baselines.
+    access_seq: u64,
 }
 
 impl UsageTracker {
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.access_seq
+    }
+
+    fn evict_idle_sessions(&mut self, keep: Option<&str>) {
+        while self.sessions.len() > MAX_TRACKED_USAGE_SESSIONS {
+            let victim = self
+                .sessions
+                .iter()
+                .filter(|(id, _)| {
+                    let id = id.as_str();
+                    keep != Some(id)
+                        && self.in_flight_session.as_deref() != Some(id)
+                        && self.pending.as_ref().map(|p| p.session_id.as_str()) != Some(id)
+                })
+                .min_by_key(|(_, state)| state.last_used_seq)
+                .map(|(id, _)| id.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.sessions.remove(&victim);
+        }
+    }
     /// Mark the start of a new prompt turn for `session_id`.
     ///
     /// Clears any leftover `pending` record and records which session is
@@ -504,8 +579,9 @@ impl UsageTracker {
                         ),
                         None => (0, None, None, None, None, None, None),
                     };
+                let seq = self.next_seq();
                 self.sessions.insert(
-                    key,
+                    key.clone(),
                     SessionState {
                         published_seq,
                         last_input,
@@ -516,9 +592,15 @@ impl UsageTracker {
                         last_cache_write: lcw,
                         input_ever_poisoned,
                         output_ever_poisoned,
+                        last_used_seq: seq,
                     },
                 );
+                self.evict_idle_sessions(Some(&key));
             }
+        }
+        let seq = self.next_seq();
+        if let Some(state) = self.sessions.get_mut(session_id) {
+            state.last_used_seq = seq;
         }
         self.in_flight_session = Some(session_id.to_string());
         self.pending = None;
@@ -762,6 +844,7 @@ impl UsageTracker {
                 existing.is_some_and(|s| s.input_ever_poisoned) || current_input.is_none();
             let output_ever_poisoned =
                 existing.is_some_and(|s| s.output_ever_poisoned) || current_output.is_none();
+            let seq = self.next_seq();
             self.sessions.insert(
                 session_id.to_string(),
                 SessionState {
@@ -777,8 +860,10 @@ impl UsageTracker {
                     last_cache_write: current_cache_write,
                     input_ever_poisoned,
                     output_ever_poisoned,
+                    last_used_seq: seq,
                 },
             );
+            self.evict_idle_sessions(Some(session_id));
         } else {
             // In-flight-for-another-session — counters are dropped; absence is
             // latched.  Advancing X's baseline while Y is in-flight would
@@ -807,6 +892,7 @@ impl UsageTracker {
                         ),
                         None => (0, None, None, None, None, None, None),
                     };
+                let seq = self.next_seq();
                 self.sessions.insert(
                     session_id.to_string(),
                     SessionState {
@@ -819,8 +905,10 @@ impl UsageTracker {
                         last_cache_write: lcw,
                         input_ever_poisoned,
                         output_ever_poisoned,
+                        last_used_seq: seq,
                     },
                 );
+                self.evict_idle_sessions(Some(session_id));
             }
         }
     }
@@ -842,7 +930,9 @@ impl UsageTracker {
     /// No-op if a baseline for this session already exists (guards against
     /// accidental double-seeding across session rotation).
     pub(crate) fn seed_zero_baseline(&mut self, session_id: &str) {
-        self.sessions
+        let seq = self.next_seq();
+        let entry = self
+            .sessions
             .entry(session_id.to_string())
             .or_insert(SessionState {
                 published_seq: 0,
@@ -861,7 +951,10 @@ impl UsageTracker {
                 // start clear and are set only if a subsequent snapshot is absent.
                 input_ever_poisoned: false,
                 output_ever_poisoned: false,
+                last_used_seq: seq,
             });
+        entry.last_used_seq = seq;
+        self.evict_idle_sessions(Some(session_id));
     }
 
     /// Consume and return the most recently computed turn usage record, then
@@ -904,6 +997,7 @@ impl UsageTracker {
         let output_ever_poisoned = existing.is_some_and(|s| s.output_ever_poisoned)
             || output_absence_this_turn
             || record.cumulative_output_tokens.is_none();
+        let seq = self.next_seq();
         self.sessions.insert(
             record.session_id.clone(),
             SessionState {
@@ -916,8 +1010,10 @@ impl UsageTracker {
                 last_cache_write: record.cumulative_cache_write_tokens,
                 input_ever_poisoned,
                 output_ever_poisoned,
+                last_used_seq: seq,
             },
         );
+        self.evict_idle_sessions(Some(&record.session_id));
         Some(record)
     }
 }

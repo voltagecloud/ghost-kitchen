@@ -7,10 +7,11 @@ use nostr::{Event, EventId};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 const MAX_FILES: usize = 32;
@@ -62,7 +63,29 @@ enum Owner {
 pub(super) struct Outbox {
     directory: PathBuf,
     owners: HashMap<EventId, Owner>,
+    /// Triggers currently claimed by an active `flush` task while the outbox
+    /// mutex is released across network awaits. Kept in a separate lock never
+    /// held across disk I/O so dropping a claim never blocks a Tokio worker.
+    in_flight_flush: Arc<Mutex<HashSet<EventId>>>,
     cursor: usize,
+}
+
+pub(super) struct FlushClaim {
+    in_flight_flush: Arc<Mutex<HashSet<EventId>>>,
+    trigger: EventId,
+}
+
+impl Drop for FlushClaim {
+    fn drop(&mut self) {
+        self.in_flight_flush
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.trigger);
+    }
+}
+
+pub(super) fn wake_receipt_path_for(directory: &Path) -> PathBuf {
+    directory.with_extension("wake-receipts.json")
 }
 
 impl Outbox {
@@ -70,12 +93,9 @@ impl Outbox {
         Self {
             directory,
             owners: HashMap::new(),
+            in_flight_flush: Arc::default(),
             cursor: 0,
         }
-    }
-
-    pub(super) fn wake_receipt_path(&self) -> PathBuf {
-        self.directory.with_extension("wake-receipts.json")
     }
 
     fn files(&self) -> Result<Vec<PathBuf>, Error> {
@@ -155,18 +175,33 @@ impl Outbox {
         }
     }
 
-    pub fn recover_abandoned(&mut self, retained: impl Fn(EventId) -> bool) -> Result<(), Error> {
-        let abandoned: Vec<_> = self
-            .owners
+    /// Collect requeued completion triggers no longer retained by the queue or
+    /// pool. Pure in-memory scan so callers can skip `spawn_blocking` when empty.
+    pub fn collect_abandoned(&self, retained: impl Fn(EventId) -> bool) -> Vec<EventId> {
+        self.owners
             .iter()
             .filter_map(|(&id, &owner)| (owner == Owner::Requeued && !retained(id)).then_some(id))
-            .collect();
-        for trigger in abandoned {
+            .collect()
+    }
+
+    pub fn recover_abandoned_ids(&mut self, abandoned: &[EventId]) -> Result<(), Error> {
+        for &trigger in abandoned {
+            // Re-check under the lock in case a new dispatch reclaimed ownership
+            // between `collect_abandoned` and the blocking recovery task.
+            if self.owners.get(&trigger) != Some(&Owner::Requeued) {
+                continue;
+            }
             let path = self.directory.join(format!("{trigger}.json"));
             let notice = self.load(&path)?;
             self.release_completion(trigger, notice.event)?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn recover_abandoned(&mut self, retained: impl Fn(EventId) -> bool) -> Result<(), Error> {
+        let abandoned = self.collect_abandoned(retained);
+        self.recover_abandoned_ids(&abandoned)
     }
 
     fn reserve_kind(&self, trigger: EventId, event: Event, completion: bool) -> Result<(), Error> {
@@ -198,6 +233,38 @@ impl Outbox {
         self.save(&path, &notice, true)
     }
 
+    fn claim_next(&mut self, now: u64) -> Result<Option<(PathBuf, Notice, FlushClaim)>, Error> {
+        let files = self.files()?;
+        let count = files.len();
+        for offset in 0..count {
+            let index = (self.cursor + offset) % count;
+            let path = &files[index];
+            let notice = self.load(path)?;
+            if self.owners.contains_key(&notice.trigger) {
+                continue;
+            }
+            if (notice.completion || notice.attempts < MAX_ATTEMPTS) && notice.next_try <= now {
+                let mut in_flight = self
+                    .in_flight_flush
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if in_flight.contains(&notice.trigger) {
+                    continue;
+                }
+                in_flight.insert(notice.trigger);
+                drop(in_flight);
+                self.cursor = (index + 1) % count;
+                let claim = FlushClaim {
+                    in_flight_flush: Arc::clone(&self.in_flight_flush),
+                    trigger: notice.trigger,
+                };
+                return Ok(Some((path.clone(), notice, claim)));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
     pub fn next(&mut self, now: u64) -> Result<Option<DueNotice<'_>>, Error> {
         let files = self.files()?;
         let count = files.len();
@@ -291,7 +358,244 @@ impl Outbox {
     }
 }
 
+fn validate_notice(notice: &Notice, client: &Client) -> Result<(), Error> {
+    let mut channel_buf = uuid::Uuid::encode_buffer();
+    let channel = client
+        .scope
+        .channel
+        .hyphenated()
+        .encode_lower(&mut channel_buf);
+    let root_hex = client.scope.root.to_hex();
+    if notice.event.pubkey != client.keys.public_key()
+        || notice.event.verify().is_err()
+        || !notice
+            .event
+            .tags
+            .iter()
+            .any(|t| t.as_slice() == ["h", channel])
+        || !notice
+            .event
+            .tags
+            .iter()
+            .any(|t| t.as_slice() == ["e", root_hex.as_str(), "", "root"])
+        || (!notice.completion
+            && notice
+                .event
+                .tags
+                .iter()
+                .any(|t| t.as_slice().first().map(String::as_str) == Some("p")))
+        || (notice.completion && !client.valid_completion(notice.trigger, &notice.event))
+    {
+        return Err(Error);
+    }
+    Ok(())
+}
+
+async fn deliver_event(
+    client: &Client,
+    event: Event,
+) -> Result<Result<(), Error>, tokio::time::error::Elapsed> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let auth = buzz_sdk::nip_oa::parse_auth_tag(&client.auth).map_err(|_| Error)?;
+        let mut connection =
+            NostrWsConnection::connect_authenticated(&client.relay, &client.keys, Some(&auth))
+                .await
+                .map_err(|_| Error)?;
+        if connection
+            .send_event(event)
+            .await
+            .map_err(|_| Error)?
+            .accepted
+        {
+            Ok(())
+        } else {
+            Err(Error)
+        }
+    })
+    .await
+}
+
+pub(super) async fn reserve_blocking(
+    outbox: &Arc<Mutex<Outbox>>,
+    trigger: EventId,
+    event: Event,
+) -> Result<(), Error> {
+    let outbox = Arc::clone(outbox);
+    tokio::task::spawn_blocking(move || {
+        outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reserve(trigger, event)
+    })
+    .await
+    .map_err(|_| Error)?
+}
+
+pub(super) async fn reserve_completion_blocking(
+    outbox: &Arc<Mutex<Outbox>>,
+    trigger: EventId,
+    event: Event,
+) -> Result<(), ReservationError> {
+    let outbox = Arc::clone(outbox);
+    tokio::task::spawn_blocking(move || {
+        outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reserve_completion(trigger, event)
+    })
+    .await
+    .map_err(|_| ReservationError::Storage)?
+}
+
+pub(super) async fn release_completion_blocking(
+    outbox: &Arc<Mutex<Outbox>>,
+    trigger: EventId,
+    event: Event,
+) -> Result<(), Error> {
+    let outbox = Arc::clone(outbox);
+    tokio::task::spawn_blocking(move || {
+        outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release_completion(trigger, event)
+    })
+    .await
+    .map_err(|_| Error)?
+}
+
+pub(super) async fn mark_queued_blocking(outbox: &Arc<Mutex<Outbox>>, ids: Vec<EventId>) {
+    if ids.is_empty() {
+        return;
+    }
+    let outbox = Arc::clone(outbox);
+    let _ = tokio::task::spawn_blocking(move || {
+        outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_queued(&ids);
+    })
+    .await;
+}
+
+pub(super) async fn recover_abandoned_blocking(
+    outbox: &Arc<Mutex<Outbox>>,
+    abandoned: Vec<EventId>,
+) -> Result<(), Error> {
+    if abandoned.is_empty() {
+        return Ok(());
+    }
+    let outbox = Arc::clone(outbox);
+    tokio::task::spawn_blocking(move || {
+        outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recover_abandoned_ids(&abandoned)
+    })
+    .await
+    .map_err(|_| Error)?
+}
+
+/// Claim one due notice, reconcile and publish it without holding the outbox
+/// mutex across network awaits, and offload all blocking disk + `fsync` work
+/// to the blocking pool.
+pub(super) async fn flush(outbox: &Arc<Mutex<Outbox>>, client: &Client) -> Result<(), Error> {
+    let now = nostr::Timestamp::now().as_secs();
+    let claimed = {
+        let outbox = Arc::clone(outbox);
+        tokio::task::spawn_blocking(move || {
+            outbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .claim_next(now)
+        })
+        .await
+        .map_err(|_| Error)??
+    };
+    let Some((path, mut notice, claim)) = claimed else {
+        return Ok(());
+    };
+    // Share ownership of the claim with every blocking mutation so cancelling
+    // this async flush while a blocking task is queued/running cannot release
+    // the trigger before the mutation finishes.
+    let claim = Arc::new(claim);
+    validate_notice(&notice, client)?;
+    if notice.completion {
+        match client.completion_needed(&notice.event).await {
+            Ok(false) => {
+                let outbox = Arc::clone(outbox);
+                let claim_guard = Arc::clone(&claim);
+                tokio::task::spawn_blocking(move || {
+                    let _claim = claim_guard;
+                    outbox
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .complete(&path)
+                })
+                .await
+                .map_err(|_| Error)??;
+                return Ok(());
+            }
+            Ok(true) if notice.attempts < MAX_ATTEMPTS => {}
+            result => {
+                if result.is_err() {
+                    tracing::warn!(
+                        code = "handoff_completion_lookup_retry",
+                        category = "transport",
+                        "handoff completion retained until return status can be established"
+                    );
+                }
+                let outbox = Arc::clone(outbox);
+                let claim_guard = Arc::clone(&claim);
+                tokio::task::spawn_blocking(move || {
+                    let _claim = claim_guard;
+                    outbox
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .lookup_retry(&path, &mut notice, now)
+                })
+                .await
+                .map_err(|_| Error)??;
+                return Ok(());
+            }
+        }
+    }
+    let event = notice.event.clone();
+    let attempt_path = path.clone();
+    {
+        let outbox = Arc::clone(outbox);
+        let claim_guard = Arc::clone(&claim);
+        tokio::task::spawn_blocking(move || {
+            let _claim = claim_guard;
+            outbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .attempt(&attempt_path, &mut notice, now)
+        })
+        .await
+        .map_err(|_| Error)??;
+    }
+    let delivered = deliver_event(client, event).await;
+    if matches!(delivered, Ok(Ok(()))) {
+        let outbox = Arc::clone(outbox);
+        let claim_guard = Arc::clone(&claim);
+        tokio::task::spawn_blocking(move || {
+            let _claim = claim_guard;
+            outbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .complete(&path)
+        })
+        .await
+        .map_err(|_| Error)??;
+    } else {
+        tracing::warn!("shared task notice retained for bounded delivery retry");
+    }
+    drop(claim);
+    Ok(())
+}
+
 /// A due record can still require reconciliation with the relay.
+#[cfg(test)]
 pub(super) struct DueNotice<'a> {
     outbox: &'a mut Outbox,
     path: PathBuf,
@@ -299,8 +603,8 @@ pub(super) struct DueNotice<'a> {
     now: u64,
 }
 
+#[cfg(test)]
 impl<'a> DueNotice<'a> {
-    #[cfg(test)]
     pub(super) fn record(&self) -> &Notice {
         &self.notice
     }
@@ -314,28 +618,7 @@ impl<'a> DueNotice<'a> {
         client: &'a Client,
     ) -> Result<Option<Publication<'a>>, Error> {
         let notice = &mut self.notice;
-        if notice.event.pubkey != client.keys.public_key()
-            || notice.event.verify().is_err()
-            || !notice
-                .event
-                .tags
-                .iter()
-                .any(|t| t.as_slice() == ["h", &client.scope.channel.to_string()])
-            || !notice
-                .event
-                .tags
-                .iter()
-                .any(|t| t.as_slice() == ["e", &client.scope.root.to_hex(), "", "root"])
-            || (!notice.completion
-                && notice
-                    .event
-                    .tags
-                    .iter()
-                    .any(|t| t.as_slice().first().map(String::as_str) == Some("p")))
-            || (notice.completion && !client.valid_completion(notice.trigger, &notice.event))
-        {
-            return Err(Error);
-        }
+        validate_notice(notice, client)?;
         if notice.completion {
             match client.completion_needed(&notice.event).await {
                 Ok(false) => {
@@ -367,7 +650,7 @@ impl<'a> DueNotice<'a> {
 }
 
 /// Only a validated notice with a durably recorded attempt can be sent.
-/// Retain the outbox lock until the relay confirms or the attempt times out.
+#[cfg(test)]
 pub(super) struct Publication<'a> {
     path: PathBuf,
     event: Event,
@@ -375,29 +658,10 @@ pub(super) struct Publication<'a> {
     client: &'a Client,
 }
 
+#[cfg(test)]
 impl Publication<'_> {
     pub(super) async fn send(self) -> Result<(), Error> {
-        let delivered = tokio::time::timeout(Duration::from_secs(10), async {
-            let auth = buzz_sdk::nip_oa::parse_auth_tag(&self.client.auth).map_err(|_| Error)?;
-            let mut connection = NostrWsConnection::connect_authenticated(
-                &self.client.relay,
-                &self.client.keys,
-                Some(&auth),
-            )
-            .await
-            .map_err(|_| Error)?;
-            if connection
-                .send_event(self.event)
-                .await
-                .map_err(|_| Error)?
-                .accepted
-            {
-                Ok(())
-            } else {
-                Err(Error)
-            }
-        })
-        .await;
+        let delivered = deliver_event(self.client, self.event).await;
         if matches!(delivered, Ok(Ok(()))) {
             self.outbox.complete(&self.path)?;
         } else {

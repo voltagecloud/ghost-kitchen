@@ -300,12 +300,12 @@ async fn finished_threads_are_forgotten() {
     f.reporter
         .report(f.channel, other, State::Working, "on it")
         .await;
-    assert_eq!(f.reporter.threads.lock().await.len(), 2);
+    assert_eq!(f.reporter.threads.lock().unwrap().len(), 2);
     wait(progress::RATE_SECS).await;
     f.reporter
         .report(f.channel, other, State::Working, "still")
         .await;
-    let threads = f.reporter.threads.lock().await;
+    let threads = f.reporter.threads.lock().unwrap();
     assert_eq!(threads.len(), 1, "the stopped thread is forgotten");
     assert!(threads.contains_key(&(f.channel, other)));
 }

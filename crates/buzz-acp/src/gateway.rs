@@ -17,10 +17,12 @@
 //! remembered for [`FAILURE_RETRY`] so a relay outage cannot turn every event
 //! into an inline relay round-trip.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use nostr::{Event, PublicKey};
 use serde_json::{json, Value};
+use tokio::sync::{watch, Mutex};
 use tokio::time::Instant;
 
 use crate::relay::RestClient;
@@ -42,23 +44,62 @@ struct Authority {
     relay: Option<PublicKey>,
 }
 
+#[derive(Clone)]
 enum Cached {
     Empty,
-    Fresh { at: Instant, authority: Authority },
-    Failed { at: Instant, error: LookupError },
+    Fresh {
+        at: Instant,
+        authority: Arc<Authority>,
+    },
+    Failed {
+        at: Instant,
+        error: LookupError,
+    },
+}
+
+type LiveGatewaysResult = Result<(Vec<PublicKey>, Option<PublicKey>), LookupError>;
+
+fn live_from_cached(cached: &Cached) -> LiveGatewaysResult {
+    let now = unix_now();
+    match cached {
+        // A cached delegation never outlives its own expiration.
+        Cached::Fresh { authority, .. } => Ok((
+            authority
+                .gateways
+                .iter()
+                .filter(|live| live.is_live_at(now))
+                .map(|live| live.gateway())
+                .collect(),
+            authority.relay,
+        )),
+        Cached::Failed { error, .. } => Err(error.clone()),
+        Cached::Empty => Err(LookupError("no lookup".into())),
+    }
+}
+
+fn cached_if_valid(cached: &Cached) -> Option<LiveGatewaysResult> {
+    let reuse = match cached {
+        Cached::Fresh { at, .. } => at.elapsed() < VERDICT_TTL,
+        Cached::Failed { at, .. } => at.elapsed() < FAILURE_RETRY,
+        Cached::Empty => false,
+    };
+    reuse.then(|| live_from_cached(cached))
 }
 
 /// The owner's live gateways for one agent, from the relay, with a bounded
 /// cache.
 ///
-/// The cache mutex is held across the relay lookup. Lookups are therefore
-/// single-flight: a slower, older lookup can never overwrite a newer result.
+/// Fresh snapshots are published through a `watch` channel so cache-hit readers
+/// run concurrently without blocking on a refresh. A dedicated refresh mutex
+/// keeps stale/miss lookups single-flight so a slower, older lookup can never
+/// overwrite a newer result.
 pub(crate) struct GatewayAccess {
     owner: PublicKey,
     agent: PublicKey,
     channel: uuid::Uuid,
     rest: RestClient,
-    cached: tokio::sync::Mutex<Cached>,
+    cached: watch::Sender<Cached>,
+    refresh: Mutex<()>,
 }
 
 impl GatewayAccess {
@@ -69,12 +110,14 @@ impl GatewayAccess {
         rest: RestClient,
         channel: uuid::Uuid,
     ) -> Self {
+        let (cached, _rx) = watch::channel(Cached::Empty);
         Self {
             owner,
             agent,
             channel,
             rest,
-            cached: tokio::sync::Mutex::new(Cached::Empty),
+            cached,
+            refresh: Mutex::new(()),
         }
     }
 
@@ -85,46 +128,33 @@ impl GatewayAccess {
     }
 
     async fn authority(&self) -> Result<(Vec<PublicKey>, Option<PublicKey>), LookupError> {
-        let mut cached = self.cached.lock().await;
-        let reuse = match &*cached {
-            Cached::Fresh { at, .. } => at.elapsed() < VERDICT_TTL,
-            Cached::Failed { at, .. } => at.elapsed() < FAILURE_RETRY,
-            Cached::Empty => false,
+        if let Some(result) = cached_if_valid(&self.cached.borrow()) {
+            return result;
+        }
+        let _refresh_guard = self.refresh.lock().await;
+        if let Some(result) = cached_if_valid(&self.cached.borrow()) {
+            return result;
+        }
+        // Age successful results from lookup start so network latency
+        // cannot extend the authority cache beyond the documented TTL.
+        let lookup_started = Instant::now();
+        let next = match tokio::time::timeout(LOOKUP_TIMEOUT, self.lookup()).await {
+            Ok(Ok(authority)) => Cached::Fresh {
+                at: lookup_started,
+                authority: Arc::new(authority),
+            },
+            Ok(Err(error)) => Cached::Failed {
+                at: Instant::now(),
+                error,
+            },
+            Err(_) => Cached::Failed {
+                at: Instant::now(),
+                error: LookupError("timed out".into()),
+            },
         };
-        if !reuse {
-            // Age successful results from lookup start so network latency
-            // cannot extend the authority cache beyond the documented TTL.
-            let lookup_started = Instant::now();
-            *cached = match tokio::time::timeout(LOOKUP_TIMEOUT, self.lookup()).await {
-                Ok(Ok(authority)) => Cached::Fresh {
-                    at: lookup_started,
-                    authority,
-                },
-                Ok(Err(error)) => Cached::Failed {
-                    at: Instant::now(),
-                    error,
-                },
-                Err(_) => Cached::Failed {
-                    at: Instant::now(),
-                    error: LookupError("timed out".into()),
-                },
-            };
-        }
-        let now = unix_now();
-        match &*cached {
-            // A cached delegation never outlives its own expiration.
-            Cached::Fresh { authority, .. } => Ok((
-                authority
-                    .gateways
-                    .iter()
-                    .filter(|live| live.is_live_at(now))
-                    .map(|live| live.gateway())
-                    .collect(),
-                authority.relay,
-            )),
-            Cached::Failed { error, .. } => Err(error.clone()),
-            Cached::Empty => Err(LookupError("no lookup".into())),
-        }
+        let result = live_from_cached(&next);
+        self.cached.send_replace(next);
+        result
     }
 
     /// Whether `key` is a live gateway of this agent's owner now.

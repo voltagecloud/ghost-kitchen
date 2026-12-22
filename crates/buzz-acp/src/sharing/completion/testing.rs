@@ -102,11 +102,11 @@ impl Handoff {
                 keys: worker,
                 auth_tag_json: None,
             },
-            outbox: Arc::new(tokio::sync::Mutex::new(super::super::notices::Outbox::new(
+            outbox: Arc::new(std::sync::Mutex::new(super::super::notices::Outbox::new(
                 directory.to_owned(),
             ))),
-            in_flight: Arc::default(),
-            carried: Arc::default(),
+            wake_receipt_path: super::super::notices::wake_receipt_path_for(directory),
+            wake_state: Arc::default(),
             attributions: Arc::default(),
             turn_running: Arc::default(),
         });
@@ -149,16 +149,16 @@ impl Handoff {
         self.client
             .outbox
             .lock()
-            .await
+            .unwrap()
             .mark_queued(&[self.batch.events[0].event.id]);
     }
 
-    pub fn recover_abandoned(
+    pub async fn recover_abandoned(
         &self,
         queue: &crate::queue::EventQueue,
         pool: &crate::pool::AgentPool,
     ) {
-        self.client.recover_abandoned(queue, pool);
+        self.client.recover_abandoned(queue, pool).await;
     }
 
     pub async fn assert_terminal(&self, terminal: bool) {
@@ -166,7 +166,7 @@ impl Handoff {
         tokio::time::timeout(std::time::Duration::from_secs(5), self.tasks.wait())
             .await
             .unwrap();
-        let mut outbox = self.client.outbox.lock().await;
+        let mut outbox = self.client.outbox.lock().unwrap();
         let next = outbox.next(u64::MAX).unwrap();
         assert_eq!(
             next.is_some(),

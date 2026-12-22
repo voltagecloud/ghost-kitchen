@@ -54,9 +54,10 @@ use anyhow::{ensure, Context, Result};
 use buzz_core::kind::{
     KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_STREAM_MESSAGE,
 };
+#[cfg(test)]
+use buzz_core::observer::encrypt_observer_payload;
 use buzz_core::observer::{
-    decrypt_observer_payload, encrypt_observer_payload, OBSERVER_FRAME_TELEMETRY,
-    OBSERVER_MAX_PLAINTEXT_LEN,
+    decrypt_observer_payload, OBSERVER_FRAME_TELEMETRY, OBSERVER_MAX_PLAINTEXT_LEN,
 };
 use clap::Parser;
 use config::{
@@ -1703,23 +1704,28 @@ impl ObserverPublishQueue {
         let channel = self.events.front()?.2.channel_id.clone();
 
         let mut picked: Vec<observer::ObserverEvent> = Vec::new();
+        let mut picked_inner_bytes = 0usize;
         let mut kept: VecDeque<(usize, u64, observer::ObserverEvent)> =
             VecDeque::with_capacity(self.events.len());
         let mut gathering = true;
         while let Some((bytes, source_events, event)) = self.events.pop_front() {
             if gathering && event.channel_id == channel {
-                picked.push(event);
-                if picked.len() > 1
-                    && serialized_len(&batch_envelope(&picked)) > OBSERVER_MAX_PLAINTEXT_LEN
-                {
-                    // Frame full: the overflow event stays queued and leads
-                    // its channel's next slot.
-                    let event = picked.pop().expect("len > 1");
-                    kept.push_back((bytes, source_events, event));
-                    gathering = false;
+                if !picked.is_empty() {
+                    let candidate_inner_bytes = picked_inner_bytes + 1 + bytes;
+                    let candidate_total = batch_envelope_overhead(&event) + candidate_inner_bytes;
+                    if candidate_total > OBSERVER_MAX_PLAINTEXT_LEN {
+                        // Frame full: the overflow event stays queued and leads
+                        // its channel's next slot.
+                        kept.push_back((bytes, source_events, event));
+                        gathering = false;
+                        continue;
+                    }
+                    picked_inner_bytes = candidate_inner_bytes;
                 } else {
-                    self.pending_bytes -= bytes;
+                    picked_inner_bytes = bytes;
                 }
+                picked.push(event);
+                self.pending_bytes -= bytes;
             } else {
                 if gathering && (channel.is_none() || event.channel_id.is_none()) {
                     // Null-channel barrier (or, for a null-channel frame, the
@@ -1732,6 +1738,46 @@ impl ObserverPublishQueue {
         self.events = kept;
         Some(seal_batch(picked))
     }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchEnvelopePayloadShell {
+    events: [(); 0],
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchEnvelopeShell<'a> {
+    seq: u64,
+    timestamp: &'a str,
+    kind: &'static str,
+    agent_index: Option<usize>,
+    channel_id: Option<&'a str>,
+    session_id: Option<&'a str>,
+    turn_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at: Option<&'a str>,
+    payload: BatchEnvelopePayloadShell,
+}
+
+/// Exact compact JSON byte length of an empty batch envelope whose metadata
+/// mirrors `last` (including `"payload":{"events":[]}`). Adding `N >= 1`
+/// serialized events of lengths `b_1..b_N` yields an envelope of exact length
+/// `batch_envelope_overhead(last) + sum(b_i) + (N - 1)`.
+fn batch_envelope_overhead(last: &observer::ObserverEvent) -> usize {
+    let shell = BatchEnvelopeShell {
+        seq: last.seq,
+        timestamp: &last.timestamp,
+        kind: OBSERVER_BATCH_KIND,
+        agent_index: last.agent_index,
+        channel_id: last.channel_id.as_deref(),
+        session_id: last.session_id.as_deref(),
+        turn_id: last.turn_id.as_deref(),
+        started_at: last.started_at.as_deref(),
+        payload: BatchEnvelopePayloadShell { events: [] },
+    };
+    activity::json_serialized_len(&shell)
 }
 
 /// A single event ships unwrapped; two or more get the batch envelope.
@@ -1806,7 +1852,7 @@ fn spawn_relay_observer_publisher(
         // both. The overlap is deduped in the run loop via the snapshot's
         // high-water `seq` (monotonic, assigned at emit).
         let rx = observer.subscribe();
-        let snapshot = observer.snapshot();
+        let snapshot = observer.take_startup_snapshot();
         run_relay_observer_publisher(
             snapshot,
             rx,
@@ -1823,14 +1869,15 @@ fn spawn_relay_observer_publisher(
 /// Publish observer telemetry to the owner and every live owner-delegated
 /// gateway.
 ///
-/// Each frame is encrypted once per recipient. To keep the agent's relay
-/// message budget flat, a frame sent to `n` recipients is followed by `n - 1`
-/// idle ticks, so telemetry still costs at most one relay frame per tick. A
-/// gateway lookup failure sends that frame to the owner only.
+/// Each frame is fitted and serialized once, then NIP-44 encrypted per
+/// recipient. To keep the agent's relay message budget flat, a frame sent to
+/// `n` recipients is followed by `n - 1` idle ticks, so telemetry still costs
+/// at most one relay frame per tick. A gateway lookup failure sends that frame
+/// to the owner only.
 #[allow(clippy::too_many_arguments)]
 async fn run_relay_observer_publisher(
-    snapshot: Vec<observer::ObserverEvent>,
-    mut rx: tokio::sync::broadcast::Receiver<observer::ObserverEvent>,
+    snapshot: Vec<Arc<observer::ObserverEvent>>,
+    mut rx: tokio::sync::broadcast::Receiver<Arc<observer::ObserverEvent>>,
     publisher: RelayEventPublisher,
     keys: nostr::Keys,
     agent_pubkey_hex: String,
@@ -1839,14 +1886,19 @@ async fn run_relay_observer_publisher(
 ) {
     let mut idle_ticks = 0usize;
     let mut queue = ObserverPublishQueue::default();
-    let max_snapshot_seq = snapshot.iter().map(|event| event.seq).max().unwrap_or(0);
+    // Deduplicate live events against the exact sequence numbers present in the
+    // startup snapshot (bounded by OBSERVER_BUFFER_CAP). Using exact membership
+    // instead of `<= max_snapshot_seq` ensures live events evicted from the
+    // 12 MiB replay buffer (or allocated out of lock order) are never skipped.
+    let mut snapshot_seqs: std::collections::HashSet<u64> =
+        snapshot.iter().map(|event| event.seq).collect();
     let mut closed = false;
     for event in snapshot {
         if event.kind == "observer_drain" {
             closed = true;
             break;
         }
-        queue.ingest(event);
+        queue.ingest(Arc::unwrap_or_clone(event));
     }
 
     // Global pacer: AT MOST ONE relay frame per tick, no matter how many
@@ -1864,15 +1916,15 @@ async fn run_relay_observer_publisher(
             result = rx.recv(), if !closed => {
                 match result {
                     Ok(event) => {
-                        // Skip live events already delivered via the snapshot
-                        // (the subscribe-before-snapshot overlap).
-                        if event.seq <= max_snapshot_seq {
+                        // Skip only live events that were actually delivered via
+                        // the startup snapshot (the subscribe-before-snapshot overlap).
+                        if snapshot_seqs.remove(&event.seq) {
                             continue;
                         }
                         if event.kind == "observer_drain" {
                             closed = true;
                         } else {
-                            queue.ingest(event);
+                            queue.ingest(Arc::unwrap_or_clone(event));
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
@@ -1901,11 +1953,23 @@ async fn run_relay_observer_publisher(
                         }
                     }
                     idle_ticks = recipients.len() - 1;
-                    for recipient in &recipients {
-                        publish_relay_observer_event(
-                            &publisher, &keys, &agent_pubkey_hex,
-                            &recipient.to_hex(), recipient, frame.clone(),
-                        ).await;
+                    match serialize_observer_plaintext(frame) {
+                        Ok(plaintext) => {
+                            for recipient in &recipients {
+                                publish_relay_observer_plaintext(
+                                    &publisher,
+                                    &keys,
+                                    &agent_pubkey_hex,
+                                    &recipient.to_hex(),
+                                    recipient,
+                                    plaintext.as_str(),
+                                )
+                                .await;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!("failed to serialize relay observer event: {error}");
+                        }
                     }
                 }
                 if closed && queue.is_empty() {
@@ -2120,9 +2184,7 @@ fn fit_observer_event_to_budget(event: &mut observer::ObserverEvent) {
     // Raw size of the payload we are about to trim, captured before mutation so
     // the stub's `originalBytes` reports source bytes discarded, not serialized
     // overflow — consistent with the per-leaf marker's raw byte count.
-    let original_payload_bytes = serde_json::to_string(&event.payload)
-        .map(|s| s.len())
-        .unwrap_or(0);
+    let original_payload_bytes = activity::json_serialized_len(&event.payload);
 
     // Elide the largest shrinkable leaf, reserialize, repeat. Each successful
     // elision strictly shrinks the serialized frame, and a floored leaf can
@@ -2143,7 +2205,7 @@ fn fit_observer_event_to_budget(event: &mut observer::ObserverEvent) {
 }
 
 fn serialized_len(event: &observer::ObserverEvent) -> usize {
-    serde_json::to_string(event).map(|s| s.len()).unwrap_or(0)
+    activity::json_serialized_len(event)
 }
 
 /// Find the longest string leaf that would STRICTLY shrink if elided, returning
@@ -2196,8 +2258,7 @@ fn leaf_shrinks(s: &str) -> bool {
     let (head_end, tail_start) = elision_boundaries(s);
     tail_start > head_end && {
         let removed = tail_start - head_end;
-        let marker = elision_marker(removed);
-        head_end + marker.len() + (s.len() - tail_start) < s.len()
+        head_end + elision_marker_len(removed) + (s.len() - tail_start) < s.len()
     }
 }
 
@@ -2218,6 +2279,15 @@ fn elide_leaf(leaf: &mut serde_json::Value) {
 
 fn elision_marker(removed_bytes: usize) -> String {
     format!("…[elided {removed_bytes} bytes]…")
+}
+
+fn elision_marker_len(removed_bytes: usize) -> usize {
+    let digits = if removed_bytes == 0 {
+        1
+    } else {
+        removed_bytes.ilog10() as usize + 1
+    };
+    "…[elided ".len() + digits + " bytes]…".len()
 }
 
 /// Byte offsets bounding the elided middle, snapped to char boundaries so we
@@ -2243,18 +2313,37 @@ fn ceil_char_boundary(s: &str, mut i: usize) -> usize {
     i
 }
 
-async fn publish_relay_observer_event(
+fn serialize_observer_plaintext(
+    mut event: observer::ObserverEvent,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    // Trim oversized frames to fit the plaintext cap rather than letting
+    // NIP-44 encryption reject and drop them whole (silent telemetry loss).
+    fit_observer_event_to_budget(&mut event);
+    let plaintext =
+        zeroize::Zeroizing::new(serde_json::to_string(&event).map_err(|error| error.to_string())?);
+    if plaintext.len() > OBSERVER_MAX_PLAINTEXT_LEN {
+        return Err(format!(
+            "observer plaintext exceeds {OBSERVER_MAX_PLAINTEXT_LEN} bytes (got {})",
+            plaintext.len()
+        ));
+    }
+    Ok(plaintext)
+}
+
+async fn publish_relay_observer_plaintext(
     publisher: &RelayEventPublisher,
     keys: &nostr::Keys,
     agent_pubkey_hex: &str,
-    owner_pubkey_hex: &str,
-    owner_pubkey: &PublicKey,
-    mut event: observer::ObserverEvent,
+    recipient_pubkey_hex: &str,
+    recipient_pubkey: &PublicKey,
+    plaintext: &str,
 ) {
-    // Trim oversized frames to fit the plaintext cap rather than letting
-    // encrypt_observer_payload reject and drop them whole (silent telemetry loss).
-    fit_observer_event_to_budget(&mut event);
-    let encrypted = match encrypt_observer_payload(keys, owner_pubkey, &event) {
+    let encrypted = match nostr::nips::nip44::encrypt(
+        keys.secret_key(),
+        recipient_pubkey,
+        plaintext,
+        nostr::nips::nip44::Version::V2,
+    ) {
         Ok(encrypted) => encrypted,
         Err(error) => {
             tracing::warn!("failed to encrypt relay observer event: {error}");
@@ -2262,7 +2351,7 @@ async fn publish_relay_observer_event(
         }
     };
     let builder = match buzz_sdk::build_agent_observer_frame(
-        owner_pubkey_hex,
+        recipient_pubkey_hex,
         agent_pubkey_hex,
         OBSERVER_FRAME_TELEMETRY,
         &encrypted,
@@ -2461,7 +2550,7 @@ fn handle_publish_project_owner_announcements_control(
     observer: Option<&observer::ObserverHandle>,
     publisher: RelayEventPublisher,
 ) {
-    let Ok(control) = serde_json::from_value::<ProjectOwnerAnnouncementControl>(payload.clone())
+    let Ok(control) = <ProjectOwnerAnnouncementControl as serde::Deserialize>::deserialize(payload)
     else {
         tracing::warn!("project announcement control frame has an invalid payload");
         return;
@@ -3496,7 +3585,10 @@ async fn tokio_main() -> Result<()> {
     });
     let checkpoint_on_stop = config.checkpoint_on_stop;
     let observer = if config.activity_log {
-        Some(observer::ObserverHandle::with_activity_log())
+        Some(observer::ObserverHandle::for_runtime(
+            true,
+            config.relay_observer,
+        ))
     } else {
         config
             .relay_observer
@@ -4017,7 +4109,7 @@ async fn run_harness(
     let mut stopped_for_account_limit: Option<&'static str> = None;
     loop {
         if let Some(client) = &ctx.sharing {
-            client.recover_abandoned(&queue, &pool);
+            client.recover_abandoned(&queue, &pool).await;
         }
         // Whether buffered work is waiting on a lazy pool. Also gates the
         // retry-deadline sleep arm below: a `Failed` lifecycle keeps its
@@ -4155,6 +4247,9 @@ async fn run_harness(
 
         // Borrow result_rx and join_set simultaneously via split-borrow helper.
         pool.retain_held_scopes(|scope| queue.has_pending_scope(scope));
+        pool.evict_idle_worker_sessions(|scope| {
+            queue.has_pending_scope(scope) || queue.is_scope_in_flight(scope)
+        });
         let hold_deadline = pool.next_hold_deadline(pool::HOLD_BUSY_OWNER_TIMEOUT);
         let pending_jobs = job_notifications
             .as_ref()
@@ -4842,10 +4937,11 @@ async fn run_harness(
                 }
             }
             Some(PoolEvent::Job(id, event)) => {
-                if let Some(queued) = job_notifications
-                    .as_ref()
-                    .and_then(|jobs| jobs.queue_event(&id, *event))
-                {
+                let queued = match job_notifications.as_ref() {
+                    Some(jobs) => jobs.queue_event(&id, *event).await,
+                    None => None,
+                };
+                if let Some(queued) = queued {
                     queue.push(queued);
                     if pool_ready {
                         for (scope, thread_tags) in dispatch_pending(
@@ -6217,9 +6313,9 @@ fn dispatch_pending(
         }
         tracing::debug!(agent = agent.index, channel = %channel_id, scope = %scope.telemetry_label(), affinity_hit, "agent_claimed");
 
-        let batch = lease.batch().clone();
+        let batch = lease.batch_arc();
         let recoverable_batch = match ctx.dedup_mode {
-            DedupMode::Queue => Some(batch.clone()),
+            DedupMode::Queue => Some(Arc::clone(&batch)),
             DedupMode::Drop => None,
         };
 
@@ -6249,17 +6345,25 @@ fn dispatch_pending(
         // Assign ownership before moving the worker into the task. If this is
         // a bounded-hold fork, the new generation immediately invalidates the
         // prior busy worker's copy when that worker eventually returns.
-        let owner_generation = pool.record_scope_owner(scope.clone(), agent.index);
+        let owner_generation =
+            pool.record_scope_owner_with_protected(scope.clone(), agent.index, |candidate| {
+                queue.has_pending_scope(candidate) || queue.is_scope_in_flight(candidate)
+            });
         agent
             .state
             .set_scope_owner_generation(scope.clone(), owner_generation);
+        agent.state.evict_idle_scopes(|candidate| {
+            candidate == &scope
+                || queue.has_pending_scope(candidate)
+                || queue.is_scope_in_flight(candidate)
+        });
 
         // The prompt task records how it routed replies, for the
         // native-steer guard (`EventQueue::in_flight_accepts_steer`).
         let prompt_routing = queue.in_flight_prompt_routing(&scope).unwrap_or_default();
         let handoff_completion = agent.acp.handoff_completion.clone();
         let abort_handle = pool.join_set.spawn(async move {
-            pool::run_prompt_task(
+            pool::run_prompt_task_shared(
                 agent,
                 Some(batch),
                 None,
@@ -7110,7 +7214,7 @@ fn recover_panicked_agent(
                     .map(|item| item.event.id)
                     .collect();
                 if let Some(mut lease) = in_flight_lease.take() {
-                    lease.replace_batch(batch);
+                    lease.replace_batch_arc(batch);
                     match lease.requeue_with_backoff(queue) {
                         queue::RequeueOutcome::DeadLettered(dead) => {
                             drop(spawn_exhaustion_notices(rest_client,&dead,"⚠️ I couldn't process the last request after multiple retries (worker task panicked). Check the thread before resending.".into()));
@@ -7128,7 +7232,7 @@ fn recover_panicked_agent(
                             );
                         }
                     }
-                } else if let Some(dead) = queue.requeue(batch) {
+                } else if let Some(dead) = queue.requeue(Arc::unwrap_or_clone(batch)) {
                     drop(spawn_exhaustion_notices(rest_client,&dead,"⚠️ I couldn't process the last request after multiple retries (worker task panicked). Check the thread before resending.".into()));
                 } else {
                     completion_requeued = ids;
@@ -7579,13 +7683,12 @@ async fn initialize_agent_pool(
                             steering_supported = acp.steering_supported(),
                             "agent initialized"
                         );
-                        acp.observe(
-                            "agent_initialized",
+                        acp.observe_lazy("agent_initialized", || {
                             serde_json::json!({
                                 "agentIndex": i,
-                                "initializeResult": init_result,
-                            }),
-                        );
+                                "initializeResult": &init_result,
+                            })
+                        });
                         let agent_name = normalized_agent_name(&init_result);
                         agent_slots.push(Some(OwnedAgent {
                             index: i,
@@ -7660,13 +7763,12 @@ async fn spawn_and_init(
         Ok(init_result) => {
             tracing::info!("agent initialized: {init_result}");
             let protocol_version = init_result["protocolVersion"].as_u64().unwrap_or(1) as u32;
-            acp.observe(
-                "agent_initialized",
+            acp.observe_lazy("agent_initialized", || {
                 serde_json::json!({
                     "agentIndex": agent_index,
-                    "initializeResult": init_result,
-                }),
-            );
+                    "initializeResult": &init_result,
+                })
+            });
             let agent_name = normalized_agent_name(&init_result);
             Ok((acp, protocol_version, agent_name))
         }
@@ -11808,6 +11910,69 @@ mod observer_publish_queue_tests {
         assert_eq!(published, (1..=200).collect::<Vec<u64>>());
         assert_eq!(queue.dropped_events, 0);
     }
+
+    #[test]
+    fn incremental_batch_envelope_size_matches_exact_json_serialization() {
+        let mut cases = Vec::new();
+        // Mix of None/Some fields, started_at present/absent, unicode & JSON-escaped payloads.
+        cases.push(observer::ObserverEvent {
+            seq: 1,
+            timestamp: "2026-04-29T04:00:01Z".into(),
+            kind: "acp_read".into(),
+            agent_index: Some(0),
+            channel_id: Some("chan-a".into()),
+            session_id: Some("sess-1".into()),
+            turn_id: Some("turn-1".into()),
+            started_at: None,
+            payload: serde_json::json!({ "text": "hello \"world\"\nline2\t🚀" }),
+        });
+        cases.push(observer::ObserverEvent {
+            seq: 987_654_321,
+            timestamp: "2026-04-29T04:00:59.123456Z".into(),
+            kind: "turn_liveness".into(),
+            agent_index: None,
+            channel_id: Some("chan-a".into()),
+            session_id: None,
+            turn_id: None,
+            started_at: Some("2026-04-29T04:00:00Z".into()),
+            payload: serde_json::json!({ "nested": [1, true, null, { "k": "v\\slash" }] }),
+        });
+        cases.push(observer::ObserverEvent {
+            seq: 42,
+            timestamp: "2026-04-29T04:00:42Z".into(),
+            kind: "acp_write".into(),
+            agent_index: Some(12),
+            channel_id: Some("chan-a".into()),
+            session_id: Some("sess-2".into()),
+            turn_id: Some("turn-2".into()),
+            started_at: Some("2026-04-29T04:00:10Z".into()),
+            payload: serde_json::json!({}),
+        });
+
+        let mut picked_inner_bytes = 0usize;
+        for count in 1..=cases.len() {
+            let slice = &cases[..count];
+            let last = slice.last().unwrap();
+            let event_bytes = serialized_len(last);
+            picked_inner_bytes = if count == 1 {
+                event_bytes
+            } else {
+                picked_inner_bytes + 1 + event_bytes
+            };
+            let predicted = batch_envelope_overhead(last) + picked_inner_bytes;
+            let actual = serde_json::to_string(&batch_envelope(slice))
+                .expect("serialize batch envelope")
+                .len();
+            assert_eq!(
+                predicted, actual,
+                "incremental batch byte count diverged at count={count}"
+            );
+        }
+
+        for n in [0usize, 1, 9, 10, 99, 100, 999, 1000, 65_535, 1_048_576] {
+            assert_eq!(elision_marker_len(n), elision_marker(n).len());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -14366,7 +14531,7 @@ mod error_outcome_emission_tests {
                 channel_id: Some(channel_id),
                 scope: Some(scope.clone()),
                 turn_id: "panic-turn-id".to_string(),
-                recoverable_batch: Some(batch),
+                recoverable_batch: Some(Arc::new(batch)),
                 handoff_completion: Default::default(),
                 control_tx: None,
                 steer_tx: None,
@@ -16395,7 +16560,7 @@ mod error_outcome_emission_tests {
                 channel_id: Some(channel_id),
                 scope: Some(scope.clone()),
                 turn_id: "turn-a".into(),
-                recoverable_batch: Some(batch_a),
+                recoverable_batch: Some(Arc::new(batch_a)),
                 handoff_completion: Default::default(),
                 control_tx: None,
                 steer_tx: None,

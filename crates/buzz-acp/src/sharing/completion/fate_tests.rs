@@ -167,7 +167,7 @@ async fn pending_owner_follows_actual_result_and_panic_queue_fates() {
                 channel_id: Some(batch.channel_id),
                 scope: Some(scope.clone()),
                 turn_id: "fate-test".into(),
-                recoverable_batch: Some(batch.clone()),
+                recoverable_batch: Some(Arc::new(batch.clone())),
                 handoff_completion: completion,
                 control_tx: None,
                 steer_tx: None,
@@ -330,7 +330,7 @@ async fn disposed_requeued_handoffs_recover_without_restart() {
                     in_flight_lease: None,
                 },
             );
-            fixture.recover_abandoned(&queue, &pool);
+            fixture.recover_abandoned(&queue, &pool).await;
             fixture.assert_terminal(false).await;
         }
         if mode == "unpolled" {
@@ -346,7 +346,7 @@ async fn disposed_requeued_handoffs_recover_without_restart() {
                     channel_id: Some(fixture.batch.channel_id),
                     scope: Some(fixture.batch.scope.clone()),
                     turn_id: "unpolled".into(),
-                    recoverable_batch: Some(fixture.batch.clone()),
+                    recoverable_batch: Some(Arc::new(fixture.batch.clone())),
                     handoff_completion: Default::default(),
                     control_tx: None,
                     steer_tx: None,
@@ -355,7 +355,7 @@ async fn disposed_requeued_handoffs_recover_without_restart() {
                 },
             );
         }
-        fixture.recover_abandoned(&queue, &pool);
+        fixture.recover_abandoned(&queue, &pool).await;
         fixture
             .assert_terminal(matches!(mode, "cap" | "drain"))
             .await;

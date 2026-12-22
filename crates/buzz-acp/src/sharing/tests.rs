@@ -33,9 +33,9 @@ fn fixture(relay: String, manager: PublicKey, directory: std::path::PathBuf) -> 
             manager,
             handoff_owner: None,
             scope,
-            outbox: Arc::new(tokio::sync::Mutex::new(notices::Outbox::new(directory))),
-            in_flight: Arc::default(),
-            carried: Arc::default(),
+            wake_receipt_path: notices::wake_receipt_path_for(&directory),
+            outbox: Arc::new(Mutex::new(notices::Outbox::new(directory))),
+            wake_state: Arc::default(),
             attributions: Arc::default(),
             turn_running: Arc::default(),
         },
@@ -504,11 +504,9 @@ async fn completion_wake_on_root(
             keys: agent,
             auth_tag_json: None,
         },
-        outbox: Arc::new(tokio::sync::Mutex::new(notices::Outbox::new(
-            directory.join("outbox"),
-        ))),
-        in_flight: Arc::default(),
-        carried: Arc::default(),
+        wake_receipt_path: notices::wake_receipt_path_for(&directory.join("outbox")),
+        outbox: Arc::new(Mutex::new(notices::Outbox::new(directory.join("outbox")))),
+        wake_state: Arc::default(),
         attributions: Arc::default(),
         turn_running: Arc::default(),
     };
@@ -619,7 +617,7 @@ async fn a_flooding_sender_is_bounded_without_starving_other_completions() {
     let earlier: Vec<(String, u64)> = (2..wake_receipts::MAX_RECEIPTS_PER_SENDER)
         .map(|n| (format!("{}/earlier/{n}", peer.public_key()), expires))
         .collect();
-    let path = client.outbox.lock().await.wake_receipt_path();
+    let path = client.wake_receipt_path.clone();
     assert!(wake_receipts::reserve(&path, &earlier, Timestamp::now().as_secs()).unwrap());
     let first = peer_completion(&client, &root, &peer);
     assert!(client.admit_wake_ingress(&first, &mut admitted).await);
@@ -649,7 +647,7 @@ async fn an_acknowledged_wake_replay_is_silent() {
     let wakes = client.prepare_wakes(&mut batch).await.unwrap();
     let hold = client.reserve_wakes(wakes).await.unwrap().unwrap();
     client.acknowledge_wakes(hold).await.unwrap();
-    assert!(client.in_flight.lock().unwrap().is_empty());
+    assert!(client.wake_state.lock().unwrap().in_flight.is_empty());
     assert!(!client.admit_wake_ingress(&completion, &mut admitted).await);
     assert!(refusals(directory.path()).is_empty());
     server.abort();
@@ -825,8 +823,8 @@ for line in sys.stdin:
         Some(true),
         "the continuation turn acknowledges the wake"
     );
-    assert!(client.in_flight.lock().unwrap().is_empty());
-    assert!(client.carried.lock().unwrap().is_empty());
+    assert!(client.wake_state.lock().unwrap().in_flight.is_empty());
+    assert!(client.wake_state.lock().unwrap().carried.is_empty());
     continued.agent.acp.shutdown().await;
     server.abort();
 }
@@ -862,8 +860,7 @@ fn remember(client: &Client, event: &Event, human: &Keys, kind: AttributionKind)
 /// does not.
 fn restarted(client: &Client) -> Client {
     Client {
-        in_flight: Arc::default(),
-        carried: Arc::default(),
+        wake_state: Arc::default(),
         attributions: Arc::default(),
         turn_running: Arc::default(),
         ..client.clone()
@@ -1219,4 +1216,90 @@ async fn duplicate_notice_does_not_claim_the_original_was_refused() {
         .tags
         .iter()
         .any(|tag| tag.as_slice() == ["buzz-handoff-status", "unknown"]));
+}
+
+#[tokio::test]
+async fn wake_receipt_operations_do_not_block_on_outbox_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let (client, completion, server) = completion_wake(60, directory.path()).await;
+    // Hold the outbox mutex on a dedicated OS thread across all wake receipt
+    // operations to verify `wake_receipt_path` never contends on `self.outbox`.
+    let outbox = Arc::clone(&client.outbox);
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let blocker = std::thread::spawn(move || {
+        let _guard = outbox.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().unwrap();
+
+    let (key, _) = client.wake_key(&completion).unwrap();
+    let lookup = client
+        .prior_wake(&key, Timestamp::now().as_secs())
+        .await
+        .unwrap();
+    assert!(lookup.acknowledged.is_none());
+
+    let mut batch = wake_batch(&client, vec![completion.clone()]);
+    let wakes = client.prepare_wakes(&mut batch).await.unwrap();
+    assert_eq!(wakes.len(), 1);
+    let hold = client.reserve_wakes(wakes).await.unwrap().unwrap();
+    client.acknowledge_wakes(hold).await.unwrap();
+
+    let after = client
+        .prior_wake(&key, Timestamp::now().as_secs())
+        .await
+        .unwrap();
+    assert_eq!(after.acknowledged, Some(true));
+    let _ = release_tx.send(());
+    blocker.join().unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn wake_hold_carry_removes_in_flight_entry_and_attributions_are_capped() {
+    let directory = tempfile::tempdir().unwrap();
+    let (client, root, _completion, server) = completion_wake_on_root(60, directory.path()).await;
+
+    // Carrying a wake must clear it from `in_flight` even if it has expired.
+    let expired_key = "expired/key/test".to_string();
+    client
+        .wake_state
+        .lock()
+        .unwrap()
+        .in_flight
+        .insert(expired_key.clone());
+    let hold = WakeHold {
+        wakes: vec![(expired_key.clone(), 0)],
+        state: Arc::clone(&client.wake_state),
+    };
+    hold.carry();
+    {
+        let state = client.wake_state.lock().unwrap();
+        assert!(!state.in_flight.contains(&expired_key));
+        assert!(!state.carried.contains_key(&expired_key));
+    }
+
+    // `remember` must cap `attributions` at `MAX_ATTRIBUTIONS`.
+    let human = Keys::generate();
+    for i in 0..(MAX_ATTRIBUTIONS + 16) {
+        let ev = EventBuilder::new(Kind::Custom(9), format!("msg {i}"))
+            .tags([
+                Tag::parse(["h", &client.scope.channel.to_string()]).unwrap(),
+                Tag::public_key(client.keys.public_key()),
+                Tag::parse(["e", &root.id.to_hex(), "", "root"]).unwrap(),
+            ])
+            .sign_with_keys(&human)
+            .unwrap();
+        client.remember(
+            &ev,
+            Attribution {
+                requester: human.public_key(),
+                kind: AttributionKind::Request,
+            },
+        );
+    }
+    assert!(client.attributions.lock().unwrap().len() <= MAX_ATTRIBUTIONS);
+    server.abort();
 }

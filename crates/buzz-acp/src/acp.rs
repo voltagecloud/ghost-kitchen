@@ -731,20 +731,20 @@ impl AcpClient {
     }
 
     /// Emit a semantic event to the local observer feed, if enabled.
-    pub fn observe(&self, kind: impl Into<String>, payload: serde_json::Value) {
-        let kind = kind.into();
+    ///
+    /// Borrows `payload` so hot-path ACP read/write callers do not clone up to
+    /// 10 MiB JSON-RPC DOMs when no observer is attached.
+    pub fn observe(&self, kind: &str, payload: &serde_json::Value) {
         if kind == "acp_read" {
-            if let Some(state) = self.handoff_completion.get() {
-                state.record(&payload);
-            }
+            self.handoff_completion.record(payload);
         }
         if let Some(recorder) = &self.transcript {
             let mut recorder = recorder
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match kind.as_str() {
-                "acp_read" => recorder.record_read(&payload),
-                "acp_write" => recorder.record_write(&payload),
+            match kind {
+                "acp_read" => recorder.record_read(payload),
+                "acp_write" => recorder.record_write(payload),
                 _ => {}
             }
         }
@@ -753,7 +753,20 @@ impl AcpClient {
                 kind,
                 self.observer_agent_index,
                 &self.observer_context,
-                payload,
+                payload.clone(),
+            );
+        }
+    }
+
+    /// Emit an observer-only semantic event, lazily building its payload only
+    /// when an observer is attached.
+    pub(crate) fn observe_lazy(&self, kind: &str, payload: impl FnOnce() -> serde_json::Value) {
+        if let Some(observer) = &self.observer {
+            observer.emit(
+                kind,
+                self.observer_agent_index,
+                &self.observer_context,
+                payload(),
             );
         }
     }
@@ -952,6 +965,37 @@ impl AcpClient {
         max_duration: std::time::Duration,
     ) -> Result<StopReason, AcpError> {
         let params = build_prompt_params(session_id, prompt_blocks);
+        self.session_prompt_params_with_idle_timeout(session_id, params, idle_timeout, max_duration)
+            .await
+    }
+
+    /// Like [`session_prompt_blocks_with_idle_timeout`](Self::session_prompt_blocks_with_idle_timeout),
+    /// but takes ownership of `prompt_blocks` and drops them immediately after
+    /// building the JSON-RPC params so large prompt buffers are not retained
+    /// across the multi-minute turn `.await`.
+    pub async fn session_prompt_owned_blocks_with_idle_timeout(
+        &mut self,
+        session_id: &str,
+        prompt_blocks: Vec<String>,
+        idle_timeout: std::time::Duration,
+        max_duration: std::time::Duration,
+    ) -> Result<StopReason, AcpError> {
+        let params = {
+            let refs: Vec<&str> = prompt_blocks.iter().map(String::as_str).collect();
+            build_prompt_params(session_id, &refs)
+        };
+        drop(prompt_blocks);
+        self.session_prompt_params_with_idle_timeout(session_id, params, idle_timeout, max_duration)
+            .await
+    }
+
+    async fn session_prompt_params_with_idle_timeout(
+        &mut self,
+        session_id: &str,
+        params: serde_json::Value,
+        idle_timeout: std::time::Duration,
+        max_duration: std::time::Duration,
+    ) -> Result<StopReason, AcpError> {
         let hard_deadline = tokio::time::Instant::now() + max_duration;
         self.current_hard_deadline = Some(hard_deadline);
 
@@ -977,8 +1021,13 @@ impl AcpClient {
             "params": params,
         });
 
-        tracing::debug!(target: "acp::wire", "→ {}", &serde_json::to_string(&msg).unwrap_or_default());
-        if let Err(e) = self.write_ndjson(&msg).await {
+        if tracing::enabled!(target: "acp::wire", tracing::Level::DEBUG) {
+            tracing::debug!(target: "acp::wire", "→ {}", &serde_json::to_string(&msg).unwrap_or_default());
+        }
+        let write_result = self.write_ndjson(&msg).await;
+        // Free the serialized prompt JSON DOM before awaiting the agent turn.
+        drop(msg);
+        if let Err(e) = write_result {
             self.last_prompt_id = None;
             self.current_hard_deadline = None;
             return Err(e);
@@ -1263,7 +1312,7 @@ impl AcpClient {
         .await
         .map_err(|_| AcpError::WriteTimeout(WRITE_TIMEOUT))?
         .map_err(AcpError::Io)?;
-        self.observe("acp_write", value.clone());
+        self.observe("acp_write", value);
         Ok(())
     }
 
@@ -1294,13 +1343,18 @@ impl AcpClient {
             "params": params,
         });
 
-        tracing::debug!(target: "acp::wire", "→ {}", &serde_json::to_string(&msg).unwrap_or_default());
+        if tracing::enabled!(target: "acp::wire", tracing::Level::DEBUG) {
+            tracing::debug!(target: "acp::wire", "→ {}", &serde_json::to_string(&msg).unwrap_or_default());
+        }
 
         // Wrap write + read in a single timeout so a hung agent can't block forever.
         // We cannot use an async block that borrows `self` mutably across two awaits
         // inside timeout(), so we sequence them with early-return on timeout.
         let timeout = Self::REQUEST_TIMEOUT;
-        match tokio::time::timeout(timeout, self.write_ndjson(&msg)).await {
+        let write_result = tokio::time::timeout(timeout, self.write_ndjson(&msg)).await;
+        // Free potentially large request DOM (e.g. session/new system prompt) before reading.
+        drop(msg);
+        match write_result {
             Ok(result) => result?,
             Err(_) => return Err(AcpError::Timeout(timeout)),
         }
@@ -1359,7 +1413,9 @@ impl AcpClient {
             "params": params,
         });
 
-        tracing::debug!(target: "acp::wire", "→ (notification) {}", &serde_json::to_string(&msg).unwrap_or_default());
+        if tracing::enabled!(target: "acp::wire", tracing::Level::DEBUG) {
+            tracing::debug!(target: "acp::wire", "→ (notification) {}", &serde_json::to_string(&msg).unwrap_or_default());
+        }
         self.write_ndjson(&msg).await?;
         Ok(())
     }
@@ -1406,13 +1462,12 @@ impl AcpClient {
             let msg: serde_json::Value = match serde_json::from_str(trimmed) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.observe(
-                        "acp_parse_error",
+                    self.observe_lazy("acp_parse_error", || {
                         serde_json::json!({
                             "line": trimmed,
                             "error": e.to_string(),
-                        }),
-                    );
+                        })
+                    });
                     tracing::warn!(
                         target: "acp::wire",
                         "failed to parse line as JSON: {e} — skipping"
@@ -1420,7 +1475,7 @@ impl AcpClient {
                     continue;
                 }
             };
-            self.observe("acp_read", msg.clone());
+            self.observe("acp_read", &msg);
 
             // Check if this is a response to our expected request (has matching id
             // AND no `method` field — a `method` field means it's an agent-initiated
@@ -1645,12 +1700,16 @@ impl AcpClient {
                                 "method": method,
                                 "params": params,
                             });
-                            tracing::debug!(
-                                target: "acp::wire",
-                                "→ {}",
-                                serde_json::to_string(&msg).unwrap_or_default()
-                            );
-                            match self.write_ndjson(&msg).await {
+                            if tracing::enabled!(target: "acp::wire", tracing::Level::DEBUG) {
+                                tracing::debug!(
+                                    target: "acp::wire",
+                                    "→ {}",
+                                    serde_json::to_string(&msg).unwrap_or_default()
+                                );
+                            }
+                            let write_result = self.write_ndjson(&msg).await;
+                            drop(msg);
+                            match write_result {
                                 Ok(()) => {
                                     pending_steer = Some((id, transport, req.ack_tx));
                                 }
@@ -1729,13 +1788,12 @@ impl AcpClient {
                     let msg: serde_json::Value = match serde_json::from_str(trimmed) {
                         Ok(v) => v,
                         Err(e) => {
-                            self.observe(
-                                "acp_parse_error",
+                            self.observe_lazy("acp_parse_error", || {
                                 serde_json::json!({
                                     "line": trimmed,
                                     "error": e.to_string(),
-                                }),
-                            );
+                                })
+                            });
                             tracing::warn!(
                                 target: "acp::wire",
                                 "failed to parse line as JSON: {e} — skipping"
@@ -1743,7 +1801,7 @@ impl AcpClient {
                             continue;
                         }
                     };
-                    self.observe("acp_read", msg.clone());
+                    self.observe("acp_read", &msg);
 
                     let activity_now = Instant::now();
                     idle_deadline = activity_now + idle_timeout;
@@ -2089,7 +2147,8 @@ impl AcpClient {
                 return;
             }
         };
-        match serde_json::from_value::<GooseSessionUpdateNotification>(params.clone()) {
+        use serde::Deserialize;
+        match GooseSessionUpdateNotification::deserialize(params) {
             Ok(notif) => {
                 if let GooseSessionUpdateVariant::UsageUpdate(payload) = &notif.update {
                     tracing::debug!(
@@ -2250,15 +2309,17 @@ impl AcpClient {
             }
         }
         if let Some(adapter) = self.standard_adapter {
-            match serde_json::from_value::<PromptResponseUsage>(result["usage"].clone()) {
-                Ok(usage) => self
-                    .standard_usage
-                    .record_prompt_usage(session_id, usage, adapter),
-                Err(_) if result.get("usage").is_some() => tracing::debug!(
-                    target: "acp::usage",
-                    "session/prompt response contained malformed standard usage"
-                ),
-                Err(_) => {}
+            use serde::Deserialize;
+            if let Some(usage_val) = result.get("usage") {
+                match PromptResponseUsage::deserialize(usage_val) {
+                    Ok(usage) => self
+                        .standard_usage
+                        .record_prompt_usage(session_id, usage, adapter),
+                    Err(_) => tracing::debug!(
+                        target: "acp::usage",
+                        "session/prompt response contained malformed standard usage"
+                    ),
+                }
             }
         }
         Ok(stop_reason)

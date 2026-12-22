@@ -115,7 +115,7 @@ fn decode_core_body(
     let mut candidates_seen = 0usize;
     let mut last_decrypt_err: Option<String> = None;
     for ev_json in arr {
-        let event: Event = match serde_json::from_value(ev_json.clone()) {
+        let event: Event = match <Event as serde::Deserialize>::deserialize(ev_json) {
             Ok(e) => e,
             Err(_) => continue,
         };

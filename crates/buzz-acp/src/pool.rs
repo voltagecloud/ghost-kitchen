@@ -60,6 +60,21 @@ const RECENT_ACTIVITY_WINDOW: Duration = Duration::from_secs(60);
 /// behavior is preferable to an ever-growing channel-policy session ledger.
 const MAX_HYDRATED_THREAD_ROOTS_PER_SCOPE: usize = 1024;
 
+/// Maximum Buzz event IDs remembered per live ACP session scope for context
+/// delta deduplication. Evicting the oldest ID fails open (re-delivering a
+/// distant event at most once) while preventing unbounded per-session growth.
+const MAX_DELIVERED_EVENT_IDS_PER_SCOPE: usize = 4096;
+
+/// Maximum distinct session scopes retained per idle/active ACP worker before
+/// the least-recently-used inactive scope is evicted.
+const MAX_SESSIONS_PER_AGENT: usize = 256;
+
+/// Maximum scope-to-worker affinity records retained in `AgentPool::session_owners`.
+const MAX_SESSION_OWNERS: usize = 1024;
+
+/// Maximum channel/project metadata entries cached by `ChannelInfoResolver`.
+const MAX_CACHED_CHANNEL_INFO: usize = 512;
+
 // FlushBatch and BatchEvent derive Clone (added in queue.rs) so we can store
 // a recoverable copy in TaskMeta for panic recovery in Queue mode.
 
@@ -88,8 +103,9 @@ pub struct TaskMeta {
     pub scope: Option<SessionScope>,
     /// Identifies terminal events when the task panics before returning a result.
     pub turn_id: String,
-    /// Clone of batch for Queue mode panic recovery.
-    pub recoverable_batch: Option<FlushBatch>,
+    /// Shared handle to batch for Queue mode panic recovery (avoids cloning
+    /// the batch when `InFlightBatch` and the prompt task share it).
+    pub recoverable_batch: Option<Arc<FlushBatch>>,
     /// Linear in-flight queue lease owned by this prompt task. `None` for
     /// heartbeat tasks and legacy unit-test fixtures that bypass `flush_queue`.
     pub in_flight_lease: Option<crate::queue::InFlightBatch>,
@@ -127,14 +143,73 @@ pub struct AgentModelCapabilities {
     pub thought_level_config_id: Option<String>,
 }
 
+/// Ring-backed bounded set of event IDs already delivered to a live ACP session.
+#[derive(Default, Clone, Debug)]
+pub struct BoundedEventIdSet {
+    entries: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedEventIdSet {
+    #[cfg(test)]
+    pub fn contains(&self, id: &str) -> bool {
+        self.entries.contains(id)
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn insert(&mut self, id: String) -> bool {
+        if !self.entries.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.entries.len() > MAX_DELIVERED_EVENT_IDS_PER_SCOPE {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn as_set(&self) -> &HashSet<String> {
+        &self.entries
+    }
+}
+
+impl Extend<String> for BoundedEventIdSet {
+    fn extend<I: IntoIterator<Item = String>>(&mut self, iter: I) {
+        for id in iter {
+            self.insert(id);
+        }
+    }
+}
+
+impl FromIterator<String> for BoundedEventIdSet {
+    fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
+        let mut set = Self::default();
+        set.extend(iter);
+        set
+    }
+}
+
 /// Successful deliveries associated with one live channel session.
 #[derive(Default)]
 pub struct ChannelDeliveryState {
     /// Whether a legacy user message has successfully carried standing context.
     pub standing_context_sent: bool,
     /// Buzz event IDs already delivered to this ACP session, either as trigger
-    /// events or conversation context.
-    pub delivered_event_ids: HashSet<String>,
+    /// events or conversation context (bounded ring-backed set).
+    pub delivered_event_ids: BoundedEventIdSet,
     /// Canonical thread roots that have completed a successful context fetch in
     /// this ACP session. Hydrated threads use bounded overfetch so exact event-ID
     /// deduplication does not unnecessarily shrink the new-context window.
@@ -179,10 +254,43 @@ pub struct SessionState {
     /// pool uses this fence to discard that stale provider session before the
     /// worker becomes claimable again.
     scope_owner_generations: HashMap<SessionScope, u64>,
+    /// Monotonic last-used sequence per scope for bounded LRU idle eviction.
+    scope_last_used: HashMap<SessionScope, u64>,
+    scope_access_seq: u64,
 }
 
 impl SessionState {
+    pub(crate) fn touch_scope(&mut self, scope: &SessionScope) {
+        self.scope_access_seq = self.scope_access_seq.wrapping_add(1);
+        self.scope_last_used
+            .insert(scope.clone(), self.scope_access_seq);
+    }
+
+    /// Evict least-recently-used idle scopes when a single worker accumulates
+    /// more than [`MAX_SESSIONS_PER_AGENT`] live sessions. Never evicts any
+    /// scope for which `is_protected` returns `true` (active, in-flight, or
+    /// queued continuations/carryovers); defers eviction if all candidates are
+    /// protected.
+    pub(crate) fn evict_idle_scopes<F>(&mut self, mut is_protected: F)
+    where
+        F: FnMut(&SessionScope) -> bool,
+    {
+        while self.sessions.len() > MAX_SESSIONS_PER_AGENT {
+            let victim = self
+                .sessions
+                .keys()
+                .filter(|scope| !is_protected(scope))
+                .min_by_key(|scope| self.scope_last_used.get(*scope).copied().unwrap_or(0))
+                .cloned();
+            let Some(victim) = victim else {
+                break;
+            };
+            self.invalidate_scope(&victim);
+        }
+    }
+
     pub(crate) fn set_scope_owner_generation(&mut self, scope: SessionScope, generation: u64) {
+        self.touch_scope(&scope);
         self.scope_owner_generations.insert(scope, generation);
     }
 
@@ -209,6 +317,7 @@ impl SessionState {
         self.canvas_sections.remove(scope);
         self.deliveries.remove(scope);
         self.scope_owner_generations.remove(scope);
+        self.scope_last_used.remove(scope);
         self.sessions.remove(scope).is_some()
     }
 
@@ -225,6 +334,7 @@ impl SessionState {
             .chain(self.canvas_sections.keys())
             .chain(self.deliveries.keys())
             .chain(self.scope_owner_generations.keys())
+            .chain(self.scope_last_used.keys())
             .filter(|s| s.channel_id() == *channel_id)
             .cloned()
             .collect::<HashSet<_>>()
@@ -251,6 +361,7 @@ impl SessionState {
         self.canvas_sections.clear();
         self.deliveries.clear();
         self.scope_owner_generations.clear();
+        self.scope_last_used.clear();
     }
 
     pub(crate) fn mark_scope_delivery_success(
@@ -260,6 +371,7 @@ impl SessionState {
         event_ids: impl IntoIterator<Item = String>,
         hydrated_thread_roots: impl IntoIterator<Item = String>,
     ) {
+        self.touch_scope(&scope);
         let delivery = self.deliveries.entry(scope).or_default();
         delivery.standing_context_sent |= standing_context_sent;
         delivery.delivered_event_ids.extend(event_ids);
@@ -780,10 +892,50 @@ pub(crate) struct ProjectLookupError(String);
 
 const PROJECT_INFO_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+#[derive(Debug)]
+struct BoundedLruMap<K, V> {
+    entries: HashMap<K, (u64, Arc<V>)>,
+    seq: u64,
+    cap: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedLruMap<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            seq: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<&Arc<V>> {
+        self.entries.get(key).map(|(_, value)| value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        self.insert_arc(key, Arc::new(value));
+    }
+
+    fn insert_arc(&mut self, key: K, value: Arc<V>) {
+        self.seq = self.seq.wrapping_add(1);
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.cap {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key, (self.seq, value));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChannelInfoResolver {
-    cache: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<Uuid, PromptChannelInfo>>>,
-    projects: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<Uuid, CachedProjectInfo>>>,
+    cache: std::sync::Arc<std::sync::RwLock<BoundedLruMap<Uuid, PromptChannelInfo>>>,
+    projects: std::sync::Arc<std::sync::RwLock<BoundedLruMap<Uuid, CachedProjectInfo>>>,
     rest_client: RestClient,
 }
 
@@ -792,10 +944,10 @@ impl ChannelInfoResolver {
         startup: std::collections::HashMap<Uuid, ChannelInfo>,
         rest_client: RestClient,
     ) -> Self {
-        let cache = startup
-            .into_iter()
-            .filter_map(|(id, info)| {
-                (info.channel_type != "unknown").then_some((
+        let mut cache = BoundedLruMap::new(MAX_CACHED_CHANNEL_INFO);
+        for (id, info) in startup {
+            if info.channel_type != "unknown" {
+                cache.insert(
                     id,
                     PromptChannelInfo {
                         name: info.name,
@@ -803,30 +955,33 @@ impl ChannelInfoResolver {
                         description: info.description,
                         project: None,
                     },
-                ))
-            })
-            .collect();
+                );
+            }
+        }
         Self {
             cache: std::sync::Arc::new(std::sync::RwLock::new(cache)),
-            projects: std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            projects: std::sync::Arc::new(std::sync::RwLock::new(BoundedLruMap::new(
+                MAX_CACHED_CHANNEL_INFO,
+            ))),
             rest_client,
         }
     }
 
     pub async fn resolve_channel_metadata(&self, channel_id: Uuid) -> Option<PromptChannelInfo> {
-        if let Some(info) = self
+        let cached = self
             .cache
             .read()
             .ok()
-            .and_then(|cache| cache.get(&channel_id).cloned())
-        {
-            return Some(info);
+            .and_then(|cache| cache.get(&channel_id).map(Arc::clone));
+        if let Some(info) = cached {
+            return Some((*info).clone());
         }
         let info = fetch_channel_info(channel_id, &self.rest_client).await?;
+        let shared = Arc::new(info);
         if let Ok(mut cache) = self.cache.write() {
-            cache.insert(channel_id, info.clone());
+            cache.insert_arc(channel_id, Arc::clone(&shared));
         }
-        Some(info)
+        Some(Arc::unwrap_or_clone(shared))
     }
 
     /// Resolve channel context for a prompt turn.
@@ -844,7 +999,7 @@ impl ChannelInfoResolver {
             .cache
             .read()
             .ok()
-            .and_then(|cache| cache.get(&channel_id).cloned());
+            .and_then(|cache| cache.get(&channel_id).map(Arc::clone));
         // A cached value makes this a refresh, not first-time discovery: use
         // one bounded attempt so relay degradation cannot add the full retry
         // window to every prompt. Unknown channels still use the retrying lazy
@@ -856,13 +1011,14 @@ impl ChannelInfoResolver {
         };
         let mut info = match refreshed {
             Some(fresh) => {
+                let shared = Arc::new(fresh);
                 if let Ok(mut cache) = self.cache.write() {
-                    cache.insert(channel_id, fresh.clone());
+                    cache.insert_arc(channel_id, Arc::clone(&shared));
                 }
-                fresh
+                Arc::unwrap_or_clone(shared)
             }
             None => match cached {
-                Some(cached) => cached,
+                Some(cached) => (*cached).clone(),
                 None => return Ok(None),
             },
         };
@@ -878,7 +1034,7 @@ impl ChannelInfoResolver {
             .projects
             .read()
             .ok()
-            .and_then(|cache| cache.get(&channel_id).cloned());
+            .and_then(|cache| cache.get(&channel_id).map(Arc::clone));
         if let Some(fresh) = cached
             .as_ref()
             .filter(|cached| cached.fetched_at.elapsed() < PROJECT_INFO_CACHE_TTL)
@@ -888,13 +1044,13 @@ impl ChannelInfoResolver {
         let fetched = match fetch_project_home_for_channel(channel_id, &self.rest_client).await {
             Ok(fetched) => fetched,
             Err(error) => {
-                if let Some(project) = cached.and_then(|stale| stale.value) {
+                if let Some(project) = cached.as_ref().and_then(|stale| stale.value.as_ref()) {
                     tracing::warn!(
                         channel_id = %channel_id,
                         "project context refresh failed; retaining stale project: {}",
                         error.0
                     );
-                    return Ok(Some(project));
+                    return Ok(Some(project.clone()));
                 }
                 return Err(error);
             }
@@ -1012,7 +1168,22 @@ impl AgentPool {
     /// generation that the caller must install on the checked-out worker.
     /// Returning workers are accepted only while this exact
     /// `(worker, generation)` pair remains authoritative.
+    #[cfg(test)]
     pub fn record_scope_owner(&mut self, scope: SessionScope, agent_index: usize) -> u64 {
+        self.record_scope_owner_with_protected(scope, agent_index, |_| false)
+    }
+
+    /// Record `agent_index` as the authoritative owner of `scope` while
+    /// preserving any queued/in-flight/protected scopes from LRU eviction.
+    pub(crate) fn record_scope_owner_with_protected<F>(
+        &mut self,
+        scope: SessionScope,
+        agent_index: usize,
+        mut is_protected: F,
+    ) -> u64
+    where
+        F: FnMut(&SessionScope) -> bool,
+    {
         let generation = self.next_scope_owner_generation;
         self.next_scope_owner_generation = self.next_scope_owner_generation.wrapping_add(1);
         if self.next_scope_owner_generation == 0 {
@@ -1023,13 +1194,57 @@ impl AgentPool {
             self.session_owners.clear();
         }
         self.session_owners.insert(
-            scope,
+            scope.clone(),
             SessionOwner {
                 agent_index,
                 generation,
             },
         );
+        while self.session_owners.len() > MAX_SESSION_OWNERS {
+            let victim = self
+                .session_owners
+                .iter()
+                .filter(|(s, _)| {
+                    *s != &scope
+                        && !self.held_since.contains_key(*s)
+                        && !self
+                            .task_map
+                            .values()
+                            .any(|meta| meta.scope.as_ref() == Some(*s))
+                        && !is_protected(s)
+                })
+                .min_by_key(|(_, owner)| owner.generation)
+                .map(|(s, owner)| (s.clone(), owner.agent_index));
+            let Some((evicted_scope, evicted_agent)) = victim else {
+                break;
+            };
+            self.session_owners.remove(&evicted_scope);
+            if let Some(Some(agent)) = self.agents.get_mut(evicted_agent) {
+                agent.state.invalidate_scope(&evicted_scope);
+            }
+        }
         generation
+    }
+
+    /// Evict excess idle sessions from every currently idle worker while
+    /// protecting held, running, and caller-supplied queued/in-flight scopes.
+    pub(crate) fn evict_idle_worker_sessions<F>(&mut self, mut is_protected: F)
+    where
+        F: FnMut(&SessionScope) -> bool,
+    {
+        let held_since = &self.held_since;
+        let task_map = &self.task_map;
+        for slot in &mut self.agents {
+            if let Some(agent) = slot.as_mut() {
+                agent.state.evict_idle_scopes(|scope| {
+                    held_since.contains_key(scope)
+                        || task_map
+                            .values()
+                            .any(|meta| meta.scope.as_ref() == Some(scope))
+                        || is_protected(scope)
+                });
+            }
+        }
     }
 
     /// True when this scope should be **held** (left queued) rather than
@@ -1782,15 +1997,14 @@ async fn create_session_and_apply_model(
                         // pending-ack flag so the idle path (which already acked
                         // `switched` immediately) does not double-emit.
                         if pending_ack {
-                            agent.acp.observe(
-                                "control_result",
+                            agent.acp.observe_lazy("control_result", || {
                                 serde_json::json!({
                                     "type": "switch_model",
                                     "status": "switched",
                                     "modelId": desired,
                                     "requestId": agent.desired_model_request_id,
-                                }),
-                            );
+                                })
+                            });
                         }
                         Some(switch_result)
                     }
@@ -1800,8 +2014,7 @@ async fn create_session_and_apply_model(
                         // failure so the Desktop ModelPicker rejects the live pick
                         // instead of falsely reporting success, and preserve the
                         // pre-switch capabilities the session is really running.
-                        agent.acp.observe(
-                            "control_result",
+                        agent.acp.observe_lazy("control_result", || {
                             serde_json::json!({
                                 "type": "switch_model",
                                 "status": "failure",
@@ -1810,8 +2023,8 @@ async fn create_session_and_apply_model(
                                 // correlate this late frame to the operation
                                 // that fired it, and ignore replayed results.
                                 "requestId": agent.desired_model_request_id,
-                            }),
-                        );
+                            })
+                        });
                         None
                     }
                 }
@@ -1825,16 +2038,15 @@ async fn create_session_and_apply_model(
                 // pick rather than silently no-op. On the busy path the turn has
                 // already been cancelled+requeued by the time we get here, so the
                 // turn restarts on the unchanged model and the user is told no.
-                agent.acp.observe(
-                    "control_result",
+                agent.acp.observe_lazy("control_result", || {
                     serde_json::json!({
                         "type": "switch_model",
                         "status": "unsupported_model",
                         "modelId": desired,
                         // Echo the pick's request_id (see the failure arm).
                         "requestId": agent.desired_model_request_id,
-                    }),
-                );
+                    })
+                });
                 None
             }
         }
@@ -1869,7 +2081,7 @@ async fn create_session_and_apply_model(
     // carries the pre-set `currentValue`, so patch the applied option to the
     // value the session is actually running. A rejected effort or a model with
     // no `thought_level` option leaves the snapshot untouched.
-    let config_options_for_cache = {
+    agent.acp.observe_lazy("session_config_captured", || {
         let mut opts = effort_snapshot
             .get("configOptions")
             .cloned()
@@ -1879,12 +2091,8 @@ async fn create_session_and_apply_model(
                 patch_config_option_current_value(&mut opts, config_id, value);
             }
         }
-        opts
-    };
-    agent.acp.observe(
-        "session_config_captured",
         serde_json::json!({
-            "configOptions": config_options_for_cache,
+            "configOptions": opts,
             "modes": resp.raw.get("modes").cloned().unwrap_or(serde_json::Value::Null),
             // `models` must come from the SAME snapshot as configOptions — the
             // post-switch snapshot on a successful switch, session/new otherwise.
@@ -1898,8 +2106,8 @@ async fn create_session_and_apply_model(
             // Pair identity for the desktop session-config cache, which is
             // keyed by (agent, relay) like the lifecycle frames.
             "relayUrl": ctx.relay_url,
-        }),
-    );
+        })
+    });
 
     agent.acp.set_permission_mode(ctx.permission_mode);
     // Apply permission mode if not the agent's built-in default AND the agent
@@ -2459,8 +2667,32 @@ use result::send_prompt_result;
 /// abort and the caller uses `task_map` to recover the agent index.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_prompt_task(
+    agent: OwnedAgent,
+    batch: Option<FlushBatch>,
+    prompt_text: Option<String>,
+    ctx: Arc<PromptContext>,
+    result_tx: mpsc::UnboundedSender<PromptResult>,
+    control_rx: Option<tokio::sync::oneshot::Receiver<ControlSignal>>,
+    turn_id: String,
+    prompt_routing: crate::queue::PromptRouting,
+) {
+    run_prompt_task_shared(
+        agent,
+        batch.map(Arc::new),
+        prompt_text,
+        ctx,
+        result_tx,
+        control_rx,
+        turn_id,
+        prompt_routing,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_prompt_task_shared(
     mut agent: OwnedAgent,
-    mut batch: Option<FlushBatch>,
+    mut batch: Option<Arc<FlushBatch>>,
     prompt_text: Option<String>,
     ctx: Arc<PromptContext>,
     result_tx: mpsc::UnboundedSender<PromptResult>,
@@ -2500,9 +2732,7 @@ pub async fn run_prompt_task(
     }
     // The start frame is ephemeral. A later heartbeat must identify the
     // same prompts if the gateway missed it during a reconnect.
-    agent
-        .acp
-        .observe("turn_started", turn_started_payload.clone());
+    agent.acp.observe("turn_started", &turn_started_payload);
 
     // NIP-AT: record this thread turn's ACP traffic and publish it, encrypted
     // to the owner and each live gateway, when the task ends on any path.
@@ -2568,7 +2798,7 @@ pub async fn run_prompt_task(
     let _handoff_completion = crate::sharing::completion::Guard::begin(
         &mut agent.acp,
         ctx.sharing.clone(),
-        batch.as_ref(),
+        batch.as_deref(),
         ctx.transcript_tasks.clone(),
     );
 
@@ -2586,25 +2816,30 @@ pub async fn run_prompt_task(
                 .any(crate::job_notifications::is_local_prompt)
         });
     let mut verified_requesters: HashMap<nostr::EventId, nostr::PublicKey> = HashMap::new();
-    if let (true, Some(pending)) = (requires_admission, &mut batch) {
-        let (denied, requesters) = dispatch_refusal_with_requester(&ctx, pending).await;
-        verified_requesters = requesters;
-        if let Some(reason) = denied {
-            send_prompt_result(
-                liveness_guard,
-                &result_tx,
-                &turn_id,
-                agent,
-                source,
-                PromptOutcome::Error(AcpError::TaskPermission(reason)),
-                requeue_batch_if_queue(
-                    &ctx,
-                    batch.filter(|pending| {
-                        !pending.events.is_empty() || !pending.cancelled_events.is_empty()
-                    }),
-                ),
-            );
-            return;
+    if requires_admission {
+        if let Some(batch_arc) = batch.as_mut() {
+            let (denied, requesters) = {
+                let pending = Arc::make_mut(batch_arc);
+                dispatch_refusal_with_requester(&ctx, pending).await
+            };
+            verified_requesters = requesters;
+            if let Some(reason) = denied {
+                send_prompt_result(
+                    liveness_guard,
+                    &result_tx,
+                    &turn_id,
+                    agent,
+                    source,
+                    PromptOutcome::Error(AcpError::TaskPermission(reason)),
+                    requeue_batch_arc_if_queue(
+                        &ctx,
+                        batch.filter(|pending| {
+                            !pending.events.is_empty() || !pending.cancelled_events.is_empty()
+                        }),
+                    ),
+                );
+                return;
+            }
         }
     }
 
@@ -2619,7 +2854,7 @@ pub async fn run_prompt_task(
                 agent,
                 source,
                 PromptOutcome::Error(AcpError::HandoffAdmissionRetry(reason.to_string())),
-                requeue_batch_if_queue(&ctx, batch),
+                requeue_batch_arc_if_queue(&ctx, batch),
             );
             return;
         }
@@ -2645,44 +2880,53 @@ pub async fn run_prompt_task(
                     agent,
                     source,
                     PromptOutcome::ProjectContextIndeterminate(error.0),
-                    requeue_batch_if_queue(&ctx, batch),
+                    requeue_batch_arc_if_queue(&ctx, batch),
                 );
                 return;
             }
         },
         PromptSource::Heartbeat => None,
     };
-    let prepared_wakes = if let (Some(sharing), Some(pending)) = (&ctx.sharing, &mut batch) {
-        match sharing.prepare_wakes(pending).await {
-            Ok(wakes) if !pending.events.is_empty() || !pending.cancelled_events.is_empty() => {
-                wakes
+    let prepared_wakes = if let Some(sharing) = &ctx.sharing {
+        if let Some(batch_arc) = batch.as_mut() {
+            let wake_result = {
+                let pending = Arc::make_mut(batch_arc);
+                sharing.prepare_wakes(pending).await.map(|wakes| {
+                    let is_empty = pending.events.is_empty() && pending.cancelled_events.is_empty();
+                    (wakes, is_empty)
+                })
+            };
+            match wake_result {
+                Ok((wakes, false)) => wakes,
+                Ok((_, true)) => {
+                    send_prompt_result(
+                        liveness_guard,
+                        &result_tx,
+                        &turn_id,
+                        agent,
+                        source,
+                        PromptOutcome::Ok(StopReason::EndTurn),
+                        None,
+                    );
+                    return;
+                }
+                Err(_) => {
+                    send_prompt_result(
+                        liveness_guard,
+                        &result_tx,
+                        &turn_id,
+                        agent,
+                        source,
+                        PromptOutcome::Error(AcpError::HandoffAdmissionRetry(
+                            "peer wake receipts are unavailable".into(),
+                        )),
+                        requeue_batch_arc_if_queue(&ctx, batch),
+                    );
+                    return;
+                }
             }
-            Ok(_) => {
-                send_prompt_result(
-                    liveness_guard,
-                    &result_tx,
-                    &turn_id,
-                    agent,
-                    source,
-                    PromptOutcome::Ok(StopReason::EndTurn),
-                    None,
-                );
-                return;
-            }
-            Err(_) => {
-                send_prompt_result(
-                    liveness_guard,
-                    &result_tx,
-                    &turn_id,
-                    agent,
-                    source,
-                    PromptOutcome::Error(AcpError::HandoffAdmissionRetry(
-                        "peer wake receipts are unavailable".into(),
-                    )),
-                    requeue_batch_if_queue(&ctx, batch),
-                );
-                return;
-            }
+        } else {
+            Vec::new()
         }
     } else {
         Vec::new()
@@ -2883,8 +3127,9 @@ pub async fn run_prompt_task(
     let (session_id, is_new_session) = match &source {
         PromptSource::Channel(scope) => {
             let cid = &scope.channel_id();
-            if let Some(sid) = agent.state.sessions.get(scope) {
-                (sid.clone(), false)
+            if let Some(sid) = agent.state.sessions.get(scope).cloned() {
+                agent.state.touch_scope(scope);
+                (sid, false)
             } else {
                 // The title includes channel and, for thread sessions, the
                 // canonical root prefix so sibling sessions are distinguishable.
@@ -2915,6 +3160,10 @@ pub async fn run_prompt_task(
                             .state
                             .deliveries
                             .insert(scope.clone(), ChannelDeliveryState::default());
+                        agent.state.touch_scope(scope);
+                        // Idle-scope eviction runs in the main dispatch/return
+                        // loop where `EventQueue::has_pending_scope` is visible
+                        // so queued continuations and carryovers are never evicted.
                         // Seed a zero usage baseline: buzz-acp spawned this session
                         // so prior usage is zero by definition — first turn is reliable.
                         agent.acp.notify_session_spawned(&sid);
@@ -2939,7 +3188,7 @@ pub async fn run_prompt_task(
                             agent,
                             source,
                             PromptOutcome::AgentExited,
-                            requeue_batch_if_queue(&ctx, batch),
+                            requeue_batch_arc_if_queue(&ctx, batch),
                         );
                         return;
                     }
@@ -2953,7 +3202,7 @@ pub async fn run_prompt_task(
                             agent,
                             source,
                             PromptOutcome::Error(e),
-                            requeue_batch_if_queue(&ctx, batch),
+                            requeue_batch_arc_if_queue(&ctx, batch),
                         );
                         return;
                     }
@@ -3021,13 +3270,12 @@ pub async fn run_prompt_task(
     // Backfill liveness's shared session ID so ticks after this point carry
     // it too, matching every other observer frame for this turn.
     liveness_guard.set_session_id(session_id.clone());
-    agent.acp.observe(
-        "session_resolved",
+    agent.acp.observe_lazy("session_resolved", || {
         serde_json::json!({
             "sessionId": session_id,
             "isNewSession": is_new_session,
-        }),
-    );
+        })
+    });
 
     // Standing context is fixed for the life of a session. Agents with
     // systemPrompt support already hold it from session/new; legacy agents
@@ -3119,7 +3367,7 @@ pub async fn run_prompt_task(
                         agent,
                         source,
                         PromptOutcome::AgentExited,
-                        requeue_batch_if_queue(&ctx, batch),
+                        requeue_batch_arc_if_queue(&ctx, batch),
                     );
                     return;
                 }
@@ -3156,7 +3404,7 @@ pub async fn run_prompt_task(
                                 agent,
                                 source,
                                 PromptOutcome::AgentExited,
-                                requeue_batch_if_queue(&ctx, batch),
+                                requeue_batch_arc_if_queue(&ctx, batch),
                             );
                             return;
                         }
@@ -3175,7 +3423,7 @@ pub async fn run_prompt_task(
                         agent,
                         source,
                         PromptOutcome::Timeout(TimeoutKind::Idle),
-                        requeue_batch_if_queue(&ctx, batch),
+                        requeue_batch_arc_if_queue(&ctx, batch),
                     );
                     return;
                 }
@@ -3194,7 +3442,7 @@ pub async fn run_prompt_task(
                         agent,
                         source,
                         PromptOutcome::Timeout(TimeoutKind::Hard { recently_active }),
-                        requeue_batch_if_queue(&ctx, batch),
+                        requeue_batch_arc_if_queue(&ctx, batch),
                     );
                     return;
                 }
@@ -3211,7 +3459,7 @@ pub async fn run_prompt_task(
                         agent,
                         source,
                         PromptOutcome::Error(e),
-                        requeue_batch_if_queue(&ctx, batch),
+                        requeue_batch_arc_if_queue(&ctx, batch),
                     );
                     return;
                 }
@@ -3260,7 +3508,7 @@ pub async fn run_prompt_task(
     } else if let Some(ref b) = batch {
         // Project authority was resolved before any ACP session boundary above;
         // reuse that exact typed result for prompt formatting.
-        let channel_info = resolved_channel_info.clone();
+        let channel_info = resolved_channel_info.as_ref();
 
         let is_dm = prompt_is_dm;
         let context_target = resolve_context_target(b, is_dm);
@@ -3281,20 +3529,20 @@ pub async fn run_prompt_task(
             .chain(b.cancelled_events.iter())
             .map(|event| event.event.id.to_hex())
             .collect();
-        let delivered_ids = agent
+        let empty_delivered_ids = HashSet::new();
+        let delivered_ids: &HashSet<String> = agent
             .state
             .deliveries
             .get(&b.scope)
-            .map(|delivery| &delivery.delivered_event_ids)
-            .cloned()
-            .unwrap_or_default();
+            .map(|delivery| delivery.delivered_event_ids.as_set())
+            .unwrap_or(&empty_delivered_ids);
         let conversation_context = if ctx.context_message_limit > 0 {
             fetch_conversation_context_for_target(
                 b.channel_id,
                 &context_target,
                 &ctx,
                 thread_context_is_hydrated,
-                &delivered_ids,
+                delivered_ids,
             )
             .await
         } else {
@@ -3312,7 +3560,7 @@ pub async fn run_prompt_task(
                     .any(|event_id| delivered_ids.contains(event_id))
             });
         let conversation_context =
-            conversation_context_delta(conversation_context, &delivered_ids, &rendered_batch_ids);
+            conversation_context_delta(conversation_context, delivered_ids, &rendered_batch_ids);
         pending_delivered_event_ids.extend(rendered_batch_ids);
         pending_delivered_event_ids.extend(conversation_context_event_ids(
             conversation_context.as_ref(),
@@ -3389,7 +3637,7 @@ pub async fn run_prompt_task(
                 shared_memory: standing.shared_memory,
                 requester_memory: requester_memory.as_deref(),
                 huddle_instructions: standing.huddle_instructions,
-                channel_info: channel_info.as_ref(),
+                channel_info,
                 conversation_context: conversation_context.as_ref(),
                 conversation_context_had_session_events,
                 profile_lookup: profile_lookup.as_ref(),
@@ -3402,10 +3650,11 @@ pub async fn run_prompt_task(
             },
         );
         // Name the requester of an admitted shared turn.
-        if let Some(section) = ctx.sharing.as_ref().and_then(|sharing| {
-            let events: Vec<_> = b.events.iter().map(|e| e.event.clone()).collect();
-            sharing.attribution_section(&events)
-        }) {
+        if let Some(section) = ctx
+            .sharing
+            .as_ref()
+            .and_then(|sharing| sharing.attribution_section(b.events.iter().map(|e| &e.event)))
+        {
             sections.push(section);
         }
         sections
@@ -3441,15 +3690,15 @@ pub async fn run_prompt_task(
     // own block. Per-section blocks let the observer size trimmer elide a
     // section body in place while every `[Header]` line survives at the head
     // of its own leaf — so the "Prompt context" panel counts every section.
-    let prompt_blocks: Vec<&str> = match slash_command {
-        Some(ref cmd) => std::iter::once(cmd.as_str())
-            .chain(prompt_sections.iter().map(String::as_str))
-            .collect(),
-        None => prompt_sections.iter().map(String::as_str).collect(),
-    };
-    let prompt_bytes: usize = prompt_blocks.iter().map(|block| block.len()).sum();
+    let mut prompt_blocks_owned =
+        Vec::with_capacity(prompt_sections.len() + usize::from(slash_command.is_some()));
+    if let Some(cmd) = slash_command {
+        prompt_blocks_owned.push(cmd);
+    }
+    prompt_blocks_owned.extend(prompt_sections);
+    let prompt_bytes: usize = prompt_blocks_owned.iter().map(String::len).sum();
     let has_standing_context = match &source {
-        PromptSource::Channel(_) => !standing.sections().is_empty(),
+        PromptSource::Channel(_) => !standing.is_empty(),
         PromptSource::Heartbeat => ctx.base_prompt.is_some(),
     };
     let standing_context_included =
@@ -3461,14 +3710,13 @@ pub async fn run_prompt_task(
         delivered_event_delta = pending_delivered_event_ids.len(),
         "prompt context delivery"
     );
-    agent.acp.observe(
-        "prompt_context_delivery",
+    agent.acp.observe_lazy("prompt_context_delivery", || {
         serde_json::json!({
             "promptBytes": prompt_bytes,
             "standingContextIncluded": standing_context_included,
             "eventDeltaCount": pending_delivered_event_ids.len(),
-        }),
-    );
+        })
+    });
 
     // Turn start, labelled exactly as `log_stop_reason` labels the end, so a
     // log reads as start/stop pairs. Purely observational: an unpaired start is
@@ -3487,10 +3735,12 @@ pub async fn run_prompt_task(
     // (control_rx=None) take the simple await path — they are not controllable.
     //
     // Name this turn's requests for job submissions before the model runs.
-    // Dropped when this task returns, which marks the turn ended.
-    let _job_turn = match (&ctx.callback_scope, &batch) {
+    // Ended explicitly on async exit paths (offloaded to spawn_blocking);
+    // Drop acts as a synchronous fallback on panic/cancellation.
+    let mut job_turn = match (&ctx.callback_scope, &batch) {
         (Some(callback), Some(pending)) => {
             crate::job_notifications::begin_turn(callback, &pending.scope, &pending.events)
+                .await
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, "job wakes are unavailable for this turn");
                     None
@@ -3503,6 +3753,9 @@ pub async fn run_prompt_task(
         Some(sharing) => match sharing.reserve_wakes(prepared_wakes).await {
             Ok(Some(hold)) => Some(hold),
             _ => {
+                if let Some(turn) = job_turn.take() {
+                    turn.end().await;
+                }
                 send_prompt_result(
                     liveness_guard,
                     &result_tx,
@@ -3512,7 +3765,7 @@ pub async fn run_prompt_task(
                     PromptOutcome::Error(AcpError::HandoffAdmissionRetry(
                         "peer wake reservation changed before dispatch".into(),
                     )),
-                    requeue_batch_if_queue(&ctx, batch),
+                    requeue_batch_arc_if_queue(&ctx, batch),
                 );
                 return;
             }
@@ -3533,16 +3786,16 @@ pub async fn run_prompt_task(
     let progress_turn = ctx
         .progress
         .as_ref()
-        .zip(summary_route(batch.as_ref()).filter(|_| channel_thread))
+        .zip(summary_route(batch.as_deref()).filter(|_| channel_thread))
         .map(|(reporter, (channel, root))| reporter.begin_turn(channel, root));
     let prompt_result = match control_rx {
         None => {
             // Heartbeat / non-cancellable path.
             tokio::select! {
                 biased;
-                result = agent.acp.session_prompt_blocks_with_idle_timeout(
+                result = agent.acp.session_prompt_owned_blocks_with_idle_timeout(
                     &session_id,
-                    &prompt_blocks,
+                    prompt_blocks_owned,
                     ctx.idle_timeout,
                     ctx.max_turn_duration,
                 ) => result,
@@ -3551,9 +3804,9 @@ pub async fn run_prompt_task(
         Some(rx) => {
             tokio::select! {
                             biased;
-                            result = agent.acp.session_prompt_blocks_with_idle_timeout(
+                            result = agent.acp.session_prompt_owned_blocks_with_idle_timeout(
                                 &session_id,
-                                &prompt_blocks,
+                                prompt_blocks_owned,
                                 ctx.idle_timeout,
                                 ctx.max_turn_duration,
                             ) => result,
@@ -3585,13 +3838,19 @@ pub async fn run_prompt_task(
                                         Ok(stop_reason) => {
                                             log_stop_reason(&source, &stop_reason);
                                             agent.state.invalidate(&source);
-                                            let retry_batch =
-                                                requeue_cancelled_batch(&ctx, control_signal, batch);
+                                            let retry_batch = requeue_cancelled_batch(
+                                                &ctx,
+                                                control_signal,
+                                                batch.map(Arc::unwrap_or_clone),
+                                            );
                                             // This cancel is the harness's own: the requeued
                                             // batch re-presents the delivered wake, and its
                                             // turn takes over the reservation.
                                             if let (Some(hold), Some(_)) = (wake_hold.take(), &retry_batch) {
                                                 hold.carry();
+                                            }
+                                            if let Some(turn) = job_turn.take() {
+                                                turn.end().await;
                                             }
 
                                             let usage = agent.acp.take_turn_usage();
@@ -3623,12 +3882,15 @@ pub async fn run_prompt_task(
                                                 &ctx,
                                                 error,
                                                 control_signal,
-                                                batch,
+                                                batch.map(Arc::unwrap_or_clone),
                                             );
                                             if failure.invalidate_all {
                                                 agent.state.invalidate_all();
                                             } else {
                                                 agent.state.invalidate(&source);
+                                            }
+                                            if let Some(turn) = job_turn.take() {
+                                                turn.end().await;
                                             }
 
                                             let usage = agent.acp.take_turn_usage();
@@ -3703,6 +3965,9 @@ pub async fn run_prompt_task(
                                             tracing::warn!("could not persist peer completion acknowledgement");
                                         }
                                     }
+                                    if let Some(turn) = job_turn.take() {
+                                        turn.end().await;
+                                    }
                                     let usage = agent.acp.take_turn_usage();
                                     publish_agent_turn_metric(
                                         &ctx,
@@ -3729,6 +3994,10 @@ pub async fn run_prompt_task(
         }
     };
 
+    if let Some(turn) = job_turn.take() {
+        turn.end().await;
+    }
+
     if let (Ok(_), Some(turn)) = (&prompt_result, progress_turn) {
         turn.finish(agent.acp.turn_text());
     }
@@ -3736,7 +4005,7 @@ pub async fn run_prompt_task(
     // A deliberate cancel returned earlier and keeps a job wake for its
     // continuation.
     if prompt_result.is_err() {
-        batch = drop_job_wakes(batch);
+        batch = drop_job_wakes_arc(batch);
     }
 
     if let (true, Some(callback), Some(pending)) =
@@ -3750,7 +4019,10 @@ pub async fn run_prompt_task(
             .chain(&pending.cancelled_events)
             .filter(|event| crate::job_notifications::is_local_prompt(event))
         {
-            if crate::job_notifications::acknowledge(callback, item).is_err() {
+            if crate::job_notifications::acknowledge(callback, item)
+                .await
+                .is_err()
+            {
                 tracing::warn!(event_id = %item.event.id, "could not persist worker callback acknowledgement");
             }
         }
@@ -3876,7 +4148,7 @@ pub async fn run_prompt_task(
                 agent,
                 source,
                 PromptOutcome::AgentExited,
-                requeue_batch_if_queue(&ctx, batch),
+                requeue_batch_arc_if_queue(&ctx, batch),
             );
         }
         Err(AcpError::IdleTimeout(_)) => {
@@ -3911,7 +4183,7 @@ pub async fn run_prompt_task(
                         agent,
                         source,
                         PromptOutcome::Timeout(TimeoutKind::Idle),
-                        requeue_batch_if_queue(&ctx, batch),
+                        requeue_batch_arc_if_queue(&ctx, batch),
                     );
                 }
                 Err(AcpError::AgentExited) => {
@@ -3938,7 +4210,7 @@ pub async fn run_prompt_task(
                         agent,
                         source,
                         PromptOutcome::AgentExited,
-                        requeue_batch_if_queue(&ctx, batch),
+                        requeue_batch_arc_if_queue(&ctx, batch),
                     );
                 }
                 Err(e) => {
@@ -3964,7 +4236,7 @@ pub async fn run_prompt_task(
                         agent,
                         source,
                         PromptOutcome::Timeout(TimeoutKind::Idle),
-                        requeue_batch_if_queue(&ctx, batch),
+                        requeue_batch_arc_if_queue(&ctx, batch),
                     );
                 }
             }
@@ -3994,7 +4266,7 @@ pub async fn run_prompt_task(
                 agent,
                 source,
                 PromptOutcome::Timeout(TimeoutKind::Hard { recently_active }),
-                requeue_batch_if_queue(&ctx, batch),
+                requeue_batch_arc_if_queue(&ctx, batch),
             );
         }
         Err(e) => {
@@ -4022,7 +4294,7 @@ pub async fn run_prompt_task(
                 agent,
                 source,
                 PromptOutcome::Error(e),
-                requeue_batch_if_queue(&ctx, batch),
+                requeue_batch_arc_if_queue(&ctx, batch),
             );
         }
     }
@@ -4216,7 +4488,7 @@ fn huddle_instructions_from_query_response(
     owner: &nostr::PublicKey,
 ) -> Option<String> {
     let raw = events.first()?;
-    let event = serde_json::from_value::<nostr::Event>(raw.clone()).ok()?;
+    let event = <nostr::Event as serde::Deserialize>::deserialize(raw).ok()?;
     event.verify().ok()?;
     let channel_id = channel_id.to_string();
     if event.pubkey != *owner
@@ -4312,7 +4584,7 @@ pub(crate) fn canvas_section_from_query_response(
 
     // Deserialise as a complete Nostr Event. Partial objects (missing pubkey,
     // sig, kind, or tags) are rejected here rather than trusted implicitly.
-    let event = match serde_json::from_value::<nostr::Event>(raw.clone()) {
+    let event = match <nostr::Event as serde::Deserialize>::deserialize(raw) {
         Ok(ev) => ev,
         Err(err) => {
             tracing::warn!(
@@ -4866,7 +5138,8 @@ where
         };
         let page = fetch_with_retry(|| async {
             match timeout(CONTEXT_FETCH_TIMEOUT, query(filters.clone())).await {
-                Ok(Ok(json)) => json.as_array().cloned(),
+                Ok(Ok(serde_json::Value::Array(arr))) => Some(arr),
+                Ok(Ok(_)) => None,
                 Ok(Err(e)) => {
                     tracing::warn!(
                         channel_id = %channel_id,
@@ -5532,6 +5805,17 @@ fn requeue_batch_if_queue(ctx: &PromptContext, batch: Option<FlushBatch>) -> Opt
     }
 }
 
+#[inline]
+fn requeue_batch_arc_if_queue(
+    ctx: &PromptContext,
+    batch: Option<Arc<FlushBatch>>,
+) -> Option<FlushBatch> {
+    match ctx.dedup_mode {
+        DedupMode::Queue => batch.map(Arc::unwrap_or_clone),
+        DedupMode::Drop => None,
+    }
+}
+
 /// Map a cancelling [`ControlSignal`] to the [`CancelReason`] that should frame
 /// the merged re-prompt, then requeue the batch (in `Queue` dedup mode) with
 /// that reason stamped onto [`FlushBatch::cancel_reason`]. `Cancel`/`Rotate`
@@ -5616,6 +5900,23 @@ fn classify_control_cancel_failure(
 fn drop_job_wakes(batch: Option<FlushBatch>) -> Option<FlushBatch> {
     let mut pending = batch?;
     for events in [&mut pending.events, &mut pending.cancelled_events] {
+        events.retain(|item| !crate::job_notifications::is_local_prompt(item));
+    }
+    (!pending.events.is_empty() || !pending.cancelled_events.is_empty()).then_some(pending)
+}
+
+fn drop_job_wakes_arc(batch: Option<Arc<FlushBatch>>) -> Option<Arc<FlushBatch>> {
+    let mut pending = batch?;
+    let has_job_wake = pending
+        .events
+        .iter()
+        .chain(&pending.cancelled_events)
+        .any(crate::job_notifications::is_local_prompt);
+    if !has_job_wake {
+        return Some(pending);
+    }
+    let pending_mut = Arc::make_mut(&mut pending);
+    for events in [&mut pending_mut.events, &mut pending_mut.cancelled_events] {
         events.retain(|item| !crate::job_notifications::is_local_prompt(item));
     }
     (!pending.events.is_empty() || !pending.cancelled_events.is_empty()).then_some(pending)
@@ -5787,19 +6088,21 @@ async fn run_turn_liveness(
     ticker.tick().await;
     loop {
         ticker.tick().await;
-        // Nothing awaitable between the lock and the emit: `LivenessGuard::drop`
-        // takes this same lock before its `abort()`, so the guard can only ever
-        // observe this tick fully emitted or not yet started — never mid-emit.
-        let guard = match state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+        // Release `LivenessState` mutex before `observer.emit()` so nested
+        // observer mutex acquisition and `tracing::info!` I/O never run under
+        // the liveness lock.
+        let session_id = {
+            let guard = match state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if guard.closed {
+                return;
+            }
+            guard.session_id.clone()
         };
-        if guard.closed {
-            return;
-        }
-        context.session_id = guard.session_id.clone();
+        context.session_id = session_id;
         observer.emit("turn_liveness", agent_index, &context, payload.clone());
-        drop(guard);
     }
 }
 
@@ -8956,7 +9259,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             conv(ch_a),
             ChannelDeliveryState {
                 standing_context_sent: true,
-                delivered_event_ids: HashSet::from(["event-a".into()]),
+                delivered_event_ids: BoundedEventIdSet::from_iter(["event-a".into()]),
                 hydrated_thread_roots: VecDeque::from(["root-a".into()]),
             },
         );
@@ -8964,7 +9267,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             conv(ch_b),
             ChannelDeliveryState {
                 standing_context_sent: true,
-                delivered_event_ids: HashSet::from(["event-b".into()]),
+                delivered_event_ids: BoundedEventIdSet::from_iter(["event-b".into()]),
                 hydrated_thread_roots: VecDeque::from(["root-b".into()]),
             },
         );
@@ -10174,7 +10477,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             .iter()
             .all(|event| event.payload == serde_json::json!({})));
         assert_eq!(
-            serde_json::to_value(&pings[0]).unwrap()["startedAt"],
+            serde_json::to_value(pings[0].as_ref()).unwrap()["startedAt"],
             started_at,
             "turn start must serialize in the observer envelope"
         );
@@ -12675,13 +12978,14 @@ done"#
             .find(|e| e.kind == "session_config_captured")
             .expect("session_config_captured emitted")
             .payload
+            .clone()
     }
 
     fn control_results(obs: &observer::ObserverHandle) -> Vec<serde_json::Value> {
         obs.snapshot()
             .into_iter()
             .filter(|e| e.kind == "control_result")
-            .map(|e| e.payload)
+            .map(|e| e.payload.clone())
             .collect()
     }
 
@@ -12767,7 +13071,8 @@ done"#
                         event.kind == "acp_write" && event.payload["method"] == "session/new"
                     })
                     .unwrap()
-                    .payload;
+                    .payload
+                    .clone();
                 assert_eq!(request["params"]["_meta"]["sessionTitle"], title);
                 let base = ctx
                     .base_prompt
@@ -13322,6 +13627,67 @@ done"#
             cap["configOptions"].is_null(),
             "an optionless switch caches the target's (empty) options, never the pre-switch model-a options with a patched effort"
         );
+    }
+
+    #[test]
+    fn bounded_delivered_event_ids_and_session_state_idle_eviction() {
+        let mut set = BoundedEventIdSet::default();
+        for i in 0..(MAX_DELIVERED_EVENT_IDS_PER_SCOPE + 25) {
+            assert!(set.insert(format!("ev-{i}")));
+        }
+        assert_eq!(set.len(), MAX_DELIVERED_EVENT_IDS_PER_SCOPE);
+        assert!(
+            !set.contains("ev-0"),
+            "oldest delivered event ID must be evicted past cap"
+        );
+        assert!(!set.contains("ev-24"));
+        assert!(set.contains("ev-25"));
+        assert!(set.contains(&format!("ev-{}", MAX_DELIVERED_EVENT_IDS_PER_SCOPE + 24)));
+
+        // Duplicate insert must not evict an existing entry.
+        assert!(!set.insert("ev-25".into()));
+        assert_eq!(set.len(), MAX_DELIVERED_EVENT_IDS_PER_SCOPE);
+        assert!(set.contains("ev-25"));
+
+        // SessionState LRU idle eviction must respect the cap and preserve
+        // both the active scope and any protected queued continuation scopes.
+        let mut state = SessionState::default();
+        let active = SessionScope::Conversation {
+            channel_id: Uuid::new_v4(),
+        };
+        let queued = SessionScope::Conversation {
+            channel_id: Uuid::new_v4(),
+        };
+        state.sessions.insert(active.clone(), "sess-active".into());
+        state.touch_scope(&active);
+        state.sessions.insert(queued.clone(), "sess-queued".into());
+        state.touch_scope(&queued);
+        for i in 0..(MAX_SESSIONS_PER_AGENT + 10) {
+            let scope = SessionScope::Conversation {
+                channel_id: Uuid::new_v4(),
+            };
+            state.sessions.insert(scope.clone(), format!("sess-{i}"));
+            state.touch_scope(&scope);
+            state.evict_idle_scopes(|s| s == &active || s == &queued);
+        }
+        assert_eq!(state.sessions.len(), MAX_SESSIONS_PER_AGENT);
+        assert!(
+            state.sessions.contains_key(&active),
+            "active scope must never be evicted"
+        );
+        assert!(
+            state.sessions.contains_key(&queued),
+            "queued continuation scope must never be evicted"
+        );
+
+        // When every scope is protected, eviction defers cleanly without panicking.
+        let extra = SessionScope::Conversation {
+            channel_id: Uuid::new_v4(),
+        };
+        state.sessions.insert(extra.clone(), "sess-extra".into());
+        state.touch_scope(&extra);
+        state.evict_idle_scopes(|_| true);
+        assert_eq!(state.sessions.len(), MAX_SESSIONS_PER_AGENT + 1);
     }
 }
 

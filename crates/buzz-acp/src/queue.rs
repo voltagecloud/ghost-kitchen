@@ -15,8 +15,8 @@
 
 use nostr::{Event, ToBech32};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
@@ -43,6 +43,12 @@ const MAX_PENDING_PER_SCOPE: usize = 500;
 /// unbounded multiple of the old cap. Equal to [`MAX_PENDING_PER_SCOPE`] so a
 /// single-scope channel behaves exactly as before.
 const MAX_PENDING_PER_CHANNEL: usize = 500;
+
+/// Maximum cancelled carryover events retained per session scope.
+const MAX_CANCELLED_EVENTS_PER_SCOPE: usize = MAX_PENDING_PER_SCOPE;
+
+/// Maximum distinct session scopes retaining cancelled carryover batches.
+const MAX_CANCELLED_SCOPES: usize = 256;
 
 /// A key that identifies a queue partition (session scope).
 ///
@@ -204,6 +210,11 @@ impl ReplyRoute {
     }
 }
 
+const PROMPT_ROUTING_DM_SET: u8 = 1 << 0;
+const PROMPT_ROUTING_DM_VAL: u8 = 1 << 1;
+const PROMPT_ROUTING_ANCHOR_SET: u8 = 1 << 2;
+const PROMPT_ROUTING_ANCHOR_VAL: u8 = 1 << 3;
+
 /// How the running turn's prompt routes replies, as the steer guard needs to
 /// know.
 ///
@@ -214,8 +225,9 @@ impl ReplyRoute {
 /// `<context>` the agent actually received.
 #[derive(Debug, Clone, Default)]
 pub struct PromptRouting {
-    is_dm: Arc<OnceLock<bool>>,
-    trigger_anchor: Arc<OnceLock<bool>>,
+    /// Two write-once boolean flags packed into one byte:
+    /// bits 0..2 = `is_dm` (set/value), bits 2..4 = `trigger_anchor` (set/value).
+    flags: Arc<AtomicU8>,
 }
 
 impl PromptRouting {
@@ -223,24 +235,51 @@ impl PromptRouting {
     /// (`format_prompt`'s `is_dm`). Later calls are ignored: a turn has one
     /// `<context>`.
     pub fn record_dm(&self, is_dm: bool) {
-        let _ = self.is_dm.set(is_dm);
+        let _ = self
+            .flags
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur & PROMPT_ROUTING_DM_SET != 0 {
+                    None
+                } else {
+                    Some(
+                        cur | PROMPT_ROUTING_DM_SET | if is_dm { PROMPT_ROUTING_DM_VAL } else { 0 },
+                    )
+                }
+            });
     }
 
     /// The recorded DM classification; `None` until it is recorded.
     pub fn is_dm(&self) -> Option<bool> {
-        self.is_dm.get().copied()
+        let bits = self.flags.load(Ordering::Acquire);
+        (bits & PROMPT_ROUTING_DM_SET != 0).then_some(bits & PROMPT_ROUTING_DM_VAL != 0)
     }
 
     /// Record whether the prompt anchored replies to its triggering message
     /// rather than to the thread (see [`reply_anchor_is_trigger`]). Later
     /// calls are ignored.
     pub fn record_trigger_anchor(&self, trigger_anchor: bool) {
-        let _ = self.trigger_anchor.set(trigger_anchor);
+        let _ = self
+            .flags
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur & PROMPT_ROUTING_ANCHOR_SET != 0 {
+                    None
+                } else {
+                    Some(
+                        cur | PROMPT_ROUTING_ANCHOR_SET
+                            | if trigger_anchor {
+                                PROMPT_ROUTING_ANCHOR_VAL
+                            } else {
+                                0
+                            },
+                    )
+                }
+            });
     }
 
     /// The recorded anchor kind; `None` before the prompt is formatted.
     pub fn trigger_anchor(&self) -> Option<bool> {
-        self.trigger_anchor.get().copied()
+        let bits = self.flags.load(Ordering::Acquire);
+        (bits & PROMPT_ROUTING_ANCHOR_SET != 0).then_some(bits & PROMPT_ROUTING_ANCHOR_VAL != 0)
     }
 }
 
@@ -337,7 +376,7 @@ pub enum RequeueOutcome {
 #[derive(Debug)]
 pub struct InFlightBatch {
     queue_id: u64,
-    batch: FlushBatch,
+    batch: Arc<FlushBatch>,
     generation: u64,
 }
 
@@ -345,6 +384,12 @@ impl InFlightBatch {
     /// Borrow the underlying flushed batch.
     pub fn batch(&self) -> &FlushBatch {
         &self.batch
+    }
+
+    /// Share the underlying flushed batch across task metadata and the prompt
+    /// task without deep-cloning its events.
+    pub(crate) fn batch_arc(&self) -> Arc<FlushBatch> {
+        Arc::clone(&self.batch)
     }
 
     /// The session scope this in-flight lease owns.
@@ -366,6 +411,11 @@ impl InFlightBatch {
     /// admission refusal or wake pruning) while keeping the lease bound to the
     /// same queue, scope, and generation.
     pub(crate) fn replace_batch(&mut self, batch: FlushBatch) {
+        self.replace_batch_arc(Arc::new(batch));
+    }
+
+    /// Replace the carried batch payload with an existing shared `Arc<FlushBatch>`.
+    pub(crate) fn replace_batch_arc(&mut self, batch: Arc<FlushBatch>) {
         debug_assert_eq!(batch.scope, self.batch.scope);
         debug_assert_eq!(batch.channel_id, self.batch.channel_id);
         if batch.scope == self.batch.scope && batch.channel_id == self.batch.channel_id {
@@ -393,7 +443,7 @@ impl InFlightBatch {
         if !queue.is_active_lease(self.queue_id, &self.batch.scope, self.generation) {
             return InFlightResolution::Stale;
         }
-        queue.mark_complete(self.batch.scope);
+        queue.mark_complete(self.batch.scope.clone());
         InFlightResolution::Applied
     }
 
@@ -402,10 +452,10 @@ impl InFlightBatch {
     /// required order.
     pub fn requeue_with_backoff(self, queue: &mut EventQueue) -> RequeueOutcome {
         if !queue.is_active_lease(self.queue_id, &self.batch.scope, self.generation) {
-            return RequeueOutcome::Stale(self.batch);
+            return RequeueOutcome::Stale(Arc::unwrap_or_clone(self.batch));
         }
         let scope = self.batch.scope.clone();
-        let dead = queue.requeue(self.batch);
+        let dead = queue.requeue(Arc::unwrap_or_clone(self.batch));
         queue.mark_complete(scope);
         match dead {
             Some(batch) => RequeueOutcome::DeadLettered(batch),
@@ -420,7 +470,7 @@ impl InFlightBatch {
             return InFlightResolution::Stale;
         }
         let scope = self.batch.scope.clone();
-        queue.requeue_preserve_timestamps(self.batch);
+        queue.requeue_preserve_timestamps(Arc::unwrap_or_clone(self.batch));
         queue.mark_complete(scope);
         InFlightResolution::Applied
     }
@@ -432,7 +482,7 @@ impl InFlightBatch {
             return InFlightResolution::Stale;
         }
         let scope = self.batch.scope.clone();
-        queue.requeue_as_cancelled(self.batch, reason);
+        queue.requeue_as_cancelled(Arc::unwrap_or_clone(self.batch), reason);
         queue.mark_complete(scope);
         InFlightResolution::Applied
     }
@@ -820,13 +870,13 @@ impl EventQueue {
                 self.record_in_flight_reply_route(&scope, &cancelled);
                 return Some(InFlightBatch {
                     queue_id: self.queue_id,
-                    batch: FlushBatch {
+                    batch: Arc::new(FlushBatch {
                         channel_id: scope.channel_id(),
                         scope,
                         events: cancelled,
                         cancelled_events: vec![],
                         cancel_reason,
-                    },
+                    }),
                     generation,
                 });
             }
@@ -870,13 +920,13 @@ impl EventQueue {
 
         Some(InFlightBatch {
             queue_id: self.queue_id,
-            batch: FlushBatch {
+            batch: Arc::new(FlushBatch {
                 channel_id,
                 scope,
                 events,
                 cancelled_events,
                 cancel_reason,
-            },
+            }),
             generation,
         })
     }
@@ -888,7 +938,8 @@ impl EventQueue {
     /// across channels), drains ALL events for that channel into a single batch,
     /// inserts into `in_flight_channels`, and returns the batch.
     pub fn flush_next(&mut self) -> Option<FlushBatch> {
-        self.flush_next_in_flight().map(|lease| lease.batch)
+        self.flush_next_in_flight()
+            .map(|lease| Arc::unwrap_or_clone(lease.batch))
     }
 
     /// Earliest retry throttle for queued work not already in flight.
@@ -1007,7 +1058,6 @@ impl EventQueue {
             "requeueing failed batch with backoff"
         );
 
-        let queue = self.queues.entry(scope.clone()).or_default();
         // A transient failure must not drop an interrupted turn's
         // instructions. Beside newer events they stay cancelled events, so
         // the retry keeps its Interrupt or Steer framing; alone they retry as
@@ -1026,8 +1076,10 @@ impl EventQueue {
                     scope.clone(),
                     batch.cancel_reason.unwrap_or(CancelReason::Steer),
                 );
+                self.enforce_cancelled_caps(&scope);
             }
         }
+        let queue = self.queues.entry(scope.clone()).or_default();
         // Push to front in reverse order so original order is preserved.
         for be in batch.events.into_iter().rev() {
             queue.push_front(QueuedEvent {
@@ -1090,6 +1142,7 @@ impl EventQueue {
                 // Keep the most recent reason if one was already staged.
                 self.cancel_reasons.entry(scope.clone()).or_insert(reason);
             }
+            self.enforce_cancelled_caps(&scope);
         }
 
         let queue = self.queues.entry(scope.clone()).or_default();
@@ -1134,7 +1187,48 @@ impl EventQueue {
         // Preserve any already-cancelled events from a prior cancel (double-cancel).
         entry.extend(batch.cancelled_events);
         entry.extend(batch.events);
-        self.cancel_reasons.insert(scope, reason);
+        self.cancel_reasons.insert(scope.clone(), reason);
+        self.enforce_cancelled_caps(&scope);
+    }
+
+    fn enforce_cancelled_caps(&mut self, keep_scope: &SessionScope) {
+        if let Some(events) = self.cancelled_batches.get_mut(keep_scope) {
+            if events.len() > MAX_CANCELLED_EVENTS_PER_SCOPE {
+                let overflow = events.len() - MAX_CANCELLED_EVENTS_PER_SCOPE;
+                events.drain(..overflow);
+                tracing::warn!(
+                    channel_id = %keep_scope.channel_id(),
+                    scope = %keep_scope.telemetry_label(),
+                    dropped = overflow,
+                    limit = MAX_CANCELLED_EVENTS_PER_SCOPE,
+                    "cancelled carryover overflow — dropped oldest cancelled event(s) to enforce cap"
+                );
+            }
+        }
+        while self.cancelled_batches.len() > MAX_CANCELLED_SCOPES {
+            let victim = self
+                .cancelled_batches
+                .iter()
+                .filter(|(s, _)| *s != keep_scope)
+                .min_by_key(|(_, events)| {
+                    events
+                        .first()
+                        .map(|e| e.received_at)
+                        .unwrap_or_else(Instant::now)
+                })
+                .map(|(s, _)| s.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.cancelled_batches.remove(&victim);
+            self.cancel_reasons.remove(&victim);
+            tracing::warn!(
+                channel_id = %victim.channel_id(),
+                scope = %victim.telemetry_label(),
+                limit = MAX_CANCELLED_SCOPES,
+                "cancelled carryover scope cap reached — evicted oldest cancelled scope"
+            );
+        }
     }
 
     /// Returns `true` if any channel has pending events that are not in-flight
@@ -2563,6 +2657,23 @@ pub(crate) struct StandingContext<'a> {
 }
 
 impl StandingContext<'_> {
+    /// Zero-allocation check matching `self.sections().is_empty()`.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.base_prompt.is_none()
+            && self.system_prompt.is_none()
+            && self
+                .team_instructions
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            && self.agent_core.is_none()
+            && self.shared_memory.is_none()
+            && self
+                .huddle_instructions
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            && self.agent_canvas.is_none()
+    }
+
     /// Render the sections in the order legacy agents have always seen them.
     pub(crate) fn sections(&self) -> Vec<String> {
         let mut sections = Vec::with_capacity(7);
@@ -7960,5 +8071,95 @@ mod tests {
         // Queue B's own lease still finishes cleanly.
         assert_eq!(lease_b.finish(&mut queue_b), InFlightResolution::Applied);
         assert!(!queue_b.is_scope_in_flight(ch));
+    }
+
+    #[test]
+    fn prompt_routing_atomic_flags_are_write_once_and_independent() {
+        let routing = PromptRouting::default();
+        let clone = routing.clone();
+        assert_eq!(routing.is_dm(), None);
+        assert_eq!(routing.trigger_anchor(), None);
+
+        routing.record_dm(true);
+        assert_eq!(clone.is_dm(), Some(true));
+        assert_eq!(clone.trigger_anchor(), None);
+
+        // Write-once: subsequent calls must not overwrite the recorded value.
+        clone.record_dm(false);
+        assert_eq!(routing.is_dm(), Some(true));
+
+        // Recording the second flag preserves the first flag bit-independently.
+        clone.record_trigger_anchor(false);
+        assert_eq!(routing.is_dm(), Some(true));
+        assert_eq!(routing.trigger_anchor(), Some(false));
+        routing.record_trigger_anchor(true);
+        assert_eq!(clone.trigger_anchor(), Some(false));
+
+        // Verify the opposite boolean polarity as well.
+        let other = PromptRouting::default();
+        other.record_dm(false);
+        other.record_trigger_anchor(true);
+        assert_eq!(other.is_dm(), Some(false));
+        assert_eq!(other.trigger_anchor(), Some(true));
+    }
+
+    #[test]
+    fn cancelled_batches_enforce_per_scope_and_total_scope_caps() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let scope = SessionScope::Conversation { channel_id: ch };
+
+        // Exceed per-scope cap via repeated cancellations; oldest events drop.
+        for i in 0..(MAX_CANCELLED_EVENTS_PER_SCOPE + 25) {
+            let mut ev = make_queued(ch, &format!("cancel-{i}"));
+            let batch = FlushBatch {
+                channel_id: ch,
+                scope: scope.clone(),
+                events: vec![BatchEvent {
+                    event: ev.event,
+                    prompt_tag: ev.prompt_tag,
+                    received_at: ev.received_at,
+                    edit: ev.edit.take(),
+                }],
+                cancelled_events: vec![],
+                cancel_reason: None,
+            };
+            q.requeue_as_cancelled(batch, CancelReason::Steer);
+        }
+        let retained = q.cancelled_batches.get(&scope).unwrap();
+        assert_eq!(retained.len(), MAX_CANCELLED_EVENTS_PER_SCOPE);
+        assert_eq!(
+            retained.last().unwrap().event.content,
+            format!("cancel-{}", MAX_CANCELLED_EVENTS_PER_SCOPE + 24)
+        );
+        assert_eq!(retained.first().unwrap().event.content, "cancel-25");
+
+        // Exceed total-scope cap across distinct channels; oldest scopes evict.
+        let mut q_scopes = EventQueue::new(DedupMode::Queue);
+        let mut scopes = Vec::new();
+        for i in 0..(MAX_CANCELLED_SCOPES + 10) {
+            let cid = Uuid::new_v4();
+            let sc = SessionScope::Conversation { channel_id: cid };
+            let ev = make_queued(cid, &format!("scope-{i}"));
+            let batch = FlushBatch {
+                channel_id: cid,
+                scope: sc.clone(),
+                events: vec![BatchEvent {
+                    event: ev.event,
+                    prompt_tag: ev.prompt_tag,
+                    received_at: ev.received_at,
+                    edit: ev.edit,
+                }],
+                cancelled_events: vec![],
+                cancel_reason: None,
+            };
+            q_scopes.requeue_as_cancelled(batch, CancelReason::Interrupt);
+            scopes.push(sc);
+        }
+        assert_eq!(q_scopes.cancelled_batches.len(), MAX_CANCELLED_SCOPES);
+        assert_eq!(q_scopes.cancel_reasons.len(), MAX_CANCELLED_SCOPES);
+        assert!(q_scopes
+            .cancelled_batches
+            .contains_key(scopes.last().unwrap()));
     }
 }

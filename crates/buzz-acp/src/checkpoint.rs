@@ -821,7 +821,7 @@ mod tests {
         let kinds: Vec<_> = observer
             .snapshot()
             .into_iter()
-            .map(|event| event.kind)
+            .map(|event| event.kind.clone())
             .collect();
         assert_eq!(
             kinds,
