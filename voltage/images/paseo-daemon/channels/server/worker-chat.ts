@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { defineAgentTool, type PluginHandlerContext, type PluginServerContext } from "@getpaseo/plugin/server";
-import { bridgeProvider, liveBinding, readBudget, reusedProviders } from "./handoffs.mjs";
+import { workerKey, bridgeProvider, liveBinding, readBudget, reusedProviders } from "./handoffs.mjs";
 import { THREAD_KEY } from "../shared/handoffs.mjs";
 import { CHANNEL_KEY, PROVIDER, sessionIdOf } from "../shared/threads.mjs";
 import { routeOf } from "../shared/thread-view.mjs";
-import { threadOpen, workerOpen, workerChat, WORKER_CHAT } from "../shared/contracts";
+import { workerMentionRole, threadOpen, workerOpen, workerChat, WORKER_CHAT } from "../shared/contracts";
 
 /** Offer navigation in the calling assistant only. Access is checked at open time. */
 export function registerWorkerChat(server: PluginServerContext,
@@ -45,7 +45,7 @@ export function registerChatNavigation(server: PluginServerContext, owner: strin
     return { current, route, pending };
   }
 
-  // Admit requests before any roster or timeline work. The two RPCs share
+  // Admit requests before any roster or timeline work. The RPCs share
   // a limit, but only identical destinations share the in-flight result.
   const pending = new Map<string, Promise<unknown>>();
   function navigate<T>(key: string, run: () => Promise<T>): Promise<T> {
@@ -59,6 +59,29 @@ export function registerChatNavigation(server: PluginServerContext, owner: strin
   const check = async (channel: string) => {
     if (!await viewerRole(channel)) throw new Error("Workspace access unavailable");
   };
+  // Provider IDs are owner-defined. Require a live, routed single-agent
+  // bridge before offering channel completions in a worker tab.
+  server.handle(workerMentionRole, async ({ agentId, provider, channel, root }, { paseo }) => {
+    // The selection check must start after the press, even if another
+    // tab is reading this same roster. Keep the shared admission bound.
+    return navigate(randomUUID(), async () => {
+      const budget = readBudget(signal);
+      const bound = async () => {
+        const { current, route, pending } = await snapshot(paseo, agentId, budget);
+        return !pending && current.provider === provider && !current.background && !current.archivedAt &&
+          !current.labels?.["order-up.run"] && !current.labels?.["kitchen.run"] &&
+          route?.channel === channel && route.root === root &&
+          (current.metadata?.[CHANNEL_KEY] ?? channel) === channel;
+      };
+      if (!await bound()) return { role: null };
+      const bridge = await budget.read(() => bridgeProvider({ provider }, providers));
+      const flags = bridge?.command ?? [];
+      const fixed = flags.indexOf("--channel");
+      if (!workerKey(bridge, owner) || (fixed >= 0 && flags[fixed + 1] !== channel)) return { role: null };
+      const role = await budget.read(() => viewerRole(channel));
+      return { role: role && await bound() ? role : null };
+    });
+  });
   server.handle(threadOpen, async (input, context) => {
     if (!input.worker) return open(input, context);
     const channel = input.channel.toLowerCase();
