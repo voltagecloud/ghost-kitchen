@@ -287,6 +287,25 @@ async fn history(
     send(connection, json!(["REQ", "mentions-history", filter])).await
 }
 
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_len<T: serde::Serialize>(value: &T) -> Option<usize> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.0)
+}
+
 /// Whether `event` may be journaled for launch.
 ///
 /// `gateways` is the listener's current snapshot of live delegated gateways.
@@ -310,7 +329,7 @@ fn eligible(
         return false;
     }
     if event.created_at.as_secs() < journal.state.activated
-        || serde_json::to_vec(event).map_or(true, |v| v.len() > MAX_EVENT_BYTES)
+        || serialized_len(event).is_none_or(|len| len > MAX_EVENT_BYTES)
     {
         return false;
     }
@@ -338,14 +357,12 @@ fn eligible(
         .is_ok()
 }
 
-fn start_payload(identity: &Identity, event: &Event) -> serde_json::Value {
-    json!({"agent_pubkey":identity.keys.public_key(),"relay_url":identity.relay,"trigger":event})
-}
-
 /// The thread a non-owner signer's mention binds, as an owner mention would.
 fn gateway_thread(identity: &Identity, event: &Event) -> Result<(String, String), Error> {
-    Start::thread_of(
-        start_payload(identity, event),
+    Start::thread_of_event(
+        identity.keys.public_key(),
+        &identity.relay,
+        event,
         identity.owner,
         event.pubkey,
         Timestamp::now().as_secs(),
@@ -355,8 +372,10 @@ fn gateway_thread(identity: &Identity, event: &Event) -> Result<(String, String)
 
 pub(super) fn conversation(identity: &Identity, event: &Event) -> Result<(String, String), Error> {
     if event.pubkey == identity.owner {
-        let start = Start::admit(
-            start_payload(identity, event),
+        let start = Start::admit_event(
+            identity.keys.public_key(),
+            &identity.relay,
+            event,
             identity.owner,
             Timestamp::now().as_secs(),
         )
@@ -458,19 +477,22 @@ pub(super) async fn drain(
             {
                 json!({"ok": false, "code": "gateway_not_delegated"})
             }
-            Ok(LaunchPermission::Allowed(delegation)) => tokio::time::timeout(
-                TURN_TIMEOUT,
-                manager.start_observed(
-                    identity.owner,
-                    identity.keys.public_key(),
-                    &identity.relay,
-                    &event,
-                    delegation.as_ref(),
-                    Some(&super::abandonment::Recorder::new(identity, journal)),
-                ),
-            )
-            .await
-            .unwrap_or_else(|_| json!({"ok": false, "code": "launch_timeout"})),
+            Ok(LaunchPermission::Allowed(delegation)) => {
+                let mut recorder = super::abandonment::Recorder::new(identity, journal);
+                tokio::time::timeout(
+                    TURN_TIMEOUT,
+                    manager.start_observed(
+                        identity.owner,
+                        identity.keys.public_key(),
+                        &identity.relay,
+                        &event,
+                        delegation.as_ref(),
+                        Some(&mut recorder),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| json!({"ok": false, "code": "launch_timeout"}))
+            }
             Ok(LaunchPermission::UnsupportedConversation) => {
                 json!({"ok": false, "code": "unsupported_conversation"})
             }
@@ -827,5 +849,17 @@ mod refusal_tests {
             &json!({"code": "work_account_other", "retryable": false})
         ));
         assert_eq!(Refusal::notice("launch_not_registered"), None);
+    }
+
+    #[test]
+    fn byte_counter_matches_serde_json_to_vec_len() {
+        for sample in [
+            json!({}),
+            json!({"id": "abc", "tags": [["h", "0b6c1f0e-2a7d-4c1e-9f3a-5d2b8e4c7a10"]], "content": "hello \"world\" 🚀"}),
+            json!({"nested": [1, 2, 3, true, null, {"unicode": "日本語"}]}),
+        ] {
+            let expected = serde_json::to_vec(&sample).unwrap().len();
+            assert_eq!(super::serialized_len(&sample), Some(expected));
+        }
     }
 }

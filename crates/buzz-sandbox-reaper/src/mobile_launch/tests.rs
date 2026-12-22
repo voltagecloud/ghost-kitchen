@@ -301,22 +301,13 @@ async fn manager_admits_only_the_owner_key_and_confines_mobile_starts() {
     let Admission::Start { job, .. } = manager.admit(&sent, event.created_at) else {
         panic!()
     };
-    let Work::Start {
-        target:
-            provider::Target::Managed {
-                namespace,
-                owner: target_owner,
-                agent: target_agent,
-                ..
-            },
-        ..
-    } = job.work
-    else {
+    let Work::Start { target, .. } = job.work else {
         panic!()
     };
-    assert_eq!(namespace, NAMESPACE);
-    assert_eq!(target_owner, owner().public_key());
-    assert_eq!(target_agent, agent().public_key());
+    let managed = target.as_managed().expect("expected managed target");
+    assert_eq!(managed.namespace, NAMESPACE);
+    assert_eq!(managed.owner, owner().public_key());
+    assert_eq!(managed.agent, agent().public_key());
     let auth = buzz_sdk::nip_oa::compute_auth_tag(&owner(), &agent().public_key(), "").unwrap();
     let agent_signed = build_request(
         &agent(),

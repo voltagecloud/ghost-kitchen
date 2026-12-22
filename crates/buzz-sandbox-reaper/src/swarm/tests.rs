@@ -958,7 +958,7 @@ async fn cancel_while_launch_is_in_flight_fences_and_stops_sandbox() {
             brokkr.public_key(),
             launch,
             &stored.record,
-            None,
+            None::<&mut buzz_backend_kubernetes::provider::NoObserver>,
         )
         .await;
     assert_eq!(resp["ok"], true, "{resp}");

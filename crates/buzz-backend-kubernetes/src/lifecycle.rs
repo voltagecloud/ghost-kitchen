@@ -11,6 +11,8 @@
 //! owner-delegated gateway signed, and only for a tombstone that ended before
 //! that mention ([`ENDED_AT`]). A mention from anyone else never does.
 
+use std::borrow::Cow;
+
 use chrono::{DateTime, Duration, Utc};
 use k8s_openapi::api::core::v1::Pod;
 use kube::core::{ApiResource, DynamicObject, GroupVersionKind};
@@ -262,12 +264,12 @@ pub fn is_fatal_waiting_reason(reason: &str) -> bool {
 
 /// Agent container progress.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Container {
+pub enum Container<'a> {
     /// No running or terminated state has ever been reported.
     NeverStarted,
     /// Waiting in a fatal startup error state (for example `ImagePullBackOff`).
     WaitingFatal {
-        reason: String,
+        reason: Cow<'a, str>,
     },
     Running,
     Terminated {
@@ -275,27 +277,27 @@ pub enum Container {
         /// Exit code reported by kubelet (`Some(0)` for a clean exit).
         exit_code: Option<i32>,
         /// Optional termination reason (for example `Error` or `OOMKilled`).
-        reason: Option<String>,
+        reason: Option<&'a str>,
         /// Raw termination message (bounded by the kubelet to 4 KiB).
-        message: Option<String>,
+        message: Option<&'a str>,
     },
 }
 
 /// The observed Pod named after the Sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PodObservation {
+pub struct PodObservation<'a> {
     /// Empty when the Pod reports no UID; such a Pod never matches a binding.
-    pub uid: String,
+    pub uid: &'a str,
     pub created: Option<DateTime<Utc>>,
     pub deleting: bool,
     /// Controlled by the observed Sandbox.
     pub owned: bool,
-    pub container: Container,
+    pub container: Container<'a>,
 }
 
-impl PodObservation {
+impl<'a> PodObservation<'a> {
     /// Observe a Pod against its Sandbox.
-    pub fn from_pod(pod: &Pod, sandbox: &DynamicObject) -> Self {
+    pub fn from_pod(pod: &'a Pod, sandbox: &DynamicObject) -> Self {
         let agent_status = pod
             .status
             .as_ref()
@@ -308,12 +310,12 @@ impl PodObservation {
                 Container::Terminated {
                     finished_at: terminated.and_then(|t| t.finished_at.as_ref()).map(|t| t.0),
                     exit_code: terminated.map(|t| t.exit_code),
-                    reason: terminated.and_then(|t| t.reason.clone()),
+                    reason: terminated.and_then(|t| t.reason.as_deref()),
                     // A failed final save may leave an older harness receipt.
                     // Only a successful exit attests a fully drained workspace.
                     message: terminated
                         .filter(|t| t.exit_code == 0)
-                        .and_then(|t| t.message.clone()),
+                        .and_then(|t| t.message.as_deref()),
                 }
             }
             Some(state) if state.running.is_some() => Container::Running,
@@ -327,35 +329,40 @@ impl PodObservation {
                 let reason = state
                     .waiting
                     .as_ref()
-                    .and_then(|w| w.reason.clone())
-                    .unwrap_or_else(|| "CrashLoopBackOff".into());
-                Container::WaitingFatal { reason }
+                    .and_then(|w| w.reason.as_deref())
+                    .unwrap_or("CrashLoopBackOff");
+                Container::WaitingFatal {
+                    reason: Cow::Borrowed(reason),
+                }
             }
             _ => {
                 // Also surface fatal waiting/termination states on init containers
                 // (for example the native `tools` sidecar failing before `agent` starts).
-                let init_fatal =
-                    pod.status
-                        .as_ref()
-                        .and_then(|s| s.init_container_statuses.as_ref())
-                        .and_then(|inits| {
-                            inits.iter().find_map(|c| {
-                                let st = c.state.as_ref()?;
-                                if let Some(w) = &st.waiting {
-                                    if w.reason.as_deref().is_some_and(is_fatal_waiting_reason) {
-                                        return w.reason.clone();
+                let init_fatal: Option<Cow<'a, str>> = pod
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.init_container_statuses.as_ref())
+                    .and_then(|inits| {
+                        inits.iter().find_map(|c| {
+                            let st = c.state.as_ref()?;
+                            if let Some(w) = &st.waiting {
+                                if let Some(reason) = w.reason.as_deref() {
+                                    if is_fatal_waiting_reason(reason) {
+                                        return Some(Cow::Borrowed(reason));
                                     }
                                 }
-                                if let Some(t) = &st.terminated {
-                                    if t.exit_code != 0 {
-                                        return Some(t.reason.clone().unwrap_or_else(|| {
-                                            format!("InitExit{}", t.exit_code)
-                                        }));
-                                    }
+                            }
+                            if let Some(t) = &st.terminated {
+                                if t.exit_code != 0 {
+                                    return Some(match t.reason.as_deref() {
+                                        Some(reason) => Cow::Borrowed(reason),
+                                        None => Cow::Owned(format!("InitExit{}", t.exit_code)),
+                                    });
                                 }
-                                None
-                            })
-                        });
+                            }
+                            None
+                        })
+                    });
                 match init_fatal {
                     Some(reason) => Container::WaitingFatal { reason },
                     None => Container::NeverStarted,
@@ -363,7 +370,7 @@ impl PodObservation {
             }
         };
         Self {
-            uid: pod.metadata.uid.clone().unwrap_or_default(),
+            uid: pod.metadata.uid.as_deref().unwrap_or(""),
             created: pod.metadata.creation_timestamp.as_ref().map(|t| t.0),
             deleting: pod.metadata.deletion_timestamp.is_some(),
             owned: owned_pod(pod, sandbox),
@@ -374,29 +381,29 @@ impl PodObservation {
 
 /// Everything the classifier needs, extracted from live objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Observation {
+pub struct Observation<'a> {
     /// Apiserver clock.
     pub now: DateTime<Utc>,
     pub managed: bool,
-    pub binding_version: Option<String>,
-    pub owner: Option<String>,
+    pub binding_version: Option<&'a str>,
+    pub owner: Option<&'a str>,
     pub created: Option<DateTime<Utc>>,
     pub deleting: bool,
     pub operating_mode: OperatingMode,
     pub lifecycle: Lifecycle,
     pub ended_reason: Option<EndedReason>,
     pub ended_at: Option<DateTime<Utc>>,
-    pub initial_pod: Option<String>,
-    pub pod: Option<PodObservation>,
+    pub initial_pod: Option<&'a str>,
+    pub pod: Option<PodObservation<'a>>,
     /// First apiserver time at which the bound Pod was seen absent.
     pub pod_missing_since: Option<DateTime<Utc>>,
 }
 
-impl Observation {
+impl<'a> Observation<'a> {
     /// Observe a Sandbox and the Pod with its name, if any.
     pub fn from_objects(
-        sandbox: &DynamicObject,
-        pod: Option<&Pod>,
+        sandbox: &'a DynamicObject,
+        pod: Option<&'a Pod>,
         now: DateTime<Utc>,
         pod_missing_since: Option<DateTime<Utc>>,
     ) -> Self {
@@ -414,8 +421,8 @@ impl Observation {
         Self {
             now,
             managed: labels.get(LABEL_MANAGED_BY).map(String::as_str) == Some(MANAGED_BY),
-            binding_version: labels.get(LABEL_BINDING_VERSION).cloned(),
-            owner: annotation(sandbox, OWNER).map(str::to_string),
+            binding_version: labels.get(LABEL_BINDING_VERSION).map(String::as_str),
+            owner: annotation(sandbox, OWNER),
             created: sandbox.metadata.creation_timestamp.as_ref().map(|t| t.0),
             deleting: sandbox.metadata.deletion_timestamp.is_some(),
             operating_mode: OperatingMode::of(sandbox),
@@ -424,7 +431,7 @@ impl Observation {
             ended_at: annotation(sandbox, ENDED_AT)
                 .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
                 .map(|t| t.with_timezone(&Utc)),
-            initial_pod: annotation(sandbox, INITIAL_POD).map(str::to_string),
+            initial_pod: annotation(sandbox, INITIAL_POD),
             pod: pod.map(|pod| PodObservation::from_pod(pod, sandbox)),
             pod_missing_since,
         }
@@ -514,14 +521,14 @@ fn at_least(now: DateTime<Utc>, since: Option<DateTime<Utc>>, secs: i64) -> bool
 
 /// Evidence that a Pod with the Sandbox's name is not controller-owned by it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ForeignPodEvidence {
-    uid: String,
+pub struct ForeignPodEvidence<'a> {
+    uid: &'a str,
 }
 
-impl ForeignPodEvidence {
+impl ForeignPodEvidence<'_> {
     /// Observed Pod UID (may be empty if the object omitted one).
     pub fn uid(&self) -> &str {
-        &self.uid
+        self.uid
     }
 }
 
@@ -529,27 +536,27 @@ impl ForeignPodEvidence {
 /// Pod carries no UID, so binding identity cannot be verified and it must
 /// never be treated as a replaced Pod.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StaleWatchEvidence {
-    expected_uid: String,
+pub struct StaleWatchEvidence<'a> {
+    expected_uid: &'a str,
 }
 
-impl StaleWatchEvidence {
+impl StaleWatchEvidence<'_> {
     /// The `initial-pod-uid` recorded on the Sandbox.
     pub fn expected_uid(&self) -> &str {
-        &self.expected_uid
+        self.expected_uid
     }
 }
 
 /// Evidence that the Sandbox's owned Pod is already terminating.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DrainingPodEvidence {
-    uid: String,
+pub struct DrainingPodEvidence<'a> {
+    uid: &'a str,
 }
 
-impl DrainingPodEvidence {
+impl DrainingPodEvidence<'_> {
     /// Observed Pod UID.
     pub fn uid(&self) -> &str {
-        &self.uid
+        self.uid
     }
 }
 
@@ -595,16 +602,16 @@ impl BindingAbandonedEvidence {
 /// Evidence that a bound Sandbox's Pod is absent, but [`LOST_GRACE_SECS`] has
 /// not yet elapsed (or absence was not previously timestamped).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissingWithinGraceEvidence {
-    expected_uid: String,
+pub struct MissingWithinGraceEvidence<'a> {
+    expected_uid: &'a str,
     missing_since: Option<DateTime<Utc>>,
     observed_at: DateTime<Utc>,
 }
 
-impl MissingWithinGraceEvidence {
+impl MissingWithinGraceEvidence<'_> {
     /// The `initial-pod-uid` recorded on the Sandbox.
     pub fn expected_uid(&self) -> &str {
-        &self.expected_uid
+        self.expected_uid
     }
 
     /// First apiserver time the Pod was observed missing, if already tracked.
@@ -621,16 +628,16 @@ impl MissingWithinGraceEvidence {
 /// Evidence that a bound Sandbox's Pod remained absent for at least
 /// [`LOST_GRACE_SECS`], authorizing a `lost` tombstone.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LostConfirmedEvidence {
-    expected_uid: String,
+pub struct LostConfirmedEvidence<'a> {
+    expected_uid: &'a str,
     missing_since: DateTime<Utc>,
     observed_at: DateTime<Utc>,
 }
 
-impl LostConfirmedEvidence {
+impl LostConfirmedEvidence<'_> {
     /// The `initial-pod-uid` recorded on the Sandbox.
     pub fn expected_uid(&self) -> &str {
-        &self.expected_uid
+        self.expected_uid
     }
 
     /// First apiserver time the Pod was observed missing.
@@ -651,44 +658,44 @@ impl LostConfirmedEvidence {
 ///
 /// ```compile_fail
 /// use buzz_backend_kubernetes::lifecycle::ReplacedPodEvidence;
-/// fn forge() -> ReplacedPodEvidence {
+/// fn forge() -> ReplacedPodEvidence<'static> {
 ///     ReplacedPodEvidence {
-///         expected_uid: "same".into(),
-///         observed_uid: "same".into(),
+///         expected_uid: "same",
+///         observed_uid: "same",
 ///     }
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplacedPodEvidence {
-    expected_uid: String,
-    observed_uid: String,
+pub struct ReplacedPodEvidence<'a> {
+    expected_uid: &'a str,
+    observed_uid: &'a str,
 }
 
-impl ReplacedPodEvidence {
+impl ReplacedPodEvidence<'_> {
     /// The `initial-pod-uid` originally bound to the session.
     pub fn expected_uid(&self) -> &str {
-        &self.expected_uid
+        self.expected_uid
     }
 
     /// The distinct non-empty UID of the owned replacement Pod.
     pub fn observed_uid(&self) -> &str {
-        &self.observed_uid
+        self.observed_uid
     }
 }
 
 /// Evidence that the bound Pod matches `initial-pod-uid` and is still starting
 /// within its startup / fatal-wait grace period.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoundStartingEvidence {
-    uid: String,
+pub struct BoundStartingEvidence<'a> {
+    uid: &'a str,
     created: Option<DateTime<Utc>>,
-    waiting_reason: Option<String>,
+    waiting_reason: Option<Cow<'a, str>>,
 }
 
-impl BoundStartingEvidence {
+impl BoundStartingEvidence<'_> {
     /// Confirmed bound Pod UID.
     pub fn uid(&self) -> &str {
-        &self.uid
+        self.uid
     }
 
     /// Pod creation timestamp, if present.
@@ -704,16 +711,16 @@ impl BoundStartingEvidence {
 
 /// Evidence that the bound Pod never started within [`BIND_TIMEOUT_SECS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartExpiredEvidence {
-    uid: String,
+pub struct StartExpiredEvidence<'a> {
+    uid: &'a str,
     created: DateTime<Utc>,
     observed_at: DateTime<Utc>,
 }
 
-impl StartExpiredEvidence {
+impl StartExpiredEvidence<'_> {
     /// Confirmed bound Pod UID.
     pub fn uid(&self) -> &str {
-        &self.uid
+        self.uid
     }
 
     /// Pod creation timestamp proving [`BIND_TIMEOUT_SECS`] elapsed.
@@ -729,29 +736,29 @@ impl StartExpiredEvidence {
 
 /// Evidence that the bound Pod matches `initial-pod-uid` and is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoundRunningEvidence {
-    uid: String,
+pub struct BoundRunningEvidence<'a> {
+    uid: &'a str,
 }
 
-impl BoundRunningEvidence {
+impl BoundRunningEvidence<'_> {
     /// Confirmed bound Pod UID.
     pub fn uid(&self) -> &str {
-        &self.uid
+        self.uid
     }
 }
 
 /// Evidence that the bound Pod's agent container exited cleanly (`exit_code == 0`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompletedPodEvidence {
-    uid: String,
+pub struct CompletedPodEvidence<'a> {
+    uid: &'a str,
     finished_at: Option<DateTime<Utc>>,
-    message: Option<String>,
+    message: Option<&'a str>,
 }
 
-impl CompletedPodEvidence {
+impl CompletedPodEvidence<'_> {
     /// Confirmed bound Pod UID.
     pub fn uid(&self) -> &str {
-        &self.uid
+        self.uid
     }
 
     /// Container finish timestamp reported by kubelet.
@@ -761,24 +768,24 @@ impl CompletedPodEvidence {
 
     /// Raw termination message (only retained for `exit_code == 0`).
     pub fn message(&self) -> Option<&str> {
-        self.message.as_deref()
+        self.message
     }
 }
 
 /// Evidence that the bound Pod's agent container exited non-zero or stayed in
 /// a fatal waiting state for at least [`FATAL_START_GRACE_SECS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FailedPodEvidence {
-    uid: String,
+pub struct FailedPodEvidence<'a> {
+    uid: &'a str,
     exit_code: Option<i32>,
     finished_at: Option<DateTime<Utc>>,
-    reason: Option<String>,
+    reason: Option<Cow<'a, str>>,
 }
 
-impl FailedPodEvidence {
+impl FailedPodEvidence<'_> {
     /// Confirmed bound Pod UID.
     pub fn uid(&self) -> &str {
-        &self.uid
+        self.uid
     }
 
     /// Non-zero container exit code, if terminated.
@@ -806,55 +813,55 @@ impl FailedPodEvidence {
 ///
 /// ```compile_fail
 /// use buzz_backend_kubernetes::lifecycle::{Observation, PodEvidence};
-/// fn bypass(obs: &Observation) -> PodEvidence {
+/// fn bypass<'a>(obs: &Observation<'a>) -> PodEvidence<'a> {
 ///     PodEvidence::from_live_observation(obs)
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PodEvidence {
+pub enum PodEvidence<'a> {
     /// Unowned Pod sharing the Sandbox's name.
-    Foreign(ForeignPodEvidence),
+    Foreign(ForeignPodEvidence<'a>),
     /// Bound Sandbox observed a Pod object without a UID (stale/partial watch).
-    StaleWatch(StaleWatchEvidence),
+    StaleWatch(StaleWatchEvidence<'a>),
     /// Owned Pod already carries a deletion timestamp.
-    Draining(DrainingPodEvidence),
+    Draining(DrainingPodEvidence<'a>),
     /// Unbound Sandbox within [`BIND_TIMEOUT_SECS`] (or undated).
     UnboundPending(UnboundPendingEvidence),
     /// Unbound Sandbox at or past [`BIND_TIMEOUT_SECS`].
     BindingAbandoned(BindingAbandonedEvidence),
     /// Bound Pod missing inside [`LOST_GRACE_SECS`].
-    MissingWithinGrace(MissingWithinGraceEvidence),
+    MissingWithinGrace(MissingWithinGraceEvidence<'a>),
     /// Bound Pod missing for at least [`LOST_GRACE_SECS`].
-    LostConfirmed(LostConfirmedEvidence),
+    LostConfirmed(LostConfirmedEvidence<'a>),
     /// Owned Pod carries a distinct non-empty UID from `initial-pod-uid`.
-    Replaced(ReplacedPodEvidence),
+    Replaced(ReplacedPodEvidence<'a>),
     /// Bound Pod starting within [`BIND_TIMEOUT_SECS`] / [`FATAL_START_GRACE_SECS`].
-    BoundStarting(BoundStartingEvidence),
+    BoundStarting(BoundStartingEvidence<'a>),
     /// Bound Pod never started before [`BIND_TIMEOUT_SECS`].
-    StartExpired(StartExpiredEvidence),
+    StartExpired(StartExpiredEvidence<'a>),
     /// Bound Pod is actively running.
-    BoundRunning(BoundRunningEvidence),
+    BoundRunning(BoundRunningEvidence<'a>),
     /// Bound Pod exited cleanly.
-    Completed(CompletedPodEvidence),
+    Completed(CompletedPodEvidence<'a>),
     /// Bound Pod failed to start past grace or exited non-zero.
-    Failed(FailedPodEvidence),
+    Failed(FailedPodEvidence<'a>),
 }
 
 /// Explicit runtime evidence authorizing a destructive tombstone transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DestructiveEvidence {
+pub enum DestructiveEvidence<'a> {
     /// Unbound Sandbox exceeded [`BIND_TIMEOUT_SECS`].
     BindingAbandoned(BindingAbandonedEvidence),
     /// Bound Pod never started before [`BIND_TIMEOUT_SECS`].
-    StartExpired(StartExpiredEvidence),
+    StartExpired(StartExpiredEvidence<'a>),
     /// Bound Pod remained absent for at least [`LOST_GRACE_SECS`].
-    LostConfirmed(LostConfirmedEvidence),
+    LostConfirmed(LostConfirmedEvidence<'a>),
     /// Controller replaced the bound Pod with a different UID.
-    Replaced(ReplacedPodEvidence),
+    Replaced(ReplacedPodEvidence<'a>),
     /// Bound Pod exited cleanly.
-    Completed(CompletedPodEvidence),
+    Completed(CompletedPodEvidence<'a>),
     /// Bound Pod failed to start past grace or exited non-zero.
-    Failed(FailedPodEvidence),
+    Failed(FailedPodEvidence<'a>),
 }
 
 /// Authorized destructive tombstone action backed by concrete
@@ -866,24 +873,24 @@ pub enum DestructiveEvidence {
 ///
 /// ```compile_fail
 /// use buzz_backend_kubernetes::lifecycle::{DestructiveAction, EndedReason};
-/// fn forge(reason: EndedReason) -> DestructiveAction {
+/// fn forge(reason: EndedReason) -> DestructiveAction<'static> {
 ///     DestructiveAction { reason, evidence: todo!() }
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DestructiveAction {
+pub struct DestructiveAction<'a> {
     reason: EndedReason,
-    evidence: DestructiveEvidence,
+    evidence: DestructiveEvidence<'a>,
 }
 
-impl DestructiveAction {
+impl<'a> DestructiveAction<'a> {
     /// The [`EndedReason`] justified by this evidence.
     pub fn reason(&self) -> EndedReason {
         self.reason
     }
 
     /// Concrete evidence backing this destructive transition.
-    pub fn evidence(&self) -> &DestructiveEvidence {
+    pub fn evidence(&self) -> &DestructiveEvidence<'a> {
         &self.evidence
     }
 
@@ -896,12 +903,12 @@ impl DestructiveAction {
             DestructiveEvidence::Replaced(_) => State::Replaced,
             DestructiveEvidence::Completed(ev) => State::Completed {
                 finished_at: ev.finished_at,
-                message: ev.message,
+                message: ev.message.map(str::to_owned),
             },
             DestructiveEvidence::Failed(ev) => State::Failed {
                 exit_code: ev.exit_code,
                 finished_at: ev.finished_at,
-                reason: ev.reason,
+                reason: ev.reason.map(Cow::into_owned),
             },
         }
     }
@@ -929,14 +936,14 @@ impl NonDestructiveDisposition {
 
 /// Exhaustive action disposition derived from [`PodEvidence`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PodDisposition {
+pub enum PodDisposition<'a> {
     /// No destructive action is permitted for this observation.
     Preserve(NonDestructiveDisposition),
     /// Destructive finalization (tombstoning) is authorized by concrete evidence.
-    EndSession(DestructiveAction),
+    EndSession(DestructiveAction<'a>),
 }
 
-impl PodDisposition {
+impl PodDisposition<'_> {
     /// Whether this disposition authorizes ending/tombstoning the session.
     pub fn is_destructive(&self) -> bool {
         matches!(self, Self::EndSession(_))
@@ -951,24 +958,20 @@ impl PodDisposition {
     }
 }
 
-impl PodEvidence {
+impl<'a> PodEvidence<'a> {
     /// Private constructor: callers must go through [`classify_live_pod`] or
     /// [`classify_disposition`], which verify management, binding version,
     /// owner, deletion, lifecycle, and operating mode first.
-    fn from_live_observation(o: &Observation) -> Self {
+    fn from_live_observation(o: &Observation<'a>) -> Self {
         if let Some(pod) = &o.pod {
             if !pod.owned {
-                return Self::Foreign(ForeignPodEvidence {
-                    uid: pod.uid.clone(),
-                });
+                return Self::Foreign(ForeignPodEvidence { uid: pod.uid });
             }
             if pod.deleting {
-                return Self::Draining(DrainingPodEvidence {
-                    uid: pod.uid.clone(),
-                });
+                return Self::Draining(DrainingPodEvidence { uid: pod.uid });
             }
         }
-        let Some(initial) = o.initial_pod.as_deref() else {
+        let Some(initial) = o.initial_pod else {
             return match o.created {
                 Some(created) if at_least(o.now, Some(created), BIND_TIMEOUT_SECS) => {
                     Self::BindingAbandoned(BindingAbandonedEvidence {
@@ -986,13 +989,13 @@ impl PodEvidence {
             return match o.pod_missing_since {
                 Some(missing_since) if at_least(o.now, Some(missing_since), LOST_GRACE_SECS) => {
                     Self::LostConfirmed(LostConfirmedEvidence {
-                        expected_uid: initial.to_owned(),
+                        expected_uid: initial,
                         missing_since,
                         observed_at: o.now,
                     })
                 }
                 missing_since => Self::MissingWithinGrace(MissingWithinGraceEvidence {
-                    expected_uid: initial.to_owned(),
+                    expected_uid: initial,
                     missing_since,
                     observed_at: o.now,
                 }),
@@ -1002,26 +1005,26 @@ impl PodEvidence {
         // compared, and a guessed `Replaced` would tombstone a live session.
         if pod.uid.is_empty() {
             return Self::StaleWatch(StaleWatchEvidence {
-                expected_uid: initial.to_owned(),
+                expected_uid: initial,
             });
         }
         if pod.uid != initial {
             return Self::Replaced(ReplacedPodEvidence {
-                expected_uid: initial.to_owned(),
-                observed_uid: pod.uid.clone(),
+                expected_uid: initial,
+                observed_uid: pod.uid,
             });
         }
         match &pod.container {
             Container::NeverStarted => match pod.created {
                 Some(created) if at_least(o.now, Some(created), BIND_TIMEOUT_SECS) => {
                     Self::StartExpired(StartExpiredEvidence {
-                        uid: pod.uid.clone(),
+                        uid: pod.uid,
                         created,
                         observed_at: o.now,
                     })
                 }
                 created => Self::BoundStarting(BoundStartingEvidence {
-                    uid: pod.uid.clone(),
+                    uid: pod.uid,
                     created,
                     waiting_reason: None,
                 }),
@@ -1029,48 +1032,46 @@ impl PodEvidence {
             Container::WaitingFatal { reason } => {
                 if at_least(o.now, pod.created, FATAL_START_GRACE_SECS) {
                     Self::Failed(FailedPodEvidence {
-                        uid: pod.uid.clone(),
+                        uid: pod.uid,
                         exit_code: None,
                         finished_at: None,
                         reason: Some(reason.clone()),
                     })
                 } else {
                     Self::BoundStarting(BoundStartingEvidence {
-                        uid: pod.uid.clone(),
+                        uid: pod.uid,
                         created: pod.created,
                         waiting_reason: Some(reason.clone()),
                     })
                 }
             }
-            Container::Running => Self::BoundRunning(BoundRunningEvidence {
-                uid: pod.uid.clone(),
-            }),
+            Container::Running => Self::BoundRunning(BoundRunningEvidence { uid: pod.uid }),
             Container::Terminated {
                 exit_code: Some(code),
                 finished_at,
                 reason,
                 ..
             } if *code != 0 => Self::Failed(FailedPodEvidence {
-                uid: pod.uid.clone(),
+                uid: pod.uid,
                 exit_code: Some(*code),
                 finished_at: *finished_at,
-                reason: reason.clone(),
+                reason: reason.map(Cow::Borrowed),
             }),
             Container::Terminated {
                 finished_at,
                 message,
                 ..
             } => Self::Completed(CompletedPodEvidence {
-                uid: pod.uid.clone(),
+                uid: pod.uid,
                 finished_at: *finished_at,
-                message: message.clone(),
+                message: *message,
             }),
         }
     }
 
     /// Derive whether this Pod evidence authorizes a destructive tombstone or
     /// requires preserving the session.
-    pub fn disposition(self) -> PodDisposition {
+    pub fn disposition(self) -> PodDisposition<'a> {
         match self {
             Self::Foreign(_) => {
                 PodDisposition::Preserve(NonDestructiveDisposition::Ignore(Ignored::ForeignPod))
@@ -1134,11 +1135,14 @@ impl PodEvidence {
 /// Sandbox. Returns `None` if ownership, management markers, binding version,
 /// deletion, lifecycle, or operating mode forbid inspecting or acting on its
 /// live Pod.
-pub fn classify_live_pod(observation: &Observation, expected_owner: &str) -> Option<PodEvidence> {
+pub fn classify_live_pod<'a>(
+    observation: &Observation<'a>,
+    expected_owner: &str,
+) -> Option<PodEvidence<'a>> {
     let o = observation;
     if !o.managed
-        || o.binding_version.as_deref() != Some(SANDBOX_BINDING_VERSION)
-        || o.owner.as_deref() != Some(expected_owner)
+        || o.binding_version != Some(SANDBOX_BINDING_VERSION)
+        || o.owner != Some(expected_owner)
         || o.deleting
         || o.lifecycle != Lifecycle::Live
         || o.operating_mode != OperatingMode::Running
@@ -1156,12 +1160,15 @@ pub fn classify_live_pod(observation: &Observation, expected_owner: &str) -> Opt
 /// lifecycle, and operating-mode guard before evaluating Pod evidence. A
 /// foreign-owner, unmarked, non-running, or deleting Sandbox can never yield
 /// [`PodDisposition::EndSession`].
-pub fn classify_disposition(observation: &Observation, expected_owner: &str) -> PodDisposition {
+pub fn classify_disposition<'a>(
+    observation: &Observation<'a>,
+    expected_owner: &str,
+) -> PodDisposition<'a> {
     let o = observation;
-    if !o.managed || o.binding_version.as_deref() != Some(SANDBOX_BINDING_VERSION) {
+    if !o.managed || o.binding_version != Some(SANDBOX_BINDING_VERSION) {
         return PodDisposition::Preserve(NonDestructiveDisposition::Ignore(Ignored::Unmarked));
     }
-    if o.owner.as_deref() != Some(expected_owner) {
+    if o.owner != Some(expected_owner) {
         return PodDisposition::Preserve(NonDestructiveDisposition::Ignore(Ignored::ForeignOwner));
     }
     if o.deleting {
@@ -1205,7 +1212,7 @@ pub fn classify_disposition(observation: &Observation, expected_owner: &str) -> 
 
 /// Classify one observed session. `expected_owner` is the namespace's
 /// configured owner (hex); a mismatching Sandbox is never touched.
-pub fn classify(observation: &Observation, expected_owner: &str) -> State {
+pub fn classify(observation: &Observation<'_>, expected_owner: &str) -> State {
     classify_disposition(observation, expected_owner).into_state()
 }
 
@@ -1225,12 +1232,68 @@ pub struct CheckpointReceipt {
     pub account_limit: Option<serde_json::Value>,
 }
 
+struct AccountLimitEnvelope {
+    version: u32,
+    account_limit: Option<serde_json::Value>,
+}
+
+impl<'de> serde::Deserialize<'de> for AccountLimitEnvelope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = AccountLimitEnvelope;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with version and optional account_limit")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut version = None;
+                let mut account_limit = None;
+                let mut saw_account_limit = false;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "version" => {
+                            if version.is_some() {
+                                return Err(serde::de::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value::<u32>()?);
+                        }
+                        "account_limit" => {
+                            if saw_account_limit {
+                                return Err(serde::de::Error::duplicate_field("account_limit"));
+                            }
+                            saw_account_limit = true;
+                            account_limit = map.next_value::<Option<serde_json::Value>>()?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                let version = version.ok_or_else(|| serde::de::Error::missing_field("version"))?;
+                Ok(AccountLimitEnvelope {
+                    version,
+                    account_limit,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 /// The usage-limit stop record in a runner's termination message, with or
 /// without a checkpoint receipt. Untrusted: the caller bounds every value.
 pub fn account_limit_record(message: &str) -> Option<serde_json::Value> {
-    let value: serde_json::Value = serde_json::from_str(message.trim()).ok()?;
-    (value["version"] == 1)
-        .then(|| value.get("account_limit").cloned())
+    let envelope: AccountLimitEnvelope = serde_json::from_str(message.trim()).ok()?;
+    (envelope.version == 1)
+        .then_some(envelope.account_limit)
         .flatten()
         .filter(serde_json::Value::is_object)
 }

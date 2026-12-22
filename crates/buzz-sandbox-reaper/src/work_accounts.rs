@@ -452,14 +452,27 @@ impl Store {
         pool: Pool,
         model_policy: Option<crate::model_policy::ModelPolicy>,
     ) -> Result<Self, Value> {
+        fn pool_ref_is_empty(pool: &&Pool) -> bool {
+            pool.is_empty()
+        }
+        #[derive(Serialize)]
+        struct FileRef<'a> {
+            version: u32,
+            owner: PublicKey,
+            accounts: &'a [Stored],
+            #[serde(skip_serializing_if = "pool_ref_is_empty")]
+            pool: &'a Pool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            model_policy: Option<&'a crate::model_policy::ModelPolicy>,
+        }
         let api: Api<Secret> = Api::namespaced(client, namespace);
         let name = store_name(owner);
-        let text = serde_json::to_string(&File {
+        let text = serde_json::to_string(&FileRef {
             version: 1,
             owner,
-            accounts: accounts.clone(),
-            pool: pool.clone(),
-            model_policy: model_policy.clone(),
+            accounts: &accounts,
+            pool: &pool,
+            model_policy: model_policy.as_ref(),
         })
         .map_err(|_| unavailable())?;
         let mut secret = Secret {
@@ -795,45 +808,13 @@ impl Request {
             };
         }
         let store = Store::load(client.clone(), namespace, owner).await?;
-        // A stale revision whose stored value already equals the request is
-        // that write's success, so a lost or failed reply is safe to retry.
-        let edit = |revision: &str,
-                    accounts: Vec<Stored>,
-                    pool: Pool,
-                    model_policy: Option<crate::model_policy::ModelPolicy>| {
-            let client = client.clone();
-            let revision = revision.to_owned();
-            let store = store.clone();
-            async move {
-                if revision != store.revision {
-                    if accounts == store.accounts
-                        && pool == store.pool
-                        && model_policy == store.model_policy
-                    {
-                        return Ok(store);
-                    }
-                    return Err(failed("work_accounts_conflict"));
-                }
-                Store::write_with_policy(
-                    client,
-                    namespace,
-                    owner,
-                    &revision,
-                    accounts,
-                    pool,
-                    model_policy,
-                )
-                .await
-            }
-        };
-        let pool = store.pool.clone();
-        let model_policy = store.model_policy.clone();
-        let mut accounts = store.accounts.clone();
-        let updated = match self {
-            Self::List { relay: None } => return Ok(store.listed(true)),
+        // Handle read-only, registration-only, and manager-dispatched actions
+        // before cloning any part of the account store.
+        match self {
+            Self::List { relay: None } => Ok(store.listed(true)),
             Self::List { relay: Some(relay) } => {
                 let relay = relay_endpoint(&relay).map_err(|_| failed("invalid_work_accounts"))?;
-                return detailed(&client, namespace, owner, &store, &relay).await;
+                detailed(&client, namespace, owner, &store, &relay).await
             }
             // The manager runs these with the Claude runner's settings, and
             // the routing actions with its routing policy.
@@ -845,174 +826,7 @@ impl Request {
             | Self::Routing { .. }
             | Self::SetDefault { .. }
             | Self::SetMode { .. }
-            | Self::SetCredentials { .. } => return Err(failed("invalid_work_accounts")),
-            Self::Connect {
-                revision,
-                provider,
-                alias,
-            } => {
-                let alias = alias.unwrap_or_else(|| default_alias(&provider).to_owned());
-                if !is_provider(&provider) || !is_alias(&alias) {
-                    return Err(failed("invalid_work_accounts"));
-                }
-                if accounts.len() >= MAX_ACCOUNTS {
-                    return Err(failed("work_account_limit"));
-                }
-                accounts.push(Stored {
-                    id: new_account_id()?,
-                    provider,
-                    alias,
-                    org: None,
-                    status: Status::Pending,
-                    created_at: nostr::Timestamp::now().as_secs(),
-                    gemini_login: None,
-                    codex_worker: None,
-                    codex_grant: None,
-                    token: None,
-                    token_expires_at: None,
-                });
-                edit(&revision, accounts, pool, model_policy).await?
-            }
-            Self::Discard { revision, account } => {
-                let Some(index) = accounts.iter().position(|a| {
-                    a.id == account
-                        && a.status == Status::Pending
-                        && a.token.is_none()
-                        && a.gemini_login.is_none()
-                        && a.codex_grant.is_none()
-                        && a.codex_worker.is_none()
-                }) else {
-                    return Err(failed("invalid_work_accounts"));
-                };
-                accounts.remove(index);
-                let mut pool = pool;
-                for tier in &mut pool.tiers {
-                    tier.retain(|id| id != &account);
-                }
-                pool.tiers.retain(|tier| !tier.is_empty());
-                edit(&revision, accounts, pool, model_policy).await?
-            }
-            Self::EnrollGemini {
-                revision,
-                account,
-                login,
-            } => {
-                let entry = accounts
-                    .iter_mut()
-                    .find(|a| {
-                        a.id == account
-                            && crate::routing::Provider::parse(&a.provider)
-                                == Some(crate::routing::Provider::Gemini)
-                            && a.status != Status::Revoked
-                    })
-                    .filter(|_| login.allowed())
-                    .ok_or_else(|| failed("invalid_work_accounts"))?;
-                entry.status = Status::Ready;
-                entry.org = Some("voltage.cloud".into());
-                entry.gemini_login = Some(login);
-                edit(&revision, accounts, pool, model_policy).await?
-            }
-            Self::EnableCodex { revision, account } => {
-                let entry = accounts
-                    .iter_mut()
-                    .find(|a| {
-                        a.id == account
-                            && crate::routing::Provider::parse(&a.provider)
-                                == Some(crate::routing::Provider::Codex)
-                    })
-                    .ok_or_else(|| failed("invalid_work_accounts"))?;
-                if entry.status == Status::Pending {
-                    let token = entry
-                        .token
-                        .clone()
-                        .ok_or_else(|| failed("invalid_work_accounts"))?;
-                    entry.codex_worker = Some(CodexWorker::Active(token));
-                    entry.status = Status::Ready;
-                } else if entry.worker_token().is_none()
-                    || entry.worker_token() != entry.token.as_ref()
-                {
-                    return Err(failed("invalid_work_accounts"));
-                }
-                edit(&revision, accounts, pool, model_policy).await?
-            }
-            Self::SetToken {
-                revision,
-                account,
-                token,
-            } => {
-                let entry = accounts
-                    .iter_mut()
-                    .find(|a| a.id == account && a.status != Status::Revoked)
-                    .filter(|a| {
-                        takes_token(&a.provider)
-                            && token
-                                .as_ref()
-                                .is_none_or(|token| token.allowed(&a.provider))
-                    })
-                    .ok_or_else(|| failed("invalid_work_accounts"))?;
-                // A Claude subscription setup token (`sk-ant-oat01-...`) never
-                // refreshes and needs no interactive `claude-signin` Pod or EBS
-                // PVC, so storing one makes a pending Claude account Ready.
-                if crate::routing::Provider::parse(&entry.provider)
-                    == Some(crate::routing::Provider::Claude)
-                    && token.is_some()
-                    && entry.status == Status::Pending
-                {
-                    entry.status = Status::Ready;
-                }
-                entry.token = token;
-                edit(&revision, accounts, pool, model_policy).await?
-            }
-            Self::Rename {
-                revision,
-                account,
-                alias,
-            } => {
-                let entry = accounts
-                    .iter_mut()
-                    .find(|a| a.id == account)
-                    .filter(|_| is_alias(&alias))
-                    .ok_or_else(|| failed("invalid_work_accounts"))?;
-                entry.alias = alias;
-                edit(&revision, accounts, pool, model_policy).await?
-            }
-            Self::Revoke { revision, account } => {
-                let entry = accounts
-                    .iter_mut()
-                    .find(|a| a.id == account)
-                    .ok_or_else(|| failed("invalid_work_accounts"))?;
-                entry.status = Status::Revoked;
-                entry.gemini_login = None;
-                if entry.codex_worker.is_some() || entry.codex_grant.is_some() {
-                    entry.codex_worker = Some(CodexWorker::Revoked);
-                }
-                entry.codex_grant = None;
-                entry.token = None;
-                entry.token_expires_at = None;
-                edit(&revision, accounts, pool, model_policy).await?
-            }
-            Self::Pool { revision, tiers } => {
-                // Every pooled account is this owner's and not revoked.
-                let pool = Pool { tiers };
-                let known = pool.tiers.iter().flatten().all(|id| {
-                    store
-                        .get(id)
-                        .is_some_and(|account| account.status != Status::Revoked)
-                });
-                if !pool.valid() || !known {
-                    return Err(failed("invalid_work_accounts"));
-                }
-                edit(&revision, accounts, pool, model_policy).await?
-            }
-            Self::SetModelPolicy { revision, policy } => {
-                if !policy
-                    .as_ref()
-                    .is_none_or(crate::model_policy::ModelPolicy::valid)
-                {
-                    return Err(failed("invalid_work_accounts"));
-                }
-                edit(&revision, accounts, pool, policy).await?
-            }
+            | Self::SetCredentials { .. } => Err(failed("invalid_work_accounts")),
             Self::SetLevel {
                 agent,
                 relay,
@@ -1036,13 +850,13 @@ impl Request {
                     |saved| saved.level = level.clone(),
                 )
                 .await?;
-                return worker(&client, namespace, &secret, &saved).await;
+                worker(&client, namespace, &secret, &saved).await
             }
             Self::Read { agent, relay } => {
                 let relay = relay_endpoint(&relay).map_err(|_| failed("invalid_work_accounts"))?;
                 let (secret, saved) =
                     registration(&client, namespace, owner, agent, &relay).await?;
-                return worker(&client, namespace, &secret, &saved).await;
+                worker(&client, namespace, &secret, &saved).await
             }
             Self::Assign {
                 agent,
@@ -1069,7 +883,7 @@ impl Request {
                 {
                     return Err(failed("invalid_work_accounts"));
                 }
-                return assign(
+                assign(
                     &client,
                     namespace,
                     owner,
@@ -1078,10 +892,248 @@ impl Request {
                     &revision,
                     (routes, policy),
                 )
-                .await;
+                .await
             }
-        };
-        Ok(updated.listed(true))
+            // Store-mutating operations below share CAS + idempotent-retry commit.
+            other => {
+                let (revision, accounts, pool, model_policy) = match other {
+                    Self::Connect {
+                        revision,
+                        provider,
+                        alias,
+                    } => {
+                        let alias = alias.unwrap_or_else(|| default_alias(&provider).to_owned());
+                        if !is_provider(&provider) || !is_alias(&alias) {
+                            return Err(failed("invalid_work_accounts"));
+                        }
+                        if store.accounts.len() >= MAX_ACCOUNTS {
+                            return Err(failed("work_account_limit"));
+                        }
+                        let mut accounts = store.accounts.clone();
+                        accounts.push(Stored {
+                            id: new_account_id()?,
+                            provider,
+                            alias,
+                            org: None,
+                            status: Status::Pending,
+                            created_at: nostr::Timestamp::now().as_secs(),
+                            gemini_login: None,
+                            codex_worker: None,
+                            codex_grant: None,
+                            token: None,
+                            token_expires_at: None,
+                        });
+                        (
+                            revision,
+                            accounts,
+                            store.pool.clone(),
+                            store.model_policy.clone(),
+                        )
+                    }
+                    Self::Discard { revision, account } => {
+                        let Some(index) = store.accounts.iter().position(|a| {
+                            a.id == account
+                                && a.status == Status::Pending
+                                && a.token.is_none()
+                                && a.gemini_login.is_none()
+                                && a.codex_grant.is_none()
+                                && a.codex_worker.is_none()
+                        }) else {
+                            return Err(failed("invalid_work_accounts"));
+                        };
+                        let mut accounts = store.accounts.clone();
+                        accounts.remove(index);
+                        let mut pool = store.pool.clone();
+                        for tier in &mut pool.tiers {
+                            tier.retain(|id| id != &account);
+                        }
+                        pool.tiers.retain(|tier| !tier.is_empty());
+                        (revision, accounts, pool, store.model_policy.clone())
+                    }
+                    Self::EnrollGemini {
+                        revision,
+                        account,
+                        login,
+                    } => {
+                        let mut accounts = store.accounts.clone();
+                        let entry = accounts
+                            .iter_mut()
+                            .find(|a| {
+                                a.id == account
+                                    && crate::routing::Provider::parse(&a.provider)
+                                        == Some(crate::routing::Provider::Gemini)
+                                    && a.status != Status::Revoked
+                            })
+                            .filter(|_| login.allowed())
+                            .ok_or_else(|| failed("invalid_work_accounts"))?;
+                        entry.status = Status::Ready;
+                        entry.org = Some("voltage.cloud".into());
+                        entry.gemini_login = Some(login);
+                        (
+                            revision,
+                            accounts,
+                            store.pool.clone(),
+                            store.model_policy.clone(),
+                        )
+                    }
+                    Self::EnableCodex { revision, account } => {
+                        let mut accounts = store.accounts.clone();
+                        let entry = accounts
+                            .iter_mut()
+                            .find(|a| {
+                                a.id == account
+                                    && crate::routing::Provider::parse(&a.provider)
+                                        == Some(crate::routing::Provider::Codex)
+                            })
+                            .ok_or_else(|| failed("invalid_work_accounts"))?;
+                        if entry.status == Status::Pending {
+                            let token = entry
+                                .token
+                                .clone()
+                                .ok_or_else(|| failed("invalid_work_accounts"))?;
+                            entry.codex_worker = Some(CodexWorker::Active(token));
+                            entry.status = Status::Ready;
+                        } else if entry.worker_token().is_none()
+                            || entry.worker_token() != entry.token.as_ref()
+                        {
+                            return Err(failed("invalid_work_accounts"));
+                        }
+                        (
+                            revision,
+                            accounts,
+                            store.pool.clone(),
+                            store.model_policy.clone(),
+                        )
+                    }
+                    Self::SetToken {
+                        revision,
+                        account,
+                        token,
+                    } => {
+                        let mut accounts = store.accounts.clone();
+                        let entry = accounts
+                            .iter_mut()
+                            .find(|a| a.id == account && a.status != Status::Revoked)
+                            .filter(|a| {
+                                takes_token(&a.provider)
+                                    && token
+                                        .as_ref()
+                                        .is_none_or(|token| token.allowed(&a.provider))
+                            })
+                            .ok_or_else(|| failed("invalid_work_accounts"))?;
+                        // A Claude subscription setup token (`sk-ant-oat01-...`) never
+                        // refreshes and needs no interactive `claude-signin` Pod or EBS
+                        // PVC, so storing one makes a pending Claude account Ready.
+                        if crate::routing::Provider::parse(&entry.provider)
+                            == Some(crate::routing::Provider::Claude)
+                            && token.is_some()
+                            && entry.status == Status::Pending
+                        {
+                            entry.status = Status::Ready;
+                        }
+                        entry.token = token;
+                        (
+                            revision,
+                            accounts,
+                            store.pool.clone(),
+                            store.model_policy.clone(),
+                        )
+                    }
+                    Self::Rename {
+                        revision,
+                        account,
+                        alias,
+                    } => {
+                        let mut accounts = store.accounts.clone();
+                        let entry = accounts
+                            .iter_mut()
+                            .find(|a| a.id == account)
+                            .filter(|_| is_alias(&alias))
+                            .ok_or_else(|| failed("invalid_work_accounts"))?;
+                        entry.alias = alias;
+                        (
+                            revision,
+                            accounts,
+                            store.pool.clone(),
+                            store.model_policy.clone(),
+                        )
+                    }
+                    Self::Revoke { revision, account } => {
+                        let mut accounts = store.accounts.clone();
+                        let entry = accounts
+                            .iter_mut()
+                            .find(|a| a.id == account)
+                            .ok_or_else(|| failed("invalid_work_accounts"))?;
+                        entry.status = Status::Revoked;
+                        entry.gemini_login = None;
+                        if entry.codex_worker.is_some() || entry.codex_grant.is_some() {
+                            entry.codex_worker = Some(CodexWorker::Revoked);
+                        }
+                        entry.codex_grant = None;
+                        entry.token = None;
+                        entry.token_expires_at = None;
+                        (
+                            revision,
+                            accounts,
+                            store.pool.clone(),
+                            store.model_policy.clone(),
+                        )
+                    }
+                    Self::Pool { revision, tiers } => {
+                        // Every pooled account is this owner's and not revoked.
+                        let pool = Pool { tiers };
+                        let known = pool.tiers.iter().flatten().all(|id| {
+                            store
+                                .get(id)
+                                .is_some_and(|account| account.status != Status::Revoked)
+                        });
+                        if !pool.valid() || !known {
+                            return Err(failed("invalid_work_accounts"));
+                        }
+                        (
+                            revision,
+                            store.accounts.clone(),
+                            pool,
+                            store.model_policy.clone(),
+                        )
+                    }
+                    Self::SetModelPolicy { revision, policy } => {
+                        if !policy
+                            .as_ref()
+                            .is_none_or(crate::model_policy::ModelPolicy::valid)
+                        {
+                            return Err(failed("invalid_work_accounts"));
+                        }
+                        (revision, store.accounts.clone(), store.pool.clone(), policy)
+                    }
+                    _ => unreachable!("non-mutating actions returned above"),
+                };
+                // A stale revision whose stored value already equals the request is
+                // that write's success, so a lost or failed reply is safe to retry.
+                let updated = if revision != store.revision {
+                    if accounts == store.accounts
+                        && pool == store.pool
+                        && model_policy == store.model_policy
+                    {
+                        store
+                    } else {
+                        return Err(failed("work_accounts_conflict"));
+                    }
+                } else {
+                    Store::write_with_policy(
+                        client,
+                        namespace,
+                        owner,
+                        &revision,
+                        accounts,
+                        pool,
+                        model_policy,
+                    )
+                    .await?
+                };
+                Ok(updated.listed(true))
+            }
+        }
     }
 }
 

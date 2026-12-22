@@ -600,7 +600,7 @@ impl<S: CheckpointStore> Reconciler<S> {
         &self,
         state: &State,
         sandbox: &DynamicObject,
-        observation: &Observation,
+        observation: &Observation<'_>,
         config: &Namespace,
         memory: &Memory,
     ) -> Evidence {
@@ -660,7 +660,7 @@ impl<S: CheckpointStore> Reconciler<S> {
         &self,
         state: &State,
         sandbox: &DynamicObject,
-        observation: &Observation,
+        observation: &Observation<'_>,
         developer_prefix: &str,
         memory: &Memory,
     ) -> Evidence {
@@ -671,7 +671,7 @@ impl<S: CheckpointStore> Reconciler<S> {
         ) {
             return Evidence::Missing;
         }
-        let Some(initial) = observation.initial_pod.as_deref() else {
+        let Some(initial) = observation.initial_pod else {
             return Evidence::Missing;
         };
         let Some(session_prefix) = annotation(sandbox, GENERATION)
@@ -680,8 +680,8 @@ impl<S: CheckpointStore> Reconciler<S> {
             return Evidence::Missing;
         };
         let message = match &observation.pod {
-            Some(PodObservation { uid, container, .. }) if uid == initial => match container {
-                Container::Terminated { message, .. } => message.as_deref(),
+            Some(PodObservation { uid, container, .. }) if *uid == initial => match container {
+                Container::Terminated { message, .. } => *message,
                 _ => None,
             },
             _ => memory.receipts.get(initial).map(String::as_str),

@@ -92,7 +92,132 @@ fn token(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_TOKEN_BYTES && !value.chars().any(char::is_whitespace)
 }
 
-fn claims(bearer: &str) -> Result<Value, Error> {
+struct IdTokenAuth {
+    chatgpt_account_id: String,
+}
+
+impl<'de> Deserialize<'de> for IdTokenAuth {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = IdTokenAuth;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object containing chatgpt_account_id")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut account_id = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "chatgpt_account_id" {
+                        if account_id.is_some() {
+                            return Err(serde::de::Error::duplicate_field("chatgpt_account_id"));
+                        }
+                        account_id = Some(map.next_value::<String>()?);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                let chatgpt_account_id = account_id
+                    .ok_or_else(|| serde::de::Error::missing_field("chatgpt_account_id"))?;
+                Ok(IdTokenAuth { chatgpt_account_id })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+struct IdTokenClaims {
+    auth: IdTokenAuth,
+}
+
+impl<'de> Deserialize<'de> for IdTokenClaims {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = IdTokenClaims;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object containing https://api.openai.com/auth")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut auth = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "https://api.openai.com/auth" {
+                        if auth.is_some() {
+                            return Err(serde::de::Error::duplicate_field(
+                                "https://api.openai.com/auth",
+                            ));
+                        }
+                        auth = Some(map.next_value::<IdTokenAuth>()?);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                let auth = auth.ok_or_else(|| {
+                    serde::de::Error::missing_field("https://api.openai.com/auth")
+                })?;
+                Ok(IdTokenClaims { auth })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+struct AccessTokenClaims {
+    exp: i64,
+}
+
+impl<'de> Deserialize<'de> for AccessTokenClaims {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = AccessTokenClaims;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object containing exp")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut exp = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "exp" {
+                        if exp.is_some() {
+                            return Err(serde::de::Error::duplicate_field("exp"));
+                        }
+                        exp = Some(map.next_value::<i64>()?);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                let exp = exp.ok_or_else(|| serde::de::Error::missing_field("exp"))?;
+                Ok(AccessTokenClaims { exp })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+fn claims<T: serde::de::DeserializeOwned>(bearer: &str) -> Result<T, Error> {
     if !token(bearer) {
         return Err(Error::InvalidLogin);
     }
@@ -135,21 +260,18 @@ impl Tokens {
         if !token(&self.refresh_token) || !token(&self.account_id) {
             return Err(Error::InvalidLogin);
         }
-        let identity = claims(&self.id_token)?;
-        if identity["https://api.openai.com/auth"]["chatgpt_account_id"].as_str()
-            != Some(self.account_id.as_str())
-            || claims(&self.access_token)?["exp"].as_i64().is_none()
-        {
+        let identity: IdTokenClaims = claims(&self.id_token)?;
+        let access: AccessTokenClaims = claims(&self.access_token)?;
+        let _ = access.exp;
+        if identity.auth.chatgpt_account_id != self.account_id {
             return Err(Error::InvalidLogin);
         }
         Ok(())
     }
 
     pub(crate) fn expiring(&self, now: i64) -> Result<bool, Error> {
-        claims(&self.access_token)?["exp"]
-            .as_i64()
-            .map(|expires| expires <= now.saturating_add(EXPIRY_WINDOW))
-            .ok_or(Error::InvalidLogin)
+        let access: AccessTokenClaims = claims(&self.access_token)?;
+        Ok(access.exp <= now.saturating_add(EXPIRY_WINDOW))
     }
 }
 
@@ -355,7 +477,7 @@ impl Broker {
         let _lock = self.lock(developer).await?;
         let mut record = self.read(developer).await?;
         let login = record.active.as_mut().ok_or(Error::Unauthorized)?;
-        if !same_credential(&format!("{}.seed", login.credential), credential) {
+        if !same_credential_base(&login.credential, credential) {
             return Err(Error::Unauthorized);
         }
         if login.state != State::Ready {
@@ -386,21 +508,20 @@ impl Broker {
 }
 
 // Compare fixed-sized digests so mismatches do not expose a token prefix.
-pub(crate) fn same_credential(left: &str, right: &str) -> bool {
-    fn base(value: &str) -> Option<&str> {
-        value.rsplit_once('.').map(|(base, _)| base)
-    }
-    match (base(left), base(right)) {
-        (Some(left), Some(right)) => bool::from(Sha256::digest(left).ct_eq(&Sha256::digest(right))),
-        _ => false,
-    }
+// Compares a stored `<id>.<secret>` base directly against a presented
+// `<id>.<secret>.<version>` token without allocating a temporary secret copy.
+pub(crate) fn same_credential_base(stored_base: &str, presented: &str) -> bool {
+    let Some((presented_base, _)) = presented.rsplit_once('.') else {
+        return false;
+    };
+    bool::from(Sha256::digest(stored_base).ct_eq(&Sha256::digest(presented_base)))
 }
 
 fn select(record: &mut Record, credential: &str) -> Result<bool, Error> {
     if record
         .pending
         .as_ref()
-        .is_some_and(|login| same_credential(&format!("{}.seed", login.credential), credential))
+        .is_some_and(|login| same_credential_base(&login.credential, credential))
     {
         record.active = record.pending.take();
         return Ok(true);
@@ -408,7 +529,7 @@ fn select(record: &mut Record, credential: &str) -> Result<bool, Error> {
     if record
         .active
         .as_ref()
-        .is_some_and(|login| same_credential(&format!("{}.seed", login.credential), credential))
+        .is_some_and(|login| same_credential_base(&login.credential, credential))
     {
         if record
             .active

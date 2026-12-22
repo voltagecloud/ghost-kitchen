@@ -30,13 +30,10 @@ async fn sharing_rollout_is_disabled_by_default_and_supplies_a_confined_manager_
     let Admission::Start { job, .. } = enabled.admit(&sent.event(), now()) else {
         panic!("thread deploy refused")
     };
-    let Work::Provider {
-        target: Target::Managed { env, .. },
-        ..
-    } = job.work
-    else {
+    let Work::Provider { target, .. } = job.work else {
         panic!("not a managed thread")
     };
+    let env = target.as_managed().expect("not a managed thread").env;
     assert_eq!(
         env.get("BUZZ_ACP_SHARING_MANAGER"),
         Some(&manager_keys().public_key().to_hex())
@@ -44,13 +41,10 @@ async fn sharing_rollout_is_disabled_by_default_and_supplies_a_confined_manager_
     let Admission::Start { job, .. } = disabled.admit(&sent.event(), now()) else {
         panic!("legacy deploy refused")
     };
-    let Work::Provider {
-        target: Target::Managed { env, .. },
-        ..
-    } = job.work
-    else {
+    let Work::Provider { target, .. } = job.work else {
         panic!("not a managed thread")
     };
+    let env = target.as_managed().expect("not a managed thread").env;
     assert!(!env.contains_key("BUZZ_ACP_SHARING_MANAGER"));
 }
 

@@ -23,7 +23,7 @@
 //! When no account is eligible, the notice shows the earliest reset and
 //! nothing launches. A manager restart between steps 1 and 4 leaves the
 //! thread pinned to the new account; the owner's next mention continues it.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -157,68 +157,165 @@ impl Stopped {
     }
 }
 
+/// Tracks in-flight continuation tasks by both task ID (so panics/aborts can
+/// still clear the pod UID) and UID (for O(log n) `prune_seen` membership).
+#[derive(Default)]
+struct InFlight {
+    by_task: HashMap<tokio::task::Id, String>,
+    uids: BTreeSet<String>,
+}
+
+impl InFlight {
+    fn insert(&mut self, id: tokio::task::Id, pod_uid: String) {
+        self.uids.insert(pod_uid.clone());
+        self.by_task.insert(id, pod_uid);
+    }
+
+    fn complete(
+        &mut self,
+        res: Result<(tokio::task::Id, (String, Outcome)), tokio::task::JoinError>,
+        seen: &mut BTreeSet<String>,
+    ) {
+        match res {
+            Ok((task_id, (pod_uid, outcome))) => {
+                self.by_task.remove(&task_id);
+                self.uids.remove(&pod_uid);
+                if outcome == Outcome::Retry {
+                    seen.remove(&pod_uid);
+                }
+            }
+            Err(err) => {
+                if let Some(pod_uid) = self.by_task.remove(&err.id()) {
+                    self.uids.remove(&pod_uid);
+                    // Clear `seen` so a panic before `marks::claim` can retry;
+                    // a panic after `marks::claim` is arbitrated by the durable
+                    // claim record (`Outcome::Duplicate`).
+                    seen.remove(&pod_uid);
+                    tracing::warn!(pod = %pod_uid, error = %err, "continuation task failed");
+                }
+            }
+        }
+    }
+}
+
+/// Retain only UIDs that are still present in the cluster or currently being
+/// processed in-flight, avoiding cliff-clears that would re-trigger live Pods.
+fn prune_seen(
+    seen: &mut BTreeSet<String>,
+    live_uids: &BTreeSet<String>,
+    in_flight: &BTreeSet<String>,
+) {
+    seen.retain(|uid| live_uids.contains(uid) || in_flight.contains(uid));
+}
+
+fn reap_completed(
+    tasks: &mut tokio::task::JoinSet<(String, Outcome)>,
+    seen: &mut BTreeSet<String>,
+    in_flight: &mut InFlight,
+) {
+    while let Some(res) = tasks.try_join_next_with_id() {
+        in_flight.complete(res, seen);
+    }
+}
+
+async fn drain_in_flight(
+    tasks: &mut tokio::task::JoinSet<(String, Outcome)>,
+    seen: &mut BTreeSet<String>,
+    in_flight: &mut InFlight,
+) {
+    while let Some(res) = tasks.join_next_with_id().await {
+        in_flight.complete(res, seen);
+    }
+}
+
 /// Find stopped runners and continue their threads until `stop`.
 pub(crate) async fn run(manager: Arc<Manager>, relay: String, stop: CancellationToken) {
-    let running = Arc::new(tokio::sync::Semaphore::new(MAX_RUNNING));
-    let seen = Arc::new(std::sync::Mutex::new(BTreeSet::<String>::new()));
-    loop {
+    let mut tasks: tokio::task::JoinSet<(String, Outcome)> = tokio::task::JoinSet::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut in_flight = InFlight::default();
+    'scan: loop {
+        reap_completed(&mut tasks, &mut seen, &mut in_flight);
+        if stop.is_cancelled() {
+            break;
+        }
+        let mut live_uids: BTreeSet<String> = BTreeSet::new();
+        let mut all_listed = true;
         for (owner, developer) in manager.mention_bindings() {
+            if stop.is_cancelled() {
+                break 'scan;
+            }
             let pods = match list_runners(&manager.cluster(), &developer.namespace).await {
                 Ok(pods) => pods,
                 Err(()) => {
+                    all_listed = false;
                     tracing::warn!(namespace = %developer.namespace, "runner list failed; retrying");
                     continue;
                 }
             };
-            for stopped in pods.iter().filter_map(Stopped::of) {
+            for pod in &pods {
+                if stop.is_cancelled() {
+                    break 'scan;
+                }
+                let Some(uid) = pod.metadata.uid.as_deref() else {
+                    continue;
+                };
+                // Check `seen` BEFORE parsing the stop record / allocating `Stopped`.
+                if seen.contains(uid) {
+                    if all_listed {
+                        live_uids.insert(uid.to_owned());
+                    }
+                    continue;
+                }
+                let Some(stopped) = Stopped::of(pod) else {
+                    continue;
+                };
                 if stopped.provider == Provider::Claude && manager.routing().claude.is_none() {
                     continue;
                 }
-                let fresh = seen
-                    .lock()
-                    .map(|mut seen| seen.insert(stopped.pod.clone()))
-                    .unwrap_or(false);
-                if !fresh {
+                reap_completed(&mut tasks, &mut seen, &mut in_flight);
+                if tasks.len() >= MAX_RUNNING {
                     continue;
                 }
-                let Ok(permit) = Arc::clone(&running).try_acquire_owned() else {
-                    // Pick it up on a later scan.
-                    if let Ok(mut seen) = seen.lock() {
-                        seen.remove(&stopped.pod);
-                    }
-                    continue;
-                };
+                if all_listed {
+                    live_uids.insert(stopped.pod.clone());
+                }
+                let pod_uid = stopped.pod.clone();
+                seen.insert(pod_uid.clone());
                 let manager = Arc::clone(&manager);
                 let developer = developer.clone();
                 let relay = relay.clone();
-                let seen = Arc::clone(&seen);
-                tokio::spawn(async move {
+                let handle = tasks.spawn(async move {
                     let post =
                         |text: String| publish(&manager, &developer, owner, &relay, &stopped, text);
                     let outcome = continue_thread(
                         &manager, &developer, owner, &relay, &stopped, PACING, &post,
                     )
                     .await;
-                    if outcome == Outcome::Retry {
-                        if let Ok(mut seen) = seen.lock() {
-                            seen.remove(&stopped.pod);
-                        }
-                    }
-                    drop(permit);
+                    (stopped.pod, outcome)
                 });
+                in_flight.insert(handle.id(), pod_uid);
             }
         }
-        // Forget Pods that are gone, so the set stays bounded.
-        if let Ok(mut seen) = seen.lock() {
-            if seen.len() > 1024 {
-                seen.clear();
-            }
+        // Forget gone Pods while retaining every still-live or in-flight Pod UID.
+        if all_listed {
+            prune_seen(&mut seen, &live_uids, &in_flight.uids);
         }
-        tokio::select! {
-            () = stop.cancelled() => return,
-            () = tokio::time::sleep(SCAN_INTERVAL) => {},
+        let sleep = tokio::time::sleep(SCAN_INTERVAL);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => break 'scan,
+                () = &mut sleep => break,
+                Some(res) = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                    in_flight.complete(res, &mut seen);
+                }
+            }
         }
     }
+    // Drain workers that may already hold a durable `marks::claim` instead of
+    // aborting them on `JoinSet` drop and leaving claimed threads without
+    // continuation or notice.
+    drain_in_flight(&mut tasks, &mut seen, &mut in_flight).await;
 }
 
 async fn list_runners(client: &kube::Client, namespace: &str) -> Result<Vec<Pod>, ()> {

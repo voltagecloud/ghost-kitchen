@@ -1,7 +1,8 @@
 //! The reaper's only listener: `/metrics`, `/healthz`, `/readyz`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
@@ -23,13 +24,7 @@ pub struct Health {
     started: Instant,
     /// A loop that has not attempted a pass within this window is wedged.
     window: Duration,
-    namespaces: Mutex<HashMap<String, Progress>>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Progress {
-    attempted: Option<Instant>,
-    succeeded: Option<Instant>,
+    namespaces: HashMap<String, (AtomicU64, AtomicU64)>,
 }
 
 impl Health {
@@ -38,22 +33,24 @@ impl Health {
         Self {
             started: Instant::now(),
             window: (interval * 3).max(MIN_WINDOW),
-            namespaces: Mutex::new(
-                namespaces
-                    .into_iter()
-                    .map(|ns| (ns, Progress::default()))
-                    .collect(),
-            ),
+            namespaces: namespaces
+                .into_iter()
+                .map(|ns| (ns, (AtomicU64::new(0), AtomicU64::new(0))))
+                .collect(),
         }
+    }
+
+    /// Milliseconds since `started` shifted by +1 so `0` unambiguously means unset.
+    fn now_stamp(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis())
+            .unwrap_or(u64::MAX - 1)
+            .saturating_add(1)
     }
 
     /// Record that a pass started: the loop is alive.
     pub fn started(&self, namespace: &str) {
-        if let Ok(mut namespaces) = self.namespaces.lock() {
-            namespaces
-                .entry(namespace.to_string())
-                .or_default()
-                .attempted = Some(Instant::now());
+        if let Some((attempted, _)) = self.namespaces.get(namespace) {
+            attempted.store(self.now_stamp(), Ordering::Release);
         }
     }
 
@@ -62,37 +59,37 @@ impl Health {
         if !ok {
             return;
         }
-        if let Ok(mut namespaces) = self.namespaces.lock() {
-            namespaces
-                .entry(namespace.to_string())
-                .or_default()
-                .succeeded = Some(Instant::now());
+        if let Some((_, succeeded)) = self.namespaces.get(namespace) {
+            succeeded.store(self.now_stamp(), Ordering::Release);
         }
     }
 
-    fn check(&self, pick: impl Fn(&Progress) -> Option<Instant>) -> bool {
-        let Ok(namespaces) = self.namespaces.lock() else {
+    fn is_fresh(&self, stamp: u64, now_ms: u64) -> bool {
+        if stamp == 0 {
             return false;
-        };
-        let fresh = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() <= self.window);
-        namespaces
-            .values()
-            .all(|progress| fresh(pick(progress)) || self.started.elapsed() <= self.window)
+        }
+        let at_ms = stamp - 1;
+        Duration::from_millis(now_ms.saturating_sub(at_ms)) <= self.window
     }
 
     /// Every namespace loop is still running passes.
     pub fn live(&self) -> bool {
-        self.check(|p| p.attempted)
+        let elapsed = self.started.elapsed();
+        if elapsed <= self.window {
+            return true;
+        }
+        let now_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        self.namespaces
+            .values()
+            .all(|(attempted, _)| self.is_fresh(attempted.load(Ordering::Acquire), now_ms))
     }
 
     /// Every namespace had a successful pass recently.
     pub fn ready(&self) -> bool {
-        let Ok(namespaces) = self.namespaces.lock() else {
-            return false;
-        };
-        namespaces
+        let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.namespaces
             .values()
-            .all(|p| p.succeeded.is_some_and(|at| at.elapsed() <= self.window))
+            .all(|(_, succeeded)| self.is_fresh(succeeded.load(Ordering::Acquire), now_ms))
     }
 }
 
@@ -191,5 +188,30 @@ mod tests {
         health.record("a", true);
         assert_eq!(status("/readyz").await, StatusCode::OK);
         assert_eq!(status("/other").await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn atomic_health_probes_handle_t0_updates_and_ignore_unknown_namespaces() {
+        let health = Health::new(["a".to_string(), "b".to_string()], Duration::from_secs(30));
+        // Updating at t=0ms must distinguish "recorded at 0ms" from "unset (0)".
+        health.started("a");
+        health.record("a", true);
+        health.started("unknown");
+        health.record("unknown", true);
+        assert!(!health.ready(), "b still unset");
+        health.started("b");
+        health.record("b", true);
+        assert!(health.ready());
+        assert!(health.live());
+
+        tokio::time::advance(MIN_WINDOW + Duration::from_millis(1)).await;
+        assert!(!health.ready());
+        assert!(!health.live());
+
+        health.started("a");
+        assert!(!health.live(), "b still stale");
+        health.started("b");
+        assert!(health.live());
+        assert!(!health.ready());
     }
 }

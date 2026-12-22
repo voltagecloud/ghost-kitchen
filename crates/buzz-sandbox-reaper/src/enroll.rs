@@ -149,6 +149,7 @@ pub trait ProfileStore: Send + Sync {
 /// credentials (IRSA in-cluster). It writes no files.
 pub struct SecretsManagerStore {
     shared: SdkConfig,
+    clients: std::sync::RwLock<std::collections::HashMap<String, Client>>,
 }
 
 impl SecretsManagerStore {
@@ -162,16 +163,33 @@ impl SecretsManagerStore {
             .timeout_config(timeouts)
             .load()
             .await;
-        Self { shared }
+        Self {
+            shared,
+            clients: std::sync::RwLock::new(std::collections::HashMap::new()),
+        }
     }
 }
 
 impl SecretsManagerStore {
     fn client(&self, region: &str) -> Client {
+        if let Some(client) = self
+            .clients
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(region)
+        {
+            return client.clone();
+        }
+        let mut clients = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = clients.get(region) {
+            return client.clone();
+        }
         let config = Builder::from(&self.shared)
             .region(Region::new(region.to_string()))
             .build();
-        Client::from_conf(config)
+        let client = Client::from_conf(config);
+        clients.insert(region.to_owned(), client.clone());
+        client
     }
 }
 
@@ -335,9 +353,13 @@ impl GitHub {
             }
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice::<Value>(&body)
+        #[derive(serde::Deserialize)]
+        struct GithubUser {
+            login: String,
+        }
+        serde_json::from_slice::<GithubUser>(&body)
             .ok()
-            .and_then(|user| user.get("login")?.as_str().map(str::to_string))
+            .map(|user| user.login)
             .ok_or("GitHub did not report a login for the profile's token")
     }
 }
@@ -473,16 +495,17 @@ impl Enrollment {
     /// Returns how many developers failed.
     pub async fn reconcile_work_accounts(
         &self,
-        developers: impl IntoIterator<Item = Developer>,
+        developers: impl IntoIterator<Item = impl std::borrow::Borrow<Developer>>,
     ) -> usize {
         let Some(secrets) = &self.paseo else {
             return 0;
         };
         let mut failed = 0;
         for developer in developers {
+            let developer = developer.borrow();
             let refreshed = tokio::time::timeout(
                 WORK_ACCOUNT_REFRESH_TIMEOUT,
-                secrets.refresh_work_accounts(&developer),
+                secrets.refresh_work_accounts(developer),
             )
             .await;
             let label = match refreshed {

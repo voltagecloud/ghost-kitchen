@@ -20,11 +20,13 @@ async fn routed() -> (Manager, sandbox_fake::Shared) {
     let mut manager = super::manager();
     manager.client = sandbox_fake::client(&state);
     manager.config.routing = crate::routing::Policy::on();
-    manager.defaults = json!({"image": format!("example.invalid/agent@sha256:{}", "a".repeat(64)),
+    manager.defaults = std::sync::Arc::new(
+        json!({"image": format!("example.invalid/agent@sha256:{}", "a".repeat(64)),
         "pod_options": {"active_deadline_seconds": 3600}})
-    .as_object()
-    .unwrap()
-    .clone();
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
     let client = manager.client.clone();
     Registration::new(
         owner().public_key(),

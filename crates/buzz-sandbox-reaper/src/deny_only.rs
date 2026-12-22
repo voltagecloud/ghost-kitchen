@@ -467,17 +467,16 @@ pub(crate) async fn enforce<'a>(
     target: &mut Target,
     caller: StartCaller,
 ) -> Result<EnforceOutcome<'a>, Value> {
-    let (
-        Request::Deploy(deploy),
-        Target::Managed {
-            agent,
-            owner,
-            defaults,
-            env,
-            ..
-        },
-    ) = (request, target)
-    else {
+    let (Request::Deploy(deploy), Some((agent, owner, has_sharing_manager))) = (
+        request,
+        target.as_managed().map(|managed| {
+            (
+                managed.agent,
+                managed.owner,
+                managed.env.contains_key("BUZZ_ACP_SHARING_MANAGER"),
+            )
+        }),
+    ) else {
         return Ok(EnforceOutcome {
             hold: None,
             allow_registration_save: true,
@@ -485,13 +484,12 @@ pub(crate) async fn enforce<'a>(
     };
     // Private workers or managers with shared tasks disabled do not run
     // deny-only Sandboxes.
-    if !manager.shared_tasks_enabled() || manager.private_worker(*agent).is_some() {
+    if !manager.shared_tasks_enabled() || manager.private_worker(agent).is_some() {
         return Ok(EnforceOutcome {
             hold: None,
             allow_registration_save: true,
         });
     }
-    let has_sharing_manager = env.contains_key("BUZZ_ACP_SHARING_MANAGER");
     let channel = deploy.provider_config["sandbox"]["channel_id"]
         .as_str()
         .and_then(|channel| Uuid::parse_str(channel).ok());
@@ -503,7 +501,7 @@ pub(crate) async fn enforce<'a>(
         if caller == StartCaller::AgentDeploy {
             let guard = manager.deny_list_lock().await;
             let already_deny_only =
-                is_agent_already_deny_only(manager, developer, *owner, *agent).await;
+                is_agent_already_deny_only(manager, developer, owner, agent).await;
             drop(guard);
             if already_deny_only {
                 tracing::warn!(
@@ -551,7 +549,7 @@ pub(crate) async fn enforce<'a>(
     let owner_full = caller == StartCaller::Owner
         && match root {
             Some(root) => {
-                thread_ran_deny_only(&manager.kube(), developer, *agent, channel, root).await
+                thread_ran_deny_only(&manager.kube(), developer, agent, channel, root).await
                     == Ok(false)
             }
             None => true,
@@ -559,12 +557,12 @@ pub(crate) async fn enforce<'a>(
     let profile = if owner_full {
         Profile::Full
     } else {
-        start_profile(relay, reader.as_ref(), *owner, *agent, channel).await
+        start_profile(relay, reader.as_ref(), owner, agent, channel).await
     };
     let guard = manager.deny_list_lock().await;
     let list_signer = manager.list_signer();
     let already_deny_only = if caller == StartCaller::AgentDeploy {
-        is_agent_already_deny_only(manager, developer, *owner, *agent).await
+        is_agent_already_deny_only(manager, developer, owner, agent).await
     } else {
         false
     };
@@ -582,8 +580,8 @@ pub(crate) async fn enforce<'a>(
         }
         // Remove only when no deny-only session of the agent remains.
         if let Some(signer) = list_signer.as_ref() {
-            if !any_deny_only(&manager.kube(), developer, *agent).await
-                && set_listed(relay, signer, *owner, *agent, false)
+            if !any_deny_only(&manager.kube(), developer, agent).await
+                && set_listed(relay, signer, owner, agent, false)
                     .await
                     .is_err()
             {
@@ -604,12 +602,19 @@ pub(crate) async fn enforce<'a>(
         .await
         .map_err(|()| refusal("deny_only_profile", LIST_FAILED))?;
     let signer = list_signer.ok_or_else(|| refusal("deny_only_list", LIST_FAILED))?;
-    set_listed(relay, &signer, *owner, *agent, true)
+    set_listed(relay, &signer, owner, agent, true)
         .await
         .map_err(|()| {
             tracing::warn!(%agent, "deny-only list write failed; the session does not start");
             refusal("deny_only_list", LIST_FAILED)
         })?;
+    let Some(mut managed) = target.as_managed_mut() else {
+        return Ok(EnforceOutcome {
+            hold: Some(guard),
+            allow_registration_save: true,
+        });
+    };
+    let (defaults, env) = managed.defaults_and_env_mut();
     defaults.insert(
         "service_account".into(),
         sandbox.service_account.clone().into(),

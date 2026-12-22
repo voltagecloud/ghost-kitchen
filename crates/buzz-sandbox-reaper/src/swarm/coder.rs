@@ -29,16 +29,13 @@ pub(crate) fn enable(
     if scope["thread_root"].as_str().is_none() || scope.get("swarm").is_some() {
         return;
     }
-    let Target::Managed {
-        agent,
-        env,
-        namespace,
-        ..
-    } = target
-    else {
+    let Some(managed) = target.as_managed_mut() else {
         return;
     };
-    if manager.private_worker(*agent).is_some()
+    let agent = managed.agent;
+    let namespace = managed.namespace;
+    let env = managed.env;
+    if manager.private_worker(agent).is_some()
         || env.contains_key(crate::deny_only::ENV)
         || !(env.contains_key("BUZZ_JOB_EVENT_SCOPE") || authority.full())
     {
@@ -72,14 +69,17 @@ pub(crate) fn configure_worker(
     key: PublicKey,
     agent: PublicKey,
 ) -> Result<(), Value> {
-    let Target::Managed { defaults, env, .. } = target else {
+    let Some(mut managed) = target.as_managed_mut() else {
         return Err(denied());
     };
     // A delegated task may neither bypass the sharing gate nor take over
     // another job's result stream.
-    if env.contains_key(crate::deny_only::ENV) || env.contains_key("BUZZ_JOB_EVENT_SCOPE") {
+    if managed.env.contains_key(crate::deny_only::ENV)
+        || managed.env.contains_key("BUZZ_JOB_EVENT_SCOPE")
+    {
         return Err(denied());
     }
+    let (defaults, env) = managed.defaults_and_env_mut();
     let options = defaults.entry("pod_options").or_insert_with(|| json!({}));
     options["tool_isolation"] = true.into();
     options["enable_subagents"] = false.into();

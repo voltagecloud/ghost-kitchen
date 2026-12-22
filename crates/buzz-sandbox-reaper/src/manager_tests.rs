@@ -177,23 +177,17 @@ async fn an_attested_fresh_deploy_starts_in_the_owners_namespace() {
     // Step 6: the payload's namespace is ignored.
     let Work::Provider {
         request: Request::Deploy(_),
-        target:
-            Target::Managed {
-                namespace,
-                agent: target_agent,
-                owner: target_owner,
-                env,
-                ..
-            },
+        target,
         ..
     } = job.work
     else {
         panic!("not a managed deploy");
     };
-    assert_eq!(namespace, NAMESPACE);
+    let managed = target.as_managed().expect("not a managed deploy");
+    assert_eq!(managed.namespace, NAMESPACE);
     // The manager, not the request, says where the profile and checkpoints are.
     assert_eq!(
-        env,
+        *managed.env,
         std::collections::BTreeMap::from([
             ("BUZZ_DEVELOPER_ID".to_string(), "dev".to_string()),
             (
@@ -204,8 +198,8 @@ async fn an_attested_fresh_deploy_starts_in_the_owners_namespace() {
             ("BUZZ_CHECKPOINT_PREFIX".to_string(), "dev/".to_string()),
         ])
     );
-    assert_eq!(target_agent, agent().public_key());
-    assert_eq!(target_owner, owner().public_key());
+    assert_eq!(managed.agent, agent().public_key());
+    assert_eq!(managed.owner, owner().public_key());
 }
 
 /// Step 1: an event that does not verify or is not for this manager gets
@@ -1088,4 +1082,111 @@ fn work_account_routing_is_on_unless_switched_off() {
     let mut orgs = base.clone();
     orgs["approved_work_orgs"] = json!({"codex": ["a1b2c3d4"]});
     assert!(ManagerConfig::parse(&orgs.to_string()).is_err());
+}
+
+#[test]
+fn state_expiry_queues_match_linear_prune_for_monotonic_skewed_and_reused_keys() {
+    let signer = agent().public_key();
+    let event_id = |byte: u8| EventId::from_byte_array([byte; 32]);
+    let req_key = |id: &str| RequestKey {
+        signer,
+        request_id: id.to_owned(),
+    };
+    let mut state = State::default();
+    let mut ref_seen: HashMap<EventId, Timestamp> = HashMap::new();
+    let mut ref_done: HashMap<RequestKey, Timestamp> = HashMap::new();
+
+    // Insert seen events both monotonically and out-of-order (clock skew).
+    for (byte, secs) in [(1, 1_000), (2, 1_050), (3, 1_020), (4, 1_100), (5, 995)] {
+        let id = event_id(byte);
+        let ts = Timestamp::from(secs);
+        state.record_seen(id, ts);
+        ref_seen.insert(id, ts);
+    }
+
+    // Track one still-running request plus done requests (monotonic & skewed).
+    let running_key = req_key("running");
+    state.requests.insert(
+        running_key.clone(),
+        Tracked {
+            fingerprint: [0; 32],
+            progress: Progress::Running { waiters: vec![] },
+        },
+    );
+    for (id, secs) in [("d1", 1_000), ("d2", 1_080), ("d3", 1_010), ("d4", 1_200)] {
+        let key = req_key(id);
+        let ts = Timestamp::from(secs);
+        state.requests.insert(
+            key.clone(),
+            Tracked {
+                fingerprint: [1; 32],
+                progress: Progress::Done {
+                    response: Arc::new(json!({"id": id})),
+                    at: ts,
+                },
+            },
+        );
+        state.record_done(key.clone(), ts);
+        ref_done.insert(key, ts);
+    }
+
+    // Overwrite d2 with a newer completion timestamp before pruning: the older
+    // queue entry must not evict the refreshed record early.
+    let refreshed_key = req_key("d2");
+    let refreshed_ts = Timestamp::from(1_500);
+    state.requests.insert(
+        refreshed_key.clone(),
+        Tracked {
+            fingerprint: [2; 32],
+            progress: Progress::Done {
+                response: Arc::new(json!({"id": "d2-new"})),
+                at: refreshed_ts,
+            },
+        },
+    );
+    state.record_done(refreshed_key.clone(), refreshed_ts);
+    ref_done.insert(refreshed_key, refreshed_ts);
+
+    for probe in [1_595, 1_600, 1_611, 1_700, 2_000, 2_200] {
+        let now = Timestamp::from(probe);
+        let cutoff = probe.saturating_sub(REPLAY_WINDOW_SECS);
+        state.prune(now);
+        ref_seen.retain(|_, ts| ts.as_secs() >= cutoff);
+        ref_done.retain(|_, ts| ts.as_secs() >= cutoff);
+
+        assert_eq!(state.seen, ref_seen, "seen mismatch at probe {probe}");
+        assert!(
+            state.requests.contains_key(&running_key),
+            "running request must never be pruned"
+        );
+        let actual_done: HashMap<RequestKey, Timestamp> = state
+            .requests
+            .iter()
+            .filter_map(|(k, tracked)| match tracked.progress {
+                Progress::Done { at, .. } => Some((k.clone(), at)),
+                Progress::Running { .. } => None,
+            })
+            .collect();
+        assert_eq!(actual_done, ref_done, "done mismatch at probe {probe}");
+    }
+
+    // Re-insert an expired RequestKey at a later timestamp and verify it lives
+    // until the new window elapses.
+    let reused = req_key("d1");
+    let reused_ts = Timestamp::from(2_500);
+    state.requests.insert(
+        reused.clone(),
+        Tracked {
+            fingerprint: [3; 32],
+            progress: Progress::Done {
+                response: Arc::new(json!({"id": "d1-reused"})),
+                at: reused_ts,
+            },
+        },
+    );
+    state.record_done(reused.clone(), reused_ts);
+    state.prune(Timestamp::from(2_500 + REPLAY_WINDOW_SECS));
+    assert!(state.requests.contains_key(&reused));
+    state.prune(Timestamp::from(2_500 + REPLAY_WINDOW_SECS + 1));
+    assert!(!state.requests.contains_key(&reused));
 }

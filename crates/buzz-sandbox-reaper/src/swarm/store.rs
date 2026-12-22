@@ -351,7 +351,7 @@ impl SwarmRecord {
         const TIMESTAMP_RESERVE: usize = 12;
 
         let full = SwarmResponse::detail(self.detail_with_limits(None, true));
-        let current = serde_json::to_vec(&full).map_or(usize::MAX, |bytes| bytes.len());
+        let current = serialized_json_len(&full).unwrap_or(usize::MAX);
         let reserve: usize = self
             .workers
             .iter()
@@ -378,11 +378,11 @@ impl SwarmRecord {
     /// an unreadable oversized payload.
     pub(crate) fn to_detail(&self) -> SwarmDetail {
         for (limit, include_paths) in [(None, true), (Some(80), true), (Some(0), true)] {
-            let detail = self.detail_with_limits(limit, include_paths);
-            if serde_json::to_vec(&SwarmResponse::detail(detail.clone()))
-                .is_ok_and(|bytes| bytes.len() <= MAX_DETAIL_RESPONSE_BYTES)
-            {
-                return detail;
+            let response = SwarmResponse::detail(self.detail_with_limits(limit, include_paths));
+            if serialized_json_len(&response).is_some_and(|len| len <= MAX_DETAIL_RESPONSE_BYTES) {
+                if let SwarmResponse::Detail(detail) = response {
+                    return detail.swarm;
+                }
             }
         }
         self.detail_with_limits(Some(0), false)
@@ -411,12 +411,31 @@ impl SwarmRecord {
     }
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn serialized_json_len<T: Serialize>(value: &T) -> Option<usize> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.0)
+}
+
 pub(crate) struct StoredSwarm {
     pub record: SwarmRecord,
     pub secret: Secret,
 }
 
-fn parse_secret(secret: Secret) -> Result<StoredSwarm, StoreError> {
+fn parse_secret(mut secret: Secret) -> Result<StoredSwarm, StoreError> {
     let valid_label = secret
         .metadata
         .labels
@@ -427,19 +446,25 @@ fn parse_secret(secret: Secret) -> Result<StoredSwarm, StoreError> {
     if !valid_label {
         return Err(StoreError::Corrupt);
     }
-    let bytes = &secret
-        .data
-        .as_ref()
-        .and_then(|d| d.get(DATA_KEY))
-        .ok_or(StoreError::Corrupt)?
-        .0;
-    if bytes.len() > MAX_SECRET_BYTES {
-        return Err(StoreError::TooLarge);
-    }
-    let record: SwarmRecord = serde_json::from_slice(bytes).map_err(|_| StoreError::Corrupt)?;
+    let record: SwarmRecord = {
+        let bytes = &secret
+            .data
+            .as_ref()
+            .and_then(|d| d.get(DATA_KEY))
+            .ok_or(StoreError::Corrupt)?
+            .0;
+        if bytes.len() > MAX_SECRET_BYTES {
+            return Err(StoreError::TooLarge);
+        }
+        serde_json::from_slice(bytes).map_err(|_| StoreError::Corrupt)?
+    };
     if record.version != 1 {
         return Err(StoreError::Corrupt);
     }
+    // Release raw Secret payload bytes once decoded; callers only retain
+    // metadata (uid/resourceVersion/labels) and overwrite `string_data` on CAS.
+    secret.data = None;
+    secret.string_data = None;
     Ok(StoredSwarm { record, secret })
 }
 
@@ -492,10 +517,14 @@ pub(crate) async fn create(
     secret.metadata.namespace = Some(namespace.to_owned());
     serialize_into(&mut secret, record)?;
     match api.create(&PostParams::default(), &secret).await {
-        Ok(created) => Ok(StoredSwarm {
-            record: record.clone(),
-            secret: created,
-        }),
+        Ok(mut created) => {
+            created.data = None;
+            created.string_data = None;
+            Ok(StoredSwarm {
+                record: record.clone(),
+                secret: created,
+            })
+        }
         Err(err) if is_reason(&err, "AlreadyExists") => Err(StoreError::AlreadyExists),
         Err(_) => Err(StoreError::Api),
     }
@@ -513,10 +542,14 @@ pub(crate) async fn replace(
         .replace(&name, &PostParams::default(), &stored.secret)
         .await
     {
-        Ok(updated) => Ok(StoredSwarm {
-            record: stored.record,
-            secret: updated,
-        }),
+        Ok(mut updated) => {
+            updated.data = None;
+            updated.string_data = None;
+            Ok(StoredSwarm {
+                record: stored.record,
+                secret: updated,
+            })
+        }
         Err(err) if is_reason(&err, "Conflict") => Err(StoreError::Conflict),
         Err(err) if is_reason(&err, "NotFound") => Err(StoreError::NotFound),
         Err(_) => Err(StoreError::Api),

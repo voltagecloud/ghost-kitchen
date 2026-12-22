@@ -103,7 +103,7 @@ fn populated_operator_config_requires_every_private_worker_field() {
     }});
     let parsed = ManagerConfig::parse(&value.to_string()).unwrap();
     assert_eq!(
-        parsed.private_workers[&key].relay_url,
+        parsed.private_workers[&agent().public_key()].relay_url,
         "wss://relay.example.invalid"
     );
     for field in [

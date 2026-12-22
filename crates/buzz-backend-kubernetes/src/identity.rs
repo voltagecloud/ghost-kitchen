@@ -21,8 +21,8 @@ pub fn check(request: &DeployRequest, required: bool) -> Result<AgentIdentity, S
             Ok(identity)
         };
     };
-    let policy: IdentityPolicy =
-        serde_json::from_value(value.clone()).map_err(|_| "invalid identity_policy".to_string())?;
+    let policy =
+        IdentityPolicy::deserialize(value).map_err(|_| "invalid identity_policy".to_string())?;
     let approved_agent = nostr::PublicKey::from_hex(&policy.agent_pubkey)
         .map_err(|_| "invalid approved agent public key".to_string())?;
     let approved_owner = nostr::PublicKey::from_hex(&policy.owner_pubkey)

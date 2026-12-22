@@ -257,12 +257,16 @@ impl HttpLink {
         serde_json::from_slice(&body).map_err(|_| LinkError::Unavailable)
     }
 
-    fn client() -> Result<reqwest::Client, LinkError> {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .map_err(|_| LinkError::Unavailable)
+    fn client() -> Result<&'static reqwest::Client, LinkError> {
+        static RUNNER_HTTP: std::sync::LazyLock<Option<reqwest::Client>> =
+            std::sync::LazyLock::new(|| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .build()
+                    .ok()
+            });
+        RUNNER_HTTP.as_ref().ok_or(LinkError::Unavailable)
     }
 }
 

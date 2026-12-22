@@ -78,6 +78,49 @@ pub(crate) fn is_valid_ingest_url(raw: &str) -> bool {
     !host.is_empty()
 }
 
+pub(crate) struct TrustedJournalEnv {
+    pin: Option<String>,
+    isolated: Option<String>,
+    ingest_token_data: Option<String>,
+    has_ingest_token: bool,
+    has_ingest_url: bool,
+    has_ingest_token_file: bool,
+    has_job_socket: bool,
+    has_developer_id: bool,
+}
+
+impl TrustedJournalEnv {
+    pub(crate) fn from_env_ref(env: &BTreeMap<String, String>) -> Self {
+        Self {
+            pin: env.get(PIN).cloned(),
+            isolated: env.get(ISOLATED).cloned(),
+            ingest_token_data: env.get(INGEST_TOKEN_DATA).cloned(),
+            has_ingest_token: env.contains_key(INGEST_TOKEN),
+            has_ingest_url: env.contains_key(INGEST_URL),
+            has_ingest_token_file: env.contains_key(INGEST_TOKEN_FILE),
+            has_job_socket: env.get("BUZZ_JOB_EVENT_SOCKET").map(String::as_str) == Some(SOCKET),
+            has_developer_id: env
+                .get("BUZZ_DEVELOPER_ID")
+                .is_some_and(|id| !id.trim().is_empty()),
+        }
+    }
+
+    pub(crate) fn extract_from_env(env: &mut BTreeMap<String, String>) -> Self {
+        Self {
+            pin: env.remove(PIN),
+            isolated: env.remove(ISOLATED),
+            ingest_token_data: env.remove(INGEST_TOKEN_DATA),
+            has_ingest_token: env.remove(INGEST_TOKEN).is_some(),
+            has_ingest_url: env.contains_key(INGEST_URL),
+            has_ingest_token_file: env.contains_key(INGEST_TOKEN_FILE),
+            has_job_socket: env.get("BUZZ_JOB_EVENT_SOCKET").map(String::as_str) == Some(SOCKET),
+            has_developer_id: env
+                .get("BUZZ_DEVELOPER_ID")
+                .is_some_and(|id| !id.trim().is_empty()),
+        }
+    }
+}
+
 pub(crate) struct Journal {
     pin: String,
     isolated: bool,
@@ -167,31 +210,31 @@ impl Journal {
 
     pub(crate) fn resolve(
         target: &Target,
+        trusted: Option<&TrustedJournalEnv>,
         cfg: &ProviderConfig,
         scope: &Options,
         env: &BTreeMap<String, String>,
     ) -> Result<Option<Self>, &'static str> {
-        let Target::Managed {
-            agent,
-            owner,
-            env: trusted,
-            defaults,
-            ..
-        } = target
-        else {
+        let Some(managed) = target.as_managed() else {
             return Ok(None);
         };
-        let isolated = match trusted.get(ISOLATED).map(String::as_str) {
+        let Some(trusted) = trusted else {
+            return Ok(None);
+        };
+        let agent = &managed.agent;
+        let owner = &managed.owner;
+        let defaults = managed.defaults;
+        let isolated = match trusted.isolated.as_deref() {
             None => false,
-            Some("1") if trusted.contains_key(PIN) => true,
+            Some("1") if trusted.pin.is_some() => true,
             _ => return Err(REFUSED),
         };
-        let Some(pin) = trusted.get(PIN) else {
-            if trusted.get("BUZZ_JOB_EVENT_SOCKET").map(String::as_str) == Some(SOCKET)
-                || trusted.contains_key(INGEST_URL)
-                || trusted.contains_key(INGEST_TOKEN_FILE)
-                || trusted.contains_key(INGEST_TOKEN_DATA)
-                || trusted.contains_key(INGEST_TOKEN)
+        let Some(pin) = trusted.pin.as_deref() else {
+            if trusted.has_job_socket
+                || trusted.has_ingest_url
+                || trusted.has_ingest_token_file
+                || trusted.ingest_token_data.is_some()
+                || trusted.has_ingest_token
             {
                 return Err(REFUSED);
             }
@@ -208,9 +251,7 @@ impl Journal {
         if !cfg.pod_options.tool_isolation
             || cfg.pod_options.enable_subagents
             || defaults.get("image").and_then(|v| v.as_str()) != Some(cfg.image.as_str())
-            || trusted
-                .get("BUZZ_DEVELOPER_ID")
-                .is_none_or(|id| id.trim().is_empty())
+            || !trusted.has_developer_id
             || env.contains_key("BUZZ_DENY_ONLY")
             || env.contains_key(INGEST_TOKEN)
             || env.get("BUZZ_JOB_EVENT_SOCKET").map(String::as_str) != Some(SOCKET)
@@ -233,14 +274,15 @@ impl Journal {
                     return Err(REFUSED);
                 }
                 let raw = trusted
-                    .get(INGEST_TOKEN_DATA)
-                    .map(|s| s.trim())
+                    .ingest_token_data
+                    .as_deref()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty() && s.len() <= MAX_INGEST_TOKEN_BYTES)
                     .ok_or(REFUSED)?;
                 Some(raw.to_owned())
             }
             None => {
-                if env.contains_key(INGEST_TOKEN_FILE) || trusted.contains_key(INGEST_TOKEN_DATA) {
+                if env.contains_key(INGEST_TOKEN_FILE) || trusted.ingest_token_data.is_some() {
                     return Err(REFUSED);
                 }
                 None
@@ -282,7 +324,7 @@ impl Journal {
         ))
         .map_err(|_| REFUSED)?;
         let expected_pin = format!("job-{}", &hex::encode(Sha256::digest(binding))[..48]);
-        if pin != &expected_pin {
+        if pin != expected_pin {
             return Err(REFUSED);
         }
         Ok(Some(Self {

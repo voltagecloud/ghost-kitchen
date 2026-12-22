@@ -381,7 +381,7 @@ pub async fn deploy(
     substrate: &impl Substrate,
     identity: &AgentIdentity,
     cfg: &ProviderConfig,
-    env: BTreeMap<String, String>,
+    mut env: BTreeMap<String, String>,
 ) -> Result<String, String> {
     substrate.ensure_namespace(&cfg.namespace).await?;
     preflight_gc(substrate, identity).await;
@@ -491,13 +491,19 @@ pub async fn deploy(
                 // two would name different generations — pod logs correlating
                 // to a Secret that is not the one mounted. Restamp so there is
                 // exactly one generation per attempt (§K8s Secrets).
-                let mut env = env.clone();
                 env.insert(crate::env::START_NONCE_KEY.to_string(), generation.clone());
 
                 // Secret first: the pod's spec references this exact name, so
                 // payload and Secret are atomic at the pod-spec boundary.
-                let secret = crate::pod::build_secret(identity, &cfg.namespace, &generation, env);
-                substrate.create_secret(&secret).await?;
+                let mut secret = crate::pod::build_secret(
+                    identity,
+                    &cfg.namespace,
+                    &generation,
+                    std::mem::take(&mut env),
+                );
+                let create_result = substrate.create_secret(&secret).await;
+                env = secret.string_data.take().unwrap_or_default();
+                create_result?;
 
                 let pod = crate::pod::build_pod(identity, cfg, &generation, &desired);
                 match substrate.create_pod(&pod).await? {
@@ -1145,7 +1151,7 @@ mod tests {
         let id = identity();
         let cfg = config();
         let pod = our_pod(&id, &cfg, Some(waiting("CreateContainerConfigError")));
-        let referenced = crate::observe::referenced_secret(&pod).unwrap();
+        let referenced = crate::observe::referenced_secret(&pod).unwrap().to_owned();
         let fake = Fake::default().with_pod(pod);
         fake.secrets.borrow_mut().push(crate::pod::build_secret(
             &id,
@@ -1433,7 +1439,9 @@ mod tests {
         let id = identity();
         let cfg = config();
         let winner = our_pod(&id, &cfg, Some(running()));
-        let winners_secret = crate::observe::referenced_secret(&winner).unwrap();
+        let winners_secret = crate::observe::referenced_secret(&winner)
+            .unwrap()
+            .to_owned();
         let fake = Fake::default();
         *fake.winner.borrow_mut() = Some(winner);
         fake.secrets.borrow_mut().push(crate::pod::build_secret(

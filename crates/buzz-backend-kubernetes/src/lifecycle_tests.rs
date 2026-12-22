@@ -8,12 +8,12 @@ fn t(secs: i64) -> DateTime<Utc> {
 }
 
 /// A Running, managed, owner-matching Sandbox created at t(0) with nothing else.
-fn base(now: i64) -> Observation {
+fn base(now: i64) -> Observation<'static> {
     Observation {
         now: t(now),
         managed: true,
-        binding_version: Some("2".into()),
-        owner: Some(OWNER_HEX.into()),
+        binding_version: Some("2"),
+        owner: Some(OWNER_HEX),
         created: Some(t(0)),
         deleting: false,
         operating_mode: OperatingMode::Running,
@@ -26,9 +26,9 @@ fn base(now: i64) -> Observation {
     }
 }
 
-fn pod(uid: &str, container: Container) -> PodObservation {
+fn pod<'a>(uid: &'a str, container: Container<'a>) -> PodObservation<'a> {
     PodObservation {
-        uid: uid.into(),
+        uid,
         created: Some(t(0)),
         deleting: false,
         owned: true,
@@ -36,15 +36,15 @@ fn pod(uid: &str, container: Container) -> PodObservation {
     }
 }
 
-fn bound(now: i64, container: Container) -> Observation {
+fn bound(now: i64, container: Container<'static>) -> Observation<'static> {
     Observation {
-        initial_pod: Some("uid-1".into()),
+        initial_pod: Some("uid-1"),
         pod: Some(pod("uid-1", container)),
         ..base(now)
     }
 }
 
-fn classify_one(o: &Observation) -> State {
+fn classify_one(o: &Observation<'_>) -> State {
     classify(o, OWNER_HEX)
 }
 
@@ -69,10 +69,7 @@ fn a_failed_container_cannot_attest_its_final_checkpoint() {
         else {
             panic!("the container must remain terminated");
         };
-        assert_eq!(
-            message.as_deref(),
-            (exit_code == 0).then_some("checkpoint receipt")
-        );
+        assert_eq!(message, (exit_code == 0).then_some("checkpoint receipt"));
     }
 }
 
@@ -118,8 +115,8 @@ fn active_completed_and_replaced() {
     let terminated = Container::Terminated {
         finished_at: Some(t(5)),
         exit_code: Some(0),
-        reason: Some("Completed".into()),
-        message: Some("m".into()),
+        reason: Some("Completed"),
+        message: Some("m"),
     };
     assert_eq!(
         classify_one(&bound(10, terminated)),
@@ -131,7 +128,7 @@ fn active_completed_and_replaced() {
     let crashed = Container::Terminated {
         finished_at: Some(t(6)),
         exit_code: Some(1),
-        reason: Some("Error".into()),
+        reason: Some("Error"),
         message: None,
     };
     assert_eq!(
@@ -260,14 +257,15 @@ fn foreign_unmarked_and_owner_mismatched_objects_are_ignored() {
     };
     assert_eq!(classify_one(&unmarked), State::Ignored(Ignored::Unmarked));
     let bare_pod_binding = Observation {
-        binding_version: Some("1".into()),
+        binding_version: Some("1"),
         ..base(BIND_TIMEOUT_SECS * 2)
     };
     assert_eq!(
         classify_one(&bare_pod_binding),
         State::Ignored(Ignored::Unmarked)
     );
-    for owner in [None, Some("2".repeat(64))] {
+    let other_owner = "2".repeat(64);
+    for owner in [None, Some(other_owner.as_str())] {
         let foreign = Observation {
             owner,
             ..base(BIND_TIMEOUT_SECS * 2)
@@ -323,10 +321,10 @@ fn observation_reads_live_objects() {
     assert!(matches!(
         &pod.container,
         Container::Terminated {
-            message: Some(m),
+            message: Some("{}"),
             finished_at: Some(_),
             ..
-        } if m == "{}"
+        }
     ));
     assert_eq!(classify_one(&observed), State::Draining);
 }
@@ -416,6 +414,7 @@ fn an_account_limit_record_keeps_the_receipt_and_stands_alone() {
         json!({"version": 2, "account_limit": limit}).to_string(),
         json!({"version": 1, "account_limit": "usage_limit"}).to_string(),
         json!({"version": 1, "checkpoint": key}).to_string(),
+        json!([1, limit]).to_string(),
         "not json".into(),
     ] {
         assert_eq!(account_limit_record(&bad), None, "{bad}");
@@ -553,7 +552,7 @@ fn an_unreadable_ended_reason_is_not_an_absent_one() {
 #[test]
 fn a_bound_pod_without_a_uid_is_never_replaced() {
     let mut missing_uid = bound(10, Container::Running);
-    missing_uid.pod.as_mut().unwrap().uid.clear();
+    missing_uid.pod.as_mut().unwrap().uid = "";
     assert_eq!(
         classify_one(&missing_uid),
         State::Ignored(Ignored::Inconsistent)
@@ -571,7 +570,7 @@ fn a_bound_pod_without_a_uid_is_never_replaced() {
 fn pod_evidence_requires_explicit_proof_before_destructive_disposition() {
     // 1. Stale watch (bound Pod without UID) must preserve as Inconsistent, never Replaced.
     let mut stale_watch = bound(10, Container::Running);
-    stale_watch.pod.as_mut().unwrap().uid.clear();
+    stale_watch.pod.as_mut().unwrap().uid = "";
     let evidence = classify_live_pod(&stale_watch, OWNER_HEX).expect("owned live sandbox");
     match &evidence {
         PodEvidence::StaleWatch(ev) => assert_eq!(ev.expected_uid(), "uid-1"),
@@ -613,7 +612,7 @@ fn pod_evidence_requires_explicit_proof_before_destructive_disposition() {
     // 2b. Guarded entry points refuse foreign-owner and unmarked observations even
     // when the observed Pod UID differs — callers cannot bypass ownership checks.
     let foreign_owner_replaced = Observation {
-        owner: Some("other-owner".into()),
+        owner: Some("other-owner"),
         ..replaced.clone()
     };
     assert_eq!(classify_live_pod(&foreign_owner_replaced, OWNER_HEX), None);

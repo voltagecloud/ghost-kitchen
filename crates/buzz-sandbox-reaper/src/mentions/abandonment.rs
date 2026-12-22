@@ -13,7 +13,6 @@ use kube::{core::DynamicObject, Api};
 use nostr::{Event, EventBuilder, Kind, Tag};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 
 const TEXT: &str =
     "Sandbox startup failed before the worker started. Check capacity and retry in a new thread.";
@@ -36,26 +35,23 @@ pub(super) struct Receipt {
 
 pub(super) struct Recorder<'a> {
     identity: &'a Identity,
-    journal: Mutex<&'a mut Journal>,
+    journal: &'a mut Journal,
 }
 
 impl<'a> Recorder<'a> {
     pub fn new(identity: &'a Identity, journal: &'a mut Journal) -> Self {
-        Self {
-            identity,
-            journal: Mutex::new(journal),
-        }
+        Self { identity, journal }
     }
 }
 
 impl BindObserver for Recorder<'_> {
     fn record<'a>(
-        &'a self,
+        &'a mut self,
         sandbox: &'a DynamicObject,
     ) -> futures_util::future::BoxFuture<'a, Result<(), ProviderError>> {
         Box::pin(async move {
-            let mut journal = self.journal.lock().await;
-            let event = &journal
+            let event = &self
+                .journal
                 .state
                 .pending
                 .as_ref()
@@ -85,17 +81,17 @@ impl BindObserver for Recorder<'_> {
             if !receipt.matches(sandbox, self.identity) {
                 return Err("inconsistent launch receipt".into());
             }
-            if let Some(prior) = journal.state.launches.get(&prompt) {
+            if let Some(prior) = self.journal.state.launches.get(&prompt) {
                 if prior.matches(sandbox, self.identity) {
                     return Ok(());
                 }
                 return Err("mention already bound to another launch".into());
             }
-            if journal.state.launches.len() >= 128 {
+            if self.journal.state.launches.len() >= 128 {
                 return Err("launch receipt capacity reached".into());
             }
-            journal.state.launches.insert(prompt, receipt);
-            journal
+            self.journal.state.launches.insert(prompt, receipt);
+            self.journal
                 .save()
                 .await
                 .map_err(|_| "saving launch receipt failed".into())

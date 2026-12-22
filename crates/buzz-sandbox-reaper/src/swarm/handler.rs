@@ -144,33 +144,60 @@ pub(super) async fn dispatch(
     }
 }
 
-async fn verify_workers(
+trait WorkerKeys {
+    fn trigger_pubkey(&self) -> PublicKey;
+    fn agent_pubkey(&self) -> PublicKey;
+}
+
+impl WorkerKeys for WorkerSpec {
+    fn trigger_pubkey(&self) -> PublicKey {
+        self.trigger.pubkey
+    }
+
+    fn agent_pubkey(&self) -> PublicKey {
+        self.agent_pubkey
+    }
+}
+
+impl WorkerKeys for WorkerRecord {
+    fn trigger_pubkey(&self) -> PublicKey {
+        self.trigger.pubkey
+    }
+
+    fn agent_pubkey(&self) -> PublicKey {
+        self.agent_pubkey
+    }
+}
+
+async fn verify_workers<W: WorkerKeys + Sync>(
     manager: &Manager,
     owner: PublicKey,
     requester: PublicKey,
     namespace: &str,
     relay: &str,
-    workers: &[WorkerSpec],
+    workers: &[W],
 ) -> Result<(), SwarmError> {
     let api: Api<Secret> = Api::namespaced(manager.cluster(), namespace);
     let mut checked_agents = BTreeSet::new();
     for worker in workers {
-        if worker.trigger.pubkey != owner && worker.trigger.pubkey != requester {
+        let trigger_pubkey = worker.trigger_pubkey();
+        let agent_pubkey = worker.agent_pubkey();
+        if trigger_pubkey != owner && trigger_pubkey != requester {
             return Err(SwarmError::new(
                 "swarm_signer_mismatch",
                 "worker trigger must be signed by the owner or the calling delegated gateway",
             ));
         }
-        if manager.private_worker(worker.agent_pubkey).is_some() {
+        if manager.private_worker(agent_pubkey).is_some() {
             return Err(SwarmError::new(
                 "private_worker_denied",
                 "pilot private workers cannot participate in swarms",
             ));
         }
-        if !checked_agents.insert(worker.agent_pubkey) {
+        if !checked_agents.insert(agent_pubkey) {
             continue;
         }
-        let reg_name = Registration::name(owner, worker.agent_pubkey, relay);
+        let reg_name = Registration::name(owner, agent_pubkey, relay);
         let secret = api
             .get_opt(&reg_name)
             .await
@@ -571,7 +598,7 @@ async fn handle_add_workers(
         ));
     }
     add.validate(&existing.record.channel_id)?;
-    let new_records = build_worker_records(add.workers.clone());
+    let new_records = build_worker_records(add.workers);
 
     // Exact replay check precedes terminal-state refusal so a lost ACK remains
     // recoverable even after the last worker exits.
@@ -591,7 +618,7 @@ async fn handle_add_workers(
         requester,
         &developer.namespace,
         &existing.record.relay_url,
-        &add.workers,
+        &new_records,
     )
     .await?;
 
@@ -627,8 +654,8 @@ async fn handle_add_workers(
                 ));
                 return Ok(false);
             }
-            let mut to_append = Vec::new();
-            for candidate in &new_records {
+            let mut to_append_indices = Vec::new();
+            for (idx, candidate) in new_records.iter().enumerate() {
                 if let Some(prev) = rec
                     .workers
                     .iter()
@@ -671,20 +698,24 @@ async fn handle_add_workers(
                     ));
                     return Ok(false);
                 }
-                to_append.push(candidate.clone());
+                to_append_indices.push(idx);
             }
-            if rec.workers.len() + to_append.len() > limits.max_workers_per_swarm {
+            if rec.workers.len() + to_append_indices.len() > limits.max_workers_per_swarm {
                 reject_reason = Some(SwarmError::new(
                     "swarm_worker_limit",
                     "adding these workers exceeds manager max_workers_per_swarm",
                 ));
                 return Ok(false);
             }
-            if to_append.is_empty() {
+            if to_append_indices.is_empty() {
                 return Ok(false);
             }
             let prev_len = rec.workers.len();
-            rec.workers.extend(to_append);
+            rec.workers.extend(
+                to_append_indices
+                    .into_iter()
+                    .map(|i| new_records[i].clone()),
+            );
             if !detail_response_fits(rec) {
                 rec.workers.truncate(prev_len);
                 reject_reason = Some(SwarmError::new(
@@ -789,7 +820,7 @@ async fn handle_list(
             break;
         }
         let item = record.to_list_item();
-        let item_bytes = serde_json::to_string(&item).map_or(0, |s| s.len() + 1);
+        let item_bytes = store::serialized_json_len(&item).map_or(0, |n| n + 1);
         if !items.is_empty() && used_bytes + item_bytes > MAX_LIST_RESPONSE_BYTES {
             has_more = true;
             break;

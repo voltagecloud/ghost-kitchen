@@ -438,8 +438,11 @@ pub fn build_pod(
     // Pilot traffic is separate from the ordinary/shared identity labels.
     // Admission binds this marker to the dedicated, operator-enrolled account.
     let mut labels = identity.labels();
-    if cfg.service_account.as_deref()
-        == Some(format!("silverbullet-{}", &identity.pubkey_hex()[..12]).as_str())
+    if cfg
+        .service_account
+        .as_deref()
+        .and_then(|sa| sa.strip_prefix("silverbullet-"))
+        == Some(&identity.pubkey_hex()[..12])
     {
         labels.insert(
             "voltage.cloud/silverbullet-private".into(),

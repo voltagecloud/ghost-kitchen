@@ -449,12 +449,13 @@ async fn a_failing_delivery_never_blocks_a_revokes_cleanup() {
     let mut hosted = hosted().await;
     hosted.manager.config.routing.claude = Some(super::claude::runner());
     // The sign-in runner uses the manager's agent image.
-    hosted.manager.defaults =
+    hosted.manager.defaults = std::sync::Arc::new(
         json!({"image": format!("example.invalid/agent@sha256:{}", "a".repeat(64)),
         "service_account": "agent-workspace"})
         .as_object()
         .unwrap()
-        .clone();
+        .clone(),
+    );
     let signin = hosted
         .send(
             &owner(),

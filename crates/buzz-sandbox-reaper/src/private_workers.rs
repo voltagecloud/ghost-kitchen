@@ -45,18 +45,13 @@ pub(crate) async fn enforce(
     request: &Request,
     target: &mut Target,
 ) -> Result<(), Value> {
-    let Target::Managed {
-        agent,
-        owner,
-        namespace,
-        defaults,
-        env,
-        ..
-    } = target
+    let Some((agent, owner, namespace)) = target
+        .as_managed()
+        .map(|managed| (managed.agent, managed.owner, managed.namespace.to_owned()))
     else {
         return Ok(());
     };
-    let Some(worker) = manager.private_worker(*agent) else {
+    let Some(worker) = manager.private_worker(agent) else {
         return Ok(());
     };
     let Request::Deploy(deploy) = request else {
@@ -74,26 +69,26 @@ pub(crate) async fn enforce(
         return Err(refused());
     }
     let keys = Keys::parse(&deploy.agent.private_key_nsec).map_err(|_| refused())?;
-    if keys.public_key() != *agent {
+    if keys.public_key() != agent {
         return Err(refused());
     }
     let auth = deploy.agent.auth_tag.as_deref().ok_or_else(refused)?;
     if buzz_sdk::nip_oa::verify_auth_tag_for_auth_event(
         auth,
-        agent,
+        &agent,
         nostr::Timestamp::now().as_secs(),
     )
     .map_err(|_| refused())?
-        != *owner
+        != owner
     {
         return Err(refused());
     }
     let identity = Identity {
         name: String::new(),
-        namespace: namespace.clone(),
+        namespace,
         revision: String::new(),
         registered_at: 0,
-        owner: *owner,
+        owner,
         keys,
         auth: buzz_sdk::nip_oa::parse_auth_tag(auth).map_err(|_| refused())?,
         relay: crate::mobile_launch::relay_endpoint(&deploy.agent.relay_url)
@@ -127,10 +122,14 @@ pub(crate) async fn enforce(
     }
     // Daemon keys come from manager-owned enrollment, never model input.
     let gateways = manager
-        .private_gateways(*owner)
+        .private_gateways(owner)
         .await
         .map_err(|_| refused())?;
-    validate_snapshots(&snapshots[0], &snapshots[1], *owner, *agent, &gateways)?;
+    validate_snapshots(&snapshots[0], &snapshots[1], owner, agent, &gateways)?;
+    let Some(mut managed) = target.as_managed_mut() else {
+        return Ok(());
+    };
+    let (defaults, env) = managed.defaults_and_env_mut();
     defaults.insert(
         "service_account".into(),
         worker.service_account.clone().into(),

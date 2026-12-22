@@ -89,7 +89,7 @@ impl Journal {
             .replacen("buzz-mobile-launch-", "buzz-mention-inbox-", 1);
         let prior = api.get_opt(&name).await.map_err(|_| Error::Storage)?;
         let now = Timestamp::now().as_secs();
-        let (secret, state) = if let Some(secret) = prior {
+        let (secret, state) = if let Some(mut secret) = prior {
             if secret
                 .metadata
                 .labels
@@ -117,6 +117,8 @@ impl Journal {
             if state.holder != holder && state.lease_until > now {
                 return Err(Error::Lease);
             }
+            secret.data = None;
+            secret.string_data = None;
             (secret, state)
         } else {
             let mut secret = Secret {
@@ -178,6 +180,10 @@ impl Journal {
             kube::Error::Api(e) if e.code == 409 => Error::Lease,
             _ => Error::Storage,
         })?;
+        // Retain only metadata (name/resourceVersion/labels) between writes so
+        // idle workers do not pin duplicate 512 KiB Secret bodies in memory.
+        self.secret.data = None;
+        self.secret.string_data = None;
         Ok(())
     }
 

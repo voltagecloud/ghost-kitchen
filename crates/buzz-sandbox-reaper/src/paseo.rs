@@ -79,10 +79,10 @@ impl DaemonCredentials {
                     })
             })
             .ok_or(Failed("invalid_daemon_credentials"))?;
-        let git_value = object
+        let git = object
             .get(GIT_READ_TOKEN_KEY)
-            .map(|token| json!({GIT_READ_TOKEN_KEY: token}));
-        let git = GitReadToken::parse(git_value.as_ref())?;
+            .map(GitReadToken::parse_value)
+            .transpose()?;
         let via = match (object.get(VIA_PROFILE_KEY), object.get(OP_TOKEN_KEY)) {
             (None, None) => None,
             (Some(Value::Null), Some(Value::Null)) => Some(None),
@@ -119,22 +119,15 @@ pub enum GitReadToken {
 }
 
 impl GitReadToken {
-    /// Parse only the narrow enrollment object. Omission preserves the token.
-    pub fn parse(value: Option<&Value>) -> Result<Option<Self>, Failed> {
-        let Some(value) = value else { return Ok(None) };
-        let object = value
-            .as_object()
-            .filter(|object| object.len() == 1 && object.contains_key(GIT_READ_TOKEN_KEY))
-            .ok_or(Failed("invalid_git_read_token"))?;
-        let token = &object[GIT_READ_TOKEN_KEY];
+    fn parse_value(token: &Value) -> Result<Self, Failed> {
         if token.is_null() {
-            return Ok(Some(Self::Remove));
+            return Ok(Self::Remove);
         }
         let token = token
             .as_str()
             .filter(|token| valid_git_read_token(token))
             .ok_or(Failed("invalid_git_read_token"))?;
-        Ok(Some(Self::Set(Zeroizing::new(token.to_owned()))))
+        Ok(Self::Set(Zeroizing::new(token.to_owned())))
     }
 }
 
@@ -235,22 +228,330 @@ use environment::{daemon_env, pairing, read_env};
 #[path = "paseo_identity.rs"]
 mod identity;
 
-/// The agent's display name from its desktop launch, the last tier winning
-/// as in the launch precedence, or a name from its key.
-pub(crate) fn label(payload: &Value, agent: &str) -> String {
-    let named = [
-        "/env_vars/BUZZ_ACP_DISPLAY_NAME",
-        "/launch/policy_env/BUZZ_ACP_DISPLAY_NAME",
-        "/launch/env/BUZZ_ACP_DISPLAY_NAME",
-    ]
-    .iter()
-    .filter_map(|pointer| payload.pointer(pointer).and_then(Value::as_str))
-    .map(str::trim)
-    .rfind(|name| !name.is_empty() && !name.chars().any(char::is_control));
+fn label_from_tiers(tiers: [Option<&str>; 3], agent: &str) -> String {
+    let named = tiers
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .rfind(|name| !name.is_empty() && !name.chars().any(char::is_control));
     match named {
         Some(name) => name.chars().take(MAX_LABEL).collect(),
         None => format!("Agent {}", &agent[..8]),
     }
+}
+
+/// The agent's display name from its desktop launch, the last tier winning
+/// as in the launch precedence, or a name from its key.
+pub(crate) fn label(payload: &Value, agent: &str) -> String {
+    label_from_tiers(
+        [
+            payload
+                .pointer("/env_vars/BUZZ_ACP_DISPLAY_NAME")
+                .and_then(Value::as_str),
+            payload
+                .pointer("/launch/policy_env/BUZZ_ACP_DISPLAY_NAME")
+                .and_then(Value::as_str),
+            payload
+                .pointer("/launch/env/BUZZ_ACP_DISPLAY_NAME")
+                .and_then(Value::as_str),
+        ],
+        agent,
+    )
+}
+
+struct BorrowedKey<'de>(std::borrow::Cow<'de, str>);
+
+impl<'de> serde::Deserialize<'de> for BorrowedKey<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BorrowedKey<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(std::borrow::Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(std::borrow::Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedKey(std::borrow::Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
+#[derive(Default)]
+struct OptString(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for OptString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = OptString;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptString(Some(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptString(Some(v)))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptString(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(OptString(None))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Default)]
+struct DisplayNameEnv(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for DisplayNameEnv {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = DisplayNameEnv;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut name = None;
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    if key.0 == "BUZZ_ACP_DISPLAY_NAME" {
+                        name = map.next_value::<OptString>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(DisplayNameEnv(name))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(DisplayNameEnv(None))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(DisplayNameEnv(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(DisplayNameEnv(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(DisplayNameEnv(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(DisplayNameEnv(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(DisplayNameEnv(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(DisplayNameEnv(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(DisplayNameEnv(None))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Default)]
+struct PaseoLaunch {
+    policy_env: Option<String>,
+    env: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for PaseoLaunch {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = PaseoLaunch;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = PaseoLaunch::default();
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.0.as_ref() {
+                        "policy_env" => out.policy_env = map.next_value::<DisplayNameEnv>()?.0,
+                        "env" => out.env = map.next_value::<DisplayNameEnv>()?.0,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PaseoLaunch::default())
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PaseoLaunch::default())
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PaseoLaunch::default())
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PaseoLaunch::default())
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PaseoLaunch::default())
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PaseoLaunch::default())
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PaseoLaunch::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(PaseoLaunch::default())
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Default)]
+struct PaseoPayload {
+    relay_url: Option<String>,
+    env_vars_name: Option<String>,
+    policy_env_name: Option<String>,
+    launch_env_name: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for PaseoPayload {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = PaseoPayload;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = PaseoPayload::default();
+                while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.0.as_ref() {
+                        "relay_url" => out.relay_url = map.next_value::<OptString>()?.0,
+                        "env_vars" => out.env_vars_name = map.next_value::<DisplayNameEnv>()?.0,
+                        "launch" => {
+                            let launch = map.next_value::<PaseoLaunch>()?;
+                            out.policy_env_name = launch.policy_env;
+                            out.launch_env_name = launch.env;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PaseoPayload::default())
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PaseoPayload::default())
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PaseoPayload::default())
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PaseoPayload::default())
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PaseoPayload::default())
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PaseoPayload::default())
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PaseoPayload::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(PaseoPayload::default())
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaseoRegistration {
+    version: u32,
+    owner: nostr::PublicKey,
+    agent: nostr::PublicKey,
+    relay: String,
+    payload: PaseoPayload,
+    #[serde(default)]
+    routes: Vec<buzz_session_control::work_accounts::Entry>,
+    #[serde(default)]
+    policy: buzz_session_control::work_accounts::ListPolicy,
+    #[serde(default)]
+    automatic: Option<crate::auto_routing::Setting>,
+    #[serde(default)]
+    cross_provider: bool,
+    #[serde(default)]
+    level: Option<String>,
 }
 
 /// `label` as an ID the daemon accepts, `^[a-z][a-z0-9-]*$`.
@@ -471,6 +772,38 @@ impl DaemonSecrets {
 
     /// One valid registration, with its optional frozen legacy channel.
     fn entry(&self, secret: &Secret, namespace: &str) -> Option<AgentEntry> {
+        if secret.metadata.namespace.as_deref() != Some(namespace) {
+            return None;
+        }
+        let raw = secret.data.as_ref()?.get(DATA_KEY)?;
+        let parsed: PaseoRegistration = serde_json::from_slice(&raw.0).ok()?;
+        let relay = parsed
+            .payload
+            .relay_url
+            .as_deref()
+            .and_then(|url| mobile_launch::relay_endpoint(url).ok())?;
+        let saved = Registration {
+            version: parsed.version,
+            owner: parsed.owner,
+            agent: parsed.agent,
+            relay: parsed.relay,
+            payload: Value::Null,
+            routes: parsed.routes,
+            policy: parsed.policy,
+            automatic: parsed.automatic,
+            cross_provider: parsed.cross_provider,
+            level: parsed.level,
+            mode: None,
+        };
+        let valid = saved.supported()
+            && mobile_launch::labelled(secret, &saved)
+            && saved.relay == self.buzz_relay
+            && relay == self.buzz_relay
+            && secret.metadata.name.as_deref()
+                == Some(Registration::name(saved.owner, saved.agent, &saved.relay).as_str());
+        if !valid {
+            return None;
+        }
         let legacy_channel = secret
             .metadata
             .annotations
@@ -478,21 +811,16 @@ impl DaemonSecrets {
             .and_then(|annotations| annotations.get(CHANNEL_ANNOTATION))
             .filter(|channel| mobile_launch::is_channel_id(channel))
             .cloned();
-        let raw = secret.data.as_ref()?.get(DATA_KEY)?;
-        let saved: Registration = serde_json::from_slice(&raw.0).ok()?;
-        let relay = saved.payload["relay_url"]
-            .as_str()
-            .and_then(|url| mobile_launch::relay_endpoint(url).ok())?;
-        let valid = saved.supported()
-            && mobile_launch::labelled(secret, &saved)
-            && saved.relay == self.buzz_relay
-            && relay == self.buzz_relay
-            && secret.metadata.namespace.as_deref() == Some(namespace)
-            && secret.metadata.name.as_deref()
-                == Some(&Registration::name(saved.owner, saved.agent, &saved.relay));
         let agent = saved.agent.to_hex();
-        valid.then(|| AgentEntry {
-            label: label(&saved.payload, &agent),
+        Some(AgentEntry {
+            label: label_from_tiers(
+                [
+                    parsed.payload.env_vars_name.as_deref(),
+                    parsed.payload.policy_env_name.as_deref(),
+                    parsed.payload.launch_env_name.as_deref(),
+                ],
+                &agent,
+            ),
             agent,
             legacy_channel,
             created_at: secret.metadata.creation_timestamp.clone(),
@@ -702,14 +1030,16 @@ impl DaemonSecrets {
         }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let api: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
-            let keys: Vec<Option<ManagedGateway>> = stream::iter(developers.to_vec())
-                .map(|(owner, developer)| {
+            let keys: Vec<Option<ManagedGateway>> = stream::iter(0..developers.len())
+                .map(|index| {
+                    let (owner, developer) = &developers[index];
+                    let owner = *owner;
                     let api = api.clone();
                     async move {
                         if owner != developer.owner {
                             return Err(Failed("gateway_binding_mismatch"));
                         }
-                        let identity = self.identity(&api, &developer).await?;
+                        let identity = self.identity(&api, developer).await?;
                         Ok(identity.gateway.map(|gateway| ManagedGateway {
                             owner,
                             key: nostr::Keys::new(gateway).public_key(),
@@ -885,7 +1215,7 @@ impl DaemonSecrets {
                 }
                 continue;
             }
-            let Some(prior) = identity.active else {
+            let Some(mut prior) = identity.active else {
                 return Ok(());
             };
             // A list refresh must not write through an incomplete saved identity.
@@ -900,7 +1230,7 @@ impl DaemonSecrets {
             if current.as_ref() == Some(&agents) {
                 return Ok(());
             }
-            let mut data = prior.data.clone().unwrap_or_default();
+            let mut data = prior.data.take().unwrap_or_default();
             data.remove(AGENTS_KEY);
             let secret = Secret {
                 data: Some(data),

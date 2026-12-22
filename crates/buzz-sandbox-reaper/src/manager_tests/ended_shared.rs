@@ -16,11 +16,13 @@ async fn shared_tasks_never_recover_an_ended_thread() {
     let mut manager = super::super::manager();
     manager.client = buzz_backend_kubernetes::sandbox_fake::client(&cluster);
     manager.config.shared_tasks = true;
-    manager.defaults = json!({"image": format!("example.invalid/agent@sha256:{}", "a".repeat(64)),
+    manager.defaults = std::sync::Arc::new(
+        json!({"image": format!("example.invalid/agent@sha256:{}", "a".repeat(64)),
         "pod_options": {"active_deadline_seconds": 3600}})
-    .as_object()
-    .unwrap()
-    .clone();
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
     crate::mobile_launch::Registration::new(
         owner().public_key(),
         agent().public_key(),

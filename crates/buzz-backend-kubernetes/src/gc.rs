@@ -9,6 +9,8 @@
 //! The decision layer here is pure. The effectful caller supplies the observed
 //! objects and the apiserver's clock; this module decides what may be deleted.
 
+use std::collections::HashSet;
+
 use crate::naming::AgentIdentity;
 use crate::observe::{referenced_secret, secret_is_ours};
 use chrono::{DateTime, Utc};
@@ -75,18 +77,29 @@ pub fn plan(
         .iter()
         .filter_map(|p| p.metadata.name.as_deref())
         .collect();
-    let protected: Vec<String> = ours
+    let doomed_set: HashSet<&str> = doomed_names.iter().copied().collect();
+    let protected: HashSet<&str> = ours
         .iter()
-        .filter(|p| !doomed_names.contains(&p.metadata.name.as_deref().unwrap_or_default()))
+        .filter(|p| {
+            !p.metadata
+                .name
+                .as_deref()
+                .is_some_and(|name| doomed_set.contains(name))
+        })
         .filter_map(|p| referenced_secret(p))
         .collect();
 
+    let mut planned_secrets: HashSet<&str> = HashSet::new();
+    let mut secrets_out = Vec::new();
+    for pod in &doomed_pods {
+        if let Some(secret) = referenced_secret(pod) {
+            planned_secrets.insert(secret);
+            secrets_out.push(secret.to_string());
+        }
+    }
     let mut plan = GcPlan {
-        pods: doomed_names.iter().map(|n| n.to_string()).collect(),
-        secrets: doomed_pods
-            .iter()
-            .filter_map(|p| referenced_secret(p))
-            .collect(),
+        pods: doomed_names.iter().map(|n| (*n).to_string()).collect(),
+        secrets: secrets_out,
     };
 
     // Orphan sweep: only with a server clock.
@@ -98,7 +111,7 @@ pub fn plan(
             let Some(name) = secret.metadata.name.as_deref() else {
                 continue;
             };
-            if protected.contains(&name.to_string()) || plan.secrets.iter().any(|s| s == name) {
+            if protected.contains(name) || planned_secrets.contains(name) {
                 continue;
             }
             let Some(created) = secret.metadata.creation_timestamp.as_ref() else {
@@ -106,6 +119,7 @@ pub fn plan(
                 continue;
             };
             if (now - created.0).num_seconds() >= ORPHAN_SECRET_MIN_AGE_SECS {
+                planned_secrets.insert(name);
                 plan.secrets.push(name.to_string());
             }
         }

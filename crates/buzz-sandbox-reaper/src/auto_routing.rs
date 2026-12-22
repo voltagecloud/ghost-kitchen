@@ -357,6 +357,10 @@ async fn off_workers(
     let page = crate::routing::list_registrations(&api, 1).await?;
     let mut off = BTreeSet::new();
     for secret in &page {
+        let mode = mode_of(secret);
+        if matches!(mode, Ok(setting) if setting != Some(Setting::Off)) {
+            continue;
+        }
         let Some(saved) = secret
             .data
             .as_ref()
@@ -365,9 +369,7 @@ async fn off_workers(
         else {
             continue;
         };
-        if saved.owner == owner
-            && mode_of(secret).map_err(|()| store_failed())? == Some(Setting::Off)
-        {
+        if saved.owner == owner && mode.map_err(|()| store_failed())? == Some(Setting::Off) {
             off.insert(saved.agent);
         }
     }
