@@ -164,6 +164,31 @@ impl StreamSendHalf for IrohSendHalf {
     }
 }
 
+/// Initial buffer capacity cap for an inbound length-delimited stream frame.
+/// Prevents a spoofed or truncated 4-byte length prefix (up to 16 MiB) from
+/// triggering an immediate 16 MiB allocation before any payload bytes arrive.
+const INITIAL_FRAME_BUF_CAP: usize = 64 * 1024;
+
+async fn read_frame_body<R>(reader: &mut R, len: usize) -> Result<Vec<u8>, MeshError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut bytes = Vec::with_capacity(len.min(INITIAL_FRAME_BUF_CAP));
+    let mut limited = reader.take(len as u64);
+    let n = limited
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|err| MeshError::Transport(err.to_string()))?;
+    if n != len {
+        return Err(MeshError::Transport(format!(
+            "unexpected EOF reading mesh stream frame ({n} of {len} bytes read)"
+        )));
+    }
+    Ok(bytes)
+}
+
 impl StreamRecvHalf for IrohRecvHalf {
     fn recv_frame(&mut self) -> crate::BoxFuture<'_, Result<Option<MeshStreamFrame>, MeshError>> {
         Box::pin(async move {
@@ -182,11 +207,7 @@ impl StreamRecvHalf for IrohRecvHalf {
                 });
             }
 
-            let mut bytes = vec![0u8; len as usize];
-            self.0
-                .read_exact(&mut bytes)
-                .await
-                .map_err(|err| MeshError::Transport(err.to_string()))?;
+            let bytes = read_frame_body(&mut self.0, len as usize).await?;
             wire::decode::<MeshStreamFrame>(&bytes).map(Some)
         })
     }
@@ -198,5 +219,31 @@ impl MeshStream {
     /// only come from the transport (`MeshPeer::open_bi` / accept loop).
     pub fn new(send: Box<dyn StreamSendHalf>, recv: Box<dyn StreamRecvHalf>) -> Self {
         Self { send, recv }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_frame_body_reads_exact_length_without_consuming_next_frame() {
+        let mut cursor = std::io::Cursor::new(b"helloWORLD".as_slice());
+        let first = read_frame_body(&mut cursor, 5).await.unwrap();
+        let second = read_frame_body(&mut cursor, 5).await.unwrap();
+        assert_eq!(first, b"hello");
+        assert_eq!(second, b"WORLD");
+    }
+
+    #[tokio::test]
+    async fn read_frame_body_rejects_truncated_max_frame_without_full_allocation() {
+        let mut cursor = std::io::Cursor::new(b"short".as_slice());
+        let err = read_frame_body(&mut cursor, wire::MAX_STREAM_FRAME as usize)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MeshError::Transport(ref msg) if msg.contains("unexpected EOF")),
+            "expected unexpected EOF transport error, got {err:?}"
+        );
     }
 }

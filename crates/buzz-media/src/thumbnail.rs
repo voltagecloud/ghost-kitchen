@@ -72,6 +72,7 @@ pub fn generate_image_metadata_sync(
 
     // Thumbnail: 320px max dimension, preserve aspect ratio
     let thumb = img.thumbnail(320, 320);
+    drop(img);
     let rgba = thumb.to_rgba8();
     let webp = webp::Encoder::from_rgba(&rgba, rgba.width(), rgba.height())
         .encode_simple(false, WEBP_QUALITY)

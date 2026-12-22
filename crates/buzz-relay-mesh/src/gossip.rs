@@ -3,7 +3,7 @@
 //! Gossip answers liveness/dialability questions only. It never elects owners,
 //! never transfers sessions, and never carries tunnel data bytes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -117,7 +117,7 @@ impl GossipState {
                 version: record.version,
             })
             .collect();
-        entries.sort_by_key(|entry| entry.runtime_id.to_hex());
+        entries.sort_unstable_by_key(|entry| entry.runtime_id.0);
         GossipMessage::Digest {
             version: GOSSIP_PAYLOAD_VERSION,
             entries,
@@ -139,7 +139,7 @@ impl GossipState {
             })
             .cloned()
             .collect();
-        records.sort_by_key(|record| record.runtime_id.to_hex());
+        records.sort_unstable_by_key(|record| record.runtime_id.0);
         GossipMessage::Delta {
             version: GOSSIP_PAYLOAD_VERSION,
             records,
@@ -166,7 +166,7 @@ impl GossipState {
 
 #[derive(Clone, Debug)]
 pub struct PhiAccrual {
-    samples: Vec<Duration>,
+    samples: VecDeque<Duration>,
     last_heartbeat: Option<SystemTime>,
     max_samples: usize,
 }
@@ -180,7 +180,7 @@ impl Default for PhiAccrual {
 impl PhiAccrual {
     pub fn new(max_samples: usize) -> Self {
         Self {
-            samples: Vec::new(),
+            samples: VecDeque::new(),
             last_heartbeat: None,
             max_samples: max_samples.max(1),
         }
@@ -190,9 +190,9 @@ impl PhiAccrual {
         if let Some(prev) = self.last_heartbeat {
             if let Ok(interval) = at.duration_since(prev) {
                 if !interval.is_zero() {
-                    self.samples.push(interval);
+                    self.samples.push_back(interval);
                     if self.samples.len() > self.max_samples {
-                        self.samples.remove(0);
+                        self.samples.pop_front();
                     }
                 }
             }
@@ -299,5 +299,16 @@ mod tests {
         let early = phi.phi_at(start + Duration::from_secs(3)).unwrap();
         let late = phi.phi_at(start + Duration::from_secs(12)).unwrap();
         assert!(late > early);
+    }
+
+    #[test]
+    fn phi_window_evicts_oldest_sample_in_fifo_order() {
+        let start = UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut phi = PhiAccrual::new(2);
+        phi.observe(start);
+        phi.observe(start + Duration::from_secs(10)); // sample 0: 10s
+        phi.observe(start + Duration::from_secs(12)); // sample 1: 2s
+        phi.observe(start + Duration::from_secs(14)); // sample 2: 2s (evicts 10s)
+        assert!((phi.mean_secs() - 2.0).abs() < 1e-9);
     }
 }

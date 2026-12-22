@@ -33,17 +33,48 @@ fn value<'a>(event: &'a Event, name: &str) -> Option<&'a str> {
     })
 }
 
-fn validate(relay: &Relay, channel: Uuid, plan: &Plan) -> Result<()> {
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn validate_fields(relay: &Relay, channel: Uuid, plan: &Plan) -> Result<()> {
     if plan.version != 1
         || plan.event.verify().is_err()
         || plan.event.pubkey != relay.keys.public_key()
         || plan.event.kind.as_u16() != 9
         || value(&plan.event, "h") != Some(channel.to_string().as_str())
-        || serde_json::to_vec(plan)?.len() > MAX_PLAN
     {
         bail!("invalid saved integration plan");
     }
     Ok(())
+}
+
+fn validate_decoded(relay: &Relay, channel: Uuid, plan: &Plan) -> Result<()> {
+    validate_fields(relay, channel, plan)?;
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, plan)?;
+    if counter.0 > MAX_PLAN {
+        bail!("invalid saved integration plan");
+    }
+    Ok(())
+}
+
+fn validate_and_encode(relay: &Relay, channel: Uuid, plan: &Plan) -> Result<String> {
+    validate_fields(relay, channel, plan)?;
+    let bytes = serde_json::to_vec(plan)?;
+    if bytes.len() > MAX_PLAN {
+        bail!("invalid saved integration plan");
+    }
+    Ok(STANDARD.encode(&bytes))
 }
 
 async fn read(relay: &Relay, channel: Uuid, coordinate: &str) -> Result<Option<Plan>> {
@@ -74,7 +105,7 @@ fn decode(relay: &Relay, channel: Uuid, coordinate: &str, record: &Event) -> Res
         bail!("integration plan exceeded bound");
     }
     let plan: Plan = serde_json::from_slice(&bytes).context("invalid saved plan")?;
-    validate(relay, channel, &plan)?;
+    validate_decoded(relay, channel, &plan)?;
     if value(record, "message") != Some(plan.event.id.to_hex().as_str()) {
         bail!("integration record points to a different event");
     }
@@ -102,8 +133,25 @@ async fn head(relay: &Relay, coordinate: &str) -> Result<Option<Event>> {
 }
 
 async fn save(relay: &Relay, channel: Uuid, coordinate: &str, plan: &Plan) -> Result<()> {
-    validate(relay, channel, plan)?;
-    let event = record(relay, channel, coordinate, plan, Timestamp::now())?;
+    let encoded_body = validate_and_encode(relay, channel, plan)?;
+    save_encoded(relay, channel, coordinate, plan, &encoded_body).await
+}
+
+async fn save_encoded(
+    relay: &Relay,
+    channel: Uuid,
+    coordinate: &str,
+    plan: &Plan,
+    encoded_body: &str,
+) -> Result<()> {
+    let event = record(
+        relay,
+        channel,
+        coordinate,
+        plan,
+        encoded_body,
+        Timestamp::now(),
+    )?;
     if relay.submit(&event).await? {
         return Ok(());
     }
@@ -118,7 +166,14 @@ async fn save(relay: &Relay, channel: Uuid, coordinate: &str, plan: &Plan) -> Re
     }
     let next = Timestamp::from(current.created_at.as_secs().saturating_add(1));
     if !relay
-        .submit(&record(relay, channel, coordinate, plan, next)?)
+        .submit(&record(
+            relay,
+            channel,
+            coordinate,
+            plan,
+            encoded_body,
+            next,
+        )?)
         .await?
     {
         bail!("integration record did not replace its head");
@@ -131,9 +186,9 @@ fn record(
     channel: Uuid,
     coordinate: &str,
     plan: &Plan,
+    encoded_body: &str,
     created_at: Timestamp,
 ) -> Result<Event> {
-    let body = STANDARD.encode(serde_json::to_vec(plan)?);
     let mut tags = vec![
         tag("d", coordinate)?,
         tag("h", &channel.to_string())?,
@@ -151,7 +206,7 @@ fn record(
             .cloned(),
     );
     Ok(
-        EventBuilder::new(Kind::Custom(KIND_INTEGRATION_RECORD as u16), body)
+        EventBuilder::new(Kind::Custom(KIND_INTEGRATION_RECORD as u16), encoded_body)
             .tags(tags)
             .custom_created_at(created_at)
             .sign_with_keys(&relay.keys)?,
@@ -291,8 +346,9 @@ pub(crate) async fn publish(relay: &Relay, item: &Occurrence, body_hash: &str) -
             .custom_created_at(plan.event.created_at)
             .sign_with_keys(&relay.keys)?;
     }
-    save(relay, item.channel, &delivery, &plan).await?;
-    save(relay, item.channel, &fingerprint, &plan).await?;
+    let encoded_plan = validate_and_encode(relay, item.channel, &plan)?;
+    save_encoded(relay, item.channel, &delivery, &plan, &encoded_plan).await?;
+    save_encoded(relay, item.channel, &fingerprint, &plan, &encoded_plan).await?;
     if !accepted {
         relay.submit(&plan.event).await?;
     }

@@ -134,8 +134,8 @@ pub async fn get_presence_bulk(
     let values: Vec<Option<String>> = redis::cmd("MGET").arg(&keys).query_async(&mut conn).await?;
     let result = pubkeys
         .iter()
-        .zip(values.iter())
-        .filter_map(|(pk, v)| v.as_ref().map(|s| (pk.to_hex(), s.clone())))
+        .zip(values)
+        .filter_map(|(pk, v)| v.map(|s| (pk.to_hex(), s)))
         .collect();
     Ok(result)
 }

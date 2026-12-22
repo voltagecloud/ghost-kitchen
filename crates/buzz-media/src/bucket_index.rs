@@ -19,7 +19,7 @@
 //! | auxiliary | `_uploads/{community-uuid}/{sha256}/{ulid}.json` |
 //! | unknown | everything else |
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use uuid::Uuid;
@@ -49,27 +49,75 @@ pub enum KeyClass {
     Unknown,
 }
 
-/// Classify one bucket key. Matches `thumb` first (its suffix is a superset
-/// shape of the blob pattern's segment count), then blob, sidecar,
-/// auxiliary, and finally unknown. See module docs for the exact shapes.
-pub fn classify_key(key: &str) -> KeyClass {
+/// Borrowed classification of one bucket key, avoiding heap `String`
+/// allocations inside hot sweep folds and taxonomy predicates.
+enum KeyClassRef<'a> {
+    Thumb {
+        sha256: &'a str,
+    },
+    Blob {
+        sha256: &'a str,
+        ext: &'a str,
+    },
+    Sidecar {
+        community: Uuid,
+        sha256: &'a str,
+    },
+    Auxiliary {
+        community: Uuid,
+        sha256: &'a str,
+        event_id: &'a str,
+    },
+    Unknown,
+}
+
+fn classify_key_ref(key: &str) -> KeyClassRef<'_> {
     if let Some(sha256) = parse_thumb_key(key) {
-        return KeyClass::Thumb { sha256 };
+        return KeyClassRef::Thumb { sha256 };
     }
     if let Some((sha256, ext)) = parse_blob_key(key) {
-        return KeyClass::Blob { sha256, ext };
+        return KeyClassRef::Blob { sha256, ext };
     }
     if let Some((community, sha256)) = parse_sidecar_key(key) {
-        return KeyClass::Sidecar { community, sha256 };
+        return KeyClassRef::Sidecar { community, sha256 };
     }
     if let Some((community, sha256, event_id)) = parse_auxiliary_key(key) {
-        return KeyClass::Auxiliary {
+        return KeyClassRef::Auxiliary {
             community,
             sha256,
             event_id,
         };
     }
-    KeyClass::Unknown
+    KeyClassRef::Unknown
+}
+
+/// Classify one bucket key. Matches `thumb` first (its suffix is a superset
+/// shape of the blob pattern's segment count), then blob, sidecar,
+/// auxiliary, and finally unknown. See module docs for the exact shapes.
+pub fn classify_key(key: &str) -> KeyClass {
+    match classify_key_ref(key) {
+        KeyClassRef::Thumb { sha256 } => KeyClass::Thumb {
+            sha256: sha256.to_string(),
+        },
+        KeyClassRef::Blob { sha256, ext } => KeyClass::Blob {
+            sha256: sha256.to_string(),
+            ext: ext.to_string(),
+        },
+        KeyClassRef::Sidecar { community, sha256 } => KeyClass::Sidecar {
+            community,
+            sha256: sha256.to_string(),
+        },
+        KeyClassRef::Auxiliary {
+            community,
+            sha256,
+            event_id,
+        } => KeyClass::Auxiliary {
+            community,
+            sha256: sha256.to_string(),
+            event_id: event_id.to_string(),
+        },
+        KeyClassRef::Unknown => KeyClass::Unknown,
+    }
 }
 
 /// A 64-char lowercase-hex SHA-256 digest, strictly.
@@ -77,6 +125,16 @@ fn is_sha256(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Decode a validated 64-char lowercase-hex SHA-256 digest into 32 raw bytes.
+fn decode_sha256_bytes(s: &str) -> Option<[u8; 32]> {
+    if !is_sha256(s) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(s, &mut out).ok()?;
+    Some(out)
 }
 
 /// Blob extension charset: 1-8 mixed-case alphanumeric chars (F4-bis — infer
@@ -127,24 +185,24 @@ fn parse_canonical_uuid(s: &str) -> Option<Uuid> {
 }
 
 /// `{sha256}.thumb.{webp,jpg}`
-fn parse_thumb_key(key: &str) -> Option<String> {
+fn parse_thumb_key(key: &str) -> Option<&str> {
     let (sha256, _) = Thumb::parse(key)?;
-    is_sha256(sha256).then(|| sha256.to_string())
+    is_sha256(sha256).then_some(sha256)
 }
 
 /// `{sha256}.{ext}` — exactly two dot-separated segments.
-fn parse_blob_key(key: &str) -> Option<(String, String)> {
+fn parse_blob_key(key: &str) -> Option<(&str, &str)> {
     let mut parts = key.split('.');
     let sha256 = parts.next()?;
     let ext = parts.next()?;
     if parts.next().is_some() || !is_sha256(sha256) || !is_blob_ext(ext) {
         return None;
     }
-    Some((sha256.to_string(), ext.to_string()))
+    Some((sha256, ext))
 }
 
 /// `_meta/{community}/{sha256}.json`
-fn parse_sidecar_key(key: &str) -> Option<(Uuid, String)> {
+fn parse_sidecar_key(key: &str) -> Option<(Uuid, &str)> {
     let mut segments = key.split('/');
     if segments.next()? != "_meta" {
         return None;
@@ -160,11 +218,11 @@ fn parse_sidecar_key(key: &str) -> Option<(Uuid, String)> {
     if last_parts.next().is_some() || json != "json" || !is_sha256(sha256) {
         return None;
     }
-    Some((community, sha256.to_string()))
+    Some((community, sha256))
 }
 
 /// `_uploads/{community}/{sha256}/{event_id}.json`, `event_id` a ULID.
-fn parse_auxiliary_key(key: &str) -> Option<(Uuid, String, String)> {
+fn parse_auxiliary_key(key: &str) -> Option<(Uuid, &str, &str)> {
     let mut segments = key.split('/');
     if segments.next()? != "_uploads" {
         return None;
@@ -184,7 +242,7 @@ fn parse_auxiliary_key(key: &str) -> Option<(Uuid, String, String)> {
     if last_parts.next().is_some() || json != "json" || !is_ulid_charset(event_id) {
         return None;
     }
-    Some((community, sha256.to_string(), event_id.to_string()))
+    Some((community, sha256, event_id))
 }
 
 /// Per-community logical storage: bytes and object count of bound shas.
@@ -220,19 +278,31 @@ pub struct BucketSnapshot {
     pub unknown_key_objects: u64,
 }
 
+/// Inline per-SHA-256 running totals for [`BucketAggregate`]. Replaces three
+/// `String`-keyed maps and per-blob heap `Vec<u64>` allocations with a single
+/// fixed-size value keyed by the raw 32-byte digest.
+#[derive(Debug, Default, Clone, Copy)]
+struct ShaStats {
+    /// Total bytes across all blob variants seen for this sha.
+    blob_bytes: u64,
+    /// Number of distinct blob variants seen for this sha (> 1 = multi-variant anomaly).
+    blob_variants: u32,
+    /// Total bytes across all thumbnail variants seen for this sha.
+    thumb_bytes: u64,
+    /// Whether at least one community sidecar references this sha.
+    bound: bool,
+}
+
 /// Pure, incremental fold over classified bucket keys. Never retains a full
 /// object listing — only per-sha/per-binding running totals, bounded by the
 /// number of distinct shas and sidecar bindings actually present.
 #[derive(Debug, Default)]
 pub struct BucketAggregate {
-    /// sha -> bytes of every blob variant seen for that sha (D-EXT: multiple
-    /// entries is the multi-variant anomaly).
-    blob_variant_bytes: HashMap<String, Vec<u64>>,
-    /// sha -> bytes of every thumb variant for that sha.
-    thumb_bytes: HashMap<String, u64>,
-    /// (community, sha) -> sidecar object's own byte size (informational;
-    /// not part of logical bytes).
-    sidecar_bindings: HashMap<(Uuid, String), u64>,
+    /// sha256 -> inline blob variant sum/count, thumb byte sum, and bound flag.
+    shas: HashMap<[u8; 32], ShaStats>,
+    /// Unique `(community, sha256)` sidecar bindings. Sidecar object bytes are
+    /// folded into `physical_bytes` only and never enter logical math.
+    sidecar_bindings: HashSet<(Uuid, [u8; 32])>,
     physical_bytes: u64,
     physical_objects: u64,
     unknown_bytes: u64,
@@ -244,23 +314,29 @@ impl BucketAggregate {
     pub fn fold(&mut self, key: &str, size: u64) {
         self.physical_objects += 1;
         self.physical_bytes += size;
-        match classify_key(key) {
-            KeyClass::Thumb { sha256 } => {
-                *self.thumb_bytes.entry(sha256).or_default() += size;
+        match classify_key_ref(key) {
+            KeyClassRef::Thumb { sha256 } => {
+                if let Some(sha) = decode_sha256_bytes(sha256) {
+                    self.shas.entry(sha).or_default().thumb_bytes += size;
+                }
             }
-            KeyClass::Blob { sha256, .. } => {
-                self.blob_variant_bytes
-                    .entry(sha256)
-                    .or_default()
-                    .push(size);
+            KeyClassRef::Blob { sha256, .. } => {
+                if let Some(sha) = decode_sha256_bytes(sha256) {
+                    let stats = self.shas.entry(sha).or_default();
+                    stats.blob_bytes += size;
+                    stats.blob_variants = stats.blob_variants.saturating_add(1);
+                }
             }
-            KeyClass::Sidecar { community, sha256 } => {
-                self.sidecar_bindings.insert((community, sha256), size);
+            KeyClassRef::Sidecar { community, sha256 } => {
+                if let Some(sha) = decode_sha256_bytes(sha256) {
+                    self.sidecar_bindings.insert((community, sha));
+                    self.shas.entry(sha).or_default().bound = true;
+                }
             }
-            KeyClass::Auxiliary { .. } => {
+            KeyClassRef::Auxiliary { .. } => {
                 // Fleet physical only — never enters logical/orphan math (F4).
             }
-            KeyClass::Unknown => {
+            KeyClassRef::Unknown => {
                 self.unknown_objects += 1;
                 self.unknown_bytes += size;
             }
@@ -269,44 +345,30 @@ impl BucketAggregate {
 
     /// Compute the final snapshot from everything folded so far.
     pub fn finish(self) -> BucketSnapshot {
-        let bound_shas: std::collections::HashSet<&str> = self
-            .sidecar_bindings
-            .keys()
-            .map(|(_, sha256)| sha256.as_str())
-            .collect();
-
         let mut multi_variant_shas = 0u64;
         let mut multi_variant_bytes = 0u64;
         let mut orphan_blob_count = 0u64;
         let mut orphan_blob_bytes = 0u64;
-        for (sha256, variants) in &self.blob_variant_bytes {
-            let variant_bytes: u64 = variants.iter().sum();
-            if variants.len() > 1 {
+        for stats in self.shas.values() {
+            if stats.blob_variants > 1 {
                 multi_variant_shas += 1;
-                multi_variant_bytes += variant_bytes;
+                multi_variant_bytes += stats.blob_bytes;
             }
-            if !bound_shas.contains(sha256.as_str()) {
+            if stats.blob_variants > 0 && !stats.bound {
                 orphan_blob_count += 1;
-                orphan_blob_bytes += variant_bytes;
+                orphan_blob_bytes += stats.blob_bytes;
             }
         }
 
-        let orphan_sidecar_count = self
-            .sidecar_bindings
-            .keys()
-            .filter(|(_, sha256)| !self.blob_variant_bytes.contains_key(sha256))
-            .count() as u64;
-
+        let mut orphan_sidecar_count = 0u64;
         let mut per_community: HashMap<Uuid, CommunityStorage> = HashMap::new();
-        for (community, sha256) in self.sidecar_bindings.keys() {
-            let blob_bytes: u64 = self
-                .blob_variant_bytes
-                .get(sha256)
-                .map(|v| v.iter().sum())
-                .unwrap_or(0);
-            let thumb_bytes = self.thumb_bytes.get(sha256).copied().unwrap_or(0);
-            let entry = per_community.entry(*community).or_default();
-            entry.bytes += blob_bytes + thumb_bytes;
+        for (community, sha) in self.sidecar_bindings {
+            let stats = self.shas.get(&sha).copied().unwrap_or_default();
+            if stats.blob_variants == 0 {
+                orphan_sidecar_count += 1;
+            }
+            let entry = per_community.entry(community).or_default();
+            entry.bytes += stats.blob_bytes + stats.thumb_bytes;
             entry.objects += 1;
         }
         let logical_bytes = per_community.values().map(|c| c.bytes).sum();
@@ -668,6 +730,24 @@ mod tests {
         assert_eq!(snap.unknown_key_objects, 0);
     }
 
+    #[test]
+    fn thumb_only_sha_is_not_counted_as_orphan_blob_and_sidecar_without_blob_still_bills_thumb() {
+        let orphan_thumb_sha = sha(0x91);
+        let sidecar_thumb_sha = sha(0x92);
+        let c = community(9);
+        let mut agg = BucketAggregate::default();
+        agg.fold(&format!("{orphan_thumb_sha}.thumb.webp"), 40);
+        agg.fold(&format!("{sidecar_thumb_sha}.thumb.jpg"), 25);
+        agg.fold(&format!("_meta/{c}/{sidecar_thumb_sha}.json"), 10);
+
+        let snap = agg.finish();
+        assert_eq!(snap.orphan_blob_count, 0);
+        assert_eq!(snap.orphan_blob_bytes, 0);
+        assert_eq!(snap.orphan_sidecar_count, 1);
+        assert_eq!(snap.per_community[&c].objects, 1);
+        assert_eq!(snap.per_community[&c].bytes, 25);
+    }
+
     // --- fold_bucket_listing (pagination + cap) ---
 
     #[tokio::test]
@@ -791,15 +871,15 @@ pub fn tenant_prefixes(community: Uuid) -> [String; 3] {
 /// repository pointer. A malformed key under a tenant prefix is NOT owned —
 /// deletion fails closed on shapes this binary did not write.
 pub fn is_tenant_owned_key(community: Uuid, key: &str) -> bool {
-    match classify_key(key) {
-        KeyClass::Sidecar {
+    match classify_key_ref(key) {
+        KeyClassRef::Sidecar {
             community: owner, ..
         }
-        | KeyClass::Auxiliary {
+        | KeyClassRef::Auxiliary {
             community: owner, ..
         } => owner == community,
-        KeyClass::Unknown => git_pointer_community(key) == Some(community),
-        KeyClass::Blob { .. } | KeyClass::Thumb { .. } => false,
+        KeyClassRef::Unknown => git_pointer_community(key) == Some(community),
+        KeyClassRef::Blob { .. } | KeyClassRef::Thumb { .. } => false,
     }
 }
 
@@ -807,7 +887,7 @@ pub fn is_tenant_owned_key(community: Uuid, key: &str) -> bool {
 /// blob/thumb/sidecar/upload shapes, any community's Git pointer, shared Git
 /// CAS data, or a `probe/` connectivity key.
 pub fn is_known_fleet_key(key: &str) -> bool {
-    !matches!(classify_key(key), KeyClass::Unknown)
+    !matches!(classify_key_ref(key), KeyClassRef::Unknown)
         || git_pointer_community(key).is_some()
         || is_known_git_shared_key(key)
         || key.starts_with("probe/")

@@ -291,9 +291,9 @@ impl MediaStorage {
     }
 
     /// Retrieve an object's bytes.
-    pub async fn get(&self, key: &str) -> Result<Vec<u8>, MediaError> {
+    pub async fn get(&self, key: &str) -> Result<Bytes, MediaError> {
         match self.bucket.get_object(key).await {
-            Ok(response) => Ok(response.to_vec()),
+            Ok(response) => Ok(response.into_bytes()),
             Err(s3::error::S3Error::HttpFailWithBody(404, _)) => Err(MediaError::NotFound),
             Err(e) => Err(MediaError::StorageError(e.to_string())),
         }
@@ -304,9 +304,9 @@ impl MediaStorage {
     /// `start` and `end` are inclusive byte offsets. Only the requested slice
     /// is transferred from S3 — the full object is never loaded into RAM.
     /// Intended for HTTP 206 range responses on large video blobs.
-    pub async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Vec<u8>, MediaError> {
+    pub async fn get_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, MediaError> {
         match self.bucket.get_object_range(key, start, Some(end)).await {
-            Ok(response) => Ok(response.to_vec()),
+            Ok(response) => Ok(response.into_bytes()),
             Err(s3::error::S3Error::HttpFailWithBody(404, _)) => Err(MediaError::NotFound),
             Err(e) => Err(MediaError::StorageError(e.to_string())),
         }
@@ -460,7 +460,7 @@ impl MediaStorage {
     ) -> Result<BlobMeta, MediaError> {
         let key = Self::ctx_sidecar_key(ctx, sha256);
         let resp = self.bucket.get_object(&key).await?;
-        let meta: BlobMeta = serde_json::from_slice(&resp.to_vec())?;
+        let meta: BlobMeta = serde_json::from_slice(resp.as_slice())?;
         Ok(meta)
     }
 

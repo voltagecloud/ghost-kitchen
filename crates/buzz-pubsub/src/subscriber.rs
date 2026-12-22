@@ -1,12 +1,12 @@
 //! Redis pub/sub subscriber — fans out messages to local WS connections via broadcast.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use nostr::JsonUtil;
-use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::topic::EventTopicKey;
 use crate::{ChannelEvent, LinkState};
@@ -100,10 +100,12 @@ async fn connect_and_subscribe(
     let client = redis::Client::open(redis_url)?;
     let conn = client.get_async_pubsub().await?;
     let (mut sink, mut stream) = conn.split();
-    let mut active_topics = HashSet::new();
+    let mut active_topics: HashSet<EventTopicKey> = HashSet::new();
 
     let initial_topics: Vec<EventTopicKey> = {
-        let desired = desired_topics.lock().await;
+        let desired = desired_topics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         desired
             .iter()
             .filter_map(|(topic, count)| (*count > 0).then_some(*topic))
@@ -113,7 +115,7 @@ async fn connect_and_subscribe(
     for topic in initial_topics {
         let channel = topic.redis_channel();
         sink.subscribe(&channel).await?;
-        active_topics.insert(channel);
+        active_topics.insert(topic);
     }
 
     tracing::info!(
@@ -127,25 +129,25 @@ async fn connect_and_subscribe(
             Some(command) = subscription_rx.recv() => {
                 match command {
                     SubscriptionCommand::Subscribe(topic) => {
-                        let channel = topic.redis_channel();
-                        if active_topics.insert(channel.clone()) {
+                        if active_topics.insert(topic) {
+                            let channel = topic.redis_channel();
                             sink.subscribe(&channel).await?;
                         }
                     }
                     SubscriptionCommand::Confirm(topic, reply) => {
-                        let channel = topic.redis_channel();
-                        if !active_topics.contains(&channel) {
+                        if !active_topics.contains(&topic) {
+                            let channel = topic.redis_channel();
                             sink.subscribe(&channel).await?;
-                            active_topics.insert(channel);
+                            active_topics.insert(topic);
                         }
                         let _ = reply.send(link.borrow().epoch);
                     }
                     SubscriptionCommand::UnsubscribeIfIdle(topic) => {
-                        if desired_refcount(&desired_topics, topic).await == 0 {
+                        if desired_refcount(&desired_topics, topic) == 0
+                            && active_topics.remove(&topic)
+                        {
                             let channel = topic.redis_channel();
-                            if active_topics.remove(&channel) {
-                                sink.unsubscribe(&channel).await?;
-                            }
+                            sink.unsubscribe(&channel).await?;
                         }
                     }
                 }
@@ -201,10 +203,10 @@ async fn connect_and_subscribe(
     }
 }
 
-async fn desired_refcount(desired_topics: &DesiredTopics, topic: EventTopicKey) -> usize {
+fn desired_refcount(desired_topics: &DesiredTopics, topic: EventTopicKey) -> usize {
     desired_topics
         .lock()
-        .await
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&topic)
         .copied()
         .unwrap_or(0)
@@ -221,15 +223,15 @@ mod tests {
         EventTopicKey::from_context(&ctx, crate::EventTopic::Global)
     }
 
-    #[tokio::test]
-    async fn desired_refcount_returns_zero_for_absent_topic() {
+    #[test]
+    fn desired_refcount_returns_zero_for_absent_topic() {
         let desired = Arc::new(Mutex::new(HashMap::new()));
-        assert_eq!(desired_refcount(&desired, topic(1)).await, 0);
+        assert_eq!(desired_refcount(&desired, topic(1)), 0);
     }
 
-    #[tokio::test]
-    async fn desired_refcount_reads_present_topic() {
+    #[test]
+    fn desired_refcount_reads_present_topic() {
         let desired = Arc::new(Mutex::new(HashMap::from([(topic(1), 3)])));
-        assert_eq!(desired_refcount(&desired, topic(1)).await, 3);
+        assert_eq!(desired_refcount(&desired, topic(1)), 3);
     }
 }

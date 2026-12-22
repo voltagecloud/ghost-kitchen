@@ -22,8 +22,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
+use tokio::sync::watch;
+
 use crate::gossip::{system_time_from_millis, GossipRecord, PhiAccrual};
-use crate::registry::ReadyRecord;
+use crate::registry::{ReadyRecord, VerifiedReadyRecord};
 use crate::status::{ConnectionState, MeshCounters, MeshPeerCounters, MeshPeerStatus, MeshStatus};
 use crate::telemetry::PeerTableStats;
 use crate::{PeerInfo, RelayMeshMembership, RuntimeId};
@@ -42,19 +44,45 @@ pub const DEFAULT_PHI_SUSPECT_THRESHOLD: f64 = 8.0;
 /// climbing outside a rollout is the signal for that skew.
 pub const DEFAULT_PEER_RECORD_TTL: Duration = Duration::from_secs(5 * 60);
 
-#[derive(Clone, Debug)]
+#[derive(Debug, Default)]
+struct AtomicPeerCounters {
+    streams_opened: AtomicU64,
+    streams_received: AtomicU64,
+    datagrams_sent: AtomicU64,
+    datagrams_received: AtomicU64,
+    gossip_frames_sent: AtomicU64,
+    gossip_frames_received: AtomicU64,
+    stale_generation_rejections: AtomicU64,
+}
+
+impl AtomicPeerCounters {
+    fn snapshot(&self, runtime_id: String) -> MeshPeerCounters {
+        MeshPeerCounters {
+            runtime_id,
+            streams_opened: self.streams_opened.load(Ordering::Relaxed),
+            streams_received: self.streams_received.load(Ordering::Relaxed),
+            datagrams_sent: self.datagrams_sent.load(Ordering::Relaxed),
+            datagrams_received: self.datagrams_received.load(Ordering::Relaxed),
+            gossip_frames_sent: self.gossip_frames_sent.load(Ordering::Relaxed),
+            gossip_frames_received: self.gossip_frames_received.load(Ordering::Relaxed),
+            stale_generation_rejections: self.stale_generation_rejections.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct PeerState {
     record: GossipRecord,
     phi: PhiAccrual,
     connection_state: ConnectionState,
-    counters: MeshPeerCounters,
+    counters: AtomicPeerCounters,
 }
 
 /// Thread-safe membership view consumed by the relay.
 #[derive(Clone, Debug)]
 pub struct MeshMembership {
     local_runtime_id: RuntimeId,
-    local_record: Arc<RwLock<GossipRecord>>,
+    local_record: watch::Sender<Arc<GossipRecord>>,
     peers: Arc<RwLock<HashMap<RuntimeId, PeerState>>>,
     draining: Arc<AtomicBool>,
     stale_generation_rejections: Arc<AtomicU64>,
@@ -74,7 +102,7 @@ impl MeshMembership {
     pub fn new(local_record: GossipRecord) -> Self {
         Self {
             local_runtime_id: local_record.runtime_id,
-            local_record: Arc::new(RwLock::new(local_record)),
+            local_record: watch::Sender::new(Arc::new(local_record)),
             peers: Arc::new(RwLock::new(HashMap::new())),
             draining: Arc::new(AtomicBool::new(false)),
             stale_generation_rejections: Arc::new(AtomicU64::new(0)),
@@ -120,10 +148,7 @@ impl MeshMembership {
     }
 
     pub fn local_record(&self) -> GossipRecord {
-        self.local_record
-            .read()
-            .expect("local record lock poisoned")
-            .clone()
+        (**self.local_record.borrow()).clone()
     }
 
     /// Apply Redis bootstrap records. Existing gossip records win when they are
@@ -135,36 +160,54 @@ impl MeshMembership {
     /// don't recognize is foreign no matter how valid its signature is.
     pub fn apply_ready_records(&self, records: impl IntoIterator<Item = ReadyRecord>) {
         for ready in records {
-            if ready.runtime_id == self.local_runtime_id {
-                continue;
+            self.admit_ready_record(ready, false);
+        }
+    }
+
+    /// Apply ready records whose Schnorr attestations were already verified by
+    /// [`crate::registry::ReadyRegistry::scan_ready_verified`]. Still enforces
+    /// the fail-closed `expected_relay_pubkey` anchor and skips self.
+    pub(crate) fn apply_verified_ready_records(
+        &self,
+        records: impl IntoIterator<Item = VerifiedReadyRecord>,
+    ) {
+        for ready in records {
+            self.admit_ready_record(ready.into_inner(), true);
+        }
+    }
+
+    fn admit_ready_record(&self, ready: ReadyRecord, attestation_verified: bool) {
+        if ready.runtime_id == self.local_runtime_id {
+            return;
+        }
+        match self.expected_relay_pubkey.as_deref() {
+            Some(expected) if ready.relay_pubkey == expected => {}
+            anchor => {
+                self.foreign_relay_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    runtime_id = %ready.runtime_id,
+                    record_relay_pubkey = %ready.relay_pubkey,
+                    anchored = anchor.is_some(),
+                    "mesh membership rejected ready seed not attested by expected relay identity"
+                );
+                return;
             }
-            match self.expected_relay_pubkey.as_deref() {
-                Some(expected) if ready.relay_pubkey == expected => {}
-                anchor => {
-                    self.foreign_relay_rejections
-                        .fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(
-                        runtime_id = %ready.runtime_id,
-                        record_relay_pubkey = %ready.relay_pubkey,
-                        anchored = anchor.is_some(),
-                        "mesh membership rejected ready seed not attested by expected relay identity"
-                    );
-                    continue;
-                }
-            }
+        }
+        if !attestation_verified {
             if let Err(err) = ready.verify_attestation() {
                 tracing::warn!(
                     runtime_id = %ready.runtime_id,
                     %err,
                     "mesh membership rejected unauthenticated ready seed"
                 );
-                continue;
+                return;
             }
-            let mut record =
-                GossipRecord::new(ready.runtime_id, ready.endpoint_addrs, ready.proto_version);
-            record.capabilities = ready.capabilities;
-            self.apply_gossip_record(record);
         }
+        let mut record =
+            GossipRecord::new(ready.runtime_id, ready.endpoint_addrs, ready.proto_version);
+        record.capabilities = ready.capabilities;
+        self.apply_gossip_record(record);
     }
 
     /// Apply a gossiped record if it is newer than the local copy and its
@@ -211,10 +254,7 @@ impl MeshMembership {
                 peers.insert(
                     record.runtime_id,
                     PeerState {
-                        counters: MeshPeerCounters {
-                            runtime_id: record.runtime_id.to_string(),
-                            ..MeshPeerCounters::default()
-                        },
+                        counters: AtomicPeerCounters::default(),
                         record,
                         phi,
                         connection_state: ConnectionState::Disconnected,
@@ -270,14 +310,15 @@ impl MeshMembership {
     where
         F: FnOnce(&mut GossipRecord),
     {
-        let mut local = self
-            .local_record
-            .write()
-            .expect("local record lock poisoned");
-        update(&mut local);
-        local.version = local.version.saturating_add(1);
-        local.heartbeat_millis = crate::gossip::now_millis();
-        local.clone()
+        let mut out = None;
+        self.local_record.send_modify(|slot| {
+            let local = Arc::make_mut(slot);
+            update(local);
+            local.version = local.version.saturating_add(1);
+            local.heartbeat_millis = crate::gossip::now_millis();
+            out = Some(local.clone());
+        });
+        out.expect("send_modify always invokes closure")
     }
 
     pub fn is_draining(&self) -> bool {
@@ -316,6 +357,27 @@ impl MeshMembership {
         records
     }
 
+    /// Unexpired, non-draining remote peer ids filtered by `is_connected`,
+    /// without cloning `GossipRecord`s.
+    pub(crate) fn dial_candidate_ids(
+        &self,
+        is_connected: impl Fn(RuntimeId) -> bool,
+    ) -> Vec<RuntimeId> {
+        let now_millis = crate::gossip::now_millis();
+        self.peers
+            .read()
+            .expect("membership lock poisoned")
+            .values()
+            .filter(|peer| {
+                peer.record.runtime_id != self.local_runtime_id
+                    && !peer.record.draining
+                    && !self.is_expired(&peer.record, now_millis)
+                    && !is_connected(peer.record.runtime_id)
+            })
+            .map(|peer| peer.record.runtime_id)
+            .collect()
+    }
+
     /// Drop every peer whose heartbeat has expired, except peers we are still
     /// connected to. Returns how many went.
     pub fn prune_expired(&self) -> usize {
@@ -339,25 +401,43 @@ impl MeshMembership {
 
     fn table_stats(&self, now: SystemTime) -> PeerTableStats {
         let mut stats = PeerTableStats::default();
-        for status in self.peer_statuses(now) {
-            let heartbeat = system_time_from_millis(status.last_heartbeat_millis);
+        let peers = self.peers.read().expect("membership lock poisoned");
+        for peer in peers.values() {
+            let phi = peer.phi.phi_at(now);
+            let connection_state = if phi.is_some_and(|p| p >= self.phi_suspect_threshold) {
+                ConnectionState::Suspect
+            } else {
+                peer.connection_state
+            };
+            let heartbeat = system_time_from_millis(peer.record.heartbeat_millis);
             let age = now.duration_since(heartbeat).unwrap_or_default();
-            stats.record(status.connection_state, status.draining, age);
+            stats.record(connection_state, peer.record.draining, age);
         }
         stats
     }
 
     /// Scuttlebutt digest over every record this runtime knows (local + peers).
     pub fn digest(&self) -> crate::gossip::GossipMessage {
-        let mut entries: Vec<_> = self
-            .records()
-            .into_iter()
-            .map(|record| crate::gossip::GossipDigestEntry {
-                runtime_id: record.runtime_id,
-                version: record.version,
-            })
-            .collect();
-        entries.sort_by_key(|entry| entry.runtime_id.to_hex());
+        let now_millis = crate::gossip::now_millis();
+        let mut entries: Vec<_> = {
+            let peers = self.peers.read().expect("membership lock poisoned");
+            let mut entries = Vec::with_capacity(peers.len() + 1);
+            for peer in peers.values() {
+                if !self.is_expired(&peer.record, now_millis) {
+                    entries.push(crate::gossip::GossipDigestEntry {
+                        runtime_id: peer.record.runtime_id,
+                        version: peer.record.version,
+                    });
+                }
+            }
+            entries
+        };
+        let local_version = self.local_record.borrow().version;
+        entries.push(crate::gossip::GossipDigestEntry {
+            runtime_id: self.local_runtime_id,
+            version: local_version,
+        });
+        entries.sort_unstable_by_key(|entry| entry.runtime_id.0);
         crate::gossip::GossipMessage::Digest {
             version: crate::gossip::GOSSIP_PAYLOAD_VERSION,
             entries,
@@ -369,20 +449,34 @@ impl MeshMembership {
         &self,
         digest: &[crate::gossip::GossipDigestEntry],
     ) -> crate::gossip::GossipMessage {
-        let remote: std::collections::HashMap<_, _> = digest
+        let remote: HashMap<_, _> = digest
             .iter()
             .map(|entry| (entry.runtime_id, entry.version))
             .collect();
-        let mut records: Vec<_> = self
-            .records()
-            .into_iter()
-            .filter(|record| {
-                remote
-                    .get(&record.runtime_id)
-                    .is_none_or(|version| *version < record.version)
-            })
-            .collect();
-        records.sort_by_key(|record| record.runtime_id.to_hex());
+        let now_millis = crate::gossip::now_millis();
+        let mut records: Vec<_> = {
+            let peers = self.peers.read().expect("membership lock poisoned");
+            peers
+                .values()
+                .filter(|peer| {
+                    !self.is_expired(&peer.record, now_millis)
+                        && remote
+                            .get(&peer.record.runtime_id)
+                            .is_none_or(|version| *version < peer.record.version)
+                })
+                .map(|peer| peer.record.clone())
+                .collect()
+        };
+        {
+            let local = self.local_record.borrow();
+            if remote
+                .get(&local.runtime_id)
+                .is_none_or(|version| *version < local.version)
+            {
+                records.push((**local).clone());
+            }
+        }
+        records.sort_unstable_by_key(|record| record.runtime_id.0);
         crate::gossip::GossipMessage::Delta {
             version: crate::gossip::GOSSIP_PAYLOAD_VERSION,
             records,
@@ -391,37 +485,37 @@ impl MeshMembership {
 
     pub fn record_stream_opened(&self, runtime_id: RuntimeId) {
         self.update_peer_counters(runtime_id, |c| {
-            c.streams_opened = c.streams_opened.saturating_add(1)
+            c.streams_opened.fetch_add(1, Ordering::Relaxed);
         });
     }
 
     pub fn record_stream_received(&self, runtime_id: RuntimeId) {
         self.update_peer_counters(runtime_id, |c| {
-            c.streams_received = c.streams_received.saturating_add(1)
+            c.streams_received.fetch_add(1, Ordering::Relaxed);
         });
     }
 
     pub fn record_datagram_sent(&self, runtime_id: RuntimeId) {
         self.update_peer_counters(runtime_id, |c| {
-            c.datagrams_sent = c.datagrams_sent.saturating_add(1)
+            c.datagrams_sent.fetch_add(1, Ordering::Relaxed);
         });
     }
 
     pub fn record_datagram_received(&self, runtime_id: RuntimeId) {
         self.update_peer_counters(runtime_id, |c| {
-            c.datagrams_received = c.datagrams_received.saturating_add(1)
+            c.datagrams_received.fetch_add(1, Ordering::Relaxed);
         });
     }
 
     pub fn record_gossip_frame_sent(&self, runtime_id: RuntimeId) {
         self.update_peer_counters(runtime_id, |c| {
-            c.gossip_frames_sent = c.gossip_frames_sent.saturating_add(1)
+            c.gossip_frames_sent.fetch_add(1, Ordering::Relaxed);
         });
     }
 
     pub fn record_gossip_frame_received(&self, runtime_id: RuntimeId) {
         self.update_peer_counters(runtime_id, |c| {
-            c.gossip_frames_received = c.gossip_frames_received.saturating_add(1)
+            c.gossip_frames_received.fetch_add(1, Ordering::Relaxed);
         });
     }
 
@@ -430,14 +524,14 @@ impl MeshMembership {
             .fetch_add(1, Ordering::Relaxed);
         if let Some(runtime_id) = runtime_id {
             self.update_peer_counters(runtime_id, |c| {
-                c.stale_generation_rejections = c.stale_generation_rejections.saturating_add(1)
+                c.stale_generation_rejections
+                    .fetch_add(1, Ordering::Relaxed);
             });
         }
     }
 
     pub fn status(&self) -> MeshStatus {
         let now = SystemTime::now();
-        let local = self.local_record();
         let mut peers = self.peer_statuses(now);
         peers.sort_by(|a, b| a.runtime_id.cmp(&b.runtime_id));
         let counters = MeshCounters {
@@ -447,7 +541,7 @@ impl MeshMembership {
         };
         MeshStatus {
             enabled: true,
-            local_runtime_id: local.runtime_id.to_string(),
+            local_runtime_id: self.local_runtime_id.to_string(),
             draining: self.is_draining(),
             peer_count: peers.len(),
             peers,
@@ -457,15 +551,15 @@ impl MeshMembership {
 
     fn update_peer_counters<F>(&self, runtime_id: RuntimeId, update: F)
     where
-        F: FnOnce(&mut MeshPeerCounters),
+        F: FnOnce(&AtomicPeerCounters),
     {
         if let Some(peer) = self
             .peers
-            .write()
+            .read()
             .expect("membership lock poisoned")
-            .get_mut(&runtime_id)
+            .get(&runtime_id)
         {
-            update(&mut peer.counters);
+            update(&peer.counters);
         }
     }
 
@@ -481,8 +575,10 @@ impl MeshMembership {
                 } else {
                     peer.connection_state
                 };
+                let runtime_id = peer.record.runtime_id.to_string();
+                let counters = peer.counters.snapshot(runtime_id.clone());
                 MeshPeerStatus {
-                    runtime_id: peer.record.runtime_id.to_string(),
+                    runtime_id,
                     endpoint_addrs: peer.record.endpoint_addrs.clone(),
                     proto_version: peer.record.proto_version,
                     draining: peer.record.draining,
@@ -491,7 +587,7 @@ impl MeshMembership {
                     load: peer.record.load,
                     record_version: peer.record.version,
                     last_heartbeat_millis: peer.record.heartbeat_millis,
-                    counters: peer.counters.clone(),
+                    counters,
                 }
             })
             .collect()
@@ -804,5 +900,37 @@ mod tests {
         assert!(membership.is_draining());
         assert!(membership.local_record().draining);
         assert_eq!(membership.local_record().version, 2);
+    }
+
+    #[test]
+    fn digest_sorts_entries_in_lowercase_hex_order() {
+        let membership = MeshMembership::new(record(0x9a, 1, 0));
+        membership.apply_gossip_record(record(0xff, 2, 0));
+        membership.apply_gossip_record(record(0x09, 3, 0));
+        membership.apply_gossip_record(record(0xa0, 4, 0));
+
+        let crate::gossip::GossipMessage::Digest { entries, .. } = membership.digest() else {
+            panic!("expected digest");
+        };
+        let hexes: Vec<String> = entries.iter().map(|e| e.runtime_id.to_hex()).collect();
+        let mut sorted = hexes.clone();
+        sorted.sort();
+        assert_eq!(hexes, sorted);
+    }
+
+    #[test]
+    fn verified_ready_records_still_reject_foreign_relay_identity() {
+        let ours = relay_keys();
+        let theirs = relay_keys();
+        let membership = MeshMembership::new(record(1, 1, 0))
+            .with_expected_relay_pubkey(ours.public_key().to_hex());
+
+        let foreign = VerifiedReadyRecord::verify(ready_record_signed(2, "peer", &theirs)).unwrap();
+        let local_ok = VerifiedReadyRecord::verify(ready_record_signed(3, "peer", &ours)).unwrap();
+        membership.apply_verified_ready_records([foreign, local_ok]);
+
+        assert!(!membership.has_peer(rid(2)));
+        assert!(membership.has_peer(rid(3)));
+        assert_eq!(membership.status().counters.foreign_relay_rejections, 1);
     }
 }

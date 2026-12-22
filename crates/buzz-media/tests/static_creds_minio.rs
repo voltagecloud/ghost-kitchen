@@ -72,7 +72,7 @@ async fn static_creds_round_trip_against_minio() {
 
     // GET round-trips the bytes
     let got = storage.get(&key).await.expect("get should succeed");
-    assert_eq!(got, body);
+    assert_eq!(got.as_ref(), body);
 
     // DELETE, then HEAD reports absence
     storage.delete(&key).await.expect("delete should succeed");
