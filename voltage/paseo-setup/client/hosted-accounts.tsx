@@ -149,7 +149,7 @@ export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, l
     if (!active.current) return;
     setStore(result);
     setNotice(null);
-  }, error => setNotice({ message: message(error, "Could not read accounts. Refresh accounts to retry."), error: true }));
+  }, () => setNotice({ message: "Could not read accounts. Refresh accounts to retry.", error: true }));
 
   useEffect(() => {
     if (store) onSnapshot?.({ targetRevision, store });
@@ -228,7 +228,7 @@ export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, l
 
   return <>{store.enabled && <SettingsSection title="Accounts"><SettingsCard>
     <SettingsRow label={ready.length ? `Ready · ${ready.map(account => account.alias).join(", ")}` : "No subscriptions ready yet"}
-      hint={`Sign in once to use Claude Code, Codex, or Gemini with both your routed agents and your hosted Paseo personal assistant. Hosted Gemini requires a Voltage Google account.${ready.length ? "" : noSubscriptionsHint}`} />
+      hint={ready.length ? "Use these accounts in Routing & personas without signing in again. Add account connects another subscription." : `Sign in once to use Claude Code, Codex, or Gemini with both your routed agents and your hosted Paseo personal assistant. Hosted Gemini requires a Voltage Google account.${noSubscriptionsHint}`} />
     <SettingsSelect<HostedProvider> label="Provider" value={provider} disabled={locked}
       options={hostedProviders.map(([value, label]) => ({ value, label }))} onValueChange={setProvider} />
     <SettingsInput key={`alias-${generation}`} label="Account name" initialValue="" disabled={locked}
@@ -341,7 +341,9 @@ export function HostedWorkAccounts({ targetRevision, disabled, hosted = false, l
  * The ordered account list of one worker. Hidden while routing is off. An
  * empty list keeps the developer's existing profile.
  */
-export function WorkerAccountList({ targetRevision, agent, name, disabled, onAssigned, snapshot }: { snapshot?: HostedAccounts; onAssigned?: () => void; targetRevision: string; agent: string; name: string; disabled: boolean }) {
+export type LevelUpdate = { targetRevision: string; previousRevision: string; worker: WorkerAccounts };
+
+export function WorkerAccountList({ levelUpdate, targetRevision, agent, name, disabled, onAssigned, snapshot }: { levelUpdate?: LevelUpdate; snapshot?: HostedAccounts; onAssigned?: () => void; targetRevision: string; agent: string; name: string; disabled: boolean }) {
   const list = useRpc(hostedList), show = useRpc(workerShow), assign = useRpc(workerAssign);
   const [store, setStore] = useState<HostedAccounts | null>(null);
   const [saved, setSaved] = useState<WorkerAccounts | null>(null);
@@ -357,10 +359,17 @@ export function WorkerAccountList({ targetRevision, agent, name, disabled, onAss
     if (!accounts.enabled) return;
     const worker = await show({ targetRevision, agent });
     if (active.current) { adopt(worker); setNotice(null); }
-  }, error => setNotice({ message: message(error, "Could not read this worker's accounts."), error: true }));
+  }, () => setNotice({ message: "Account order unavailable. Read the saved account list to retry.", error: true }));
   useEffect(() => {
     if (!disabled && (!store || (!store.enabled && snapshot?.enabled))) void load();
   }, [disabled, snapshot?.enabled]);
+  // Level and order share a registration revision. Advance the base without adopting over edits.
+  useEffect(() => {
+    if (!levelUpdate || levelUpdate.targetRevision !== targetRevision || levelUpdate.worker.agent !== agent) return;
+    const { previousRevision, worker } = levelUpdate;
+    if (saved?.revision === previousRevision && saved.revision !== worker.revision &&
+        JSON.stringify(saved.routes) === JSON.stringify(worker.routes)) setSaved(worker);
+  }, [levelUpdate, targetRevision, agent, saved]);
   // Keep the draft intact when a subscription is added or revoked.
   const current = snapshot ?? store;
   if (snapshot && !snapshot.enabled) return null;
@@ -401,7 +410,7 @@ export function WorkerAccountList({ targetRevision, agent, name, disabled, onAss
     {draft.map((route, index) => <View key={route.account}>
       <SettingsRow label={`${index + 1}. ${describe(byId.get(route.account), route.account)}`} />
       <SettingsInput key={`model-${route.account}-${generation}`} label={`Model for entry ${index + 1}`} initialValue={route.model ?? ""}
-        hint={route.provider === "codex" ? "Leave blank to keep the agent’s saved model or use the provider default if none is set." : "Leave blank for the provider's default."} disabled={locked}
+        hint="An entry model overrides the routed level. Leave blank to follow that level or, without a policy or level, the agent’s saved model or provider default." disabled={locked}
         onChangeText={(value: string) => setDraft(routes => routes.map(r => r.account === route.account ? { ...r, model: value.trim() || undefined } : r))} />
       <SettingsAction label={`Move entry ${index + 1} up`} actionLabel="Move up" disabled={locked || index === 0} onPress={() => move(index, index - 1)} />
       <SettingsAction label={`Move entry ${index + 1} down`} actionLabel="Move down" disabled={locked || index === draft.length - 1} onPress={() => move(index, index + 1)} />
@@ -445,8 +454,8 @@ export { connectRow, connectReply, pollMs } from "../shared/provider-connect";
  * the roster read, which names each worker and its accounts and nothing
  * else of its settings; the editor is the same as on the personal host.
  */
-export function HostedAgentAccounts({ targetRevision, disabled, onAssigned, onMarks, orderVersions, snapshot, refreshRevision = 0 }: {
-  snapshot?: HostedAccounts; orderVersions?: Record<string, number>; onAssigned?: () => void;
+export function HostedAgentAccounts({ targetRevision, disabled, onAssigned, onMarks, orderVersions, snapshot, levelUpdate, refreshRevision = 0 }: {
+  levelUpdate?: LevelUpdate; snapshot?: HostedAccounts; orderVersions?: Record<string, number>; onAssigned?: () => void;
   onMarks?: (marks: Record<string, AccountLiveMark>) => void;
   targetRevision: string; disabled: boolean; refreshRevision?: number;
 }) {
@@ -472,7 +481,7 @@ export function HostedAgentAccounts({ targetRevision, disabled, onAssigned, onMa
     }
     setWorkers(result.workers);
     setNotice(result.workers_truncated ? { message: "Only the first 64 agents are listed.", error: false } : null);
-  }, error => setNotice({ message: message(error, "Could not read your agents."), error: true }));
+  }, () => setNotice({ message: "Agent status unavailable. Refresh agents to retry.", error: true }));
   const enabled = snapshot?.enabled ?? true;
   const seenRefresh = useRef(refreshRevision);
   useEffect(() => {
@@ -486,10 +495,13 @@ export function HostedAgentAccounts({ targetRevision, disabled, onAssigned, onMa
   const selected = workers?.find(w => w.agent === agent);
   return <SettingsSection title="Agent accounts"><SettingsCard>
     {enabled && !!workers?.length && <SettingsSelect label="Agent" value={selected ? agent : ""} disabled={busy || disabled}
-      options={[{ label: "Choose an agent", value: "" }, ...workers.map(w => ({ label: w.name, value: w.agent }))]}
+      options={[{ label: "Choose an agent", value: "" }, ...workers.map(w => ({
+        label: workers.some(other => other.name === w.name && other.agent !== w.agent) ? `${w.name} (${w.agent.slice(0, 8)})` : w.name,
+        value: w.agent,
+      }))]}
       onValueChange={setAgent} />}
     {!enabled && selected && <SettingsRow label={`Routing is off. Your draft for ${selected.name} stays here until you change connections or close Setup.`} />}
-    {selected && <WorkerAccountList snapshot={snapshot} onAssigned={onAssigned} key={`accounts-${agent}-${orderVersions?.[agent] ?? 0}`} targetRevision={targetRevision} agent={agent} name={selected.name} disabled={disabled} />}
+    {selected && <WorkerAccountList levelUpdate={levelUpdate} snapshot={snapshot} onAssigned={onAssigned} key={`accounts-${agent}-${orderVersions?.[agent] ?? 0}`} targetRevision={targetRevision} agent={agent} name={selected.name} disabled={disabled} />}
     {notice?.error && <SettingsAction label="Read the agent roster again." actionLabel="Refresh agents" disabled={busy || disabled} onPress={() => void load()} />}
     <Announce notice={notice} label="Agent accounts" />
   </SettingsCard></SettingsSection>;

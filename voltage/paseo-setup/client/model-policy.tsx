@@ -78,10 +78,24 @@ function clonePolicy(policy?: ModelPolicy): ModelPolicy {
  * Defaults editor under Routing & personas: provider × standard/deep model
  * and reasoning effort via gateway-allowed `set_model_policy`.
  */
-export function ModelPolicyEditor({ accounts, targetRevision, locked, perform, active, onUpdated }: {
-  accounts: HostedAccounts; targetRevision: string; locked: boolean;
+export function ModelSummary({ accounts }: { accounts: HostedAccounts }) {
+  const policy = accounts.model_policy ?? defaultModelPolicy;
+  return <View>
+    <SettingsRow label={accounts.model_policy ? `Default level · ${policy.default_level}` : "Built-in levels"}
+      hint={accounts.model_policy ? undefined : "Without a saved policy or level, agents keep their own model and effort on the same runtime. Other runtimes use provider defaults."} />
+    {LEVELS.map(([level, label]) => <SettingsRow key={level} label={label}
+      hint={hostedProviders.map(([id, name]) => {
+        const target = (policy.levels[level] ?? policy.levels[policy.default_level])?.[id];
+        return `${name} · ${target?.model ?? "provider model"} / ${target?.effort ?? "default effort"}`;
+      }).join("\n")} />)}
+  </View>;
+}
+
+export function ModelPolicyEditor({ open, accounts, targetRevision, locked, perform, active, onUpdated }: {
+  open: boolean; accounts: HostedAccounts; targetRevision: string; locked: boolean;
   perform: Perform; active: { current: boolean }; onUpdated: (store: HostedAccounts) => void;
 }) {
+  const [focus, setFocus] = useState<PolicyLevel>("standard");
   const savePolicy = useRpc(hostedSetModelPolicy);
   const listModels = useRpc(hostedProviderModels);
   // Null until the listing arrives or when it fails: every model is then free text.
@@ -91,15 +105,18 @@ export function ModelPolicyEditor({ accounts, targetRevision, locked, perform, a
   const [notice, setNotice] = useState<Notice>(null);
 
   useEffect(() => {
+    if (!open) return;
     let current = true;
     listModels({ targetRevision }).then(models => { if (current) setCatalog(models); }, () => {});
     return () => { current = false; };
-  }, [targetRevision]);
+  }, [targetRevision, open]);
 
   useEffect(() => {
     setDraft(clonePolicy(accounts.model_policy));
     setGeneration(v => v + 1);
-  }, [accounts.revision]);
+  }, [JSON.stringify(accounts.model_policy)]);
+
+  if (!open) return null;
 
   const updateTarget = (level: PolicyLevel, provider: HostedProvider, patch: { model?: string; effort?: string }) => {
     setDraft(current => {
@@ -134,7 +151,9 @@ export function ModelPolicyEditor({ accounts, targetRevision, locked, perform, a
         "Choose the model and reasoning effort each provider uses for Standard and Deep personas.",
         customLevels.length ? `Preserving additional custom levels: ${customLevels.join(", ")}.` : undefined,
       ].filter(Boolean).join(" ")} />
-    {LEVELS.map(([level, levelLabel]) => <View key={level}>
+    <SettingsSelect<PolicyLevel> label="Edit level" value={focus} disabled={locked}
+      options={LEVELS.map(([value, label]) => ({ value, label }))} onValueChange={setFocus} />
+    {LEVELS.filter(([level]) => level === focus).map(([level, levelLabel]) => <View key={level}>
       <SettingsRow label={`${levelLabel} level`} />
       {hostedProviders.map(([provider, providerName]) => {
         const target = draft.levels[level]?.[provider];
@@ -175,7 +194,7 @@ export function ModelPolicyEditor({ accounts, targetRevision, locked, perform, a
         onUpdated(result);
         setNotice({ message: "Model defaults saved.", error: false });
       }, error => setNotice({ message: message(error, "Could not save model defaults."), error: true }))} />
-    {accounts.model_policy && <SettingsAction label="Clear custom overrides and use built-in defaults." actionLabel="Reset model defaults"
+    {accounts.model_policy && <SettingsAction label="Clear the policy. Explicit levels use built-in defaults. Other agents return to agent or provider defaults." actionLabel="Reset model defaults"
       disabled={locked}
       onPress={() => !locked && void perform(async () => {
         const result = await savePolicy({ targetRevision, revision: accounts.revision, policy: null });

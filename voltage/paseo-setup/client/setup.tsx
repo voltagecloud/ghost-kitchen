@@ -5,7 +5,8 @@ import { BundleLocation, ConnectionForm, SetupProgress } from "./first-run";
 import { BundleUpdates } from "./bundle-updates";
 import { WorkspaceRequestInbox } from "./workspace-requests";
 import { RegisteredSettingsEditor } from "./registered-settings";
-import { HostedAgentAccounts, HostedWorkAccounts, type AccountLiveMark } from "./hosted-accounts";
+import { firstChatStep } from "./first-chat";
+import { HostedAgentAccounts, HostedWorkAccounts, type AccountLiveMark, type LevelUpdate } from "./hosted-accounts";
 import { HostedCredentials } from "./hosted-credentials";
 import { AutomaticRouting } from "./automatic-routing";
 import { AgentSettingsEditor } from "./agent-settings";
@@ -160,6 +161,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
   const [accountSnapshot, setAccountSnapshot] = useState<{ targetRevision: string; store: HostedAccounts }>();
   const [liveMarks, setLiveMarks] = useState<Record<string, AccountLiveMark>>({});
   useEffect(() => { setLiveMarks({}); }, [current.targetRevision]);
+  const [levelUpdate, setLevelUpdate] = useState<LevelUpdate>();
   const [orderVersions, setOrderVersions] = useState<Record<string, number>>({});
   const refreshOrder = (agent: string) => setOrderVersions(previous => ({ ...previous, [agent]: (previous[agent] ?? 0) + 1 }));
   const [routingRevision, setRoutingRevision] = useState(0);
@@ -294,8 +296,9 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       <HostedCredentials key={`creds-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={working} theme={theme} />
       <HostedWorkAccounts theme={theme} hosted liveMarks={liveMarks} onAccountsChanged={refreshAssignments} key={`accounts-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={working}>
         {(store, update) => <>
-          <AutomaticRouting refreshRevision={routingRevision} snapshot={store} onRead={update} onModeChanged={refreshOrder} targetRevision={current.targetRevision} disabled={working} />
-          <HostedAgentAccounts refreshRevision={routingRevision} snapshot={store} orderVersions={orderVersions} onAssigned={refreshAssignments} onMarks={setLiveMarks} targetRevision={current.targetRevision} disabled={working} />
+          <AutomaticRouting refreshRevision={routingRevision} snapshot={store} onRead={update} onModeChanged={refreshOrder}
+            onLevelSaved={(worker, previousRevision) => setLevelUpdate({ targetRevision: current.targetRevision, worker, previousRevision })} targetRevision={current.targetRevision} disabled={working} />
+          <HostedAgentAccounts refreshRevision={routingRevision} snapshot={store} levelUpdate={levelUpdate} orderVersions={orderVersions} onAssigned={refreshAssignments} onMarks={setLiveMarks} targetRevision={current.targetRevision} disabled={working} />
         </>}
       </HostedWorkAccounts>
       <SettingsSection title="Workspaces">
@@ -438,6 +441,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
   const preview = current.profile?.stored ? previewCredentials(current.profile, credentials, {
     removeModels, removeDaemonVia, removeDaemonGithub, disconnectChatgpt, useChatgptLogin, replaceSigningKey,
   }) : [];
+  const changedCredentials = preview.filter(([, change]) => change !== "keep");
   const daemonRestartNeeded = preview.some(([label, change]) =>
     change !== "keep" && ["Paseo GitHub read token", "Claude subscription token", "Codex workspace access token"].includes(label)
   );
@@ -463,8 +467,8 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
         <SettingsRow label={`${hint} Paste TOML with providers, services and op:// references. ${key === "via_profile" ? "A new profile uses the built-in Sandbox configuration when this field is blank." : "Enter the dedicated vault token below with this TOML."}`} />
       </> : <SettingsInput label={label} hint={hint} initialValue={credentials[key] ?? ""} secureTextEntry={secret} disabled={fieldDisabled} onChangeText={onChangeText} />}
       {key === "github_token" && !newProfile && <SettingsRow label={`GitHub account: ${current.profile?.github_login ?? "unavailable"}`} />}
-      {key === "paseo_github_read_token" && <SettingsAction label={`${removeDaemonGithub ? "Remove" : "Keep"} the separate daemon GitHub read token`} actionLabel={removeDaemonGithub ? "Keep" : "Remove"} disabled={disabled} onPress={() => { setRemoveDaemonGithub(value => !value); onChangeText(""); }} />}
-      {!newProfile && isModelField(key) && <SettingsAction label={`${removed ? "Remove" : "Keep"} stored ${label}`} actionLabel={removed ? "Keep" : "Remove"} disabled={disabled || !current.profile?.stored} onPress={() => { setRemoveModels(previous => removed ? previous.filter(item => item !== key) : [...previous, key]); onChangeText(""); }} />}
+      {key === "paseo_github_read_token" && (presence || removeDaemonGithub) && <SettingsAction label={`${removeDaemonGithub ? "Remove" : "Keep"} the separate daemon GitHub read token`} actionLabel={removeDaemonGithub ? "Keep" : "Remove"} disabled={disabled} onPress={() => { setRemoveDaemonGithub(value => !value); onChangeText(""); }} />}
+      {!newProfile && isModelField(key) && (presence || removed) && <SettingsAction label={`${removed ? "Remove" : "Keep"} stored ${label}`} actionLabel={removed ? "Keep" : "Remove"} disabled={disabled || !current.profile?.stored} onPress={() => { setRemoveModels(previous => removed ? previous.filter(item => item !== key) : [...previous, key]); onChangeText(""); }} />}
     </SettingsCard>;
   };
   const selectedChannel = current.channels.find(
@@ -487,6 +491,12 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
   const readyAgent = ready?.agent;
   const prefix = handle.safeParse(namePrefix);
 
+  const chatStep = firstChatStep({
+    approved, enrolled, gatewayState: current.gatewayState, gatewayAdmitted: !!gateway?.admitted,
+    catalogError: !!current.catalogError, channelCount: current.channels.length, agentCount: current.agents.length,
+    hasWorkspaceOnVisibleChannel: current.workspaces.some(item => current.channels.some(channel => channel.channel_id === item.channel)),
+    workspaceReady: !!ready,
+  });
   const needsRefresh = approved && (current.gatewayState === "unavailable" || !!current.catalogError);
   const progress = !approved ? 3 : needsRefresh || current.gatewayState !== "ready" ? 4 : ready ? null : 5;
   const nextStep = !approved
@@ -497,10 +507,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
     : current.gatewayState === "pending" ? "Edit enrollment and credentials below to check gateway admission or renew enrollment."
     : current.gatewayState !== "ready" && enrolled ? "Review your hosted daemon enrollment and credentials below."
     : current.gatewayState !== "ready" ? "Enter your agent credentials and choose Run setup."
-    : ready ? "Open your workspace on the hosted daemon. Resume a chat or start a new session with an agent."
-    : current.workspaces.some(item => current.channels.some(channel => channel.channel_id === item.channel)) ? "Choose Manage workspaces, then Prepare workspace to check access for this hosted daemon."
-    : current.channels.length ? "Choose Manage workspaces to prepare a channel for your first chat."
-    : "Choose Manage channels and agents to deploy a starter team, or ask to join a channel.";
+    : chatStep?.label ?? "Choose Manage workspaces to prepare a channel for your first chat.";
 
   const accessControls = (
       <SettingsSection title="Ghost Kitchen access">
@@ -551,7 +558,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
           {(enrolled || enrollmentUnknown) && <SettingsCard>
             <SettingsAction
               label={day2Ready ? "Rotate GitHub, 1Password, daemon read-only, or Developer profile API keys" : "Enrollment, renewal, and write-only credentials"}
-              hint={day2Ready ? "Multi-account Claude, Codex, and Gemini subscriptions live in Accounts above." : undefined}
+              hint={day2Ready ? "Multi-account Claude, Codex, and Gemini subscriptions live in the Accounts section on this page." : undefined}
               actionLabel={credentialsOpen ? "Hide enrollment and credentials" : "Edit enrollment and credentials"}
               disabled={disabled || current.loginRunning || current.loginReady}
               onPress={() => setCredentialsOpen(value => !value)} />
@@ -595,17 +602,17 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
             <SettingsRow label="Daemon via access requires both the operator’s read-only TOML and a dedicated token for the daemon’s vault. Leave both blank to keep them, or clear them together." />
             <SettingsAction label="Read the daemon enrollment contract for the dedicated vault and approved read-only routes" actionLabel="Copy documentation link" disabled={disabled} onPress={() => copy("https://github.com/voltagecloud/ghost-kitchen/blob/main/voltage/images/paseo-daemon/README.md#daemon-enrollment-contract", "Documentation link copied. Open it in your browser.")} />
             {profileFields.filter(([key]) => key === "paseo_via_profile" || key === "paseo_op_token").map(renderCredential)}
-            <SettingsAction label={removeDaemonVia ? "Clear both stored Paseo via credentials" : "Keep both stored Paseo via credentials unless you enter a replacement pair"} actionLabel={removeDaemonVia ? "Keep" : "Clear"} disabled={disabled} onPress={() => { setRemoveDaemonVia(previous => !previous); setCredentials(previous => ({ ...previous, paseo_via_profile: "", paseo_op_token: "" })); }} />
+            {(removeDaemonVia || current.profile?.paseo_via_profile || current.profile?.paseo_op_token) && <SettingsAction label={removeDaemonVia ? "Clear both stored Paseo via credentials" : "Keep both stored Paseo via credentials unless you enter a replacement pair"} actionLabel={removeDaemonVia ? "Keep" : "Clear"} disabled={disabled} onPress={() => { setRemoveDaemonVia(previous => !previous); setCredentials(previous => ({ ...previous, paseo_via_profile: "", paseo_op_token: "" })); }} />}
             </>}
             {usesSandboxVault(credentials) && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={textStyle}>The Paseo via TOML references a Sandbox vault. Ask the operator for the daemon’s dedicated read-only vault and configuration.</Text>}
             {!showModels ? <SettingsAction
-              label={day2Ready ? "Developer profile API keys & fallback models" : "Optional model credentials"}
+              label={day2Ready ? "Advanced · Developer profile API keys and fallback models" : "Optional model credentials"}
               hint={day2Ready
-                ? "Fallback keys for Developer profile routing (OpenRouter, Anthropic, OpenAI). Multi-account subscriptions live in Accounts above."
+                ? "Use Routing & personas for model choices. Ready accounts need no new credentials. Only edit these keys for Developer profile routing."
                 : "Connect a subscription or API key now or add one later."}
               actionLabel={day2Ready ? "Edit API keys & model credentials" : "Add model credentials"} disabled={disabled} onPress={() => setModelOptions(true)} /> : <>
             <Text accessibilityRole="header" style={textStyle}>Optional model credentials</Text>
-            {enrolled && <SettingsRow label="Developer profile fallback: agents only use these API keys or tokens when Automatic routing is set to Developer profile. Use Accounts above for multi-account Claude, Codex, or Gemini subscriptions." />}
+            {enrolled && <SettingsRow label="Developer profile fallback: agents only use these API keys or tokens when Automatic routing is set to Developer profile. Use the Accounts section on this page for multi-account Claude, Codex, or Gemini subscriptions." />}
             <SettingsRow label="You can finish setup without model credentials and add them later. Choose a Claude subscription token or an Anthropic API key. For OpenAI, choose a Codex workspace access token, an OpenAI Platform API key, or ChatGPT device sign-in. Switching replaces the previous credential for that provider." />
             <SettingsRow label="Get a Claude subscription token through Claude Code’s setup-token action on a trusted host. For browser-only setup, use an Anthropic API key." />
             {[
@@ -622,13 +629,14 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
               <SettingsSwitch label={`Enroll this dedicated ChatGPT login with manager ${chatgptTarget.manager} over ${chatgptTarget.relay}`} hint="Its login cache, including refresh token, is encrypted only to this staging manager when you choose Run setup. It replaces the OpenAI Platform API key or Codex workspace access token." value={confirmLoginDestination} onValueChange={value => setConfirmedLoginId(value ? current.loginId : null)} disabled={disabled || disconnectChatgpt} />
               <SettingsAction label="Discard this pending local login without enrolling it" actionLabel="Discard sign-in" disabled={disabled} onPress={() => perform(async () => { await cancelSignIn({ targetRevision: current.targetRevision, loginId: current.loginId ?? undefined }); setConfirmedLoginId(null); }, "Cannot discard the pending login.")} />
             </>}
-            {!newProfile && <SettingsAction label={`Stored ChatGPT device sign-in is ${storedCredentialStatus(current.profile, "codex_login")}`} actionLabel={disconnectChatgpt ? "Keep sign-in" : "Disconnect"} disabled={disabled || current.profile?.codex_login !== true} onPress={() => setDisconnectChatgpt(previous => !previous)} />}
+            {!newProfile && (disconnectChatgpt || current.profile?.codex_login) && <SettingsAction label={`Stored ChatGPT device sign-in is ${storedCredentialStatus(current.profile, "codex_login")}`} actionLabel={disconnectChatgpt ? "Keep sign-in" : "Disconnect"} disabled={disabled || current.profile?.codex_login !== true} onPress={() => setDisconnectChatgpt(previous => !previous)} />}
             </>}
             {preview.length > 0 && <SettingsCard>
               <Text accessibilityRole="header" style={textStyle}>Credential change preview</Text>
-              {preview.map(([label, change]) => <SettingsRow key={label} label={`${label} · ${change}`} />)}
+              <SettingsRow label={`${preview.length - changedCredentials.length} fields unchanged`} />
+              {changedCredentials.map(([label, change]) => <SettingsRow key={label} label={`${label} · ${change}`} />)}
               <SettingsRow label="Owner identity, gateway pairing, and channel state are kept." />
-              <SettingsRow label="Agent credential changes take effect in new Sandbox sessions. Ask the operator to restart the daemon after changes to its GitHub read token, Claude subscription token, or Codex workspace access token. Mounted daemon via credentials refresh automatically." />
+              {changedCredentials.length > 0 && <SettingsRow label="Agent credential changes take effect in new Sandbox sessions. Ask the operator to restart the daemon after changes to its GitHub read token, Claude subscription token, or Codex workspace access token. Mounted daemon via credentials refresh automatically." />}
               {daemonRestartNeeded && <Text accessibilityRole="alert" style={textStyle}>Daemon restart required after saving: ask the operator to restart your hosted daemon for these changes to take effect.</Text>}
             </SettingsCard>}
             {((newProfile && !gateway) || day2Ready) && !permissionOptions && hostedPermissions === null ?
@@ -700,13 +708,15 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       {progress && <SetupProgress theme={theme} step={progress} />}
       <SettingsSection title="Ghost Kitchen status">
         <SettingsCard>
-          <SettingsRow label={nextStep} hint={ready ? visibility : current.gatewayState === "ready" ? "Enrolled · gateway ready" : "Personal host"} />
-          {approved && !needsRefresh && gateway?.admitted && !current.agents.length && current.channels.length > 0 &&
-            <SettingsRow label="Use an existing channel provider if it can post there. Otherwise, choose Manage channels and agents to deploy a starter team or import your first agent." />}
+          {chatStep?.action && !needsRefresh && chatStep.action.open !== "access"
+            ? <SettingsAction label={nextStep} hint={chatStep.hint} actionLabel={chatStep.action.label} disabled={disabled}
+                onPress={() => chatStep.action?.open === "workspaces" ? setWorkspaceTools(true) : setPeopleTools(true)} />
+            : <SettingsRow label={nextStep} hint={chatStep?.hint ?? (current.gatewayState === "ready" ? "Enrolled · gateway ready" : "Personal host")} />}
+          {ready && !needsRefresh && <SettingsRow label={`On the hosted daemon, open ${ready.directory} and choose ${ready.agent?.name || "an agent in this channel"}.`} hint={visibility} />}
           {signingKey && <SettingsAction label="Add this public key to GitHub as a signing key"
             actionLabel="Copy GitHub signing key" disabled={disabled}
             onPress={() => copy(signingKey, "GitHub signing key copied.")} />}
-          {current.catalogError && <SettingsRow label="Channel status needs attention" error={current.catalogError} />}
+          {current.catalogError && <SettingsRow label="Channel status needs attention" error="Refresh Ghost Kitchen access and channels to try again." />}
         </SettingsCard>
       </SettingsSection>
       {announce}
@@ -831,7 +841,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
                     value: "hosted",
                   },
                   ...current.agents.map(({ pubkey, name }) => ({
-                    label: name,
+                    label: current.agents.some(other => other.name === name && other.pubkey !== pubkey) ? `${name} (${pubkey.slice(0, 8)})` : name,
                     value: pubkey,
                   })),
                 ]}
@@ -936,20 +946,20 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       </>}
       {approved && enrolled && <SettingsSection title="Channels and agents">
         <SettingsCard>
-          <SettingsAction label="Manage channel members, agent access, and starter teams"
+          <SettingsAction label="Add one agent, manage channel access, or deploy or import a team"
             actionLabel={peopleTools ? "Hide channel and agent tools" : "Manage channels and agents"}
             onPress={() => setPeopleTools(value => !value)} />
         </SettingsCard>
       </SettingsSection>}
       {peopleTools && <>
-      {approved && <RegisteredSettingsEditor snapshot={accountSnapshot?.targetRevision === current.targetRevision ? accountSnapshot.store : undefined} orderVersions={orderVersions} onAssigned={refreshAssignments} key={current.targetRevision} targetRevision={current.targetRevision} disabled={!!disabled} theme={theme} />}
-      {approved && <AgentSettingsEditor targetRevision={current.targetRevision} agents={current.agents} disabled={!!disabled} job={current.job} theme={theme} />}
       {approved && <Agents targetRevision={current.targetRevision} disabled={!!disabled} job={current.job} channels={current.channels} canAdd={!!gateway?.admitted} textStyle={textStyle} />}
       {approved && <ChannelAgents targetRevision={current.targetRevision} disabled={!!disabled} job={current.job} />}
+      {approved && <RegisteredSettingsEditor snapshot={accountSnapshot?.targetRevision === current.targetRevision ? accountSnapshot.store : undefined} levelUpdate={levelUpdate} orderVersions={orderVersions} onAssigned={refreshAssignments} key={current.targetRevision} targetRevision={current.targetRevision} disabled={!!disabled} theme={theme} />}
+      {approved && <AgentSettingsEditor targetRevision={current.targetRevision} agents={current.agents} disabled={!!disabled} job={current.job} theme={theme} />}
       {approved && <ChannelMembers targetRevision={current.targetRevision} disabled={!!disabled} job={current.job} workspaces={current.workspaces} />}
       {approved && gateway?.admitted && (
         <>
-          <SettingsSection title="Remote agents">
+          <SettingsSection title="Starter team and import">
             <SettingsCard>
               <SettingsInput
                 label="Developer handle"
@@ -1052,7 +1062,8 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       )}
       </>}
       {approved && enrolled && <HostedWorkAccounts theme={theme} onSnapshot={setAccountSnapshot} onAccountsChanged={refreshAssignments} key={`accounts-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={!!disabled}>
-        {(store, update) => <AutomaticRouting refreshRevision={routingRevision} snapshot={store} onRead={update} onModeChanged={refreshOrder} targetRevision={current.targetRevision} disabled={!!disabled} />}
+        {(store, update) => <AutomaticRouting refreshRevision={routingRevision} snapshot={store} onRead={update} onModeChanged={refreshOrder}
+            onLevelSaved={(worker, previousRevision) => setLevelUpdate({ targetRevision: current.targetRevision, worker, previousRevision })} targetRevision={current.targetRevision} disabled={!!disabled} />}
       </HostedWorkAccounts>}
       {approved && enrolled && hostedSetup}
       <SettingsSection title="Maintenance">

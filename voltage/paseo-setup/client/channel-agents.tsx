@@ -338,7 +338,7 @@ export function createChannelAgentsController(rpc: ChannelAgentsRpc) {
       }
       set({ desired, confirming: false, notice: null });
     },
-    /** Queue sharing private agents for review in the selected or a solo channel. */
+    /** Queue sharing private agents for review in the selected channel. */
     shareAll(channel: string) {
       if (!editable()) return;
       const entry = privateAgentsForShareAll(state.data!, state.channel).find(({ channel_id }) => channel_id === channel);
@@ -451,6 +451,8 @@ export function ChannelAgentsView({
             options={data.channels.map(({ channel_id }) => ({ label: channelLabel(data, channel_id), value: channel_id }))}
           />
         )}
+        {channel && <SettingsRow label="Membership lets an agent participate here. Sharing controls who can invoke it."
+          hint="Channel members can read messages even when the agent is private. Private agents with the same owner can delegate that owner’s work to one another." />}
         {data?.warnings.map((warning) => <SettingsRow key={warning} label={warning} />)}
         {shareable.map(({ channel_id, agents }) => {
           const name = channelLabel(data!, channel_id);
@@ -470,12 +472,7 @@ export function ChannelAgentsView({
         })}
         {archived.length > 0 && (
           <SettingsRow
-            label={`Archived agents are not listed here: ${archived
-              .map(({ pubkey, name, channels }) => {
-                const label = `${name || "Agent"} (${pubkey.slice(0, 8)})`;
-                return channels ? `${label}, still in ${channels} ${channels === 1 ? "channel" : "channels"}` : label;
-              })
-              .join("; ")}.`}
+            label={`Archived agents hidden: ${archived.length}.`}
             hint="Archived agents still run and keep their channels. To change an archived agent's channels here, unarchive it first in Your agents above."
           />
         )}
@@ -588,6 +585,8 @@ export function ChannelAgentsView({
           <SettingsRow
             label={`Review ${pending.length === 1 ? "1 pending change" : `${pending.length} pending changes`}. These are your choices, not the relay's state, until you apply them.`}
           />
+          {pending.some(change => change.channel_id !== channel) && <SettingsRow label="Apply changes includes the other channels listed here too." />}
+          {pending.some(change => change.state === "shared") && <SettingsRow label={sharedMeaning} />}
           {pending.map((change) => (
             <SettingsRow
               key={key(change.channel_id, change.agent)}

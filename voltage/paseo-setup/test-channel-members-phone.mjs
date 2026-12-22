@@ -52,6 +52,8 @@ const routes = {
 };
 
 const hostUi = `import React from "react";
+export const SettingsSwitch = ({ label, value, onValueChange, ...props }) => <label className="row"><Text label={label} {...props} /><input type="checkbox" checked={value} onChange={event => onValueChange(event.target.checked)} /></label>;
+export const TextInput = () => null;
 export const SettingsSection = ({ title, children }) => <section><h2>{title}</h2>{children}</section>;
 export const SettingsCard = ({ children }) => <div className="card">{children}</div>;
 const Text = ({ label, hint, error }) => <div className="text"><div>{label}</div>{hint && <div className="hint">{hint}</div>}{error && <div className="error">{error}</div>}</div>;
@@ -74,8 +76,13 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { HostedWorkAccounts } from ${JSON.stringify(here("./client/hosted-accounts.tsx"))};
 import { AutomaticRouting } from ${JSON.stringify(here("./client/automatic-routing.tsx"))};
 import { ChannelMembers } from ${JSON.stringify(here("./client/channel-members.tsx"))};
+import { Agents } from ${JSON.stringify(here("./client/agents.tsx"))};
+import { ChannelAgents } from ${JSON.stringify(here("./client/channel-agents.tsx"))};
+import { firstChatStep } from ${JSON.stringify(here("./client/first-chat.ts"))};
 const fixture = globalThis.__fixture = { reads: [], writes: [], unavailable: "permission_missing", granted: false, roster: null, accounts: null, routes: null };
 const replies = {
+  "setup.agents.read": () => ({ list: { owner: fixture.roster.owner, agents: [], warnings: [] }, pending: null, added: null }),
+  "setup.channel-agents.read": () => ({ snapshot: fixture.membership, results: null }),
   "setup.channel-members.read": () => fixture.granted ? { snapshot: fixture.roster, results: null } : { unavailable: fixture.unavailable },
   "setup.work-accounts.list": () => fixture.accounts,
   "setup.work-accounts.routing": () => fixture.routes,
@@ -95,6 +102,11 @@ function Setup({ hosted }) {
     <HostedWorkAccounts hosted={hosted} targetRevision="t1" disabled={false}>
       {(store, update) => <AutomaticRouting snapshot={store} onRead={update} targetRevision="t1" disabled={false} />}
     </HostedWorkAccounts>
+    {fixture.membership && <>
+      <Agents targetRevision="t1" channels={fixture.membership.channels} canAdd disabled={false} job={null} />
+      <ChannelAgents targetRevision="t1" disabled={false} job={null} />
+      <p>{firstChatStep(fixture.prepared).label}</p>
+    </>}
     <ChannelMembers hosted={hosted} targetRevision="t1" disabled={false} job={null} />
   </>;
 }
@@ -122,7 +134,9 @@ async function open() {
   const playwright = createRequire(import.meta.url)(playwrightPath);
   // --no-sandbox is for a disposable container only.
   browser = await playwright.chromium.launch({ args: ["--no-sandbox"] });
-  page = await browser.newPage({ viewport: VIEWPORT });
+  const dir = process.env.PASEO_VIDEO;
+  page = await browser.newPage({ viewport: VIEWPORT, recordVideo: dir ? { dir, size: VIEWPORT } : undefined });
+  page.setDefaultTimeout(5000);
   await page.setContent(`<style>${css}</style><div id="app"></div>`);
   await page.evaluate(([roster_, accounts_, routes_]) => {
     // The fixture exists after the bundle runs; seed it from the test.
@@ -252,4 +266,64 @@ test("phone viewport: the personal host view fits and keeps its own copy and rou
     assert.deepEqual(await noWrites(), []);
     assert.equal(await snapshotRoutes(), before);
   } finally { await browser.close(); }
+});
+
+test("ready account to one agent and one channel, with no writes during review", { skip }, async () => {
+  await open();
+  const pause = () => process.env.PASEO_VIDEO ? page.waitForTimeout(1400) : Promise.resolve();
+  try {
+    await page.evaluate(() => {
+      const f = window.__fixture;
+      const account = f.accounts.accounts[0];
+      account.status = "ready";
+      f.routes.workers = ["Scout", "Builder", "Helper", "Writer", "Reviewer", "Guide", "Planner"].map((name, i) => ({
+        agent: String(i + 1).repeat(64), name, revision: "1", setting: "default", uses: "auto",
+        provider: "claude", accounts: [account.id], review: false,
+      }));
+      const channels = ["team", "ops"].map((name, i) => ({
+        name, private: true, solo: true, type: "stream",
+        channel_id: i ? "22222222-2222-4222-8222-222222222222" : f.roster.channels[0].channel_id,
+      }));
+      const agents = f.routes.workers.slice(0, 2).map(({ name, agent }) => ({ name, pubkey: agent, channels: 1 }));
+      f.membership = { owner: f.roster.owner, channels, agents, warnings: [], excluded_agents: [], archived_channels: [],
+        pairs: agents.map(({ pubkey }, i) => ({ channel_id: channels[i].channel_id, agent: pubkey, member: true, listed: true, shared: false, state: "private" })) };
+      f.prepared = { approved: true, enrolled: true, gatewayAdmitted: true, gatewayState: "ready", catalogError: false,
+        channelCount: 2, agentCount: 7, hasWorkspaceOnVisibleChannel: true, workspaceReady: true };
+      mountSetup(false);
+    });
+    const button = name => page.getByRole("button", { name, exact: true });
+    await button("Edit Planner").waitFor();
+    assert.match(await text(), /Ready · Work Claude/);
+    await pause();
+    await button("Edit Planner").click();
+    await page.getByLabel("Level for Planner").selectOption("deep");
+    await fits("seven-agent-edit");
+    assert.equal(await page.locator('select[aria-label^="Level for"]').count(), 1);
+    await button("Save level for Planner").scrollIntoViewIfNeeded();
+    await pause();
+    await page.getByLabel("Name", { exact: true }).fill("demo-helper");
+    await page.getByLabel("Channel for its first start").selectOption(TEAM);
+    await page.getByRole("checkbox", { name: /Add to all/ }).uncheck();
+    await page.getByRole("checkbox", { name: /Share in the channels/ }).uncheck();
+    assert.match(await text(), /Only #team/);
+    await pause();
+    await button("Review").click();
+    await button("Add demo-helper").scrollIntoViewIfNeeded();
+    await pause();
+    assert.equal(await button("Share all in #ops").count(), 0);
+    await button("Share all in #team").click();
+    await button("Apply changes").scrollIntoViewIfNeeded();
+    assert.match(await text(), /Review 1 pending change/);
+    assert.doesNotMatch(await text(), /Builder in #ops/);
+    await page.getByText(/Ready: open your workspace/).scrollIntoViewIfNeeded();
+    await pause();
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await button("Save level for Planner").scrollIntoViewIfNeeded();
+    assert.equal(await page.getByLabel("Level for Planner").inputValue(), "deep");
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 1280);
+    assert.deepEqual(await page.evaluate(() => window.__fixture.writes), []);
+  } finally {
+    await page.close();
+    await browser.close();
+  }
 });

@@ -337,6 +337,127 @@ export function AgentsView({
   return (
     <SettingsSection title="Your agents">
       <SettingsCard>
+        <SettingsRow label="Add one agent" hint={`Create a single new agent with a starter role or your own instructions. ${pickupWait}`} />
+        {unreadable ? (
+          <>
+            <SettingsRow
+              label="A saved add on this host could not be read."
+              error="Discard it to add agents again. An agent it created stays and is listed under Your agents, where you can archive it."
+            />
+            <SettingsAction label="Forget the unreadable saved add" actionLabel="Discard" disabled={locked} onPress={() => void controller.discard()} />
+          </>
+        ) : !canAdd ? (
+          <SettingsRow label="Complete daemon setup and gateway admission above to add an agent." />
+        ) : pending ? (
+          <>
+            <SettingsRow
+              label={`An add of ${pending.plan.name.trim()} in ${channelLabel(channels, pending.plan.channel_id)} is saved on this host.`}
+              hint={pending.agent ? `Its agent key is ${pending.agent}. Retry reuses it.` : pending.sent ? "An attempt may have started. Retry reuses the same agent key, so it never creates a second agent." : "Nothing was sent yet."}
+              error={pending.error ?? undefined}
+            />
+            <SettingsAction label={`Retry adding ${pending.plan.name.trim()} as it was reviewed`} actionLabel="Retry add" disabled={locked} onPress={() => void controller.retry()} />
+            <SettingsAction
+              label="Forget this saved add. Anything it created stays and is listed under Your agents."
+              actionLabel="Discard"
+              disabled={locked}
+              onPress={() => void controller.discard()}
+            />
+          </>
+        ) : reviewing ? (
+          <>
+            <SettingsRow label={`Review: add ${form.name.trim()}`} hint={addSteps(form.name.trim(), channelLabel(channels, form.channel), plan.share, plan.firstChannelOnly)} />
+            <SettingsRow label={`Role: ${roleLabel(form.role)}. Harness: ${harnessLabel(form.harness)}.`} hint={instructions ? `Instructions: ${instructions}` : "No instructions."} />
+            {archivedSameName.length > 0 && (
+              <SettingsRow label={`Archived agents with this name stay archived and separate: ${archivedSameName.map(keyedName).join("; ")}.`} />
+            )}
+            {plan.share && <SettingsRow label={sharedMeaning} />}
+            <SettingsRow label={pickupWait} />
+            <SettingsAction label="Create and start this agent with your owner key" actionLabel={`Add ${form.name.trim()}`} disabled={locked} onPress={() => void controller.add()} />
+            <SettingsAction label="Go back to the form without adding" actionLabel="Edit" disabled={locked} onPress={() => controller.back()} />
+          </>
+        ) : channels.length === 0 ? (
+          <SettingsRow label="You post in no active stream or forum channel, and a new agent starts in one. Deploy a starter team or join a channel, then refresh Ghost Kitchen access." />
+        ) : (
+          <>
+            <SettingsInput
+              key={`agent-name-${snapshot.formKey}`}
+              label="Name"
+              hint={`Teammates see this name. Include your handle, for example yourhandle-reviewer. At most ${maxAgentNameChars} characters.`}
+              initialValue={form.name}
+              placeholder="yourhandle-reviewer"
+              disabled={locked}
+              onChangeText={(name: string) => controller.edit({ name })}
+            />
+            <SettingsSelect
+              label="Role"
+              value={form.role}
+              disabled={locked}
+              onValueChange={(role: string) => controller.edit({ role })}
+              options={[
+                ...starterRoles.map(({ id }) => ({ label: `Starter role: ${id}`, value: id })),
+                { label: "Blank role, with your own instructions", value: blankRole },
+              ]}
+            />
+            {form.role === blankRole ? (
+              <SettingsRow label="Instructions" hint={`At most ${maxInstructionsBytes} bytes.`}>
+                <TextInput
+                  key={`agent-instructions-${snapshot.formKey}`}
+                  accessibilityLabel="Instructions for the new agent"
+                  value={form.instructions}
+                  style={[textStyle, { minHeight: 96, width: "100%", textAlignVertical: "top" }]}
+                  multiline
+                  editable={!locked}
+                  onChangeText={(text: string) => controller.edit({ instructions: text })}
+                />
+              </SettingsRow>
+            ) : (
+              <SettingsRow label="This role's instructions" hint={instructions ?? ""} />
+            )}
+            <SettingsSelect
+              label="Channel for its first start"
+              hint="The agent joins this channel and answers a welcome there once, so later mentions can start it."
+              value={form.channel}
+              disabled={locked}
+              onValueChange={(channel: string) => controller.edit({ channel, share: null })}
+              options={[
+                { label: "Choose a channel", value: "" },
+                ...channels.map(({ channel_id }) => ({ label: channelLabel(channels, channel_id), value: channel_id })),
+              ]}
+            />
+            <SettingsSelect<Harness>
+              label="Harness" hint="Choose the runtime that executes this role in the Sandbox. It needs a compatible account."
+              value={form.harness}
+              disabled={locked}
+              onValueChange={(harness: Harness) => controller.edit({ harness })}
+              options={harnesses.map(({ id, label }) => ({ label, value: id }))}
+            />
+            <SettingsSwitch label="Add to all my channels" hint="All active streams and forums where you can post are included by default. Archived channels, direct messages and read-only channels are excluded. Turn off for just the first channel." value={!form.firstChannelOnly} disabled={locked} onValueChange={value => controller.edit({ firstChannelOnly: !value })} />
+            {form.channel && <SettingsRow label={form.firstChannelOnly
+              ? `Only ${channelLabel(channels, form.channel)}. All other channels excluded.`
+              : `All eligible channels · starts in ${channelLabel(channels, form.channel)}.`} />}
+            {form.channel && (
+              <SettingsSwitch
+                label="Share in the channels it joins"
+                value={plan.share}
+                hint={plan.share ? sharedMeaning : privateMeaning}
+                disabled={locked}
+                onValueChange={(share) => controller.edit({ share })}
+              />
+            )}
+            <SettingsAction label="Check the name and review what will be created" actionLabel="Review" disabled={locked} onPress={() => controller.review()} />
+          </>
+        )}
+        {added && !pending && !unreadable && (
+          <>
+            <SettingsRow
+              label={`Added ${keyedName(added)} with ${harnessLabel(added.harness)}.`}
+              hint={`Key ${added.pubkey}. It joined ${channelLabel(channels, added.channel_id)}${added.shared ? ", is shared there for teammate access," : " as a private member"} and started there. ${pickupWait}`}
+            />
+            <SettingsRow label="To place it in more channels or share it with a channel, use Agents in channels below. To change its harness, model or instructions, use Agent settings." />
+          </>
+        )}
+      </SettingsCard>
+      <SettingsCard>
         <SettingsRow
           label="Agents you list whose profile names you as their owner. Archive hides an agent from pickers; it does not stop it."
           hint="Archived agents keep running, posting, their channels, their sharing and their Sandbox manager registration. Retiring an agent, which would also remove its registration, needs a Sandbox manager change and is not offered here."
@@ -396,123 +517,6 @@ export function AgentsView({
                 onPress={() => controller.toggleArchive()}
               />
             )}
-          </>
-        )}
-      </SettingsCard>
-      <SettingsCard>
-        <SettingsRow label="Add one agent" hint={`Create a single new agent with a starter role or your own instructions. ${pickupWait}`} />
-        {unreadable ? (
-          <>
-            <SettingsRow
-              label="A saved add on this host could not be read."
-              error="Discard it to add agents again. An agent it created stays and is listed above, where you can archive it."
-            />
-            <SettingsAction label="Forget the unreadable saved add" actionLabel="Discard" disabled={locked} onPress={() => void controller.discard()} />
-          </>
-        ) : !canAdd ? (
-          <SettingsRow label="Complete daemon setup and gateway admission above to add an agent." />
-        ) : pending ? (
-          <>
-            <SettingsRow
-              label={`An add of ${pending.plan.name.trim()} in ${channelLabel(channels, pending.plan.channel_id)} is saved on this host.`}
-              hint={pending.agent ? `Its agent key is ${pending.agent}. Retry reuses it.` : pending.sent ? "An attempt may have started. Retry reuses the same agent key, so it never creates a second agent." : "Nothing was sent yet."}
-              error={pending.error ?? undefined}
-            />
-            <SettingsAction label={`Retry adding ${pending.plan.name.trim()} as it was reviewed`} actionLabel="Retry add" disabled={locked} onPress={() => void controller.retry()} />
-            <SettingsAction
-              label="Forget this saved add. Anything it created stays and is listed above."
-              actionLabel="Discard"
-              disabled={locked}
-              onPress={() => void controller.discard()}
-            />
-          </>
-        ) : reviewing ? (
-          <>
-            <SettingsRow label={`Review: add ${form.name.trim()}`} hint={addSteps(form.name.trim(), channelLabel(channels, form.channel), plan.share, plan.firstChannelOnly)} />
-            <SettingsRow label={`Role: ${roleLabel(form.role)}. Harness: ${harnessLabel(form.harness)}.`} hint={instructions ? `Instructions: ${instructions}` : "No instructions."} />
-            {archivedSameName.length > 0 && (
-              <SettingsRow label={`Archived agents with this name stay archived and separate: ${archivedSameName.map(keyedName).join("; ")}.`} />
-            )}
-            <SettingsRow label={pickupWait} />
-            <SettingsAction label="Create and start this agent with your owner key" actionLabel={`Add ${form.name.trim()}`} disabled={locked} onPress={() => void controller.add()} />
-            <SettingsAction label="Go back to the form without adding" actionLabel="Edit" disabled={locked} onPress={() => controller.back()} />
-          </>
-        ) : channels.length === 0 ? (
-          <SettingsRow label="You post in no active stream or forum channel, and a new agent starts in one. Deploy a starter team or join a channel, then refresh Ghost Kitchen access." />
-        ) : (
-          <>
-            <SettingsInput
-              key={`agent-name-${snapshot.formKey}`}
-              label="Name"
-              hint={`Teammates see this name. Include your handle, for example yourhandle-reviewer. At most ${maxAgentNameChars} characters.`}
-              initialValue={form.name}
-              placeholder="yourhandle-reviewer"
-              disabled={locked}
-              onChangeText={(name: string) => controller.edit({ name })}
-            />
-            <SettingsSelect
-              label="Role"
-              value={form.role}
-              disabled={locked}
-              onValueChange={(role: string) => controller.edit({ role })}
-              options={[
-                ...starterRoles.map(({ id }) => ({ label: `Starter role: ${id}`, value: id })),
-                { label: "Blank role, with your own instructions", value: blankRole },
-              ]}
-            />
-            {form.role === blankRole ? (
-              <SettingsRow label="Instructions" hint={`At most ${maxInstructionsBytes} bytes.`}>
-                <TextInput
-                  key={`agent-instructions-${snapshot.formKey}`}
-                  accessibilityLabel="Instructions for the new agent"
-                  value={form.instructions}
-                  style={[textStyle, { minHeight: 96, width: "100%", textAlignVertical: "top" }]}
-                  multiline
-                  editable={!locked}
-                  onChangeText={(text: string) => controller.edit({ instructions: text })}
-                />
-              </SettingsRow>
-            ) : (
-              <SettingsRow label="This role's instructions" hint={instructions ?? ""} />
-            )}
-            <SettingsSelect<Harness>
-              label="Harness"
-              value={form.harness}
-              disabled={locked}
-              onValueChange={(harness: Harness) => controller.edit({ harness })}
-              options={harnesses.map(({ id, label }) => ({ label, value: id }))}
-            />
-            <SettingsSelect
-              label="Channel for its first start"
-              hint="The agent joins this channel and answers a welcome there once, so later mentions can start it."
-              value={form.channel}
-              disabled={locked}
-              onValueChange={(channel: string) => controller.edit({ channel, share: null })}
-              options={[
-                { label: "Choose a channel", value: "" },
-                ...channels.map(({ channel_id }) => ({ label: channelLabel(channels, channel_id), value: channel_id })),
-              ]}
-            />
-            <SettingsSwitch label="Add to all my channels" hint="Includes active streams and forums where you can post. Turn off to add the agent only to its first channel." value={!form.firstChannelOnly} disabled={locked} onValueChange={value => controller.edit({ firstChannelOnly: !value })} />
-            {form.channel && (
-              <SettingsSwitch
-                label="Share in the channels it joins"
-                value={plan.share}
-                hint={plan.share ? sharedMeaning : privateMeaning}
-                disabled={locked}
-                onValueChange={(share) => controller.edit({ share })}
-              />
-            )}
-            <SettingsAction label="Check the name and review what will be created" actionLabel="Review" disabled={locked} onPress={() => controller.review()} />
-          </>
-        )}
-        {added && !pending && !unreadable && (
-          <>
-            <SettingsRow
-              label={`Added ${keyedName(added)} with ${harnessLabel(added.harness)}.`}
-              hint={`Key ${added.pubkey}. It joined ${channelLabel(channels, added.channel_id)}${added.shared ? ", is shared there for teammate access," : " as a private member"} and started there. ${pickupWait}`}
-            />
-            <SettingsRow label="To place it in more channels or share it with a channel, use Agents in channels below. To change its harness, model or instructions, use Agent settings." />
           </>
         )}
       </SettingsCard>

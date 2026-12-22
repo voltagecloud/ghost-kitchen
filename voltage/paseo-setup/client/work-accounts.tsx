@@ -44,7 +44,11 @@ export function WorkAccounts() {
   const nameError = name.trim() && !parsedName.success
     ? (parsedName.error.issues[0]?.message ?? "Use lowercase letters, digits or hyphens.")
     : null;
-  if (accounts?.local === false) return null;
+  if (accounts?.local === false) return <SettingsSection title="Work accounts">
+    <SettingsCard>
+      <SettingsRow label="This is a hosted daemon." hint="Named subscriptions are managed on your personal host. For hosted agents, open Ghost Kitchen Setup and use its Accounts section." />
+    </SettingsCard>
+  </SettingsSection>;
   return <SettingsSection title="Work accounts">
     <SettingsCard>
       {accounts?.local && <SettingsRow label="Local workstation accounts" hint="Choose a named subscription in the provider picker when you start a new agent on this machine. Hosted daemon accounts live in Ghost Kitchen Setup." />}
@@ -82,6 +86,7 @@ export function WorkAccounts() {
     <View accessibilityLiveRegion="polite">
       {busy && <SettingsRow label="Checking account settings…" />}
       {notice && <SettingsRow label={notice.failed ? "Work accounts" : notice.text} error={notice.failed ? notice.text : undefined} />}
+      {notice?.failed && !accounts && <SettingsRow label="Account status is unknown, not empty." hint="Existing accounts are unchanged. Retry; if it keeps failing, check that this host's Paseo is running." />}
       {notice?.failed && !accounts && <SettingsAction label="Load the work accounts again." actionLabel="Retry" disabled={busy}
         onPress={() => void load()} />}
     </View>

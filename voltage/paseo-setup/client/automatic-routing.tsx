@@ -3,15 +3,15 @@ import { View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import {
-  hostedList, hostedProviders, hostedRouting, hostedSetDefault, hostedSetLevel, hostedSetMode, providerLabel, workerAssign,
-  type HostedAccounts, type HostedProvider, type OwnerDefault, type RoutingPreview, type RoutingRow,
+  defaultModelPolicy, hostedList, hostedProviders, hostedRouting, hostedSetDefault, hostedSetLevel, hostedSetMode, providerLabel, workerAssign,
+  type HostedAccounts, type HostedProvider, type OwnerDefault, type RoutingPreview, type RoutingRow, type WorkerAccounts,
 } from "../shared/hosted-accounts";
 import { Announce, message, useOnce, type Notice } from "./hosted-accounts";
-import { ModelPolicyEditor } from "./model-policy";
+import { ModelPolicyEditor, ModelSummary } from "./model-policy";
 import { PoolOrder } from "./pool-order";
 
 /** Where a subscription is connected: on the remote hosted instance, never copied from this device. */
-const CONNECT = "On the remote hosted instance, open Setup → Work accounts, choose your provider, select Add account and complete sign-in. Setup never copies credentials from this device.";
+const CONNECT = "On the remote hosted instance, open Ghost Kitchen Setup → Accounts, choose your provider, select Add account and complete sign-in. Setup never copies credentials from this device.";
 
 /** Why an agent keeps its developer profile, by the manager's reason code. */
 const reasons: Record<string, string> = {
@@ -43,14 +43,15 @@ function recommend(row: RoutingRow, ready: number, routingOff: boolean) {
   return undefined;
 }
 
-function summary(row: RoutingRow, accounts: HostedAccounts | null) {
+function summary(row: RoutingRow, accounts: HostedAccounts | null, expanded: boolean) {
   const named = row.accounts.map(id => accounts?.accounts.find(a => a.id === id)?.alias ?? `account ${id.slice(3, 11)}`);
   if (row.uses === "unknown") return "assignment unavailable · refresh routing";
+  if (row.uses === "custom" && !expanded && named.length > 1) return `custom order · ${named.length} accounts`;
   if (row.uses === "custom") return named.length ? `custom order: ${named.join(", ")}` : "pinned provider";
   if (row.uses === "developer") return "developer profile";
-  if (!row.provider) return named.length ? `your ready accounts, any provider: ${named.join(", ")}` : "your ready accounts (none ready)";
+  if (!row.provider) return named.length ? `your ready accounts, any provider: ${expanded || named.length === 1 ? named.join(", ") : named.length}` : "your ready accounts (none ready)";
   const provider = providerLabel(row.provider);
-  return named.length ? `all ready ${provider} accounts: ${named.join(", ")}` : `all ready ${provider} accounts (none ready)`;
+  return named.length ? `all ready ${provider} accounts: ${expanded || named.length === 1 ? named.join(", ") : named.length}` : `all ready ${provider} accounts (none ready)`;
 }
 
 /**
@@ -60,8 +61,9 @@ function summary(row: RoutingRow, accounts: HostedAccounts | null) {
  * - Pool order (priority tiers via gateway-allowed `pool`)
  * - Defaults (provider × `standard`/`deep` model & effort via gateway-allowed `set_model_policy`)
  */
-export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, onModeChanged, refreshRevision = 0 }: {
+export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, onModeChanged, onLevelSaved, refreshRevision = 0 }: {
   refreshRevision?: number;
+  onLevelSaved?: (worker: WorkerAccounts, previousRevision: string) => void;
   targetRevision: string; disabled: boolean; snapshot?: HostedAccounts;
   onRead?: (store: HostedAccounts) => void; onModeChanged?: (agent: string) => void;
 }) {
@@ -73,20 +75,25 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
   const [lastPreview, setLastPreview] = useState<RoutingPreview | null>(null);
   const [failed, setFailed] = useState(false);
   const preview = failed ? null : lastPreview;
+  const [selected, selectAgent] = useState("");
   const [editing, setEditing] = useState(false);
   const [poolOpen, setPoolOpen] = useState(false);
   const [defaultsOpen, setDefaultsOpen] = useState(false);
   const [defaultDraft, setDefaultDraft] = useState<OwnerDefault | null>(null);
   const [drafts, setDrafts] = useState<Record<string, Choice>>({});
   const [pinDrafts, setPinDrafts] = useState<Record<string, string>>({});
-  const [levelDrafts, setLevelDrafts] = useState<Record<string, "standard" | "deep">>({});
+  const [levelDrafts, setLevelDrafts] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState<Notice>(null);
   const { busy, perform, active } = useOnce();
 
-  const read = async () => {
+  // A successful write can outlive several failed attempts to confirm the new preview.
+  type SavedField = { agent: string; field: "mode" | "level" };
+  const pending = useRef<SavedField | null>(null);
+  const read = async (saved?: SavedField) => {
+    if (saved) pending.current = saved;
     let store: HostedAccounts;
     try {
-      store = !accounts && snapshot ? snapshot : await list({ targetRevision });
+      store = !accounts && !failed && snapshot ? snapshot : await list({ targetRevision });
     } catch {
       if (active.current) {
         setFailed(true);
@@ -95,30 +102,37 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
       return false;
     }
     if (!active.current) return;
-    setAccounts(store);
-    if (store !== snapshot) onRead?.(store);
+
     try {
       const result = await routing({ targetRevision });
       if (!active.current) return;
+      setAccounts(store);
+      if (store !== snapshot) onRead?.(store);
       setReviewed(onRead ? store : snapshot);
       if (result.default_revision !== lastPreview?.default_revision) setDefaultDraft(null);
-      const revisions = new Map(lastPreview?.workers.map(row => [row.agent, row.revision]));
+      const previous = new Map(lastPreview?.workers.map(row => [row.agent, row] as const));
       const retained: Record<string, Choice> = {};
-      const retainedLevels: Record<string, "standard" | "deep"> = {};
+      const retainedLevels: Record<string, string> = {};
       for (const row of result.workers) {
+        const base = previous.get(row.agent);
+        if (!base) continue;
+        const written = pending.current?.agent === row.agent ? pending.current.field : undefined;
+        const sameMode = base.setting === row.setting && (base.setting !== "custom" ||
+          (base.provider === row.provider && JSON.stringify(base.accounts) === JSON.stringify(row.accounts)));
         const draft = drafts[row.agent];
-        if (draft && revisions.get(row.agent) === row.revision) retained[row.agent] = draft;
+        if (draft && sameMode && written !== "mode") retained[row.agent] = draft;
         const levelDraft = levelDrafts[row.agent];
-        if (levelDraft && revisions.get(row.agent) === row.revision) retainedLevels[row.agent] = levelDraft;
+        if (levelDraft !== undefined && base.level === row.level && written !== "level") retainedLevels[row.agent] = levelDraft;
       }
+      pending.current = null;
       setDrafts(retained);
       setLevelDrafts(retainedLevels);
       setLastPreview(result); setFailed(false); setNotice(null);
       return true;
-    } catch (error) {
+    } catch {
       if (!active.current) return;
       setFailed(true);
-      setNotice({ message: message(error, "Could not read automatic routing."), error: true });
+      setNotice({ message: "Could not read automatic routing. Refresh routing to retry.", error: true });
     }
   };
   const load = () => perform(async () => { await read(); }, () => setNotice({ message: "Refresh routing to retry.", error: true }));
@@ -131,7 +145,7 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
 
   if (!accounts?.enabled && !preview && !notice) return null;
   const routingOff = accounts?.enabled === false;
-  const locked = busy || disabled || !preview;
+  const locked = busy || disabled || !preview || reviewed !== snapshot;
   const ownerChoice = defaultDraft ?? preview?.default ?? "auto";
   const readyAccounts = (accounts?.accounts ?? []).filter(a => a.status === "ready" && !a.cleanup_pending);
 
@@ -146,7 +160,7 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
     {busy && !preview && <SettingsRow label="Checking agent assignments…" />}
     {!busy && !preview && routingOff && <SettingsRow label="Routing is off. Refresh routing to check whether you can move stopped agents to Developer profile." />}
     {!busy && !preview && !routingOff && <SettingsRow label="Agent assignments unavailable. Refresh routing to retry."
-      hint="An older manager cannot route agents automatically yet. Check the saved order in Agent accounts on the hosted daemon or registered agent settings on your personal host. A confirmed empty order uses the developer profile." />}
+      hint="Check the manager connection. An older manager cannot route agents automatically yet. Check the saved order in Agent accounts on the hosted daemon or registered agent settings on your personal host. A confirmed empty order uses the developer profile." />}
     {preview && reviewed !== snapshot && <SettingsRow label="Accounts changed. Refresh routing to check assignments."
       hint="Choose Refresh routing below to preview how updated accounts assign to your agents." />}
     {preview && reviewed === snapshot && <View>
@@ -168,9 +182,26 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
         }, error => setNotice({ message: message(error, "Could not save the default."), error: true }))} />
       </>}
 
-      {accounts && !routingOff && <>
+    </View>}
+    {accounts && !routingOff && <View>
+        <ModelSummary accounts={accounts} />
         <SettingsAction
-          label="Pool order"
+          label="Routed models and effort"
+          hint="Ready accounts need no new credentials. An account-specific model or effort takes precedence. Developer profile keys are managed separately."
+          actionLabel={defaultsOpen ? "Hide model defaults" : "Edit model defaults"}
+          disabled={locked}
+          onPress={() => setDefaultsOpen(v => !v)}
+        />
+        <ModelPolicyEditor open={defaultsOpen}
+          accounts={accounts}
+          targetRevision={targetRevision}
+          locked={locked}
+          perform={perform}
+          active={active}
+          onUpdated={handleStoreUpdated}
+        />
+        <SettingsAction
+          label="Advanced · Account priority"
           hint={accounts.pool?.tiers?.length
             ? `${accounts.pool.tiers.length} priority tier${accounts.pool.tiers.length === 1 ? "" : "s"} configured.`
             : "Default rotation across all ready accounts."}
@@ -178,96 +209,96 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
           disabled={locked}
           onPress={() => setPoolOpen(v => !v)}
         />
-        {poolOpen && <PoolOrder
+        <PoolOrder open={poolOpen}
           accounts={accounts}
           targetRevision={targetRevision}
           locked={locked}
           perform={perform}
           active={active}
           onUpdated={handleStoreUpdated}
-        />}
-        <SettingsAction
-          label="Defaults · Model & effort"
-          hint={accounts.model_policy
-            ? "Custom model and effort defaults saved for Standard and Deep levels."
-            : "Using built-in model and effort defaults for Claude Code, Codex, and Gemini."}
-          actionLabel={defaultsOpen ? "Hide model defaults" : "Edit model defaults"}
-          disabled={locked}
-          onPress={() => setDefaultsOpen(v => !v)}
         />
-        {defaultsOpen && <ModelPolicyEditor
-          accounts={accounts}
-          targetRevision={targetRevision}
-          locked={locked}
-          perform={perform}
-          active={active}
-          onUpdated={handleStoreUpdated}
-        />}
-      </>}
-
+    </View>}
+    {preview && reviewed === snapshot && <View>
       {preview.workers.length === 0 && <SettingsRow label="No agents are registered yet. New agents follow your default." />}
+      {preview.workers.length > 0 && <SettingsRow label="Agent models and accounts"
+        hint="Save level, routing and pins separately. Routing changes affect new threads. Existing pins stay in place. Model changes apply on the next launch." />}
       {preview.workers.map(row => {
+        const name = preview.workers.some(other => other.agent !== row.agent && other.name === row.name)
+          ? `${row.name} (${row.agent.slice(0, 8)})` : row.name;
+        const expanded = selected === row.agent;
         const current: Choice | "custom" = row.setting;
         const draft = drafts[row.agent] ?? (current === "custom" ? null : current);
         const choice = routingOff && draft !== "off" ? null : draft;
-        const currentLevel = row.level === "deep" ? "deep" : "standard";
+        const currentLevel = row.level ?? "";
+        const policy = accounts?.model_policy ?? defaultModelPolicy;
+        const inherited = accounts?.model_policy?.default_level;
+        const displayLevel = (value: string) => Object.hasOwn(levelLabels, value) ? levelLabels[value] : value;
+        const inheritLabel = inherited ? displayLevel(inherited) : "agent or provider default";
+        const effective = currentLevel
+          ? displayLevel(Object.hasOwn(policy.levels, currentLevel) ? currentLevel : policy.default_level)
+          : inheritLabel;
         const levelChoice = levelDrafts[row.agent] ?? currentLevel;
         const pinChoice = pinDrafts[row.agent] ?? "";
         return <View key={row.agent}>
-          <SettingsRow
-            label={`${row.name}: ${summary(row, accounts)}${row.review ? " (review)" : ""}`}
+          <SettingsAction actionLabel={expanded ? "Close editor" : `Edit ${name}`} disabled={locked}
+            onPress={() => selectAgent(expanded ? "" : row.agent)}
+            label={`${name}: ${summary(row, accounts, expanded)}${row.review ? " (review)" : ""}`}
             hint={[
-              `Level: ${levelLabels[currentLevel] ?? currentLevel}.`,
+              `${effective} (${currentLevel ? "override" : "inherited"}) · ${current === "default" ? "default routing" : "routing override"}.`,
+              currentLevel && !Object.hasOwn(policy.levels, currentLevel) ? `Saved level ${currentLevel} is missing. Using the policy default.` : undefined,
+              levelChoice !== currentLevel || (choice && choice !== current) || pinChoice ? "Unsaved changes." : undefined,
               current === "custom" ? "Custom order. Edit it in the agent's account list, or replace it below." : undefined,
               explain(row.reason),
               recommend(row, readyAccounts.length, routingOff),
             ].filter(Boolean).join(" ") || undefined}
           />
-          {editing && <>
-            <SettingsSelect<"standard" | "deep">
-              label={`Level for ${row.name}`}
+          {expanded && <>
+            <SettingsSelect<string>
+              label={`Level for ${name}`}
               value={levelChoice}
               disabled={locked || routingOff}
               options={[
-                { value: "standard", label: "Standard (default)" },
+                { value: "", label: `Inherit (${inheritLabel})` },
+                ...(currentLevel && !["standard", "deep"].includes(currentLevel) ? [{ value: currentLevel, label: currentLevel }] : []),
+                { value: "standard", label: "Standard" },
                 { value: "deep", label: "Deep" },
               ]}
               onValueChange={value => setLevelDrafts(all => ({ ...all, [row.agent]: value }))}
             />
             <SettingsAction
-              label={`Set ${row.name} to ${levelLabels[levelChoice]} level.`}
-              actionLabel={`Save level for ${row.name}`}
+              label={`Set ${name} to ${levelChoice ? displayLevel(levelChoice) : "inherited"} level.`}
+              actionLabel={`Save level for ${name}`}
               disabled={locked || routingOff || levelChoice === currentLevel}
               onPress={() => !locked && !routingOff && levelChoice !== currentLevel && void perform(async () => {
-                await setLevel({
+                const worker = await setLevel({
                   targetRevision,
                   agent: row.agent,
                   revision: row.revision,
-                  level: levelChoice === "standard" ? null : levelChoice,
+                  level: levelChoice || null,
                 });
-                const refreshed = active.current && await read();
-                if (active.current) onModeChanged?.(row.agent);
-                if (refreshed && active.current) setNotice({ message: `${row.name}: ${levelLabels[levelChoice]} level saved.`, error: false });
-              }, error => setNotice({ message: message(error, `Could not update level for ${row.name}.`), error: true }))}
+                if (active.current) onLevelSaved?.(worker, row.revision);
+                const refreshed = active.current && await read({ agent: row.agent, field: "level" });
+                if (refreshed && active.current) setNotice({ message: `${name}: ${levelChoice ? displayLevel(levelChoice) : "inherited"} level saved.`, error: false });
+              }, error => setNotice({ message: message(error, `Could not update level for ${name}.`), error: true }))}
             />
-            <SettingsSelect<Choice | ""> label={`Routing for ${row.name}`} value={choice ?? ""} disabled={locked}
+            <SettingsSelect<Choice | ""> label={`Routing for ${name}`} value={choice ?? ""} disabled={locked}
               options={[...(current === "custom" ? [{ value: "" as const, label: "Custom order (current)" }] : []),
                 ...(routingOff ? ["off"] as const : ["default", "auto", "off"] as const).map(value => ({ value, label: value === "default"
                   ? `${choiceLabels.default} (${defaultLabels[preview.default].toLowerCase()})` : choiceLabels[value] }))]}
               onValueChange={value => value && setDrafts(all => ({ ...all, [row.agent]: value }))} />
             <SettingsAction label={choice && choice !== current
-              ? `Apply ${choiceLabels[choice].toLowerCase()} to ${row.name}${current === "custom" ? ". This replaces its custom order" : ""}. Threads already pinned keep their account.`
-              : `Choose a routing setting for ${row.name} to apply it.`}
-              actionLabel={`Apply to ${row.name}`} disabled={locked || !choice || choice === current}
+              ? `Apply ${choiceLabels[choice].toLowerCase()} to ${name}${current === "custom" ? ". This replaces its custom order" : ""}. Threads already pinned keep their account.`
+              : `Choose a routing setting for ${name} to apply it.`}
+              actionLabel={`Apply to ${name}`} disabled={locked || !choice || choice === current}
               onPress={() => !locked && choice && choice !== current && void perform(async () => {
                 await setMode({ targetRevision, agent: row.agent, revision: row.revision, mode: choice });
-                const refreshed = active.current && await read();
+                const refreshed = active.current && await read({ agent: row.agent, field: "mode" });
                 if (active.current) onModeChanged?.(row.agent);
-                if (refreshed && active.current) setNotice({ message: `${row.name}: ${choiceLabels[choice]} saved.`, error: false });
-              }, error => setNotice({ message: message(error, `Could not change ${row.name}.`), error: true }))} />
+                if (refreshed && active.current) setNotice({ message: `${name}: ${choiceLabels[choice]} saved.`, error: false });
+              }, error => setNotice({ message: message(error, `Could not change ${name}.`), error: true }))} />
             {!routingOff && (readyAccounts.length > 0) && <>
               <SettingsSelect<string>
-                label={`Pin ${row.name} to an account or provider`}
+                label={`Pin ${name} to an account or provider`}
                 value={pinChoice}
                 disabled={locked}
                 options={[
@@ -278,8 +309,8 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
                 onValueChange={value => setPinDrafts(all => ({ ...all, [row.agent]: value }))}
               />
               <SettingsAction
-                label={`Pin ${row.name} to the selected account or provider.`}
-                actionLabel={`Pin ${row.name}`}
+                label={`Pin ${name} to the selected account or provider.`}
+                actionLabel={`Pin ${name}`}
                 disabled={locked || !pinChoice}
                 onPress={() => !locked && pinChoice && void perform(async () => {
                   const routes = pinChoice.startsWith("provider:")
@@ -291,10 +322,10 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
                   if (!routes.length) return;
                   await assign({ targetRevision, agent: row.agent, revision: row.revision, routes });
                   setPinDrafts(all => { const next = { ...all }; delete next[row.agent]; return next; });
-                  const refreshed = active.current && await read();
+                  const refreshed = active.current && await read({ agent: row.agent, field: "mode" });
                   if (active.current) onModeChanged?.(row.agent);
-                  if (refreshed && active.current) setNotice({ message: `${row.name} pinned.`, error: false });
-                }, error => setNotice({ message: message(error, `Could not pin ${row.name}.`), error: true }))}
+                  if (refreshed && active.current) setNotice({ message: `${name} pinned.`, error: false });
+                }, error => setNotice({ message: message(error, `Could not pin ${name}.`), error: true }))}
               />
             </>}
           </>}

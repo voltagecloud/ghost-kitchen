@@ -4,7 +4,7 @@ import { View } from "react-native";
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch, TextInput } from "@getpaseo/plugin/client/ui";
 import { agentEfforts, agentRuntimes, type AgentRuntime, type AgentEffort } from "../shared/agent-settings";
-import { WorkerAccountList } from "./hosted-accounts";
+import { WorkerAccountList, type LevelUpdate } from "./hosted-accounts";
 import { registeredApply, registeredList, registeredRead, registeredSettings, type RegisteredAgents, type RegisteredSettings, type RegisteredSummary } from "../shared/registered-settings";
 
 type Theme = PluginSurfaceProps["theme"] | undefined;
@@ -18,7 +18,7 @@ function Announce({ notice, label }: { notice: Notice; label: string }) {
 }
 
 /** Remount per Ghost Kitchen connection (`key`), so no list outlives its target. */
-type Props = { snapshot?: HostedAccounts; orderVersions?: Record<string, number>; onAssigned?: () => void; targetRevision: string; disabled: boolean; theme?: Theme };
+type Props = { levelUpdate?: LevelUpdate; snapshot?: HostedAccounts; orderVersions?: Record<string, number>; onAssigned?: () => void; targetRevision: string; disabled: boolean; theme?: Theme };
 export function RegisteredSettingsEditor(props: Props) {
   const list = useRpc(registeredList);
   const [found, setFound] = useState<RegisteredAgents | null>(null);
@@ -58,7 +58,7 @@ export function RegisteredSettingsEditor(props: Props) {
     <SettingsAction label="Find agents registered to your owner identity on this relay." actionLabel="Refresh registered agents" disabled={choosing} onPress={() => void discover()} />
     <Announce notice={notice} label="Registered agents" />
     {selected && <Editor key={agent} targetRevision={props.targetRevision} agent={agent} name={selected.name} disabled={props.disabled} theme={props.theme} onLocked={setEditorLocked} />}
-    {selected && <WorkerAccountList snapshot={props.snapshot} onAssigned={props.onAssigned} key={`accounts-${agent}-${props.orderVersions?.[agent] ?? 0}`} targetRevision={props.targetRevision} agent={agent} name={selected.name} disabled={props.disabled} />}
+    {selected && <WorkerAccountList levelUpdate={props.levelUpdate} snapshot={props.snapshot} onAssigned={props.onAssigned} key={`accounts-${agent}-${props.orderVersions?.[agent] ?? 0}`} targetRevision={props.targetRevision} agent={agent} name={selected.name} disabled={props.disabled} />}
   </SettingsCard></SettingsSection>;
 }
 /** A refused apply that a retry cannot fix: the registration changed since it was read. */
