@@ -791,6 +791,10 @@ test("a verified child opens in Paseo even before the bridge records its thread"
   role = "member";
   assert.deepEqual(await verify(permission), { role: "member" });
   assert.deepEqual(await verify({ ...permission, root: hex(43) }), { role: null });
+  onLookup = () => { child.metadata["buzz-channels.thread"] = link(id(3), hex(43)); };
+  assert.deepEqual(await verify(permission), { role: null }, "route changed while verifying provider");
+  onLookup = undefined;
+  child.metadata["buzz-channels.thread"] = link(id(3), hex(42));
   child.background = true;
   assert.deepEqual(await verify(permission), { role: null });
   delete child.background;
@@ -1001,7 +1005,7 @@ for (const compact of [true, false]) test("Workspaces checks access before Open,
   await press("Retry");
   assert.match(action("Open").props.hint, /Workspace requests → Invited workspaces/);
   await app.publish("channels.activity", { ...activity, channels: [
-    { ...quiet, path: directory, directory: "@" + entry.channel, older: [thread(42), { ...thread(43), rootPreview: "[order-up-worker run=sample]" }] }, payments,
+    { ...quiet, path: directory, directory: "@" + entry.channel, older: [thread(42), { ...thread(44), workspaceKnown: false }, { ...thread(43), rootPreview: "[order-up-worker run=sample]" }] }, payments,
   ] });
   await press("Show threads");
   assert.deepEqual(screen.root.findAllByType("SettingsAction").filter(n => n.props.actionLabel === "Open thread")

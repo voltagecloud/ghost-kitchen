@@ -20,7 +20,7 @@ function Destination({ entry, host, navigation, open, openScreen, activity }: Pi
   const summary = activity?.status === "live" && activity.channels.find(row =>
     row.channel === entry.channel && row.path === entry.directory);
   const threads = summary ? [...summary.threads, ...(summary.older ?? [])].filter(t =>
-    t.openable && !isOrderUpWorkerText(t.rootPreview) && (!t.workspace || t.workspace === summary.slug)) : [];
+    t.openable && t.workspaceKnown !== false && !isOrderUpWorkerText(t.rootPreview) && (!t.workspace || t.workspace === summary.slug)) : [];
   return <><SettingsAction label={entry.name} actionLabel="Open" disabled={!ref || !navigation}
     hint={!navigation ? "Update Paseo to open here." : !ref ? "Waiting for hosted sync. Check again shortly." :
       entry.guest ? "Guest · read only" : entry.directory.endsWith("/@" + entry.channel) ?

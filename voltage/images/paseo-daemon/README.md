@@ -771,6 +771,8 @@ Personal assistant chats, internal jobs and tool activity do not become channel 
 Use **Workspaces → Channel activity → Show threads** to see recent conversations and up to 32 quieter ones from the last seven days.
 This list uses the bounded activity read, so busy channels can omit older conversations. Use **Import session → Show all** for deeper history.
 **Open thread** verifies access again and opens the conversation. Expanding the list alone does not revive archived sessions.
+When only a reply is recent, discovery waits for the root check before offering the thread.
+Automatic import and channel activity skip internal worker roots even when another member started the job.
 
 Each member needs the shared-aware CLI, a synced workspace directory and the channels plugin enabled on their paired daemon.
 If the directory has not been created yet, Paseo rejects the import and the watcher retries. After membership loss the next successful listing stops reads.

@@ -230,7 +230,9 @@ function reads() {
   if (has("paseo", "workspace", "list")) {
     log("ok");
     const workspaces = w.channels.map((c) => ({ directory: c.directory, channel: c.channel, name: c.name, slug: c.slug ?? c.directory }));
-    return out(args.includes("--with-shared") ? { workspaces, shared: [] } : workspaces);
+    const owned = workspaces.filter(c => !c.directory.startsWith("@"));
+    const shared = workspaces.filter(c => c.directory.startsWith("@"));
+    return out(args.includes("--with-shared") ? { workspaces: owned, shared } : owned);
   }
   // `buzz paseo workspace activity --channel C --owner O...`
   if (has("paseo", "workspace", "activity")) {

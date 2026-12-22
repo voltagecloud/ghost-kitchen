@@ -397,7 +397,9 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
     const workspaces = (await listWorkspaces()).filter((ws) => ws.channel.toLowerCase() === channel);
     if (workspaces.length === 0) throw new Error(`no Paseo workspace is bound to channel ${channel}`);
     const event = await readRoot(channel, root);
-    if (!revive && isOrderUpWorkerText(event.content) && (event.pubkey === owner || event.pubkey === await gateway())) {
+    // A teammate's job is internal on recipient daemons too. Leave the
+    // explicit open path and its separate managed-agent checks intact.
+    if (!revive && isOrderUpWorkerText(event.content)) {
       return { agentId: null, imported: false, background: true };
     }
     // A root the owner or the gateway started in a workspace names it;

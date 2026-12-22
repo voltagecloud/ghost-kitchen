@@ -270,7 +270,7 @@ await feed.close();
       rootReads.push(event);
       if (rootFails) return { code: 2, stdout: "" };
       const signer = event === oldRoot ? gateway : alice;
-      return { code: 0, stdout: JSON.stringify([{ id: event, pubkey: signer, kind: 9, created_at: 1, content: "Old", tags: [["h", channel], ["paseo-workspace", "payments"]] }]) };
+      return { code: 0, stdout: JSON.stringify([{ id: event, pubkey: signer, kind: 9, created_at: 1, content: event === strangerRoot ? "[order-up-worker run=sample]" : "Old", tags: [["h", channel], ["paseo-workspace", "payments"]] }]) };
     }
     if (args.includes("messages")) return { code: 0, stdout: JSON.stringify([replyTo(oldRoot, hex(52)), replyTo(strangerRoot, hex(53))]) };
     return feedExec(command, args);
@@ -285,6 +285,7 @@ await feed.close();
   await old.refresh();
   assert.equal(rootReads.length, 4, "each root is read until it succeeds, then remembered");
   assert.deepEqual(old.current().channels[0].threads.map((entry) => entry.workspaceKnown), [true, true]);
+  assert.equal(old.current().channels[0].threads.find(t => t.root === strangerRoot).openable, false);
   await old.close();
   // Roots that keep failing do not hold the read budget: a root never read
   // goes first on the next refresh. Until its read succeeds, a root's

@@ -64,6 +64,7 @@ async function fixture({ listing, viewer = owner } = {}) {
       const listed = f.listing();
       return ok(Array.isArray(listed) ? listed : listed.workspaces);
     }
+    if (line === "--format compact users get") return ok([{ pubkey: hex(900) }]);
     if (line.startsWith("--format json messages get")) {
       const channel = args[args.indexOf("--channel") + 1];
       f.reads.push(channel);
@@ -1427,6 +1428,8 @@ test("three member instances discover shared conversations without mentions, eve
     return { member, f };
   }));
   const source = clients[0].f;
+  source.root(shared, NOW - 4, owner);
+  source.events[shared].at(-1).content = "[order-up-worker run=sample role=implement] private job";
   const channelRoot = source.root(shared, NOW - 3, owner);
   const agentRoot = source.root(shared, NOW - 2, owner);
   source.events[shared].push({ id: hex(800), pubkey: hex(801), kind: 9, created_at: NOW - 1,
