@@ -462,8 +462,7 @@ async fn replace_parameterized_event_in_transaction_impl(
         .execute(tx.conn())
         .await?;
     let written: Result<bool> = async {
-        let tags_json = serde_json::to_value(&event.tags)?;
-        crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
+        crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &event.tags)
             .await?;
         if existing.is_some() {
             let previous_nip_rs_hard_delete: Option<String> = if is_nip_rs {
@@ -519,7 +518,7 @@ async fn replace_parameterized_event_in_transaction_impl(
         .bind(pubkey_bytes.as_slice())
         .bind(created_at)
         .bind(kind_i32)
-        .bind(&tags_json)
+        .bind(sqlx::types::Json(&event.tags))
         .bind(&event.content)
         .bind(sig_bytes.as_slice())
         .bind(received_at)
@@ -717,9 +716,11 @@ impl Db {
                     }
                 }
 
-                let tags_json = serde_json::to_value(&event.tags)?;
                 crate::channel_members::guard_channel_roster_event(
-                    &mut tx, kind_i32, channel_id, &tags_json,
+                    &mut tx,
+                    kind_i32,
+                    channel_id,
+                    &event.tags,
                 )
                 .await?;
 
@@ -752,7 +753,7 @@ impl Db {
                 .bind(pubkey_bytes.as_slice())
                 .bind(created_at)
                 .bind(kind_i32)
-                .bind(&tags_json)
+                .bind(sqlx::types::Json(&event.tags))
                 .bind(&event.content)
                 .bind(sig_bytes.as_slice())
                 .bind(received_at)

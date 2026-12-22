@@ -39,7 +39,8 @@ use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use nostr::PublicKey;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 // ── Error type ────────────────────────────────────────────────────────────────
 
@@ -54,13 +55,70 @@ pub struct DenySetFull;
 
 // ── Per-issuer shard ──────────────────────────────────────────────────────────
 
-/// One issuer's worth of deny entries and jti deduplication state.
-///
-/// Reserve and commit each take the shard mutex separately; the pending slot
-/// held between them keeps the jti and deny entry both-or-neither.
+/// Marks an issuer shard poisoned if a shard mutation unwinds via panic,
+/// preserving the fail-closed poison semantics of the former per-shard `Mutex`
+/// without imposing an exclusive lock on `is_denied` readers.
+struct PoisonOnUnwind<'a> {
+    poisoned: &'a AtomicBool,
+    armed: bool,
+}
+
+impl<'a> PoisonOnUnwind<'a> {
+    fn new(poisoned: &'a AtomicBool) -> Self {
+        Self {
+            poisoned,
+            armed: true,
+        }
+    }
+
+    fn defuse(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PoisonOnUnwind<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.poisoned.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// One issuer's worth of deny entries and jti deduplication state, protected by
+/// DashMap's bucket RwLock (shared reads for `is_denied`, exclusive writes for
+/// mutations) and a per-shard poison flag for fail-closed panic handling.
 struct IssuerShard {
-    /// Active deny entries: hex-encoded pubkey → until.
-    entries: HashMap<String, DateTime<Utc>>,
+    poisoned: AtomicBool,
+    state: IssuerShardState,
+}
+
+impl IssuerShard {
+    fn new(capacity: usize) -> Self {
+        Self {
+            poisoned: AtomicBool::new(false),
+            state: IssuerShardState::new(capacity),
+        }
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    fn mutate<R>(&mut self, f: impl FnOnce(&mut IssuerShardState) -> R) -> R {
+        let guard = PoisonOnUnwind::new(&self.poisoned);
+        let out = f(&mut self.state);
+        guard.defuse();
+        out
+    }
+}
+
+/// Mutable state owned by an [`IssuerShard`].
+///
+/// Reserve and commit each take the shard write lock separately; the pending
+/// slot held between them keeps the jti and deny entry both-or-neither.
+struct IssuerShardState {
+    /// Active deny entries: 32-byte x-only pubkey → until.
+    entries: HashMap<[u8; 32], DateTime<Utc>>,
     /// Reserved jtis: jti string → effective_expiry.  Expired jtis are evicted
     /// when the jti budget is full so the map never grows to replay-corpus size.
     jtis: HashMap<String, DateTime<Utc>>,
@@ -79,10 +137,10 @@ struct IssuerShard {
     /// Target keys of uncommitted reservations, with their count.  A key not
     /// in `entries` occupies one entry slot however many reservations name it.
     /// Eviction keeps entries for these keys so commit never needs a new slot.
-    pending_keys: HashMap<String, usize>,
+    pending_keys: HashMap<[u8; 32], usize>,
 }
 
-impl IssuerShard {
+impl IssuerShardState {
     fn new(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
@@ -133,10 +191,10 @@ impl IssuerShard {
         full(self)
     }
 
-    /// True if `(iss, pubkey_hex)` has an active deny entry (`now < until`).
-    fn is_denied(&self, pubkey_hex: &str, now: DateTime<Utc>) -> bool {
+    /// True if `(iss, pubkey)` has an active deny entry (`now < until`).
+    fn is_denied(&self, pubkey: &[u8; 32], now: DateTime<Utc>) -> bool {
         self.entries
-            .get(pubkey_hex)
+            .get(pubkey)
             .map(|until| now < *until)
             .unwrap_or(false)
     }
@@ -148,7 +206,7 @@ impl IssuerShard {
     fn reserve(
         &mut self,
         jti: &str,
-        pubkey_hex: &str,
+        pubkey: [u8; 32],
         now: DateTime<Utc>,
     ) -> Result<(), ReserveError> {
         // Replay check: a live or pending jti → AuthorizationDenied.  An
@@ -171,25 +229,25 @@ impl IssuerShard {
         }
 
         // Entry capacity: an existing or already-pending key needs no new slot.
-        if !self.entries.contains_key(pubkey_hex)
-            && !self.pending_keys.contains_key(pubkey_hex)
+        if !self.entries.contains_key(&pubkey)
+            && !self.pending_keys.contains_key(&pubkey)
             && self.full_after_eviction(now, |s| s.entry_slots() >= s.capacity)
         {
             return Err(ReserveError::CapacityExceeded);
         }
 
         self.pending_jtis.insert(jti.to_owned());
-        *self.pending_keys.entry(pubkey_hex.to_owned()).or_default() += 1;
+        *self.pending_keys.entry(pubkey).or_default() += 1;
         Ok(())
     }
 
     /// Drop a pending reservation's hold on its jti and key.
-    fn release(&mut self, jti: &str, pubkey_hex: &str) {
+    fn release(&mut self, jti: &str, pubkey: &[u8; 32]) {
         self.pending_jtis.remove(jti);
-        if let Some(count) = self.pending_keys.get_mut(pubkey_hex) {
+        if let Some(count) = self.pending_keys.get_mut(pubkey) {
             *count -= 1;
             if *count == 0 {
-                self.pending_keys.remove(pubkey_hex);
+                self.pending_keys.remove(pubkey);
             }
         }
     }
@@ -200,15 +258,15 @@ impl IssuerShard {
         &mut self,
         jti: &str,
         jti_effective_expiry: DateTime<Utc>,
-        pubkey_hex: &str,
+        pubkey: [u8; 32],
         until: DateTime<Utc>,
     ) {
-        self.release(jti, pubkey_hex);
-        let effective_until = match self.entries.get(pubkey_hex) {
+        self.release(jti, &pubkey);
+        let effective_until = match self.entries.get(&pubkey) {
             Some(&existing) => existing.max(until),
             None => until,
         };
-        self.entries.insert(pubkey_hex.to_owned(), effective_until);
+        self.entries.insert(pubkey, effective_until);
         self.jtis.insert(jti.to_owned(), jti_effective_expiry);
     }
 
@@ -220,24 +278,24 @@ impl IssuerShard {
     /// key is new and the shard is full even after eviction.
     fn merge_entry(
         &mut self,
-        pubkey_hex: &str,
+        pubkey: [u8; 32],
         until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<(), CapacityExceeded> {
         // Overwriting an existing (active or expired) entry never grows the
         // map, and a pending key already holds the slot this entry fills.
-        if !self.entries.contains_key(pubkey_hex)
-            && !self.pending_keys.contains_key(pubkey_hex)
+        if !self.entries.contains_key(&pubkey)
+            && !self.pending_keys.contains_key(&pubkey)
             && self.full_after_eviction(now, |s| s.entry_slots() >= s.capacity)
         {
             return Err(CapacityExceeded);
         }
 
-        let effective_until = match self.entries.get(pubkey_hex) {
+        let effective_until = match self.entries.get(&pubkey) {
             Some(&existing) => existing.max(until),
             None => until,
         };
-        self.entries.insert(pubkey_hex.to_owned(), effective_until);
+        self.entries.insert(pubkey, effective_until);
         Ok(())
     }
 }
@@ -248,37 +306,34 @@ impl IssuerShard {
 /// dropping it uncommitted (any error, or a cancelled future) frees the slot.
 #[must_use = "dropping a reservation releases it"]
 pub(crate) struct Reservation {
-    shards: Arc<DashMap<String, Mutex<IssuerShard>>>,
+    shards: Arc<DashMap<String, IssuerShard>>,
     issuer: String,
     jti: String,
     /// `None` once committed.
-    pubkey_hex: Option<String>,
+    pubkey: Option<[u8; 32]>,
 }
 
 impl Reservation {
     /// Record the jti and max-merge the deny entry.  Cannot fail on capacity.
     pub(crate) fn commit(mut self, jti_effective_expiry: DateTime<Utc>, until: DateTime<Utc>) {
-        let pubkey_hex = self
-            .pubkey_hex
-            .take()
-            .expect("reservation not yet committed");
-        self.with_shard(|shard| shard.commit(&self.jti, jti_effective_expiry, &pubkey_hex, until));
+        let pubkey = self.pubkey.take().expect("reservation not yet committed");
+        self.with_shard(|state| state.commit(&self.jti, jti_effective_expiry, pubkey, until));
     }
 
     /// Shards are never removed, so the reserved shard exists.  A poisoned
-    /// lock is entered anyway: `is_denied` already fails closed for it, and
-    /// release must not panic in `Drop`.
-    fn with_shard(&self, f: impl FnOnce(&mut IssuerShard)) {
-        if let Some(shard) = self.shards.get(&self.issuer) {
-            f(&mut shard.lock().unwrap_or_else(|e| e.into_inner()));
+    /// shard is still entered for cleanup: `is_denied` already fails closed
+    /// for it, and release must not panic in `Drop`.
+    fn with_shard(&self, f: impl FnOnce(&mut IssuerShardState)) {
+        if let Some(mut shard) = self.shards.get_mut(&self.issuer) {
+            shard.mutate(f);
         }
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if let Some(pubkey_hex) = self.pubkey_hex.take() {
-            self.with_shard(|shard| shard.release(&self.jti, &pubkey_hex));
+        if let Some(pubkey) = self.pubkey.take() {
+            self.with_shard(|state| state.release(&self.jti, &pubkey));
         }
     }
 }
@@ -327,9 +382,10 @@ pub enum CrossPodMergeResult {
 /// enforcement) calls `is_denied` from HTTP admission without any WS coupling.
 #[derive(Clone)]
 pub struct NipFiDenyMap {
-    /// Per-issuer shards.  Each shard owns its own Mutex so cross-issuer
-    /// capacity exhaustion is impossible to cause cross-issuer denial.
-    shards: Arc<DashMap<String, Mutex<IssuerShard>>>,
+    /// Per-issuer shards.  DashMap's bucket RwLock allows concurrent `is_denied`
+    /// readers without a nested per-shard Mutex; cross-issuer capacity stays
+    /// strictly isolated per `IssuerShard`.
+    shards: Arc<DashMap<String, IssuerShard>>,
     /// Default per-issuer capacity, used when no issuer-specific override exists.
     default_capacity: usize,
 }
@@ -352,9 +408,9 @@ impl NipFiDenyMap {
     /// A zero capacity would make every command a 503; callers must validate
     /// before construction.
     pub fn new(default_capacity: usize, issuer_capacities: Vec<IssuerCapacity>) -> Self {
-        let shards: DashMap<String, Mutex<IssuerShard>> = DashMap::new();
+        let shards: DashMap<String, IssuerShard> = DashMap::new();
         for ic in issuer_capacities {
-            shards.insert(ic.issuer, Mutex::new(IssuerShard::new(ic.capacity)));
+            shards.insert(ic.issuer, IssuerShard::new(ic.capacity));
         }
         Self {
             shards: Arc::new(shards),
@@ -367,15 +423,18 @@ impl NipFiDenyMap {
     /// Used by S4 (WS admission step 6) and S5 (HTTP admission step 5).
     /// [FI-TRACE-DENY-SET]
     ///
-    /// Fails **closed**: a poisoned shard lock returns `true` (deny) so that a
-    /// damaged shard cannot silently admit a denied pubkey.
+    /// Uses a shared `DashMap::get` read lock and 32-byte key lookup with zero
+    /// heap allocation.  Fails **closed**: a poisoned shard returns `true`
+    /// (deny) so that a damaged shard cannot silently admit a denied pubkey.
     pub fn is_denied(&self, issuer: &str, pubkey: &PublicKey, now: DateTime<Utc>) -> bool {
-        let pubkey_hex = pubkey.to_hex();
         match self.shards.get(issuer) {
-            Some(shard) => shard
-                .lock()
-                .map(|guard| guard.is_denied(&pubkey_hex, now))
-                .unwrap_or(true), // poisoned shard → fail closed (deny)
+            Some(shard) => {
+                if shard.is_poisoned() {
+                    true // poisoned shard → fail closed (deny)
+                } else {
+                    shard.state.is_denied(pubkey.as_bytes(), now)
+                }
+            }
             None => false,
         }
     }
@@ -397,20 +456,27 @@ impl NipFiDenyMap {
         pubkey: &PublicKey,
         now: DateTime<Utc>,
     ) -> Result<Reservation, ReserveError> {
-        let pubkey_hex = pubkey.to_hex();
-        let shard = self
-            .shards
-            .entry(issuer.to_owned())
-            .or_insert_with(|| Mutex::new(IssuerShard::new(self.default_capacity)));
-        shard
-            .lock()
-            .map_err(|_| ReserveError::CapacityExceeded)? // poisoned = fail closed
-            .reserve(jti, &pubkey_hex, now)?;
+        let pubkey_bytes = pubkey.to_bytes();
+        if let Some(mut shard) = self.shards.get_mut(issuer) {
+            if shard.is_poisoned() {
+                return Err(ReserveError::CapacityExceeded); // poisoned = fail closed
+            }
+            shard.mutate(|state| state.reserve(jti, pubkey_bytes, now))?;
+        } else {
+            let mut shard = self
+                .shards
+                .entry(issuer.to_owned())
+                .or_insert_with(|| IssuerShard::new(self.default_capacity));
+            if shard.is_poisoned() {
+                return Err(ReserveError::CapacityExceeded); // poisoned = fail closed
+            }
+            shard.mutate(|state| state.reserve(jti, pubkey_bytes, now))?;
+        }
         Ok(Reservation {
             shards: Arc::clone(&self.shards),
             issuer: issuer.to_owned(),
             jti: jti.to_owned(),
-            pubkey_hex: Some(pubkey_hex),
+            pubkey: Some(pubkey_bytes),
         })
     }
 
@@ -451,30 +517,29 @@ impl NipFiDenyMap {
         until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> CrossPodMergeResult {
-        let pubkey_hex = pubkey.to_hex();
         // Only operate on pre-configured shards — never allocate for unknown issuers.
-        match self.shards.get(issuer) {
+        match self.shards.get_mut(issuer) {
             None => CrossPodMergeResult::UnknownIssuer,
-            Some(shard) => match shard.lock() {
-                Err(_) => {
-                    // Shard is poisoned — we cannot obtain the lock.  A poisoned
-                    // mutex already causes `is_denied` to return `true` (the
-                    // `unwrap_or(true)` path), so the issuer is implicitly
-                    // fail-closed without any explicit write.
+            Some(mut shard) => {
+                if shard.is_poisoned() {
+                    // Shard is poisoned — `is_denied` already returns `true`,
+                    // so the issuer is implicitly fail-closed without any
+                    // explicit write.
                     CrossPodMergeResult::ShardPoisoned
-                }
-                Ok(mut guard) => match guard.merge_entry(&pubkey_hex, until, now) {
-                    Ok(()) => CrossPodMergeResult::Merged,
-                    Err(CapacityExceeded) => {
-                        // Cannot record the deny entry — return the outcome so
-                        // the caller can close the delivered target's sessions
-                        // and report/metric the capacity miss.  No issuer-wide
-                        // denial is synthesized; active entries are preserved.
-                        // [NIP-FI.md:306-336]
-                        CrossPodMergeResult::CapacityExceeded
+                } else {
+                    match shard.mutate(|state| state.merge_entry(pubkey.to_bytes(), until, now)) {
+                        Ok(()) => CrossPodMergeResult::Merged,
+                        Err(CapacityExceeded) => {
+                            // Cannot record the deny entry — return the outcome so
+                            // the caller can close the delivered target's sessions
+                            // and report/metric the capacity miss.  No issuer-wide
+                            // denial is synthesized; active entries are preserved.
+                            // [NIP-FI.md:306-336]
+                            CrossPodMergeResult::CapacityExceeded
+                        }
                     }
-                },
-            },
+                }
+            }
         }
     }
 
@@ -483,16 +548,15 @@ impl NipFiDenyMap {
         pubkey.to_hex()
     }
 
-    /// Poisons `iss`'s shard mutex so tests outside this crate can drive the
-    /// fail-closed `ShardPoisoned` paths.
+    /// Poisons `iss`'s shard via a real unwind panic so tests outside this
+    /// crate can drive the fail-closed `ShardPoisoned` paths.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn poison_shard_for_test(&self, iss: &str) {
         let shards = Arc::clone(&self.shards);
         let iss = iss.to_owned();
         let _ = std::thread::spawn(move || {
-            let shard = shards.get(&iss).expect("shard must exist");
-            let _guard = shard.lock();
-            panic!("intentional shard poison (test)");
+            let mut shard = shards.get_mut(&iss).expect("shard must exist");
+            shard.mutate(|_| panic!("intentional shard poison (test)"));
         })
         .join();
     }
@@ -824,13 +888,11 @@ mod tests {
         let m_clone = std::sync::Arc::clone(&m);
         let k = key();
 
-        // Poison the real IssuerShard by spawning a thread that acquires the
-        // shard Mutex (which wraps a real IssuerShard) and then panics.
-        // A thread panic while holding a Mutex guard poisons the mutex.
+        // Poison the real IssuerShard by spawning a thread that mutates the
+        // shard and panics mid-mutation.
         let _ = std::thread::spawn(move || {
-            let shard_ref = m_clone.shards.get(iss).expect("shard must exist");
-            let _guard = shard_ref.lock().expect("lock acquired");
-            panic!("intentional poison");
+            let mut shard_ref = m_clone.shards.get_mut(iss).expect("shard must exist");
+            shard_ref.mutate(|_| panic!("intentional poison"));
         })
         .join(); // Err(_) expected — that's the proof the thread panicked.
 
@@ -1141,9 +1203,8 @@ mod tests {
 
         // Poison the shard.
         let _ = std::thread::spawn(move || {
-            let shard_ref = m_clone.shards.get(iss).expect("shard must exist");
-            let _guard = shard_ref.lock().expect("lock acquired");
-            panic!("intentional poison for remote_merge test");
+            let mut shard_ref = m_clone.shards.get_mut(iss).expect("shard must exist");
+            shard_ref.mutate(|_| panic!("intentional poison for remote_merge test"));
         })
         .join();
 
@@ -1217,7 +1278,7 @@ mod tests {
         );
 
         // Confirm the shard's JTI count is exactly at the ceiling.
-        let live_jtis = m.shards.get(iss()).unwrap().lock().unwrap().jtis.len();
+        let live_jtis = m.shards.get(iss()).unwrap().state.jtis.len();
         assert_eq!(
             live_jtis, 4,
             "shard must have exactly 4 live JTIs (ceiling), found {live_jtis}"
@@ -1296,14 +1357,13 @@ mod tests {
         // jti-X must NOT be recorded in the JTI set.
         {
             let shard = m.shards.get(iss()).unwrap();
-            let guard = shard.lock().unwrap();
             assert!(
-                !guard.jtis.contains_key("jti-X"),
+                !shard.state.jtis.contains_key("jti-X"),
                 "jti-X must be absent from JTI set after budget rejection"
             );
             // The deny deadline must NOT have been extended (still t0+10s from
             // the last successful insert — the max-merge should not have applied X).
-            let stored_until = *guard.entries.get(&k.to_hex()).unwrap();
+            let stored_until = *shard.state.entries.get(k.as_bytes()).unwrap();
             assert_eq!(
                 stored_until, deny_deadline,
                 "deny deadline must not be extended by a rejected JTI-budget command"
@@ -1331,9 +1391,8 @@ mod tests {
         // jti-X is now in the JTI set.
         {
             let shard = m.shards.get(iss()).unwrap();
-            let guard = shard.lock().unwrap();
             assert!(
-                guard.jtis.contains_key("jti-X"),
+                shard.state.jtis.contains_key("jti-X"),
                 "jti-X must be present after successful retry"
             );
         }
@@ -1389,9 +1448,12 @@ mod tests {
             .expect("k2");
 
         let shard = m.shards.get(iss()).unwrap();
-        let guard = shard.lock().unwrap();
-        assert_eq!(guard.entries.len(), 2, "below capacity: no entry sweep");
-        assert_eq!(guard.jtis.len(), 2, "below capacity: no jti sweep");
+        assert_eq!(
+            shard.state.entries.len(),
+            2,
+            "below capacity: no entry sweep"
+        );
+        assert_eq!(shard.state.jtis.len(), 2, "below capacity: no jti sweep");
     }
 
     #[test]
@@ -1463,5 +1525,91 @@ mod tests {
             "an expired entry must not hold the slot"
         );
         assert!(m.is_denied(iss(), &k_b, t_expired), "k_b must be denied");
+    }
+
+    #[test]
+    fn concurrent_is_denied_readers_observe_consistent_state() {
+        use std::sync::Barrier;
+
+        let m = Arc::new(NipFiDenyMap::new(
+            64,
+            vec![IssuerCapacity {
+                issuer: iss().to_owned(),
+                capacity: 64,
+            }],
+        ));
+        let now = Utc::now();
+        let until = now + Duration::seconds(300);
+        let denied_keys: Vec<PublicKey> = (0..16).map(|_| key()).collect();
+        let clean_keys: Vec<PublicKey> = (0..16).map(|_| key()).collect();
+
+        for (i, k) in denied_keys.iter().enumerate() {
+            m.atomic_reserve_and_insert(iss(), &format!("jti-r-{i}"), until, k, until, now)
+                .expect("seed denied key");
+        }
+
+        let n_readers = 8usize;
+        let barrier = Arc::new(Barrier::new(n_readers + 1));
+        std::thread::scope(|s| {
+            for _ in 0..n_readers {
+                let m = Arc::clone(&m);
+                let b = Arc::clone(&barrier);
+                let denied = &denied_keys;
+                let clean = &clean_keys;
+                s.spawn(move || {
+                    b.wait();
+                    for _ in 0..200 {
+                        for k in denied {
+                            assert!(m.is_denied(iss(), k, now));
+                        }
+                        for k in clean {
+                            assert!(!m.is_denied(iss(), k, now));
+                        }
+                    }
+                });
+            }
+
+            // Concurrent writer adding unrelated keys while readers hammer `is_denied`.
+            let extra_keys: Vec<PublicKey> = (0..16).map(|_| key()).collect();
+            barrier.wait();
+            for (i, k) in extra_keys.iter().enumerate() {
+                assert_eq!(
+                    m.merge_cross_pod_deny(iss(), k, until, now),
+                    CrossPodMergeResult::Merged,
+                    "concurrent merge {i} must succeed"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn dropping_reservation_during_external_unwind_releases_slot_without_poisoning() {
+        let m = Arc::new(NipFiDenyMap::new(
+            1,
+            vec![IssuerCapacity {
+                issuer: iss().to_owned(),
+                capacity: 1,
+            }],
+        ));
+        let now = Utc::now();
+        let until = now + Duration::seconds(300);
+        let (k1, k2) = (key(), key());
+
+        let m_clone = Arc::clone(&m);
+        let _ = std::thread::spawn(move || {
+            let _pending = m_clone
+                .reserve(iss(), "jti-unwind", &k1, now)
+                .expect("reserve slot");
+            panic!("external panic unrelated to shard mutation");
+        })
+        .join();
+
+        assert!(
+            !m.is_denied(iss(), &k1, now),
+            "external panic dropping Reservation must not poison the shard"
+        );
+        m.atomic_reserve_and_insert(iss(), "jti-after", until, &k2, until, now)
+            .expect("released slot must be reusable after external unwind");
+        assert!(m.is_denied(iss(), &k2, now));
     }
 }

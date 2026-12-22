@@ -147,11 +147,11 @@ impl AuthService {
         relay_url: &str,
     ) -> Result<AuthContext, AuthError> {
         // Verify NIP-42 signature (spawn_blocking for CPU-bound Schnorr verify)
-        let event_clone = auth_event.clone();
+        let pubkey = auth_event.pubkey;
         let challenge_owned = expected_challenge.to_string();
         let relay_owned = relay_url.to_string();
         tokio::task::spawn_blocking(move || {
-            verify_nip42_event(&event_clone, &challenge_owned, &relay_owned)
+            verify_nip42_event(&auth_event, &challenge_owned, &relay_owned)
         })
         .await
         .map_err(|_| AuthError::Internal("spawn_blocking panicked".into()))??;
@@ -159,7 +159,7 @@ impl AuthService {
         // In pure Nostr mode, all authenticated connections get full scopes.
         // Per-channel access is enforced by the relay's membership checks (NIP-29).
         Ok(AuthContext {
-            pubkey: auth_event.pubkey,
+            pubkey,
             scopes: Scope::all_known(),
             channel_ids: None,
             auth_method: AuthMethod::Nip42,

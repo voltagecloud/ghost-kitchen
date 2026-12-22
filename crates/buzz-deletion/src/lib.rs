@@ -1734,19 +1734,49 @@ async fn purge_redis_namespace(
     Ok(deleted)
 }
 
-fn scan_proves_absence(pages: &[(u64, Vec<String>)]) -> bool {
-    pages.last().is_some_and(|(cursor, _)| *cursor == 0)
-        && pages.iter().all(|(_, keys)| keys.is_empty())
+#[derive(Default)]
+struct ScanAbsenceFold {
+    saw_key: bool,
+    terminal_zero: bool,
 }
 
-async fn scan_redis_namespace(
+impl ScanAbsenceFold {
+    /// Observe one `(next_cursor, keys)` page. Returns `false` if a key was
+    /// found so the caller can bail immediately in O(1) memory.
+    fn push_page(&mut self, next_cursor: u64, keys: &[String]) -> bool {
+        if !keys.is_empty() {
+            self.saw_key = true;
+            self.terminal_zero = false;
+            return false;
+        }
+        self.terminal_zero = next_cursor == 0;
+        true
+    }
+
+    fn proves_absence(&self) -> bool {
+        !self.saw_key && self.terminal_zero
+    }
+}
+
+#[cfg(test)]
+fn scan_proves_absence(pages: &[(u64, Vec<String>)]) -> bool {
+    let mut fold = ScanAbsenceFold::default();
+    for (cursor, keys) in pages {
+        if !fold.push_page(*cursor, keys) {
+            return false;
+        }
+    }
+    fold.proves_absence()
+}
+
+async fn scan_redis_namespace_empty(
     connection: &mut deadpool_redis::Connection,
     pattern: &str,
-) -> Result<Vec<(u64, Vec<String>)>> {
+) -> Result<bool> {
     let mut cursor = 0u64;
-    let mut pages = Vec::new();
+    let mut fold = ScanAbsenceFold::default();
     loop {
-        let page: (u64, Vec<String>) = redis::cmd("SCAN")
+        let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
             .arg(cursor)
             .arg("MATCH")
             .arg(pattern)
@@ -1754,10 +1784,12 @@ async fn scan_redis_namespace(
             .arg(1000)
             .query_async(&mut **connection)
             .await?;
-        cursor = page.0;
-        pages.push(page);
+        if !fold.push_page(next, &keys) {
+            return Ok(false);
+        }
+        cursor = next;
         if cursor == 0 {
-            return Ok(pages);
+            return Ok(fold.proves_absence());
         }
     }
 }
@@ -1770,9 +1802,9 @@ async fn verify_redis_absence(
     let pattern = format!("buzz:{community}:*");
     // SCAN is weakly consistent. Two complete empty passes ensure a cursor
     // rollover or concurrent expiry cannot make one sparse pass look absent.
-    let first = scan_redis_namespace(&mut connection, &pattern).await?;
-    let second = scan_redis_namespace(&mut connection, &pattern).await?;
-    if scan_proves_absence(&first) && scan_proves_absence(&second) {
+    if scan_redis_namespace_empty(&mut connection, &pattern).await?
+        && scan_redis_namespace_empty(&mut connection, &pattern).await?
+    {
         Ok(())
     } else {
         Err(transient(
@@ -2739,12 +2771,21 @@ mod postgres_tests {
 
     #[test]
     fn redis_absence_requires_terminal_cursor_and_all_pages_empty() {
+        assert!(!scan_proves_absence(&[]));
         assert!(!scan_proves_absence(&[(9, Vec::new())]));
         assert!(!scan_proves_absence(&[
             (9, Vec::new()),
             (0, vec!["buzz:tenant:late".to_string()]),
         ]));
         assert!(scan_proves_absence(&[(9, Vec::new()), (0, Vec::new())]));
+
+        // Streaming fold bails immediately on the first non-empty page without
+        // waiting for cursor 0.
+        let mut fold = ScanAbsenceFold::default();
+        assert!(fold.push_page(42, &[]));
+        assert!(!fold.proves_absence());
+        assert!(!fold.push_page(99, &["buzz:tenant:live".to_string()]));
+        assert!(!fold.proves_absence());
     }
 
     async fn final_storage_verification_rejects_late_target_binding() {

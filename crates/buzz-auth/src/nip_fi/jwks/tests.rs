@@ -1696,12 +1696,12 @@ async fn key_set_serves_live_snapshot_under_reader_and_refresh_overlap() {
         );
     }
 
-    // Reader overlapping a refresh-mutex holder (what get_snapshot holds).
+    // Reader overlapping an in-flight refresh guard holder.
     {
-        let _refresh_holder = slot.refresh.lock().await;
+        let _refresh_holder = slot.try_begin_refresh().expect("claim refresh guard");
         assert!(
             source.key_set(issuer).is_some(),
-            "reader overlapping refresh-mutex holder must see the live snapshot"
+            "reader overlapping refresh guard holder must see the live snapshot"
         );
     }
 

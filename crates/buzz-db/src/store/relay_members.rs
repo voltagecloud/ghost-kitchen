@@ -1232,7 +1232,7 @@ pub(crate) async fn write_nip43_membership_snapshot(
     .bind(pubkey_bytes.as_slice())
     .bind(created_at)
     .bind(kind_i32)
-    .bind(serde_json::to_value(&event.tags)?)
+    .bind(sqlx::types::Json(&event.tags))
     .bind(&event.content)
     .bind(event.sig.serialize().as_slice())
     .bind(received_at)

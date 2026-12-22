@@ -33,8 +33,8 @@ use futures_util::StreamExt as _;
 use jsonwebtoken::jwk::JwkSet;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tracing::warn;
 use url::Url;
 
@@ -405,7 +405,6 @@ fn is_mesh_address_allowed(ip: &std::net::IpAddr) -> bool {
     }
 }
 
-#[derive(Clone)]
 struct CachedSnapshot {
     key_set: AssertionKeySet,
     fetched_at: DateTime<Utc>,
@@ -415,56 +414,59 @@ struct CachedSnapshot {
     content_digest: [u8; 32],
 }
 
-/// Per-issuer cache slot. The published snapshot lives outside the refresh
-/// mutex so the sync [`IssuerKeySource::key_set`] read path never contends
-/// with other readers or an in-flight refresh. Only `get_snapshot` writes
-/// `published`, and only while holding `refresh`, so writers stay serialized.
+/// RAII guard that resets `IssuerSlot::refresh_in_flight` on drop, including
+/// future cancellation or panic.
+struct RefreshGuard<'a>(&'a AtomicBool);
+
+impl Drop for RefreshGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Per-issuer cache slot. The published snapshot lives in a `watch::Sender`
+/// whose `borrow()` takes a shared read lock and returns an `Arc`-backed
+/// [`AssertionKeySet`] without deep cloning or taking a write lock on fresh
+/// cache hits. Single-flight refresh exclusion is an `AtomicBool` with an RAII
+/// reset guard, and only the guard holder advances `generation` and publishes
+/// refreshed snapshots.
 struct IssuerSlot {
-    refresh: Mutex<IssuerState>,
-    /// Held only for a clone or an assignment — never across an await.
-    published: std::sync::RwLock<Option<CachedSnapshot>>,
+    published: tokio::sync::watch::Sender<Option<Arc<CachedSnapshot>>>,
+    refresh_in_flight: AtomicBool,
+    /// Advances only when `content_digest` changes; never wraps (saturating).
+    generation: AtomicU64,
 }
 
 impl IssuerSlot {
     fn new() -> Self {
+        let (published, _rx) = tokio::sync::watch::channel(None);
         Self {
-            refresh: Mutex::new(IssuerState::new()),
-            published: std::sync::RwLock::new(None),
+            published,
+            refresh_in_flight: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
         }
     }
 
-    fn read_published(&self) -> std::sync::RwLockReadGuard<'_, Option<CachedSnapshot>> {
-        self.published.read().unwrap_or_else(|e| e.into_inner())
+    #[cfg(test)]
+    fn read_published(&self) -> tokio::sync::watch::Ref<'_, Option<Arc<CachedSnapshot>>> {
+        self.published.borrow()
     }
 
-    fn write_published(&self) -> std::sync::RwLockWriteGuard<'_, Option<CachedSnapshot>> {
-        self.published.write().unwrap_or_else(|e| e.into_inner())
+    fn try_begin_refresh(&self) -> Option<RefreshGuard<'_>> {
+        self.refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| RefreshGuard(&self.refresh_in_flight))
     }
 
-    /// Clones the published key set iff it is still before its hard deadline.
+    /// Returns a cheap `Arc`-backed clone of the published key set iff it is
+    /// still before its hard deadline.
     fn live_key_set(&self, now: DateTime<Utc>) -> Option<AssertionKeySet> {
-        self.read_published()
+        self.published
+            .borrow()
             .as_ref()
             .filter(|c| now < c.hard_deadline)
             .map(|c| c.key_set.clone())
-    }
-}
-
-struct IssuerState {
-    /// Advances only when `content_digest` changes; never wraps (saturating).
-    generation_counter: u64,
-    /// Owned permit for in-flight refresh. Held across the complete fetch +
-    /// snapshot commit; dropped automatically if the caller future is cancelled.
-    /// `try_lock_owned()` succeeds iff no refresh is in progress.
-    refresh_permit: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl IssuerState {
-    fn new() -> Self {
-        Self {
-            generation_counter: 0,
-            refresh_permit: Arc::new(tokio::sync::Mutex::new(())),
-        }
     }
 }
 
@@ -843,8 +845,8 @@ impl<F: JwksFetcher> ProductionJwksSource<F> {
             content_digest,
         };
         let slot = self.states.get(issuer).expect("issuer must be registered");
-        slot.refresh.lock().await.generation_counter = 1;
-        *slot.write_published() = Some(snapshot);
+        slot.generation.store(1, Ordering::Release);
+        slot.published.send_replace(Some(Arc::new(snapshot)));
     }
 
     async fn fetch_fresh(
@@ -914,51 +916,58 @@ impl<F: JwksFetcher> ProductionJwksSource<F> {
     pub async fn get_snapshot(&self, issuer: &str) -> Option<AssertionKeySet> {
         let slot = self.states.get(issuer)?;
         let config = self.configs.get(issuer)?;
-        let state = slot.refresh.lock().await;
 
         let now = (self.now_fn)();
-        let (needs_refresh, prev_digest) = {
-            let mut published = slot.write_published();
-            if published.as_ref().is_some_and(|c| now >= c.hard_deadline) {
-                *published = None;
+        // Fast path: shared read borrow only — zero write locks, zero async
+        // mutexes, and O(1) Arc clone on fresh cache hits.
+        {
+            let published = slot.published.borrow();
+            if let Some(cached) = published.as_ref() {
+                if now < cached.hard_deadline {
+                    let age_secs = (now - cached.fetched_at).num_seconds().max(0) as u64;
+                    if age_secs < config.contract.refresh_interval_seconds() {
+                        return Some(cached.key_set.clone());
+                    }
+                }
             }
+        }
+
+        // Claim the per-issuer single-flight refresh guard. Failure means
+        // another caller is already fetching; return the current live snapshot
+        // rather than starting a second fetch.
+        let Some(guard) = slot.try_begin_refresh() else {
+            return slot.live_key_set(now);
+        };
+
+        // Re-check under the single-flight guard: another refresher may have
+        // committed a fresh snapshot before we acquired the guard.
+        let (expired, prev_digest) = {
+            let published = slot.published.borrow();
             match published.as_ref() {
-                None => (true, None),
+                None => (false, None),
+                Some(cached) if now >= cached.hard_deadline => (true, None),
                 Some(cached) => {
                     let age_secs = (now - cached.fetched_at).num_seconds().max(0) as u64;
-                    (
-                        age_secs >= config.contract.refresh_interval_seconds(),
-                        Some(cached.content_digest),
-                    )
+                    if age_secs < config.contract.refresh_interval_seconds() {
+                        return Some(cached.key_set.clone());
+                    }
+                    (false, Some(cached.content_digest))
                 }
             }
         };
-
-        if !needs_refresh {
-            return slot.live_key_set(now);
+        if expired {
+            slot.published.send_replace(None);
         }
 
-        // Try to acquire the per-issuer refresh permit. Failure means another
-        // caller is already fetching; return the current snapshot rather than
-        // starting a second fetch.
-        let permit = match Arc::clone(&state.refresh_permit).try_lock_owned() {
-            Ok(g) => g,
-            Err(_) => return slot.live_key_set(now),
-        };
-
-        let prev_generation = state.generation_counter;
-        drop(state);
-
+        let prev_generation = slot.generation.load(Ordering::Acquire);
         let fresh = self.fetch_fresh(issuer, prev_digest, prev_generation).await;
 
-        // Re-acquire state to commit and release the permit atomically.
-        let mut state = slot.refresh.lock().await;
         if let Some((cached, new_generation)) = fresh {
-            state.generation_counter = new_generation;
-            *slot.write_published() = Some(cached);
+            slot.generation.store(new_generation, Ordering::Release);
+            slot.published.send_replace(Some(Arc::new(cached)));
         }
-        // Drop the permit only after the snapshot commit is visible.
-        drop(permit);
+        // Drop the refresh guard only after the snapshot commit is visible.
+        drop(guard);
         slot.live_key_set((self.now_fn)())
     }
 }

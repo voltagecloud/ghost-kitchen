@@ -1,11 +1,11 @@
 //! Bounded best-effort push production, strictly after event commit.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use buzz_core::CommunityId;
 use sqlx::{postgres::PgPoolOptions, PgPool};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -133,7 +133,12 @@ impl PushEnqueue {
     }
 
     pub(crate) async fn join(&self) {
-        if let Some(task) = self.task.lock().await.take() {
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
             if let Err(error) = task.await {
                 tracing::warn!(%error, "push enqueue worker failed");
             }

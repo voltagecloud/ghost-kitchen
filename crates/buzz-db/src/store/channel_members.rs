@@ -137,7 +137,7 @@ pub(crate) async fn acquire_channel_membership_lock(
 pub(crate) async fn validate_channel_roster_snapshot(
     tx: &mut AdmittedTx,
     channel_id: Uuid,
-    tags: &serde_json::Value,
+    tags: &nostr::Tags,
 ) -> Result<()> {
     let verdict: i32 = sqlx::query_scalar(
         r#"
@@ -168,7 +168,7 @@ pub(crate) async fn validate_channel_roster_snapshot(
     )
     .bind(tx.community().as_uuid())
     .bind(channel_id)
-    .bind(tags)
+    .bind(sqlx::types::Json(tags))
     .fetch_one(tx.conn())
     .await?;
     match verdict {
@@ -194,7 +194,7 @@ pub(crate) async fn guard_channel_roster_event(
     tx: &mut AdmittedTx,
     kind: i32,
     channel_id: Option<Uuid>,
-    tags: &serde_json::Value,
+    tags: &nostr::Tags,
 ) -> Result<()> {
     if kind == 39002 {
         if let Some(channel_id) = channel_id {
@@ -498,8 +498,7 @@ impl LockedMemberSnapshot {
                 ));
             }
         }
-        let tags = serde_json::to_value(&event.tags)?;
-        validate_channel_roster_snapshot(&mut self.tx, channel_id, &tags).await?;
+        validate_channel_roster_snapshot(&mut self.tx, channel_id, &event.tags).await?;
         sqlx::query(superseded_with_mentions_sql!(
             "UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id = $4 AND deleted_at IS NULL"
         ))
@@ -509,7 +508,7 @@ impl LockedMemberSnapshot {
         let sig = event.sig.serialize();
         let inserted = sqlx::query("INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
             .bind(community_id.as_uuid()).bind(event.id.as_bytes().as_slice())
-            .bind(pubkey.as_slice()).bind(created_at).bind(kind).bind(tags)
+            .bind(pubkey.as_slice()).bind(created_at).bind(kind).bind(sqlx::types::Json(&event.tags))
             .bind(&event.content).bind(sig.as_slice()).bind(received_at).bind(channel_id)
             .bind(crate::event::extract_d_tag(event)).execute(self.tx.conn()).await?;
         if inserted.rows_affected() == 0 {
