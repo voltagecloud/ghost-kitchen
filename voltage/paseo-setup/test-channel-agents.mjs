@@ -381,7 +381,7 @@ test("registered agents come first, unregistered ones are offered apart, and arc
   assert.match(elsewhere.props.hint, /no registration for these agents: older identities, or agents that run somewhere else/);
   elsewhere.props.onValueChange(DUP);
   assert.equal(h.state().desired[`${TEAM}:${DUP}`], "shared", "an unregistered agent can still be added");
-  const archived = shown.row("Archived agents are not listed here: Old Ada (eeeeeeee), still in 2 channels; Older (99999999).");
+  const archived = shown.row("Archived agents hidden: 2.");
   assert.ok(archived, shown.text);
   assert.equal(archived.props.hint, "Archived agents still run and keep their channels. To change an archived agent's channels here, unarchive it first in Your agents above.");
   assert.doesNotMatch(shown.text, /88888888/, "other exclusions are not listed as archived");
@@ -623,7 +623,7 @@ test("a solo channel with private agents offers one action that queues sharing t
     { channel_id: TEAM, name: "team", type: "stream", private: true, solo },
   ];
   const pairs = [pair(TEAM, ADA, "private"), pair(TEAM, BEA, "shared"), pair(TEAM, CY, "private"), pair(OPS, ADA, "private")];
-  assert.deepEqual(contract.privateAgentsForShareAll(snapshot(pairs, { channels: soloChannels(true) })), [{ channel_id: TEAM, agents: [ADA, CY] }]);
+  assert.deepEqual(contract.privateAgentsForShareAll(snapshot(pairs, { channels: soloChannels(true) })), []);
   // A team channel offers sharing when the owner selects it.
   for (const solo of [false, null]) {
     const h = harness();
@@ -634,7 +634,11 @@ test("a solo channel with private agents offers one action that queues sharing t
   }
   const h = harness();
   await h.answer("read", { snapshot: snapshot(pairs, { channels: soloChannels(true) }), results: null });
-  assert.equal(h.state().channel, OPS, "the notice works from any selected channel");
+  assert.equal(h.state().channel, OPS);
+  assert.equal(render(h).action("Share all in #team"), undefined);
+  h.controller.shareAll(TEAM);
+  assert.deepEqual(h.state().desired, {});
+  h.controller.selectChannel(TEAM);
   let shown = render(h);
   const notice = shown.action("Share all in #team");
   assert.equal(notice.props.label, "Private in #team: Ada, Cy. Your private agents here can hand off your work without sharing.");

@@ -593,7 +593,7 @@ const claudeStore = () => store([account("b", { provider: "claude", status: "rea
 
 test("hosted routing distinguishes missing subscriptions, shared agents and explicit overrides", async () => {
   for (const [reason, explanation] of [
-    ["no_connected_account", /Eligible for automatic routing.*recommend connecting.*remote hosted instance.*Work accounts.*Add account.*sign-in/],
+    ["no_connected_account", /Eligible for automatic routing.*recommend connecting.*remote hosted instance.*Accounts.*Add account.*sign-in/],
     ["shared", /Ineligible for automatic routing.*delegate between your own shared agents/],
     ["worker_off", /You set this agent to its developer profile/],
   ]) {
@@ -621,13 +621,14 @@ test("automatic routing shows the default, what each agent uses, and why", async
   ]));
   assert.equal(view.action("Save default"), undefined);
   const text = view.text();
-  assert.match(text, /Scout: all ready Claude Code accounts: Voltage B, Voltage C/);
+  assert.match(text, /Scout: all ready Claude Code accounts: 2/);
   // A cross-provider row from a newer manager names no provider.
-  assert.match(text, /Brokkr: your ready accounts, any provider: Voltage B, Voltage C/);
+  assert.match(text, /Brokkr: your ready accounts, any provider: 2/);
   assert.match(text, /Helper: developer profile \(review\)/);
   assert.match(text, /earlier Ghost Kitchen Setup cleared this agent's custom list/);
   assert.match(text, /Greeter: custom order: Voltage C/);
   await act(() => view.action("Edit routing").props.onPress());
+  await act(() => view.action("Edit Scout").props.onPress());
   assert.equal(view.field("Default for agents without their own setting").props.value, "auto");
   // Nothing to apply until the owner chooses.
   assert.equal(view.action("Save default").props.disabled, true);
@@ -641,6 +642,7 @@ test("the owner sets the default and one agent's setting with their revisions", 
   await fixture.answer("list", claudeStore());
   await fixture.answer("routing", preview([row(), row({ agent: HELPER, name: "Helper", revision: "3", setting: "custom", uses: "custom", accounts: [id("c")] })]));
   await act(() => view.action("Edit routing").props.onPress());
+  await act(() => view.action("Edit Scout").props.onPress());
   await act(() => view.field("Default for agents without their own setting").props.onValueChange("off"));
   await act(() => view.action("Save default").props.onPress());
   assert.deepEqual(fixture.last("set-default").input, { targetRevision: "t", revision: "", default: "off" });
@@ -675,6 +677,7 @@ test("replacing a custom order says so, and an older manager is explained", asyn
   await fixture.answer("list", claudeStore());
   await fixture.answer("routing", preview([row({ setting: "custom", uses: "custom", accounts: [id("c")] })]));
   await act(() => view.action("Edit routing").props.onPress());
+  await act(() => view.action("Edit Scout").props.onPress());
   assert.equal(view.field("Routing for Scout").props.options[0].label, "Custom order (current)");
   await act(() => view.field("Routing for Scout").props.onValueChange("off"));
   assert.match(view.action("Apply to Scout").props.label, /This replaces its custom order/);
@@ -709,7 +712,8 @@ test("replacing a custom order says so, and an older manager is explained", asyn
   const view4 = await mount(AutomaticRouting, { targetRevision: "t", disabled: false });
   await recovery.answer("list", { enabled: false, revision: "", accounts: [] });
   await recovery.refuse("routing", "Temporary read failure");
-  assert.match(view4.text(), /Temporary read failure/);
+  assert.match(view4.text(), /Could not read automatic routing/);
+  assert.doesNotMatch(view4.text(), /Temporary read failure/);
   await act(() => view4.action("Refresh routing").props.onPress());
   await recovery.answer("list", { enabled: false, revision: "", accounts: [] });
   await recovery.answer("routing", preview([row({ reason: "routing_disabled" })]));
@@ -717,6 +721,7 @@ test("replacing a custom order says so, and an older manager is explained", asyn
   assert.match(view4.text(), /Work account routing is off on this Sandbox manager/);
   assert.match(view4.text(), /launches stop/);
   await act(() => view4.action("Edit routing").props.onPress());
+  await act(() => view4.action("Edit Scout").props.onPress());
   assert.equal(view4.action("Save default").props.disabled, true);
   assert.deepEqual(view4.field("Routing for Scout").props.options.map(option => option.value), ["off"]);
   await act(() => view4.field("Routing for Scout").props.onValueChange("off"));
@@ -772,7 +777,8 @@ test("account load can recover and a second Claude subscription keeps its own si
   const fixture = rpc();
   const view = await mount(HostedWorkAccounts, { targetRevision: "t", disabled: false });
   await fixture.refuse("list", "Register an agent from Ghost Kitchen Setup on your personal host first, so the manager can confirm this daemon's delegation.");
-  assert.match(view.text(), /Register an agent from Ghost Kitchen Setup on your personal host first/);
+  assert.match(view.text(), /Could not read accounts. Refresh accounts/);
+  assert.doesNotMatch(view.text(), /Register an agent|No subscriptions ready/);
   await act(() => view.action("Refresh accounts").props.onPress());
   const first = account("a", { provider: "claude", status: "ready" });
   await fixture.answer("list", store([first]));
@@ -862,6 +868,7 @@ test("routing retains unsaved choices but cannot apply them while routing is off
   };
   await read(true);
   await act(() => view.action("Edit routing").props.onPress());
+  await act(() => view.action("Edit Scout").props.onPress());
   await act(() => view.field("Routing for Scout").props.onValueChange("auto"));
   await act(() => view.field("Default for agents without their own setting").props.onValueChange("off"));
   await act(() => view.action("Refresh routing").props.onPress());
@@ -951,6 +958,11 @@ test("Routing & personas exposes pool order, model/effort defaults, persona leve
   await fixture.answer("list", initialStore);
   await fixture.answer("routing", preview([row({ level: "standard" })]));
 
+  // An independent account priority save must not discard a hidden model draft.
+  await act(() => view.action("Edit model defaults").props.onPress());
+  await act(() => view.field("Edit level").props.onValueChange("deep"));
+  await act(() => view.field("Deep · Claude Code model").props.onChangeText("claude-opus-4-7"));
+  await act(() => view.action("Hide model defaults").props.onPress());
   // 1. Pool order (gateway-allowed `pool`).
   await act(() => view.action("Edit pool order").props.onPress());
   await act(() => view.field("Add account to pool order").props.onValueChange(id("a")));
@@ -963,7 +975,8 @@ test("Routing & personas exposes pool order, model/effort defaults, persona leve
 
   // 2. Model & effort defaults (`set-model-policy`).
   await act(() => view.action("Edit model defaults").props.onPress());
-  await act(() => view.field("Deep · Claude Code model").props.onChangeText("claude-opus-4-7"));
+  assert.equal(view.field("Deep · Claude Code model").props.initialValue, "claude-opus-4-7");
+  assert.equal(view.field("Standard · Claude Code model"), undefined);
   await act(() => view.field("Deep · Claude Code effort").props.onValueChange("xhigh"));
   await act(() => view.action("Save model defaults").props.onPress());
   const policyCall = fixture.last("set-model-policy");
@@ -975,6 +988,7 @@ test("Routing & personas exposes pool order, model/effort defaults, persona leve
 
   // 3. Persona level (`set-level`) and pinning to provider.
   await act(() => view.action("Edit routing").props.onPress());
+  await act(() => view.action("Edit Scout").props.onPress());
   await act(() => view.field("Level for Scout").props.onValueChange("deep"));
   await act(() => view.action("Save level for Scout").props.onPress());
   assert.deepEqual(fixture.last("set-level").input, { targetRevision: "t", agent: AGENT, revision: "9", level: "deep" });
@@ -1124,10 +1138,12 @@ test("ModelPolicyEditor preserves custom CLI levels, custom default_level, and o
 
   await act(() => view.action("Edit model defaults").props.onPress());
   assert.match(view.text(), /Preserving additional custom levels: fast/);
+  assert.match(view.text(), /fast \(inherited\)/);
   assert.equal(view.field("Standard · Claude Code effort").props.value, "", "omitted effort stays Provider default");
   assert.equal(view.field("Standard · Codex model").props.initialValue, "", "omitted model is not backfilled");
   assert.equal(view.action("Save model defaults").props.disabled, true, "no unsaved changes yet");
 
+  await act(() => view.field("Edit level").props.onValueChange("deep"));
   await act(() => view.field("Deep · Claude Code model").props.onChangeText("claude-opus-4-6"));
   assert.equal(view.action("Save model defaults").props.disabled, false);
   await act(() => view.action("Save model defaults").props.onPress());
@@ -1184,6 +1200,7 @@ test("ModelPolicyEditor offers listed models and their efforts, keeps unlisted s
   assert.equal(gemini.props.initialValue, "gemini-2.5-pro");
   assert.match(gemini.props.hint, /cannot list Gemini models/);
   // A saved effort the model does not offer stays visible.
+  await act(() => view.field("Edit level").props.onValueChange("deep"));
   assert.deepEqual(view.field("Deep · Claude Code effort").props.options, [
     { value: "", label: "Provider default" },
     { value: "max", label: "max (not offered by this model)" },
@@ -1191,10 +1208,12 @@ test("ModelPolicyEditor offers listed models and their efforts, keeps unlisted s
     { value: "high", label: "high" },
   ]);
 
+  await act(() => view.field("Edit level").props.onValueChange("standard"));
   await act(() => view.field("Standard · Codex model").props.onValueChange("gpt-6.3-astra"));
   assert.deepEqual(view.field("Standard · Codex effort").props.options.map(o => o.label),
     ["Provider default", "low", "medium (model default)", "high", "xhigh"]);
   // A listed model without reported efforts keeps the fixed set.
+  await act(() => view.field("Edit level").props.onValueChange("deep"));
   await act(() => view.field("Deep · Codex model").props.onValueChange("gpt-6-luna"));
   assert.deepEqual(view.field("Deep · Codex effort").props.options.map(o => o.value), ["", "low", "medium", "high", "xhigh"]);
   await act(() => view.field("Deep · Claude Code effort").props.onValueChange("high"));
@@ -1276,4 +1295,31 @@ test("with no ready subscription, the hosted view mentions Developer profile cre
   await ready.answer("list", store([account("a", { status: "ready" })]));
   assert.doesNotMatch(withReady.text(), /Developer profile can use/);
   await withReady.unmount();
+});
+
+test("seven agents share one editor and saving a level preserves an independent routing draft", async () => {
+  const fixture = rpc();
+  const view = await mount(AutomaticRouting, { targetRevision: "t", disabled: false });
+  const workers = Array.from({ length: 7 }, (_, i) =>
+    row({ agent: String(i).repeat(64), name: i < 2 ? "Scout" : `Worker ${i}` }));
+  await fixture.answer("list", claudeStore());
+  await fixture.answer("routing", preview(workers));
+  assert.match(view.text(), /agent or provider default \(inherited\)/);
+  assert.ok(view.action("Edit Scout (00000000)"));
+  await act(() => view.action("Edit Worker 6").props.onPress());
+  await act(() => view.field("Level for Worker 6").props.onValueChange("deep"));
+  await act(() => view.field("Routing for Worker 6").props.onValueChange("off"));
+  await act(() => view.action("Edit Scout (11111111)").props.onPress());
+  assert.equal(view.field("Level for Worker 6"), undefined);
+  await act(() => view.action("Edit Worker 6").props.onPress());
+  assert.equal(view.field("Level for Worker 6").props.value, "deep");
+  await act(() => view.action("Save level for Worker 6").props.onPress());
+  assert.equal(fixture.last("set-level").input.agent, workers[6].agent);
+  await fixture.answer("set-level", { ...worker([]), level: "deep" });
+  await fixture.answer("list", claudeStore());
+  workers[6] = { ...workers[6], revision: "10", level: "deep" };
+  await fixture.answer("routing", preview(workers));
+  assert.equal(view.field("Routing for Worker 6").props.value, "off");
+  assert.match(view.text(), /Deep \(override\)/);
+  await view.unmount();
 });

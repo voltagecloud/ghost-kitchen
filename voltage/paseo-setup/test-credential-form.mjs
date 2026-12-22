@@ -200,7 +200,7 @@ test("setup retains fields and removals through acceptance, pending admission an
 });
 
 test("target change clears both via fields and all removal choices", async t => {
-  const form = await setupFixture(t);
+  const form = await setupFixture(t, { paseo_github_read_token: true });
   await form.press("Show read-only credentials");
   await form.type(viaToml, "[services.fixture]");
   await form.type(viaToken, "ops_fixture");
@@ -250,7 +250,7 @@ test("a stored profile accepts a Git name or email alone, as the CLI and manager
   assert.equal(form.action("Run setup").props.disabled, false);
   assert.doesNotMatch(form.text(), /Enter both Git name and email/);
   assert.ok(form.row("Git email · replace"));
-  assert.ok(form.row("Git name · keep"));
+  assert.ok(form.row("14 fields unchanged"));
   await form.press("Run setup");
   assert.deepEqual(form.requests[0].credentials, { git_email: "ada-new@example.test" });
 });
@@ -367,21 +367,23 @@ test("Sandbox vault references warn while allowing submission", async t => {
 test("stored-profile preview covers separate and paired changes, preserves state and describes when edits take effect", async t => {
   const form = await setupFixture(t);
   await form.press("Show read-only credentials");
+  assert.equal(form.action("Remove", "separate daemon GitHub"), undefined);
+  assert.equal(form.action("Remove", "OpenAI Platform API key"), undefined);
   await form.type("Agent GitHub token", "github_pat_fixture");
   await form.type("Paseo GitHub read token", "github_pat_daemon_fixture");
   await form.type("OpenAI Platform API key", "sk_fixture");
   await form.press("Clear", "Paseo via");
   for (const label of [
-    "Agent GitHub token · replace", "Paseo GitHub read token · set", "Git name · keep",
-    "Agent 1Password service account token · keep", "OpenAI Platform API key · set",
+    "Agent GitHub token · replace", "Paseo GitHub read token · set", "8 fields unchanged",
+    "OpenAI Platform API key · set",
     "Codex workspace access token · remove", "ChatGPT device sign-in · remove",
     "Paseo read-only via TOML configuration · remove", "Paseo read-only vault token · remove",
     "Owner identity, gateway pairing, and channel state are kept.",
   ]) assert.ok(form.row(label), label);
   assert.ok(form.row("Agent credential changes take effect in new Sandbox sessions. Ask the operator to restart the daemon after changes to its GitHub read token, Claude subscription token, or Codex workspace access token. Mounted daemon via credentials refresh automatically."));
   await form.press("Keep", "Paseo via");
-  assert.ok(form.row("Paseo read-only via TOML configuration · keep"));
-  assert.ok(form.row("Paseo read-only vault token · keep"));
+  assert.ok(form.row("10 fields unchanged"));
+  assert.equal(form.row("Paseo read-only vault token · remove"), undefined);
 });
 
 test("the three OpenAI paths have distinct labels and new setup can defer model credentials", async t => {

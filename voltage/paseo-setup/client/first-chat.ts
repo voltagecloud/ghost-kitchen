@@ -4,7 +4,7 @@
 export type FirstChatInput = {
   approved: boolean;
   enrolled: boolean;
-  gatewayState: "ready" | "pending" | "unavailable" | "unknown" | string;
+  gatewayState: string;
   gatewayAdmitted: boolean;
   catalogError: boolean;
   channelCount: number;
@@ -34,10 +34,10 @@ export function firstChatStep(s: FirstChatInput): FirstChatStep | null {
     };
   if (s.gatewayState !== "ready" || !s.gatewayAdmitted) return null;
   if (s.workspaceReady)
-    return { label: "Ready: open your workspace on the hosted daemon, then start a chat with an agent.", hint: "Workspaces and agents stay under Manage workspaces and Manage channels and agents." };
+    return { label: "Ready: open your workspace to start a chat.", hint: "Workspaces and agents stay under Manage workspaces and Manage channels and agents." };
   if (s.channelCount === 0)
     return {
-      label: "Next: get a channel. Deploy a starter team or ask to join one.",
+      label: "Next: deploy a starter team or ask to join a channel.",
       hint: chatPath,
       action: { label: "Open channels and agents", open: "people" },
     };

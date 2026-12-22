@@ -443,16 +443,16 @@ test("personal setup guides first chat, returning users and enrollment recovery"
   const base = { identity: { source: "saved", pubkey: OWNER }, admission: "admitted",
     gatewayState: "ready", gateway: { pubkey: "d".repeat(64), admitted: true } };
   for (const [patch, next, action] of [
-    [{}, /get a channel/, "Manage channels and agents"],
+    [{}, /deploy a starter team or ask to join a channel/, "Manage channels and agents"],
     [{ channels }, /prepare a workspace on a channel/, "Manage workspaces"],
     [{ channels, workspaces }, /prepare a workspace to check access/, "Manage workspaces"],
-    [{ channels, workspaces, readyWorkspace: { ...workspaces[0], shared: false } }, /start a chat with an agent/, "Manage workspaces"],
+    [{ channels, workspaces, readyWorkspace: { ...workspaces[0], shared: false } }, /open your workspace to start a chat/, "Manage workspaces"],
     [{ gatewayState: "pending", gateway: { ...base.gateway, admitted: false } }, /renew enrollment/, "Open maintenance"],
     [{ gatewayState: "unavailable", gateway: null }, /Refresh Ghost Kitchen access/, "Refresh Ghost Kitchen access and channels"],
   ]) {
     const view = await mount(name => name === "setup.status" ? status({ ...base, ...patch }) : {});
     try {
-      assert.match(view.nodes().find(node => node.type === "SettingsRow").props.label, next);
+      assert.match(view.nodes().find(node => node.type === "SettingsRow" || node.type === "SettingsAction").props.label, next);
       if (patch.readyWorkspace) assert.doesNotMatch(view.text(), /Step \d of 5/);
       else if (patch.gatewayState) assert.match(view.text(), /Step 4 of 5/);
       else assert.match(view.text(), /Step 5 of 5/);
@@ -550,6 +550,7 @@ test("saving a hosted agent order replaces the automatic preview without reopeni
     await act(() => view.action("Refresh routing").props.onPress());
     assert.ok(field(saved));
     assert.equal(field(defaultLabel).props.value, "off");
+    await act(() => view.action("Edit Scout").props.onPress());
     await act(() => field("Routing for Scout").props.onValueChange("auto"));
     await act(() => view.action("Apply to Scout").props.onPress());
     await flush();

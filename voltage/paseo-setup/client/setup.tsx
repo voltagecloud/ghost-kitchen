@@ -439,6 +439,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
   const preview = current.profile?.stored ? previewCredentials(current.profile, credentials, {
     removeModels, removeDaemonVia, removeDaemonGithub, disconnectChatgpt, useChatgptLogin, replaceSigningKey,
   }) : [];
+  const changedCredentials = preview.filter(([, change]) => change !== "keep");
   const daemonRestartNeeded = preview.some(([label, change]) =>
     change !== "keep" && ["Paseo GitHub read token", "Claude subscription token", "Codex workspace access token"].includes(label)
   );
@@ -464,8 +465,8 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
         <SettingsRow label={`${hint} Paste TOML with providers, services and op:// references. ${key === "via_profile" ? "A new profile uses the built-in Sandbox configuration when this field is blank." : "Enter the dedicated vault token below with this TOML."}`} />
       </> : <SettingsInput label={label} hint={hint} initialValue={credentials[key] ?? ""} secureTextEntry={secret} disabled={fieldDisabled} onChangeText={onChangeText} />}
       {key === "github_token" && !newProfile && <SettingsRow label={`GitHub account: ${current.profile?.github_login ?? "unavailable"}`} />}
-      {key === "paseo_github_read_token" && <SettingsAction label={`${removeDaemonGithub ? "Remove" : "Keep"} the separate daemon GitHub read token`} actionLabel={removeDaemonGithub ? "Keep" : "Remove"} disabled={disabled} onPress={() => { setRemoveDaemonGithub(value => !value); onChangeText(""); }} />}
-      {!newProfile && isModelField(key) && <SettingsAction label={`${removed ? "Remove" : "Keep"} stored ${label}`} actionLabel={removed ? "Keep" : "Remove"} disabled={disabled || !current.profile?.stored} onPress={() => { setRemoveModels(previous => removed ? previous.filter(item => item !== key) : [...previous, key]); onChangeText(""); }} />}
+      {key === "paseo_github_read_token" && (presence || removeDaemonGithub) && <SettingsAction label={`${removeDaemonGithub ? "Remove" : "Keep"} the separate daemon GitHub read token`} actionLabel={removeDaemonGithub ? "Keep" : "Remove"} disabled={disabled} onPress={() => { setRemoveDaemonGithub(value => !value); onChangeText(""); }} />}
+      {!newProfile && isModelField(key) && (presence || removed) && <SettingsAction label={`${removed ? "Remove" : "Keep"} stored ${label}`} actionLabel={removed ? "Keep" : "Remove"} disabled={disabled || !current.profile?.stored} onPress={() => { setRemoveModels(previous => removed ? previous.filter(item => item !== key) : [...previous, key]); onChangeText(""); }} />}
     </SettingsCard>;
   };
   const selectedChannel = current.channels.find(
@@ -599,13 +600,13 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
             <SettingsRow label="Daemon via access requires both the operator’s read-only TOML and a dedicated token for the daemon’s vault. Leave both blank to keep them, or clear them together." />
             <SettingsAction label="Read the daemon enrollment contract for the dedicated vault and approved read-only routes" actionLabel="Copy documentation link" disabled={disabled} onPress={() => copy("https://github.com/voltagecloud/ghost-kitchen/blob/main/voltage/images/paseo-daemon/README.md#daemon-enrollment-contract", "Documentation link copied. Open it in your browser.")} />
             {profileFields.filter(([key]) => key === "paseo_via_profile" || key === "paseo_op_token").map(renderCredential)}
-            <SettingsAction label={removeDaemonVia ? "Clear both stored Paseo via credentials" : "Keep both stored Paseo via credentials unless you enter a replacement pair"} actionLabel={removeDaemonVia ? "Keep" : "Clear"} disabled={disabled} onPress={() => { setRemoveDaemonVia(previous => !previous); setCredentials(previous => ({ ...previous, paseo_via_profile: "", paseo_op_token: "" })); }} />
+            {(removeDaemonVia || current.profile?.paseo_via_profile || current.profile?.paseo_op_token) && <SettingsAction label={removeDaemonVia ? "Clear both stored Paseo via credentials" : "Keep both stored Paseo via credentials unless you enter a replacement pair"} actionLabel={removeDaemonVia ? "Keep" : "Clear"} disabled={disabled} onPress={() => { setRemoveDaemonVia(previous => !previous); setCredentials(previous => ({ ...previous, paseo_via_profile: "", paseo_op_token: "" })); }} />}
             </>}
             {usesSandboxVault(credentials) && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={textStyle}>The Paseo via TOML references a Sandbox vault. Ask the operator for the daemon’s dedicated read-only vault and configuration.</Text>}
             {!showModels ? <SettingsAction
-              label={day2Ready ? "Developer profile API keys & fallback models" : "Optional model credentials"}
+              label={day2Ready ? "Advanced · Developer profile API keys and fallback models" : "Optional model credentials"}
               hint={day2Ready
-                ? "Fallback keys for Developer profile routing (OpenRouter, Anthropic, OpenAI). Multi-account subscriptions live in the Accounts section on this page."
+                ? "Use Routing & personas for model choices. Ready accounts need no new credentials. Only edit these keys for Developer profile routing."
                 : "Connect a subscription or API key now or add one later."}
               actionLabel={day2Ready ? "Edit API keys & model credentials" : "Add model credentials"} disabled={disabled} onPress={() => setModelOptions(true)} /> : <>
             <Text accessibilityRole="header" style={textStyle}>Optional model credentials</Text>
@@ -626,13 +627,14 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
               <SettingsSwitch label={`Enroll this dedicated ChatGPT login with manager ${chatgptTarget.manager} over ${chatgptTarget.relay}`} hint="Its login cache, including refresh token, is encrypted only to this staging manager when you choose Run setup. It replaces the OpenAI Platform API key or Codex workspace access token." value={confirmLoginDestination} onValueChange={value => setConfirmedLoginId(value ? current.loginId : null)} disabled={disabled || disconnectChatgpt} />
               <SettingsAction label="Discard this pending local login without enrolling it" actionLabel="Discard sign-in" disabled={disabled} onPress={() => perform(async () => { await cancelSignIn({ targetRevision: current.targetRevision, loginId: current.loginId ?? undefined }); setConfirmedLoginId(null); }, "Cannot discard the pending login.")} />
             </>}
-            {!newProfile && <SettingsAction label={`Stored ChatGPT device sign-in is ${storedCredentialStatus(current.profile, "codex_login")}`} actionLabel={disconnectChatgpt ? "Keep sign-in" : "Disconnect"} disabled={disabled || current.profile?.codex_login !== true} onPress={() => setDisconnectChatgpt(previous => !previous)} />}
+            {!newProfile && (disconnectChatgpt || current.profile?.codex_login) && <SettingsAction label={`Stored ChatGPT device sign-in is ${storedCredentialStatus(current.profile, "codex_login")}`} actionLabel={disconnectChatgpt ? "Keep sign-in" : "Disconnect"} disabled={disabled || current.profile?.codex_login !== true} onPress={() => setDisconnectChatgpt(previous => !previous)} />}
             </>}
             {preview.length > 0 && <SettingsCard>
               <Text accessibilityRole="header" style={textStyle}>Credential change preview</Text>
-              {preview.map(([label, change]) => <SettingsRow key={label} label={`${label} · ${change}`} />)}
+              <SettingsRow label={`${preview.length - changedCredentials.length} fields unchanged`} />
+              {changedCredentials.map(([label, change]) => <SettingsRow key={label} label={`${label} · ${change}`} />)}
               <SettingsRow label="Owner identity, gateway pairing, and channel state are kept." />
-              <SettingsRow label="Agent credential changes take effect in new Sandbox sessions. Ask the operator to restart the daemon after changes to its GitHub read token, Claude subscription token, or Codex workspace access token. Mounted daemon via credentials refresh automatically." />
+              {changedCredentials.length > 0 && <SettingsRow label="Agent credential changes take effect in new Sandbox sessions. Ask the operator to restart the daemon after changes to its GitHub read token, Claude subscription token, or Codex workspace access token. Mounted daemon via credentials refresh automatically." />}
               {daemonRestartNeeded && <Text accessibilityRole="alert" style={textStyle}>Daemon restart required after saving: ask the operator to restart your hosted daemon for these changes to take effect.</Text>}
             </SettingsCard>}
             {((newProfile && !gateway) || day2Ready) && !permissionOptions && hostedPermissions === null ?
@@ -704,15 +706,15 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       {progress && <SetupProgress theme={theme} step={progress} />}
       <SettingsSection title="Ghost Kitchen status">
         <SettingsCard>
-          <SettingsRow label={nextStep} hint={chatStep?.hint ?? (ready ? visibility : current.gatewayState === "ready" ? "Enrolled · gateway ready" : "Personal host")} />
-          {chatStep?.action && !needsRefresh && chatStep.action.open !== "access" &&
-            <SettingsAction label={chatStep.label} actionLabel={chatStep.action.label} disabled={disabled}
-              onPress={() => chatStep.action!.open === "workspaces" ? setWorkspaceTools(true) : setPeopleTools(true)} />}
-          {ready && <SettingsRow label={visibility} />}
+          {chatStep?.action && !needsRefresh && chatStep.action.open !== "access"
+            ? <SettingsAction label={nextStep} hint={chatStep.hint} actionLabel={chatStep.action.label} disabled={disabled}
+                onPress={() => chatStep.action?.open === "workspaces" ? setWorkspaceTools(true) : setPeopleTools(true)} />
+            : <SettingsRow label={nextStep} hint={chatStep?.hint ?? (current.gatewayState === "ready" ? "Enrolled · gateway ready" : "Personal host")} />}
+          {ready && !needsRefresh && <SettingsRow label={`On the hosted daemon, open ${ready.directory} and choose ${ready.agent?.name || "an agent in this channel"}.`} hint={visibility} />}
           {signingKey && <SettingsAction label="Add this public key to GitHub as a signing key"
             actionLabel="Copy GitHub signing key" disabled={disabled}
             onPress={() => copy(signingKey, "GitHub signing key copied.")} />}
-          {current.catalogError && <SettingsRow label="Channel status needs attention" error={current.catalogError} />}
+          {current.catalogError && <SettingsRow label="Channel status needs attention" error="Refresh Ghost Kitchen access and channels to try again." />}
         </SettingsCard>
       </SettingsSection>
       {announce}
@@ -837,7 +839,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
                     value: "hosted",
                   },
                   ...current.agents.map(({ pubkey, name }) => ({
-                    label: name,
+                    label: current.agents.some(other => other.name === name && other.pubkey !== pubkey) ? `${name} (${pubkey.slice(0, 8)})` : name,
                     value: pubkey,
                   })),
                 ]}
@@ -942,20 +944,20 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       </>}
       {approved && enrolled && <SettingsSection title="Channels and agents">
         <SettingsCard>
-          <SettingsAction label="Manage channel members, agent access, and starter teams"
+          <SettingsAction label="Add one agent, manage channel access, or deploy or import a team"
             actionLabel={peopleTools ? "Hide channel and agent tools" : "Manage channels and agents"}
             onPress={() => setPeopleTools(value => !value)} />
         </SettingsCard>
       </SettingsSection>}
       {peopleTools && <>
-      {approved && <RegisteredSettingsEditor snapshot={accountSnapshot?.targetRevision === current.targetRevision ? accountSnapshot.store : undefined} orderVersions={orderVersions} onAssigned={refreshAssignments} key={current.targetRevision} targetRevision={current.targetRevision} disabled={!!disabled} theme={theme} />}
-      {approved && <AgentSettingsEditor targetRevision={current.targetRevision} agents={current.agents} disabled={!!disabled} job={current.job} theme={theme} />}
       {approved && <Agents targetRevision={current.targetRevision} disabled={!!disabled} job={current.job} channels={current.channels} canAdd={!!gateway?.admitted} textStyle={textStyle} />}
       {approved && <ChannelAgents targetRevision={current.targetRevision} disabled={!!disabled} job={current.job} />}
+      {approved && <RegisteredSettingsEditor snapshot={accountSnapshot?.targetRevision === current.targetRevision ? accountSnapshot.store : undefined} orderVersions={orderVersions} onAssigned={refreshAssignments} key={current.targetRevision} targetRevision={current.targetRevision} disabled={!!disabled} theme={theme} />}
+      {approved && <AgentSettingsEditor targetRevision={current.targetRevision} agents={current.agents} disabled={!!disabled} job={current.job} theme={theme} />}
       {approved && <ChannelMembers targetRevision={current.targetRevision} disabled={!!disabled} job={current.job} workspaces={current.workspaces} />}
       {approved && gateway?.admitted && (
         <>
-          <SettingsSection title="Remote agents">
+          <SettingsSection title="Starter team and import">
             <SettingsCard>
               <SettingsInput
                 label="Developer handle"

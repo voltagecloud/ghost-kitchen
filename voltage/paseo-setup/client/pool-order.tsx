@@ -14,8 +14,8 @@ type Perform = (action: () => Promise<void>, failed: (error: unknown) => void) =
  * (`tiers: string[][]`, up to 4 priority tiers). Launches spread across Tier 1
  * and move to Tier 2+ only when earlier tiers are exhausted.
  */
-export function PoolOrder({ accounts, targetRevision, locked, perform, active, onUpdated }: {
-  accounts: HostedAccounts; targetRevision: string; locked: boolean;
+export function PoolOrder({ open, accounts, targetRevision, locked, perform, active, onUpdated }: {
+  open: boolean; accounts: HostedAccounts; targetRevision: string; locked: boolean;
   perform: Perform; active: { current: boolean }; onUpdated: (store: HostedAccounts) => void;
 }) {
   const savePool = useRpc(hostedPool);
@@ -26,7 +26,9 @@ export function PoolOrder({ accounts, targetRevision, locked, perform, active, o
 
   useEffect(() => {
     setTiers(accounts.pool?.tiers ?? []);
-  }, [accounts.revision]);
+  }, [JSON.stringify(savedTiers)]);
+
+  if (!open) return null;
 
   const byId = new Map(accounts.accounts.map(a => [a.id, a]));
   const labelOf = (id: string) => {

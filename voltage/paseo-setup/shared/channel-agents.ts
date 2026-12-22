@@ -110,15 +110,15 @@ export function archivedAgents(snapshot: ChannelAgentsSnapshot) {
 export const privateMeaning = "Private: only you can invoke it directly. Your private agents here can hand it your work.";
 
 /** What shared means where teammates are. */
-export const sharedMeaning = "Shared: the channel's members can invoke it and its configured tools.";
+export const sharedMeaning = "Shared: the channel's members can invoke it and its configured tools, subject to access restrictions. Sharing can make the agent ineligible for automatic subscription routing. Check Routing & personas before starting a new thread.";
 
 /**
- * Private agents in the selected channel and in solo channels. Unknown
+ * Private agents in the selected channel. Unknown
  * pairs are left out of bulk sharing.
  */
 export function privateAgentsForShareAll(snapshot: ChannelAgentsSnapshot, selectedChannel = "") {
   return snapshot.channels
-    .filter(({ channel_id, solo }) => channel_id === selectedChannel || solo === true)
+    .filter(({ channel_id }) => channel_id === selectedChannel)
     .map(({ channel_id }) => ({
       channel_id,
       agents: snapshot.agents
