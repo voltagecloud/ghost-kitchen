@@ -2,8 +2,8 @@
   "simulated": true,
   "notes": [
     "Disposable fixture: in-memory rpc, plain React DOM host UI. No relay, daemon, provider, grant, credential or agent reply is real.",
-    "Simulated: the host's Open workspace / choose agent / thread chrome, the hosted daemon and the reply. The reply is derived by the fixture from the workspace, agent and text of the recorded send; it is not evidence of delivery.",
-    "Real: the bundled Setup, Agents in channels and People in channels code, Chromium layout, Tab order and focus. Keyboard section uses only Tab, Space and Enter presses: no focus(), scrolling or locator actions; screenshots are taken after the assertions.",
+    "Simulated: discovery and role RPCs, workspace index, host navigation, agent picker and thread chrome, the hosted daemon and the reply. The reply is derived by the fixture from the workspace, agent and text of the recorded send; it is not evidence of delivery.",
+    "Real: WorkspaceScreen and Destination on both opens, the bundled Setup, Agents in channels and People in channels code, Chromium layout, Tab order and focus. Keyboard section uses only Tab, Space and Enter presses: no focus(), scrolling or locator actions; screenshots are taken after the assertions.",
     "Negative controls (not in this file): wrong Open destination, wrong agent, an inert Send and a daemon that drops the owner message each fail the first-chat proof.",
     "Gaps: no live relay, daemon, provider, account or Paseo host was used; the host chrome is a stand-in and its checkbox is native, not Paseo's switch; WebKit/Firefox and screen readers were not run."
   ],
@@ -66,9 +66,21 @@
       ],
       "chat": {
         "simulated": "reply text is derived by the disposable host from the workspace, agent and text in the recorded send; no relay, daemon or provider",
+        "navigation": [
+          {
+            "workspaceId": "ws-prepared",
+            "serverId": "server-hosted"
+          },
+          {
+            "workspaceId": "ws-prepared",
+            "serverId": "server-hosted"
+          }
+        ],
         "decoyWorkspaces": [
           "scratch",
-          "team-main-old"
+          "wrong host",
+          "archiving",
+          "background"
         ],
         "decoyAgents": [
           "Ranger",
@@ -166,6 +178,23 @@
                 "Create channels and workspaces"
               ]
             },
+            "afterSpace": {
+              "element": "Manage channel members",
+              "tag": "input",
+              "bounds": {
+                "top": 499,
+                "bottom": 512,
+                "left": 349,
+                "right": 362,
+                "width": 13,
+                "height": 13
+              },
+              "viewport": {
+                "width": 390,
+                "height": 844
+              },
+              "checked": true
+            },
             "save": {
               "element": "Save permissions",
               "tag": "button",
@@ -251,9 +280,21 @@
       ],
       "chat": {
         "simulated": "reply text is derived by the disposable host from the workspace, agent and text in the recorded send; no relay, daemon or provider",
+        "navigation": [
+          {
+            "workspaceId": "ws-prepared",
+            "serverId": "server-hosted"
+          },
+          {
+            "workspaceId": "ws-prepared",
+            "serverId": "server-hosted"
+          }
+        ],
         "decoyWorkspaces": [
           "scratch",
-          "team-main-old"
+          "wrong host",
+          "archiving",
+          "background"
         ],
         "decoyAgents": [
           "Ranger",
@@ -350,6 +391,23 @@
               "passed": [
                 "Create channels and workspaces"
               ]
+            },
+            "afterSpace": {
+              "element": "Manage channel members",
+              "tag": "input",
+              "bounds": {
+                "top": 770,
+                "bottom": 783,
+                "left": 1239,
+                "right": 1252,
+                "width": 13,
+                "height": 13
+              },
+              "viewport": {
+                "width": 1280,
+                "height": 800
+              },
+              "checked": true
             },
             "save": {
               "element": "Save permissions",

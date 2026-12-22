@@ -13,8 +13,8 @@ import { after, test } from "node:test";
 //   2. a returning owner whose hosted People in channels shows Missing permission: the owner
 //      opens Manage channels and agents, uses Review permissions, saves, and hosted Refresh recovers.
 // The REAL Ghost Kitchen Setup (client/setup.tsx), Agents, Agents in channels and People in
-// channels are bundled; only the host UI primitives (plain React DOM) and the rpc are fixtures.
-// Nothing is delivered. The hosted chat (Open workspace -> choose agent -> Send -> close and reopen) is a
+// channels and WorkspaceScreen are bundled with fixture host APIs and React DOM primitives.
+// Nothing is delivered. The hosted chat (choose agent -> Send -> close and reopen) is a
 // disposable host with decoy workspaces and agents and a recorded transport; its labelled SIMULATED reply is
 // derived only from the workspace, agent and text of the recorded send. Negative controls break each link.
 // Nothing here proves a real relay, daemon, provider or agent reply.
@@ -39,6 +39,8 @@ const TEAM = "11111111-1111-4111-8111-111111111111";
 
 const hostUi = `import React from "react";
 const Text = ({ label, hint, error }) => <div className="text"><div>{label}</div>{hint && <div className="hint">{hint}</div>}{error && <div className="error">{error}</div>}</div>;
+export const Action = ({ children, onPress }) => <button onClick={onPress}>{children}</button>;
+export const Modal = Object.assign(({ open, children }) => open ? children : null, { Content: React.Fragment });
 export const SettingsSwitch = ({ label, value, onValueChange, disabled, ...props }) => <label className="row"><Text label={label} {...props} /><input type="checkbox" aria-label={label} checked={!!value} disabled={disabled} onChange={event => onValueChange(event.target.checked)} /></label>;
 export const TextInput = ({ accessibilityLabel, value, onChangeText, editable }) => <textarea aria-label={accessibilityLabel} value={value} disabled={editable === false} onChange={event => onChangeText(event.target.value)} />;
 export const SettingsSection = ({ title, children }) => <section><h2>{title}</h2>{children}</section>;
@@ -94,6 +96,8 @@ const roster = () => ({
 });
 const membership = () => ({ owner: ${JSON.stringify(OWNER)}, channels: F.channels.map(c => ({ ...c, type: "stream", solo: true })), agents: F.agents.map(a => ({ ...a, channels: 1 })), pairs: [], warnings: [], excluded_agents: [], archived_channels: [] });
 const handlers = {
+  "channels.workspace.discover": () => H.entries(),
+  "channels.workspace.viewer-role": ({ channel }) => ({ role: H.entries().some(e => e.channel === channel) ? "owner" : null }),
   "setup.status": () => status(),
   "setup.identity": () => { F.identity = { source: "saved", pubkey: ${JSON.stringify(OWNER)} }; return { saved: true }; },
   "setup.access": () => { if (F.admission === "unchecked") F.admission = "admitted"; F.catalogError = false; return { admission: F.admission }; },
@@ -119,12 +123,24 @@ globalThis.__rpc = async (name, input) => {
   if (!handler) throw new Error("fixture: " + name + " is not seeded");
   return structuredClone(await handler(input));
 };
-// The hosted workspace chat: a disposable stand-in for Paseo's own Open workspace -> agent -> thread chrome
-// plus the hosted daemon behind it. Every host action goes through the recorded transport below; the reply is
-// derived only from the workspace, agent and text that transport actually carried. Decoys sit ahead of the real
-// choices so a wrong pick is visible. H.fault breaks one link on purpose for the negative controls.
-const H = globalThis.__H = { fault: null, transport: [], store: {} };
-H.workspaces = () => [{ slug: "scratch" }, { slug: "team-main-old" }, ...F.workspaces.map(w => ({ slug: w.slug }))];
+// Real discovery UI, fixture RPC and host index. Each invalid candidate precedes the valid ref.
+const H = globalThis.__H = { fault: null, opens: [], transport: [], store: {}, host: { id: "server-hosted" } };
+H.entries = () => [
+  { slug: "scratch", directory: "scratch", channel: "22222222-2222-4222-8222-222222222222" },
+  ...F.workspaces,
+].map(w => ({ name: w.slug, directory: "/host/" + w.directory, channel: w.channel, guest: false }));
+H.refs = () => {
+  const [other, prepared] = H.entries();
+  const target = { hostId: H.host.id, directory: prepared.directory + "/", slug: prepared.name };
+  return [
+    { id: "ws-other", hostId: H.host.id, directory: other.directory, slug: other.name },
+    { ...target, id: "ws-foreign", hostId: "server-other" },
+    { ...target, id: "ws-archived", archivingAt: 1 },
+    { ...target, id: "ws-background", background: true },
+    { ...target, id: "ws-prepared" },
+  ];
+};
+// The simulated chat records submissions and derives its reply from the recorded request.
 H.agents = () => [{ pubkey: "2".repeat(64), name: "Ranger" }, { pubkey: "3".repeat(64), name: "Scout Archive" }, ...F.agents];
 H.key = (workspace, agent) => workspace + "/" + agent;
 H.read = (key) => { H.transport.push({ kind: "chat.read", thread: key }); return structuredClone(H.store[key] ?? []); };
@@ -141,6 +157,7 @@ F.finishJob = (patch) => { F.jobSerial += 1; F.credentialSetup = { ...F.credenti
 
 // Plain React DOM stand-in for the Paseo host chrome that Setup's Ready text points at. Not product code.
 const hostApp = `import React, { useState } from "react";
+import { WorkspaceScreen } from ${JSON.stringify(here("../images/paseo-daemon/channels/client/discovery.tsx"))};
 const H = globalThis.__H;
 const nameOf = (pubkey) => (H.agents().find(a => a.pubkey === pubkey)?.name) ?? "Unknown";
 function Chat({ workspace, agent, onClose }) {
@@ -166,7 +183,12 @@ export function HostShell() {
   const [step, setStep] = useState({ name: "home" });
   if (step.name === "home") return <main>
     <h1>Open a workspace</h1>
-    <ul aria-label="Workspaces">{H.workspaces().map(w => <li key={w.slug}><button onClick={() => setStep({ name: "agent", slug: H.fault === "wrongWorkspace" ? H.workspaces()[0].slug : w.slug })}>{"Open " + w.slug}</button></li>)}</ul>
+    <WorkspaceScreen host={H.host} navigation={{ openWorkspace(destination) {
+      const call = H.fault === "wrongWorkspace" ? { ...destination, workspaceId: "ws-other" } : destination;
+      H.opens.push({ ...call });
+      const ref = H.refs().find(w => w.hostId === call.serverId && w.id === call.workspaceId);
+      if (ref) setStep({ name: "agent", slug: ref.slug });
+    } }} />
   </main>;
   if (step.name === "agent") return <main>
     <h1>{"Choose an agent for " + step.slug}</h1>
@@ -188,6 +210,7 @@ async function open(viewport) {
   await writeFile(join(root, "host-ui.jsx"), hostUi);
   await writeFile(join(root, "host-app.jsx"), hostApp);
   await writeFile(join(root, "rpc.js"), `import React from "react";
+export const useWorkspaces = ({ where }) => globalThis.__H.refs().filter(where);
 const calls = new Map();
 // Stable per contract, like the host: Setup polls from an effect keyed on the function.
 export const useRpc = (contract) => { if (!calls.has(contract.name)) calls.set(contract.name, (input) => globalThis.__rpc(contract.name, input)); return calls.get(contract.name); };
@@ -195,7 +218,7 @@ const settings = { status: "ready", revision: "1", values: { enabled: true, rela
 export const useSettings = () => settings;
 export const openExternalUrl = () => {};`);
   await writeFile(join(root, "rn.jsx"), `import React from "react";
-export { View, Pressable } from "./host-ui.jsx";
+export { View, View as ScrollView, Pressable } from "./host-ui.jsx";
 export const Text = ({ children, accessibilityRole, accessibilityLiveRegion, "aria-hidden": hidden }) => <p role={accessibilityRole === "header" ? "heading" : accessibilityRole} aria-live={accessibilityLiveRegion} aria-hidden={hidden}>{children}</p>;`);
   await build({
     entryPoints: [join(root, "entry.tsx")], outfile, bundle: true, platform: "browser", format: "iife", jsx: "automatic",
@@ -247,9 +270,14 @@ async function firstChat(viewport, record, label, fault = null) {
   const message = `first chat ${label} ${randomUUID().slice(0, 8)}`;
   const expectedReply = `SIMULATED reply from ${agentName} in ${slug}: received "${message}"`;
   await page.evaluate((fault) => { window.__H.fault = fault; window.__H.transport.length = 0; mountView("host"); }, fault);
+  const expectedOpens = [];
   const open = async () => {
     await page.getByRole("heading", { name: "Open a workspace", exact: true }).waitFor();
-    await page.getByRole("button", { name: `Open ${slug}`, exact: true }).click();
+    const row = page.locator(".row").filter({ has: page.getByText(slug, { exact: true }) });
+    await row.getByRole("button", { name: "Open", exact: true }).click();
+    expectedOpens.push({ serverId: "server-hosted", workspaceId: "ws-prepared" });
+    await page.waitForFunction(count => window.__H.opens.length >= count, expectedOpens.length);
+    assert.deepEqual(await page.evaluate(() => window.__H.opens), expectedOpens, "exact workspace navigation");
     await page.getByRole("heading", { name: `Choose an agent for ${slug}`, exact: true }).waitFor();
     await page.getByRole("button", { name: `Chat with ${agentName}`, exact: true }).click();
     await page.getByRole("heading", { name: `${slug} with ${agentName}`, exact: true }).waitFor();
@@ -273,7 +301,9 @@ async function firstChat(viewport, record, label, fault = null) {
   step(record, "Hosted: Close thread and reopen; persisted sender and matching reply are shown again");
   return {
     simulated: "reply text is derived by the disposable host from the workspace, agent and text in the recorded send; no relay, daemon or provider",
-    decoyWorkspaces: ["scratch", "team-main-old"], decoyAgents: ["Ranger", "Scout Archive"],
+    navigation: await page.evaluate(() => window.__H.opens),
+    decoyWorkspaces: ["scratch", "wrong host", "archiving", "background"],
+    decoyAgents: ["Ranger", "Scout Archive"],
     workspace: slug, agent: agentName,
     send: { ...sends[0], text: sends[0].text.replace(message.split(" ").pop(), "<nonce>") },
     reopenedThread: rows.map(row => ({ sender: row.sender, text: row.text.replaceAll(message.split(" ").pop(), "<nonce>") })),
@@ -471,6 +501,9 @@ for (const [device, viewport] of Object.entries(VIEWPORTS)) {
       keyboard.switch = { ...round(toggleStop.stop), tabsFromShortcut: toggleStop.tabs, passed: toggleStop.passed };
       await page.keyboard.press("Space");
       const toggled = await focusNow();
+      inView(toggled, "Manage channel members after Space");
+      assert.deepEqual([toggled.tag, toggled.type], ["input", "checkbox"]);
+      keyboard.afterSpace = { ...round(toggled), checked: toggled.checked };
       assert.equal(toggled.name, "Manage channel members", "focus stays on the switch after Space");
       assert.equal(toggled.checked, true, "Space turned the switch on");
       // A mixed change is shown truthfully before saving, with an accessible save action.
@@ -510,8 +543,8 @@ after(async () => {
     simulated: true,
     notes: [
       "Disposable fixture: in-memory rpc, plain React DOM host UI. No relay, daemon, provider, grant, credential or agent reply is real.",
-      "Simulated: the host's Open workspace / choose agent / thread chrome, the hosted daemon and the reply. The reply is derived by the fixture from the workspace, agent and text of the recorded send; it is not evidence of delivery.",
-      "Real: the bundled Setup, Agents in channels and People in channels code, Chromium layout, Tab order and focus. Keyboard section uses only Tab, Space and Enter presses: no focus(), scrolling or locator actions; screenshots are taken after the assertions.",
+      "Simulated: discovery and role RPCs, workspace index, host navigation, agent picker and thread chrome, the hosted daemon and the reply. The reply is derived by the fixture from the workspace, agent and text of the recorded send; it is not evidence of delivery.",
+      "Real: WorkspaceScreen and Destination on both opens, the bundled Setup, Agents in channels and People in channels code, Chromium layout, Tab order and focus. Keyboard section uses only Tab, Space and Enter presses: no focus(), scrolling or locator actions; screenshots are taken after the assertions.",
       "Negative controls (not in this file): wrong Open destination, wrong agent, an inert Send and a daemon that drops the owner message each fail the first-chat proof.",
       "Gaps: no live relay, daemon, provider, account or Paseo host was used; the host chrome is a stand-in and its checkbox is native, not Paseo's switch; WebKit/Firefox and screen readers were not run.",
     ],

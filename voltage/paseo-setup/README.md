@@ -152,12 +152,17 @@ members** → Space → Tab to **Save permissions** → Enter, and hosted **Refr
 recovering. The check never calls `focus()`, scrolls or uses a locator action in
 that section; after every keypress it reads `document.activeElement` and asserts
 the right element with nonzero bounds inside the viewport on both axes, including
-**Save permissions** before it is activated. Screenshots come after the
+the checked switch immediately after Space and **Save permissions** before Enter. Screenshots come after the
 assertions.
 
-The hosted chat is simulated: a disposable host and daemon stand in for Paseo's
-own Open workspace chrome, send through a recorded transport, and derive a
-`SIMULATED` reply from the workspace, agent and text of that recorded send.
+Both opens use the real Channels `WorkspaceScreen` and `Destination`. The host
+fixtures supply discovery and role RPCs and apply the component’s workspace
+predicate to another directory, a wrong-host match, archiving and background
+copies, then the prepared workspace. The test checks both calls to
+`navigation.openWorkspace` for the exact server and workspace IDs. The simulated
+host resolves those IDs to start agent selection. Its chat transport records
+the send and derives a `SIMULATED` reply from the submitted workspace, agent
+and text.
 Negative controls prove that a wrong Open destination, a wrong agent, an inert
 Send and a daemon that drops the message each fail. No relay, daemon, provider or
 agent is involved, so the check proves labels, order, layout, focus and request
