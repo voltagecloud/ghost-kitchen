@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use axum::body::Bytes;
+use axum::extract::ws::Utf8Bytes as WsUtf8Bytes;
 use tracing::{debug, error, info, warn};
 
 use buzz_core::event::StoredEvent;
@@ -65,11 +65,11 @@ fn event_frame_for_sub(sub_id: &str, event_json: &str) -> String {
     format!(r#"["EVENT","{}",{}]"#, sub_id, event_json)
 }
 
-fn event_frame_bytes_for_sub(sub_id: &str, event_json: &str) -> Arc<Bytes> {
-    Arc::new(Bytes::from(event_frame_for_sub(sub_id, event_json)))
+fn event_frame_bytes_for_sub(sub_id: &str, event_json: &str) -> WsUtf8Bytes {
+    WsUtf8Bytes::from(event_frame_for_sub(sub_id, event_json))
 }
 
-fn fanout_frame_cache<'a, I>(sub_ids: I, event_json: &str) -> HashMap<&'a str, Arc<Bytes>>
+fn fanout_frame_cache<'a, I>(sub_ids: I, event_json: &str) -> HashMap<&'a str, WsUtf8Bytes>
 where
     I: IntoIterator<Item = &'a str>,
 {
@@ -85,7 +85,7 @@ where
 fn send_fanout_frames<'a, I>(
     state: &AppState,
     recipients: I,
-    frames: &HashMap<&'a str, Arc<Bytes>>,
+    frames: &HashMap<&'a str, WsUtf8Bytes>,
 ) -> u32
 where
     I: IntoIterator<Item = (crate::subscription::ConnId, &'a str)>,
@@ -97,7 +97,7 @@ where
             .expect("fan-out frame cache covers every recipient subscription id");
         if !state
             .conn_manager
-            .send_to_text_bytes(conn_id, Arc::clone(frame))
+            .send_to_text_bytes(conn_id, frame.clone())
         {
             drop_count += 1;
         }
@@ -485,7 +485,7 @@ pub(crate) async fn dispatch_persistent_event(
 
     let tenant = tenant.clone();
     let state = Arc::clone(state);
-    let stored_event = stored_event.clone();
+    let stored_event = Arc::new(stored_event.clone());
     let actor_pubkey_hex = actor_pubkey_hex.to_owned();
 
     metrics::counter!("buzz_post_commit_dispatch_scheduled_total").increment(1);
@@ -493,7 +493,7 @@ pub(crate) async fn dispatch_persistent_event(
         let recipients = dispatch_persistent_event_inner(
             &tenant,
             &state,
-            &stored_event,
+            stored_event,
             kind_u32,
             &actor_pubkey_hex,
             false,
@@ -514,7 +514,7 @@ pub(crate) async fn dispatch_persistent_event(
 async fn dispatch_persistent_event_inner(
     tenant: &TenantContext,
     state: &Arc<AppState>,
-    stored_event: &StoredEvent,
+    stored_event: Arc<StoredEvent>,
     kind_u32: u32,
     actor_pubkey_hex: &str,
     enqueue_audit: bool,
@@ -532,15 +532,15 @@ async fn dispatch_persistent_event_inner(
         Some(channel_id) => EventTopic::Channel(channel_id),
         None => EventTopic::Global,
     };
-    super::artifact_sync::publish_reliably(state, tenant, topic, stored_event).await;
+    super::artifact_sync::publish_reliably(state, tenant, topic, &stored_event).await;
 
     let matches = state
         .sub_registry
-        .fan_out_scoped(tenant.community(), stored_event);
+        .fan_out_scoped(tenant.community(), &stored_event);
     let matches = route_fanout_matches(
         state,
         tenant.community(),
-        stored_event,
+        &stored_event,
         matches,
         threaded_visibility.as_ref(),
     )
@@ -553,27 +553,34 @@ async fn dispatch_persistent_event_inner(
         "Fan-out"
     );
 
-    let event_json = match serde_json::to_string(&stored_event.event) {
-        Ok(json) => json,
-        Err(e) => {
-            error!(event_id = %event_id_hex, "Failed to serialize event for fan-out: {e}");
-            metrics::counter!("buzz_post_commit_dispatch_errors_total", "stage" => "serialize")
-                .increment(1);
-            return 0;
-        }
-    };
-    let recipients: Vec<_> = matches
-        .iter()
-        .map(|(target_conn_id, sub_id)| (*target_conn_id, sub_id.as_str()))
-        .collect();
-    let frames = fanout_frame_cache(recipients.iter().map(|(_, sub_id)| *sub_id), &event_json);
-    let drop_count = send_fanout_frames(state, recipients, &frames);
-    if drop_count > 0 {
-        tracing::warn!(
-            event_id = %event_id_hex,
-            drop_count,
-            "fan-out: {drop_count} connection(s) cancelled due to full/closed buffers"
+    if !matches.is_empty() {
+        let event_json = match serde_json::to_string(&stored_event.event) {
+            Ok(json) => json,
+            Err(e) => {
+                error!(event_id = %event_id_hex, "Failed to serialize event for fan-out: {e}");
+                metrics::counter!("buzz_post_commit_dispatch_errors_total", "stage" => "serialize")
+                    .increment(1);
+                return 0;
+            }
+        };
+        let frames = fanout_frame_cache(
+            matches.iter().map(|(_, sub_id)| sub_id.as_str()),
+            &event_json,
         );
+        let drop_count = send_fanout_frames(
+            state,
+            matches
+                .iter()
+                .map(|(target_conn_id, sub_id)| (*target_conn_id, sub_id.as_str())),
+            &frames,
+        );
+        if drop_count > 0 {
+            tracing::warn!(
+                event_id = %event_id_hex,
+                drop_count,
+                "fan-out: {drop_count} connection(s) cancelled due to full/closed buffers"
+            );
+        }
     }
 
     // Search indexing is no longer a separate worker step: under Postgres FTS
@@ -586,7 +593,7 @@ async fn dispatch_persistent_event_inner(
         enqueue_event_created_audit(
             tenant,
             state,
-            stored_event,
+            &stored_event,
             kind_u32,
             actor_pubkey_hex,
             &event_id_hex,
@@ -609,7 +616,7 @@ async fn dispatch_persistent_event_inner(
         && kind_u32 != buzz_core::kind::KIND_TEAM_AGENT_STATUS
     {
         let workflow_engine = Arc::clone(&state.workflow_engine);
-        let workflow_event = stored_event.clone();
+        let workflow_event = stored_event;
         let trigger_kind = kind_u32.to_string();
         let workflow_community_host = tenant.host().to_owned();
         // The event was stored under `tenant.community()`; `StoredEvent` does
@@ -1390,6 +1397,12 @@ struct AgentObserverRoute {
     direction: AgentObserverDirection,
 }
 
+/// Fixed window for per-agent observer frame rate limiting.
+pub(crate) const OBSERVER_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+/// Hard capacity bound on tracked `(community, agent)` observer rate-limit buckets.
+pub(crate) const OBSERVER_RATE_CACHE_CAPACITY: usize = 100_000;
+const OBSERVER_RATE_LIMIT: u32 = 100;
+
 /// Check + bump the per-agent observer telemetry limit (100/sec window).
 ///
 /// Observer frames are ephemeral, but the rejection is visible to the sender.
@@ -1400,20 +1413,14 @@ fn observer_frame_rate_limited(
     community_id: CommunityId,
     agent_key: [u8; 32],
 ) -> bool {
-    let now = std::time::Instant::now();
-    let mut entry = state
-        .observer_rate_limiter
-        .entry((community_id, agent_key))
-        .or_insert((0, now));
-    let (count, window_start) = entry.value_mut();
-    if now.duration_since(*window_start).as_secs() >= 1 {
-        *count = 1;
-        *window_start = now;
-        false
-    } else {
-        *count += 1;
-        *count > 100
-    }
+    observer_key_rate_limited(&state.observer_rate_limiter, (community_id, agent_key))
+}
+
+fn observer_key_rate_limited(
+    limiter: &crate::state::BoundedFixedWindowLimiter,
+    key: crate::state::ScopedPubkeyKey,
+) -> bool {
+    limiter.check_and_record(key, OBSERVER_RATE_LIMIT)
 }
 
 /// Handle encrypted agent observer frames (kind 24200).
@@ -1745,7 +1752,7 @@ fn single_tag_content<'a>(event: &'a Event, tag_name: &str) -> Result<&'a str, S
     let mut values = event
         .tags
         .iter()
-        .filter(|tag| tag.kind().to_string() == tag_name)
+        .filter(|tag| tag.as_slice().first().map(String::as_str) == Some(tag_name))
         .filter_map(|tag| tag.content());
     let Some(value) = values.next() else {
         return Err(format!("invalid: observer frame missing {tag_name} tag"));
@@ -1785,9 +1792,7 @@ mod tests {
 
         assert_eq!(super::event_frame_for_sub(sub_id, event_json), expected);
         assert_eq!(
-            super::event_frame_bytes_for_sub(sub_id, event_json)
-                .as_ref()
-                .as_ref(),
+            super::event_frame_bytes_for_sub(sub_id, event_json).as_bytes(),
             expected.as_bytes()
         );
     }
@@ -1799,18 +1804,48 @@ mod tests {
 
         assert_eq!(frames.len(), 2, "duplicate sub ids share one cached frame");
         assert_eq!(
-            frames.get("same").expect("same frame").as_ref().as_ref(),
+            frames.get("same").expect("same frame").as_bytes(),
             format!(r#"["EVENT","same",{}]"#, event_json).as_bytes()
         );
 
         let next_cycle = super::fanout_frame_cache(["same"], event_json);
         assert!(
-            !Arc::ptr_eq(
-                frames.get("same").expect("same frame"),
-                next_cycle.get("same").expect("same frame in next cycle")
+            !std::ptr::eq(
+                frames.get("same").expect("same frame").as_str().as_ptr(),
+                next_cycle
+                    .get("same")
+                    .expect("same frame in next cycle")
+                    .as_str()
+                    .as_ptr()
             ),
             "fan-out frame sharing must not escape a single cycle"
         );
+    }
+
+    #[test]
+    fn observer_rate_limiter_preserves_active_window_and_reclaims_expired() {
+        let limiter =
+            crate::state::BoundedFixedWindowLimiter::new(std::time::Duration::from_secs(1), 2);
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::from_u128(0xAA));
+        let key_a = (community, [1u8; 32]);
+        let key_b = (community, [2u8; 32]);
+        let key_c = (community, [3u8; 32]);
+        let t0 = std::time::Instant::now();
+
+        for _ in 0..super::OBSERVER_RATE_LIMIT {
+            assert!(!limiter.check_and_record_at(key_a, super::OBSERVER_RATE_LIMIT, t0));
+        }
+        assert!(limiter.check_and_record_at(key_a, super::OBSERVER_RATE_LIMIT, t0));
+        assert!(!limiter.check_and_record_at(key_b, super::OBSERVER_RATE_LIMIT, t0));
+        // Capacity reached by unexpired buckets: reject key_c without resetting key_a.
+        assert!(limiter.check_and_record_at(key_c, super::OBSERVER_RATE_LIMIT, t0));
+        assert!(limiter.check_and_record_at(key_a, super::OBSERVER_RATE_LIMIT, t0));
+        assert_eq!(limiter.len(), 2);
+
+        // After the 1s window expires, expired buckets are pruned and budgets reset.
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        assert!(!limiter.check_and_record_at(key_c, super::OBSERVER_RATE_LIMIT, t1));
+        assert!(!limiter.check_and_record_at(key_a, super::OBSERVER_RATE_LIMIT, t1));
     }
 
     #[test]
@@ -2970,7 +3005,7 @@ mod tests {
                     super::super::dispatch_persistent_event_inner(
                         &tenant,
                         &state,
-                        &buzz_core::StoredEvent::new(event, None),
+                        Arc::new(buzz_core::StoredEvent::new(event, None)),
                         kind,
                         &author,
                         false,
@@ -3314,7 +3349,7 @@ mod tests {
             super::super::dispatch_persistent_event_inner(
                 &tenant,
                 &state,
-                &stored,
+                Arc::new(stored),
                 KIND_PRESENCE_UPDATE,
                 &actor_hex,
                 true,
@@ -3416,7 +3451,7 @@ mod tests {
             super::super::dispatch_persistent_event_inner(
                 &ta,
                 &state,
-                &a_stored,
+                Arc::new(a_stored),
                 KIND_PRESENCE_UPDATE,
                 &actor_hex,
                 true,
@@ -3426,7 +3461,7 @@ mod tests {
             super::super::dispatch_persistent_event_inner(
                 &tb,
                 &state,
-                &b_stored,
+                Arc::new(b_stored),
                 KIND_PRESENCE_UPDATE,
                 &actor_hex,
                 true,

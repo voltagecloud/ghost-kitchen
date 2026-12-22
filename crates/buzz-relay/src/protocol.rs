@@ -1,6 +1,7 @@
 //! NIP-01 client/relay message parsing and formatting.
 
 use nostr::{Event, Filter};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::{RelayError, Result};
@@ -100,55 +101,64 @@ impl ClientMessage {
         let value: Value = serde_json::from_str(raw)
             .map_err(|e| RelayError::InvalidMessage(format!("JSON parse error: {e}")))?;
 
-        let arr = value
-            .as_array()
-            .ok_or_else(|| RelayError::InvalidMessage("expected JSON array".to_string()))?;
+        let arr = match value {
+            Value::Array(arr) => arr,
+            _ => {
+                return Err(RelayError::InvalidMessage(
+                    "expected JSON array".to_string(),
+                ));
+            }
+        };
 
-        if arr.is_empty() {
+        let mut iter = arr.into_iter();
+        let Some(first) = iter.next() else {
             return Err(RelayError::InvalidMessage("empty array".to_string()));
-        }
+        };
 
-        let msg_type = arr[0].as_str().ok_or_else(|| {
-            RelayError::InvalidMessage("first element must be a string".to_string())
-        })?;
+        let Value::String(msg_type) = first else {
+            return Err(RelayError::InvalidMessage(
+                "first element must be a string".to_string(),
+            ));
+        };
 
-        match msg_type {
+        match msg_type.as_str() {
             "EVENT" => {
-                if arr.len() < 2 {
+                let Some(event_val) = iter.next() else {
                     return Err(RelayError::InvalidMessage(
                         "EVENT requires event object".to_string(),
                     ));
-                }
-                let event: Event = serde_json::from_value(arr[1].clone())
+                };
+                let event: Event = serde_json::from_value(event_val)
                     .map_err(|e| RelayError::InvalidMessage(format!("invalid event: {e}")))?;
                 Ok(ClientMessage::Event(event))
             }
             "GATEWAY_RENEW" => {
-                let [_, expected, event] = arr.as_slice() else {
+                let (Some(expected_val), Some(event_val), None) =
+                    (iter.next(), iter.next(), iter.next())
+                else {
                     return Err(RelayError::InvalidMessage(
                         "GATEWAY_RENEW requires an expected revision and signed event".into(),
                     ));
                 };
-                let expected = expected
+                let expected = expected_val
                     .as_str()
                     .and_then(|id| nostr::EventId::from_hex(id).ok())
                     .ok_or_else(|| RelayError::InvalidMessage("invalid gateway revision".into()))?;
-                let event = serde_json::from_value(event.clone())
+                let event = serde_json::from_value(event_val)
                     .map_err(|e| RelayError::InvalidMessage(format!("invalid event: {e}")))?;
                 Ok(ClientMessage::GatewayRenew { event, expected })
             }
             "REQ" => {
-                if arr.len() < 2 {
+                let Some(sub_val) = iter.next() else {
                     return Err(RelayError::InvalidMessage(
                         "REQ requires sub_id".to_string(),
                     ));
-                }
-                let sub_id = arr[1]
-                    .as_str()
-                    .ok_or_else(|| {
-                        RelayError::InvalidMessage("REQ sub_id must be a string".to_string())
-                    })?
-                    .to_string();
+                };
+                let Value::String(sub_id) = sub_val else {
+                    return Err(RelayError::InvalidMessage(
+                        "REQ sub_id must be a string".to_string(),
+                    ));
+                };
                 if sub_id.is_empty() {
                     return Err(RelayError::InvalidMessage(
                         "REQ sub_id must not be empty".to_string(),
@@ -160,18 +170,18 @@ impl ClientMessage {
                         "REQ sub_id exceeds maximum length of {MAX_SUB_ID_LENGTH} bytes"
                     )));
                 }
-                let filter_values = &arr[2..];
+                let filter_values: Vec<Value> = iter.collect();
                 if filter_values
                     .iter()
                     .any(buzz_core::artifact_sync::is_sync_filter)
                 {
-                    let filter = match filter_values {
+                    let filter = match filter_values.as_slice() {
                         [filter] => buzz_core::artifact_sync::parse_sync(filter),
                         _ => Err("sync requires exactly one filter"),
                     };
                     return Ok(ClientMessage::ArtifactSync { sub_id, filter });
                 }
-                reject_artifact_query_filters(filter_values)?;
+                reject_artifact_query_filters(&filter_values)?;
 
                 // Enforce NIP-11 advertised max_filters: 10
                 if filter_values.len() > MAX_FILTERS_PER_REQ {
@@ -180,15 +190,11 @@ impl ClientMessage {
                         filter_values.len()
                     )));
                 }
-                enforce_filter_kinds_bound(filter_values)?;
-                let filters: Vec<Filter> = filter_values
-                    .iter()
-                    .map(|v| {
-                        serde_json::from_value(v.clone())
-                            .map_err(|e| RelayError::InvalidMessage(format!("invalid filter: {e}")))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let before_ids = filter_values
+                enforce_filter_kinds_bound(&filter_values)?;
+                // Inspect extension fields before moving each Value into Filter
+                // deserialization, then report Filter errors first so error
+                // precedence stays identical to deserializing filters first.
+                let before_id_results: Vec<Result<Option<Vec<u8>>>> = filter_values
                     .iter()
                     .map(|value| {
                         let Some(raw) = value.get("before_id") else {
@@ -216,8 +222,8 @@ impl ClientMessage {
                         }
                         Ok(Some(bytes))
                     })
-                    .collect::<Result<Vec<_>>>()?;
-                let writer_reads = filter_values
+                    .collect();
+                let writer_read_results: Vec<Result<bool>> = filter_values
                     .iter()
                     .map(|filter| match filter.get("consistency") {
                         None => Ok(false),
@@ -226,6 +232,17 @@ impl ClientMessage {
                             "consistency must be \"strong\" when present".into(),
                         )),
                     })
+                    .collect();
+                let filters: Vec<Filter> = filter_values
+                    .into_iter()
+                    .map(|v| {
+                        serde_json::from_value(v)
+                            .map_err(|e| RelayError::InvalidMessage(format!("invalid filter: {e}")))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let before_ids = before_id_results.into_iter().collect::<Result<Vec<_>>>()?;
+                let writer_reads = writer_read_results
+                    .into_iter()
                     .collect::<Result<Vec<_>>>()?;
                 Ok(ClientMessage::Req {
                     sub_id,
@@ -235,17 +252,16 @@ impl ClientMessage {
                 })
             }
             "COUNT" => {
-                if arr.len() < 2 {
+                let Some(sub_val) = iter.next() else {
                     return Err(RelayError::InvalidMessage(
                         "COUNT requires sub_id".to_string(),
                     ));
-                }
-                let sub_id = arr[1]
-                    .as_str()
-                    .ok_or_else(|| {
-                        RelayError::InvalidMessage("COUNT sub_id must be a string".to_string())
-                    })?
-                    .to_string();
+                };
+                let Value::String(sub_id) = sub_val else {
+                    return Err(RelayError::InvalidMessage(
+                        "COUNT sub_id must be a string".to_string(),
+                    ));
+                };
                 if sub_id.is_empty() {
                     return Err(RelayError::InvalidMessage(
                         "COUNT sub_id must not be empty".to_string(),
@@ -256,8 +272,8 @@ impl ClientMessage {
                         "COUNT sub_id exceeds maximum length of {MAX_SUB_ID_LENGTH} bytes"
                     )));
                 }
-                let filter_values = &arr[2..];
-                reject_artifact_query_filters(filter_values)?;
+                let filter_values: Vec<Value> = iter.collect();
+                reject_artifact_query_filters(&filter_values)?;
 
                 if filter_values.len() > MAX_FILTERS_PER_REQ {
                     return Err(RelayError::InvalidMessage(format!(
@@ -265,37 +281,36 @@ impl ClientMessage {
                         filter_values.len()
                     )));
                 }
-                enforce_filter_kinds_bound(filter_values)?;
+                enforce_filter_kinds_bound(&filter_values)?;
                 let filters: Vec<Filter> = filter_values
-                    .iter()
+                    .into_iter()
                     .map(|v| {
-                        serde_json::from_value(v.clone())
+                        serde_json::from_value(v)
                             .map_err(|e| RelayError::InvalidMessage(format!("invalid filter: {e}")))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 Ok(ClientMessage::Count { sub_id, filters })
             }
             "CLOSE" => {
-                if arr.len() < 2 {
+                let Some(sub_val) = iter.next() else {
                     return Err(RelayError::InvalidMessage(
                         "CLOSE requires sub_id".to_string(),
                     ));
-                }
-                let sub_id = arr[1]
-                    .as_str()
-                    .ok_or_else(|| {
-                        RelayError::InvalidMessage("CLOSE sub_id must be a string".to_string())
-                    })?
-                    .to_string();
+                };
+                let Value::String(sub_id) = sub_val else {
+                    return Err(RelayError::InvalidMessage(
+                        "CLOSE sub_id must be a string".to_string(),
+                    ));
+                };
                 Ok(ClientMessage::Close(sub_id))
             }
             "AUTH" => {
-                if arr.len() < 2 {
+                let Some(event_val) = iter.next() else {
                     return Err(RelayError::InvalidMessage(
                         "AUTH requires event object".to_string(),
                     ));
-                }
-                let event: Event = serde_json::from_value(arr[1].clone())
+                };
+                let event: Event = serde_json::from_value(event_val)
                     .map_err(|e| RelayError::InvalidMessage(format!("invalid auth event: {e}")))?;
                 Ok(ClientMessage::Auth(event))
             }
@@ -306,45 +321,55 @@ impl ClientMessage {
     }
 }
 
+#[derive(Serialize)]
+struct CountPayload {
+    count: u64,
+}
+
 /// Helpers for formatting NIP-01 relay-to-client messages as JSON strings.
 pub struct RelayMessage;
 
 impl RelayMessage {
     /// Format an AUTH challenge message.
     pub fn auth_challenge(challenge: &str) -> String {
-        serde_json::json!(["AUTH", challenge]).to_string()
+        serde_json::to_string(&("AUTH", challenge))
+            .expect("SAFETY: tuple serialization of &str is infallible")
     }
 
     /// Format an EVENT message delivering an event to a subscriber.
     pub fn event(sub_id: &str, event: &Event) -> String {
-        let event_json = serde_json::to_value(event)
-            .expect("SAFETY: nostr::Event serialization is infallible for well-formed events");
-        serde_json::json!(["EVENT", sub_id, event_json]).to_string()
+        serde_json::to_string(&("EVENT", sub_id, event))
+            .expect("SAFETY: nostr::Event serialization is infallible for well-formed events")
     }
 
     /// Format a NOTICE message with a human-readable string.
     pub fn notice(message: &str) -> String {
-        serde_json::json!(["NOTICE", message]).to_string()
+        serde_json::to_string(&("NOTICE", message))
+            .expect("SAFETY: tuple serialization of &str is infallible")
     }
 
     /// Format an EOSE (End of Stored Events) message for a subscription.
     pub fn eose(sub_id: &str) -> String {
-        serde_json::json!(["EOSE", sub_id]).to_string()
+        serde_json::to_string(&("EOSE", sub_id))
+            .expect("SAFETY: tuple serialization of &str is infallible")
     }
 
     /// Format an OK message acknowledging an EVENT submission.
     pub fn ok(event_id: &str, accepted: bool, message: &str) -> String {
-        serde_json::json!(["OK", event_id, accepted, message]).to_string()
+        serde_json::to_string(&("OK", event_id, accepted, message))
+            .expect("SAFETY: tuple serialization of primitives is infallible")
     }
 
     /// Format a CLOSED message indicating a subscription was terminated by the relay.
     pub fn closed(sub_id: &str, message: &str) -> String {
-        serde_json::json!(["CLOSED", sub_id, message]).to_string()
+        serde_json::to_string(&("CLOSED", sub_id, message))
+            .expect("SAFETY: tuple serialization of &str is infallible")
     }
 
     /// Format a COUNT response (NIP-45).
     pub fn count(sub_id: &str, count: u64) -> String {
-        serde_json::json!(["COUNT", sub_id, {"count": count}]).to_string()
+        serde_json::to_string(&("COUNT", sub_id, CountPayload { count }))
+            .expect("SAFETY: COUNT payload serialization is infallible")
     }
 }
 
@@ -728,5 +753,117 @@ mod tests {
         let allowed: Vec<u16> = (0..(MAX_KINDS_PER_FILTER as u16)).collect();
         let ok_req = serde_json::json!(["REQ", "sub1", {"kinds": allowed}]).to_string();
         assert!(ClientMessage::parse(&ok_req).is_ok());
+    }
+
+    #[test]
+    fn parse_direct_preserves_error_parity_and_round_trip() {
+        // Non-array JSON values must produce exact "expected JSON array" errors.
+        for non_array in ["{}", "123", "\"hello\"", "true", "null", "1.5"] {
+            let err = ClientMessage::parse(non_array).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Invalid message format: expected JSON array",
+                "unexpected error for {non_array}"
+            );
+        }
+
+        // Non-string first element and non-string sub_id rejections.
+        assert!(ClientMessage::parse("[123]")
+            .unwrap_err()
+            .to_string()
+            .contains("first element must be a string"));
+        assert!(ClientMessage::parse(r#"["REQ", 42]"#)
+            .unwrap_err()
+            .to_string()
+            .contains("REQ sub_id must be a string"));
+        assert!(ClientMessage::parse(r#"["COUNT", null]"#)
+            .unwrap_err()
+            .to_string()
+            .contains("COUNT sub_id must be a string"));
+        assert!(ClientMessage::parse(r#"["CLOSE", {}]"#)
+            .unwrap_err()
+            .to_string()
+            .contains("CLOSE sub_id must be a string"));
+        assert!(ClientMessage::parse(r#"["AUTH"]"#)
+            .unwrap_err()
+            .to_string()
+            .contains("AUTH requires event object"));
+        assert!(ClientMessage::parse(r#"["GATEWAY_RENEW", "only-one"]"#)
+            .unwrap_err()
+            .to_string()
+            .contains("GATEWAY_RENEW requires an expected revision and signed event"));
+
+        // Escaped command names and GATEWAY_RENEW round-trip cleanly.
+        let event = make_event(Kind::TextNote);
+        let expected_id = event.id;
+        let escaped_close = r#"["\u0043LOSE", "sub-escaped"]"#;
+        assert!(matches!(
+            ClientMessage::parse(escaped_close).unwrap(),
+            ClientMessage::Close(id) if id == "sub-escaped"
+        ));
+        let renew_raw = serde_json::to_string(&("GATEWAY_RENEW", expected_id.to_hex(), &event))
+            .expect("serialize gateway renew");
+        assert!(matches!(
+            ClientMessage::parse(&renew_raw).unwrap(),
+            ClientMessage::GatewayRenew { event: parsed, expected }
+                if parsed.id == event.id && expected == expected_id
+        ));
+
+        // RelayMessage::count direct serialization parity.
+        let count_msg = RelayMessage::count("c1", 42);
+        let v: Value = serde_json::from_str(&count_msg).unwrap();
+        assert_eq!(v, serde_json::json!(["COUNT", "c1", {"count": 42}]));
+
+        // Duplicate-field normalization in REQ and COUNT keeps the last value.
+        match ClientMessage::parse(r#"["REQ","s",{"limit":1,"limit":2}]"#).unwrap() {
+            ClientMessage::Req { filters, .. } => assert_eq!(filters[0].limit, Some(2)),
+            other => panic!("expected Req, got {other:?}"),
+        }
+        match ClientMessage::parse(r#"["COUNT","s",{"limit":1,"limit":2}]"#).unwrap() {
+            ClientMessage::Count { filters, .. } => assert_eq!(filters[0].limit, Some(2)),
+            other => panic!("expected Count, got {other:?}"),
+        }
+
+        // Duplicate fields in EVENT normalize via Value (last wins).
+        let event_json = serde_json::to_string(&event).unwrap();
+        let dup_event_json = event_json.replacen(
+            &format!("\"id\":\"{}\"", event.id.to_hex()),
+            &format!(
+                "\"id\":\"{}\",\"id\":\"{}\"",
+                "0".repeat(64),
+                event.id.to_hex()
+            ),
+            1,
+        );
+        match ClientMessage::parse(&format!(r#"["EVENT",{dup_event_json}]"#)).unwrap() {
+            ClientMessage::Event(parsed) => assert_eq!(parsed.id, event.id),
+            other => panic!("expected Event, got {other:?}"),
+        }
+
+        // Event deserialization errors preserve from_value formatting without line/column suffix.
+        let empty_event_err = ClientMessage::parse(r#"["EVENT",{}]"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            empty_event_err.starts_with("Invalid message format: invalid event: missing field"),
+            "unexpected error: {empty_event_err}"
+        );
+        assert!(
+            !empty_event_err.contains("at line"),
+            "error must not contain line/column info: {empty_event_err}"
+        );
+
+        // Trailing extra elements: valid JSON still allowed, malformed escapes rejected.
+        assert!(matches!(
+            ClientMessage::parse(r#"["CLOSE","s","extra-ok"]"#).unwrap(),
+            ClientMessage::Close(id) if id == "s"
+        ));
+        let trailing_surrogate = ClientMessage::parse(r#"["CLOSE","s","\uD800"]"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            trailing_surrogate.contains("JSON parse error:"),
+            "unpaired surrogate in trailing element must fail JSON parsing: {trailing_surrogate}"
+        );
     }
 }

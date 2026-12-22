@@ -7,7 +7,7 @@
 //!   HEAD /media/{sha256_ext}    — BUD-01 existence check
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::http::header;
 use axum::http::HeaderValue;
@@ -168,7 +168,10 @@ fn upload_route_mode(path: &str) -> Result<UploadRouteMode, MediaError> {
     }
 }
 
-const MEDIA_UPLOAD_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Fixed window for per-uploader media upload rate limiting.
+pub(crate) const MEDIA_UPLOAD_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Hard capacity bound on tracked `(community, uploader)` upload rate-limit buckets.
+pub(crate) const MEDIA_UPLOAD_RATE_CACHE_CAPACITY: usize = 10_000;
 
 struct UploadPermit {
     _global: tokio::sync::OwnedSemaphorePermit,
@@ -195,24 +198,10 @@ fn upload_rate_limited(
     community_id: buzz_core::CommunityId,
     pubkey: &nostr::PublicKey,
 ) -> bool {
-    let key = (community_id, pubkey.to_bytes());
-    let now = Instant::now();
-    let limit = state.config.media_uploads_per_minute;
-    let mut entry = state
-        .media_upload_rate_limiter
-        .entry(key)
-        .or_insert((0, now));
-    let (count, window_start) = entry.value_mut();
-    if now.duration_since(*window_start) >= MEDIA_UPLOAD_RATE_WINDOW {
-        *count = 1;
-        *window_start = now;
-        return false;
-    }
-    if *count >= limit {
-        return true;
-    }
-    *count += 1;
-    false
+    state.media_upload_rate_limiter.check_and_record(
+        (community_id, pubkey.to_bytes()),
+        state.config.media_uploads_per_minute,
+    )
 }
 
 fn acquire_upload_permit(
@@ -220,6 +209,10 @@ fn acquire_upload_permit(
     community_id: buzz_core::CommunityId,
     pubkey: &nostr::PublicKey,
 ) -> Result<UploadPermit, MediaError> {
+    let limit = state.config.media_max_concurrent_uploads_per_pubkey;
+    if limit == 0 {
+        return Err(MediaError::UploadConcurrencyLimitReached);
+    }
     let global = state
         .media_upload_semaphore
         .clone()
@@ -228,7 +221,7 @@ fn acquire_upload_permit(
 
     let key = (community_id, pubkey.to_bytes());
     let mut in_flight = state.media_uploads_in_flight.entry(key).or_insert(0);
-    if *in_flight >= state.config.media_max_concurrent_uploads_per_pubkey {
+    if *in_flight >= limit {
         return Err(MediaError::UploadConcurrencyLimitReached);
     }
     *in_flight += 1;
@@ -399,10 +392,10 @@ pub(crate) async fn upload_blob(
         && claimed_hash
             .chars()
             .all(|c| matches!(c, '0'..='9' | 'a'..='f'))
-        && auth_event
-            .tags
-            .iter()
-            .any(|tag| tag.kind().to_string() == "x" && (tag.content() == Some(&claimed_hash)));
+        && auth_event.tags.iter().any(|tag| {
+            tag.as_slice().first().map(String::as_str) == Some("x")
+                && (tag.content() == Some(&claimed_hash))
+        });
     if !hash_bound {
         slot.finish(AuthResult::Failed("hash_mismatch"));
         return media_denial(MediaError::HashMismatch, strictness).into_response();
@@ -928,34 +921,8 @@ pub(crate) async fn serve_blob_for_tenant(
     let cache_control = blob_cache_control();
 
     // Sidecar gate FIRST — reject before any blob I/O. Storage is not authoritative.
-    let content_type = if let Some((parent_hash, thumb)) = Thumb::parse(sha256_ext) {
-        let _ = state
-            .media_storage
-            .read_sidecar_mime(tenant, parent_hash)
-            .await
-            .ok_or(MediaError::NotFound)?;
-        thumb.mime.to_string()
-    } else {
-        // For explicit paths (hash.ext), verify the requested extension matches
-        // the sidecar's canonical extension — sidecar is authoritative.
-        let sidecar_mime = state
-            .media_storage
-            .read_sidecar_mime(tenant, sha256_ext)
-            .await
-            .ok_or(MediaError::NotFound)?;
-        if sha256_ext.contains('.') {
-            let requested_ext = sha256_ext.rsplit('.').next().unwrap_or("");
-            let sidecar = state
-                .media_storage
-                .get_sidecar(tenant, sha256_ext.split('.').next().unwrap_or(sha256_ext))
-                .await
-                .map_err(|_| MediaError::NotFound)?;
-            if requested_ext != sidecar.ext {
-                return Err(MediaError::NotFound);
-            }
-        }
-        sidecar_mime
-    };
+    let (content_type, key) =
+        resolve_blob_sidecar(&state.media_storage, tenant, sha256_ext).await?;
 
     // Images and video render inline; generic files force download. This is the
     // primary defence for non-previewable types — combined with `nosniff` and
@@ -966,8 +933,6 @@ pub(crate) async fn serve_blob_for_tenant(
     } else {
         "attachment"
     };
-
-    let key = resolve_s3_key(&state.media_storage, tenant, sha256_ext).await?;
 
     // Parse optional Range header.
     let range_header = req_headers
@@ -1231,34 +1196,8 @@ pub(crate) async fn head_blob(
     let cache_control = blob_cache_control();
 
     // Sidecar gate FIRST — reject before any blob I/O.
-    let content_type = if let Some((parent_hash, thumb)) = Thumb::parse(&sha256_ext) {
-        let _ = state
-            .media_storage
-            .read_sidecar_mime(&tenant, parent_hash)
-            .await
-            .ok_or(MediaError::NotFound)?;
-        thumb.mime.to_string()
-    } else {
-        let sidecar_mime = state
-            .media_storage
-            .read_sidecar_mime(&tenant, &sha256_ext)
-            .await
-            .ok_or(MediaError::NotFound)?;
-        if sha256_ext.contains('.') {
-            let requested_ext = sha256_ext.rsplit('.').next().unwrap_or("");
-            let sidecar = state
-                .media_storage
-                .get_sidecar(&tenant, sha256_ext.split('.').next().unwrap_or(&sha256_ext))
-                .await
-                .map_err(|_| MediaError::NotFound)?;
-            if requested_ext != sidecar.ext {
-                return Err(MediaError::NotFound.into());
-            }
-        }
-        sidecar_mime
-    };
-
-    let key = resolve_s3_key(&state.media_storage, &tenant, &sha256_ext).await?;
+    let (content_type, key) =
+        resolve_blob_sidecar(&state.media_storage, &tenant, &sha256_ext).await?;
     match state.media_storage.head_with_metadata(&key).await? {
         Some(meta) => {
             let size_str = meta.size.to_string();
@@ -1274,6 +1213,44 @@ pub(crate) async fn head_blob(
                 .into_response())
         }
         None => Ok(StatusCode::NOT_FOUND.into_response()),
+    }
+}
+
+/// Sidecar gate + S3 object key resolution in a single S3 sidecar read.
+///
+/// Storage is not authoritative: every blob read validates tenant ownership
+/// through its community sidecar first, verifies any explicit extension against
+/// `sidecar.ext`, and constructs the canonical S3 object key without fetching
+/// the sidecar twice.
+async fn resolve_blob_sidecar(
+    storage: &buzz_media::MediaStorage,
+    tenant: &TenantContext,
+    sha256_ext: &str,
+) -> Result<(String, String), MediaError> {
+    if let Some((parent_hash, thumb)) = Thumb::parse(sha256_ext) {
+        let _ = storage
+            .read_sidecar_mime(tenant, parent_hash)
+            .await
+            .ok_or(MediaError::NotFound)?;
+        return Ok((thumb.mime.to_string(), sha256_ext.to_string()));
+    }
+    let sha256 = sha256_ext.split('.').next().unwrap_or(sha256_ext);
+    let sidecar = storage
+        .get_sidecar(tenant, sha256)
+        .await
+        .map_err(|_| MediaError::NotFound)?;
+    if sha256_ext.contains('.') {
+        let requested_ext = sha256_ext.rsplit('.').next().unwrap_or("");
+        if requested_ext != sidecar.ext {
+            return Err(MediaError::NotFound);
+        }
+        Ok((sidecar.mime_type, sha256_ext.to_string()))
+    } else {
+        // Validate sidecar ext — never trust storage as authoritative for path construction
+        if !is_safe_ext(&sidecar.ext) {
+            return Err(MediaError::NotFound);
+        }
+        Ok((sidecar.mime_type, format!("{sha256_ext}.{}", sidecar.ext)))
     }
 }
 

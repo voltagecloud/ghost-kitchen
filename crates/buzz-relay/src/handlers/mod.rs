@@ -80,7 +80,7 @@ pub(crate) mod system_channels;
 /// Returns `None` when the event carries no `ttl` tag — the channel is permanent.
 pub fn resolve_ttl(event: &nostr::Event, ephemeral_ttl_override: Option<i32>) -> Option<i32> {
     let from_tag: Option<i32> = event.tags.iter().find_map(|t| {
-        if t.kind().to_string() == "ttl" {
+        if t.as_slice().first().map(String::as_str) == Some("ttl") {
             t.content().and_then(|s| s.parse::<i32>().ok())
         } else {
             None

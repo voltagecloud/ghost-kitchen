@@ -2,10 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwapOption;
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, Utf8Bytes as WsUtf8Bytes};
 use dashmap::DashMap;
@@ -94,28 +95,32 @@ impl ProvenIdentity {
     }
 }
 
-/// Per-socket lifecycle controls shared by the registry and the writer.
-#[derive(Clone)]
-pub(crate) struct CommunityConnectionControl {
+struct CommunityConnectionControlInner {
     cancel: CancellationToken,
     reason_tx: watch::Sender<Option<CommunityDisconnectReason>>,
     /// NIP-42-proven pubkey plus the NIP-FI session it was admitted
     /// under; matched by the registry's `disconnect_nip_fi` scan.  [FI-TRACE-DENY-SET]
-    proven_identity: Arc<std::sync::RwLock<Option<ProvenIdentity>>>,
+    proven_identity: ArcSwapOption<ProvenIdentity>,
     /// Serializes NIP-FI denial writers across reason-win + terminal enqueue,
     /// and holds the audio terminal-frame sender (root connections leave it `None`).
-    terminal_frame_tx: Arc<std::sync::Mutex<Option<mpsc::Sender<WsMessage>>>>,
+    terminal_frame_tx: std::sync::Mutex<Option<mpsc::Sender<WsMessage>>>,
     /// Pubkey proven by this socket's auth, set once auth succeeds. Sockets
     /// whose pubkey is tracked by [`ConnectionManager`] leave it unset.
-    pubkey: Arc<std::sync::OnceLock<[u8; 32]>>,
+    pubkey: std::sync::OnceLock<[u8; 32]>,
     /// Owner of an admitted agent; revoking the owner closes this socket.
-    owner: Arc<std::sync::OnceLock<[u8; 32]>>,
+    owner: std::sync::OnceLock<[u8; 32]>,
     /// Shadow-mode observation of this socket; no enforce path reads it.
-    nip_fi_shadow: Arc<std::sync::OnceLock<Arc<crate::nip_fi_shadow_session::ShadowSession>>>,
+    nip_fi_shadow: std::sync::OnceLock<Arc<crate::nip_fi_shadow_session::ShadowSession>>,
     /// A shadow upgrade would-deny's line, owned by the connection task.
-    nip_fi_line: Arc<std::sync::OnceLock<std::sync::Weak<crate::nip_fi_shadow::PendingLine>>>,
+    nip_fi_line: std::sync::OnceLock<std::sync::Weak<crate::nip_fi_shadow::PendingLine>>,
     /// An enforced NIP-FI session's labels for its expiry record.
-    nip_fi_enforce: Arc<std::sync::OnceLock<crate::nip_fi_shadow::EnforceSession>>,
+    nip_fi_enforce: std::sync::OnceLock<crate::nip_fi_shadow::EnforceSession>,
+}
+
+/// Per-socket lifecycle controls shared by the registry and the writer.
+#[derive(Clone)]
+pub(crate) struct CommunityConnectionControl {
+    inner: Arc<CommunityConnectionControlInner>,
     /// The upgrade request's configured client-IP header value.
     client_ip: Option<std::net::IpAddr>,
 }
@@ -124,15 +129,17 @@ impl CommunityConnectionControl {
     pub(crate) fn new(cancel: CancellationToken) -> Self {
         let (reason_tx, _reason_rx) = watch::channel(None);
         Self {
-            cancel,
-            reason_tx,
-            proven_identity: Arc::new(std::sync::RwLock::new(None)),
-            terminal_frame_tx: Arc::new(std::sync::Mutex::new(None)),
-            pubkey: Arc::default(),
-            owner: Arc::default(),
-            nip_fi_shadow: Arc::default(),
-            nip_fi_line: Arc::default(),
-            nip_fi_enforce: Arc::default(),
+            inner: Arc::new(CommunityConnectionControlInner {
+                cancel,
+                reason_tx,
+                proven_identity: ArcSwapOption::empty(),
+                terminal_frame_tx: std::sync::Mutex::new(None),
+                pubkey: std::sync::OnceLock::new(),
+                owner: std::sync::OnceLock::new(),
+                nip_fi_shadow: std::sync::OnceLock::new(),
+                nip_fi_line: std::sync::OnceLock::new(),
+                nip_fi_enforce: std::sync::OnceLock::new(),
+            }),
             client_ip: None,
         }
     }
@@ -153,19 +160,19 @@ impl CommunityConnectionControl {
         session: Option<Arc<crate::nip_fi_shadow_session::ShadowSession>>,
     ) {
         if let Some(session) = session {
-            session.fence(self.cancel.clone());
-            let _ = self.nip_fi_shadow.set(session);
+            session.fence(self.inner.cancel.clone());
+            let _ = self.inner.nip_fi_shadow.set(session);
         }
     }
 
     /// Attaches the socket's enforced NIP-FI lifecycle.
     pub(crate) fn attach_nip_fi_enforce(&self, session: crate::nip_fi_shadow::EnforceSession) {
-        let _ = self.nip_fi_enforce.set(session);
+        let _ = self.inner.nip_fi_enforce.set(session);
     }
 
     /// The socket's enforced NIP-FI lifecycle, if it was upgraded under one.
     pub(crate) fn nip_fi_enforce(&self) -> Option<&crate::nip_fi_shadow::EnforceSession> {
-        self.nip_fi_enforce.get()
+        self.inner.nip_fi_enforce.get()
     }
 
     /// Records a NIP-FI refusal of the pending enforced session.
@@ -179,14 +186,19 @@ impl CommunityConnectionControl {
     /// the connection task owns.
     pub(crate) fn attach_nip_fi_line(&self, line: Option<&Arc<crate::nip_fi_shadow::PendingLine>>) {
         if let Some(line) = line {
-            let _ = self.nip_fi_line.set(Arc::downgrade(line));
+            let _ = self.inner.nip_fi_line.set(Arc::downgrade(line));
         }
     }
 
     /// Writes the socket's shadow upgrade would-deny line, if any, for
     /// `pubkey`, which a NIP-42 AUTH just verified.
     pub(crate) fn prove_nip_fi_line(&self, pubkey: nostr::PublicKey) {
-        if let Some(line) = self.nip_fi_line.get().and_then(std::sync::Weak::upgrade) {
+        if let Some(line) = self
+            .inner
+            .nip_fi_line
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+        {
             line.prove(pubkey);
         }
     }
@@ -194,7 +206,12 @@ impl CommunityConnectionControl {
     /// Writes the socket's still-unproven shadow upgrade would-deny line as
     /// `absent`; called as the socket's read loop ends, before cleanup.
     pub(crate) fn finish_nip_fi_line(&self) {
-        if let Some(line) = self.nip_fi_line.get().and_then(std::sync::Weak::upgrade) {
+        if let Some(line) = self
+            .inner
+            .nip_fi_line
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+        {
             line.finish();
         }
     }
@@ -202,23 +219,23 @@ impl CommunityConnectionControl {
     pub(crate) fn nip_fi_shadow(
         &self,
     ) -> Option<&Arc<crate::nip_fi_shadow_session::ShadowSession>> {
-        self.nip_fi_shadow.get()
+        self.inner.nip_fi_shadow.get()
     }
 
     /// Records the authenticated pubkey so pubkey-scoped disconnects reach this socket.
     pub(crate) fn bind_pubkey(&self, pubkey: [u8; 32]) {
-        let _ = self.pubkey.set(pubkey);
+        let _ = self.inner.pubkey.set(pubkey);
     }
 
     /// Records the admitted agent's owner so revoking the owner reaches this
     /// socket without a database lookup.
     pub(crate) fn bind_owner(&self, owner: [u8; 32]) {
-        let _ = self.owner.set(owner);
+        let _ = self.inner.owner.set(owner);
     }
 
     fn matches_revocation(&self, pubkey: &[u8], unowned_only: bool) -> bool {
-        let principal = self.pubkey.get().map(|k| &k[..]) == Some(pubkey);
-        match self.owner.get() {
+        let principal = self.inner.pubkey.get().map(|k| &k[..]) == Some(pubkey);
+        match self.inner.owner.get() {
             Some(_) if unowned_only => false,
             Some(owner) => principal || owner[..] == *pubkey,
             None => principal,
@@ -226,19 +243,19 @@ impl CommunityConnectionControl {
     }
 
     pub(crate) fn cancellation_token(&self) -> CancellationToken {
-        self.cancel.clone()
+        self.inner.cancel.clone()
     }
 
     pub(crate) fn disconnect_reason(&self) -> watch::Receiver<Option<CommunityDisconnectReason>> {
-        self.reason_tx.subscribe()
+        self.inner.reason_tx.subscribe()
     }
 
     /// Records the NIP-42-proven pubkey and admitting NIP-FI session for this
     /// connection so the registry can close it via `disconnect_nip_fi`.
     pub(crate) fn set_proven_identity(&self, pubkey: Vec<u8>, nip_fi: Option<NipFiSession>) {
-        if let Ok(mut slot) = self.proven_identity.write() {
-            *slot = Some(ProvenIdentity { pubkey, nip_fi });
-        }
+        self.inner
+            .proven_identity
+            .store(Some(Arc::new(ProvenIdentity { pubkey, nip_fi })));
     }
 
     /// Registers the audio terminal-frame sender so `disconnect_nip_fi` can
@@ -250,6 +267,7 @@ impl CommunityConnectionControl {
     /// the separate `ctrl_tx` path in `ConnectionManager::disconnect_nip_fi`.
     pub(crate) fn set_terminal_frame_sender(&self, tx: mpsc::Sender<WsMessage>) {
         let mut slot = self
+            .inner
             .terminal_frame_tx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -274,20 +292,24 @@ impl CommunityConnectionControl {
         enforce: fn(&crate::nip_fi_shadow::EnforceSession),
     ) {
         let slot = self
+            .inner
             .terminal_frame_tx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let won = self.reason_tx.send_if_modified(|current| match current {
-            None | Some(CommunityDisconnectReason::Removed) => {
-                *current = Some(CommunityDisconnectReason::AuthorizationDenied);
-                true
-            }
-            Some(_) => false,
-        });
+        let won = self
+            .inner
+            .reason_tx
+            .send_if_modified(|current| match current {
+                None | Some(CommunityDisconnectReason::Removed) => {
+                    *current = Some(CommunityDisconnectReason::AuthorizationDenied);
+                    true
+                }
+                Some(_) => false,
+            });
         if !won {
             return;
         }
-        if !self.cancel.is_cancelled() {
+        if !self.inner.cancel.is_cancelled() {
             if let Some(session) = self.nip_fi_enforce() {
                 enforce(session);
             }
@@ -335,7 +357,7 @@ impl CommunityConnectionControl {
             Some(frame_tx),
             crate::nip_fi_shadow::EnforceSession::revoke,
         );
-        self.cancel.cancel();
+        self.inner.cancel.cancel();
     }
 
     /// Audio-route denial transition, used by the registry scan and the audio
@@ -347,7 +369,7 @@ impl CommunityConnectionControl {
             None,
             crate::nip_fi_shadow::EnforceSession::revoke,
         );
-        self.cancel.cancel();
+        self.inner.cancel.cancel();
     }
 
     /// Whether no disconnect has chosen this socket's terminal response yet.
@@ -355,7 +377,7 @@ impl CommunityConnectionControl {
     /// a login that sees the slot empty commits before any of them.
     pub(crate) fn is_open(&self) -> bool {
         let mut open = false;
-        self.reason_tx.send_if_modified(|current| {
+        self.inner.reason_tx.send_if_modified(|current| {
             open = current.is_none();
             false
         });
@@ -365,7 +387,7 @@ impl CommunityConnectionControl {
     /// Claims the slot for a ban or removal unless a reason is already set.
     /// The claim is weak: a later NIP-FI denial still takes the slot.
     fn claim_removed(&self) {
-        self.reason_tx.send_if_modified(|current| {
+        self.inner.reason_tx.send_if_modified(|current| {
             current.is_none() && {
                 *current = Some(CommunityDisconnectReason::Removed);
                 true
@@ -374,8 +396,8 @@ impl CommunityConnectionControl {
     }
 
     fn disconnect_community(&self, reason: CommunityDisconnectReason) {
-        self.reason_tx.send_replace(Some(reason));
-        self.cancel.cancel();
+        self.inner.reason_tx.send_replace(Some(reason));
+        self.inner.cancel.cancel();
     }
 
     /// Revoked community access. A NIP-FI socket takes the shared
@@ -384,9 +406,11 @@ impl CommunityConnectionControl {
     /// Neither overwrites a terminal response already chosen.
     fn revoke_access(&self) {
         let nip_fi = self
+            .inner
             .proven_identity
-            .read()
-            .is_ok_and(|id| id.as_ref().is_some_and(|id| id.nip_fi.is_some()));
+            .load()
+            .as_ref()
+            .is_some_and(|id| id.nip_fi.is_some());
         if nip_fi {
             self.publish_authorization_denied(
                 crate::nip_fi_session::NipFiWsRoute::Audio,
@@ -394,21 +418,263 @@ impl CommunityConnectionControl {
                 |_| {},
             );
         } else {
-            self.reason_tx.send_if_modified(|current| {
+            self.inner.reason_tx.send_if_modified(|current| {
                 current.is_none() && {
                     *current = Some(CommunityDisconnectReason::AccessRevoked);
                     true
                 }
             });
         }
-        self.cancel.cancel();
+        self.inner.cancel.cancel();
     }
 }
 
 /// Leaves headroom under the process-wide drain deadline for a stalled writer.
 const RESTART_CLOSE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-type SlidingWindowCounter = (u32, Instant);
-type ScopedRateLimiter = DashMap<ScopedPubkeyKey, SlidingWindowCounter>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpaIndexStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    len: u64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+impl SpaIndexStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+                len: meta.len(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+/// Cached SPA `index.html` bytes paired with the file metadata stamp observed
+/// on the same file descriptor so asset swaps or removals invalidate the cache.
+pub(crate) struct CachedSpaIndex {
+    stamp: SpaIndexStamp,
+    body: Bytes,
+}
+
+impl CachedSpaIndex {
+    pub(crate) fn from_metadata_and_body(meta: &std::fs::Metadata, body: Bytes) -> Self {
+        Self {
+            stamp: SpaIndexStamp::from_metadata(meta),
+            body,
+        }
+    }
+
+    pub(crate) fn matches(&self, meta: &std::fs::Metadata) -> bool {
+        self.stamp == SpaIndexStamp::from_metadata(meta)
+    }
+
+    pub(crate) fn body(&self) -> &Bytes {
+        &self.body
+    }
+}
+
+struct WindowBucket {
+    window_start: Instant,
+    count: AtomicU32,
+}
+
+/// Bounded per-key fixed-window rate limiter that preserves unexpired counters
+/// under capacity pressure instead of evicting active budgets.
+///
+/// Hot keys take only a `DashMap` shard read lock plus a conditional atomic
+/// increment (`fetch_update`), so racing rejected requests neither mutate the
+/// counter nor wrap at `u32::MAX`. When capacity is reached, expired buckets
+/// are reclaimed; if capacity remains exhausted by active windows, new keys are
+/// rejected fail-closed without resetting any active key's quota.
+pub struct BoundedFixedWindowLimiter {
+    entries: DashMap<ScopedPubkeyKey, WindowBucket>,
+    size: AtomicUsize,
+    window: Duration,
+    max_capacity: usize,
+    epoch: Instant,
+    last_prune_ns: AtomicU64,
+}
+
+impl BoundedFixedWindowLimiter {
+    /// Construct a fixed-window rate limiter bounded to `max_capacity` active
+    /// buckets with window duration `window`.
+    pub fn new(window: Duration, max_capacity: usize) -> Self {
+        Self {
+            entries: DashMap::new(),
+            size: AtomicUsize::new(0),
+            window,
+            max_capacity,
+            epoch: Instant::now(),
+            last_prune_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Record one attempt for `key` under `limit` per window. Returns `true` if
+    /// the request is rate-limited (rejected), `false` if admitted.
+    pub fn check_and_record(&self, key: ScopedPubkeyKey, limit: u32) -> bool {
+        self.check_and_record_at(key, limit, Instant::now())
+    }
+
+    pub(crate) fn check_and_record_at(
+        &self,
+        key: ScopedPubkeyKey,
+        limit: u32,
+        now: Instant,
+    ) -> bool {
+        if limit == 0 {
+            return true;
+        }
+        // Fast path: existing unexpired bucket (read-only shard lock + CAS).
+        if let Some(bucket) = self.entries.get(&key) {
+            if now.saturating_duration_since(bucket.window_start) < self.window {
+                return bucket
+                    .count
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                        (c < limit).then(|| c + 1)
+                    })
+                    .is_err();
+            }
+        }
+        // Refresh an existing expired bucket in place without consuming capacity.
+        if let Some(mut bucket) = self.entries.get_mut(&key) {
+            if now.saturating_duration_since(bucket.window_start) >= self.window {
+                bucket.window_start = now;
+                *bucket.count.get_mut() = 1;
+                return false;
+            }
+            let count = bucket.count.get_mut();
+            if *count >= limit {
+                return true;
+            }
+            *count += 1;
+            return false;
+        }
+        // New key: reserve a capacity slot before inserting, pruning expired
+        // entries first if full. Never evict an unexpired bucket.
+        if !self.try_reserve_slot() {
+            self.maybe_prune_expired(now);
+            if !self.try_reserve_slot() {
+                // Handle the narrow race where another thread inserted `key` at
+                // the capacity boundary before we checked.
+                if let Some(bucket) = self.entries.get(&key) {
+                    if now.saturating_duration_since(bucket.window_start) < self.window {
+                        return bucket
+                            .count
+                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                                (c < limit).then(|| c + 1)
+                            })
+                            .is_err();
+                    }
+                }
+                return true;
+            }
+        }
+        match self.entries.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                vac.insert(WindowBucket {
+                    window_start: now,
+                    count: AtomicU32::new(1),
+                });
+                false
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                // Another thread inserted `key` concurrently; release our extra slot.
+                self.size.fetch_sub(1, Ordering::Release);
+                let bucket = occ.get_mut();
+                if now.saturating_duration_since(bucket.window_start) >= self.window {
+                    bucket.window_start = now;
+                    *bucket.count.get_mut() = 1;
+                    false
+                } else {
+                    let count = bucket.count.get_mut();
+                    if *count >= limit {
+                        true
+                    } else {
+                        *count += 1;
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_reserve_slot(&self) -> bool {
+        self.size
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.max_capacity).then(|| n + 1)
+            })
+            .is_ok()
+    }
+
+    fn maybe_prune_expired(&self, now: Instant) {
+        let prune_interval_ns =
+            u64::try_from((self.window / 4).min(Duration::from_secs(1)).as_nanos())
+                .unwrap_or(u64::MAX);
+        let now_ns = u64::try_from(now.saturating_duration_since(self.epoch).as_nanos())
+            .unwrap_or(u64::MAX - 1)
+            .saturating_add(1);
+        let last = self.last_prune_ns.load(Ordering::Acquire);
+        if last != 0 && now_ns.saturating_sub(last) < prune_interval_ns {
+            return;
+        }
+        if self
+            .last_prune_ns
+            .compare_exchange(last, now_ns, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let window = self.window;
+        let size = &self.size;
+        self.entries.retain(|_, bucket| {
+            let keep = now.saturating_duration_since(bucket.window_start) < window;
+            if !keep {
+                size.fetch_sub(1, Ordering::Release);
+            }
+            keep
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// NIP-42-proven pubkey paired with its admitting NIP-FI session, published
+/// atomically via `ArcSwapOption` so `disconnect_nip_fi` never observes a
+/// pubkey without its session.
+struct AuthenticatedIdentity {
+    pubkey: [u8; 32],
+    nip_fi: Option<NipFiSession>,
+}
 
 /// Per-connection entry in the connection manager.
 struct ConnEntry {
@@ -429,12 +695,9 @@ struct ConnEntry {
     /// broadcasts track the same consecutive-full counter.
     backpressure_count: Arc<AtomicU8>,
     subscriptions: ConnectionSubscriptions,
-    authenticated_pubkey: Arc<std::sync::RwLock<Option<Vec<u8>>>>,
-    /// NIP-FI session (issuer and agent owner) the connection was admitted
-    /// under.  Written while holding the `authenticated_pubkey` write lock and
-    /// read under its read lock, so `disconnect_nip_fi` never sees the pubkey
-    /// without its session.
-    nip_fi: std::sync::RwLock<Option<NipFiSession>>,
+    /// Authenticated pubkey plus its admitting NIP-FI session, swapped as a
+    /// single immutable unit so hot-path scans and lookups are lock-free.
+    identity: ArcSwapOption<AuthenticatedIdentity>,
     /// Owner of an admitted agent; revoking the owner closes this socket.
     admitted_owner: std::sync::OnceLock<[u8; 32]>,
     /// Set once AUTH succeeds. The pubkey is bound earlier so revocation can
@@ -528,11 +791,11 @@ impl CommunityConnectionRegistry {
             let matches = entry
                 .value()
                 .1
+                .inner
                 .proven_identity
-                .read()
-                .ok()
-                .and_then(|v| v.as_ref().map(|id| id.matches(issuer, pubkey)))
-                .unwrap_or(false);
+                .load()
+                .as_ref()
+                .is_some_and(|id| id.matches(issuer, pubkey));
             if matches {
                 let control = &entry.value().1;
                 control.disconnect_nip_fi();
@@ -687,7 +950,10 @@ fn record_admission_check(outcome: AdmissionOutcome) {
 /// is dropped without ever invoking `run`. This ensures a community deletion
 /// or NIP-FI expiry that fires during bootstrap terminates the socket promptly
 /// rather than waiting for a stalled DB. [Fix 3 / Carl 3 / F3]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_registered_community_connection<
+    Ctx,
+    Out,
     Check,
     CheckFuture,
     Run,
@@ -699,18 +965,20 @@ pub(crate) async fn run_registered_community_connection<
     connection_id: Uuid,
     community_id: CommunityId,
     control: CommunityConnectionControl,
+    ctx: Ctx,
     check_active: Check,
     run: Run,
     on_not_run: OnNotRun,
-) where
+) -> Out
+where
     Check: FnOnce() -> CheckFuture,
     CheckFuture: Future<Output = Result<bool, buzz_db::DbError>>,
-    Run: FnOnce(CommunityConnectionControl) -> RunFuture,
-    RunFuture: Future<Output = ()>,
-    OnNotRun: FnOnce() -> OnNotRunFuture,
-    OnNotRunFuture: Future<Output = ()>,
+    Run: FnOnce(CommunityConnectionControl, Ctx) -> RunFuture,
+    RunFuture: Future<Output = Out>,
+    OnNotRun: FnOnce(Ctx) -> OnNotRunFuture,
+    OnNotRunFuture: Future<Output = Out>,
 {
-    let cancel = control.cancel.clone();
+    let cancel = control.inner.cancel.clone();
     let _guard = registry.register(connection_id, community_id, control.clone());
 
     // Race the DB check against the cancellation token so a stalled DB cannot
@@ -723,8 +991,7 @@ pub(crate) async fn run_registered_community_connection<
             // Cancellation won — do NOT invoke run; drain terminal frames and
             // close the socket via the caller-supplied on_not_run path so a
             // queued NIP-FI denial is delivered even when bootstrap stalls.
-            on_not_run().await;
-            return;
+            return on_not_run(ctx).await;
         }
         result = check_active() => result,
     };
@@ -734,8 +1001,7 @@ pub(crate) async fn run_registered_community_connection<
         Ok(false) => {
             record_admission_check(AdmissionOutcome::Inactive);
             cancel.cancel();
-            on_not_run().await;
-            return;
+            return on_not_run(ctx).await;
         }
         Err(error) => {
             // A lookup failure is not an answer, so it cannot authorize one.
@@ -751,16 +1017,15 @@ pub(crate) async fn run_registered_community_connection<
                 "community active check failed; refusing the socket"
             );
             cancel.cancel();
-            on_not_run().await;
-            return;
+            return on_not_run(ctx).await;
         }
     }
     if cancel.is_cancelled() {
-        on_not_run().await;
-        return;
+        return on_not_run(ctx).await;
     }
-    run(control).await;
+    let out = run(control, ctx).await;
     cancel.cancel();
+    out
 }
 
 async fn revalidate_registered_communities<Revalidate, RevalidateFuture>(
@@ -789,9 +1054,9 @@ pub struct ConnectionManager {
     /// Admitted connections per (community, authenticated pubkey), so a
     /// disconnect can ask whether the key is still online without scanning
     /// every connection. Kept in step with each entry's `admitted` flag and
-    /// `authenticated_pubkey`, which change only under that pubkey's write
-    /// lock; a key is removed when its count reaches zero.
-    admitted_by_pubkey: DashMap<(CommunityId, Vec<u8>), usize>,
+    /// `identity`, which mutate only under the entry's `connections` shard
+    /// write lock (`get_mut`/`remove`); a key is removed when its count reaches zero.
+    admitted_by_pubkey: DashMap<ScopedPubkeyKey, usize>,
     /// Sticky drain flag set by [`Self::drain_all`]. Registrations that land
     /// after the drain snapshot self-signal, so no upgrade-vs-shutdown
     /// interleaving can produce a connection that misses the restart close.
@@ -841,8 +1106,7 @@ impl ConnectionManager {
                 community_id,
                 backpressure_count,
                 subscriptions,
-                authenticated_pubkey: Arc::new(std::sync::RwLock::new(None)),
-                nip_fi: std::sync::RwLock::new(None),
+                identity: ArcSwapOption::empty(),
                 admitted_owner: std::sync::OnceLock::new(),
                 admitted: AtomicBool::new(false),
                 grace_limit,
@@ -866,29 +1130,26 @@ impl ConnectionManager {
     /// Removes a connection from the registry.
     pub fn deregister(&self, conn_id: Uuid) {
         if let Some((_, entry)) = self.connections.remove(&conn_id) {
-            let pubkey = entry
-                .authenticated_pubkey
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if entry.admitted.load(Ordering::Acquire) {
-                self.unindex_admitted(entry.community_id, pubkey.as_deref());
+                let identity = entry.identity.load();
+                self.unindex_admitted(entry.community_id, identity.as_ref().map(|id| id.pubkey));
             }
         }
     }
 
-    fn index_admitted(&self, community_id: CommunityId, pubkey: Option<&[u8]>) {
+    fn index_admitted(&self, community_id: CommunityId, pubkey: Option<[u8; 32]>) {
         if let Some(pubkey) = pubkey {
             *self
                 .admitted_by_pubkey
-                .entry((community_id, pubkey.to_vec()))
+                .entry((community_id, pubkey))
                 .or_insert(0) += 1;
         }
     }
 
-    fn unindex_admitted(&self, community_id: CommunityId, pubkey: Option<&[u8]>) {
+    fn unindex_admitted(&self, community_id: CommunityId, pubkey: Option<[u8; 32]>) {
         if let Some(pubkey) = pubkey {
             self.admitted_by_pubkey
-                .remove_if_mut(&(community_id, pubkey.to_vec()), |_, count| {
+                .remove_if_mut(&(community_id, pubkey), |_, count| {
                     *count = count.saturating_sub(1);
                     *count == 0
                 });
@@ -901,25 +1162,30 @@ impl ConnectionManager {
     }
 
     /// Record the authenticated pubkey and the NIP-FI session it was admitted
-    /// under as one unit: the session is written while the pubkey write lock
-    /// is held, so a concurrent `disconnect_nip_fi` scan that sees the pubkey
-    /// also sees its issuer and owner.  [FI-TRACE-DENY-SET]
+    /// under as one atomic snapshot: a concurrent `disconnect_nip_fi` scan
+    /// that sees the pubkey always sees its issuer and owner too.
+    /// [FI-TRACE-DENY-SET]
     pub(crate) fn set_authenticated_identity(
         &self,
         conn_id: Uuid,
         pubkey_bytes: Vec<u8>,
         nip_fi: Option<NipFiSession>,
     ) {
-        if let Some(entry) = self.connections.get(&conn_id) {
-            if let Ok(mut slot) = entry.authenticated_pubkey.write() {
-                if let Ok(mut session_slot) = entry.nip_fi.write() {
-                    *session_slot = nip_fi;
-                }
-                if entry.admitted.load(Ordering::Acquire) {
-                    self.unindex_admitted(entry.community_id, slot.as_deref());
-                    self.index_admitted(entry.community_id, Some(&pubkey_bytes));
-                }
-                *slot = Some(pubkey_bytes);
+        let Ok(pubkey) = <[u8; 32]>::try_from(pubkey_bytes.as_slice()) else {
+            tracing::warn!(
+                conn_id = %conn_id,
+                len = pubkey_bytes.len(),
+                "ignoring non-32-byte authenticated pubkey"
+            );
+            return;
+        };
+        if let Some(entry) = self.connections.get_mut(&conn_id) {
+            let prev = entry
+                .identity
+                .swap(Some(Arc::new(AuthenticatedIdentity { pubkey, nip_fi })));
+            if entry.admitted.load(Ordering::Acquire) {
+                self.unindex_admitted(entry.community_id, prev.as_ref().map(|id| id.pubkey));
+                self.index_admitted(entry.community_id, Some(pubkey));
             }
         }
     }
@@ -934,13 +1200,10 @@ impl ConnectionManager {
 
     /// Mark `conn_id` admitted, once AUTH has succeeded.
     pub fn mark_admitted(&self, conn_id: Uuid) {
-        if let Some(entry) = self.connections.get(&conn_id) {
-            let pubkey = entry
-                .authenticated_pubkey
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = self.connections.get_mut(&conn_id) {
             if !entry.admitted.swap(true, Ordering::AcqRel) {
-                self.index_admitted(entry.community_id, pubkey.as_deref());
+                let identity = entry.identity.load();
+                self.index_admitted(entry.community_id, identity.as_ref().map(|id| id.pubkey));
             }
         }
     }
@@ -948,8 +1211,11 @@ impl ConnectionManager {
     /// Whether `pubkey_bytes` has an admitted connection in one community on
     /// this pod. Sockets still mid-admission do not count.
     pub fn has_admitted_connection(&self, community_id: CommunityId, pubkey_bytes: &[u8]) -> bool {
+        let Ok(pubkey) = <[u8; 32]>::try_from(pubkey_bytes) else {
+            return false;
+        };
         self.admitted_by_pubkey
-            .contains_key(&(community_id, pubkey_bytes.to_vec()))
+            .contains_key(&(community_id, pubkey))
     }
 
     /// Return live connection IDs authenticated as `pubkey_bytes` in one community.
@@ -968,15 +1234,10 @@ impl ConnectionManager {
             .filter_map(|entry| {
                 let matches = entry.community_id == community_id
                     && entry
-                        .authenticated_pubkey
-                        .read()
-                        .ok()
-                        .and_then(|value| {
-                            value
-                                .as_ref()
-                                .map(|stored| stored.as_slice() == pubkey_bytes)
-                        })
-                        .unwrap_or(false);
+                        .identity
+                        .load()
+                        .as_ref()
+                        .is_some_and(|id| id.pubkey.as_slice() == pubkey_bytes);
                 matches.then_some(*entry.key())
             })
             .collect()
@@ -986,7 +1247,7 @@ impl ConnectionManager {
     pub fn pubkey_for_conn(&self, conn_id: Uuid) -> Option<Vec<u8>> {
         self.connections
             .get(&conn_id)
-            .and_then(|entry| entry.authenticated_pubkey.read().ok()?.clone())
+            .and_then(|entry| entry.identity.load().as_ref().map(|id| id.pubkey.to_vec()))
     }
 
     /// Cancel a single connection by ID. A no-op if the connection is not
@@ -1030,9 +1291,10 @@ impl ConnectionManager {
         let mut closed = 0usize;
         for entry in self.connections.iter() {
             let principal = entry
-                .authenticated_pubkey
-                .read()
-                .is_ok_and(|key| key.as_deref() == Some(pubkey));
+                .identity
+                .load()
+                .as_ref()
+                .is_some_and(|id| id.pubkey.as_slice() == pubkey);
             let matches = match entry.admitted_owner.get() {
                 Some(_) if unowned_only => false,
                 Some(owner) => principal || owner[..] == *pubkey,
@@ -1074,20 +1336,11 @@ impl ConnectionManager {
     pub fn disconnect_nip_fi(&self, issuer: &str, pubkey: &[u8]) -> usize {
         let mut closed = 0usize;
         for entry in self.connections.iter() {
-            let matches = entry
-                .authenticated_pubkey
-                .read()
-                .ok()
-                .map(|stored| {
-                    stored.as_deref().is_some_and(|proven| {
-                        entry.nip_fi.read().is_ok_and(|session| {
-                            session
-                                .as_ref()
-                                .is_some_and(|s| s.matches(issuer, proven, pubkey))
-                        })
-                    })
-                })
-                .unwrap_or(false);
+            let matches = entry.identity.load().as_ref().is_some_and(|id| {
+                id.nip_fi
+                    .as_ref()
+                    .is_some_and(|s| s.matches(issuer, &id.pubkey, pubkey))
+            });
             if matches {
                 // Winner-only enqueue on the terminal channel, then cancel.
                 entry
@@ -1253,17 +1506,15 @@ impl ConnectionManager {
     /// A pubkey connected twice on the same pod is counted once (distinct set).
     pub fn per_community_users_online(&self) -> HashMap<CommunityId, u64> {
         // community_id → set of pubkey bytes
-        let mut seen: HashMap<CommunityId, HashSet<Vec<u8>>> = HashMap::new();
+        let mut seen: HashMap<CommunityId, HashSet<[u8; 32]>> = HashMap::new();
         for entry in self.connections.iter() {
             if !entry.admitted.load(Ordering::Acquire) {
                 continue;
             }
-            if let Ok(lock) = entry.authenticated_pubkey.read() {
-                if let Some(pk) = lock.as_ref() {
-                    seen.entry(entry.community_id)
-                        .or_default()
-                        .insert(pk.clone());
-                }
+            if let Some(id) = entry.identity.load().as_ref() {
+                seen.entry(entry.community_id)
+                    .or_default()
+                    .insert(id.pubkey);
             }
         }
         seen.into_iter()
@@ -1275,7 +1526,7 @@ impl ConnectionManager {
     pub fn pubkey_for(&self, conn_id: Uuid) -> Option<Vec<u8>> {
         self.connections
             .get(&conn_id)
-            .and_then(|entry| entry.authenticated_pubkey.read().ok()?.clone())
+            .and_then(|entry| entry.identity.load().as_ref().map(|id| id.pubkey.to_vec()))
     }
 
     /// Sends a text message to the given connection.
@@ -1289,12 +1540,10 @@ impl ConnectionManager {
 
     /// Sends an already-serialized UTF-8 text payload to the given connection.
     ///
-    /// The shared `Bytes` payload is cloned into the outbound WS message without
-    /// copying the frame body. Callers must only pass valid UTF-8 bytes.
-    pub fn send_to_text_bytes(&self, conn_id: Uuid, msg: Arc<Bytes>) -> bool {
-        let text = WsUtf8Bytes::try_from(Bytes::clone(msg.as_ref()))
-            .expect("relay fan-out frames are serialized UTF-8 JSON");
-        self.try_send_ws_message(conn_id, WsMessage::Text(text))
+    /// The shared [`WsUtf8Bytes`] payload is passed into the outbound WS message
+    /// without copying the frame body or re-validating UTF-8.
+    pub fn send_to_text_bytes(&self, conn_id: Uuid, msg: WsUtf8Bytes) -> bool {
+        self.try_send_ws_message(conn_id, WsMessage::Text(msg))
     }
 
     fn try_send_ws_message(&self, conn_id: Uuid, msg: WsMessage) -> bool {
@@ -1464,7 +1713,7 @@ pub struct AppState {
     /// channels the pubkey is an active member of. Short TTL (10s) —
     /// invalidated on membership changes and community-wide channel changes.
     #[allow(clippy::type_complexity)]
-    pub member_channels_cache: Arc<moka::sync::Cache<(CommunityId, Vec<u8>), Vec<Uuid>>>,
+    pub member_channels_cache: Arc<moka::sync::Cache<(CommunityId, Vec<u8>), Arc<[Uuid]>>>,
     /// Listed open channel IDs per community, the half of every reader's
     /// accessible set that does not depend on the reader. Invalidated with
     /// the community's accessible channels, and used only for
@@ -1480,10 +1729,6 @@ pub struct AppState {
     pub audit_tx: Option<mpsc::Sender<buzz_audit::NewAuditEntry>>,
     /// Media storage client (S3/MinIO).
     pub media_storage: Arc<MediaStorage>,
-    /// Cached worker snapshot and storage metric emission bookkeeping. See
-    /// `storage_sweep` module docs; shared with the usage-metrics tick via
-    /// `Arc` the same way other cross-tick poller state lives on `AppState`.
-    pub storage_sweep: Arc<tokio::sync::Mutex<crate::storage_sweep::StorageSweepState>>,
     /// Git object-store backend (content-addressed packs/manifests plus
     /// CAS-guarded manifest pointer). This is the durable git source of truth;
     /// see `api::git::store` and `docs/git-on-object-storage.md`.
@@ -1505,7 +1750,11 @@ pub struct AppState {
     /// Stops only the completion-epoch publisher during graceful shutdown.
     pub dependency_completion_publisher_cancel: CancellationToken,
     /// Last completed read-only partition audit, for diagnostics only, never probes.
-    pub partition_audit: Arc<std::sync::RwLock<Option<buzz_db::partition::PartitionAudit>>>,
+    pub partition_audit: Arc<ArcSwapOption<buzz_db::partition::PartitionAudit>>,
+    /// Cached public SPA `index.html` bytes paired with file metadata stamp.
+    pub(crate) web_spa_index: Arc<ArcSwapOption<CachedSpaIndex>>,
+    /// Cached admin SPA `index.html` bytes paired with file metadata stamp.
+    pub(crate) admin_spa_index: Arc<ArcSwapOption<CachedSpaIndex>>,
     /// Process start time — used by `/_status` endpoint.
     pub started_at: Instant,
     /// Shared, community-scoped NIP-98 replay prevention.
@@ -1521,13 +1770,14 @@ pub struct AppState {
     /// Shared Redis-backed admission limits for ordinary HTTP and WebSocket work.
     pub admission_rate_limiter: Arc<RedisRateLimiter>,
 
-    /// Per-agent sliding-window rate limiter for observer frames (kind 24200).
-    /// Key: (community_id, agent pubkey bytes). Value: (count, window_start).
-    /// 100 events/sec per agent — prevents relay/DB pressure from bursty telemetry.
-    pub observer_rate_limiter: Arc<ScopedRateLimiter>,
-    /// Per-uploader sliding-window rate limiter for media upload starts.
-    /// Key: (community_id, uploader pubkey bytes). Value: (count, window_start).
-    pub media_upload_rate_limiter: Arc<ScopedRateLimiter>,
+    /// Per-agent fixed-window rate limiter for observer frames (kind 24200).
+    /// Key: (community_id, agent pubkey bytes). Preserves unexpired windows
+    /// while bounding tracked keys to prevent unbounded memory growth.
+    pub observer_rate_limiter: Arc<BoundedFixedWindowLimiter>,
+    /// Per-uploader fixed-window rate limiter for media upload starts.
+    /// Key: (community_id, uploader pubkey bytes). Preserves unexpired windows
+    /// while bounding tracked keys to prevent unbounded memory growth.
+    pub media_upload_rate_limiter: Arc<BoundedFixedWindowLimiter>,
     /// Per-claimer fixed-window rate limiter for invite claim attempts
     /// (`POST /api/invites/claim`). Entries expire after the claim window and
     /// the cache has a hard capacity because pre-membership callers can cheaply
@@ -1847,9 +2097,6 @@ impl AppState {
             ),
             audit_tx: audit_enabled.then_some(audit_tx),
             media_storage: Arc::new(media_storage),
-            storage_sweep: Arc::new(tokio::sync::Mutex::new(
-                crate::storage_sweep::StorageSweepState::default(),
-            )),
             git_store,
             git_pack_cache,
             audio_rooms: Arc::new(AudioRoomManager::new()),
@@ -1857,13 +2104,21 @@ impl AppState {
             dependency_diagnostics: Arc::new(crate::readiness::DependencyDiagnostics::default()),
             dependency_sampler_cancel: CancellationToken::new(),
             dependency_completion_publisher_cancel: CancellationToken::new(),
-            partition_audit: Arc::new(std::sync::RwLock::new(None)),
+            partition_audit: Arc::new(ArcSwapOption::empty()),
+            web_spa_index: Arc::new(ArcSwapOption::empty()),
+            admin_spa_index: Arc::new(ArcSwapOption::empty()),
             started_at: Instant::now(),
             nip98_replay,
             gif_http_client,
             admission_rate_limiter,
-            observer_rate_limiter: Arc::new(DashMap::new()),
-            media_upload_rate_limiter: Arc::new(DashMap::new()),
+            observer_rate_limiter: Arc::new(BoundedFixedWindowLimiter::new(
+                crate::handlers::event::OBSERVER_RATE_WINDOW,
+                crate::handlers::event::OBSERVER_RATE_CACHE_CAPACITY,
+            )),
+            media_upload_rate_limiter: Arc::new(BoundedFixedWindowLimiter::new(
+                crate::api::media::MEDIA_UPLOAD_RATE_WINDOW,
+                crate::api::media::MEDIA_UPLOAD_RATE_CACHE_CAPACITY,
+            )),
             invite_claim_rate_limiter: Arc::new(
                 moka::sync::Cache::builder()
                     .max_capacity(crate::api::invites::CLAIM_RATE_CACHE_CAPACITY)
@@ -1986,10 +2241,7 @@ impl AppState {
 
     /// Publish a completed partition audit for cached diagnostics.
     pub fn record_partition_audit(&self, audit: buzz_db::partition::PartitionAudit) {
-        match self.partition_audit.write() {
-            Ok(mut cached) => *cached = Some(audit),
-            Err(poisoned) => *poisoned.into_inner() = Some(audit),
-        }
+        self.partition_audit.store(Some(Arc::new(audit)));
     }
 
     /// Snapshot the last completed audit without accessing the database.
@@ -2000,11 +2252,7 @@ impl AppState {
     /// audits keep exported, and on audit runs stopping. See
     /// `docs/partition-catalog-monitoring.md`.
     pub fn partition_audit_snapshot(&self) -> Option<buzz_db::partition::PartitionAudit> {
-        let cached = match self.partition_audit.read() {
-            Ok(cached) => cached,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        cached.clone()
+        self.partition_audit.load().as_ref().map(|a| (**a).clone())
     }
 
     /// Record an event ID as locally-published for dedup, scoped to the
@@ -2618,19 +2866,25 @@ impl AppState {
         pubkey: &[u8],
     ) -> Result<Vec<Uuid>, buzz_db::DbError> {
         let key = (community_id, pubkey.to_vec());
-        let mut ids = match self.member_channels_cache.get(&key) {
+        let member_ids: Arc<[Uuid]> = match self.member_channels_cache.get(&key) {
             Some(cached) => {
                 metrics::counter!("buzz_accessible_channels_cache_hits_total").increment(1);
                 cached
             }
             None => {
                 metrics::counter!("buzz_accessible_channels_cache_misses_total").increment(1);
-                let ids = self.db.get_member_channel_ids(community_id, pubkey).await?;
-                self.member_channels_cache.insert(key, ids.clone());
+                let ids: Arc<[Uuid]> = self
+                    .db
+                    .get_member_channel_ids(community_id, pubkey)
+                    .await?
+                    .into();
+                self.member_channels_cache.insert(key, Arc::clone(&ids));
                 ids
             }
         };
         let open = self.open_channels(community_id).await?;
+        let mut ids = Vec::with_capacity(member_ids.len() + open.ids.len());
+        ids.extend_from_slice(&member_ids);
         buzz_db::channel_members::merge_channel_ids(&mut ids, &open.ids);
         Ok(ids)
     }
@@ -2708,7 +2962,7 @@ impl AppState {
         channels: Vec<Uuid>,
     ) {
         self.member_channels_cache
-            .insert((community_id, pubkey), channels);
+            .insert((community_id, pubkey), channels.into());
         self.open_channels_cache.insert(
             community_id,
             Arc::new(OpenChannels {
@@ -4120,7 +4374,7 @@ pub(crate) mod tests {
                 let control = reader();
                 reader_pod
                     .member_channels_cache
-                    .insert((community, control.clone()), Vec::new());
+                    .insert((community, control.clone()), Arc::from([] as [Uuid; 0]));
                 restamp(Instant::now());
                 assert!(
                     grants(control, channel).await,
@@ -4393,8 +4647,9 @@ pub(crate) mod tests {
         assert_eq!(
             state
                 .member_channels_cache
-                .get(&(community_b, pubkey.clone())),
-            Some(channels_b),
+                .get(&(community_b, pubkey.clone()))
+                .as_deref(),
+            Some(channels_b.as_slice()),
             "A's cache drop must not evict B's accessible-channel entry"
         );
         assert!(state.open_channels_cache.get(&community_b).is_some());
@@ -4425,7 +4680,7 @@ pub(crate) mod tests {
         let other = vec![8u8; 32];
         state
             .member_channels_cache
-            .insert((community, other.clone()), vec![]);
+            .insert((community, other.clone()), Arc::from([] as [Uuid; 0]));
         let ids = state
             .get_accessible_channel_ids_cached(community, &other)
             .await
@@ -4614,8 +4869,9 @@ pub(crate) mod tests {
         assert_eq!(
             state
                 .member_channels_cache
-                .get(&(community_b, pubkey.clone())),
-            Some(vec![channel_id])
+                .get(&(community_b, pubkey.clone()))
+                .as_deref(),
+            Some([channel_id].as_slice())
         );
         assert!(state.open_channels_cache.get(&community_b).is_some());
         assert_eq!(
@@ -4705,9 +4961,10 @@ pub(crate) mod tests {
             Uuid::new_v4(),
             community,
             CommunityConnectionControl::new(cancel_before.clone()),
+            (),
             || async { Ok(false) },
-            move |_| async move { started_before_run.store(true, Ordering::SeqCst) },
-            || async {},
+            move |_, ()| async move { started_before_run.store(true, Ordering::SeqCst) },
+            |()| async {},
         )
         .await;
         assert!(cancel_before.is_cancelled());
@@ -4728,13 +4985,14 @@ pub(crate) mod tests {
             Uuid::new_v4(),
             community,
             CommunityConnectionControl::new(cancel_during.clone()),
+            (),
             move || async move {
                 registered_check.notify_one();
                 resume_check.notified().await;
                 Ok(true)
             },
-            move |_| async move { started_during_run.store(true, Ordering::SeqCst) },
-            || async {},
+            move |_, ()| async move { started_during_run.store(true, Ordering::SeqCst) },
+            |()| async {},
         );
         tokio::pin!(future);
         tokio::select! {
@@ -4787,14 +5045,15 @@ pub(crate) mod tests {
             Uuid::new_v4(),
             community,
             CommunityConnectionControl::new(cancel.clone()),
+            (),
             move || async move {
                 check_reached_clone.notify_one();
                 // Block until released — simulates stalled DB.
                 release_check_clone.notified().await;
                 Ok(true) // Would admit the socket if the select! weren't there.
             },
-            move |_| async move { started_run.store(true, Ordering::SeqCst) },
-            || async {},
+            move |_, ()| async move { started_run.store(true, Ordering::SeqCst) },
+            |()| async {},
         );
 
         tokio::pin!(future);
@@ -4875,9 +5134,10 @@ pub(crate) mod tests {
                 Uuid::new_v4(),
                 CommunityId::from_uuid(Uuid::from_u128(0xb)),
                 CommunityConnectionControl::new(CancellationToken::new()),
+                (),
                 || async { check },
-                |_| async {},
-                move || async move {
+                |_, ()| async {},
+                move |()| async move {
                     counter.fetch_add(1, Ordering::SeqCst);
                 },
             )
@@ -4923,9 +5183,10 @@ pub(crate) mod tests {
                         Uuid::new_v4(),
                         community,
                         CommunityConnectionControl::new(inactive_cancel.clone()),
+                        (),
                         || async { Ok(false) },
-                        move |_| async move { started.store(true, Ordering::SeqCst) },
-                        || async {},
+                        move |_, ()| async move { started.store(true, Ordering::SeqCst) },
+                        |()| async {},
                     )
                     .await;
 
@@ -4937,9 +5198,10 @@ pub(crate) mod tests {
                         Uuid::new_v4(),
                         community,
                         CommunityConnectionControl::new(error_cancel.clone()),
+                        (),
                         || async { Err(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut)) },
-                        move |_| async move { started.store(true, Ordering::SeqCst) },
-                        || async {},
+                        move |_, ()| async move { started.store(true, Ordering::SeqCst) },
+                        |()| async {},
                     )
                     .await;
 
@@ -4950,9 +5212,10 @@ pub(crate) mod tests {
                         Uuid::new_v4(),
                         community,
                         CommunityConnectionControl::new(CancellationToken::new()),
+                        (),
                         || async { Ok(true) },
-                        move |_| async move { started.store(true, Ordering::SeqCst) },
-                        || async {},
+                        move |_, ()| async move { started.store(true, Ordering::SeqCst) },
+                        |()| async {},
                     )
                     .await;
 
@@ -5804,5 +6067,106 @@ pub(crate) mod tests {
             }
             other => panic!("expected a restart close frame, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bounded_fixed_window_preserves_unexpired_keys_and_never_wraps_at_u32_max() {
+        let limiter = BoundedFixedWindowLimiter::new(Duration::from_secs(60), 2);
+        let community = CommunityId::from_uuid(Uuid::from_u128(0xAA));
+        let key_a = (community, [1u8; 32]);
+        let key_b = (community, [2u8; 32]);
+        let key_c = (community, [3u8; 32]);
+        let t0 = Instant::now();
+
+        // Limit 0 rejects without consuming a capacity slot.
+        assert!(limiter.check_and_record_at(key_a, 0, t0));
+        assert_eq!(limiter.len(), 0);
+
+        // Exhaust key_a and fill capacity with key_b.
+        assert!(!limiter.check_and_record_at(key_a, 2, t0));
+        assert!(!limiter.check_and_record_at(key_a, 2, t0));
+        assert!(limiter.check_and_record_at(key_a, 2, t0));
+        assert!(!limiter.check_and_record_at(key_b, 2, t0));
+        assert_eq!(limiter.len(), 2);
+
+        // New key_c is rejected while capacity is held by unexpired buckets,
+        // and key_a's exhausted quota is NEVER reset by capacity pressure.
+        assert!(limiter.check_and_record_at(key_c, 2, t0 + Duration::from_secs(1)));
+        assert!(limiter.check_and_record_at(key_a, 2, t0 + Duration::from_secs(1)));
+        assert_eq!(limiter.len(), 2);
+
+        // Once the window expires, expired buckets are reclaimed and key_c is admitted.
+        let t1 = t0 + Duration::from_secs(60);
+        assert!(!limiter.check_and_record_at(key_c, 2, t1));
+        assert!(!limiter.check_and_record_at(key_a, 2, t1));
+
+        // Conditional atomic increment at u32::MAX never wraps around to 0.
+        let max_limiter = BoundedFixedWindowLimiter::new(Duration::from_secs(60), 2);
+        assert!(!max_limiter.check_and_record_at(key_a, u32::MAX, t0));
+        max_limiter
+            .entries
+            .get(&key_a)
+            .expect("bucket exists")
+            .count
+            .store(u32::MAX - 1, Ordering::Relaxed);
+        assert!(
+            !max_limiter.check_and_record_at(key_a, u32::MAX, t0),
+            "attempt u32::MAX must be admitted"
+        );
+        assert!(
+            max_limiter.check_and_record_at(key_a, u32::MAX, t0),
+            "attempt past u32::MAX must be rejected without wrapping"
+        );
+        assert_eq!(
+            max_limiter
+                .entries
+                .get(&key_a)
+                .expect("bucket exists")
+                .count
+                .load(Ordering::Relaxed),
+            u32::MAX,
+            "rejected attempt must not mutate counter"
+        );
+    }
+
+    #[test]
+    fn bounded_fixed_window_concurrent_races_admit_exact_limit_without_overcount() {
+        let limiter = Arc::new(BoundedFixedWindowLimiter::new(Duration::from_secs(60), 4));
+        let key = (CommunityId::from_uuid(Uuid::from_u128(0xBB)), [9u8; 32]);
+        let limit = 25u32;
+        let threads = 8;
+        let attempts_per_thread = 50;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+
+        let admitted: usize = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let limiter = Arc::clone(&limiter);
+                    let barrier = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        let mut ok = 0usize;
+                        for _ in 0..attempts_per_thread {
+                            if !limiter.check_and_record(key, limit) {
+                                ok += 1;
+                            }
+                        }
+                        ok
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+
+        assert_eq!(admitted, limit as usize);
+        assert_eq!(
+            limiter
+                .entries
+                .get(&key)
+                .expect("bucket exists")
+                .count
+                .load(Ordering::Relaxed),
+            limit
+        );
     }
 }

@@ -445,42 +445,18 @@ pub(crate) async fn handle_connection(
 
     // Fix 3 (F3 drain): when run is not called (cancellation or inactive community),
     // drain the pre-terminal channel and close the socket so a queued NIP-FI denial
-    // is delivered before the connection drops. Both the run closure and the drain
-    // closure need the socket and receiver — use a shared Arc<Mutex<Option<...>>> so
-    // exactly one path takes each value. [FI-TRACE-BOOTSTRAP-DENIAL-DRAIN]
-    let socket_shared = Arc::new(Mutex::new(Some(socket)));
-    let socket_for_run = Arc::clone(&socket_shared);
-    let socket_for_drain = Arc::clone(&socket_shared);
-
-    // Similarly share the pre-terminal receiver: the run path passes it into the
-    // active handler (which drains it via the writer); the drain path drains it
-    // directly. The Arc ensures each path can move-capture the shared state.
-    let rx_shared = Arc::new(Mutex::new(Some(pre_terminal_ctrl_rx)));
-    let rx_for_run = Arc::clone(&rx_shared);
-    let rx_for_drain = Arc::clone(&rx_shared);
-
-    // The drain path parks the read half here so the bounded wait for the
-    // client's Close runs after the registry entry is released.
-    let unread_shared = Arc::new(Mutex::new(None));
-    let unread_for_drain = Arc::clone(&unread_shared);
-
-    run_registered_community_connection(
+    // is delivered before the connection drops. Forward `(socket, pre_terminal_ctrl_rx)`
+    // by value to whichever of `run` or `on_not_run` executes, returning any refused
+    // read half so the bounded wait for the client's Close runs after the registry
+    // entry is released. [FI-TRACE-BOOTSTRAP-DENIAL-DRAIN]
+    let unread = run_registered_community_connection(
         &registry,
         conn_id,
         community_id,
         control,
+        (socket, pre_terminal_ctrl_rx),
         move || async move { check_state.db.is_community_active(community_id).await },
-        move |control| async move {
-            let socket = socket_for_run
-                .lock()
-                .await
-                .take()
-                .expect("socket taken by drain before run — logic error");
-            let pre_terminal_ctrl_rx = rx_for_run
-                .lock()
-                .await
-                .take()
-                .expect("rx taken by drain before run — logic error");
+        move |control, (socket, pre_terminal_ctrl_rx)| async move {
             handle_active_connection(
                 socket,
                 run_state,
@@ -497,24 +473,19 @@ pub(crate) async fn handle_connection(
                     pre_expiry_task,
                 )),
             )
-            .await
+            .await;
+            None
         },
-        move || async move {
+        move |(socket, pre_terminal_ctrl_rx)| async move {
             // Bootstrap ended the connection before serving it.
             close_for_drain.refused("not_admitted");
             // Deliver a queued denial frame (if any) and the reason's Close
             // even when the active-connection path is never entered.
-            let socket = socket_for_drain.lock().await.take();
-            let queued = rx_for_drain.lock().await.take();
-            if let Some(socket) = socket {
-                let close = drain_reason.borrow().map(|reason| reason.close_message());
-                let ws_recv = drain_refused_socket(socket, queued, close).await;
-                *unread_for_drain.lock().await = Some(ws_recv);
-            }
+            let close = drain_reason.borrow().map(|reason| reason.close_message());
+            Some(drain_refused_socket(socket, Some(pre_terminal_ctrl_rx), close).await)
         },
     )
     .await;
-    let unread = unread_shared.lock().await.take();
     if let Some(ws_recv) = unread {
         await_client_close(ws_recv).await;
     }
@@ -1215,7 +1186,7 @@ async fn recv_loop(
                             break;
                         }
                         trace!(len = text.len(), "frame received");
-                        let frame = handle_text_message(text.to_string(), Arc::clone(&conn), Arc::clone(&state));
+                        let frame = handle_text_message(text, Arc::clone(&conn), Arc::clone(&state));
                         if let Some(task) = run_frame(frame, &cancel).await {
                             return (ws_recv, Some(task));
                         }
@@ -1239,7 +1210,7 @@ async fn recv_loop(
                         // Binary frames: attempt UTF-8 decode and treat as text. Some clients
                         // (notably certain Nostr libraries) send text payloads in binary frames.
                         // NIP-01 is text-only, but accepting binary is a common relay extension.
-                        if let Ok(text) = String::from_utf8(bytes.to_vec()) {
+                        if let Ok(text) = axum::extract::ws::Utf8Bytes::try_from(bytes) {
                             let frame = handle_text_message(text, Arc::clone(&conn), Arc::clone(&state));
                             if let Some(task) = run_frame(frame, &cancel).await {
                                 return (ws_recv, Some(task));
@@ -1310,7 +1281,11 @@ pub(crate) async fn await_client_close(mut ws_recv: futures_util::stream::SplitS
     }
 }
 
-async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Arc<AppState>) {
+async fn handle_text_message(
+    text: impl Into<axum::extract::ws::Utf8Bytes>,
+    conn: Arc<ConnectionState>,
+    state: Arc<AppState>,
+) {
     // B2: Frame admission fence. If the connection's NIP-FI session has already
     // expired (cancel fired by the expiry task), drop this frame before any
     // handler dispatch. This closes the window where a buffered EVENT/REQ/AUTH
@@ -1321,13 +1296,17 @@ async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Ar
         return;
     }
 
-    let msg = match ClientMessage::parse(&text) {
+    let text = text.into();
+    let msg = match ClientMessage::parse(text.as_str()) {
         Ok(m) => m,
         Err(e) => {
             conn.send(RelayMessage::notice(&format!("invalid message: {e}")));
             return;
         }
     };
+    // Release the raw inbound frame buffer (up to 512 KiB) immediately after
+    // parsing so it is never held across downstream DB/auth `.await` points.
+    drop(text);
 
     match &msg {
         ClientMessage::Req { .. } => crate::metrics::record_ws_read("req"),

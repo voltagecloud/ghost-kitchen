@@ -981,19 +981,24 @@ mod tests {
         let pool = deadpool_redis::Config::from_url("redis://127.0.0.1:1") // never dialed
             .create_pool(Some(deadpool_redis::Runtime::Tokio1))
             .unwrap();
+        let rooms = Arc::new(crate::audio::AudioRoomManager::new());
         wire_mesh_consumers(
             &dispatcher,
             SessionDirectory::new(pool),
             Arc::new(NoopTransport),
             rid(9),
             Arc::clone(&fence),
-            Arc::new(crate::audio::AudioRoomManager::new()),
+            Arc::clone(&rooms),
             Arc::new(crate::audio::join::HuddleOwnerRegistry::new()),
             false,
             Arc::new(AtomicBool::new(false)),
         );
 
         let session = uuid::Uuid::new_v4();
+        let _room = rooms.get_or_create(
+            buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(1)),
+            session,
+        );
         dispatcher.on_datagram(
             rid(1),
             MeshDatagram {

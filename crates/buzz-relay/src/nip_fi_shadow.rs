@@ -235,21 +235,21 @@ pub(crate) fn pairing_denial(
 }
 
 /// Where an enforced socket's single NIP-FI verdict stands.
-enum EnforcePhase {
-    Pending,
-    Admitted(PublicKey),
-    Ended,
-}
+const ENFORCE_PHASE_PENDING: u8 = 0;
+const ENFORCE_PHASE_ADMITTED: u8 = 1;
+const ENFORCE_PHASE_ENDED: u8 = 2;
 
 /// An enforced socket's NIP-FI lifecycle: exactly one verdict (admit or
 /// denial) and, once admitted, exactly one end. Every transition is claimed
-/// under one lock before any terminal frame is awaited, so a refusal, a
-/// revocation and the deadline cannot each record the same socket.
+/// via an atomic CAS before any terminal frame is awaited, so a refusal, a
+/// revocation and the deadline cannot each record the same socket, and
+/// `tracing::info!` never runs under a mutex.
 pub(crate) struct EnforceSession {
     route: &'static str,
     community: SharedString,
     asserted: Option<PublicKey>,
-    phase: std::sync::Mutex<EnforcePhase>,
+    phase: std::sync::atomic::AtomicU8,
+    admitted_pubkey: std::sync::OnceLock<PublicKey>,
 }
 
 impl EnforceSession {
@@ -262,45 +262,62 @@ impl EnforceSession {
             route,
             community,
             asserted,
-            phase: std::sync::Mutex::new(EnforcePhase::Pending),
+            phase: std::sync::atomic::AtomicU8::new(ENFORCE_PHASE_PENDING),
+            admitted_pubkey: std::sync::OnceLock::new(),
         }
-    }
-
-    fn step(&self, f: impl FnOnce(&mut EnforcePhase)) {
-        f(&mut self
-            .phase
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner));
     }
 
     /// The admission: counted once, if no verdict was reached first.
     pub(crate) fn admit(&self, pubkey: PublicKey) {
-        self.step(|phase| {
-            if let EnforcePhase::Pending = phase {
-                *phase = EnforcePhase::Admitted(pubkey);
-                record_admit(self.route, &self.community);
-            }
-        });
+        use std::sync::atomic::Ordering;
+        if self.phase.load(Ordering::Acquire) != ENFORCE_PHASE_PENDING {
+            return;
+        }
+        // Populate `admitted_pubkey` before publishing `ENFORCE_PHASE_ADMITTED`
+        // with Release ordering so any thread observing `ENFORCE_PHASE_ADMITTED`
+        // via Acquire is guaranteed to read the initialized key.
+        let _ = self.admitted_pubkey.set(pubkey);
+        if self
+            .phase
+            .compare_exchange(
+                ENFORCE_PHASE_PENDING,
+                ENFORCE_PHASE_ADMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            record_admit(self.route, &self.community);
+        }
     }
 
     /// A NIP-FI refusal of the pending session.
     pub(crate) fn deny(&self, deny: WouldDeny) {
-        self.step(|phase| {
-            if let EnforcePhase::Pending = phase {
-                *phase = EnforcePhase::Ended;
-                record_denial(self.route, self.community.clone(), deny);
-            }
-        });
+        use std::sync::atomic::Ordering;
+        if self
+            .phase
+            .compare_exchange(
+                ENFORCE_PHASE_PENDING,
+                ENFORCE_PHASE_ENDED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            record_denial(self.route, self.community.clone(), deny);
+        }
     }
 
     /// A refusal for a non-NIP-FI reason: the session ends unrecorded, as
     /// shadow retires it.
     pub(crate) fn retire(&self) {
-        self.step(|phase| {
-            if let EnforcePhase::Pending = phase {
-                *phase = EnforcePhase::Ended;
-            }
-        });
+        use std::sync::atomic::Ordering;
+        let _ = self.phase.compare_exchange(
+            ENFORCE_PHASE_PENDING,
+            ENFORCE_PHASE_ENDED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// The deadline: a pending session records shadow's `session_deadline`
@@ -311,38 +328,73 @@ impl EnforceSession {
             DenialClass::EvidenceRejected,
             "session_deadline",
         );
-        self.deny(deny.by(self.asserted));
-        self.end("expired");
+        self.terminate(deny.by(self.asserted), "expired");
     }
 
     /// A deny-set revocation: a pending session is refused by the deny set;
     /// an admitted one records its `revoked` end.
     pub(crate) fn revoke(&self) {
-        self.deny(DENY_SET.by(self.asserted));
-        self.end("revoked");
+        self.terminate(DENY_SET.by(self.asserted), "revoked");
     }
 
-    fn end(&self, reason: &'static str) {
-        self.step(|phase| {
-            if let EnforcePhase::Admitted(pubkey) = *phase {
-                *phase = EnforcePhase::Ended;
-                metrics::counter!(
-                    "buzz_nip_fi_enforce_session_end_total",
-                    "route" => self.route,
-                    "reason" => reason,
-                    "community" => self.community.clone()
-                )
-                .increment(1);
-                tracing::info!(
-                    mode = "enforce",
-                    route = self.route,
-                    reason,
-                    pubkey = pubkey.to_hex(),
-                    community = %self.community,
-                    "nip-fi enforce session end"
-                );
+    fn terminate(&self, deny: WouldDeny, end_reason: &'static str) {
+        use std::sync::atomic::Ordering;
+        loop {
+            match self.phase.load(Ordering::Acquire) {
+                ENFORCE_PHASE_PENDING => {
+                    if self
+                        .phase
+                        .compare_exchange_weak(
+                            ENFORCE_PHASE_PENDING,
+                            ENFORCE_PHASE_ENDED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        record_denial(self.route, self.community.clone(), deny);
+                        return;
+                    }
+                }
+                ENFORCE_PHASE_ADMITTED => {
+                    if self
+                        .phase
+                        .compare_exchange_weak(
+                            ENFORCE_PHASE_ADMITTED,
+                            ENFORCE_PHASE_ENDED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        self.record_end(end_reason);
+                        return;
+                    }
+                }
+                _ => return,
             }
-        });
+        }
+    }
+
+    fn record_end(&self, reason: &'static str) {
+        let Some(pubkey) = self.admitted_pubkey.get() else {
+            return;
+        };
+        metrics::counter!(
+            "buzz_nip_fi_enforce_session_end_total",
+            "route" => self.route,
+            "reason" => reason,
+            "community" => self.community.clone()
+        )
+        .increment(1);
+        tracing::info!(
+            mode = "enforce",
+            route = self.route,
+            reason,
+            pubkey = pubkey.to_hex(),
+            community = %self.community,
+            "nip-fi enforce session end"
+        );
     }
 }
 

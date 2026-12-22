@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::sync::Arc;
 
 use dashmap::DashMap;
 use nostr::{Alphabet, Filter, Kind, PublicKey, SingleLetterTag};
@@ -93,22 +94,25 @@ pub struct ChannelSubscriptionUpdate {
     pub removed: bool,
 }
 
+type SharedSubId = Arc<str>;
+type IndexBucket = Arc<Vec<(ConnId, SharedSubId)>>;
+
 /// Thread-safe registry of active subscriptions with targeted in-memory fan-out indexes.
 #[derive(Debug, Default)]
 pub struct SubscriptionRegistry {
     /// Maps conn_id → sub_id → (filters, community_id, channel_id).
     /// Storing scope alongside filters enables O(1) targeted index removal and
     /// gives lifecycle code the exact Redis topic to release.
-    subs: DashMap<ConnId, HashMap<SubId, SubEntry>>,
-    channel_kind_index: DashMap<(CommunityId, IndexKey), Vec<(ConnId, SubId)>>,
+    subs: DashMap<ConnId, HashMap<SharedSubId, SubEntry>>,
+    channel_kind_index: DashMap<(CommunityId, IndexKey), IndexBucket>,
     /// Subscriptions with a channel_id but no kind filter — need to receive ALL kinds.
-    channel_wildcard_index: DashMap<(CommunityId, Uuid), Vec<(ConnId, SubId)>>,
+    channel_wildcard_index: DashMap<(CommunityId, Uuid), IndexBucket>,
     /// Global subscriptions indexed by kind — avoids O(all_subs) scan for global events.
-    global_kind_index: DashMap<(CommunityId, Kind), Vec<(ConnId, SubId)>>,
+    global_kind_index: DashMap<(CommunityId, Kind), IndexBucket>,
     /// Global subscriptions indexed by kind and a `#p` recipient or author.
-    global_selector_index: DashMap<GlobalSelectorIndexKey, Vec<(ConnId, SubId)>>,
+    global_selector_index: DashMap<GlobalSelectorIndexKey, IndexBucket>,
     /// Global subscriptions with no kind filter — wildcard, receives all global events.
-    global_wildcard_index: DashMap<CommunityId, Vec<(ConnId, SubId)>>,
+    global_wildcard_index: DashMap<CommunityId, IndexBucket>,
 }
 
 impl SubscriptionRegistry {
@@ -160,9 +164,10 @@ impl SubscriptionRegistry {
         scope: SubscriptionScope,
     ) -> Option<RemovedSubscription> {
         let removed = self.remove_subscription(conn_id, &sub_id);
+        let shared_sub_id: SharedSubId = Arc::from(sub_id);
 
         self.subs.entry(conn_id).or_default().insert(
-            sub_id.clone(),
+            Arc::clone(&shared_sub_id),
             (filters.clone(), community_id, scope.clone()),
         );
         metrics::gauge!("buzz_subscriptions_active").increment(1.0);
@@ -175,10 +180,12 @@ impl SubscriptionRegistry {
                     None => {
                         // At least one filter has no `kinds` constraint — wildcard,
                         // this sub wants all kinds in this channel.
-                        self.channel_wildcard_index
-                            .entry((community_id, ch_id))
-                            .or_default()
-                            .push((conn_id, sub_id.clone()));
+                        push_index_entry(
+                            &self.channel_wildcard_index,
+                            (community_id, ch_id),
+                            conn_id,
+                            Arc::clone(&shared_sub_id),
+                        );
                     }
                     Some(kinds) if kinds.is_empty() => {
                         // All filters had explicit empty kinds lists (`kinds: []`).
@@ -192,10 +199,12 @@ impl SubscriptionRegistry {
                                 channel_id: ch_id,
                                 kind,
                             };
-                            self.channel_kind_index
-                                .entry((community_id, key))
-                                .or_default()
-                                .push((conn_id, sub_id.clone()));
+                            push_index_entry(
+                                &self.channel_kind_index,
+                                (community_id, key),
+                                conn_id,
+                                Arc::clone(&shared_sub_id),
+                            );
                         }
                     }
                 }
@@ -206,26 +215,32 @@ impl SubscriptionRegistry {
             // stay on the generic kind/wildcard indexes.
             if let Some(keys) = extract_global_selector_index_keys(community_id, &filters) {
                 for key in keys {
-                    self.global_selector_index
-                        .entry(key)
-                        .or_default()
-                        .push((conn_id, sub_id.clone()));
+                    push_index_entry(
+                        &self.global_selector_index,
+                        key,
+                        conn_id,
+                        Arc::clone(&shared_sub_id),
+                    );
                 }
             } else {
                 match extract_kinds_from_filters(&filters) {
                     None => {
-                        self.global_wildcard_index
-                            .entry(community_id)
-                            .or_default()
-                            .push((conn_id, sub_id.clone()));
+                        push_index_entry(
+                            &self.global_wildcard_index,
+                            community_id,
+                            conn_id,
+                            Arc::clone(&shared_sub_id),
+                        );
                     }
                     Some(kinds) if kinds.is_empty() => {}
                     Some(kinds) => {
                         for kind in kinds {
-                            self.global_kind_index
-                                .entry((community_id, kind))
-                                .or_default()
-                                .push((conn_id, sub_id.clone()));
+                            push_index_entry(
+                                &self.global_kind_index,
+                                (community_id, kind),
+                                conn_id,
+                                Arc::clone(&shared_sub_id),
+                            );
                         }
                     }
                 }
@@ -305,17 +320,17 @@ impl SubscriptionRegistry {
         conn_id: ConnId,
         channel_id: Uuid,
     ) -> Vec<ChannelSubscriptionUpdate> {
-        let sub_ids: Vec<SubId> = self
+        let sub_ids: Vec<SharedSubId> = self
             .subs
             .get(&conn_id)
             .map(|conn_subs| {
                 conn_subs
                     .iter()
-                    .filter_map(|(sub_id, (_, sub_community_id, scope))| {
-                        (*sub_community_id == community_id
-                            && scope.channel_ids().contains(&channel_id))
-                        .then_some(sub_id.clone())
+                    .filter(|(_, (_, sub_community_id, scope))| {
+                        *sub_community_id == community_id
+                            && scope.channel_ids().contains(&channel_id)
                     })
+                    .map(|(sub_id, _)| Arc::clone(sub_id))
                     .collect()
             })
             .unwrap_or_default();
@@ -325,7 +340,7 @@ impl SubscriptionRegistry {
             let Some(mut conn_subs) = self.subs.get_mut(&conn_id) else {
                 break;
             };
-            let Some((filters, _, scope)) = conn_subs.get_mut(&sub_id) else {
+            let Some((filters, _, scope)) = conn_subs.get_mut(sub_id.as_ref()) else {
                 continue;
             };
             let filters = filters.clone();
@@ -336,16 +351,19 @@ impl SubscriptionRegistry {
             let removed = channel_ids.is_empty();
             self.remove_from_index(
                 conn_id,
-                &sub_id,
+                sub_id.as_ref(),
                 &filters,
                 community_id,
                 &SubscriptionScope::Channels(vec![channel_id]),
             );
             if removed {
-                conn_subs.remove(&sub_id);
+                conn_subs.remove(sub_id.as_ref());
                 metrics::gauge!("buzz_subscriptions_active").decrement(1.0);
             }
-            updates.push(ChannelSubscriptionUpdate { sub_id, removed });
+            updates.push(ChannelSubscriptionUpdate {
+                sub_id: sub_id.to_string(),
+                removed,
+            });
         }
         updates
     }
@@ -395,7 +413,7 @@ impl SubscriptionRegistry {
         event: &StoredEvent,
     ) -> Vec<(ConnId, SubId)> {
         let mut results = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<(ConnId, SharedSubId)> = HashSet::new();
 
         if let Some(channel_id) = event.channel_id {
             let key = IndexKey {
@@ -405,12 +423,12 @@ impl SubscriptionRegistry {
             if let Some(candidates) = self
                 .channel_kind_index
                 .get(&(community_id, key))
-                .map(|entry| entry.value().clone())
+                .map(|entry| Arc::clone(entry.value()))
             {
-                for (conn_id, sub_id) in candidates {
+                for (conn_id, sub_id) in candidates.iter() {
                     self.push_match(
-                        conn_id,
-                        &sub_id,
+                        *conn_id,
+                        sub_id,
                         community_id,
                         event,
                         &mut results,
@@ -422,12 +440,12 @@ impl SubscriptionRegistry {
             if let Some(wildcards) = self
                 .channel_wildcard_index
                 .get(&(community_id, channel_id))
-                .map(|entry| entry.value().clone())
+                .map(|entry| Arc::clone(entry.value()))
             {
-                for (conn_id, sub_id) in wildcards {
+                for (conn_id, sub_id) in wildcards.iter() {
                     self.push_match(
-                        conn_id,
-                        &sub_id,
+                        *conn_id,
+                        sub_id,
                         community_id,
                         event,
                         &mut results,
@@ -452,12 +470,12 @@ impl SubscriptionRegistry {
                 if let Some(candidates) = self
                     .global_selector_index
                     .get(&key)
-                    .map(|entry| entry.value().clone())
+                    .map(|entry| Arc::clone(entry.value()))
                 {
-                    for (conn_id, sub_id) in candidates {
+                    for (conn_id, sub_id) in candidates.iter() {
                         self.push_match(
-                            conn_id,
-                            &sub_id,
+                            *conn_id,
+                            sub_id,
                             community_id,
                             event,
                             &mut results,
@@ -469,12 +487,12 @@ impl SubscriptionRegistry {
             if let Some(candidates) = self
                 .global_kind_index
                 .get(&(community_id, event.event.kind))
-                .map(|entry| entry.value().clone())
+                .map(|entry| Arc::clone(entry.value()))
             {
-                for (conn_id, sub_id) in candidates {
+                for (conn_id, sub_id) in candidates.iter() {
                     self.push_match(
-                        conn_id,
-                        &sub_id,
+                        *conn_id,
+                        sub_id,
                         community_id,
                         event,
                         &mut results,
@@ -486,12 +504,12 @@ impl SubscriptionRegistry {
             if let Some(wildcards) = self
                 .global_wildcard_index
                 .get(&community_id)
-                .map(|entry| entry.value().clone())
+                .map(|entry| Arc::clone(entry.value()))
             {
-                for (conn_id, sub_id) in wildcards {
+                for (conn_id, sub_id) in wildcards.iter() {
                     self.push_match(
-                        conn_id,
-                        &sub_id,
+                        *conn_id,
+                        sub_id,
                         community_id,
                         event,
                         &mut results,
@@ -552,25 +570,23 @@ impl SubscriptionRegistry {
     fn push_match(
         &self,
         conn_id: ConnId,
-        sub_id: &str,
+        sub_id: &SharedSubId,
         community_id: CommunityId,
         event: &StoredEvent,
         results: &mut Vec<(ConnId, SubId)>,
-        seen: &mut HashSet<(ConnId, SubId)>,
+        seen: &mut HashSet<(ConnId, SharedSubId)>,
     ) {
         if let Some(conn_subs) = self.subs.get(&conn_id) {
-            if let Some((filters, sub_community_id, scope)) = conn_subs.get(sub_id) {
+            if let Some((filters, sub_community_id, scope)) = conn_subs.get(sub_id.as_ref()) {
                 // Candidate snapshots can become stale while a same-ID replacement
                 // moves the subscription. Re-check its authoritative scope before
                 // matching so an old index entry cannot deliver across scopes.
                 if *sub_community_id == community_id
                     && scope.matches_channel(event.channel_id)
                     && filters_match(filters, event)
+                    && seen.insert((conn_id, Arc::clone(sub_id)))
                 {
-                    let entry = (conn_id, sub_id.to_string());
-                    if seen.insert(entry.clone()) {
-                        results.push(entry);
-                    }
+                    results.push((conn_id, sub_id.to_string()));
                 }
             }
         }
@@ -648,20 +664,33 @@ impl SubscriptionRegistry {
     }
 }
 
+/// Copy-on-write append to an index bucket so `fan_out_scoped` can take O(1)
+/// `Arc::clone` snapshots without cloning subscriber lists.
+fn push_index_entry<K: Eq + Hash>(
+    index: &DashMap<K, IndexBucket>,
+    key: K,
+    conn_id: ConnId,
+    sub_id: SharedSubId,
+) {
+    let mut entries = index.entry(key).or_default();
+    Arc::make_mut(entries.value_mut()).push((conn_id, sub_id));
+}
+
 /// Removes one subscription from an index bucket, then drops the bucket if it
 /// is still empty. The bucket guard is released between the two steps, and a
 /// registration from another connection can refill the bucket in that gap, so
 /// the drop re-checks emptiness under the shard lock.
 fn remove_index_entry<K: Eq + Hash>(
-    index: &DashMap<K, Vec<(ConnId, SubId)>>,
+    index: &DashMap<K, IndexBucket>,
     key: &K,
     conn_id: ConnId,
     sub_id: &str,
 ) {
     let emptied = match index.get_mut(key) {
         Some(mut entries) => {
-            entries.retain(|(cid, sid)| !(*cid == conn_id && sid == sub_id));
-            entries.is_empty()
+            let bucket = Arc::make_mut(entries.value_mut());
+            bucket.retain(|(cid, sid)| !(*cid == conn_id && sid.as_ref() == sub_id));
+            bucket.is_empty()
         }
         None => return,
     };
@@ -765,7 +794,7 @@ fn event_global_selectors(event: &StoredEvent) -> Vec<GlobalSelector> {
     // Must read `p` tags exactly as `buzz_core::filter::filters_match` does, or
     // fan-out silently skips subscriptions that match.
     for tag in event.event.tags.iter() {
-        if tag.kind().to_string() != "p" {
+        if tag.as_slice().first().map(String::as_str) != Some("p") {
             continue;
         }
         if let Some(value) = tag.content() {
@@ -819,7 +848,6 @@ mod tests {
     use buzz_core::StoredEvent;
     use chrono::Utc;
     use nostr::{EventBuilder, Keys, Kind, Tag};
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     fn make_stored_event(kind: Kind, channel_id: Option<Uuid>) -> StoredEvent {
@@ -1000,10 +1028,10 @@ mod tests {
         let event = make_stored_event(Kind::TextNote, Some(channel_a));
         let mut results = Vec::new();
         let mut seen = HashSet::new();
-        for (candidate_conn_id, candidate_sub_id) in candidates {
+        for (candidate_conn_id, candidate_sub_id) in candidates.iter() {
             registry.push_match(
-                candidate_conn_id,
-                &candidate_sub_id,
+                *candidate_conn_id,
+                candidate_sub_id,
                 test_community(),
                 &event,
                 &mut results,
@@ -2520,5 +2548,89 @@ mod tests {
             "community must have 0 subs after last removal; got {:?}",
             snap2.get(&community)
         );
+    }
+
+    #[test]
+    fn fan_out_deduplicates_multi_bucket_matches_and_isolates_cow_snapshots() {
+        let registry = SubscriptionRegistry::new();
+        let conn_a = Uuid::new_v4();
+        let conn_b = Uuid::new_v4();
+        let kind = Kind::Custom(buzz_core::kind::KIND_AGENT_OBSERVER_FRAME as u16);
+        let p_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let p_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        // Single subscription indexed in two global_selector_index buckets (#p=p_a and #p=p_b).
+        registry.register(
+            conn_a,
+            "multi_p".to_string(),
+            vec![Filter::new().kind(kind).custom_tags(p_tag(), [p_a, p_b])],
+            None,
+        );
+
+        let keys = Keys::generate();
+        let event = EventBuilder::new(kind, "dual-p")
+            .tag(Tag::parse(["p", p_a]).expect("p_a tag"))
+            .tag(Tag::parse(["p", p_b]).expect("p_b tag"))
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let stored = StoredEvent::with_received_at(event, Utc::now(), None, true);
+
+        let matches = registry.fan_out(&stored);
+        assert_eq!(
+            matches,
+            vec![(conn_a, "multi_p".to_string())],
+            "multi-bucket match must deduplicate to a single (conn, sub_id)"
+        );
+
+        // Copy-on-write snapshot isolation on channel_kind_index: taking an O(1)
+        // Arc bucket clone before registering another subscriber must keep the
+        // old snapshot unchanged while live fan-out observes both.
+        let channel = Uuid::new_v4();
+        let index_key = (
+            test_community(),
+            IndexKey {
+                channel_id: channel,
+                kind: Kind::TextNote,
+            },
+        );
+        registry.register(
+            conn_a,
+            "sub_a".to_string(),
+            vec![Filter::new().kind(Kind::TextNote)],
+            Some(channel),
+        );
+        let snap_before = registry
+            .channel_kind_index
+            .get(&index_key)
+            .expect("bucket exists")
+            .value()
+            .clone();
+        assert_eq!(snap_before.len(), 1);
+
+        registry.register(
+            conn_b,
+            "sub_b".to_string(),
+            vec![Filter::new().kind(Kind::TextNote)],
+            Some(channel),
+        );
+        assert_eq!(
+            snap_before.len(),
+            1,
+            "previous Arc bucket snapshot must remain isolated after copy-on-write mutation"
+        );
+        let snap_after = registry
+            .channel_kind_index
+            .get(&index_key)
+            .expect("bucket exists after insert")
+            .value()
+            .clone();
+        assert_eq!(snap_after.len(), 2);
+
+        let channel_event = make_stored_event(Kind::TextNote, Some(channel));
+        let mut fanout = registry.fan_out(&channel_event);
+        fanout.sort();
+        let mut expected = vec![(conn_a, "sub_a".to_string()), (conn_b, "sub_b".to_string())];
+        expected.sort();
+        assert_eq!(fanout, expected);
     }
 }

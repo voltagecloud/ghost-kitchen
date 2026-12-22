@@ -11,7 +11,7 @@
 //! without a record.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use buzz_auth::{DenialClass, VerifiedAssertion};
@@ -22,16 +22,15 @@ use crate::nip_fi_core::NipFiSession;
 use crate::nip_fi_shadow::{Stage, WouldDeny, DENY_SET};
 use crate::state::AppState;
 
-#[derive(Clone, Copy)]
-enum Phase {
-    /// `revoked`: a deny for the key or owner arrived after registration, which
-    /// enforce's registered-session scan acts on whatever the phase.
-    Pending {
-        revoked: bool,
-    },
-    Admitted,
-    Ended,
-}
+/// `Pending { revoked: false }`.
+const PHASE_PENDING: u8 = 0;
+/// `Pending { revoked: true }`: a deny for the key or owner arrived after
+/// registration, which enforce's registered-session scan acts on whatever the phase.
+const PHASE_PENDING_REVOKED: u8 = 1;
+/// Admitted session awaiting expiry or revocation.
+const PHASE_ADMITTED: u8 = 2;
+/// Terminal state — no further verdicts or ends may be recorded.
+const PHASE_ENDED: u8 = 3;
 
 /// Sessions that reached the deny-set check, matched by a shadow disconnect.
 /// Separate from every registry enforce's close scan reads.
@@ -77,7 +76,7 @@ pub(crate) struct ShadowSession {
     route: &'static str,
     community: metrics::SharedString,
     assertion: VerifiedAssertion,
-    phase: Mutex<Phase>,
+    phase: AtomicU8,
     /// The socket's cancellation, read only to stop recording.
     cancel: OnceLock<CancellationToken>,
     sessions: Arc<ShadowSessions>,
@@ -106,7 +105,7 @@ impl ShadowSession {
             route,
             community,
             assertion,
-            phase: Mutex::new(Phase::Pending { revoked: false }),
+            phase: AtomicU8::new(PHASE_PENDING),
             cancel: OnceLock::new(),
             sessions,
             expiry: OnceLock::new(),
@@ -182,9 +181,11 @@ impl ShadowSession {
     /// A pending session a deny already marked records nothing, as enforce's
     /// scan closed it first.
     pub(crate) fn expire(&self) {
-        self.transition(|phase| match *phase {
-            Phase::Pending { revoked: false } => {
-                *phase = Phase::Ended;
+        match self.transition_phase(|phase| match phase {
+            PHASE_PENDING | PHASE_ADMITTED => Some(PHASE_ENDED),
+            _ => None,
+        }) {
+            Some(PHASE_PENDING) => {
                 let deny = WouldDeny::new(
                     Stage::Deadline,
                     DenialClass::EvidenceRejected,
@@ -193,50 +194,52 @@ impl ShadowSession {
                 let verdict = Err(deny.by(self.assertion.asserted_key()));
                 crate::nip_fi_shadow::record_for(self.route, self.community.clone(), verdict);
             }
-            Phase::Admitted => self.end(phase, "expired"),
+            Some(PHASE_ADMITTED) => self.record_end("expired"),
             _ => {}
-        });
+        }
     }
 
     /// Retires a pending session without a record: its connection was
     /// refused for a non-NIP-FI reason, so enforce would record nothing.
     pub(crate) fn retire_pending(&self) {
-        self.transition(|phase| {
-            if let Phase::Pending { .. } = phase {
-                *phase = Phase::Ended;
-            }
+        self.transition_phase(|phase| match phase {
+            PHASE_PENDING | PHASE_PENDING_REVOKED => Some(PHASE_ENDED),
+            _ => None,
         });
     }
 
     fn revoke(&self) {
-        self.transition(|phase| match phase {
-            Phase::Pending { revoked } => *revoked = true,
-            Phase::Admitted => self.end(phase, "revoked"),
-            Phase::Ended => {}
+        let prev = self.transition_phase(|phase| match phase {
+            PHASE_PENDING => Some(PHASE_PENDING_REVOKED),
+            PHASE_ADMITTED => Some(PHASE_ENDED),
+            _ => None,
         });
+        if prev == Some(PHASE_ADMITTED) {
+            self.record_end("revoked");
+        }
     }
 
     fn decide(&self, verdict: Result<(), WouldDeny>) {
-        self.transition(|phase| {
-            let Phase::Pending { revoked } = *phase else {
-                return;
-            };
-            let admitted = verdict.is_ok();
-            crate::nip_fi_shadow::record_for(self.route, self.community.clone(), verdict);
-            *phase = if admitted {
-                Phase::Admitted
+        let admitted = verdict.is_ok();
+        let prev = self.transition_phase(|phase| match phase {
+            PHASE_PENDING => Some(if admitted {
+                PHASE_ADMITTED
             } else {
-                Phase::Ended
-            };
-            if admitted && revoked {
-                self.end(phase, "revoked");
-            }
+                PHASE_ENDED
+            }),
+            PHASE_PENDING_REVOKED => Some(PHASE_ENDED),
+            _ => None,
         });
+        if let Some(prev) = prev {
+            crate::nip_fi_shadow::record_for(self.route, self.community.clone(), verdict);
+            if admitted && prev == PHASE_PENDING_REVOKED {
+                self.record_end("revoked");
+            }
+        }
     }
 
-    /// Ends an admitted session.
-    fn end(&self, phase: &mut Phase, reason: &'static str) {
-        *phase = Phase::Ended;
+    /// Emits the end metric for an admitted session.
+    fn record_end(&self, reason: &'static str) {
         metrics::counter!(
             "buzz_nip_fi_shadow_session_end_total",
             "route" => self.route,
@@ -246,18 +249,28 @@ impl ShadowSession {
         .increment(1);
     }
 
-    /// Runs one transition under the session lock, after retiring a session
-    /// whose socket is already cancelled.
-    fn transition(&self, step: impl FnOnce(&mut Phase)) {
-        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
-        if self
-            .cancel
-            .get()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
-            *phase = Phase::Ended;
+    /// Runs one lock-free atomic phase transition, retiring the session first
+    /// if its socket is already cancelled. Returns the prior phase on success.
+    fn transition_phase(&self, mut next: impl FnMut(u8) -> Option<u8>) -> Option<u8> {
+        loop {
+            if self
+                .cancel
+                .get()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                self.phase.store(PHASE_ENDED, Ordering::Release);
+                return None;
+            }
+            let current = self.phase.load(Ordering::Acquire);
+            let target = next(current)?;
+            if self
+                .phase
+                .compare_exchange_weak(current, target, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(current);
+            }
         }
-        step(&mut phase);
     }
 }
 
@@ -649,11 +662,10 @@ pub(crate) mod tests {
                 .nip_fi_shadow_sessions
                 .would_close("other-issuer", &owner.to_bytes());
             for s in &admitted {
-                assert!(matches!(*s.phase.lock().unwrap(), Phase::Admitted));
+                assert_eq!(s.phase.load(Ordering::Acquire), PHASE_ADMITTED);
             }
             for s in &pending {
-                let phase = s.phase.lock().unwrap();
-                assert!(matches!(*phase, Phase::Pending { revoked: false }));
+                assert_eq!(s.phase.load(Ordering::Acquire), PHASE_PENDING);
             }
             deliver(&state, &owner);
             revoke(&state, &owner);
@@ -873,5 +885,48 @@ pub(crate) mod tests {
             ));
         });
         assert_eq!(records, ["deny_set/denied"]);
+    }
+
+    #[test]
+    fn atomic_phase_transitions_are_idempotent_and_honor_cancel_fence() {
+        let records = shadow_records(async {
+            let state = shadow_state(None).await;
+            let key = Keys::generate().public_key();
+
+            // Pending -> retire_pending -> Ended emits no records and ignores later calls.
+            let retired = session(&state, Some(key), Duration::hours(1));
+            assert_eq!(retired.phase.load(Ordering::Acquire), PHASE_PENDING);
+            retired.retire_pending();
+            assert_eq!(retired.phase.load(Ordering::Acquire), PHASE_ENDED);
+            retired.admit();
+            retired.expire();
+            retired.revoke();
+            assert_eq!(retired.phase.load(Ordering::Acquire), PHASE_ENDED);
+
+            // Pending -> PendingRevoked -> admit() -> Ended emits admit + revoked once.
+            let raced = session(&state, Some(key), Duration::hours(1));
+            raced.revoke();
+            assert_eq!(raced.phase.load(Ordering::Acquire), PHASE_PENDING_REVOKED);
+            raced.expire();
+            assert_eq!(
+                raced.phase.load(Ordering::Acquire),
+                PHASE_PENDING_REVOKED,
+                "expire must not preempt a pending-revoked session"
+            );
+            raced.admit();
+            assert_eq!(raced.phase.load(Ordering::Acquire), PHASE_ENDED);
+            raced.admit();
+            raced.revoke();
+            raced.expire();
+
+            // Cancel fence transitions phase to PHASE_ENDED and prevents any verdict.
+            let fenced = session(&state, Some(key), Duration::hours(1));
+            let cancel = CancellationToken::new();
+            fenced.fence(cancel.clone());
+            cancel.cancel();
+            fenced.admit();
+            assert_eq!(fenced.phase.load(Ordering::Acquire), PHASE_ENDED);
+        });
+        assert_eq!(records, ["admit/admit", "end/revoked"]);
     }
 }

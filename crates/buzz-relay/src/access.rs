@@ -952,7 +952,7 @@ pub(crate) struct CloseLine {
     peer_addr: SocketAddr,
     client_ip: Option<IpAddr>,
     opened: std::time::Instant,
-    pubkey: std::sync::Mutex<Option<PublicKey>>,
+    pubkey: arc_swap::ArcSwapOption<PublicKey>,
     refused: std::sync::OnceLock<&'static str>,
     pub(crate) queued: std::sync::Arc<QueuedTotals>,
     pub(crate) refusals: std::sync::Arc<RefusalBudget>,
@@ -972,7 +972,7 @@ impl CloseLine {
             peer_addr,
             client_ip,
             opened: std::time::Instant::now(),
-            pubkey: std::sync::Mutex::new(None),
+            pubkey: arc_swap::ArcSwapOption::empty(),
             refused: std::sync::OnceLock::new(),
             queued: Default::default(),
             refusals: Default::default(),
@@ -985,7 +985,7 @@ impl CloseLine {
 
     /// Record the identity the connection logged in as.
     pub(crate) fn logged_in(&self, pubkey: PublicKey) {
-        *self.pubkey.lock().unwrap_or_else(|e| e.into_inner()) = Some(pubkey);
+        self.pubkey.store(Some(std::sync::Arc::new(pubkey)));
     }
 
     /// Record why the relay refused the connection before serving it.
@@ -996,12 +996,7 @@ impl CloseLine {
 
 impl Drop for CloseLine {
     fn drop(&mut self) {
-        let pubkey = self
-            .pubkey
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(PublicKey::to_hex);
+        let pubkey = self.pubkey.load().as_deref().map(PublicKey::to_hex);
         emit!(
             Level::INFO,
             event = "close",

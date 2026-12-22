@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use buzz_db::Db;
@@ -111,7 +110,7 @@ pub struct StorageSweepState {
 /// the next usage tick retries. This path never lists S3 or delays startup.
 pub async fn run_storage_metrics_tick(
     db: &Db,
-    state: &Mutex<StorageSweepState>,
+    state: &mut StorageSweepState,
     mode: StorageMetricsMode,
     host_map: Option<&HashMap<Uuid, String>>,
     allows: impl Fn(&Uuid) -> bool,
@@ -121,22 +120,18 @@ pub async fn run_storage_metrics_tick(
     }
     let result = refresh_persisted_snapshot(db, state).await;
     if result.is_err() {
-        record_persisted_snapshot_load_failure(state).await;
+        record_persisted_snapshot_load_failure(state);
     }
-    emit_storage_metrics(state, mode, host_map, allows).await;
+    emit_storage_metrics(state, mode, host_map, allows);
     result
 }
 
-async fn refresh_persisted_snapshot(
-    db: &Db,
-    state: &Mutex<StorageSweepState>,
-) -> anyhow::Result<()> {
+async fn refresh_persisted_snapshot(db: &Db, state: &mut StorageSweepState) -> anyhow::Result<()> {
     let stored = tokio::time::timeout(SNAPSHOT_READ_TIMEOUT, db.load_storage_accounting_snapshot())
         .await??;
     let Some(stored) = stored else {
         // A removed row also stops refreshing old metric series. They expire
         // through the exporter's idle timeout; absence never means zero bytes.
-        let mut state = state.lock().await;
         state.cached = None;
         state.persisted_load_ok = None;
         // Keep the emitted keys until a valid snapshot returns, so its first
@@ -150,19 +145,18 @@ async fn refresh_persisted_snapshot(
         max_objects > 0,
         "stored storage snapshot has a zero object cap"
     );
-    cache_persisted_snapshot(state, snapshot, stored.completed_at, duration, max_objects).await;
+    cache_persisted_snapshot(state, snapshot, stored.completed_at, duration, max_objects);
     Ok(())
 }
 
 /// Replace the cache with a complete snapshot loaded from durable storage.
-async fn cache_persisted_snapshot(
-    state: &Mutex<StorageSweepState>,
+fn cache_persisted_snapshot(
+    state: &mut StorageSweepState,
     snapshot: BucketSnapshot,
     completed_at: DateTime<Utc>,
     duration: Duration,
     max_objects: u64,
 ) {
-    let mut state = state.lock().await;
     state.cached = Some(CachedSnapshot {
         data: snapshot,
         completed_at_wall: completed_at,
@@ -172,12 +166,12 @@ async fn cache_persisted_snapshot(
     state.persisted_load_ok = Some(true);
 }
 
-async fn record_persisted_snapshot_load_failure(state: &Mutex<StorageSweepState>) {
-    state.lock().await.persisted_load_ok = Some(false);
+fn record_persisted_snapshot_load_failure(state: &mut StorageSweepState) {
+    state.persisted_load_ok = Some(false);
 }
 
-async fn emit_storage_metrics(
-    state: &Mutex<StorageSweepState>,
+fn emit_storage_metrics(
+    state: &mut StorageSweepState,
     mode: StorageMetricsMode,
     host_map: Option<&HashMap<Uuid, String>>,
     allows: impl Fn(&Uuid) -> bool,
@@ -185,12 +179,11 @@ async fn emit_storage_metrics(
     if mode == StorageMetricsMode::Disabled {
         return;
     }
-    let mut state = state.lock().await;
     let Some(load_ok) = state.persisted_load_ok else {
         return;
     };
     metrics::gauge!("buzz_storage_snapshot_load_ok").set(if load_ok { 1.0 } else { 0.0 });
-    emit_cached_storage_metrics(&mut state, host_map, allows);
+    emit_cached_storage_metrics(state, host_map, allows);
 }
 
 fn emit_cached_storage_metrics(
@@ -331,15 +324,15 @@ mod tests {
 
     #[tokio::test]
     async fn missing_snapshot_emits_nothing() {
-        let state = Mutex::new(StorageSweepState::default());
+        let mut state = StorageSweepState::default();
         let recorder = DebuggingRecorder::new();
         metrics::with_local_recorder(&recorder, || {
-            futures::executor::block_on(emit_storage_metrics(
-                &state,
+            emit_storage_metrics(
+                &mut state,
                 StorageMetricsMode::Snapshot,
                 Some(&HashMap::new()),
                 |_| true,
-            ));
+            );
         });
         assert!(gauge_snapshot(&recorder).is_empty());
     }
@@ -351,12 +344,12 @@ mod tests {
             .unwrap();
         pool.close().await;
         let db = Db::from_pool(pool);
-        let state = Mutex::new(StorageSweepState::default());
+        let mut state = StorageSweepState::default();
         let recorder = DebuggingRecorder::new();
         let result = metrics::with_local_recorder(&recorder, || {
             futures::executor::block_on(run_storage_metrics_tick(
                 &db,
-                &state,
+                &mut state,
                 StorageMetricsMode::Disabled,
                 Some(&HashMap::new()),
                 |_| true,
@@ -373,12 +366,12 @@ mod tests {
             .unwrap();
         pool.close().await;
         let db = Db::from_pool(pool);
-        let state = Mutex::new(StorageSweepState::default());
+        let mut state = StorageSweepState::default();
         let recorder = DebuggingRecorder::new();
         let result = metrics::with_local_recorder(&recorder, || {
             futures::executor::block_on(run_storage_metrics_tick(
                 &db,
-                &state,
+                &mut state,
                 StorageMetricsMode::Snapshot,
                 Some(&HashMap::new()),
                 |_| true,
@@ -427,7 +420,7 @@ mod tests {
             ..Default::default()
         };
 
-        let state = Mutex::new(StorageSweepState {
+        let mut state = StorageSweepState {
             cached: Some(CachedSnapshot {
                 data: snapshot,
                 completed_at_wall: Utc::now(),
@@ -436,7 +429,7 @@ mod tests {
             }),
             persisted_load_ok: Some(true),
             ..Default::default()
-        });
+        };
 
         let mut host_map = HashMap::new();
         host_map.insert(mapped, "mapped.example".to_string());
@@ -444,12 +437,12 @@ mod tests {
 
         let recorder = DebuggingRecorder::new();
         metrics::with_local_recorder(&recorder, || {
-            futures::executor::block_on(emit_storage_metrics(
-                &state,
+            emit_storage_metrics(
+                &mut state,
                 StorageMetricsMode::Snapshot,
                 Some(&host_map),
                 |id| *id != excluded,
-            ));
+            );
         });
 
         let values = gauge_snapshot(&recorder);
@@ -465,7 +458,7 @@ mod tests {
     #[tokio::test]
     async fn fleet_only_emission_omits_attribution_without_false_unmapped_bytes() {
         let community = Uuid::new_v4();
-        let state = Mutex::new(StorageSweepState {
+        let mut state = StorageSweepState {
             cached: Some(CachedSnapshot {
                 data: snapshot_with(community, 64, 2),
                 completed_at_wall: Utc::now(),
@@ -474,16 +467,11 @@ mod tests {
             }),
             persisted_load_ok: Some(true),
             ..Default::default()
-        });
+        };
 
         let recorder = DebuggingRecorder::new();
         metrics::with_local_recorder(&recorder, || {
-            futures::executor::block_on(emit_storage_metrics(
-                &state,
-                StorageMetricsMode::Snapshot,
-                None,
-                |_| true,
-            ));
+            emit_storage_metrics(&mut state, StorageMetricsMode::Snapshot, None, |_| true);
         });
         let values = gauge_snapshot(&recorder);
         assert_eq!(values.get("buzz_total_storage_bytes"), Some(&64.0));
@@ -494,18 +482,13 @@ mod tests {
         let host_map = HashMap::from([(community, "host.example".to_string())]);
         let recorder = DebuggingRecorder::new();
         metrics::with_local_recorder(&recorder, || {
-            futures::executor::block_on(emit_storage_metrics(
-                &state,
+            emit_storage_metrics(
+                &mut state,
                 StorageMetricsMode::Snapshot,
                 Some(&host_map),
                 |_| true,
-            ));
-            futures::executor::block_on(emit_storage_metrics(
-                &state,
-                StorageMetricsMode::Snapshot,
-                None,
-                |_| true,
-            ));
+            );
+            emit_storage_metrics(&mut state, StorageMetricsMode::Snapshot, None, |_| true);
         });
         assert_eq!(
             labeled_community_gauges(&recorder).get(&(
@@ -592,7 +575,7 @@ mod tests {
             }
         };
 
-        let state = Mutex::new(StorageSweepState {
+        let mut state = StorageSweepState {
             cached: Some(CachedSnapshot {
                 data: make_snapshot(true, 20),
                 completed_at_wall: Utc::now(),
@@ -601,7 +584,7 @@ mod tests {
             }),
             persisted_load_ok: Some(true),
             ..Default::default()
-        });
+        };
 
         let recorder = DebuggingRecorder::new();
 
@@ -611,12 +594,12 @@ mod tests {
         host_map_1.insert(community_b, "host.old".to_string());
         host_map_1.insert(community_c, "host.c".to_string());
         metrics::with_local_recorder(&recorder, || {
-            futures::executor::block_on(emit_storage_metrics(
-                &state,
+            emit_storage_metrics(
+                &mut state,
                 StorageMetricsMode::Snapshot,
                 Some(&host_map_1),
                 |_| true,
-            ));
+            );
         });
         {
             let labeled = labeled_community_gauges(&recorder);
@@ -639,26 +622,23 @@ mod tests {
         }
 
         // --- Emission 2: community_a gone, community_b renamed, community_c excluded ---
-        {
-            let mut guard = state.lock().await;
-            guard.cached = Some(CachedSnapshot {
-                data: make_snapshot(false, 20),
-                completed_at_wall: Utc::now(),
-                duration: Duration::from_millis(100),
-                max_objects: 1_000,
-            });
-        }
+        state.cached = Some(CachedSnapshot {
+            data: make_snapshot(false, 20),
+            completed_at_wall: Utc::now(),
+            duration: Duration::from_millis(100),
+            max_objects: 1_000,
+        });
         let mut host_map_2 = HashMap::new();
         // community_a absent from host_map → unmapped (gone from per-community series)
         host_map_2.insert(community_b, "host.new".to_string()); // renamed
         host_map_2.insert(community_c, "host.c".to_string());
         metrics::with_local_recorder(&recorder, || {
-            futures::executor::block_on(emit_storage_metrics(
-                &state,
+            emit_storage_metrics(
+                &mut state,
                 StorageMetricsMode::Snapshot,
                 Some(&host_map_2),
                 |id| *id != community_c, // (c) scope-excluded
-            ));
+            );
         });
 
         let labeled = labeled_community_gauges(&recorder);
@@ -721,24 +701,23 @@ mod tests {
     #[tokio::test]
     async fn persisted_snapshot_emits_snapshot_health_without_attempt_health() {
         let community = Uuid::from_u128(77);
-        let state = Mutex::new(StorageSweepState::default());
+        let mut state = StorageSweepState::default();
         cache_persisted_snapshot(
-            &state,
+            &mut state,
             snapshot_with(community, 100, 25),
             Utc::now() - chrono::Duration::seconds(30),
             Duration::from_secs(12),
             100,
-        )
-        .await;
+        );
         let host_map = HashMap::from([(community, "example.test".to_string())]);
         let recorder = DebuggingRecorder::new();
         metrics::with_local_recorder(&recorder, || {
-            futures::executor::block_on(emit_storage_metrics(
-                &state,
+            emit_storage_metrics(
+                &mut state,
                 StorageMetricsMode::Snapshot,
                 Some(&host_map),
                 |_| true,
-            ));
+            );
         });
         let values = gauge_snapshot(&recorder);
         assert_eq!(values.get("buzz_storage_snapshot_load_ok"), Some(&1.0));
@@ -764,25 +743,24 @@ mod tests {
     #[tokio::test]
     async fn stale_persisted_snapshot_remains_visible_without_claiming_attempt_success() {
         let community = Uuid::from_u128(78);
-        let state = Mutex::new(StorageSweepState::default());
+        let mut state = StorageSweepState::default();
         cache_persisted_snapshot(
-            &state,
+            &mut state,
             snapshot_with(community, 200, 50),
             Utc::now() - chrono::Duration::hours(48),
             Duration::from_secs(20),
             1_000,
-        )
-        .await;
+        );
 
         let host_map = HashMap::from([(community, "stale.example.test".to_string())]);
         let recorder = DebuggingRecorder::new();
         metrics::with_local_recorder(&recorder, || {
-            futures::executor::block_on(emit_storage_metrics(
-                &state,
+            emit_storage_metrics(
+                &mut state,
                 StorageMetricsMode::Snapshot,
                 Some(&host_map),
                 |_| true,
-            ));
+            );
         });
 
         let values = gauge_snapshot(&recorder);
@@ -796,26 +774,25 @@ mod tests {
     #[tokio::test]
     async fn failed_persisted_load_keeps_last_good_totals_and_reports_unhealthy_handoff() {
         let community = Uuid::from_u128(79);
-        let state = Mutex::new(StorageSweepState::default());
+        let mut state = StorageSweepState::default();
         cache_persisted_snapshot(
-            &state,
+            &mut state,
             snapshot_with(community, 300, 75),
             Utc::now() - chrono::Duration::minutes(5),
             Duration::from_secs(30),
             1_000,
-        )
-        .await;
-        record_persisted_snapshot_load_failure(&state).await;
+        );
+        record_persisted_snapshot_load_failure(&mut state);
 
         let host_map = HashMap::from([(community, "cached.example.test".to_string())]);
         let recorder = DebuggingRecorder::new();
         metrics::with_local_recorder(&recorder, || {
-            futures::executor::block_on(emit_storage_metrics(
-                &state,
+            emit_storage_metrics(
+                &mut state,
                 StorageMetricsMode::Snapshot,
                 Some(&host_map),
                 |_| true,
-            ));
+            );
         });
 
         let values = gauge_snapshot(&recorder);

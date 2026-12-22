@@ -45,7 +45,7 @@ pub(super) async fn query(
     tenant: &TenantContext,
     filter: &Filter,
     accessible_channels: &[Uuid],
-) -> Result<Vec<Value>, QueryError> {
+) -> Result<Vec<nostr::Event>, QueryError> {
     let channel = request_channel(filter)?;
     if !accessible_channels.contains(&channel) {
         return Ok(Vec::new());
@@ -87,10 +87,7 @@ pub(super) async fn query(
         .tags(tags)
         .sign_with_keys(&state.relay_keypair)
         .map_err(|e| internal_error(&format!("thread summary signing: {e}")))?;
-        events.push(
-            serde_json::to_value(event)
-                .map_err(|e| internal_error(&format!("thread summary serialization: {e}")))?,
-        );
+        events.push(event);
     }
     Ok(events)
 }

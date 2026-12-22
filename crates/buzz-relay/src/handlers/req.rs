@@ -7,7 +7,7 @@ use tracing::{debug, warn};
 
 use buzz_core::filter::filters_match;
 use buzz_core::kind::{
-    is_unshared_gated_event, AUTHOR_ONLY_KINDS, KIND_AGENT_ENGRAM, KIND_DELETION,
+    event_kind_u32, is_unshared_gated_event, AUTHOR_ONLY_KINDS, KIND_AGENT_ENGRAM, KIND_DELETION,
     KIND_HUDDLE_LIVENESS, P_GATED_KINDS, RESULT_GATED_KINDS, SHARED_GATED_KINDS,
 };
 use buzz_core::tenant::TenantContext;
@@ -2029,11 +2029,11 @@ pub(crate) fn event_visible_to_reader(event: &nostr::Event, requester_pubkey_byt
     if is_unshared_gated_event(event, requester_pubkey_bytes) {
         return false;
     }
-    let requester_pubkey_hex = hex::encode(requester_pubkey_bytes);
-    if !buzz_core::filter::reader_authorized_for_event(event, &requester_pubkey_hex) {
-        return false;
+    if !RESULT_GATED_KINDS.contains(&event_kind_u32(event)) {
+        return true;
     }
-    true
+    let requester_pubkey_hex = hex::encode(requester_pubkey_bytes);
+    buzz_core::filter::reader_authorized_for_event(event, &requester_pubkey_hex)
 }
 
 /// Pre-filter authorization for filters that exclusively target author-only kinds.
