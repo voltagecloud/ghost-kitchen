@@ -9,8 +9,10 @@ Ghost Kitchen has two places you work in. Keep them apart:
 
 New here? Do the [personal host setup](#personal-host-setup-and-recovery)
 first, then follow the hosted path below. Every button name in this guide is
-the label on screen. Screenshots are not included yet; the screens named here
-are the ones the plugin tests exercise.
+the label on screen. The one screenshot below is rendered from a disposable fixture with synthetic
+data at 390x844, not from a real account. The screens named here
+are the ones the plugin tests exercise, and `paseo-setup/test-onboarding-guide.mjs`
+checks that the labels below exist in the plugin.
 
 ## Hosted Paseo
 
@@ -43,16 +45,29 @@ Four things are separate. Check the right one before changing anything:
 | Who can invoke an agent? | Sharing, set on your personal host under **Manage channels and agents → Agents in channels**. Adding someone to a channel does not share an agent. |
 | What can the hosted daemon do for you? | The hosted channel permissions grant, set on your personal host. |
 
-To add one agent to just one channel, use **Manage channels and agents →
-Agents in channels** on the personal host. Choose the channel, change only
-that agent, then check the pending changes and choose **Apply changes**. Membership
-lets an agent participate; sharing controls who can invoke it. Other channels
-are unchanged.
+**Add one agent to just one channel.** On the personal host, open **Manage
+channels and agents → Agents in channels** and choose the channel. Use **Add an
+agent to `<channel>`** and pick the agent. This stages the agent as **Shared with
+channel**, so eligible teammates in that channel can invoke the agent and its
+tools. If you only want it present, change its state to **In channel, private**
+before you apply. Members can still read an agent's messages in the channel even
+when it is private.
 
-**Model defaults and one agent’s level.** Account and routing defaults under
-**Routing & personas** apply to your agents by default. One agent’s own level
-under **Remote agent settings** (**Save settings**) applies to that agent only.
-Check **Ready for workers** on the account before relying on either.
+If **Agents joining** shows more than the one agent you want, choose **Review
+team**, set every other agent to **Not in channel**, and check each row. Then
+read the whole pending list before **Apply changes**. **Apply changes** sends
+every pending edit, including edits staged for other channels, so the
+assurance that other channels are unchanged holds only when the pending list
+contains nothing else. Afterwards confirm the agent reads **In channel, private**
+or **Shared with channel** as intended and that the others read **Not in
+channel**.
+
+**Model defaults and one agent’s level.** Provider-wide model and effort
+choices live under **Routing & personas → Edit model defaults → Save model
+defaults**. To change one routed agent’s level, open **Routing & personas →
+Edit `<name>` → Level for `<name>` → Save level for `<name>`**. **Remote agent
+settings → Save settings** does not change a routed agent’s level. Check **Ready
+for workers** on the account before relying on either.
 
 ### Review and save hosted permissions
 
@@ -64,8 +79,9 @@ The form shows:
 - The **current grant**. “none” means a grant with no permissions; “unknown”
   means it could not be read. Unknown is never treated as none.
 - Three switches: create private channels, manage channel members, and manage
-  admins. **What your hosted assistant can do** summarizes the switches you
-  have now. Ownership, agent sharing and gateways are never delegated.
+  admins. **What your hosted assistant can do** states what the saved grant allows
+  right now (or that it is unknown), and describes any unsaved switch changes
+  separately as what it could do after saving. Ownership, agent sharing and gateways are never delegated.
 - **What changes on save**, and **Also saving** if you have pending credential
   edits.
 
@@ -80,7 +96,10 @@ Then return to hosted **People in channels** and choose **Refresh**.
 
 - **Missing permission** — the grant lacks **Manage channel members**. Open
   Ghost Kitchen Setup → Channels and agents → Review permissions, turn it on,
-  save, then **Refresh**.
+  save, then **Refresh**. The reason, this path and **Refresh** show together;
+  **Show details** opens the longer explanation.
+
+  ![Hosted People in channels on a phone: Missing permission, the personal-host path Ghost Kitchen Setup → Channels and agents → Review permissions, and Refresh, with Show details collapsed. Synthetic fixture data.](images/hosted-permission-missing-phone.png)
 - **Inactive delegation** — the grant is not active; this is not a missing
   permission. Open Ghost Kitchen Setup → Hosted daemon → Edit enrollment and
   credentials → **Run setup**, then **Refresh**.

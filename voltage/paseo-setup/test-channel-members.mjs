@@ -825,6 +825,7 @@ test("the people panel shows an agent's person allowlist read-only, from any mem
 });
 
 const PATH = /Credentials & API keys → Edit enrollment and credentials → Hosted channel permissions → Review permissions/;
+const PATH_SHORT = /on your personal host open Ghost Kitchen Setup → Channels and agents → Review permissions/;
 const SHARING = /Agents in channels\. Manage channel members does not enable it/;
 
 test("hosted: a missing Manage channel members grant explains itself, stays unknown, and recovers on Refresh", async () => {
@@ -834,12 +835,19 @@ test("hosted: a missing Manage channel members grant explains itself, stays unkn
   assert.equal(h.state().data, null, "the roster stays unknown");
   assert.equal(shown.select("Channel"), undefined);
   assert.match(shown.text, /does not include Manage channel members/);
+  assert.ok(shown.text.length < 900, "collapsed missing-permission state is short");
+  assert.match(shown.text, PATH_SHORT);
+  assert.ok(shown.action("Refresh") && shown.action("Show details"), "remedy and Refresh are visible, detail is collapsed");
+  assert.doesNotMatch(shown.text, /Advanced: the same form|Channel membership puts someone/);
+  h.controller.toggleDetails();
+  shown = render(h, { hosted: true });
+  assert.ok(shown.action("Hide details"));
   // The permission is explained before the owner is told to save a change.
   const explained = shown.text.search(/lets this hosted daemon read who is in your channels, add community members as regular members, and remove regular members/);
   assert.ok(explained >= 0, "the permission explanation covers read, add and remove");
   assert.ok(explained < shown.text.search(PATH), "explained before the owner is told to save");
   assert.match(shown.text, PATH);
-  assert.match(shown.text, /save the change only if you want/);
+  assert.match(shown.text, /save only if you want the daemon to have it/);
   assert.match(shown.text, SHARING);
   assert.doesNotMatch(shown.text, /could not be read|retry/i, "not the generic retry");
   assert.doesNotMatch(shown.text, /Manage your own agents in Agents in channels/, "no pointer to a control this host lacks");
@@ -900,6 +908,9 @@ test("hosted: unavailable states are short, name the exact personal-host path, a
   let shown = render(h, { hosted: true });
   assert.match(shown.text, /Missing permission/);
   assert.match(shown.text, /on your personal host open Ghost Kitchen Setup → Channels and agents → Review permissions/);
+  assert.doesNotMatch(shown.text, /Advanced: the same form/);
+  h.controller.toggleDetails();
+  shown = render(h, { hosted: true });
   assert.match(shown.text, /Advanced: the same form is under Credentials & API keys/);
   assert.match(shown.text, /Channel membership puts someone in a channel.*Admin rights.*Who may invoke an agent/s);
   assert.ok(shown.action("Refresh"), "a refresh action is on screen");

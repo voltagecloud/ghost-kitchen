@@ -508,3 +508,31 @@ test("an unreadable grant is shown as unknown, not none, and replacing it is cal
   assert.ok(form.row("Your current grant could not be read."));
   assert.ok(form.action("Save permissions"));
 });
+
+const can = form => form.row("What your hosted assistant can do").props.hint;
+
+test("assistant summary: an unreadable grant is unknown, never nothing", async t => {
+  const form = await readyDaemon(t, []);
+  form.current.gateway = { pubkey: "d".repeat(64), admitted: true };
+  await form.refresh();
+  await reviewFromChannels(form);
+  assert.match(can(form), /Unknown: the current grant could not be read/);
+  assert.doesNotMatch(can(form), /nothing while this host is offline|After saving/);
+});
+
+test("assistant summary: a readable empty grant is nothing, and a draft is described separately as unsaved", async t => {
+  const form = await readyDaemon(t, []);
+  await reviewFromChannels(form);
+  assert.match(can(form), /Right now it can do nothing while this host is offline/);
+  assert.doesNotMatch(can(form), /Unknown|After saving/);
+  await form.toggle("Manage channel members", true);
+  assert.match(can(form), /Right now it can do nothing/);
+  assert.match(can(form), /After saving it could see and change who is in your channels/);
+});
+
+test("assistant summary: current abilities stay those of the saved grant while a draft adds more", async t => {
+  const form = await readyDaemon(t, ["channel-create"]);
+  await reviewFromChannels(form);
+  await form.toggle("Manage channel members", true);
+  assert.match(can(form), /Right now it can create private channels you own\.[^]*After saving it could create private channels you own; see and change/);
+});

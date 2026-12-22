@@ -117,7 +117,8 @@ permissions**, **Save credentials and permissions** or **Save credential
 changes** to match the draft, and **Run setup** only for first enrollment or
 renewal. `test-credential-form.mjs` covers each label, untouched-grant
 preservation and unknown versus none; `test-channel-members.mjs` covers the
-hosted recovery text. See [developer onboarding](../onboarding.md#review-and-save-hosted-permissions).
+hosted recovery text; `test-onboarding-guide.mjs` checks the guide's button
+labels against the plugin. See [developer onboarding](../onboarding.md#review-and-save-hosted-permissions).
 
 ## Phone-viewport check
 

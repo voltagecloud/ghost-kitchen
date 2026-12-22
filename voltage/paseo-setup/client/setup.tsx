@@ -1136,7 +1136,14 @@ function HostedPermissions({ current, chosen, onChange, disabled, textStyle, sav
   const shown = chosen ?? current ?? [];
   const names = (list: GatewayPermission[]) => list.map(gatewayPermissionLabel).join(", ") || "none";
   const now = current === null ? "unknown" : names(current);
-  const can = shown.length ? shown.map(value => permissionCan[value]).join("; ") : "nothing while this host is offline";
+  const listCan = (list: GatewayPermission[]) => list.map(value => permissionCan[value]).join("; ");
+  // Current abilities come from the saved grant alone: unknown is not empty.
+  const can = current === null
+    ? "Unknown: the current grant could not be read, so Setup cannot say what it can do"
+    : current.length ? `Right now it can ${listCan(current)}` : "Right now it can do nothing while this host is offline";
+  const proposed = chosen !== null && changed
+    ? ` After saving it ${chosen.length ? `could ${listCan(chosen)}` : "could do nothing while this host is offline"}.`
+    : "";
   return (
     <>
       <Text accessibilityRole="header" style={textStyle}>Hosted channel permissions</Text>
@@ -1154,7 +1161,7 @@ function HostedPermissions({ current, chosen, onChange, disabled, textStyle, sav
           disabled={disabled}
         />
       ))}
-      <SettingsRow label="What your hosted assistant can do" hint={`${can}. Ownership, agent sharing and gateways are never delegated.`} />
+      <SettingsRow label="What your hosted assistant can do" hint={`${can}.${proposed} Ownership, agent sharing and gateways are never delegated.`} />
       <SettingsRow label="What changes on save"
         hint={chosen === null || !changed
           ? `Nothing about channel permissions. The current grant (${now}) stays as it is.`
