@@ -8,7 +8,7 @@
 import { homedir } from "node:os";
 import path from "node:path";
 import { rootWorkspace, run, threadRoot } from "./activity.mjs";
-import { CHANNEL_KEY, PROVIDER, importId, profileName, sessionIdOf } from "../shared/threads.mjs";
+import { CHANNEL_KEY, PROVIDER, importId, isOrderUpWorkerText, profileName, sessionIdOf } from "../shared/threads.mjs";
 import { IMPORT_KEY, bridgeProvider, enqueueBinding, liveBinding, readBudget, reusedProviders, workerKey } from "./handoffs.mjs";
 import { THREAD_KEY, storedThread } from "../shared/handoffs.mjs";
 
@@ -28,12 +28,6 @@ const MAX_WAITING = 16;
 const tagValue = (event, name) => event.tags?.find((tag) => Array.isArray(tag) && tag[0] === name)?.[1];
 const isOrderUpManagedAgent = (agent) =>
   Boolean(agent?.background || agent?.labels?.["order-up.run"] || agent?.labels?.["kitchen.run"]);
-const isOrderUpWorkerText = (content) =>
-  typeof content === "string" &&
-  (content.startsWith("[order-up-worker ") ||
-    content.startsWith("order up task ") ||
-    content.startsWith("order up independent review "));
-
 /** The error a failed CLI run printed on stderr, as `what: detail`. */
 export function failure(what, result) {
   let detail;
@@ -403,7 +397,9 @@ export function createThreads({ owner, exec = run, home = homedir(), providers =
     const workspaces = (await listWorkspaces()).filter((ws) => ws.channel.toLowerCase() === channel);
     if (workspaces.length === 0) throw new Error(`no Paseo workspace is bound to channel ${channel}`);
     const event = await readRoot(channel, root);
-    if (!revive && isOrderUpWorkerText(event.content) && (event.pubkey === owner || event.pubkey === await gateway())) {
+    // A teammate's job is internal on recipient daemons too. Leave the
+    // explicit open path and its separate managed-agent checks intact.
+    if (!revive && isOrderUpWorkerText(event.content)) {
       return { agentId: null, imported: false, background: true };
     }
     // A root the owner or the gateway started in a workspace names it;

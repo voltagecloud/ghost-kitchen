@@ -434,7 +434,7 @@ An agent entry cannot use the id `buzz-threads`.
 
 The teammate's sharing grant and your gateway delegation still decide whether a mentioned agent accepts the task.
 You see a teammate's agent's thread replies, never its tool calls: its telemetry is encrypted to its owner.
-Startup restore skips this provider, because it lists every thread of every workspace channel; open the threads you join yourself.
+Startup restore skips this provider. The [thread watcher](#thread-watcher) imports recent threads once the app subscribes.
 Its running bridges share the 40-process budget in [Conversation restore](#conversation-restore).
 The personal assistant can use this provider too. Ask it to start a thread in a workspace channel and guide your agents, or a teammate's shared agent, there.
 Its prompt tells it to name each agent with `@Name` and to read the labelled replies before the next instruction.
@@ -764,7 +764,19 @@ Paseo 0.16 plugin rules that apply here:
 ### Thread watcher
 
 The server half also watches your channels for new threads and loads each one as a session in its sidebar workspace, so a teammate's thread appears without anyone opening it.
-An import is `thread.open` without a prompt: it mentions no one and starts no agent.
+An import loads a session without a prompt. It sends no message, notification or worker request.
+Both a conversation with a shared agent in the channel and a plain channel thread are visible to channel members.
+Personal assistant chats, internal jobs and tool activity do not become channel posts through discovery or completion.
+
+Use **Workspaces → Channel activity → Show threads** to see recent conversations and up to 32 quieter ones from the last seven days.
+This list uses the bounded activity read, so busy channels can omit older conversations. Use **Import session → Show all** for deeper history.
+**Open thread** verifies access again and opens the conversation. Expanding the list alone does not revive archived sessions.
+When only a reply is recent, discovery waits for the root check before offering the thread.
+Automatic import and channel activity skip internal worker roots even when another member started the job.
+
+Each member needs the shared-aware CLI, a synced workspace directory and the channels plugin enabled on their paired daemon.
+If the directory has not been created yet, Paseo rejects the import and the watcher retries. After membership loss the next successful listing stops reads.
+Existing local history can remain on the device. See the [synthetic walkthrough](prototype/shared-threads/README.md).
 
 - **Which channels.** Those in `buzz paseo workspace list --owner <owner> --with-shared`: your bound workspaces, and the `shared` array (`[{channel, name, directory, can_post}]`). A CLI that rejects `--with-shared` (exit 1, a `user_error` naming the argument) falls back to the owned list; any other failure stops the pass. A channel outside that list is never read, so a private channel stays private. A shared thread opens in `@<channel>`.
 - **Whose threads.** Every new root in a watched channel is imported, from any member, not only yours. Each pass attempts at most 25 roots per channel, newest first, within the 40-bridge budget; the rest stay waiting for the next pass. A read keeps the newest 200 messages; when a burst is larger, the watcher keeps a continuation and reads the older range in the next passes, and logs it. Only the first read of a channel drops older threads.
@@ -843,7 +855,11 @@ On a visible **Ghost Kitchen threads** agent tab, look above the composer for up
 Type more letters to narrow the list. Agents have an **Agent** label.
 Click, tap or use the host's keyboard activation on a focused pill. Focus returns to the end of the edited draft without sending.
 Paseo controls keyboard traversal and file suggestions. The plugin leaves Enter and native file search alone.
-There is no cursor getter, so only the final token completes. The pill API covers running agent tabs, excluding new-agent drafts.
+There is no cursor getter, so only the final token completes. The pill API covers running agent tabs. On 0.21.6 the member row leaves room for Paseo’s file results, even when the file list is empty.
+Use **More** for additional matches. **Channel** means sending the draft posts to the channel. **Private** inserts only a reference.
+A dedicated worker tab needs a recorded thread and the matching daemon plugin to verify the current bridge and owner.
+A first-send draft with a recorded channel can use the composer item. Paseo 0.21.6 supplies no workspace ID or directory to an unbound draft item.
+It cannot safely show that workspace’s roster. Open a bound thread for channel suggestions. The plugin never uses the focused tab as a substitute.
 
 A recorded thread or channel takes precedence over the working directory. Conflicting thread metadata suppresses suggestions.
 For an unbound thread session the working directory must exactly match a workspace path in live channel activity.
@@ -857,11 +873,11 @@ It then reads the live agent and workspace through Paseo (the composer's own age
 A Gemini work account has the same provider id pattern, so it gets the same reference-only pills.
 Other providers stay unchanged. Each active list checks posting permission and reads the roster on opening and every 30 seconds.
 A change can take until the next refresh to appear. Selecting a pill checks permission, identity and the live draft again.
-Failed reads hide the pills. A changed draft or tab cancels the pending edit.
+A failed read offers **Retry**. A search with no results shows **No matches**. A changed draft or tab cancels the pending edit.
 
 **Mention a channel member** remains available for sessions with a recorded channel.
 On older apps without the pill API (including 0.19.1 and 0.20), use the toolbar picker or open the features or model sheet.
-The older toolbar clips inline suggestions. A sheet can complete a token typed before opening it.
+A sheet can complete a token typed before opening it.
 The legacy picker retains its last roster on read errors.
 
 ### Workspace row status

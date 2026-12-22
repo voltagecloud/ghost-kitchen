@@ -211,7 +211,8 @@ export function insertableMembers(members) {
 export function channelOf(snapshot, directory) {
   if (!snapshot || typeof directory !== "string") return null;
   const exact = directory.length > 1 ? directory.replace(/\/+$/, "") : directory;
-  return snapshot.channels.find((channel) => channel.path === exact) ?? null;
+  const matches = snapshot.channels.filter((channel) => channel.path === exact);
+  return matches.length === 1 ? matches[0] : null;
 }
 
 /**
@@ -364,3 +365,9 @@ export function sessionIdOf(handle) {
   const id = handle?.metadata?.pluginProviderPersistence?.data?.sessionId;
   return typeof id === "string" ? id : handle?.sessionId;
 }
+
+export const isOrderUpWorkerText = (content) =>
+  typeof content === "string" &&
+  (content.startsWith("[order-up-worker ") ||
+    content.startsWith("order up task ") ||
+    content.startsWith("order up independent review "));

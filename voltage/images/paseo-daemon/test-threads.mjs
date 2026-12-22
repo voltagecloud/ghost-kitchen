@@ -205,7 +205,7 @@ await test("registered composers complete mentions and read channel rosters only
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
   let composer;
-  const rpc = { channelMembers: Symbol("channel.members") };
+  const rpc = { channelViewerRole: Symbol("channel.role"), channelMembers: Symbol("channel.members") };
   const stubs = {
     "@getpaseo/plugin/client": { useComposer: () => composer },
     "@getpaseo/plugin/client/ui": {
@@ -226,7 +226,9 @@ await test("registered composers complete mentions and read channel rosters only
   let MentionItem;
   contributeMentions({
     addComposerItem({ id, Component }) { assert.equal(id, "buzz-mention"); MentionItem = Component; return () => {}; },
-    rpc(contract, { channel }) {
+    rpc(contract, { channel, fresh }) {
+      if (contract === rpc.channelViewerRole) return { role: "member" };
+      if (fresh) return { members: completionRoster };
       assert.equal(contract, rpc.channelMembers);
       return new Promise((resolve, reject) => { reads.push({ channel, resolve, reject }); });
     },
@@ -364,6 +366,7 @@ await test("registered composers complete mentions and read channel rosters only
 {
   const payments = { directory: "payments", path: "/home/paseo/workspaces/payments", channel };
   const snapshot = { channels: [payments] };
+  assert.equal(channelOf({ channels: [payments, { ...payments, channel: "other" }] }, payments.path), null);
   assert.equal(channelOf(snapshot, "/home/paseo/workspaces/payments"), payments);
   assert.equal(channelOf(snapshot, "/home/paseo/workspaces/payments/"), payments);
   assert.equal(channelOf(snapshot, "/home/paseo/code/workspaces/payments"), null, "another project with the same last components");

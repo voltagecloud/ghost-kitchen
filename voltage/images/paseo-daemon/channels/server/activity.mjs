@@ -1,6 +1,7 @@
 // Channel activity for the owner's Paseo workspaces, read with the gateway's buzz CLI.
 // The CLI owns signatures, membership and channel policy; this module only groups the
 // messages it returns into per-thread summaries.
+import { isOrderUpWorkerText } from "../shared/threads.mjs";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { realpath } from "node:fs/promises";
@@ -501,7 +502,10 @@ export function createActivity({ owner, exec = run, now = () => Date.now(), refr
       if (event && typeof event.pubkey === "string" && threadRoot(event) === thread.root && inChannel(event, channel)) {
         failed.delete(thread.root);
         if (roots.size >= MAX_ROOTS) roots.delete(roots.keys().next().value);
-        roots.set(thread.root, { pubkey: event.pubkey, workspace: rootWorkspace(event, new Set([event.pubkey])) });
+        roots.set(thread.root, {
+          pubkey: event.pubkey, workspace: rootWorkspace(event, new Set([event.pubkey])),
+          internal: isOrderUpWorkerText(event.content),
+        });
       } else {
         failures += 1;
         failed.set(thread.root, failures);
@@ -510,6 +514,8 @@ export function createActivity({ owner, exec = run, now = () => Date.now(), refr
     for (const thread of threads) {
       const known = thread.starter === null ? roots.get(thread.root) : undefined;
       if (!known) continue;
+      // A reply-only window has no root preview for discovery to filter.
+      if (known.internal) thread.openable = false;
       thread.workspaceKnown = true;
       if (trusted.has(known.pubkey)) thread.workspace = known.workspace;
     }

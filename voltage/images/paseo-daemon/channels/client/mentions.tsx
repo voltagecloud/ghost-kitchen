@@ -6,7 +6,7 @@ import { useAgent, useComposer, useComposers, usePaseo, useWorkspace } from "@ge
 import { Combobox, ComposerPill, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { channelMembers, channelViewerRole, type ActivitySnapshot, type ChannelMember } from "../shared/contracts";
+import { workerMentionRole, channelMembers, channelViewerRole, type ActivitySnapshot, type ChannelMember } from "../shared/contracts";
 import {
   CHANNEL_KEY, PROVIDER, channelOf, completeMention, isPersonalProvider, mentionOptions, mentionSuggestions, mentionText,
   privateChannelOf, privateOption, typedMention,
@@ -16,6 +16,7 @@ import { routeOf } from "../shared/thread-view.mjs";
 
 const SHOWN_MEMBERS = 8;
 const ROSTER_REFRESH_MS = 30_000;
+type Worker = { agentId: string; provider: string; root: string };
 type MentionOption = ReturnType<typeof mentionOptions>[number];
 
 /** One channel's roster: the last members read, or null before any read succeeded, and the last read's error. */
@@ -25,9 +26,7 @@ const describe = (error: unknown) => (error instanceof Error ? error.message : S
 
 /**
  * Each suggestion owns the action and its label for keyboard, touch and screen readers.
- * The list is positioned above its item and takes no room in the row, so a host
- * that measures its plugin items keeps its layout. Paseo's sheets show it; Paseo 0.19.1's
- * desktop toolbar clips it from view (see `MentionItem`).
+ * Keep the list in flow. Desktop toolbars clip absolute children.
  */
 function MentionSuggestions({ theme, options, onSelect }: {
   theme: PluginTheme; options: MentionOption[]; onSelect(option: MentionOption): void;
@@ -36,7 +35,7 @@ function MentionSuggestions({ theme, options, onSelect }: {
   return (
     <ScrollView keyboardShouldPersistTaps="always" style={[
       { maxHeight: 176 },
-      { position: "absolute", bottom: "100%", right: 0, width: 224, zIndex: 1,
+      { width: 224,
         backgroundColor: theme.colors.surface2, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 6 },
     ]}>
       {options.map((option) => (
@@ -92,7 +91,7 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
    * failed read clears modern controls and records its error. After `stop`,
    * nothing reads, publishes or waits.
    */
-  function rosterReader(channel: string, publish: (roster: Roster) => void) {
+  function rosterReader(channel: string, publish: (roster: Roster) => void, worker?: Worker) {
     let stopped = false;
     let wanted = false;
     let cooldown: ReturnType<typeof setTimeout> | undefined;
@@ -102,11 +101,15 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       clearTimeout(cooldown);
       cooldown = undefined;
       try {
-        if (pills) {
-          const { role } = await client.rpc(channelViewerRole, { channel });
+        const checkRole = async () => {
+          const { role } = worker ? await client.rpc(workerMentionRole, { channel, ...worker })
+            : await client.rpc(channelViewerRole, { channel });
           if (!role || role === "guest" || stopped) throw new Error("Cannot verify posting permission");
-        }
+        };
+        if (pills || fresh) await checkRole();
         const { members } = await client.rpc(channelMembers, fresh ? { channel, fresh } : { channel });
+        // The worker can switch roots while profile enrichment runs.
+        if (worker && fresh) await checkRole();
         last = { channel, members, options: mentionOptions(members), error: null };
       } catch (error) {
         last = pills ? { channel, members: null, options: [], error: describe(error) } : { ...last, error: describe(error) };
@@ -153,15 +156,15 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
    * channel change, then again only while `active` (an `@` token or an open member
    * list) or when the caller asks; see `rosterReader`.
    */
-  function useMembers(channel: string, active: boolean) {
+  function useMembers(channel: string, active: boolean, worker?: Worker) {
     const [roster, setRoster] = useState<Roster | null>(null);
     const reader = useRef<ReturnType<typeof rosterReader> | null>(null);
     useEffect(() => {
-      const current = rosterReader(channel, setRoster);
+      const current = rosterReader(channel, setRoster, worker);
       reader.current = current;
       void current.retry();
       return () => current.stop();
-    }, [channel]);
+    }, [channel, worker?.agentId, worker?.provider, worker?.root]);
     useEffect(() => { reader.current?.want(active); }, [channel, active]);
     const shown = roster?.channel === channel ? roster : null;
     const idle = () => Promise.resolve(shown ?? { channel, members: null, options: [], error: null });
@@ -178,7 +181,7 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
 
   // Never infer a destination from the focused tab. A recorded thread wins
   // over cwd (imported sessions can live outside their original workspace).
-  function MentionPills({ agentId, workspaceId, host, layout }: PluginComposerPillItemProps) {
+  function MentionPills({ agentId, workspaceId, host, layout, theme }: PluginComposerPillItemProps) {
     const composers = useComposers({ agentId });
     const agent = useAgent(agentId);
     const activity = useActivity();
@@ -191,13 +194,14 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
     const typed = typedMention(composer.prompt);
     if (!typed || /[\\/]/.test(typed.query)) return null;
     const metadata = composer.agent.metadata ?? {};
-    if (agent.provider !== PROVIDER) {
+    if (agent.background || agent.labels?.["order-up.run"] || agent.labels?.["kitchen.run"]) return null;
+    if (isPersonalProvider(agent.provider)) {
       // A personal assistant chat has no recorded channel: a recorded one means another binding, so suggest nothing.
-      if (!isPersonalProvider(agent.provider) || [metadata, agent.metadata ?? {}].some((record) =>
+      if ([metadata, agent.metadata ?? {}].some((record) =>
         record[CHANNEL_KEY] !== undefined || record[THREAD_KEY] !== undefined)) return null;
       const mapped = privateChannelOf(activity, directory ?? undefined, agent.cwd);
       if (!mapped) return null;
-      return <Matches key={JSON.stringify(["private", host.id, workspaceId, agentId, agent.provider, agent.cwd, mapped.channel])}
+      return <Matches theme={theme} key={JSON.stringify(["private", host.id, workspaceId, agentId, agent.provider, agent.cwd, mapped.channel])}
         agentId={agentId} workspaceId={workspaceId} hostId={host.id} channel={mapped.channel} binding={JSON.stringify(["private", agent.provider, agent.cwd])}
         prompt={composer.prompt} compact={layout.compact} privateChat />;
     }
@@ -206,20 +210,22 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
     const recorded = metadata[CHANNEL_KEY];
     const route = routeOf(metadata);
     if (metadata[THREAD_KEY] !== undefined && !route) return null;
+    if (agent.provider !== PROVIDER && !route) return null;
+    const worker = agent.provider !== PROVIDER && route ? { agentId, provider: agent.provider, root: route.root } : undefined;
     const channel = route?.channel ?? (recorded === undefined && activity?.status === "live"
       ? channelOf(activity, agent.cwd)?.channel : recorded);
     if (typeof channel !== "string" || !channel) return null;
     const mappedCwd = recorded === undefined && !route ? agent.cwd : undefined;
-    return <Matches key={JSON.stringify([host.id, workspaceId, agentId, channel, recorded, route?.root, mappedCwd])}
+    return <Matches theme={theme} worker={worker} key={JSON.stringify([agent.provider, host.id, workspaceId, agentId, channel, recorded, route?.root, mappedCwd])}
       agentId={agentId} workspaceId={workspaceId} hostId={host.id} mappedCwd={mappedCwd} channel={channel} binding={JSON.stringify([recorded, metadata[THREAD_KEY]])}
       prompt={composer.prompt} compact={layout.compact} />;
   }
 
-  function Matches({ channel, agentId, workspaceId, hostId, mappedCwd, binding, prompt, compact, privateChat = false }: {
-    channel: string; agentId: string; workspaceId: string; hostId: string; mappedCwd?: string; binding: string; prompt: string; compact: boolean;
-    privateChat?: boolean;
+  function Matches({ theme, channel, agentId, workspaceId, hostId, mappedCwd, binding, prompt, compact, worker, privateChat = false }: {
+    theme: PluginTheme; channel: string; agentId: string; workspaceId: string; hostId: string; mappedCwd?: string; binding: string; prompt: string; compact: boolean;
+    privateChat?: boolean; worker?: Worker;
   }) {
-    const members = useMembers(channel, true);
+    const members = useMembers(channel, true, worker);
     const { confirm } = members;
     const paseo = usePaseo();
     // A private chat never gets `@Name`: only the key's reference, which wakes no one by itself.
@@ -241,7 +247,7 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
     // and activity store even if React has not rendered the change yet.
     const stillBound = (provider: string, liveMetadata: Record<string, unknown>) => {
       if (!privateChat) {
-        if (provider !== PROVIDER || JSON.stringify([liveMetadata[CHANNEL_KEY], liveMetadata[THREAD_KEY]]) !== binding) return false;
+        if (provider !== (worker?.provider ?? PROVIDER) || JSON.stringify([liveMetadata[CHANNEL_KEY], liveMetadata[THREAD_KEY]]) !== binding) return false;
         if (mappedCwd === undefined) return true; // Recorded routes take precedence over cwd.
       } else if (!isPersonalProvider(provider)) return false;
       const agentRef = paseo.agents.ref(agentId);
@@ -285,19 +291,40 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       live.setPrompt(next);
       await live.focus({ selection: { start: next.length, end: next.length } });
     };
-    const matches = mentionSuggestions(options, typedMention(prompt), compact ? 3 : SHOWN_MEMBERS);
-    return <>{matches.map(option => (
-      <ComposerPill key={option.id} icon={option.description ? "Bot" : "User"}
-        label={`@${option.label}${option.description ? " · Agent" : ""}`}
-        title={`Mention ${option.label}${option.description ? ", agent" : ""}`}
-        onPress={() => choose(option).catch(error => toast.error(describe(error)))} />
-    ))}</>;
+    const limit = compact ? 3 : SHOWN_MEMBERS;
+    const matches = mentionSuggestions(options, typedMention(prompt), options.length);
+    const [page, setPage] = useState({ draft, offset: 0 });
+    const offset = page.draft === draft && page.offset < matches.length ? page.offset : 0;
+    const more = offset + limit < matches.length;
+    const destination = privateChat ? "Private reference" : "Channel post";
+    // Paseo 0.21.6 overlays up to 220 px of native file results on the bottom
+    // of the pill row. Keep it available without covering the member controls.
+    const status = members.roster?.error ? "Unavailable · Retry" :
+      !members.members ? "Loading…" : !matches.length ? "No matches" : null;
+    return <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingBottom: 232 }}>
+      <Text style={{ color: theme.colors.foreground, backgroundColor: theme.colors.surface2, borderRadius: 6, padding: 5 }}>{privateChat ? "Private" : "Channel"}</Text>
+      {status ? <ComposerPill icon={members.roster?.error ? "RefreshCw" : "AtSign"}
+        disabled={!members.roster?.error} label={status} title={`${destination} · ${status}`}
+        onPress={async () => { await members.retry(); }} /> : matches.slice(offset, offset + limit).map(option => (
+        <ComposerPill key={option.id} icon={option.description ? "Bot" : "User"}
+          label={`@${option.label}${option.description ? " · Agent" : ""}`}
+          title={`${destination} · Mention ${option.label}${option.description ? ", agent" : ""}`}
+          onPress={() => choose(option).catch(error => toast.error(describe(error)))} />
+      ))}
+      {matches.length > limit && <ComposerPill icon={more ? "ChevronRight" : "ChevronLeft"}
+        label={more ? "More" : "First"} onPress={() => setPage({ draft, offset: more ? offset + limit : 0 })} />}
+    </View>;
   }
 
   // Older hosts only have the toolbar and model sheet.
   function MentionItem({ theme }: PluginComposerItemProps) {
     const composer = useComposer();
-    const channel = composer.agent.provider === PROVIDER ? composer.agent.metadata[CHANNEL_KEY] : undefined;
+    if (composer.agent.provider !== PROVIDER) return null;
+    const channel = routeOf(composer.agent.metadata)?.channel ?? composer.agent.metadata[CHANNEL_KEY];
+    const typed = typedMention(composer.prompt);
+    if (composer.context !== "agent" && typed && !/[\\/]/.test(typed.query) && !channel) {
+      return <Text style={{ color: theme.colors.foreground }}>Channel post · Member list needs a bound workspace</Text>;
+    }
     if (typeof channel !== "string" || (composer.agent.metadata[THREAD_KEY] !== undefined &&
         !routeOf(composer.agent.metadata))) return null;
     return <MentionControl key={channel} channel={channel} theme={theme} composer={composer} />;
@@ -307,11 +334,29 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
     channel: string; theme: PluginTheme; composer: ReturnType<typeof useComposer>;
   }) {
     const typed = typedMention(composer.prompt);
-    const { members, options, latest, refresh, retry } = useMembers(channel, !pills && typed !== null);
+    const inline = (!pills || composer.context === "draft" || composer.context === "new-workspace") && typed !== null && !/[\\/]/.test(typed.query);
+    const { members, options, latest, refresh, retry, confirm, roster } = useMembers(channel, inline);
+    const current = useRef<typeof composer | null>(null);
+    useLayoutEffect(() => {
+      current.current = composer;
+      return () => { current.current = null; };
+    }, [composer]);
     const toast = useToast();
-    const applyCompletion = async (next: string) => {
-      composer.setPrompt(next);
-      await composer.focus({ selection: { start: next.length, end: next.length } });
+    const select = async (option: MentionOption) => {
+      const prompt = composer.prompt;
+      const binding = JSON.stringify(composer.agent.metadata);
+      const fresh = await confirm();
+      const live = current.current;
+      if (!live || live.prompt !== prompt || live.agent.provider !== PROVIDER || live.context !== composer.context ||
+          JSON.stringify(live.agent.metadata) !== binding || fresh.error ||
+          !fresh.options.some(item => item.id === option.id && item.name === option.name &&
+            item.text === option.text && item.description === option.description)) {
+        throw new Error("Draft or channel changed. Choose again.");
+      }
+      const next = completeMention(prompt, option);
+      if (next === null) return live.insertText(mentionText(option.text, prompt));
+      live.setPrompt(next);
+      await live.focus({ selection: { start: next.length, end: next.length } });
     };
     // Opening the list refreshes a roster older than 30 s, or retries a roster that never loaded.
     // A search typed meanwhile waits for that read. Paseo shows the list's loading and error states.
@@ -321,18 +366,14 @@ export function contributeMentions(client: PluginClientContext, useActivity: () 
       return roster.options;
     };
     return (
-      <View style={{ zIndex: typed ? 1 : undefined }}>
-        {!pills && <MentionSuggestions theme={theme} options={mentionSuggestions(options, typed, SHOWN_MEMBERS)}
-          onSelect={(option) => {
-            const next = completeMention(composer.prompt, option);
-            if (next !== null) void applyCompletion(next).catch((error) => toast.error(describe(error)));
-          }} />}
-        <MentionPicker options={options} load={load} onSelect={(option) => {
-          const next = completeMention(composer.prompt, option);
-          if (next !== null) return applyCompletion(next);
-          // Inserts at the cursor. Without a selection getter, `mentionText` spaces it for the draft's end.
-          composer.insertText(mentionText(option.text, composer.prompt));
-        }} />
+      <View>
+        {inline && (roster?.error && !members
+          ? <Pressable accessibilityRole="button" onPress={() => void retry()}><Text style={{ color: theme.colors.foreground }}>Members unavailable · Retry</Text></Pressable>
+          : !members || !mentionSuggestions(options, typed, 1).length
+            ? <Text style={{ color: theme.colors.foreground }}>{members ? "No matching members" : "Loading members…"}</Text>
+            : <MentionSuggestions theme={theme} options={mentionSuggestions(options, typed, SHOWN_MEMBERS)}
+                onSelect={option => void select(option).catch(error => toast.error(describe(error)))} />)}
+        <MentionPicker options={options} load={load} onSelect={select} />
       </View>
     );
   }
