@@ -1,7 +1,10 @@
 #!/usr/bin/python3 -I
 """Publish staged changes from an isolated Order Up job. No shared credentials or Git config."""
 import argparse
+import contextlib
 import hashlib
+import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -10,11 +13,13 @@ import resource
 import select
 import shutil
 import socket
+import ssl
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -41,10 +46,33 @@ SOURCE_DEPTHS = (64, 512, 4096)
 MAX_BOUNDARY = 20000
 MAX_BOUNDARY_BYTES = 1024 * 1024
 SOURCE_TIMEOUT = 240
+# Opt-in Terraform tooling delivery. Fixed inputs only: the provider never
+# accepts a location, checksum or name from the tools side.
+TOOLING_ID = 'terraform-helm'
+TOOLING_COMMIT = 'c2c5e66165991548691c0ad142ffcbfd5d6e4123'
+TOOLING_SCHEME = 'https'
+TOOLING_FILES = (
+    ('terraform-helm.sh',
+     'https://raw.githubusercontent.com/voltagecloud/ghost-kitchen/' + TOOLING_COMMIT
+     + '/voltage/images/buzz-agent/terraform-helm.sh',
+     '268d53e61328c60fe6ec0da6e2750142479c17d27189160375507e5ada0e4193', 64 * 1024),
+    ('helm-v3.17.3-linux-arm64.tar.gz',
+     'https://get.helm.sh/helm-v3.17.3-linux-arm64.tar.gz',
+     '7944e3defd386c76fd92d9e6fec5c2d65a323f6fadc19bfb5e704e3eee10348e', 32 * 1024 * 1024),
+)
+TOOLING_FETCH_SECONDS = 120
+TOOLING_READ_SECONDS = 15
 
 
 class Refused(Exception):
     """Only fixed, non-sensitive messages cross the process boundary."""
+
+
+def _shutdown(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
 def check(condition, reason='request refused'):
@@ -65,6 +93,56 @@ def execute(args, env, cwd, data=b'', output=subprocess.PIPE, timeout=180, limit
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+class DeadlineRaw(io.RawIOBase):
+    """Receive side of a tooling socket. Every receive, including each one made while
+    http.client parses the status line, headers and chunk framing, is first checked
+    against the absolute deadlines and then limited to what remains of them."""
+    def __init__(self, sock, limit, per_read, release):
+        super().__init__()
+        self.sock, self.limit, self.per_read, self.release = sock, limit, per_read, release
+
+    def readable(self):
+        return True
+
+    def close(self):
+        if not self.closed:
+            super().close()
+            self.release()
+
+    def readinto(self, buf):
+        self.sock.settimeout(max(min(self.per_read(), self.limit()), 0.001))
+        return self.sock.recv_into(buf)
+
+
+class DeadlineSocket:
+    """Socket handed to http.client so that no send or receive escapes the deadlines."""
+    def __init__(self, sock, limit, per_read):
+        self.sock, self.limit, self.per_read, self.users = sock, limit, per_read, 1
+
+    def makefile(self, mode='rb', *args, **kwargs):
+        # Like socket.makefile, the reader keeps the socket open until it is closed too, because
+        # http.client closes the connection while the response body is still unread.
+        if mode != 'rb':
+            raise OSError('unsupported mode')
+        self.users += 1
+        return io.BufferedReader(DeadlineRaw(self.sock, self.limit, self.per_read, self.close))
+
+    def sendall(self, data, *args):
+        self.sock.settimeout(max(min(self.per_read(), self.limit()), 0.001))
+        return self.sock.sendall(data, *args)
+
+    def settimeout(self, seconds):
+        pass  # the deadline objects own every timeout
+
+    def close(self):
+        self.users -= 1
+        if self.users <= 0:
+            self.sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self.sock, name)
 
 
 class Forge:
@@ -95,6 +173,10 @@ class Forge:
             self.policy_base = policy['base']
             self.protected = {rule.rstrip('/').encode() for rule in rules}
         self.sources = parse_sources(settings.get('sources'))
+        # Only the launch policy can enable this. Absent means denied.
+        tooling = settings.get('tooling')
+        check(tooling is None or tooling == [TOOLING_ID], 'invalid tooling setting')
+        self.tooling = tooling is not None
         allow_open = settings.get('allow_open_revision', False)
         check(type(allow_open) is bool, 'invalid allow_open_revision setting')
         self.allow_open_revision = allow_open
@@ -330,11 +412,139 @@ class Forge:
             self.live()
             return dict(info, size=pack.tell())
 
+    def tooling_open(self, url, limit):
+        """Anonymous, redirect-free request. No token, cookie or caller header is ever sent.
+        `limit()` returns the seconds left under the fetch deadline and the grant, and raises
+        `Refused` once either has passed. It is checked after name resolution, before connecting,
+        and below HTTP parsing on every receive, so a slow drip of header bytes or chunk framing
+        cannot hold the provider past either deadline."""
+        parts = urllib.parse.urlsplit(url)
+        check(parts.hostname and parts.scheme in ('http', 'https') and not parts.username, 'tooling input unavailable')
+        port = parts.port or (443 if parts.scheme == 'https' else 80)
+        sock = None
+        try:
+            # Name resolution cannot be interrupted here. The deadlines are rechecked after it.
+            address = socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)[0]
+            sock = socket.socket(address[0], address[1], address[2])
+            # One budget bounds connect and the TLS handshake as a whole. The watchdog always
+            # targets the live descriptor: the TCP socket until it is wrapped, then the TLS socket.
+            budget = min(limit(), TOOLING_READ_SECONDS)
+            cutoff = time.monotonic() + budget
+            live = [sock]
+            watchdog = threading.Timer(budget, lambda: _shutdown(live[0]))
+            watchdog.start()
+            try:
+                sock.settimeout(max(budget, 0.001))
+                sock.connect(address[4])
+                limit()  # the grant and the fetch deadline are rechecked after connect
+                if parts.scheme == 'https':
+                    # wrap_socket detaches the TCP socket, so the handshake runs separately and
+                    # the TLS socket is the one the watchdog and the cleanup see.
+                    context = ssl.create_default_context()
+                    sock = live[0] = context.wrap_socket(sock, server_hostname=parts.hostname,
+                                                         do_handshake_on_connect=False)
+                    left = min(limit(), cutoff - time.monotonic())
+                    check(left > 0, 'tooling fetch timed out')
+                    sock.settimeout(left)
+                    sock.do_handshake()
+            finally:
+                watchdog.cancel()
+                watchdog.join()  # no late shutdown can reach the socket once it is handed on
+            check(cutoff - time.monotonic() > 0, 'tooling fetch timed out')
+            limit()
+            conn = http.client.HTTPConnection(parts.hostname, port)
+            conn.sock = DeadlineSocket(sock, limit, lambda: TOOLING_READ_SECONDS)
+            path = parts.path or '/'
+            conn.request('GET', path + ('?' + parts.query if parts.query else ''),
+                         headers={'User-Agent': 'buzz-job-git', 'Host': parts.netloc})
+            reply = conn.getresponse()
+        except (OSError, http.client.HTTPException, ssl.SSLError):
+            if sock is not None:
+                sock.close()
+            # An expired deadline is reported as that. A cut at the deadline can land a hair
+            # before it, so a sliver left is waited out rather than reported as the upstream.
+            left = limit()
+            if left < 0.05:
+                time.sleep(left + 0.001)
+                limit()
+            raise Refused('tooling input unavailable') from None
+        except Refused:
+            if sock is not None:
+                sock.close()
+            raise
+        reply.conn = conn
+        return reply
+
+    def tooling_fetch(self, url, digest, limit, out, deadline):
+        check(urllib.parse.urlsplit(url).scheme == TOOLING_SCHEME, 'tooling input unavailable')
+
+        def remaining():
+            check(self.expires - time.time() > 0, 'job grant expired')
+            left = deadline - time.monotonic()
+            check(left > 0, 'tooling fetch timed out')
+            return min(left, self.expires - time.time())
+
+        reply = self.tooling_open(url, remaining)
+        with contextlib.closing(reply.conn), reply:
+            check(getattr(reply, 'status', 200) == 200, 'tooling input unavailable')
+            length = reply.headers.get('Content-Length')
+            check(length is None or (length.isdecimal() and 0 < int(length) <= limit), 'tooling input too large')
+            hasher, size = hashlib.sha256(), 0
+            while True:
+                # Each receive may wait no longer than the fetch deadline and grant expiry
+                # allow, so a stall after a slow drip cannot outlive either.
+                remaining()
+                try:
+                    # One receive at a time, so the deadline is rechecked even for a slow drip.
+                    block = reply.read1(min(65536, limit + 1 - size))
+                except (OSError, TimeoutError, http.client.HTTPException):
+                    # A receive cut at the deadline or expiry is reported as that, not as the upstream.
+                    check(self.expires - time.time() > 0.05, 'job grant expired')
+                    check(deadline - time.monotonic() > 0.05, 'tooling fetch timed out')
+                    raise Refused('tooling input unavailable') from None
+                if not block:
+                    break
+                size += len(block)
+                check(size <= limit, 'tooling input too large')
+                hasher.update(block)
+                out.write(block)
+            # A short body is a partial transfer when the upstream declared a length.
+            check(size > 0 and (length is None or int(length) == size), 'tooling transfer incomplete')
+        check(hasher.hexdigest() == digest, 'tooling input checksum mismatch')
+        return size
+
+    def tooling_deliver(self, req, pack):
+        """Release the two pinned inputs to this isolated job. The provider only fetches and hashes."""
+        check(set(req) <= {'action', 'id', 'pr'} and req.get('pr') is None and req.get('id') == TOOLING_ID
+              and self.tooling, 'tooling not approved')
+        deadline = time.monotonic() + TOOLING_FETCH_SECONDS
+        files = []
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            for name, url, digest, limit in TOOLING_FILES:
+                path = Path(scratch) / name
+                with path.open('xb') as out:
+                    size = self.tooling_fetch(url, digest, limit, out, deadline)
+                files.append((path, dict(name=name, size=size, sha256=digest)))
+            # Verify again from the stored bytes immediately before release.
+            for path, meta in files:
+                hasher = hashlib.sha256()
+                with path.open('rb') as stored:
+                    for block in iter(lambda: stored.read(262144), b''):
+                        self.live()
+                        hasher.update(block)
+                check(hasher.hexdigest() == meta['sha256'], 'tooling input checksum mismatch')
+                with path.open('rb') as stored:
+                    shutil.copyfileobj(stored, pack)
+        self.live()
+        return dict(id=TOOLING_ID, files=[meta for _, meta in files], size=pack.tell())
+
     def dispatch(self, req, patch, pack):
         self.live()
         action = req['action']
         if action == 'source':
             return self.source(req, pack)
+        if action == 'tooling':
+            return self.tooling_deliver(req, pack)
         check('id' not in req, 'request refused')
         number = req.get('pr')
         branch, parent = self.pull(number) if number is not None else (self.branch, None)
@@ -345,7 +555,9 @@ class Forge:
         if number is not None:
             info.update(pr_url=f'https://github.com/{self.repo}/pull/{number}', head=parent)
         if action == 'status':
-            return dict(info, sources=sorted(self.sources)) if self.sources else info
+            if self.sources:
+                info = dict(info, sources=sorted(self.sources))
+            return dict(info, tooling=[TOOLING_ID]) if self.tooling else info
         check(action in ('checkout', 'publish'))
         source = branch if number is not None else self.base
         head = self.fetch(source)
@@ -513,7 +725,7 @@ def handle(conn, forge):
         except Exception:
             send(stream, {'error': 'invalid job request or unavailable forge'})
             return
-        if req['action'] == 'source':
+        if req['action'] in ('source', 'tooling'):
             return send_source(conn, forge, info, pack)
         send(stream, info)
         if 'size' in info:
@@ -646,6 +858,56 @@ def materialize_source(path, info, stream):
     git('checkout', '--quiet', '--detach', head)
 
 
+def install_tooling(path, info, stream, home=None):
+    """Write the pinned inputs read-only under $HOME/.local, outside Git and checkpoints."""
+    home = Path(home or os.environ.get('HOME') or '/nonexistent').resolve()
+    check(home != Path('/') and '..' not in Path(path).parts, 'unsafe tooling directory')
+    path = Path(os.path.abspath(path))
+    local = home / '.local'
+    check(local.is_dir() and not local.is_symlink() and local in path.parents,
+          'tooling directory must be under $HOME/.local')
+    # Walk from .local without following links so a link cannot redirect the write.
+    current = local
+    for part in path.relative_to(local).parts[:-1]:
+        current = current / part
+        check(not current.is_symlink() and current.is_dir(), 'unsafe tooling directory')
+    inside = subprocess.run(['git', '-C', str(path.parent), 'rev-parse', '--is-inside-work-tree'],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=os.environ)
+    check(inside.returncode != 0, 'do not place tooling inside a Git work tree')
+    pinned = {name: (digest, limit) for name, _, digest, limit in TOOLING_FILES}
+    metas = info.get('files')
+    check(info.get('id') == TOOLING_ID and isinstance(metas, list)
+          and [m.get('name') for m in metas] == [name for name, *_ in TOOLING_FILES]
+          and all(m.get('sha256') == pinned[m['name']][0] and type(m.get('size')) is int
+                  and 0 < m['size'] <= pinned[m['name']][1] for m in metas)
+          and info.get('size') == sum(m['size'] for m in metas), 'invalid tooling response')
+    check(not os.path.lexists(path), 'tooling directory already exists')
+    path.mkdir()
+    try:
+        for meta in metas:
+            fd = os.open(path / meta['name'], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            hasher, left = hashlib.sha256(), meta['size']
+            with os.fdopen(fd, 'wb') as out:
+                while left:
+                    block = stream.read(min(left, 262144))
+                    check(block, 'incomplete tooling transfer')
+                    hasher.update(block)
+                    out.write(block)
+                    left -= len(block)
+            # The pin lives in this client too, so a changed provider cannot widen the inputs.
+            check(hasher.hexdigest() == pinned[meta['name']][0], 'tooling checksum mismatch')
+            os.chmod(path / meta['name'], 0o444)
+        check(stream.read(1) == b'', 'unexpected tooling data')
+        for meta in metas:
+            check(hashlib.sha256((path / meta['name']).read_bytes()).hexdigest() == pinned[meta['name']][0],
+                  'tooling checksum mismatch')
+        os.chmod(path, 0o555)
+    except BaseException:
+        os.chmod(path, 0o755)
+        shutil.rmtree(path)
+        raise
+
+
 def client():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
@@ -660,10 +922,13 @@ def client():
     cmd = actions.add_parser('source', help='read-only snapshot of an operator-approved source ID')
     cmd.add_argument('id')
     cmd.add_argument('directory', type=Path)
+    cmd = actions.add_parser('tooling', help='pinned Terraform Helm inputs, when this run is approved')
+    cmd.add_argument('id', choices=[TOOLING_ID])
+    cmd.add_argument('directory', type=Path)
     args = parser.parse_args()
     req = dict(action=args.action, pr=getattr(args, 'pr', None))
-    if args.action == 'source':
-        req = dict(action='source', id=args.id)
+    if args.action in ('source', 'tooling'):
+        req = dict(action=args.action, id=args.id)
     patch = b''
     if args.action == 'publish':
         def git(*args):
@@ -691,6 +956,8 @@ def client():
                 install(args.directory, info, stream)
             elif args.action == 'source':
                 install_source(args.directory, info, stream)
+            elif args.action == 'tooling':
+                install_tooling(args.directory, info, stream)
             print(json.dumps(info))
 
 

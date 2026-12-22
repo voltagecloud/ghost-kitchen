@@ -566,6 +566,19 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
     # Read-only sources come only from the root-owned operator policy. Absent means denied.
     if target.get('sources') is not None:
         settings['sources'] = target['sources']
+    # Opt-in tooling: only the root-owned policy for this developer, controller and project, and
+    # only the exact full signed run ID. No prefix, branch, project-only or tool-side claim counts.
+    if target.get('tooling') is not None:
+        tooling = target['tooling']
+        require(isinstance(tooling, dict) and set(tooling) <= {'terraform-helm'}, 'Invalid job Git authority')
+        entry = tooling.get('terraform-helm')
+        if entry is not None:
+            runs = entry.get('runs') if isinstance(entry, dict) and set(entry) == {'runs'} else None
+            require(isinstance(runs, list) and 0 < len(runs) <= 16 and all(
+                isinstance(item, str) and re.fullmatch('[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', item)
+                for item in runs), 'Invalid job Git authority')
+            if scope['run'] in runs:
+                settings['tooling'] = ['terraform-helm']
     mirror_dir = os.environ.get('BUZZ_GIT_MIRROR_DIR')
     if mirror_dir:
         settings['mirror_dir'] = mirror_dir

@@ -98,6 +98,77 @@ class ToolIsolation(unittest.TestCase):
             mirror_launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
             self.assertEqual(mirror_launch['mirror_dir'], '/var/lib/buzz-git-mirror')
 
+    def test_tooling_is_opt_in_and_only_for_exact_signed_runs(self):
+        profile = load('agent_profile', 'profile.py')
+        owner = 'c' * 64
+        # Synthetic IDs only. The private policy lists full run UUIDs, never a prefix.
+        run_a = '11111111-aaaa-4111-8aaa-111111111111'
+        run_b = '22222222-bbbb-4222-8bbb-222222222222'
+        near = run_a[:8] + run_b[8:]
+        record = dict(developer='fixture', git={}, github={'token': 'fixture-value'}, models={'other': 'private'})
+        policy = Path(self.dir.name) / 'tooling.json'
+
+        def events(run, project='p'):
+            fields = f'v=1&kitchen=k&run={run}&session=s&attempt=1&projects={project}&exp=2000000000'
+            return dict(BUZZ_JOB_EVENT_OWNER=owner,
+                        BUZZ_JOB_EVENT_SCOPE=json.dumps(dict(project=project, kitchen='k', run=run, session='s', attempt='1')),
+                        BUZZ_JOB_EVENT_SOCKET='/run/buzz-job/private/events.sock',
+                        BUZZ_JOB_EVENT_GRANT=json.dumps(['scope', owner, fields, 'sig']))
+
+        def write(projects, developer='fixture', controller=owner):
+            policy.write_text(json.dumps({developer: dict(controller=controller, projects=projects)}))
+
+        def tooling(run, **kw):
+            with patch.object(profile.subprocess, 'Popen') as spawn:
+                spawn.return_value.stdout.readline.return_value = b'ready\n'
+                profile.start_job_git(record, events(run, **kw), policy)
+                spawn.assert_called_once()
+                return json.loads(spawn.return_value.stdin.write.call_args.args[0]).get('tooling')
+
+        project = dict(repository='org/project', base='main')
+        with patch.object(profile.os.path, 'ismount', return_value=True), \
+                patch.dict(os.environ, {'BUZZ_TOOLS_SOCKET': '/run/buzz-tools/tools.sock'}):
+            # Missing policy and an existing source-only policy keep tooling denied.
+            write(dict(p=project))
+            self.assertIsNone(tooling(run_a))
+            write(dict(p=dict(project, sources={'tf': dict(repository='org/other', commit='b' * 40)})))
+            self.assertIsNone(tooling(run_a))
+            write(dict(p=dict(project, tooling={})))
+            self.assertIsNone(tooling(run_a))
+            allowed = dict(project, tooling={'terraform-helm': {'runs': [run_a, run_b]}})
+            write(dict(p=allowed, q=project))
+            # Exactly the two listed full run IDs.
+            self.assertEqual(tooling(run_a), ['terraform-helm'])
+            self.assertEqual(tooling(run_b), ['terraform-helm'])
+            # Same prefix, another run, another project, an unlisted project: denied.
+            self.assertIsNone(tooling(near))
+            self.assertIsNone(tooling('33333333-cccc-4333-8ccc-333333333333'))
+            self.assertIsNone(tooling(run_a, project='q'))
+            # Environment claims from tools, branches and request arguments authorize nothing.
+            with patch.dict(os.environ, {'BUZZ_JOB_TOOLING': 'terraform-helm', 'ORDER_UP_TOOLING': run_a,
+                                         'BUZZ_JOB_EVENT_TOOLING': run_a}):
+                self.assertIsNone(tooling(near))
+            self.assertIsNone(tooling(near, project='p'))
+            # Wrong developer or controller never reaches the provider.
+            for bad in (dict(developer='other'), dict(controller='d' * 64)):
+                write(dict(p=allowed), **bad)
+                with patch.object(profile.subprocess, 'Popen') as spawn:
+                    try:
+                        profile.start_job_git(record, events(run_a), policy)
+                    except profile.Refused:
+                        pass
+                    spawn.assert_not_called()
+            # A malformed grant of authority fails closed instead of widening.
+            for bad in ({'terraform-helm': {'runs': [run_a[:8]]}}, {'terraform-helm': {'runs': ['*']}},
+                        {'terraform-helm': {'runs': [run_a.upper()]}}, {'terraform-helm': {'runs': []}},
+                        {'terraform-helm': {'runs': run_a}}, {'terraform-helm': {'runs': [run_a], 'all': True}},
+                        {'terraform-helm': True}, {'other': {'runs': [run_a]}}, []):
+                write(dict(p=dict(project, tooling=bad)))
+                with patch.object(profile.subprocess, 'Popen') as spawn:
+                    with self.assertRaises(profile.Refused):
+                        profile.start_job_git(record, events(run_a), policy)
+                    spawn.assert_not_called()
+
     def settings(self):
         return json.loads((Path(self.dir.name) / '.claude/settings.json').read_text())
 
