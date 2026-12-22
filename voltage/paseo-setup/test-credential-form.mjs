@@ -564,3 +564,13 @@ test("refresh keeps an explicit draft and the user can restore a newly readable 
   await form.press("Save permissions");
   assert.deepEqual(form.requests[0].gatewayPermissions, ["channel-members", "channel-create"]);
 });
+
+test("the permissions summary never says that switching everything off disables delegation or agent prompts", async t => {
+  const form = await readyDaemon(t, ["channel-members"]);
+  await reviewFromChannels(form);
+  await form.toggle("Manage channel members", false);
+  assert.match(can(form), /Right now it can see and change who is in your channels/);
+  assert.match(can(form), /After saving it would have none of these three channel permissions/);
+  assert.match(can(form), /delegation stays active and your agents’ prompts are unchanged/);
+  assert.doesNotMatch(can(form), /do nothing|disabled|stops/);
+});

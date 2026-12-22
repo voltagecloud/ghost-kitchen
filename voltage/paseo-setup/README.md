@@ -111,8 +111,10 @@ From a checkout, `bash voltage/paseo-setup/install.sh` with no flags finds and d
 ## Permissions journey
 
 A returning user opens **Channels and agents → Review permissions**, which
-opens the same guarded form as **Credentials & API keys → Edit enrollment and
-credentials → Hosted channel permissions**. The save button reads **Save
+renders the guarded form inline under that button (so it is not far below
+expanded channel and agent panels on a phone; the button then reads **Hide
+permissions**). **Credentials & API keys → Edit enrollment and credentials →
+Hosted channel permissions** holds the same form. The save button reads **Save
 permissions**, **Save credentials and permissions** or **Save credential
 changes** to match the draft, and **Run setup** only for first enrollment or
 renewal. `test-credential-form.mjs` covers each label, untouched-grant
@@ -131,3 +133,27 @@ clipping, a successful Refresh after a simulated grant, unchanged seeded routes 
 zero writes. It skips unless `PASEO_PHONE_PLAYWRIGHT` points to an installed
 `playwright-core` with `chromium-headless-shell`; the test prefix also needs
 `react-dom`. Set `PASEO_PHONE_SHOTS` to keep screenshots.
+
+## Journey check
+
+`test-onboarding-journey.mjs` bundles the real Ghost Kitchen Setup, Agents in
+channels and People in channels in headless Chromium at a 390x844 phone and a
+1280x800 desktop viewport, with a disposable in-memory rpc and plain React DOM
+host UI. It runs (1) a brand-new owner from **Create identity** through **Run
+setup**, pairing, **Refresh Ghost Kitchen access and channels** for an unknown
+read, **Open channels and agents**, **Deploy starter team**, **Prepare a
+workspace** and **Ready**, then the hosted People in channels view; and (2)
+hosted **Missing permission**, personal-host **Manage channels and agents →
+Review permissions** (the switch is within one screen of the shortcut, reachable
+with Tab, **Save permissions** posts only the grant) and hosted **Refresh**
+recovering. The hosted reply is a placeholder the harness draws and labels
+`SIMULATED`; no relay, daemon, provider or agent is involved, so the check
+proves labels, order, layout and request shape, not delivery. It skips without
+`PASEO_PHONE_PLAYWRIGHT`. Set `PASEO_JOURNEY_EVIDENCE` to a directory to rewrite
+`evidence/` (sanitized `onboarding-journey.json` and focused screenshots).
+
+```sh
+PASEO_TEST_PREFIX=<prefix> PASEO_PHONE_PLAYWRIGHT=<playwright-core> \
+  PASEO_JOURNEY_EVIDENCE=$PWD/voltage/paseo-setup/evidence \
+  node --test voltage/paseo-setup/test-onboarding-journey.mjs
+```

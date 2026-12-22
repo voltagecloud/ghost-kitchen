@@ -46,19 +46,24 @@ Four things are separate. Check the right one before changing anything:
 | What can the hosted daemon do for you? | The hosted channel permissions grant, set on your personal host. |
 
 **Add one agent to just one channel.** On the personal host, open **Manage
-channels and agents → Agents in channels** and choose the channel. Use **Add an
-agent to `<channel>`** and pick the agent. This stages the agent as **Shared with
-channel**, so eligible teammates in that channel can invoke the agent and its
-tools. If you only want it present, change its state to **In channel, private**
-before you apply. Members can still read an agent's messages in the channel even
-when it is private.
+channels and agents → Agents in channels** and choose the channel.
 
-**Agents joining** counts candidates. For a single addition, skip the
-team-wide action. Review the pending list before **Apply changes**. It should
-contain only the intended agent, channel and sharing choice. Stop if you see
-other edits. Applying saves all pending changes across channels. Leave existing
-agents alone and check the selected agent’s state after saving. Agents marked
-**Not in channel** may disappear from the list.
+1. Start with no unrelated pending edits. If the page already shows **Review N
+   pending changes**, stop: **Apply changes** sends every pending edit, including
+   edits for other channels. Apply or discard those first.
+2. Under **Add an agent to `<channel>`**, pick one agent. Existing members stay
+   as they are and the other agents stay **Not in channel**.
+3. The pick stages that agent as **Shared with channel**, so eligible teammates in
+   that channel can invoke the agent and its tools. If you only want it present,
+   change that agent's own row to **In channel, private** before you apply.
+   Members can still read an agent's messages in the channel even when it is
+   private.
+4. Read the pending list. It must show exactly one change, the agent in that
+   channel, for example `Not in channel → Shared with channel`. If it shows
+   anything else, stop and do not choose **Apply changes**.
+5. Choose **Apply changes**. Afterwards confirm that agent reads **In channel,
+   private** or **Shared with channel** as you intended, and that everyone else
+   is unchanged.
 
 **Model defaults and one agent’s level.** Provider-wide model and effort
 choices live under **Routing & personas → Edit model defaults → Save model
@@ -67,12 +72,26 @@ Edit `<name>` → Level for `<name>` → Save level for `<name>`**. **Remote age
 settings → Save settings** does not change a routed agent’s level. Check **Ready
 for workers** on the account before relying on either.
 
+### Add a whole team to one channel
+
+For an invited or existing team, **Agents in channels** shows **Agents joining
+(N)** with **Review team** while nothing is pending. N counts the eligible agents
+that are not in the channel; it does not count pending joins. **Review team**
+stages every one of them as **In channel, private**, then it disappears. Use
+**Not in channel** on a row to leave an agent out, check the pending list, then
+choose **Apply changes**. Members already in the channel are not changed. To add
+a single agent use the steps above, not this.
+
 ### Review and save hosted permissions
 
 On your personal host, open **Ghost Kitchen Setup**. Under **Channels and
-agents**, choose **Review permissions**. (It is the same form as **Credentials
-& API keys → Edit enrollment and credentials → Hosted channel permissions**.)
-The form shows:
+agents**, choose **Review permissions**. The guarded form opens right there,
+under that button, even while the channel and agent panels above it are
+expanded, so on a phone you do not scroll down to Credentials & API keys. Its
+switches and save button are next in keyboard order; the same button now reads
+**Hide permissions** and closes the form with your draft kept. (**Credentials &
+API keys → Edit enrollment and credentials → Hosted channel permissions** is the
+same form.) The form shows:
 
 - The **current grant**. “none” means none of these three channel permissions.
   The gateway can still run agents. “unknown” means Setup could not read the
@@ -80,7 +99,9 @@ The form shows:
 - Three switches: create private channels, manage channel members, and manage
   admins. **What your hosted assistant can do** states what the saved grant allows
   right now (or that it is unknown), and describes any unsaved switch changes
-  separately as what it could do after saving. Ownership, agent sharing and gateways are never delegated.
+  separately as what it could do after saving. Turning every switch off only
+  removes these three channel permissions: delegation stays active and your
+  agents’ prompts are unchanged. Ownership, agent sharing and gateways are never delegated.
 - **What changes on save**, and **Also saving** if you have pending credential
   edits.
 
@@ -101,6 +122,8 @@ Then return to hosted **People in channels** and choose **Refresh**.
   **Show details** opens the longer explanation.
 
   ![Hosted People in channels on a phone: Missing permission, the personal-host path Ghost Kitchen Setup → Channels and agents → Review permissions, and Refresh, with Show details collapsed. Synthetic fixture data.](images/hosted-permission-missing-phone.png)
+
+  ![Review permissions open inline on a 390x844 phone with switches, effect summary and Save permissions. Synthetic fixture data.](paseo-setup/evidence/review-permissions-inline-phone.png)
 - **Inactive delegation** — the grant is not active; this is not a missing
   permission. Open Ghost Kitchen Setup → Hosted daemon → Edit enrollment and
   credentials → **Run setup**, then **Refresh**.
@@ -149,7 +172,7 @@ permissions** if you also changed hosted permissions.
 
 From **Create workspace**, enter a name, choose **Add a teammate**, choose
 **Review**, then **Create workspace**. Check the short key before inviting.
-**Agents joining** counts your team. Under **Advanced**, turn off individual
+**Agents joining** counts the agents that are candidates to join, not joins you have staged. Under **Advanced**, turn off individual
 agents or choose **Exclude all**. Up to 64 agents can join in one hosted
 create. Membership does not share tools. If you see **Request approval**,
 the owner reviews **Workspace requests** on the personal host and can choose
@@ -205,16 +228,20 @@ with your operator, then choose **Enable setup**.
    and your handle. Once approved, choose **Check Ghost Kitchen access**.
 3. For a new account, enter the agent GitHub token, Git name, Git email and
    agent 1Password service account token. Model credentials can wait. Review
-   any permissions you want to delegate and choose **Run setup**. Pair the
-   client with the private link or QR code. Treat either as a credential.
+   any permissions you want to delegate and choose **Run setup**. Under **Pair
+   your hosted daemon**, choose **Show pairing QR code** or **Copy pairing link**
+   and pair the client. Treat either as a credential.
 4. Check **Ghost Kitchen status** on the personal host. If the status is
    unavailable, choose **Refresh Ghost Kitchen access and channels** under
    **Ghost Kitchen access**. Wait for confirmed access before continuing.
 5. If you have no channels, choose **Open channels and agents**. Enter your
    **Developer handle**, select the runtime and choose **Deploy starter team**
    to create a private team channel. Or ask an admin to invite your owner key
-   to an existing channel with posting access, then refresh access and channels.
-   Make sure the channel has an agent you can invoke. If needed, follow the
+   to an existing channel with posting access, then choose **Check invitations**
+   and approve the team (see Shared workspace above).
+   To post you need an agent that can post in the channel: use an existing
+   channel provider if its agent can post there, otherwise add an agent under
+   **Your agents** or choose **Import custom team**. If needed, follow the
    [single-agent steps](#channels-sharing-and-permissions).
 6. Choose **Prepare a workspace**. Select your **Existing team channel**.
    Enter a **Workspace name** or reuse an existing workspace under **Workspace
@@ -224,7 +251,9 @@ with your operator, then choose **Enable setup**.
 7. On the hosted daemon, open **Workspaces**, choose **Open** beside that
    workspace and select the agent in a new conversation. Send a short question.
    Reopen the thread and confirm the agent’s reply. See
-   [First conversation](#first-conversation).
+   [First conversation](#first-conversation). The fixture evidence for this path
+   ([Setup README](paseo-setup/README.md#journey-check)) draws the reply itself,
+   so it proves labels and order, not delivery.
 
 If you lose a device or share a pairing link accidentally, contact the operator
 to revoke its access. Never paste keys, codes or setup logs in chat.

@@ -1171,7 +1171,7 @@ function HostedPermissions({ current, chosen, onChange, disabled, textStyle, sav
           disabled={disabled}
         />
       ))}
-      <SettingsRow label="What your hosted assistant can do" hint={`${can}.${proposed} Ownership, agent sharing and gateways are never delegated.`} />
+      <SettingsRow label="What your hosted assistant can do" hint={`${can}.${proposed} Turning every switch off only removes these three channel permissions: delegation stays active and your agents’ prompts are unchanged. Ownership, agent sharing and gateways are never delegated.`} />
       <SettingsRow label="What changes on save"
         hint={chosen === null || !changed
           ? `Nothing about channel permissions. The current grant (${now}) stays as it is.`

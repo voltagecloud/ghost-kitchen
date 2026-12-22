@@ -769,3 +769,84 @@ test("invited owner reviews only missing private additions, with exclusions", as
   h.controller.joinTeam("missing");
   assert.equal(h.count("apply"), 0);
 });
+
+// The single-agent path in the onboarding guide: one agent, one channel, nothing else pending.
+const DEE = "e".repeat(64);
+const crowded = () => snapshot([
+  pair(TEAM, ADA, "shared"), pair(TEAM, BEA, "private"), pair(TEAM, CY, "absent"), pair(TEAM, DEE, "absent"),
+  pair(OPS, ADA, "absent"), pair(OPS, BEA, "absent"), pair(OPS, CY, "absent"), pair(OPS, DEE, "absent"),
+], { agents: [
+  { pubkey: ADA, name: "Ada", channels: 1 }, { pubkey: BEA, name: "Bea", channels: 1 },
+  { pubkey: CY, name: "Cy", channels: 0 }, { pubkey: DEE, name: "Dee", channels: 0 },
+] });
+const changes = (h) => view.pendingChanges(h.state()).map(({ channel_id, agent, state, from }) => [channel_id, agent, from, state]);
+
+test("one agent in one channel: Agents joining counts candidates, only the picked agent is staged, and the diff is exactly that pair", async () => {
+  const h = harness();
+  await h.answer("read", { snapshot: crowded(), results: null });
+  h.controller.selectChannel(TEAM);
+  let shown = render(h);
+  // No unrelated pending edits to start with.
+  assert.deepEqual(changes(h), []);
+  assert.doesNotMatch(shown.text, /Review \d+ pending changes?\./);
+  // Candidates, not pending joins: nothing is staged yet and two agents are eligible.
+  assert.equal(shown.action("Review team").props.label, "Agents joining (2)");
+  assert.deepEqual(shown.select("Add an agent to #team").props.options.map(({ value }) => value), ["", CY, DEE]);
+  // Pick one agent from the add list. It stages Shared with channel, truthfully.
+  shown.select("Add an agent to #team").props.onValueChange(CY);
+  shown = render(h);
+  assert.deepEqual(changes(h), [[TEAM, CY, "absent", "shared"]], "exactly one pending change: that agent in that channel");
+  assert.equal(shown.action("Review team"), undefined, "Review team disappears once anything is pending");
+  assert.match(shown.text, /Review 1 pending change\./);
+  assert.equal(shown.row("Cy in #team").props.hint, "Not in channel → Shared with channel");
+  assert.equal(shown.action("Apply changes").props.disabled, false);
+  assert.doesNotMatch(shown.text, /includes the other channels/);
+  // The other candidate and the existing members are untouched.
+  assert.equal(shown.select("Dee"), undefined, "an absent agent is not a row until it is picked");
+  assert.deepEqual(shown.select("Add an agent to #team").props.options.map(({ value }) => value), ["", DEE]);
+  assert.equal(shown.select("Ada").props.value, "shared");
+  assert.equal(shown.select("Ada").props.hint, "Now: Shared with channel.");
+  assert.equal(shown.select("Bea").props.value, "private");
+  assert.equal(shown.select("Bea").props.hint, "Now: In channel, private.");
+  // Present but not shared: the owner changes the same row before applying.
+  shown.select("Cy").props.onValueChange("private");
+  assert.deepEqual(changes(h), [[TEAM, CY, "absent", "private"]]);
+  assert.equal(render(h).row("Cy in #team").props.hint, "Not in channel → In channel, private");
+  // Apply sends exactly that diff and nothing about Ada, Bea, Dee or #ops.
+  render(h).action("Apply changes").props.onPress();
+  assert.equal(h.state().confirming, false, "adding is not a removal, so there is no confirmation");
+  assert.deepEqual(h.last("apply").input, { targetRevision: "target-1", changes: [{ channel_id: TEAM, agent: CY, state: "private" }] });
+  // The relay's re-read confirms it; the other rows are as they were.
+  await h.answer("apply", { accepted: true });
+  await h.answer("read", {
+    snapshot: snapshot([
+      pair(TEAM, ADA, "shared"), pair(TEAM, BEA, "private"), pair(TEAM, CY, "private"), pair(TEAM, DEE, "absent"),
+      pair(OPS, ADA, "absent"), pair(OPS, BEA, "absent"), pair(OPS, CY, "absent"), pair(OPS, DEE, "absent"),
+    ], { agents: crowded().agents }),
+    results: null,
+  });
+});
+
+test("one agent in one channel: another pending edit is visible in the list and says Apply changes includes it", async () => {
+  const h = harness();
+  await h.answer("read", { snapshot: crowded(), results: null });
+  h.controller.choose(OPS, DEE, "shared");
+  h.controller.selectChannel(TEAM);
+  let shown = render(h);
+  assert.equal(shown.action("Review team"), undefined, "an existing pending edit also hides Review team");
+  shown.select("Add an agent to #team").props.onValueChange(CY);
+  shown = render(h);
+  assert.deepEqual(changes(h), [[OPS, DEE, "absent", "shared"], [TEAM, CY, "absent", "shared"]]);
+  assert.ok(shown.row("Apply changes includes the other channels listed here too."), "the list warns that other channels are included");
+  assert.ok(shown.row("Dee in #ops"), "the unrelated edit is listed by name");
+});
+
+test("Review team contrast: it stages every eligible absent agent, which a single-agent add does not", async () => {
+  const h = harness();
+  await h.answer("read", { snapshot: crowded(), results: null });
+  h.controller.selectChannel(TEAM);
+  render(h).action("Review team").props.onPress();
+  assert.deepEqual(changes(h), [[TEAM, CY, "absent", "private"], [TEAM, DEE, "absent", "private"]]);
+  assert.equal(render(h).action("Review team"), undefined);
+  assert.equal(render(h).select("Ada").props.hint, "Now: Shared with channel.", "existing members are left alone");
+});

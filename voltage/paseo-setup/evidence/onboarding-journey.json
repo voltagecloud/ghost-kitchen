@@ -1,0 +1,143 @@
+{
+  "simulated": true,
+  "notes": [
+    "Disposable fixture: in-memory rpc, plain React DOM host UI. No relay, daemon, provider, grant, credential or agent reply is real.",
+    "The hosted reply is a placeholder drawn by the harness; it is not evidence of delivery."
+  ],
+  "evidence": {
+    "phone": {
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "fresh": [
+        {
+          "label": "Create identity"
+        },
+        {
+          "label": "Copy owner public key"
+        },
+        {
+          "label": "Check Ghost Kitchen access"
+        },
+        {
+          "label": "Run setup"
+        },
+        {
+          "label": "Copy pairing link"
+        },
+        {
+          "label": "Refresh Ghost Kitchen access and channels"
+        },
+        {
+          "label": "Open channels and agents"
+        },
+        {
+          "label": "Check invitations"
+        },
+        {
+          "label": "Deploy starter team"
+        },
+        {
+          "label": "Prepare a workspace"
+        },
+        {
+          "label": "Prepare workspace"
+        },
+        {
+          "label": "Ready",
+          "text": "Ready: open your workspace to start a chat."
+        },
+        {
+          "label": "On the hosted daemon, open team-main and choose Scout."
+        },
+        {
+          "label": "Hosted: People in channels shows #team; reply is a labelled simulation, not real delivery"
+        }
+      ],
+      "permission": [
+        {
+          "label": "Hosted People in channels: Missing permission, path and Refresh together",
+          "height": 439,
+          "width": 366
+        },
+        {
+          "label": "Review permissions: switch and Save permissions render inline under the shortcut",
+          "switchBelowShortcutPx": 381,
+          "innerHeight": 844,
+          "tabReachedSwitch": true
+        },
+        {
+          "label": "Hosted Refresh after Save permissions: roster loads, Missing permission is gone"
+        }
+      ]
+    },
+    "desktop": {
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "fresh": [
+        {
+          "label": "Create identity"
+        },
+        {
+          "label": "Copy owner public key"
+        },
+        {
+          "label": "Check Ghost Kitchen access"
+        },
+        {
+          "label": "Run setup"
+        },
+        {
+          "label": "Copy pairing link"
+        },
+        {
+          "label": "Refresh Ghost Kitchen access and channels"
+        },
+        {
+          "label": "Open channels and agents"
+        },
+        {
+          "label": "Check invitations"
+        },
+        {
+          "label": "Deploy starter team"
+        },
+        {
+          "label": "Prepare a workspace"
+        },
+        {
+          "label": "Prepare workspace"
+        },
+        {
+          "label": "Ready",
+          "text": "Ready: open your workspace to start a chat."
+        },
+        {
+          "label": "On the hosted daemon, open team-main and choose Scout."
+        },
+        {
+          "label": "Hosted: People in channels shows #team; reply is a labelled simulation, not real delivery"
+        }
+      ],
+      "permission": [
+        {
+          "label": "Hosted People in channels: Missing permission, path and Refresh together",
+          "height": 235,
+          "width": 1256
+        },
+        {
+          "label": "Review permissions: switch and Save permissions render inline under the shortcut",
+          "switchBelowShortcutPx": 215,
+          "innerHeight": 800,
+          "tabReachedSwitch": true
+        },
+        {
+          "label": "Hosted Refresh after Save permissions: roster loads, Missing permission is gone"
+        }
+      ]
+    }
+  }
+}
