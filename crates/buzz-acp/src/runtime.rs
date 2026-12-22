@@ -116,6 +116,8 @@ fn make_prompt_context(
         .any(|s| s.name == "buzz-swarm" && s.args == ["--swarm-reply"]);
     let progress = crate::progress::Reporter::from_rest(&rest_client);
     Ok(PromptContext {
+        #[cfg(unix)]
+        job_usage: None,
         callback_scope: crate::job_notifications::CallbackScope::from_config(
             config.bound_session.as_ref(),
         ),

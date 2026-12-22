@@ -73,7 +73,31 @@ read it, even by id.
 fields, types and body kinds are refused. The payload `scope` MUST equal the
 event's claim tags. v1 bodies: `heavy_gate_admission {wait_ms, outcome}`,
 `runner_result {runner, outcome, duration_ms}`, `work_split {observed_ms,
-managed_ms, idle_ms}`.
+managed_ms, idle_ms}`, and the optional `turn_usage` extension below.
+
+### Optional turn usage
+
+Only a bound harness with explicit launcher opt-in sends
+[`turn_usage`](../../test-fixtures/job-events/turn-usage.json).
+The existing scope binds the attempt and session. The body carries the harness
+turn UUID, the `initial` flag for a separate standing-context prompt, and the
+launcher-selected role. Receivers must check the role against the launch record.
+Retries retain their sequence number. Consumers that aggregate spend must also
+deduplicate by authorized session, attempt, role, turn UUID and `initial` flag.
+
+Each token field accepts integers from 0 through 2,147,483,647 inclusive.
+Input includes cache reads and writes. Round the provider's per-turn USD charge
+to the nearest millionth of a dollar. The resulting `cost_microusd` must be
+between 0 and 1,000,000,000,000 inclusive. Keep missing measurements null.
+At least one measurement must be present.
+
+Reject the entire turn before enqueue if any supplied measurement is out of
+range. Do not clamp it or replace it with null. Journal usage separately so
+other telemetry can still share a delivery batch. No session cumulative
+values, text or model identifiers belong in this body.
+
+Older readers refuse this kind. Upgrade the selected receiver and controller
+before enabling a producer. Drain pending observations before reverting a reader.
 
 ## Delivery
 

@@ -393,6 +393,21 @@ fn parse_binding_secret(secret: &Secret) -> Option<StoredBinding> {
     serde_json::from_slice(&bytes.0).ok()
 }
 
+/// Only enable usage for an operator-selected kitchen with a compatible
+/// receiver. Order Up currently binds implementation jobs only.
+pub(crate) fn configure_usage(env: &mut BTreeMap<String, String>, kitchen: &str) {
+    let configured = std::env::var("BUZZ_ORDER_UP_USAGE_KITCHEN").ok();
+    apply_usage_policy(env, kitchen, configured.as_deref());
+}
+
+fn apply_usage_policy(env: &mut BTreeMap<String, String>, kitchen: &str, configured: Option<&str>) {
+    const ROLE: &str = "BUZZ_JOB_EVENT_USAGE_ROLE";
+    env.remove(ROLE);
+    if !kitchen.is_empty() && configured == Some(kitchen) {
+        env.insert(ROLE.into(), "implement".into());
+    }
+}
+
 /// If a verified, live controller-issued job binding exists for this managed
 /// deploy target, inject the `BUZZ_JOB_EVENT_*` environment variables and enable
 /// `pod_options.tool_isolation = true` + `enable_subagents = false` per launch.
@@ -474,6 +489,7 @@ pub(crate) async fn apply(
     };
     let (defaults, env) = managed.defaults_and_env_mut();
 
+    configure_usage(env, &stored.scope.kitchen);
     env.insert("BUZZ_JOB_EVENT_OWNER".into(), controller.to_hex());
     env.insert("BUZZ_JOB_EVENT_GRANT".into(), grant_json);
     env.insert("BUZZ_JOB_EVENT_SCOPE".into(), scope_json);
@@ -535,6 +551,19 @@ mod tests {
     use buzz_backend_kubernetes::{provider, sandbox_fake, wire::Response};
     use buzz_session_control::{build_request, Op, Request as Envelope};
     use nostr::{nips::nip19::ToBech32, Keys};
+
+    #[test]
+    fn usage_requires_an_explicit_matching_kitchen() {
+        let key = "BUZZ_JOB_EVENT_USAGE_ROLE";
+        for configured in [None, Some(""), Some("another")] {
+            let mut env = BTreeMap::from([(key.to_owned(), "review".to_owned())]);
+            apply_usage_policy(&mut env, "widgets", configured);
+            assert!(!env.contains_key(key));
+        }
+        let mut env = BTreeMap::new();
+        apply_usage_policy(&mut env, "widgets", Some("widgets"));
+        assert_eq!(env[key], "implement");
+    }
 
     fn test_config(owner: &Keys, controller: Option<&Keys>) -> Value {
         let mut dev = json!({

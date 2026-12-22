@@ -710,6 +710,7 @@ async fn handle_start(
         .map_err(|_| ApiError::bad_request("invalid_scope", "could not encode job scope"))?;
 
     let mut target_env = state.manager.shared_env(&developer);
+    job_binding::configure_usage(&mut target_env, &req.job_events.scope.kitchen);
     target_env.insert("BUZZ_JOB_EVENT_SCOPE".into(), scope_json);
     target_env.insert("BUZZ_JOB_EVENT_SOCKET".into(), JOB_JOURNAL_SOCKET.into());
     target_env.insert("BUZZ_JOB_EVENT_JOURNAL".into(), pin);

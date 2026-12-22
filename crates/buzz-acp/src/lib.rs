@@ -3893,6 +3893,10 @@ async fn run_harness(
         channel_info_map,
         SessionMode::Conversation,
     )?;
+    #[cfg(unix)]
+    if let Some(handle) = &job_events {
+        prompt_context.job_usage = handle.usage_sink(std::env::var_os(job_env::USAGE_ROLE))?;
+    }
     prompt_context.gateways = gateway_access.clone();
     prompt_context.coder_parent = coder_parent.clone();
     let ctx = Arc::new(prompt_context);
@@ -5456,9 +5460,12 @@ async fn run_harness(
     drain_observer_publisher(relay_observer_publisher_task, observer.as_ref()).await;
 
     #[cfg(unix)]
-    if let Some(handle) = job_events {
-        handle.drain(Duration::from_secs(5)).await;
-    }
+    let checkpoint_result = if let Some(handle) = job_events {
+        let reporting = handle.drain(Duration::from_secs(5)).await;
+        checkpoint_result.and(reporting)
+    } else {
+        checkpoint_result
+    };
 
     // Graceful relay shutdown — sends WebSocket close frame and waits up to 5s
     // for the background task to finish, rather than aborting immediately (#40).

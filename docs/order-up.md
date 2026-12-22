@@ -146,6 +146,27 @@ to exercise all 10 live Paseo PA, Order Up, and `buzz-swarm` handoff paths.
 Both use temporary identities and need no GitHub grant. The operator setup
 below covers repository verification separately.
 
+## Optional per-turn usage
+
+Leave `BUZZ_ORDER_UP_USAGE_KITCHEN` unset on the sandbox manager by default.
+Upgrade Order Up and any relay receiver for [turn usage](nips/NIP-JE.md#optional-turn-usage)
+first. Older receivers can reject an entire batch. Let old jobs finish before
+setting the variable to the exact kitchen ID on the manager. Start a new coding
+job and check the session totals before expanding the rollout.
+
+For that kitchen only, the manager sets `BUZZ_JOB_EVENT_USAGE_ROLE=implement`
+on bound jobs for both HTTP and relay delivery. The relay receiver adds the
+verified session and project to the Order Up observation. The controller accepts
+only implementation jobs with a matching recorded assignment. To disable new
+reports, unset the manager variable and let outstanding journals drain.
+
+The harness journals reliable provider deltas through the existing HTTP or
+relay transport. Tool sockets cannot submit usage. Missing costs remain null.
+The harness checks the [per-field limits](nips/NIP-JE.md#optional-turn-usage)
+before enqueue. An out-of-range turn consumes no sequence number and leaves
+runner results and work splits available for delivery.
+Treat usage as advisory telemetry. It cannot satisfy verification or authorize a merge.
+
 ## Agent handoff
 
 > Work from a new clone of `voltagecloud/ghost-kitchen` on `main`. Use Order Up

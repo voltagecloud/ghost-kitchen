@@ -520,6 +520,71 @@ pub struct WorkSplit {
     pub idle_ms: u64,
 }
 
+/// Controller-assigned job role. The receiver must check this against its launch record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JobRole {
+    /// Implementation.
+    Implement,
+    /// Primary review.
+    Review,
+    /// Additional review.
+    SecondReview,
+    /// Advisory pass.
+    Advisor,
+    /// Read-only investigation.
+    Recon,
+}
+
+/// Per-turn provider deltas only. Missing measurements stay unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnUsage {
+    /// Opaque harness turn UUID, independent of the delivery sequence.
+    pub turn_id: uuid::Uuid,
+    /// A separate standing-context prompt for the same harness turn.
+    pub initial: bool,
+    /// Role selected by the job launcher.
+    pub role: JobRole,
+    /// Includes cache reads and writes.
+    pub input_tokens: Option<u64>,
+    /// Provider output tokens.
+    pub output_tokens: Option<u64>,
+    /// Exact provider total, when available.
+    pub total_tokens: Option<u64>,
+    /// Cached subset of input tokens read.
+    pub cache_read_tokens: Option<u64>,
+    /// Cached subset of input tokens written.
+    pub cache_write_tokens: Option<u64>,
+    /// Reported cost rounded to millionths of a US dollar.
+    pub cost_microusd: Option<u64>,
+}
+
+impl TurnUsage {
+    /// Maximum per-turn charge accepted by Order Up, in millionths of a dollar.
+    pub const MAX_COST_MICROUSD: u64 = 1_000_000_000_000;
+
+    /// Check the entire delta before either transport journals it.
+    pub fn is_valid(&self) -> bool {
+        let tokens = [
+            self.input_tokens,
+            self.output_tokens,
+            self.total_tokens,
+            self.cache_read_tokens,
+            self.cache_write_tokens,
+        ];
+        !self.turn_id.is_nil()
+            && (tokens.iter().any(Option::is_some) || self.cost_microusd.is_some())
+            && tokens
+                .into_iter()
+                .flatten()
+                .all(|v| i32::try_from(v).is_ok())
+            && self
+                .cost_microusd
+                .is_none_or(|v| v <= Self::MAX_COST_MICROUSD)
+    }
+}
+
 /// The allowlist of v1 telemetry shapes. Anything else is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -530,6 +595,8 @@ pub enum Body {
     RunnerResult(RunnerResult),
     /// Observed vs managed vs idle work.
     WorkSplit(WorkSplit),
+    /// Optional harness-only inference accounting.
+    TurnUsage(TurnUsage),
 }
 
 impl Body {
@@ -539,11 +606,13 @@ impl Body {
             Body::HeavyGateAdmission(_) => "heavy_gate_admission",
             Body::RunnerResult(_) => "runner_result",
             Body::WorkSplit(_) => "work_split",
+            Body::TurnUsage(_) => "turn_usage",
         }
     }
 
     fn validate(&self) -> Result<(), JobEventError> {
         match self {
+            Body::TurnUsage(u) if !u.is_valid() => Err(JobEventError::InvalidField),
             Body::RunnerResult(r) if !valid_id(&r.runner) => Err(JobEventError::InvalidField),
             _ => Ok(()),
         }
