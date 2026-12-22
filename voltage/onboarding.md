@@ -9,8 +9,8 @@ Ghost Kitchen has two places you work in. Keep them apart:
 
 New here? Do the [personal host setup](#personal-host-setup-and-recovery)
 first, then follow the hosted path below. Every button name in this guide is
-the label on screen. The one screenshot below is rendered from a disposable fixture with synthetic
-data at 390x844, not from a real account. The screens named here
+the label on screen. The screenshots use synthetic data from a disposable
+fixture at 390 × 844. The screens named here
 are the ones the plugin tests exercise, and `paseo-setup/test-onboarding-guide.mjs`
 checks that the labels below exist in the plugin.
 
@@ -86,7 +86,7 @@ a single agent use the steps above, not this.
 
 On your personal host, open **Ghost Kitchen Setup**. Under **Channels and
 agents**, choose **Review permissions**. The guarded form opens right there,
-under that button, even while the channel and agent panels above it are
+under that button, even while the channel and agent panels below it are
 expanded, so on a phone you do not scroll down to Credentials & API keys. Its
 switches and save button are next in keyboard order; the same button now reads
 **Hide permissions** and closes the form with your draft kept. (**Credentials &
@@ -172,8 +172,9 @@ permissions** if you also changed hosted permissions.
 
 From **Create workspace**, enter a name, choose **Add a teammate**, choose
 **Review**, then **Create workspace**. Check the short key before inviting.
-**Agents joining** counts the agents that are candidates to join, not joins you have staged. Under **Advanced**, turn off individual
-agents or choose **Exclude all**. Up to 64 agents can join in one hosted
+**Agents joining** counts the agents selected to join this workspace privately.
+Before you create it, open **Advanced** to turn off individual agents.
+Choose **Exclude all** to clear the selection and check that the count is zero. Up to 64 agents can join in one hosted
 create. Membership does not share tools. If you see **Request approval**,
 the owner reviews **Workspace requests** on the personal host and can choose
 a teammate there.
@@ -237,8 +238,11 @@ with your operator, then choose **Enable setup**.
 5. If you have no channels, choose **Open channels and agents**. Enter your
    **Developer handle**, select the runtime and choose **Deploy starter team**
    to create a private team channel. Or ask an admin to invite your owner key
-   to an existing channel with posting access, then choose **Check invitations**
-   and approve the team (see Shared workspace above).
+   to an existing channel with posting access. On your personal host, choose
+   **Check invitations** under **Invited workspaces**. If you want to add your
+   team, review the selection before choosing **Approve team**.
+   After an invitation, go to **Maintenance**, choose **Open maintenance**,
+   then **Refresh Ghost Kitchen access and channels** to load the new channel.
    To post you need an agent that can post in the channel: use an existing
    channel provider if its agent can post there, otherwise add an agent under
    **Your agents** or choose **Import custom team**. If needed, follow the

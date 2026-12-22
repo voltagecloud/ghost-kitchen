@@ -75,7 +75,8 @@ test("first enrollment follows the displayed status path through a hosted reply"
   const agentsView = await source("agents.tsx");
   let flow = guide.slice(guide.indexOf("### First enrollment"));
   for (const label of ["Run setup", "Show pairing QR code", "Copy pairing link", "Ghost Kitchen status", "Refresh Ghost Kitchen access and channels",
-    "Open channels and agents", "Deploy starter team", "Check invitations", "Your agents", "Import custom team", "Prepare a workspace", "Prepare workspace",
+    "Open channels and agents", "Deploy starter team", "Check invitations", "Approve team",
+    "Open maintenance", "Refresh Ghost Kitchen access and channels", "Your agents", "Import custom team", "Prepare a workspace", "Prepare workspace",
     "Ready: open your workspace to start a chat.", "Workspaces", "Open"]) {
     assert.ok(setup.includes(label) || steps.includes(label) || invited.includes(label) || agentsView.includes(label), label);
     const next = flow.indexOf("**" + label + "**");
@@ -84,4 +85,9 @@ test("first enrollment follows the displayed status path through a hosted reply"
   }
   assert.match(flow, /Reopen the thread and confirm the agent’s reply/);
   assert.match(flow, /proves labels and order, not delivery/);
+});
+
+test("hosted workspace creation counts selected agents before creation", () => {
+  const workspace = section("### Shared workspace");
+  inOrder(workspace, ["**Agents joining** counts the agents selected to join", "**Advanced**", "**Exclude all**", "count is zero"], "hosted selection");
 });
