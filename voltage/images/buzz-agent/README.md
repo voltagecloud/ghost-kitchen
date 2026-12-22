@@ -432,6 +432,145 @@ push. If confirmation fails, inspect the PR and branch before retrying. If the
 branch moved, start a fresh checkout and reapply the changes. If a push
 succeeded and opening the draft failed, preserve the branch for recovery.
 
+#### Read-only sources for isolated jobs
+
+`buzz-job-git source ID DIR` gives the tools shell a read-only snapshot of a
+source the operator approved by ID. It is a separate operation from `checkout`
+and `publish`. A missing `sources` map denies everything, so an existing
+deployment changes nothing until an operator adds entries. Only the provider
+process reads the policy. The tools side sends an ID and a new directory name,
+never a repository, URL, revision or permission.
+
+The policy sits next to the existing project mapping in `job-repositories.json`,
+so it is tied to the same enrolled developer, pinned controller, assigned
+project, live job grant and expiry. Each entry is one of two exact shapes. This
+example is the Terraform deployment (the SHAs are the approved revisions and
+the entries are not defaults):
+
+```json
+{"alice":{"controller":"<64 lowercase hex>","projects":{"terraform":{
+  "repository":"voltagecloud/voltage-terraform","base":"master",
+  "sources":{
+    "terraform-pr-1344":{"repository":"voltagecloud/voltage-terraform",
+      "pull":{"number":1344,"head":"d579a5ebe61f304384be6ab64ff48ba75f04b068","base":"master"}},
+    "terraform-1344-head":{"repository":"voltagecloud/voltage-terraform",
+      "commit":"d579a5ebe61f304384be6ab64ff48ba75f04b068"},
+    "buzz":{"repository":"voltagecloud/buzz","commit":"754520945bf9d8238987f813fe6537a5e1e3c8b5"},
+    "cs-scripts":{"repository":"voltagecloud/voltage-cs-scripts","commit":"9b005527cc2206dce8ea3b67b38ca9fbc533819d"}}}}}}
+```
+
+- A `commit` entry names a repository and a full 40-hex commit. An annotated tag
+  object is refused because it is not the commit. The snapshot holds that one
+  commit and no history.
+- A `pull` entry names a same-repository pull request by number, expected head
+  and base branch. The provider checks GitHub's metadata: open, same
+  repository for head and base, not merged, base branch and head SHA equal to the
+  policy. A moved head, a different base, a fork and a closed PR are refused. The
+  PR may be a draft or not.
+- IDs match `[a-z0-9][a-z0-9-]{0,62}`; at most 32 entries. Any other shape is a
+  startup error, so the job has no Git helper rather than a looser one.
+
+For a `pull` entry the provider fetches the base branch and the exact head SHA
+with bounded depth (64, 512, then 4096 commits), requires exactly one merge base
+and cross-checks it, and the base tip, against GitHub's compare API. It refuses
+an ambiguous base, a base that moved during the request and history that is not a
+plain range above the merge base. The snapshot holds the head, every commit from
+the merge base to the head, and the merge base commit with its trees, but no
+older history and none of the newer base commits. Newer base commits stay
+available through `checkout`. The reply carries the head, base branch, base tip
+at verification, merge base, both tree IDs, commit count and the SHA-256 and
+size of `git diff --binary --full-index --no-renames MERGE_BASE HEAD`. The client
+recomputes all of it from the received objects before it checks out, and refuses
+on any difference. To verify the base independently, compare with GitHub:
+`gh api repos/OWNER/REPO/compare/BASE...HEAD --jq .merge_base_commit.sha`.
+
+Bounds: a pack is at most 256 MiB, a PR diff at most 256 MiB, a PR range at
+most 1000 commits, and each Git process has a 240-second limit and a file-size
+limit. Redirects, hooks, submodule fetching and non-HTTPS protocols are off.
+The checkout has no remote, `core.hooksPath=/dev/null`, and the tools shell
+never sees the token or a provider path. Errors are fixed strings.
+
+Source objects are fetched into a throwaway bare repository, removed after each
+request. The signing repository never receives them. A source request cannot
+carry a publish field, and `publish`, `checkout` and `status` requests that name
+an ID are refused. Publication still uses only the assigned repository,
+branch, protected paths, owner and draft rules. The client refuses a target
+directory inside any Git work tree so a snapshot cannot be staged by accident.
+
+The provider uses the same enrolled GitHub token for reads. It must be able to
+read each listed repository. The policy cannot widen what the token may do, so
+a token without access to a private repository simply fails the fetch.
+
+##### Workflows
+
+Replacement PR for Terraform #1344 from the tools shell (commands only; the
+replacement is published separately on the assigned branch):
+
+```sh
+buzz-job-git status                                   # lists approved source IDs
+buzz-job-git checkout work                            # assigned base, current master
+buzz-job-git source terraform-pr-1344 /tmp/pr-1344    # head, merge base, verified diff
+cd work
+git -C /tmp/pr-1344 diff --binary --full-index --no-renames refs/source/merge-base refs/source/head \
+  | git apply --index --binary
+# test, review the staged diff, then publish on the existing branch
+buzz-job-git publish -m 'fix: describe the change' --body-file /tmp/pr.md
+```
+
+The patch applies against the newer master, so unrelated master commits stay.
+If it conflicts, resolve in the working tree like any rebase. For read-only
+reference sources:
+
+```sh
+buzz-job-git source buzz /tmp/buzz
+buzz-job-git source cs-scripts /tmp/cs-scripts
+buzz-job-git source terraform-1344-head /tmp/terraform-head
+```
+
+##### Revocation and verification
+
+Remove one entry to revoke one source, or the whole `sources` map to revoke all
+reads. Neither changes `checkout` or `publish`. Reads end with the job grant.
+Revoking publication alone is not separate yet: removing the project entry ends
+both. The map is read at job start, so a running job keeps what it launched
+with until it ends. To rotate, change the file and start a new job.
+
+Fresh-sandbox check: start an enrolled job with the entries above, then run
+`buzz-job-git status` (the IDs appear), the commands above, and confirm
+`git -C /tmp/pr-1344 rev-parse HEAD` equals the pinned head, that
+`git -C /tmp/pr-1344 rev-list --count --all` is small, and that an
+unlisted ID such as `buzz-job-git source other /tmp/x` fails with `source not
+approved`. Run `test-job-git-source.py` for the offline version of these checks.
+
+##### Helm for the Terraform sandbox only
+
+Approved scope: Helm 3.17.3 for the Terraform job's sandbox, nothing global.
+Install it under that job's `$HOME` and not on the image `PATH`:
+
+```sh
+mkdir -p "$HOME/.local/helm-3.17.3" && cd "$HOME/.local/helm-3.17.3"
+# tarball and checksum file from the official 3.17.3 release for this architecture
+sha256sum -c helm-v3.17.3-linux-arm64.tar.gz.sha256sum   # must print OK
+tar -xzf helm-v3.17.3-linux-arm64.tar.gz --strip-components=1 linux-arm64/helm
+PATH="$HOME/.local/helm-3.17.3:$PATH" helm version --short
+```
+
+This change does not ship the tarball or its checksum, and it does not assume the
+tools sandbox has network access. See the remaining work below.
+
+##### Remaining before this is usable
+
+- Operator: add the `sources` entries to the private image's
+  `job-repositories.json` for the Terraform developer, and confirm the
+  enrolled token can read the three private repositories. Nothing is enabled by
+  this change.
+- Release: build and roll out a new `buzz-agent` image. `job-git.py` is already
+  packaged as `buzz-job-git`; no Dockerfile change is needed.
+- Helm: decide how the verified 3.17.3 tarball and its checksum reach the
+  Terraform sandbox, for example the job's input or a private-image path used
+  only for that project. The checksum must be copied from the official release.
+- Terraform PRs stay untouched; the replacement for #1344 is a separate publish.
+
 ### Depot build cache
 
 Every developer's agents share one Depot organization token, kept in the development vault.

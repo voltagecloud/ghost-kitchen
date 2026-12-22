@@ -88,6 +88,11 @@ It cannot attest to a completed review or replace a verdict.
   `BUZZ_JOB_EVENT_ALLOW_OPEN_REVISION=1` is set by the controller, `job-git.py` can
   also update an existing open PR that matches the assigned branch, base, repository,
   and bot account.
+- `job-git.py` can also serve read-only source snapshots (`buzz-job-git source ID DIR`)
+  for operator-approved repository and exact commit pairs, or same-repository pull
+  requests pinned to number, head and base branch. The policy is the optional
+  `sources` map in `job-repositories.json`; absent means denied. See
+  `voltage/images/buzz-agent/README.md`.
 
 ### UID 10001 vs UID 10002 isolation invariants
 

@@ -83,6 +83,16 @@ class ToolIsolation(unittest.TestCase):
             rev_launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
             self.assertIs(rev_launch['allow_open_revision'], True)
             self.assertNotIn('mirror_dir', rev_launch)
+            self.assertNotIn('sources', launch)
+            sources = {'tf': dict(repository='org/other', commit='b' * 40)}
+            policy.write_text(json.dumps({'fixture': dict(controller=owner, projects={'p': dict(
+                repository='org/project', base='main', sources=sources)})}))
+            profile.start_job_git(record, events, policy)
+            self.assertEqual(json.loads(spawn.return_value.stdin.write.call_args.args[0])['sources'], sources)
+            # A request-time environment cannot add sources or change the assigned repository.
+            with patch.dict(os.environ, {'BUZZ_JOB_SOURCES': json.dumps({'x': {}})}):
+                profile.start_job_git(record, events, policy)
+            self.assertEqual(json.loads(spawn.return_value.stdin.write.call_args.args[0])['sources'], sources)
             with patch.dict(os.environ, {'BUZZ_GIT_MIRROR_DIR': '/var/lib/buzz-git-mirror'}):
                 profile.start_job_git(record, events, policy)
             mirror_launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])

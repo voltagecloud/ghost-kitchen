@@ -9,6 +9,7 @@ python3 -I "$HERE/test-claude-signin.py"
 python3 -I "$HERE/test-tool-isolation.py"
 python3 -I "$HERE/test-fast-compile.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git.py"
+docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-source.py"
 python3 -I "$HERE/test-codex-worker.py"
 # check-bwrap.sh must reject a setuid Bubblewrap and accept the same file without it.
 fixture="$(mktemp -d)"

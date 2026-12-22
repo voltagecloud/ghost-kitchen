@@ -1,10 +1,12 @@
 #!/usr/bin/python3 -I
 """Publish staged changes from an isolated Order Up job. No shared credentials or Git config."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import resource
 import socket
 import stat
 import struct
@@ -13,6 +15,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 SERVER = "/run/buzz-observations/job-git.sock"
@@ -23,6 +26,14 @@ MAX_PACK = 1024 * 1024 * 1024
 BRANCH = r'order-up/[a-zA-Z0-9][a-zA-Z0-9_-]{0,150}'
 REPO = r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+'
 OID = r'[a-f0-9]{40}'
+SOURCE_ID = r'[a-z0-9][a-z0-9-]{0,62}'
+BASE_REF = r'[A-Za-z0-9][A-Za-z0-9._/-]{0,99}'
+MAX_SOURCES = 32
+MAX_SOURCE_PACK = 256 * 1024 * 1024
+MAX_SOURCE_DIFF = 256 * 1024 * 1024
+MAX_SOURCE_COMMITS = 1000
+SOURCE_DEPTHS = (64, 512, 4096)
+SOURCE_TIMEOUT = 240
 
 
 class Refused(Exception):
@@ -34,9 +45,12 @@ def check(condition, reason='request refused'):
         raise Refused(reason)
 
 
-def execute(args, env, cwd, data=b'', output=subprocess.PIPE, timeout=180):
+def execute(args, env, cwd, data=b'', output=subprocess.PIPE, timeout=180, limit=None):
+    def bound():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
     result = subprocess.run(args, env=env, cwd=cwd, input=data, stdout=output,
-                            stderr=subprocess.DEVNULL, timeout=timeout)
+                            stderr=subprocess.DEVNULL, timeout=timeout,
+                            preexec_fn=bound if limit else None)
     check(result.returncode == 0, 'Git operation failed')
     return result.stdout
 
@@ -73,6 +87,7 @@ class Forge:
                       'invalid draft repair settings')
             self.policy_base = policy['base']
             self.protected = {rule.rstrip('/').encode() for rule in rules}
+        self.sources = parse_sources(settings.get('sources'))
         allow_open = settings.get('allow_open_revision', False)
         check(type(allow_open) is bool, 'invalid allow_open_revision setting')
         self.allow_open_revision = allow_open
@@ -104,13 +119,13 @@ class Forge:
     def live(self):
         check(time.time() < self.expires, 'job grant expired')
 
-    def git(self, *args, data=b'', output=subprocess.PIPE, remote=False, timeout=180):
+    def git(self, *args, data=b'', output=subprocess.PIPE, remote=False, timeout=180, cwd=None, limit=None):
         self.live()
         env = self.env
         if remote:
             env = dict(env, GH_TOKEN=self.token, GH_PROMPT_DISABLED='1')
             args = ('-c', 'credential.helper=!/usr/bin/gh auth git-credential', *args)
-        return execute(['git', *args], env, self.root, data, output, timeout=timeout)
+        return execute(['git', *args], env, cwd or self.root, data, output, timeout=timeout, limit=limit)
 
     def api(self, path, body=None):
         self.live()
@@ -191,11 +206,103 @@ class Forge:
         self.git('fetch', '--quiet', '--depth=1', '--no-tags', self.url, 'refs/heads/' + branch, remote=True)
         return self.git('rev-parse', '--verify', 'FETCH_HEAD^{commit}').decode().strip()
 
+    def source_url(self, repo):
+        return 'https://github.com/' + repo + '.git'
+
+    def source(self, req, pack):
+        """Read-only snapshot of an operator-approved source. Never touches the publish repository."""
+        check(set(req) <= {'action', 'id', 'pr'} and req.get('pr') is None, 'invalid source request')
+        entry = self.sources.get(req.get('id')) if isinstance(req.get('id'), str) else None
+        check(entry is not None, 'source not approved')
+        repo, url = entry['repository'], self.source_url(entry['repository'])
+        # A fresh bare repository per request keeps source objects out of the signing repository.
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            work = Path(scratch)
+
+            def g(*args, **kw):
+                return self.git(*args, cwd=work, limit=MAX_SOURCE_PACK, **kw)
+
+            def fetch(*refs, depth):
+                g('fetch', '--quiet', f'--depth={depth}', '--no-tags', '--no-recurse-submodules', url, *refs,
+                  remote=True, timeout=SOURCE_TIMEOUT)
+
+            g('init', '--bare', '--quiet')
+            for name, value in [('core.hooksPath', '/dev/null'), ('http.followRedirects', 'false'),
+                                ('protocol.allow', 'never'), ('protocol.https.allow', 'always'),
+                                ('fetch.recurseSubmodules', 'false'), ('submodule.recurse', 'false')]:
+                g('config', '--local', name, value)
+            info = dict(id=req['id'], repository=repo)
+            if 'commit' in entry:
+                commit = entry['commit']
+                fetch(commit, depth=1)
+                check(g('rev-parse', '--verify', 'FETCH_HEAD^{commit}').decode().strip() == commit,
+                      'source did not match the approved commit')
+                info.update(kind='commit', commit=commit, tree=g('rev-parse', commit + '^{tree}').decode().strip())
+                revs, shallow = [commit], [commit]
+            else:
+                pull = entry['pull']
+                pr = self.api(f"repos/{repo}/pulls/{pull['number']}")
+                head, base = pr.get('head') or {}, pr.get('base') or {}
+                check(pr.get('state') == 'open' and pr.get('number') == pull['number'] and not pr.get('merged')
+                      and base.get('ref') == pull['base'] and head.get('sha') == pull['head']
+                      and (head.get('repo') or {}).get('full_name') == repo
+                      and (base.get('repo') or {}).get('full_name') == repo,
+                      'pull request does not match the approved snapshot')
+                bases = []
+                for depth in SOURCE_DEPTHS:
+                    fetch('+refs/heads/' + pull['base'] + ':refs/snapshot/base', depth=depth)
+                    fetch('+' + pull['head'] + ':refs/snapshot/head', depth=depth)
+                    check(g('rev-parse', 'refs/snapshot/head').decode().strip() == pull['head'],
+                          'pull request head did not match')
+                    try:
+                        bases = g('merge-base', '--all', 'refs/snapshot/base', 'refs/snapshot/head').decode().split()
+                    except Refused:
+                        bases = []
+                    if bases:
+                        break
+                check(bases, 'merge base not found within bounds')
+                check(len(bases) == 1, 'ambiguous merge base')
+                merge_base = bases[0]
+                tip = g('rev-parse', 'refs/snapshot/base').decode().strip()
+                # Cross-check the shallow-history answer against the provider's full-graph answer.
+                compare = self.api(f"repos/{repo}/compare/{urllib.parse.quote(pull['base'], safe='/')}...{pull['head']}")
+                check((compare.get('merge_base_commit') or {}).get('sha') == merge_base
+                      and (compare.get('base_commit') or {}).get('sha') == tip,
+                      'merge base could not be verified or base moved')
+                listing = g('rev-list', '--boundary', 'refs/snapshot/head', '^' + merge_base).decode().split()
+                commits = [item for item in listing if not item.startswith('-')]
+                check({item[1:] for item in listing if item.startswith('-')} == {merge_base}
+                      and 0 < len(commits) <= MAX_SOURCE_COMMITS, 'unsupported pull request history')
+                shallow = [merge_base] if g('rev-list', '--parents', '-n1', merge_base).decode().split()[1:] else []
+                # Pack only the PR range and its merge base, with no older history.
+                (work / 'shallow').write_text(''.join(item + '\n' for item in shallow))
+                with tempfile.TemporaryFile() as diff:
+                    g('diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames',
+                      merge_base, pull['head'], output=diff)
+                    size, digest = diff.tell(), hashlib.sha256()
+                    check(0 < size <= MAX_SOURCE_DIFF, 'pull request diff empty or too large')
+                    diff.seek(0)
+                    for block in iter(lambda: diff.read(262144), b''):
+                        digest.update(block)
+                info.update(kind='pull', number=pull['number'], head=pull['head'], base=pull['base'],
+                            base_commit=tip, merge_base=merge_base, commits=len(commits),
+                            tree=g('rev-parse', pull['head'] + '^{tree}').decode().strip(),
+                            merge_base_tree=g('rev-parse', merge_base + '^{tree}').decode().strip(),
+                            diff_sha256=digest.hexdigest(), diff_bytes=size)
+                revs = [pull['head'], merge_base]
+            info['shallow'] = shallow
+            g('pack-objects', '--stdout', '--revs', data=''.join(r + '\n' for r in revs).encode(), output=pack)
+            check(0 < pack.tell() <= MAX_SOURCE_PACK, 'source too large')
+            return dict(info, size=pack.tell())
+
     def dispatch(self, req, patch, pack):
         self.live()
+        action = req['action']
+        if action == 'source':
+            return self.source(req, pack)
+        check('id' not in req, 'request refused')
         number = req.get('pr')
         branch, parent = self.pull(number) if number is not None else (self.branch, None)
-        action = req['action']
         if action == 'publish' and self.repair is not None:
             check(number == self.repair['number'] and branch == self.repair['branch']
                   and parent == self.repair['head'], 'expected the original rejected draft and head')
@@ -203,7 +310,7 @@ class Forge:
         if number is not None:
             info.update(pr_url=f'https://github.com/{self.repo}/pull/{number}', head=parent)
         if action == 'status':
-            return info
+            return dict(info, sources=sorted(self.sources)) if self.sources else info
         check(action in ('checkout', 'publish'))
         source = branch if number is not None else self.base
         head = self.fetch(source)
@@ -277,6 +384,32 @@ class Forge:
         return self.git('commit-tree', '-S', tree, '-p', head, data=body.encode()).decode().strip()
 
 
+def parse_sources(raw):
+    """Operator policy only. Anything not listed exactly is denied."""
+    if raw is None:
+        return {}
+    check(isinstance(raw, dict) and len(raw) <= MAX_SOURCES, 'invalid source policy')
+    parsed = {}
+    for sid, entry in raw.items():
+        check(isinstance(sid, str) and re.fullmatch(SOURCE_ID, sid, re.ASCII) and isinstance(entry, dict),
+              'invalid source policy')
+        repo = entry.get('repository')
+        check(isinstance(repo, str) and re.fullmatch(REPO, repo, re.ASCII)
+              and not any(part in ('.', '..') for part in repo.split('/')), 'invalid source policy')
+        if set(entry) == {'repository', 'commit'}:
+            check(isinstance(entry['commit'], str) and re.fullmatch(OID, entry['commit']), 'invalid source policy')
+        else:
+            pull = entry.get('pull')
+            check(set(entry) == {'repository', 'pull'} and isinstance(pull, dict)
+                  and set(pull) == {'number', 'head', 'base'} and type(pull['number']) is int
+                  and 0 < pull['number'] < 10**10 and isinstance(pull['head'], str)
+                  and re.fullmatch(OID, pull['head']) and isinstance(pull['base'], str)
+                  and re.fullmatch(BASE_REF, pull['base'], re.ASCII) and '..' not in pull['base']
+                  and '//' not in pull['base'] and not pull['base'].endswith(('/', '.lock')), 'invalid source policy')
+        parsed[sid] = entry
+    return parsed
+
+
 def peer(conn, expected):
     _, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     check(uid == expected, 'unexpected socket peer')
@@ -293,8 +426,8 @@ def send(stream, obj):
     stream.flush()
 
 
-def transfer(src, dest, size):
-    check(type(size) is int and 0 < size <= MAX_PACK)
+def transfer(src, dest, size, limit=MAX_PACK):
+    check(type(size) is int and 0 < size <= limit)
     while size:
         block = src.read(min(size, 262144))
         check(block, 'incomplete checkout')
@@ -364,6 +497,54 @@ def install(path, info, stream):
     git('checkout', '--quiet', '-b', info['branch'], info['head'])
 
 
+def install_source(path, info, stream):
+    """Materialize a verified read-only snapshot. Nothing here can publish."""
+    check(re.fullmatch(OID, info.get('tree', '')) and info.get('kind') in ('commit', 'pull')
+          and all(re.fullmatch(OID, item) for item in info['shallow']), 'invalid source response')
+    parent = path.resolve().parent
+    check(parent.is_dir(), 'target directory parent is missing')
+    inside = subprocess.run(['git', '-C', str(parent), 'rev-parse', '--is-inside-work-tree'],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=os.environ)
+    check(inside.returncode != 0, 'do not place a source checkout inside a Git work tree')
+    path.mkdir()
+    env = dict(PATH=os.environ.get('PATH', '/usr/bin:/bin'), LANG='C.UTF-8', HOME=str(path),
+               GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_TERMINAL_PROMPT='0')
+
+    def git(*args, output=subprocess.PIPE):
+        return execute(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false', *args],
+                       env, path, output=output)
+
+    git('init', '--quiet', '--template=')
+    git('config', '--local', 'core.hooksPath', '/dev/null')
+    (path / '.git/shallow').write_text(''.join(item + '\n' for item in info['shallow']))
+    with tempfile.TemporaryFile() as pack:
+        transfer(stream, pack, info['size'], MAX_SOURCE_PACK)
+        pack.seek(0)
+        subprocess.run(['git', 'index-pack', '--stdin', '--strict'], stdin=pack, cwd=path, env=env, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+    head = info['commit'] if info['kind'] == 'commit' else info['head']
+    check(re.fullmatch(OID, head) and git('cat-file', '-t', head).strip() == b'commit'
+          and git('rev-parse', head + '^{tree}').decode().strip() == info['tree'], 'source verification failed')
+    if info['kind'] == 'pull':
+        base = info['merge_base']
+        check(re.fullmatch(OID, base) and git('rev-parse', base + '^{tree}').decode().strip() == info['merge_base_tree']
+              and git('rev-list', '--count', head, '^' + base).decode().strip() == str(info['commits']),
+              'source verification failed')
+        execute(['git', 'merge-base', '--is-ancestor', base, head], env, path)
+        git('update-ref', 'refs/source/merge-base', base)
+        with tempfile.TemporaryFile() as diff:
+            git('diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames',
+                base, head, output=diff)
+            diff.seek(0)
+            digest, size = hashlib.sha256(), 0
+            for block in iter(lambda: diff.read(262144), b''):
+                digest.update(block)
+                size += len(block)
+        check(digest.hexdigest() == info['diff_sha256'] and size == info['diff_bytes'], 'source verification failed')
+    git('update-ref', 'refs/source/head', head)
+    git('checkout', '--quiet', '--detach', head)
+
+
 def client():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
@@ -375,8 +556,13 @@ def client():
         if name == 'publish':
             cmd.add_argument('-m', '--message', required=True)
             cmd.add_argument('--body-file', type=Path)
+    cmd = actions.add_parser('source', help='read-only snapshot of an operator-approved source ID')
+    cmd.add_argument('id')
+    cmd.add_argument('directory', type=Path)
     args = parser.parse_args()
-    req = dict(action=args.action, pr=args.pr)
+    req = dict(action=args.action, pr=getattr(args, 'pr', None))
+    if args.action == 'source':
+        req = dict(action='source', id=args.id)
     patch = b''
     if args.action == 'publish':
         def git(*args):
@@ -402,6 +588,8 @@ def client():
             check('error' not in info, info.get('error'))
             if args.action == 'checkout':
                 install(args.directory, info, stream)
+            elif args.action == 'source':
+                install_source(args.directory, info, stream)
             print(json.dumps(info))
 
 
