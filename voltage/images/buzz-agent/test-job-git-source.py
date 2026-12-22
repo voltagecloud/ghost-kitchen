@@ -14,7 +14,7 @@ import contextlib
 import time
 from unittest.mock import patch
 
-source = Path('/usr/local/bin/buzz-job-git')
+source = Path(os.environ.get('JOB_GIT_UNDER_TEST') or '/usr/local/bin/buzz-job-git')
 if not source.exists():
     source = Path(__file__).with_name('job-git.py')
 lib = runpy.run_path(str(source))
@@ -334,6 +334,100 @@ with tempfile.TemporaryDirectory() as tmp:
     Local.prs[('org/cc', 7)] = pull_record('org/cc', 7, cc_head, 'master')
     refused(fetch_source, make('cc', sources={'cc': dict(repository='org/cc', pull=dict(
         number=7, head=cc_head, base='master'))}), 'cc', root / 'cc-out')
+
+    # Deep history: the merge base is not a root and sits past the first depth cutoff on both sides.
+    def deep_repo(name, side=63, base_extra=0, mutate=None):
+        w = root / (name + '-work')
+        w.mkdir()
+        git(w, 'init', '-q', '-b', 'master')
+        (w / 'f').write_text('0\n')
+        commit(w, 'root')
+        (w / 'f').write_text('1\n')
+        mb = commit(w, 'base parent')
+        (w / 'f').write_text('2\n')
+        mb = commit(w, 'merge base')
+        git(w, 'checkout', '-q', '-b', 'feature')
+        for i in range(side):
+            (w / 'p').write_text(str(i))
+            commit(w, 'p%d' % i)
+        head = sha(w, 'rev-parse', 'HEAD')
+        git(w, 'checkout', '-q', 'master')
+        for i in range(side + base_extra):
+            (w / 'm').write_text(str(i))
+            commit(w, 'm%d' % i)
+        publish_bare(w, root / (name + '.git'))
+        git(root / (name + '.git'), 'update-ref', 'refs/heads/feature', head)
+        Local.remotes['org/' + name] = root / (name + '.git')
+        Local.prs[('org/' + name, 9)] = pull_record('org/' + name, 9, head, 'master')
+        return mb, head, dict(repository='org/' + name, pull=dict(number=9, head=head, base='master'))
+
+    deep_base, deep_head, deep_policy = deep_repo('deep')
+    deep_forge = make('deep', sources={'deep': deep_policy})
+    deep_info = fetch_source(deep_forge, 'deep', root / 'deep-out')
+    assert deep_info['merge_base'] == deep_base and deep_info['shallow'] == [deep_base]
+    assert sha(root / 'deep-out', 'rev-list', '--count', '--all') == str(deep_info['commits'] + 1)
+
+    # The PR advances after the first metadata read and during the fetch: the pack is not released.
+    class Moving(Local):
+        calls = 0
+
+        def git(self, *args, **kw):
+            if 'fetch' in args and self.calls == 0:
+                self.calls += 1
+                Local.prs[('org/tf', 1344)] = pull_record('org/tf', 1344, '7' * 40, 'master')
+            return super().git(*args, **kw)
+    moving = Moving(root / 'private-main', dict(expires=int(time.time()) + 3600, repository='org/project', base='main',
+                    branch='order-up/pa-abcd-abcd', token='disposable-fixture', sources={'tf-pr': sources['tf-pr']},
+                    identity=dict(name='Fixture', email='fixture@example.com', ssh_signing_key=key.read_text())))
+    saved_pr = Local.prs[('org/tf', 1344)]
+    try:
+        refused(fetch_source, moving, 'tf-pr', root / 'moving-out')
+    finally:
+        Local.prs[('org/tf', 1344)] = saved_pr
+    assert moving.calls == 1 and not (root / 'moving-out').exists()
+
+    # Unequal criss-cross: a second best base is hidden past the depth cutoff on a longer path.
+    xc = root / 'xc-work'
+    xc.mkdir()
+    git(xc, 'init', '-q', '-b', 'master')
+    (xc / 'f').write_text('0\n')
+    r0 = commit(xc, 'root')
+    git(xc, 'checkout', '-q', '-b', 'a')
+    (xc / 'a').write_text('a\n')
+    a1 = commit(xc, 'a1')
+    git(xc, 'checkout', '-q', '-b', 'b', r0)
+    (xc / 'b').write_text('b\n')
+    b1 = commit(xc, 'b1')
+
+    def chain(branch, start, count, label):
+        git(xc, 'checkout', '-q', '-B', branch, start)
+        for i in range(count):
+            (xc / label).write_text(str(i))
+            commit(xc, label + str(i))
+        return sha(xc, 'rev-parse', 'HEAD')
+    top_t = chain('tchain', b1, 100, 't')
+    top_h = chain('hchain', b1, 100, 'h')
+    git(xc, 'checkout', '-q', '-B', 'master', a1)
+    git(xc, *IDENT, 'merge', '-q', '--no-ff', '-m', 'base merge', top_t)
+    git(xc, 'checkout', '-q', '-B', 'feature', a1)
+    git(xc, *IDENT, 'merge', '-q', '--no-ff', '-m', 'head merge', top_h)
+    xc_head = sha(xc, 'rev-parse', 'HEAD')
+    assert set(sha(xc, 'merge-base', '--all', 'master', 'feature').split()) == {a1, b1}
+    publish_bare(xc, root / 'xc.git')
+    Local.remotes['org/xc'] = root / 'xc.git'
+    Local.prs[('org/xc', 3)] = pull_record('org/xc', 3, xc_head, 'master')
+    xc_policy = dict(repository='org/xc', pull=dict(number=3, head=xc_head, base='master'))
+    refused(fetch_source, make('xc', sources={'xc': xc_policy}), 'xc', root / 'xc-out')
+    # With the depth ladder cut to the first rung the answer cannot be proven, so it is refused too.
+    xc_forge = make('xc-short', sources={'xc': xc_policy})
+    with patch.dict(xc_forge.source.__globals__, {'SOURCE_DEPTHS': (64,)}):
+        refused(fetch_source, xc_forge, 'xc', root / 'xc-short-out')
+
+    # The listing is written to a size-limited file, so an oversized commit list is refused while it is read.
+    wide_forge = make('wide', sources=sources)
+    with patch.dict(wide_forge.source.__globals__, {'MAX_BOUNDARY_BYTES': 100}):
+        refused(fetch_source, wide_forge, 'tf-pr', root / 'wide-out')
+    assert not (root / 'wide-out').exists()
 
     # Size bound and fetch bound.
     small = make('small', sources=sources)

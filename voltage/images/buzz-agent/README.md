@@ -472,9 +472,15 @@ the entries are not defaults):
 
 For a `pull` entry the provider fetches the base branch and the exact head SHA
 with bounded depth (64, 512, then 4096 commits), requires exactly one merge base
-and cross-checks it, and the base tip, against GitHub's compare API. It refuses
-an ambiguous base, a base that moved during the request and history that is not a
-plain range above the merge base. The snapshot holds the head, every commit from
+and cross-checks it, and the base tip, against GitHub's compare API. A base is
+accepted only when every commit hidden by the shallow boundary is an ancestor of
+it, so no unseen common ancestor can be a better base; otherwise it deepens and,
+at the limit, refuses. It refuses an ambiguous base, a base that moved during the
+request and history that is not a plain range above the merge base (at most 1000
+commits, and the listing is read through a 1 MiB size limit). The open PR,
+repository, base branch and head are checked again after packing and before the
+pack is released, so a PR that advances mid-request is refused. The pack always
+cuts at the merge base, even when it has older parents. The snapshot holds the head, every commit from
 the merge base to the head, and the merge base commit with its trees, but no
 older history and none of the newer base commits. Newer base commits stay
 available through `checkout`. The reply carries the head, base branch, base tip
@@ -545,18 +551,22 @@ approved`. Run `test-job-git-source.py` for the offline version of these checks.
 ##### Helm for the Terraform sandbox only
 
 Approved scope: Helm 3.17.3 for the Terraform job's sandbox, nothing global.
-Install it under that job's `$HOME` and not on the image `PATH`:
+`terraform-helm.sh` pins the official SHA-256 of the 3.17.3 `linux-arm64` and
+`linux-amd64` tarballs (from `https://get.helm.sh/helm-v3.17.3-linux-ARCH.tar.gz.sha256sum`).
+The operator supplies the official tarball as an input to that job only, and the
+job runs:
 
 ```sh
-mkdir -p "$HOME/.local/helm-3.17.3" && cd "$HOME/.local/helm-3.17.3"
-# tarball and checksum file from the official 3.17.3 release for this architecture
-sha256sum -c helm-v3.17.3-linux-arm64.tar.gz.sha256sum   # must print OK
-tar -xzf helm-v3.17.3-linux-arm64.tar.gz --strip-components=1 linux-arm64/helm
-PATH="$HOME/.local/helm-3.17.3:$PATH" helm version --short
+sh terraform-helm.sh /path/to/helm-v3.17.3-linux-arm64.tar.gz "$HOME/.local/helm-3.17.3"
+"$HOME/.local/helm-3.17.3/helm" version --short
 ```
 
-This change does not ship the tarball or its checksum, and it does not assume the
-tools sandbox has network access. See the remaining work below.
+The script copies the input, checks the pinned checksum on the copy, and only then
+extracts the single `helm` member and runs it. A missing, symlinked, corrupt or
+wrong-architecture input exits non-zero before anything is extracted or run. The
+destination must be under `$HOME`; nothing is placed on the image `PATH`.
+`test-terraform-helm.py` covers these cases offline. The script is not copied
+into the image by this change.
 
 ##### Remaining before this is usable
 
@@ -566,9 +576,9 @@ tools sandbox has network access. See the remaining work below.
   this change.
 - Release: build and roll out a new `buzz-agent` image. `job-git.py` is already
   packaged as `buzz-job-git`; no Dockerfile change is needed.
-- Helm: decide how the verified 3.17.3 tarball and its checksum reach the
-  Terraform sandbox, for example the job's input or a private-image path used
-  only for that project. The checksum must be copied from the official release.
+- Helm: deliver the official 3.17.3 tarball and `terraform-helm.sh` to the
+  Terraform job as inputs (for example a private-image path used only for that
+  project). The pinned checksums were taken from the official release files.
 - Terraform PRs stay untouched; the replacement for #1344 is a separate publish.
 
 ### Depot build cache

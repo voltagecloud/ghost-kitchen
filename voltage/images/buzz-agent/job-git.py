@@ -33,6 +33,8 @@ MAX_SOURCE_PACK = 256 * 1024 * 1024
 MAX_SOURCE_DIFF = 256 * 1024 * 1024
 MAX_SOURCE_COMMITS = 1000
 SOURCE_DEPTHS = (64, 512, 4096)
+MAX_BOUNDARY = 20000
+MAX_BOUNDARY_BYTES = 1024 * 1024
 SOURCE_TIMEOUT = 240
 
 
@@ -241,13 +243,29 @@ class Forge:
                 revs, shallow = [commit], [commit]
             else:
                 pull = entry['pull']
-                pr = self.api(f"repos/{repo}/pulls/{pull['number']}")
-                head, base = pr.get('head') or {}, pr.get('base') or {}
-                check(pr.get('state') == 'open' and pr.get('number') == pull['number'] and not pr.get('merged')
-                      and base.get('ref') == pull['base'] and head.get('sha') == pull['head']
-                      and (head.get('repo') or {}).get('full_name') == repo
-                      and (base.get('repo') or {}).get('full_name') == repo,
-                      'pull request does not match the approved snapshot')
+                def pull_current():
+                    pr = self.api(f"repos/{repo}/pulls/{pull['number']}")
+                    head, base = pr.get('head') or {}, pr.get('base') or {}
+                    check(pr.get('state') == 'open' and pr.get('number') == pull['number'] and not pr.get('merged')
+                          and base.get('ref') == pull['base'] and head.get('sha') == pull['head']
+                          and (head.get('repo') or {}).get('full_name') == repo
+                          and (base.get('repo') or {}).get('full_name') == repo,
+                          'pull request does not match the approved snapshot')
+
+                def covered(merge_base):
+                    # Every commit hidden by the shallow boundary must be an ancestor of the base,
+                    # so no unseen common ancestor can be a better base.
+                    text = (work / 'shallow').read_bytes() if (work / 'shallow').exists() else b''
+                    check(len(text) <= MAX_BOUNDARY_BYTES, 'merge base not provable within bounds')
+                    edge = text.decode('ascii', 'strict').split()
+                    check(len(edge) <= MAX_BOUNDARY and all(re.fullmatch(OID, item) for item in edge),
+                          'merge base not provable within bounds')
+                    if not edge:
+                        return True
+                    stdin = ''.join(item + '\n' for item in edge) + '^' + merge_base + '\n'
+                    return not g('rev-list', '--max-count=1', '--stdin', data=stdin.encode())
+
+                pull_current()
                 bases = []
                 for depth in SOURCE_DEPTHS:
                     fetch('+refs/heads/' + pull['base'] + ':refs/snapshot/base', depth=depth)
@@ -258,9 +276,10 @@ class Forge:
                         bases = g('merge-base', '--all', 'refs/snapshot/base', 'refs/snapshot/head').decode().split()
                     except Refused:
                         bases = []
-                    if bases:
+                    if bases and (len(bases) > 1 or covered(bases[0])):
                         break
-                check(bases, 'merge base not found within bounds')
+                    bases = []
+                check(bases, 'merge base not found or not provable within bounds')
                 check(len(bases) == 1, 'ambiguous merge base')
                 merge_base = bases[0]
                 tip = g('rev-parse', 'refs/snapshot/base').decode().strip()
@@ -269,11 +288,18 @@ class Forge:
                 check((compare.get('merge_base_commit') or {}).get('sha') == merge_base
                       and (compare.get('base_commit') or {}).get('sha') == tip,
                       'merge base could not be verified or base moved')
-                listing = g('rev-list', '--boundary', 'refs/snapshot/head', '^' + merge_base).decode().split()
+                with tempfile.TemporaryFile() as ranged:
+                    self.git('rev-list', '--boundary', f'--max-count={MAX_SOURCE_COMMITS + 1}', 'refs/snapshot/head',
+                             '^' + merge_base, cwd=work, output=ranged, limit=MAX_BOUNDARY_BYTES)
+                    ranged.seek(0)
+                    listing = ranged.read(MAX_BOUNDARY_BYTES + 1)
+                check(len(listing) <= MAX_BOUNDARY_BYTES, 'unsupported pull request history')
+                listing = listing.decode('ascii', 'strict').split()
                 commits = [item for item in listing if not item.startswith('-')]
                 check({item[1:] for item in listing if item.startswith('-')} == {merge_base}
                       and 0 < len(commits) <= MAX_SOURCE_COMMITS, 'unsupported pull request history')
-                shallow = [merge_base] if g('rev-list', '--parents', '-n1', merge_base).decode().split()[1:] else []
+                # Always cut at the merge base. Its older ancestry is never shipped.
+                shallow = [merge_base]
                 # Pack only the PR range and its merge base, with no older history.
                 (work / 'shallow').write_text(''.join(item + '\n' for item in shallow))
                 with tempfile.TemporaryFile() as diff:
@@ -293,6 +319,9 @@ class Forge:
             info['shallow'] = shallow
             g('pack-objects', '--stdout', '--revs', data=''.join(r + '\n' for r in revs).encode(), output=pack)
             check(0 < pack.tell() <= MAX_SOURCE_PACK, 'source too large')
+            if 'pull' in entry:
+                # The pack is released only if the PR is still the approved, open snapshot.
+                pull_current()
             return dict(info, size=pack.tell())
 
     def dispatch(self, req, patch, pack):
