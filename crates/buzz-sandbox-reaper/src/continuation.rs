@@ -500,6 +500,9 @@ fn refusal_text(reply: &Value, now: u64) -> String {
             None => "Every work account in this worker's list is at its usage limit. Mention me again after one resets.".into(),
         };
     }
+    if let Some(message) = crate::connectors::notice(reply) {
+        return format!("I could not continue: {message}");
+    }
     match Refusal::notice(code) {
         Some(text) => format!("I could not continue: {text}"),
         None => RETRY_TEXT.into(),

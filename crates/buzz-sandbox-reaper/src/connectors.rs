@@ -13,6 +13,9 @@ use crate::{
 
 pub(crate) mod access;
 mod codex;
+mod diagnostics;
+
+pub(crate) use diagnostics::{notice, Catalog, Check, Probe, ProbeError, State};
 
 /// Includes queueing for the single probe slot and all eligible accounts.
 pub(crate) const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(55);
@@ -289,11 +292,7 @@ pub(crate) fn requested(text: &str) -> Apps {
 }
 
 pub(crate) trait Inventory: Send + Sync {
-    fn list<'a>(
-        &'a self,
-        namespace: &'a str,
-        account: &'a Stored,
-    ) -> BoxFuture<'a, Result<Apps, ()>>;
+    fn list<'a>(&'a self, namespace: &'a str, account: &'a Stored) -> BoxFuture<'a, Probe>;
 }
 
 #[derive(Clone, Default)]
@@ -345,13 +344,15 @@ impl Routing {
         pool: &Pool,
         required: &Apps,
         exhausted: impl Fn(&str) -> Option<Option<u64>>,
-    ) -> Result<Pool, Refusal> {
+    ) -> Result<(Pool, Option<ProbeError>), serde_json::Value> {
+        let unverified = |error| Check::Unverified(required.clone(), error).reply();
         let inventory = self
             .inventory
             .as_ref()
             .filter(|_| self.enabled(namespace))
-            .ok_or(Refusal::Inventory)?;
-        let mut unknown = false;
+            .ok_or_else(|| unverified(ProbeError::RoutingChanged))?;
+        let mut unknown = None;
+        let mut best = Catalog::new();
         let mut limited = None;
         let deadline = tokio::time::Instant::now() + PROBE_BUDGET;
         for tier in &pool.tiers {
@@ -368,25 +369,45 @@ impl Routing {
                     continue;
                 }
                 match tokio::time::timeout_at(deadline, inventory.list(namespace, account)).await {
-                    Ok(Ok(available)) if required.is_subset(&available) => matches.push(id.clone()),
-                    Ok(Ok(_)) => {}
-                    Ok(Err(())) => unknown = true,
-                    Err(_) if matches.is_empty() => return Err(Refusal::Inventory),
-                    Err(_) => break,
+                    Ok(Ok(apps)) => {
+                        if required
+                            .iter()
+                            .all(|app| apps.get(app) == Some(&State::Ready))
+                        {
+                            matches.push(id.clone());
+                        }
+                        for app in required {
+                            let state = apps.get(app).copied().unwrap_or(State::NotReported);
+                            let previous = best.entry(*app).or_insert(state);
+                            *previous = (*previous).max(state);
+                        }
+                    }
+                    Ok(Err(error)) => unknown = Some(error),
+                    Err(_) if matches.is_empty() => return Err(unverified(ProbeError::Timeout)),
+                    Err(_) => {
+                        unknown = Some(ProbeError::Timeout);
+                        break;
+                    }
                 }
             }
             if !matches.is_empty() {
-                return Ok(Pool {
-                    tiers: vec![matches],
-                });
+                return Ok((
+                    Pool {
+                        tiers: vec![matches],
+                    },
+                    unknown,
+                ));
             }
         }
-        if unknown {
-            Err(Refusal::Inventory)
+        if let Some(error) = unknown {
+            Err(unverified(error))
+        } else if !best.is_empty() {
+            // A quota hold on another account cannot explain a checked app failure.
+            Err(Check::Checked(best).reply())
         } else if let Some(reset) = limited {
-            Err(Refusal::Exhausted(reset))
+            Err(Refusal::Exhausted(reset).reply(None))
         } else {
-            Err(Refusal::MissingApps)
+            Err(Check::NoAccount(required.clone()).reply())
         }
     }
 }

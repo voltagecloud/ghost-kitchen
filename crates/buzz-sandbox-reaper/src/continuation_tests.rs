@@ -130,3 +130,16 @@ fn a_continuation_keeps_the_stopped_pods_profile() {
     stopped.service_account = Some("agent-workspace".into());
     assert!(stopped.ran_full(None), "no deny-only Sandbox configured");
 }
+
+#[test]
+fn continuation_keeps_the_sanitized_connector_failure() {
+    use crate::connectors::{App, Check, ProbeError};
+    let mut reply = Check::Unverified([App::DocuSign].into(), ProbeError::Timeout).reply();
+    reply["error"] = json!("private upstream text");
+    let notice = refusal_text(&reply, 0);
+    assert!(
+        notice.contains("DocuSign") && notice.contains("timed out"),
+        "{notice}"
+    );
+    assert!(!notice.contains("private"));
+}

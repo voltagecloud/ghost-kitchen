@@ -875,23 +875,44 @@ pub(crate) async fn resolve_binding(
             _ if auto => &pool,
             _ => return Err(Refusal::ContinuationChanged.reply(None)),
         };
-        filtered = tokio::time::timeout(
-            crate::connectors::LOOKUP_TIMEOUT,
+        use crate::connectors::{Check, ProbeError, LOOKUP_TIMEOUT};
+        let started = tokio::time::Instant::now();
+        let checked = tokio::time::timeout(
+            LOOKUP_TIMEOUT,
             policy
                 .connectors
                 .eligible(namespace, &store, candidates, required, exhausted),
         )
-        .await
-        .map_err(|_| {
-            tracing::warn!("connector inventory exceeded the route deadline");
-            Refusal::Inventory.reply(None)
-        })?
-        .map_err(|err| err.reply(None))?;
-        // A probe may overlap an owner changing the pool or reconnecting.
+        .await;
+        // A reconnect or pool edit invalidates negative evidence as well as
+        // matches. Check before logging or returning either outcome.
         let latest = Store::load(client.clone(), namespace, saved.owner).await?;
-        if latest.revision != store.revision {
-            return Err(Refusal::Inventory.reply(None));
-        }
+        let result = if latest.revision != store.revision {
+            Err(Check::Unverified(required.clone(), ProbeError::RoutingChanged).reply())
+        } else {
+            checked.unwrap_or_else(|_| {
+                Err(Check::Unverified(required.clone(), ProbeError::Timeout).reply())
+            })
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        filtered = match result {
+            Ok((pool, failure)) => {
+                tracing::info!(
+                    namespace, requested = ?required, elapsed_ms,
+                    probe_error = failure.map(ProbeError::reason),
+                    "connector routing found a matching account"
+                );
+                pool
+            }
+            Err(reply) => {
+                tracing::warn!(
+                    namespace, elapsed_ms, code = reply["code"].as_str(),
+                    check = %reply["connector_check"],
+                    "connector routing refused launch"
+                );
+                return Err(reply);
+            }
+        };
         pooling.pool = &filtered;
     }
     if let (Some(secret), Some(pin)) = (existing, current.as_ref()) {
