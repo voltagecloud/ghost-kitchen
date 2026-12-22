@@ -837,3 +837,142 @@ async fn converge_removes_recorded_gateway_after_crash_between_invite_log_and_se
     );
     assert!(log.entry(team, ada.public_key()).unwrap().is_none());
 }
+
+#[test]
+fn invite_log_refuses_growing_past_limit_and_allows_shrinking_oversized_logs() {
+    let (_dir, log) = log();
+    let ch = Uuid::new_v4();
+    let person = key();
+    let small = LogFile {
+        version: LOG_VERSION,
+        entries: vec![Entry {
+            channel: ch,
+            person,
+            gateways: vec![key()],
+            pending: InvitePendingState::None,
+        }],
+    };
+    let small_len = serde_json::to_vec(&small).unwrap().len();
+
+    let large = LogFile {
+        version: LOG_VERSION,
+        entries: vec![Entry {
+            channel: ch,
+            person,
+            gateways: (0..8).map(|_| key()).collect(),
+            pending: InvitePendingState::None,
+        }],
+    };
+    let large_len = serde_json::to_vec(&large).unwrap().len();
+    let limit = small_len + 32;
+    assert!(large_len > limit);
+
+    // Normal writes within limit succeed; a write crossing the limit is
+    // rejected before replacing the last readable file.
+    log.write_with_limit(&small, limit).unwrap();
+    let err = log.write_with_limit(&large, limit).unwrap_err();
+    assert!(err.to_string().contains("exceeds size limit"), "{err}");
+    assert_eq!(log.read_with_limit(limit).unwrap().entries.len(), 1);
+    assert_eq!(
+        log.read_with_limit(limit).unwrap().entries[0]
+            .gateways
+            .len(),
+        1
+    );
+
+    // Simulate a pre-existing oversized log written before the cap existed:
+    // it can still be read within the recovery cap, refuses non-shrinking
+    // writes, and permits strictly shrinking writes until back under limit.
+    let oversized_bytes = serde_json::to_vec(&large).unwrap();
+    fs::write(&log.path, &oversized_bytes).unwrap();
+    let loaded = log.read_with_limit(large_len * 2).unwrap();
+    assert_eq!(loaded.entries[0].gateways.len(), 8);
+
+    // Same-size / non-shrinking rewrite is rejected.
+    assert!(log.write_with_limit(&large, limit).is_err());
+
+    // Shrinking rewrite (even if still > limit) is permitted for recovery.
+    let shrunk = LogFile {
+        version: LOG_VERSION,
+        entries: vec![Entry {
+            channel: ch,
+            person,
+            gateways: large.entries[0].gateways[..5].to_vec(),
+            pending: InvitePendingState::None,
+        }],
+    };
+    assert!(serde_json::to_vec(&shrunk).unwrap().len() > limit);
+    log.write_with_limit(&shrunk, limit).unwrap();
+    assert_eq!(
+        log.read_with_limit(large_len * 2).unwrap().entries[0]
+            .gateways
+            .len(),
+        5
+    );
+
+    // Reading past the hard read ceiling still fails closed.
+    assert!(log.read_with_limit(limit).is_err());
+}
+
+#[tokio::test]
+async fn converge_resumes_pending_removal_and_shrinks_oversized_invite_log() {
+    let f = Fixture::new().await;
+    let team = f.channel("team", "stream", false, "owner");
+    let ada = f.invitee("Ada");
+    let gateway = f.bound_gateway(&ada, true);
+    let (_dir, base_log) = log();
+
+    // Invite Ada + her gateway so the gateway is genuinely a channel member,
+    // then remove Ada while leaving her gateway behind.
+    let report = f.invite(&base_log, team, ada.public_key()).await;
+    assert_eq!(report["ok"], true, "{report}");
+    assert!(f.roles(team).iter().any(|(k, _)| *k == gateway.to_hex()));
+    crate::commands::paseo::channels::remove_member(&f.client, team, &ada.public_key().to_hex())
+        .await
+        .unwrap();
+
+    // Seed an already-oversized log with Ada's entry marked `Removing` plus
+    // extra filler entries so the file starts above `max_write_bytes` while
+    // staying below `max_read_bytes`.
+    let oversized = LogFile {
+        version: LOG_VERSION,
+        entries: vec![
+            Entry {
+                channel: team,
+                person: ada.public_key(),
+                gateways: vec![gateway],
+                pending: InvitePendingState::Removing,
+            },
+            Entry {
+                channel: Uuid::new_v4(),
+                person: key(),
+                gateways: (0..4).map(|_| key()).collect(),
+                pending: InvitePendingState::None,
+            },
+        ],
+    };
+    let initial_bytes = serde_json::to_vec(&oversized).unwrap();
+    fs::write(&base_log.path, &initial_bytes).unwrap();
+    let tight_limit = initial_bytes.len() - 64;
+    let log = base_log.with_limits(tight_limit, initial_bytes.len() * 2);
+
+    // `converge` resumes the `Removing` entry without stalling on the size
+    // cap, removes the gateway on the relay, and shrinks the on-disk log.
+    let report = converge(&f.client, None, &log).await.unwrap();
+    assert_eq!(
+        report["results"][0]["removed"][0]["status"], "removed",
+        "{report}"
+    );
+    assert!(
+        !f.roles(team).iter().any(|(k, _)| *k == gateway.to_hex()),
+        "gateway must be removed even when the log started oversized"
+    );
+    assert!(log.entry(team, ada.public_key()).unwrap().is_none());
+    let after_bytes = fs::read(&log.path).unwrap();
+    assert!(
+        after_bytes.len() < initial_bytes.len(),
+        "log must shrink after completing pending removal ({} -> {})",
+        initial_bytes.len(),
+        after_bytes.len()
+    );
+}

@@ -734,6 +734,18 @@ const ORDER_UP_BIND_MARKER_SUFFIX: &str = " -->";
 // Allow the receiver to wait for a worker node, its storage driver and a journal.
 // Keep this above the hosted 210s bind budget plus the controller process timeout.
 const ORDER_UP_JOB_BIND_TIMEOUT: Duration = Duration::from_secs(240);
+/// Generous ceiling for the local Order Up bind bearer token file (16 KiB).
+const ORDER_UP_JOB_BIND_TOKEN_MAX_BYTES: usize = 16 * 1024;
+
+static ORDER_UP_JOB_BIND_CLIENT: std::sync::LazyLock<Result<reqwest::Client, String>> =
+    std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(ORDER_UP_JOB_BIND_TIMEOUT)
+            .build()
+            .map_err(|err| format!("building job-bind HTTP client: {err}"))
+    });
 
 /// Strip a leading single-use Order Up bind marker line (`<!-- order-up-bind:<32-hex> -->`)
 /// so the opaque correlation token never enters the channel message or agent prompt.
@@ -787,12 +799,9 @@ async fn notify_order_up_job_bind(
                 .into(),
         ));
     }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(ORDER_UP_JOB_BIND_TIMEOUT)
-        .build()
-        .map_err(|err| CliError::Other(format!("building job-bind HTTP client: {err}")))?;
+    let client = ORDER_UP_JOB_BIND_CLIENT
+        .as_ref()
+        .map_err(|err| CliError::Other(err.clone()))?;
     let body = json!({
         "nonce": nonce,
         "agent": agent.to_hex(),
@@ -804,13 +813,36 @@ async fn notify_order_up_job_bind(
         .header("x-order-up-local", "1")
         .json(&body);
     let bind_token = if let Ok(path) = std::env::var(ORDER_UP_JOB_BIND_TOKEN_FILE_ENV) {
-        let trimmed_path = path.trim();
+        let trimmed_path = path.trim().to_owned();
         if trimmed_path.is_empty() {
             None
         } else {
-            let raw = std::fs::read_to_string(trimmed_path).map_err(|err| {
+            let raw = tokio::task::spawn_blocking(move || -> Result<String, CliError> {
+                use std::io::Read;
+                let file = std::fs::File::open(&trimmed_path).map_err(|err| {
+                    CliError::Other(format!("reading {ORDER_UP_JOB_BIND_TOKEN_FILE_ENV}: {err}"))
+                })?;
+                let mut buf = Vec::new();
+                file.take(ORDER_UP_JOB_BIND_TOKEN_MAX_BYTES as u64 + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|err| {
+                        CliError::Other(format!(
+                            "reading {ORDER_UP_JOB_BIND_TOKEN_FILE_ENV}: {err}"
+                        ))
+                    })?;
+                if buf.len() > ORDER_UP_JOB_BIND_TOKEN_MAX_BYTES {
+                    return Err(CliError::Other(format!(
+                        "{ORDER_UP_JOB_BIND_TOKEN_FILE_ENV} exceeds {ORDER_UP_JOB_BIND_TOKEN_MAX_BYTES} bytes"
+                    )));
+                }
+                String::from_utf8(buf).map_err(|err| {
+                    CliError::Other(format!("reading {ORDER_UP_JOB_BIND_TOKEN_FILE_ENV}: {err}"))
+                })
+            })
+            .await
+            .map_err(|err| {
                 CliError::Other(format!("reading {ORDER_UP_JOB_BIND_TOKEN_FILE_ENV}: {err}"))
-            })?;
+            })??;
             let token = raw.trim().to_owned();
             (!token.is_empty()).then_some(token)
         }

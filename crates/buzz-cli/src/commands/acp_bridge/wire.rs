@@ -104,26 +104,36 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 
 /// Classify one JSON-RPC text frame.
 pub(crate) fn classify(text: &str) -> Inbound {
-    let msg: Value = match serde_json::from_str(text) {
-        Ok(msg) => msg,
+    let mut obj = match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(obj)) => obj,
+        Ok(_) => {
+            return Inbound::Invalid {
+                id: Value::Null,
+                code: INVALID_REQUEST,
+                message: "jsonrpc: missing or invalid version".into(),
+            };
+        }
         Err(e) => {
             return Inbound::Invalid {
                 id: Value::Null,
                 code: PARSE_ERROR,
                 message: format!("parse error: {e}"),
-            }
+            };
         }
     };
-    if !msg.is_object() || msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Inbound::Invalid {
-            id: msg.get("id").cloned().unwrap_or(Value::Null),
+            id: obj.remove("id").unwrap_or(Value::Null),
             code: INVALID_REQUEST,
             message: "jsonrpc: missing or invalid version".into(),
         };
     }
-    let id = msg.get("id").cloned();
-    let method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let id = obj.remove("id");
+    let method = match obj.remove("method") {
+        Some(Value::String(method)) => Some(method),
+        _ => None,
+    };
+    let params = obj.remove("params").unwrap_or(Value::Null);
     match (method, id) {
         (Some(method), Some(id)) => Inbound::Request { id, method, params },
         (Some(method), None) => Inbound::Notification { method, params },
@@ -301,6 +311,45 @@ mod tests {
         assert!(matches!(
             classify("{\"id\":1,\"method\":\"initialize\"}"),
             Inbound::Invalid {
+                code: INVALID_REQUEST,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify("[1,2,3]"),
+            Inbound::Invalid {
+                id: Value::Null,
+                code: INVALID_REQUEST,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn classify_moves_request_notification_and_response_fields() {
+        match classify(r#"{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"k":"v"}}"#) {
+            Inbound::Request { id, method, params } => {
+                assert_eq!(id, json!(7));
+                assert_eq!(method, "session/prompt");
+                assert_eq!(params, json!({"k": "v"}));
+            }
+            other => panic!("expected Request, got {other:?}"),
+        }
+        match classify(r#"{"jsonrpc":"2.0","method":"session/cancel"}"#) {
+            Inbound::Notification { method, params } => {
+                assert_eq!(method, "session/cancel");
+                assert_eq!(params, Value::Null);
+            }
+            other => panic!("expected Notification, got {other:?}"),
+        }
+        assert!(matches!(
+            classify(r#"{"jsonrpc":"2.0","id":7,"result":{}}"#),
+            Inbound::Response
+        ));
+        assert!(matches!(
+            classify(r#"{"jsonrpc":"2.0","method":123}"#),
+            Inbound::Invalid {
+                id: Value::Null,
                 code: INVALID_REQUEST,
                 ..
             }

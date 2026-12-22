@@ -7,7 +7,7 @@ use nostr::{EventBuilder, JsonUtil, Keys, Kind, SecretKey, Tag};
 use sha2::{Digest, Sha256};
 
 /// Role of a derived identity; part of the derivation so roles never collide.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     Owner,
     Human,
@@ -97,19 +97,38 @@ pub fn nip_oa_tag(owner: &Keys, agent: &Keys) -> Tag {
     .expect("auth tag is well-formed")
 }
 
+/// SHA-256 hex digest of an empty payload (`&[]`), reused for every GET request.
+const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 /// NIP-98 `Authorization` header value for one request.
 pub fn nip98_header(keys: &Keys, method: &str, url: &str, body: &[u8]) -> String {
+    let mut nonce_buf = uuid::Uuid::encode_buffer();
+    let nonce = uuid::Uuid::new_v4()
+        .hyphenated()
+        .encode_lower(&mut nonce_buf);
+    let mut payload_buf = [0u8; 64];
+    let payload: &str = if body.is_empty() {
+        EMPTY_SHA256_HEX
+    } else {
+        hex::encode_to_slice(Sha256::digest(body), &mut payload_buf)
+            .expect("sha256 digest is 32 bytes");
+        std::str::from_utf8(&payload_buf).expect("hex is valid ascii")
+    };
     let tags = [
         Tag::parse(["u", url]).expect("u tag"),
         Tag::parse(["method", method]).expect("method tag"),
-        Tag::parse(["nonce", &uuid::Uuid::new_v4().to_string()]).expect("nonce tag"),
-        Tag::parse(["payload", &hex::encode(Sha256::digest(body))]).expect("payload tag"),
+        Tag::parse(["nonce", nonce]).expect("nonce tag"),
+        Tag::parse(["payload", payload]).expect("payload tag"),
     ];
     let event = EventBuilder::new(Kind::Custom(27235), "")
         .tags(tags)
         .sign_with_keys(keys)
         .expect("sign NIP-98 event");
-    format!("Nostr {}", B64.encode(event.as_json()))
+    let json = event.as_json();
+    let mut out = String::with_capacity(6 + json.len().div_ceil(3) * 4);
+    out.push_str("Nostr ");
+    B64.encode_string(json.as_bytes(), &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -125,5 +144,25 @@ mod tests {
         assert_eq!(channel_id("run", 0, 3), channel_id("run", 0, 3));
         assert_ne!(channel_id("run", 0, 3), channel_id("run", 1, 3));
         assert!(uuid::Uuid::parse_str(&channel_id("run", 0, 0)).is_ok());
+    }
+
+    #[test]
+    fn nip98_header_encodes_valid_signed_event_for_empty_and_nonempty_body() {
+        let k = keys("run", Role::Human, 0);
+        for (method, body) in [
+            ("GET", b"".as_slice()),
+            ("POST", b"{\"ok\":true}".as_slice()),
+        ] {
+            let header = nip98_header(&k, method, "https://relay.example/query", body);
+            let b64 = header.strip_prefix("Nostr ").expect("Nostr prefix");
+            let raw = B64.decode(b64).expect("valid base64");
+            let ev = nostr::Event::from_json(raw).expect("valid nostr event");
+            ev.verify().expect("valid signature");
+            let expected_hash = hex::encode(Sha256::digest(body));
+            assert!(ev
+                .tags
+                .iter()
+                .any(|t| t.as_slice() == ["payload", expected_hash.as_str()]));
+        }
     }
 }

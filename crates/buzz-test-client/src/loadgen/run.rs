@@ -1,7 +1,7 @@
 //! Drives the simulated population through the scenario's ramp.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use buzz_core::kind::{
@@ -14,7 +14,7 @@ use buzz_core::observer::{
 use buzz_ws_client::{NostrWsConnection, RelayMessage, WsClientError};
 use nostr::{Event, EventBuilder, Filter, Keys, Kind, PublicKey, Tag, Timestamp};
 use serde_json::{json, Value};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::watch;
 
 use super::desktop;
 use super::identity::{self, Role};
@@ -65,7 +65,7 @@ pub(super) struct Shared {
     pub(super) stats: Arc<Stats>,
     pub(super) stop: watch::Receiver<bool>,
     /// Seeded thread roots per channel id, resolved lazily by whichever client needs them first.
-    roots: Mutex<HashMap<String, Arc<Vec<String>>>>,
+    roots: RwLock<HashMap<String, Arc<Vec<String>>>>,
     /// Channel members and human pubkeys, built once by the first desktop
     /// client that needs them.
     pub(super) directory: tokio::sync::OnceCell<Arc<Directory>>,
@@ -75,7 +75,9 @@ pub(super) struct Shared {
 pub(super) struct Directory {
     pub(super) members: Members,
     /// Hex pubkey of every human up to the peak population, by global index.
-    pub(super) humans: Vec<String>,
+    pub(super) humans: Vec<Arc<str>>,
+    /// Channel UUIDs indexed `[community][channel]`, shared across all clients.
+    pub(super) channels: Vec<Vec<Arc<str>>>,
 }
 
 impl Shared {
@@ -91,7 +93,7 @@ impl Shared {
             net,
             stats,
             stop,
-            roots: Mutex::new(HashMap::new()),
+            roots: RwLock::new(HashMap::new()),
             directory: tokio::sync::OnceCell::new(),
         }
     }
@@ -105,14 +107,30 @@ impl Shared {
                 tokio::task::spawn_blocking(move || {
                     let humans = (0..scenario.peak().humans)
                         .map(|i| {
-                            identity::keys(&scenario.run_id, Role::Human, i)
-                                .public_key()
-                                .to_hex()
+                            Arc::from(
+                                identity::keys(&scenario.run_id, Role::Human, i)
+                                    .public_key()
+                                    .to_hex(),
+                            )
+                        })
+                        .collect();
+                    let channels = (0..scenario.shape.communities)
+                        .map(|community| {
+                            (0..scenario.shape.channels_per_community)
+                                .map(|channel| {
+                                    Arc::from(identity::channel_id(
+                                        &scenario.run_id,
+                                        community,
+                                        channel,
+                                    ))
+                                })
+                                .collect()
                         })
                         .collect();
                     Arc::new(Directory {
                         members: scenario.channel_members(),
                         humans,
+                        channels,
                     })
                 })
                 .await
@@ -551,7 +569,12 @@ pub(super) async fn roots(
     channel: &str,
     bound: Option<Duration>,
 ) -> Arc<Vec<String>> {
-    if let Some(found) = shared.roots.lock().await.get(channel) {
+    if let Some(found) = shared
+        .roots
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(channel)
+    {
         return found.clone();
     }
     let owner = identity::keys(&shared.scenario.run_id, Role::Owner, community.index);
@@ -581,8 +604,8 @@ pub(super) async fn roots(
     let found = Arc::new(found);
     shared
         .roots
-        .lock()
-        .await
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(channel.to_string(), found.clone());
     found
 }
@@ -594,6 +617,7 @@ async fn human(shared: Arc<Shared>, global: usize) {
     let profile = &scenario.human;
     let community = &shared.communities[global % shared.communities.len()];
     let keys = identity::keys(&scenario.run_id, Role::Human, global);
+    let me = keys.public_key().to_hex();
     let channels = scenario.member_channels(community.index, Role::Human, global);
     let split = scenario.wide_split(Role::Human, global);
     let peers: Vec<PublicKey> = (1..=10)
@@ -602,6 +626,43 @@ async fn human(shared: Arc<Shared>, global: usize) {
             identity::keys(&scenario.run_id, Role::Human, peer).public_key()
         })
         .collect();
+    // Pre-build static REQ frames once per client so reconnects never re-clone
+    // `channels` or `peers`; only `since` is refreshed in place.
+    let mut live_req = json!([
+        "REQ",
+        HUMAN_SUBS[0],
+        Filter::new()
+            .kinds([
+                kind(KIND_STREAM_MESSAGE),
+                kind(KIND_REACTION),
+                Kind::Custom(5),
+                Kind::Custom(40003),
+            ])
+            .custom_tags(
+                nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
+                channels.iter().map(String::as_str),
+            )
+    ]);
+    let mut mentions_req = json!([
+        "REQ",
+        HUMAN_SUBS[1],
+        human_mentions_filter(keys.public_key(), Timestamp::from(0))
+    ]);
+    let typing_req = json!([
+        "REQ",
+        HUMAN_SUBS[2],
+        Filter::new().kind(kind(KIND_TYPING_INDICATOR)).custom_tags(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
+            channels.iter().map(String::as_str),
+        )
+    ]);
+    let presence_req = json!([
+        "REQ",
+        HUMAN_SUBS[3],
+        Filter::new()
+            .kind(kind(KIND_PRESENCE_UPDATE))
+            .authors(peers)
+    ]);
     let mut rng = Rng::new(global as u64);
     let mut backoff = Backoff::new();
     let mut last_message: Option<Seen> = None;
@@ -609,45 +670,13 @@ async fn human(shared: Arc<Shared>, global: usize) {
     while let Some(mut conn) =
         connect(&shared, community, &keys, None, &mut rng, &mut backoff).await
     {
-        let since = Timestamp::now();
+        let since = Timestamp::now().as_secs();
         let subscribed = Instant::now();
-        let subs = [
-            (
-                HUMAN_SUBS[0],
-                Filter::new()
-                    .kinds([
-                        kind(KIND_STREAM_MESSAGE),
-                        kind(KIND_REACTION),
-                        Kind::Custom(5),
-                        Kind::Custom(40003),
-                    ])
-                    .custom_tags(
-                        nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
-                        channels.clone(),
-                    )
-                    .since(since),
-            ),
-            (
-                HUMAN_SUBS[1],
-                human_mentions_filter(keys.public_key(), since),
-            ),
-            (
-                HUMAN_SUBS[2],
-                Filter::new().kind(kind(KIND_TYPING_INDICATOR)).custom_tags(
-                    nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
-                    channels.clone(),
-                ),
-            ),
-            (
-                HUMAN_SUBS[3],
-                Filter::new()
-                    .kind(kind(KIND_PRESENCE_UPDATE))
-                    .authors(peers.clone()),
-            ),
-        ];
+        live_req[2]["since"] = Value::from(since);
+        mentions_req[2]["since"] = Value::from(since);
         let mut ok = true;
-        for (id, filter) in subs {
-            if let Err(e) = send_req(&mut conn, id, filter).await {
+        for req in [&live_req, &mentions_req, &typing_req, &presence_req] {
+            if let Err(e) = conn.send_raw(req).await {
                 shared
                     .stats
                     .err(Op::WsConnect, &format!("disconnected: {e}"));
@@ -719,6 +748,7 @@ async fn human(shared: Arc<Shared>, global: usize) {
                     &shared,
                     community,
                     &keys,
+                    &me,
                     &channels,
                     &mut conn,
                     &mut rng,
@@ -784,7 +814,7 @@ pub(super) struct Activity {
 /// message or reaction goes to. Without a split every channel is equally
 /// likely; with one, a wide channel gets `share` of the picks unless the
 /// member has no regular channels.
-fn pick_channel(split: Option<WideSplit>, channels: &[String], rng: &mut Rng) -> usize {
+fn pick_channel<S: AsRef<str>>(split: Option<WideSplit>, channels: &[S], rng: &mut Rng) -> usize {
     match split {
         Some(WideSplit { wide, share }) if wide > 0 && wide < channels.len() => {
             if rng.unit() < share {
@@ -833,12 +863,13 @@ impl Activity {
 
     /// Runs the first due item, if any. An error means the socket broke.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn step(
+    pub(super) async fn step<S: AsRef<str>>(
         &mut self,
         shared: &Shared,
         community: &Community,
         keys: &Keys,
-        channels: &[String],
+        me: &str,
+        channels: &[S],
         conn: &mut NostrWsConnection,
         rng: &mut Rng,
         last_message: &mut Option<Seen>,
@@ -846,7 +877,9 @@ impl Activity {
         let profile = &shared.scenario.human;
         if let Some(split) = self.split {
             if let Some(seen) = last_message.take() {
-                let wide = channels[..split.wide.min(channels.len())].contains(&seen.channel);
+                let wide = channels[..split.wide.min(channels.len())]
+                    .iter()
+                    .any(|c| c.as_ref() == seen.channel);
                 self.recent[usize::from(!wide)] = Some(seen);
             }
         }
@@ -859,14 +892,14 @@ impl Activity {
             answered = send(&shared.stats, conn, Op::PublishEphemeral, event).await?;
         } else if self.next_typing.is_some_and(|t| t <= now) {
             self.next_typing = rng.after(profile.typing_per_hour);
-            let channel = &channels[pick_channel(self.split, channels, rng)];
+            let channel = channels[pick_channel(self.split, channels, rng)].as_ref();
             let event = EventBuilder::new(kind(KIND_TYPING_INDICATOR), "")
                 .tags([tag(["h", channel])])
                 .sign_with_keys(keys);
             answered = send(&shared.stats, conn, Op::PublishEphemeral, event).await?;
         } else if self.next_message.is_some_and(|t| t <= now) {
             self.next_message = rng.after(profile.messages_per_hour);
-            let channel = &channels[pick_channel(self.split, channels, rng)];
+            let channel = channels[pick_channel(self.split, channels, rng)].as_ref();
             let mut tags = vec![tag(["h", channel])];
             if rng.unit() < profile.thread_reply_fraction {
                 let roots = roots(shared, community, keys, channel, self.root_bound).await;
@@ -878,7 +911,6 @@ impl Activity {
                     tags.push(tag(["e", &roots[rng.below(roots.len())], "", "reply"]));
                 }
             }
-            let me = keys.public_key().to_hex();
             let event = EventBuilder::new(
                 kind(KIND_STREAM_MESSAGE),
                 format!("{TIMED_PREFIX}{} {me}", now_micros()),
@@ -933,7 +965,13 @@ async fn send_req(
     id: &str,
     filter: Filter,
 ) -> Result<(), WsClientError> {
-    conn.send_raw(&json!(["REQ", id, filter])).await
+    let filter = serde_json::to_value(filter)?;
+    conn.send_raw(&Value::Array(vec![
+        Value::String("REQ".to_owned()),
+        Value::String(id.to_owned()),
+        filter,
+    ]))
+    .await
 }
 
 enum HistoryError {
@@ -1047,7 +1085,10 @@ async fn agent(shared: Arc<Shared>, global: usize) {
         Role::Human,
         global % scenario.population.humans.max(1),
     );
+    let owner_pubkey = owner.public_key();
+    let owner_hex = owner_pubkey.to_hex();
     let auth = identity::nip_oa_tag(&owner, &keys);
+    let auth_json = serde_json::to_string(auth.as_slice()).expect("serialize auth tag");
     let channels = scenario.member_channels(community.index, Role::Agent, global);
     let me = keys.public_key().to_hex();
     let mut rng = Rng::new(u64::MAX - global as u64);
@@ -1127,7 +1168,7 @@ async fn agent(shared: Arc<Shared>, global: usize) {
                     community,
                     "/query",
                     &filters,
-                    Some(&auth),
+                    Some(auth_json.as_str()),
                 )
                 .await;
             } else if next_post.is_some_and(|t| t <= now) {
@@ -1143,7 +1184,7 @@ async fn agent(shared: Arc<Shared>, global: usize) {
                         let pending = shared.stats.begin(Op::HttpEvents);
                         match shared
                             .net
-                            .submit(&keys, community, &event, Some(&auth))
+                            .submit(&keys, community, &event, Some(auth_json.as_str()))
                             .await
                         {
                             Ok(()) => pending.ok(),
@@ -1154,13 +1195,22 @@ async fn agent(shared: Arc<Shared>, global: usize) {
                 }
             } else if next_frame.is_some_and(|t| t <= now) {
                 next_frame = rng.after(profile.observer_frames_per_hour);
-                let payload = json!({ "type": "loadgen", "sent_micros": now_micros().to_string() });
-                let event = encrypt_observer_payload(&keys, &owner.public_key(), &payload)
+                #[derive(serde::Serialize)]
+                struct ObserverPayload {
+                    #[serde(rename = "type")]
+                    kind: &'static str,
+                    sent_micros: String,
+                }
+                let payload = ObserverPayload {
+                    kind: "loadgen",
+                    sent_micros: now_micros().to_string(),
+                };
+                let event = encrypt_observer_payload(&keys, &owner_pubkey, &payload)
                     .map_err(|e| e.to_string())
                     .and_then(|content| {
                         EventBuilder::new(kind(KIND_AGENT_OBSERVER_FRAME), content)
                             .tags([
-                                tag(["p", &owner.public_key().to_hex()]),
+                                tag(["p", &owner_hex]),
                                 tag([OBSERVER_AGENT_TAG, &me]),
                                 tag([OBSERVER_FRAME_TAG, OBSERVER_FRAME_TELEMETRY]),
                             ])
@@ -1302,13 +1352,13 @@ async fn http(
     community: &Community,
     path: &str,
     body: &Value,
-    auth: Option<&Tag>,
+    auth_json: Option<&str>,
 ) {
     let pending = shared.stats.begin(op);
     let body = serde_json::to_vec(body).expect("serialize JSON body");
     match shared
         .net
-        .post(keys, &community.http_url, path, body, auth)
+        .post(keys, &community.http_url, path, body, auth_json)
         .await
     {
         Ok((status, _)) if status.is_success() => pending.ok(),

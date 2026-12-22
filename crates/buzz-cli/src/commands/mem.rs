@@ -600,14 +600,34 @@ pub async fn cmd_patch(
     // a 4 GB malformed patch to OOM us.
     let limit = engram::NIP44_PLAINTEXT_MAX + 1;
     let diff_text = match patch_path {
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|e| CliError::Usage(format!("failed to read --patch-file {path}: {e}")))?,
+        Some(path) => {
+            let file = std::fs::File::open(path)
+                .map_err(|e| CliError::Usage(format!("failed to read --patch-file {path}: {e}")))?;
+            let mut buf = Vec::new();
+            file.take(limit as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| CliError::Usage(format!("failed to read --patch-file {path}: {e}")))?;
+            if buf.len() > engram::NIP44_PLAINTEXT_MAX {
+                return Err(CliError::Usage(format!(
+                    "--patch-file {path} exceeds {}-byte limit",
+                    engram::NIP44_PLAINTEXT_MAX
+                )));
+            }
+            String::from_utf8(buf)
+                .map_err(|e| CliError::Usage(format!("failed to read --patch-file {path}: {e}")))?
+        }
         None => {
-            let mut buf = String::new();
+            let mut buf = Vec::new();
             std::io::stdin()
                 .take(limit as u64)
-                .read_to_string(&mut buf)
+                .read_to_end(&mut buf)
                 .map_err(|e| CliError::Other(format!("stdin read failed: {e}")))?;
+            if buf.len() > engram::NIP44_PLAINTEXT_MAX {
+                return Err(CliError::Usage(format!(
+                    "patch from stdin exceeds {}-byte limit",
+                    engram::NIP44_PLAINTEXT_MAX
+                )));
+            }
             if buf.is_empty() {
                 return Err(CliError::Usage(
                     "refusing to apply empty patch from stdin (an upstream pipeline step likely \
@@ -615,7 +635,8 @@ pub async fn cmd_patch(
                         .into(),
                 ));
             }
-            buf
+            String::from_utf8(buf)
+                .map_err(|e| CliError::Other(format!("stdin read failed: {e}")))?
         }
     };
 

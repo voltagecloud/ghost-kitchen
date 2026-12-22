@@ -164,15 +164,47 @@ pub fn sdk_err(e: buzz_sdk::SdkError) -> CliError {
     }
 }
 
+/// Generous ceiling for text read from stdin or a CLI input file (16 MiB).
+pub const MAX_TEXT_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_bounded_reader<R: std::io::Read>(
+    reader: R,
+    limit: usize,
+    source: &str,
+    as_usage: bool,
+) -> Result<String, CliError> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            let msg = format!("failed to read {source}: {e}");
+            if as_usage {
+                CliError::Usage(msg)
+            } else {
+                CliError::Other(msg)
+            }
+        })?;
+    if buf.len() > limit {
+        return Err(CliError::Usage(format!(
+            "{source} exceeds maximum size ({limit} bytes)"
+        )));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        let msg = format!("failed to read {source}: {e}");
+        if as_usage {
+            CliError::Usage(msg)
+        } else {
+            CliError::Other(msg)
+        }
+    })
+}
+
 /// Read content from a string value or stdin if the value is "-".
 pub fn read_or_stdin(value: &str) -> Result<String, CliError> {
     if value == "-" {
-        use std::io::Read;
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| CliError::Other(format!("failed to read stdin: {e}")))?;
-        Ok(buf)
+        read_bounded_reader(std::io::stdin(), MAX_TEXT_INPUT_BYTES, "stdin", false)
     } else {
         Ok(value.to_string())
     }
@@ -185,15 +217,11 @@ pub fn read_or_stdin(value: &str) -> Result<String, CliError> {
 /// `--patch-file` where the argument is a path, not the content itself.
 pub fn read_file_or_stdin(value: &str) -> Result<String, CliError> {
     if value == "-" {
-        use std::io::Read;
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| CliError::Other(format!("failed to read stdin: {e}")))?;
-        Ok(buf)
+        read_bounded_reader(std::io::stdin(), MAX_TEXT_INPUT_BYTES, "stdin", false)
     } else {
-        std::fs::read_to_string(value)
-            .map_err(|e| CliError::Usage(format!("failed to read {value:?}: {e}")))
+        let file = std::fs::File::open(value)
+            .map_err(|e| CliError::Usage(format!("failed to read {value:?}: {e}")))?;
+        read_bounded_reader(file, MAX_TEXT_INPUT_BYTES, &format!("{value:?}"), true)
     }
 }
 
@@ -502,5 +530,18 @@ mod tests {
         // verbatim as if it were the patch content.
         let err = super::read_file_or_stdin("0001-does-not-exist.patch").unwrap_err();
         assert!(matches!(err, CliError::Usage(_)));
+    }
+
+    #[test]
+    fn read_bounded_reader_enforces_limit_without_false_utf8_errors() {
+        let exact = "é".repeat(4); // 8 bytes
+        assert_eq!(
+            super::read_bounded_reader(exact.as_bytes(), 8, "mem", true).unwrap(),
+            exact
+        );
+        // 9 bytes cut at limit+1 splits a multi-byte UTF-8 char, yet still reports size error.
+        let over = format!("{}é", "a".repeat(8)); // 10 bytes
+        let err = super::read_bounded_reader(over.as_bytes(), 8, "mem", true).unwrap_err();
+        assert!(matches!(err, CliError::Usage(msg) if msg.contains("exceeds maximum size")));
     }
 }

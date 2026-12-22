@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 /// A measured operation.
+#[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     WsConnect,
@@ -76,6 +77,10 @@ impl Op {
         Op::DesktopThreadRoot,
         Op::DesktopThreadWindow,
     ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -147,6 +152,20 @@ pub fn abort_reason(
 /// Bucket `i` holds latencies up to `GROWTH^i` microseconds (2% resolution).
 const GROWTH: f64 = 1.02;
 const BUCKETS: usize = 1024;
+/// Maximum keys retained in [`Stats::reasons`]; further distinct reasons fold
+/// into [`OTHER_REASON`] so high-cardinality errors cannot grow unboundedly.
+const MAX_REASON_KEYS: usize = 256;
+const OTHER_REASON: &str = "<other>";
+/// Maximum Unicode scalar values kept from one normalized failure reason.
+const MAX_REASON_CHARS: usize = 120;
+
+const _: () = {
+    let mut i = 0;
+    while i < Op::ALL.len() {
+        assert!(Op::ALL[i].index() == i);
+        i += 1;
+    }
+};
 
 fn bucket(d: Duration) -> usize {
     let us = d.as_micros().max(1) as f64;
@@ -193,10 +212,7 @@ impl Default for Stats {
 
 impl Stats {
     fn op(&self, op: Op) -> &OpStats {
-        &self.ops[Op::ALL
-            .iter()
-            .position(|o| *o == op)
-            .expect("op listed in ALL")]
+        &self.ops[op.index()]
     }
 
     pub fn ok(&self, op: Op, latency: Duration) {
@@ -226,13 +242,21 @@ impl Stats {
         } else {
             stats.errors.fetch_add(1, Ordering::Relaxed);
         }
-        let key = format!("{}: {}", op.name(), normalize(reason));
-        *self
-            .reasons
-            .lock()
-            .expect("reasons lock")
-            .entry(key)
-            .or_default() += 1;
+        let name = op.name();
+        let mut key = String::with_capacity(name.len() + 2 + reason.len().min(MAX_REASON_CHARS));
+        key.push_str(name);
+        key.push_str(": ");
+        write_normalized(&mut key, reason);
+        let mut reasons = self.reasons.lock().expect("reasons lock");
+        if let Some(count) = reasons.get_mut(&key) {
+            *count += 1;
+        } else if reasons.len() < MAX_REASON_KEYS - 1 {
+            reasons.insert(key, 1);
+        } else if let Some(other) = reasons.get_mut(OTHER_REASON) {
+            *other += 1;
+        } else {
+            reasons.insert(OTHER_REASON.to_owned(), 1);
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -316,23 +340,36 @@ fn is_throttle(reason: &str) -> bool {
     reason.starts_with(HTTP_TOO_MANY_REQUESTS) || reason.contains(QUOTA_EXCEEDED)
 }
 
-/// Collapses ids and numbers so equal failures aggregate under one reason.
-fn normalize(reason: &str) -> String {
-    let mut out: String = reason
-        .split_whitespace()
-        .map(|w| {
-            if w.chars().any(|c| c.is_ascii_digit()) && w.len() > 3 {
-                "<n>"
-            } else {
-                w
+/// Collapses ids and numbers so equal failures aggregate under one reason,
+/// appending directly into `out` up to [`MAX_REASON_CHARS`] characters.
+fn write_normalized(out: &mut String, reason: &str) {
+    let mut remaining = MAX_REASON_CHARS;
+    let mut first = true;
+    for word in reason.split_whitespace() {
+        if remaining == 0 {
+            break;
+        }
+        if !first {
+            out.push(' ');
+            remaining -= 1;
+            if remaining == 0 {
+                break;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    if let Some((cut, _)) = out.char_indices().nth(120) {
-        out.truncate(cut);
+        }
+        first = false;
+        let token = if word.len() > 3 && word.bytes().any(|b| b.is_ascii_digit()) {
+            "<n>"
+        } else {
+            word
+        };
+        for ch in token.chars() {
+            if remaining == 0 {
+                break;
+            }
+            out.push(ch);
+            remaining -= 1;
+        }
     }
-    out
 }
 
 #[derive(Clone, Default)]
@@ -378,24 +415,25 @@ impl OpSummary {
 impl Snapshot {
     /// Per-op summaries for the interval `earlier..self`.
     pub fn since(&self, earlier: &Snapshot) -> Vec<(Op, OpSummary)> {
+        let mut buckets = [0u64; BUCKETS];
         Op::ALL
             .iter()
             .enumerate()
             .map(|(i, op)| {
                 let now = &self.ops[i];
-                let then = earlier.ops.get(i).cloned().unwrap_or_default();
-                let buckets: Vec<u64> = now
-                    .buckets
-                    .iter()
-                    .enumerate()
-                    .map(|(b, n)| n - then.buckets.get(b).copied().unwrap_or(0))
-                    .collect();
+                let then = earlier.ops.get(i);
+                let then_buckets = then.map_or(&[][..], |t| t.buckets.as_slice());
+                for (b, slot) in buckets.iter_mut().enumerate() {
+                    let n = now.buckets.get(b).copied().unwrap_or(0);
+                    let prev = then_buckets.get(b).copied().unwrap_or(0);
+                    *slot = n - prev;
+                }
                 (
                     *op,
                     summarize(
                         &buckets,
-                        now.errors - then.errors,
-                        now.throttled - then.throttled,
+                        now.errors - then.map_or(0, |t| t.errors),
+                        now.throttled - then.map_or(0, |t| t.throttled),
                         now.in_flight,
                     ),
                 )
@@ -650,6 +688,42 @@ mod tests {
         assert_eq!(
             (s.throttled, s.errors),
             (throttles.len() as u64, errors.len() as u64)
+        );
+    }
+
+    #[test]
+    fn op_index_matches_all_order() {
+        for (i, op) in Op::ALL.iter().enumerate() {
+            assert_eq!(op.index(), i, "Op::ALL[{i}] index mismatch for {op:?}");
+        }
+    }
+
+    #[test]
+    fn reasons_cap_aggregates_overflow_into_other_bucket() {
+        let stats = Stats::default();
+        // Use purely alphabetic distinct words (no digits) so normalization
+        // preserves each key as distinct.
+        let total_distinct = MAX_REASON_KEYS + 40;
+        for i in 0..total_distinct {
+            let mut label = String::from("err_");
+            let mut n = i;
+            for _ in 0..4 {
+                label.push((b'a' + (n % 26) as u8) as char);
+                n /= 26;
+            }
+            stats.err(Op::HttpQuery, &label);
+        }
+        // Re-hitting an existing tracked key still increments its own counter.
+        stats.err(Op::HttpQuery, "err_aaaa");
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.reasons.len(), MAX_REASON_KEYS);
+        assert_eq!(snap.reasons.get("http_query: err_aaaa"), Some(&2));
+        let expected_other = (total_distinct - (MAX_REASON_KEYS - 1)) as u64;
+        assert_eq!(snap.reasons.get(OTHER_REASON), Some(&expected_other));
+        assert_eq!(
+            snap.reasons.values().sum::<u64>(),
+            (total_distinct + 1) as u64
         );
     }
 }

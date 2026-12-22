@@ -52,6 +52,10 @@ impl<K: std::hash::Hash + Eq + Clone, V> Bounded<K, V> {
     fn get(&self, key: &K) -> Option<&V> {
         self.map.get(key)
     }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.map.get_mut(key)
+    }
 }
 
 pub(super) struct View {
@@ -247,16 +251,22 @@ impl<R: BridgeRelay> Bridge<R> {
                         .unwrap_or_else(|| names::fallback(agent));
                     for session in sessions {
                         let key = (session.clone(), agent, call.clone());
-                        let mut snapshot = self.view.tools.get(&key).cloned().unwrap_or(json!({}));
-                        thread_items::merge_tool(&mut snapshot, &update);
-                        self.view.tools.insert(key, snapshot.clone());
+                        if self.view.tools.get(&key).is_none() {
+                            self.view.tools.insert(key.clone(), json!({}));
+                        }
+                        let snapshot = self
+                            .view
+                            .tools
+                            .get_mut(&key)
+                            .expect("tool snapshot just inserted");
+                        thread_items::merge_tool(snapshot, &update);
                         let burst = self.view.last.get(&session) != Some(&Some(agent));
                         let item = thread_items::tool_item(
                             &self.scope,
                             &route,
                             agent,
                             &name,
-                            &snapshot,
+                            snapshot,
                             burst,
                             event.created_at.as_secs(),
                         );

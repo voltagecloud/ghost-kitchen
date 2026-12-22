@@ -476,6 +476,72 @@ mod media_download_tests {
 }
 
 const QUERY_PAGE_SIZE: u32 = 500;
+/// Default safe event cap for `query_all` so unbounded relay responses cannot OOM the CLI.
+const QUERY_ALL_DEFAULT_MAX_EVENTS: u32 = 100_000;
+/// Generous ceiling for JSON/text HTTP responses (e.g. a 500-event query page).
+const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Ceiling for error bodies and small JSON descriptors (e.g. `BlobDescriptor`).
+const MAX_ERROR_BODY_BYTES: usize = 1024 * 1024;
+/// Generous ceiling for Blossom media downloads (covers `MAX_VIDEO_BYTES` = 500 MiB).
+const MAX_MEDIA_DOWNLOAD_BYTES: usize = 512 * 1024 * 1024;
+
+async fn read_bounded_vec(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, CliError> {
+    if let Some(len) = resp.content_length() {
+        if len > limit as u64 {
+            return Err(CliError::Other(format!(
+                "response body length {len} exceeds {limit}-byte limit"
+            )));
+        }
+    }
+    let initial = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(limit).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial);
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(CliError::Other(format!(
+                "response body exceeds {limit}-byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_bounded_bytes(
+    resp: reqwest::Response,
+    limit: usize,
+) -> Result<bytes::Bytes, CliError> {
+    read_bounded_vec(resp, limit).await.map(bytes::Bytes::from)
+}
+
+async fn read_bounded_text(resp: reqwest::Response, limit: usize) -> Result<String, CliError> {
+    let bytes = read_bounded_vec(resp, limit).await?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}
+
+async fn read_bounded_error_text(mut resp: reqwest::Response, limit: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = limit.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if buf.len() >= limit {
+            break;
+        }
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
 
 fn advance_query_cursor(
     filter: &mut serde_json::Value,
@@ -721,14 +787,13 @@ impl BuzzClient {
     async fn query_pages(
         &self,
         mut filter: serde_json::Value,
-        limit: Option<u32>,
+        limit: u32,
     ) -> Result<Vec<serde_json::Value>, CliError> {
         let mut events = Vec::new();
+        let limit = limit as usize;
 
-        while limit.is_none_or(|limit| events.len() < limit as usize) {
-            let page_limit = limit
-                .map(|limit| (limit as usize - events.len()).min(QUERY_PAGE_SIZE as usize))
-                .unwrap_or(QUERY_PAGE_SIZE as usize);
+        while events.len() < limit {
+            let page_limit = (limit - events.len()).min(QUERY_PAGE_SIZE as usize);
             filter["limit"] = serde_json::json!(page_limit);
 
             let raw = self.query(&filter).await?;
@@ -755,15 +820,17 @@ impl BuzzClient {
         filter: serde_json::Value,
         limit: u32,
     ) -> Result<Vec<serde_json::Value>, CliError> {
-        self.query_pages(filter, Some(limit)).await
+        self.query_pages(filter, limit).await
     }
 
-    /// Query every historical event matching a filter across bounded pages.
+    /// Query historical events matching a filter across bounded pages, capped
+    /// at [`QUERY_ALL_DEFAULT_MAX_EVENTS`] to avoid unbounded memory growth.
     pub async fn query_all(
         &self,
         filter: serde_json::Value,
     ) -> Result<Vec<serde_json::Value>, CliError> {
-        self.query_pages(filter, None).await
+        self.query_all_bounded(filter, QUERY_ALL_DEFAULT_MAX_EVENTS)
+            .await
     }
 
     /// Query a filter exhaustively up to `max_events`.
@@ -778,7 +845,7 @@ impl BuzzClient {
         let probe_limit = max_events
             .checked_add(1)
             .ok_or_else(|| CliError::Other("query bound is too large".into()))?;
-        let events = self.query_pages(filter, Some(probe_limit)).await?;
+        let events = self.query_pages(filter, probe_limit).await?;
         if events.len() > max_events as usize {
             return Err(CliError::Other(format!(
                 "query exceeded the exhaustive {max_events}-event bound; narrow the query or retry"
@@ -975,14 +1042,11 @@ impl BuzzClient {
         let body = serde_json::to_vec(body).map_err(|e| CliError::Other(e.to_string()))?;
         let auth = sign_nip98(&self.keys, "POST", &url, Some(&body))?;
         let unknown = |detail: String| CliError::DeliveryUnknown(detail);
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(env_duration_secs("BUZZ_TIMEOUT_SECS", 30))
-            .connect_timeout(env_duration_secs("BUZZ_CONNECT_TIMEOUT_SECS", 15))
-            .build()?;
         let response = self
             .with_auth_tag(
-                http.post(&url)
+                self.http
+                    .post(&url)
+                    .timeout(env_duration_secs("BUZZ_TIMEOUT_SECS", 30))
                     .header("Authorization", auth)
                     .header("Content-Type", "application/json")
                     .body(body),
@@ -997,7 +1061,9 @@ impl BuzzClient {
                 }
             })?;
         let status = response.status();
-        let body = response.text().await.map_err(|e| unknown(e.to_string()))?;
+        let body = read_bounded_text(response, MAX_RESPONSE_BODY_BYTES)
+            .await
+            .map_err(|e| unknown(e.to_string()))?;
         let message = extract_relay_message_field(&body).unwrap_or_else(|| body.clone());
         if status.is_server_error()
             || status.is_redirection()
@@ -1092,11 +1158,20 @@ impl BuzzClient {
                     let status = resp.status().as_u16();
                     if status == 429 {
                         // Only retry if the relay's own ingest layer rejected it:
-                        // the extracted error/message field must start with
-                        // "rate-limited:". A proxy-level 429 (or JSON-wrapped body
-                        // whose field does not start with "rate-limited:") leaves
-                        // relay execution state ambiguous.
-                        let body_text = resp.text().await.unwrap_or_default();
+                        // the complete response body must fit within the cap with
+                        // no stream error, and the extracted error/message field
+                        // must start with "rate-limited:". A truncated/broken 429
+                        // stream or proxy-level 429 leaves relay execution state
+                        // ambiguous and must return `DeliveryUnknown` without retry.
+                        let body_text = match read_bounded_text(resp, MAX_ERROR_BODY_BYTES).await {
+                            Ok(text) => text,
+                            Err(e) => {
+                                return Err(CliError::DeliveryUnknown(format!(
+                                    "moderation command (kind {}) outcome unknown: HTTP 429 body incomplete: {e}",
+                                    event.kind.as_u16()
+                                )));
+                            }
+                        };
                         let extracted = extract_relay_message_field(&body_text);
                         let msg = extracted.as_deref().unwrap_or(&body_text);
                         if msg.starts_with("rate-limited:") {
@@ -1134,14 +1209,16 @@ impl BuzzClient {
                         )));
                     }
                     // 2xx or definitive error (4xx other than 429): read body normally.
-                    let body_text = resp.text().await.map_err(|e| {
-                        // Body loss after relay confirmed receipt is ambiguous for
-                        // non-idempotent commands.
-                        CliError::DeliveryUnknown(format!(
-                            "moderation command (kind {}) outcome unknown: response body lost: {e}",
-                            event.kind.as_u16()
-                        ))
-                    })?;
+                    let body_text = read_bounded_text(resp, MAX_RESPONSE_BODY_BYTES)
+                        .await
+                        .map_err(|e| {
+                            // Body loss after relay confirmed receipt is ambiguous for
+                            // non-idempotent commands.
+                            CliError::DeliveryUnknown(format!(
+                                "moderation command (kind {}) outcome unknown: response body lost: {e}",
+                                event.kind.as_u16()
+                            ))
+                        })?;
                     // Map the body through handle_response's error logic inline.
                     if !resp_was_success(status) {
                         let message = serde_json::from_str::<serde_json::Value>(&body_text)
@@ -1310,10 +1387,12 @@ impl BuzzClient {
                     let status = resp.status();
                     if !status.is_success() {
                         let s = status.as_u16();
-                        let body = resp.text().await.unwrap_or_default();
+                        let body = read_bounded_error_text(resp, MAX_ERROR_BODY_BYTES).await;
                         return Err(CliError::Relay { status: s, body });
                     }
-                    resp.json::<BlobDescriptor>().await.map_err(CliError::from)
+                    let body = read_bounded_vec(resp, MAX_ERROR_BODY_BYTES).await?;
+                    serde_json::from_slice::<BlobDescriptor>(&body)
+                        .map_err(|e| CliError::Other(format!("invalid upload response: {e}")))
                 }
             })
             .await;
@@ -1355,10 +1434,12 @@ impl BuzzClient {
                     .await?;
                 if !resp.status().is_success() {
                     let status = resp.status().as_u16();
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = read_bounded_error_text(resp, MAX_ERROR_BODY_BYTES).await;
                     return Err(CliError::Relay { status, body });
                 }
-                resp.json::<BlobDescriptor>().await.map_err(CliError::from)
+                let body = read_bounded_vec(resp, MAX_ERROR_BODY_BYTES).await?;
+                serde_json::from_slice::<BlobDescriptor>(&body)
+                    .map_err(|e| CliError::Other(format!("invalid upload response: {e}")))
             }
         })
         .await
@@ -1367,28 +1448,25 @@ impl BuzzClient {
     /// Download a Blossom media blob using BUD-01 `t=get` auth.
     pub async fn download_media(&self, input: &str) -> Result<bytes::Bytes, CliError> {
         let url = media_url_from_input(&self.relay_url, input)?;
-        // Use a dedicated client: 120 s timeout, no redirect forwarding.
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            // Do not forward Authorization or x-auth-tag to redirect targets.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| CliError::Other(format!("http client init failed: {e}")))?;
         self.with_retry_body(|| {
             let url = url.clone();
-            let client = client.clone();
             async move {
                 let auth_header = sign_blossom_get(&self.keys, &url)?;
                 let resp = self
-                    .with_auth_tag(client.get(&url).header("Authorization", auth_header))
+                    .with_auth_tag(
+                        self.http
+                            .get(&url)
+                            .timeout(Duration::from_secs(120))
+                            .header("Authorization", auth_header),
+                    )
                     .send()
                     .await?;
                 if !resp.status().is_success() {
                     let status = resp.status().as_u16();
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = read_bounded_error_text(resp, MAX_ERROR_BODY_BYTES).await;
                     return Err(CliError::Relay { status, body });
                 }
-                resp.bytes().await.map_err(CliError::Network)
+                read_bounded_bytes(resp, MAX_MEDIA_DOWNLOAD_BYTES).await
             }
         })
         .await
@@ -1397,7 +1475,7 @@ impl BuzzClient {
     async fn handle_response(&self, resp: reqwest::Response) -> Result<String, CliError> {
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_bounded_error_text(resp, MAX_ERROR_BODY_BYTES).await;
             let message = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| {
@@ -1421,7 +1499,7 @@ impl BuzzClient {
                 body: message,
             });
         }
-        Ok(resp.text().await?)
+        read_bounded_text(resp, MAX_RESPONSE_BODY_BYTES).await
     }
 }
 
@@ -2763,5 +2841,118 @@ mod tests {
             Some("slug-1"),
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_vec_enforces_response_body_limit() {
+        use axum::{routing::get, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route("/ok", get(|| async { "hello" }))
+            .route("/big", get(|| async { "x".repeat(64) }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = reqwest::Client::new();
+        let resp = http.get(format!("http://{addr}/ok")).send().await.unwrap();
+        let bytes = super::read_bounded_vec(resp, 16).await.unwrap();
+        assert_eq!(bytes, b"hello");
+
+        let resp = http.get(format!("http://{addr}/big")).send().await.unwrap();
+        let err = super::read_bounded_vec(resp, 16).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds 16-byte limit"), "{err}");
+
+        let resp = http.get(format!("http://{addr}/big")).send().await.unwrap();
+        let err_text = super::read_bounded_error_text(resp, 16).await;
+        assert_eq!(err_text.len(), 16);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn moderation_429_with_truncated_or_broken_body_returns_delivery_unknown_without_retry() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let keys = Keys::generate();
+        let event = EventBuilder::new(Kind::Custom(9040), "")
+            .sign_with_keys(&keys)
+            .unwrap();
+
+        // Case 1: 429 body starts with "rate-limited:" but exceeds MAX_ERROR_BODY_BYTES.
+        let oversized_hits = Arc::new(AtomicUsize::new(0));
+        let oversized_hits_srv = Arc::clone(&oversized_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv1 = tokio::spawn(async move {
+            let body = format!(
+                "rate-limited: try again {}",
+                "x".repeat(super::MAX_ERROR_BODY_BYTES + 64)
+            );
+            while let Ok((mut sock, _)) = listener.accept().await {
+                oversized_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 4096];
+                let _ = sock.read(&mut req).await;
+                let header = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let client = BuzzClient::new(format!("http://{addr}"), keys.clone(), None, None).unwrap();
+        let err = client.submit_event(event.clone()).await.unwrap_err();
+        assert!(
+            matches!(err, crate::error::CliError::DeliveryUnknown(_)),
+            "oversized 429 must be DeliveryUnknown, got: {err:?}"
+        );
+        assert_eq!(
+            oversized_hits.load(Ordering::SeqCst),
+            1,
+            "oversized 429 must never trigger automatic retry"
+        );
+        srv1.abort();
+
+        // Case 2: 429 body starts with "rate-limited:" then drops mid-stream
+        // before Content-Length bytes are delivered.
+        let broken_hits = Arc::new(AtomicUsize::new(0));
+        let broken_hits_srv = Arc::clone(&broken_hits);
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener2.accept().await {
+                broken_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 4096];
+                let _ = sock.read(&mut req).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 200\r\nConnection: close\r\n\r\nrate-limited: slow down",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let client2 = BuzzClient::new(format!("http://{addr2}"), keys, None, None).unwrap();
+        let err2 = client2.submit_event(event).await.unwrap_err();
+        assert!(
+            matches!(err2, crate::error::CliError::DeliveryUnknown(_)),
+            "stream-broken 429 must be DeliveryUnknown, got: {err2:?}"
+        );
+        assert_eq!(
+            broken_hits.load(Ordering::SeqCst),
+            1,
+            "stream-broken 429 must never trigger automatic retry"
+        );
+        srv2.abort();
     }
 }

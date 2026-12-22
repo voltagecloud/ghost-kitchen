@@ -173,7 +173,7 @@ fn candidates(
     relay: PublicKey,
     owned: &HashSet<Uuid>,
     rosters: &[Event],
-    metadata: &[Value],
+    metadata: &[Event],
 ) -> BTreeMap<Uuid, Membership> {
     memberships(reader, relay, rosters)
         .into_iter()
@@ -206,7 +206,7 @@ fn record_authors(members: &[PublicKey], gateways: &Gateways) -> Vec<PublicKey> 
 fn select_from(
     reader: PublicKey,
     candidates: &BTreeMap<Uuid, Membership>,
-    metadata: &[Value],
+    metadata: &[Event],
     gateways: &Gateways,
     records: &[Event],
 ) -> SharedSelection {
@@ -294,12 +294,7 @@ where
         .collect();
     let mut metadata = Vec::new();
     for chunk in channels.chunks(CHUNK) {
-        for event in read(json!({"kinds": [KIND_NIP29_GROUP_METADATA], "#d": chunk})).await? {
-            metadata.push(
-                serde_json::to_value(event)
-                    .map_err(|e| CliError::Other(format!("invalid channel metadata: {e}")))?,
-            );
-        }
+        metadata.extend(read(json!({"kinds": [KIND_NIP29_GROUP_METADATA], "#d": chunk})).await?);
     }
     let candidates = candidates(reader, relay, owned, &rosters, &metadata);
     let members = members_of(&candidates);

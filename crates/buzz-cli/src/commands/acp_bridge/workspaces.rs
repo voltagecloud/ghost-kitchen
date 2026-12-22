@@ -14,11 +14,13 @@
 //! the daemon accept the same workspaces.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use nostr::{Event, PublicKey};
 use serde_json::{json, Value};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -349,18 +351,23 @@ impl<'a, R: BridgeRelay> Live<'a, R> {
 /// Session creation and `/fresh` always read the relay; listing reuses a
 /// result for [`REUSE`]. A lookup that started before the stored one never
 /// replaces it.
-#[derive(Default)]
 pub(crate) struct Cache {
-    state: Mutex<CacheState>,
+    started: AtomicU64,
+    stored: watch::Sender<Option<Arc<Stored>>>,
     /// The bridge's own gateway key, whose delegated creates for the owner
     /// are workspaces too; empty when the bridge signs as the owner.
     gateways: Vec<PublicKey>,
 }
 
-#[derive(Default)]
-struct CacheState {
-    started: u64,
-    stored: Option<Stored>,
+impl Default for Cache {
+    fn default() -> Self {
+        let (stored, _rx) = watch::channel(None);
+        Self {
+            started: AtomicU64::new(0),
+            stored,
+            gateways: Vec::new(),
+        }
+    }
 }
 
 struct Stored {
@@ -382,8 +389,19 @@ impl Cache {
         }
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, CacheState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn store_if_newer(&self, ticket: u64, at: Instant, selection: &Arc<Selection>) {
+        self.stored.send_if_modified(|slot| {
+            if slot.as_ref().is_none_or(|stored| stored.ticket < ticket) {
+                *slot = Some(Arc::new(Stored {
+                    ticket,
+                    at,
+                    selection: Arc::clone(selection),
+                }));
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// Read the owner's workspaces from the relay and remember them.
@@ -392,11 +410,8 @@ impl Cache {
         relay: &R,
         owner: PublicKey,
     ) -> Result<Arc<Selection>, CliError> {
-        let (ticket, at) = {
-            let mut state = self.state();
-            state.started += 1;
-            (state.started, Instant::now())
-        };
+        let ticket = self.started.fetch_add(1, Ordering::AcqRel) + 1;
+        let at = Instant::now();
         let selection = Arc::new(read(relay, owner, &self.gateways).await?);
         for skipped in &selection.skipped {
             eprintln!(
@@ -404,18 +419,7 @@ impl Cache {
                 skipped.slug, skipped.reason
             );
         }
-        let mut state = self.state();
-        if state
-            .stored
-            .as_ref()
-            .is_none_or(|stored| stored.ticket < ticket)
-        {
-            state.stored = Some(Stored {
-                ticket,
-                at,
-                selection: Arc::clone(&selection),
-            });
-        }
+        self.store_if_newer(ticket, at, &selection);
         Ok(selection)
     }
 
@@ -425,12 +429,13 @@ impl Cache {
         relay: &R,
         owner: PublicKey,
     ) -> Result<Arc<Selection>, CliError> {
-        let reused = self
-            .state()
-            .stored
-            .as_ref()
-            .filter(|stored| stored.at.elapsed() <= REUSE)
-            .map(|stored| Arc::clone(&stored.selection));
+        let reused = {
+            let stored = self.stored.borrow();
+            stored
+                .as_ref()
+                .filter(|stored| stored.at.elapsed() <= REUSE)
+                .map(|stored| Arc::clone(&stored.selection))
+        };
         match reused {
             Some(selection) => Ok(selection),
             None => self.fresh(relay, owner).await,
@@ -477,13 +482,10 @@ async fn read<R: BridgeRelay>(
         for chunk in channels.chunks(METADATA_CHUNK) {
             let filter =
                 json!({"kinds": [buzz_core::kind::KIND_NIP29_GROUP_METADATA], "#d": chunk});
-            for event in read_all(relay, filter).await? {
-                metadata.push(serde_json::to_value(event).map_err(|error| {
-                    CliError::Other(format!("invalid channel metadata: {error}"))
-                })?);
-            }
+            metadata.extend(read_all(relay, filter).await?);
         }
-        let mut selection = shared::select_with_gateways(owner, gateways, &projects, &metadata);
+        let mut selection =
+            shared::select_with_gateways_events(owner, gateways, &projects, &metadata);
         let owned = selection.workspaces.iter().map(|w| w.channel).collect();
         let relay_key = relay.relay_identity().await?;
         // Shared channels fail closed on their own: a teammate who publishes
@@ -665,5 +667,119 @@ mod tests {
         ] {
             assert_eq!(directory_of_cwd(home, cwd).as_deref(), want, "{cwd}");
         }
+    }
+
+    #[tokio::test]
+    async fn cache_rejects_stale_tickets_and_reuses_fresh_entry() {
+        let cache = Cache::default();
+        let now = Instant::now();
+        let first = Arc::new(Selection {
+            skipped: vec![crate::commands::paseo::workspaces::Skipped {
+                slug: "first".into(),
+                reason: "r".into(),
+            }],
+            ..Selection::default()
+        });
+        let second = Arc::new(Selection {
+            skipped: vec![crate::commands::paseo::workspaces::Skipped {
+                slug: "second".into(),
+                reason: "r".into(),
+            }],
+            ..Selection::default()
+        });
+
+        // Ticket 2 lands first; an older ticket 1 completing later must not overwrite it.
+        cache.store_if_newer(2, now, &second);
+        cache.store_if_newer(1, now, &first);
+        let stored = cache.stored.borrow();
+        let stored = stored.as_ref().expect("stored entry");
+        assert_eq!(stored.ticket, 2);
+        assert_eq!(stored.selection.skipped[0].slug, "second");
+    }
+
+    #[test]
+    fn event_metadata_matches_value_metadata_policy() {
+        let owner = nostr::Keys::generate();
+        let relay = nostr::Keys::generate();
+        let channel = Uuid::new_v4();
+        let project = nostr::EventBuilder::new(
+            nostr::Kind::Custom(buzz_core::kind::KIND_PROJECT as u16),
+            "",
+        )
+        .tags([
+            nostr::Tag::parse(["d", "ws-a"]).unwrap(),
+            nostr::Tag::parse(["buzz-paseo", "workspace"]).unwrap(),
+            nostr::Tag::parse(["buzz-channel", &channel.to_string()]).unwrap(),
+        ])
+        .sign_with_keys(&owner)
+        .unwrap();
+        let meta_event = nostr::EventBuilder::new(
+            nostr::Kind::Custom(buzz_core::kind::KIND_NIP29_GROUP_METADATA as u16),
+            "",
+        )
+        .tags([
+            nostr::Tag::parse(["d", &channel.to_string()]).unwrap(),
+            nostr::Tag::parse(["t", "stream"]).unwrap(),
+            nostr::Tag::parse(["name", "alpha"]).unwrap(),
+            nostr::Tag::parse(["archived", "false"]).unwrap(),
+        ])
+        .sign_with_keys(&relay)
+        .unwrap();
+        let meta_value = serde_json::to_value(&meta_event).unwrap();
+
+        let from_value = shared::select_with_gateways(
+            owner.public_key(),
+            &[],
+            std::slice::from_ref(&project),
+            std::slice::from_ref(&meta_value),
+        );
+        let from_event = shared::select_with_gateways_events(
+            owner.public_key(),
+            &[],
+            std::slice::from_ref(&project),
+            std::slice::from_ref(&meta_event),
+        );
+        assert_eq!(from_event.workspaces.len(), 1);
+        assert_eq!(from_event.workspaces, from_value.workspaces);
+        assert_eq!(from_event.skipped, from_value.skipped);
+        assert_eq!(
+            from_event.on_archived_channels,
+            from_value.on_archived_channels
+        );
+
+        let archived_event = nostr::EventBuilder::new(
+            nostr::Kind::Custom(buzz_core::kind::KIND_NIP29_GROUP_METADATA as u16),
+            "",
+        )
+        .tags([
+            nostr::Tag::parse(["d", &channel.to_string()]).unwrap(),
+            nostr::Tag::parse(["t", "stream"]).unwrap(),
+            nostr::Tag::parse(["name", "alpha"]).unwrap(),
+            nostr::Tag::parse(["archived", "true"]).unwrap(),
+        ])
+        .sign_with_keys(&relay)
+        .unwrap();
+        let archived_value = serde_json::to_value(&archived_event).unwrap();
+        let arch_from_value = shared::select_with_gateways(
+            owner.public_key(),
+            &[],
+            std::slice::from_ref(&project),
+            std::slice::from_ref(&archived_value),
+        );
+        let arch_from_event = shared::select_with_gateways_events(
+            owner.public_key(),
+            &[],
+            std::slice::from_ref(&project),
+            std::slice::from_ref(&archived_event),
+        );
+        assert_eq!(arch_from_event.on_archived_channels.len(), 1);
+        assert_eq!(
+            arch_from_event.on_archived_channels,
+            arch_from_value.on_archived_channels
+        );
+        assert_eq!(
+            arch_from_event.on_archived_channels[0].channel_name,
+            "alpha"
+        );
     }
 }
