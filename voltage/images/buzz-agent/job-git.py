@@ -1,8 +1,10 @@
 #!/usr/bin/python3 -I
 """Publish staged changes from an isolated Order Up job. No shared credentials or Git config."""
 import argparse
+import contextlib
 import hashlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -11,11 +13,13 @@ import resource
 import select
 import shutil
 import socket
+import ssl
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -64,6 +68,13 @@ class Refused(Exception):
     """Only fixed, non-sensitive messages cross the process boundary."""
 
 
+def _shutdown(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 def check(condition, reason='request refused'):
     if not condition:
         raise Refused(reason)
@@ -82,6 +93,56 @@ def execute(args, env, cwd, data=b'', output=subprocess.PIPE, timeout=180, limit
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+class DeadlineRaw(io.RawIOBase):
+    """Receive side of a tooling socket. Every receive, including each one made while
+    http.client parses the status line, headers and chunk framing, is first checked
+    against the absolute deadlines and then limited to what remains of them."""
+    def __init__(self, sock, limit, per_read, release):
+        super().__init__()
+        self.sock, self.limit, self.per_read, self.release = sock, limit, per_read, release
+
+    def readable(self):
+        return True
+
+    def close(self):
+        if not self.closed:
+            super().close()
+            self.release()
+
+    def readinto(self, buf):
+        self.sock.settimeout(max(min(self.per_read(), self.limit()), 0.001))
+        return self.sock.recv_into(buf)
+
+
+class DeadlineSocket:
+    """Socket handed to http.client so that no send or receive escapes the deadlines."""
+    def __init__(self, sock, limit, per_read):
+        self.sock, self.limit, self.per_read, self.users = sock, limit, per_read, 1
+
+    def makefile(self, mode='rb', *args, **kwargs):
+        # Like socket.makefile, the reader keeps the socket open until it is closed too, because
+        # http.client closes the connection while the response body is still unread.
+        if mode != 'rb':
+            raise OSError('unsupported mode')
+        self.users += 1
+        return io.BufferedReader(DeadlineRaw(self.sock, self.limit, self.per_read, self.close))
+
+    def sendall(self, data, *args):
+        self.sock.settimeout(max(min(self.per_read(), self.limit()), 0.001))
+        return self.sock.sendall(data, *args)
+
+    def settimeout(self, seconds):
+        pass  # the deadline objects own every timeout
+
+    def close(self):
+        self.users -= 1
+        if self.users <= 0:
+            self.sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self.sock, name)
 
 
 class Forge:
@@ -351,23 +412,48 @@ class Forge:
             self.live()
             return dict(info, size=pack.tell())
 
-    def tooling_open(self, url, timeout):
-        """Anonymous, redirect-free request. No token, cookie or caller header is ever sent."""
-        request = urllib.request.Request(url, headers={'User-Agent': 'buzz-job-git'})
+    def tooling_open(self, url, limit):
+        """Anonymous, redirect-free request. No token, cookie or caller header is ever sent.
+        `limit()` returns the seconds left under the fetch deadline and the grant, and raises
+        `Refused` once either has passed. It is checked after name resolution, before connecting,
+        and below HTTP parsing on every receive, so a slow drip of header bytes or chunk framing
+        cannot hold the provider past either deadline."""
+        parts = urllib.parse.urlsplit(url)
+        check(parts.hostname and parts.scheme in ('http', 'https') and not parts.username, 'tooling input unavailable')
+        port = parts.port or (443 if parts.scheme == 'https' else 80)
+        sock = None
         try:
-            return urllib.request.build_opener(NoRedirect).open(request, timeout=timeout)
-        except (urllib.error.URLError, OSError, http.client.HTTPException):
+            # Name resolution cannot be interrupted here. The deadlines are rechecked after it.
+            address = socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)[0]
+            sock = socket.socket(address[0], address[1], address[2])
+            # A watchdog bounds connect and the TLS handshake as a whole.
+            watchdog = threading.Timer(min(limit(), TOOLING_READ_SECONDS), lambda: _shutdown(sock))
+            watchdog.start()
+            try:
+                sock.settimeout(max(min(limit(), TOOLING_READ_SECONDS), 0.001))
+                sock.connect(address[4])
+                if parts.scheme == 'https':
+                    sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parts.hostname)
+            finally:
+                watchdog.cancel()
+            limit()
+            conn = http.client.HTTPConnection(parts.hostname, port)
+            conn.sock = DeadlineSocket(sock, limit, lambda: TOOLING_READ_SECONDS)
+            path = parts.path or '/'
+            conn.request('GET', path + ('?' + parts.query if parts.query else ''),
+                         headers={'User-Agent': 'buzz-job-git', 'Host': parts.netloc})
+            reply = conn.getresponse()
+        except (OSError, http.client.HTTPException, ssl.SSLError):
+            if sock is not None:
+                sock.close()
+            limit()  # an expired deadline is reported as that
             raise Refused('tooling input unavailable') from None
-
-    @staticmethod
-    def tooling_bound(reply, seconds):
-        """Limit the next socket receive. Fail closed if the socket cannot be reached."""
-        if reply.fp is None:  # the body is fully read and closed: nothing left to wait on
-            return
-        try:
-            reply.fp.raw._sock.settimeout(max(seconds, 0.001))
-        except (AttributeError, OSError):
-            raise Refused('tooling input unavailable') from None
+        except Refused:
+            if sock is not None:
+                sock.close()
+            raise
+        reply.conn = conn
+        return reply
 
     def tooling_fetch(self, url, digest, limit, out, deadline):
         check(urllib.parse.urlsplit(url).scheme == TOOLING_SCHEME, 'tooling input unavailable')
@@ -378,8 +464,8 @@ class Forge:
             check(left > 0, 'tooling fetch timed out')
             return min(left, self.expires - time.time())
 
-        reply = self.tooling_open(url, min(TOOLING_READ_SECONDS, remaining()))
-        with reply:
+        reply = self.tooling_open(url, remaining)
+        with contextlib.closing(reply.conn), reply:
             check(getattr(reply, 'status', 200) == 200, 'tooling input unavailable')
             length = reply.headers.get('Content-Length')
             check(length is None or (length.isdecimal() and 0 < int(length) <= limit), 'tooling input too large')
@@ -387,7 +473,7 @@ class Forge:
             while True:
                 # Each receive may wait no longer than the fetch deadline and grant expiry
                 # allow, so a stall after a slow drip cannot outlive either.
-                self.tooling_bound(reply, min(TOOLING_READ_SECONDS, remaining()))
+                remaining()
                 try:
                     # One receive at a time, so the deadline is rechecked even for a slow drip.
                     block = reply.read1(min(65536, limit + 1 - size))

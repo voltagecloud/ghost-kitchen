@@ -53,6 +53,25 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         if mode == 'missing':
             self.send_error(404)
             return
+        if mode in ('hdrdrip', 'chunkdrip'):
+            # Raw bytes dripped every 100 ms with no end: headers, or one chunk-size line's extension.
+            try:
+                if mode == 'hdrdrip':
+                    self.wfile.write(b'HTTP/1.1 200 OK\r\n')
+                    for index in range(100):
+                        self.wfile.write(b'X-Drip-%d: 1\r\n' % index)
+                        self.wfile.flush()
+                        time.sleep(0.1)
+                else:
+                    self.wfile.write(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10;')
+                    for index in range(100):
+                        self.wfile.write(b'e')
+                        self.wfile.flush()
+                        time.sleep(0.1)
+            except OSError:
+                pass
+            self.close_connection = True
+            return
         if mode == 'tamper':
             body = bytes([body[0] ^ 1]) + body[1:]
         if mode == 'huge':
@@ -251,6 +270,23 @@ with tempfile.TemporaryDirectory() as tmp:
     refused(deliver, lapse)
     assert time.time() - started < 2.8, 'stalled receive outlived the grant'
     Upstream.mode = {}
+    # Header drip then stall, and a chunk-extension drip: framing bytes arrive inside every
+    # per-read limit, so only the absolute deadlines below HTTP parsing can cut them.
+    for mode, kwargs, bound in (('hdrdrip', dict(TOOLING_FETCH_SECONDS=1), 1.8),
+                                ('chunkdrip', dict(TOOLING_FETCH_SECONDS=1), 1.8)):
+        Upstream.mode = {'/helm': mode}
+        started = time.time()
+        with patch.dict(G, **kwargs):
+            refused(deliver, allowed, reason='timed out')
+        assert time.time() - started < bound, mode + ' outlived the fetch deadline'
+        Upstream.mode = {}
+        Upstream.mode = {'/helm': mode}
+        lapse = make('lapse-' + mode, tooling=[ID], expires=int(time.time()) + 3)
+        lapse.expires = time.time() + 1.0
+        started = time.time()
+        refused(deliver, lapse, reason='expired')
+        assert time.time() - started < bound, mode + ' outlived the grant'
+        Upstream.mode = {}
     # Unreachable upstream (closed port).
     with patch.dict(G, TOOLING_FILES=(('terraform-helm.sh', 'http://127.0.0.1:9/installer', 'a' * 64, 1024),
                                       pinned()[1])):
