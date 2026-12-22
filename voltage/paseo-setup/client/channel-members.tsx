@@ -78,6 +78,8 @@ export type ChannelMembersState = {
   lookup: string;
   lookupGeneration: number;
   confirming: boolean;
+  /** Secondary detail under an unavailable roster. Collapsed by default. */
+  detailsOpen: boolean;
   applying: boolean;
   awaitingJob: boolean;
   blocked: boolean;
@@ -184,6 +186,7 @@ export function createChannelMembersController(rpc: ChannelMembersRpc) {
     lookup: "",
     lookupGeneration: 0,
     confirming: false,
+    detailsOpen: false,
     applying: false,
     awaitingJob: false,
     blocked: false,
@@ -345,6 +348,9 @@ export function createChannelMembersController(rpc: ChannelMembersRpc) {
       set({ notice: null, confirming: false, awaitingJob: false });
       void read();
     },
+    toggleDetails() {
+      if (active) set({ detailsOpen: !state.detailsOpen });
+    },
     selectChannel(channel: string) {
       if (!active || !state.data?.channels.some(({ channel_id }) => channel_id === channel)) return;
       set({ channel, confirming: false, lookup: "", lookupGeneration: state.lookupGeneration + 1 });
@@ -466,26 +472,44 @@ export const hostedAgentSharing =
 /** The grant is inactive: a pending personal enrollment shows Hosted daemon, not Credentials & API keys. */
 export const renewGrantPath = "On your enrolled personal host, open Ghost Kitchen Setup → Hosted daemon → Edit enrollment and credentials → Run setup";
 
-const reviewPermissionsPath = "Credentials & API keys → Edit enrollment and credentials → Hosted channel permissions → Review permissions";
+/** Channel management on the personal host opens the same guarded permissions form as the credentials section. */
+export const reviewPermissionsPath = "Ghost Kitchen Setup → Channels and agents → Review permissions";
+const reviewPermissionsAdvanced = "Credentials & API keys → Edit enrollment and credentials → Hosted channel permissions → Review permissions";
+
+/** Four separate ideas people mix up; kept to one short sentence each. */
+export const accessModel =
+  "Channel membership puts someone in a channel; what they can read depends on the channel. Admin rights let a member change people and settings. Who may invoke an agent is set separately, in Agents in channels.";
 
 /** Safe, fixed text for a roster the owner can restore. Never a raw error. */
 export function unavailableRows(reason: ChannelMembersUnavailable) {
   return reason === "permission_missing"
     ? {
         label: "Channel members: unknown.",
-        error: "The roster is unavailable because your owner's grant to this hosted daemon does not include Manage channel members.",
+        error: "Missing permission: your owner's grant to this hosted daemon does not include Manage channel members.",
         hints: [
-          "Manage channel members lets this hosted daemon read who is in your channels, add community members as regular members, and remove regular members, within your owner's role in each channel. Nobody is shown as in or out of any channel until a read succeeds.",
-          `To allow it, open Ghost Kitchen Setup on your personal Paseo host: ${reviewPermissionsPath}. Turn on Manage channel members, then save the change only if you want the daemon to have it. Come back here and press Refresh.`,
+          `To allow it, on your personal host open ${reviewPermissionsPath}. Turn on Manage channel members, save only if you want the daemon to have it, then press Refresh here.`,
+        ],
+        details: [
+          "Manage channel members lets this hosted daemon read who is in your channels, add community members as regular members, and remove regular members, within your owner's role. Nobody is shown as in or out until a read succeeds.",
+          `Advanced: the same form is under ${reviewPermissionsAdvanced}.`,
+          accessModel,
         ],
       }
     : {
         label: "Channel members: unknown.",
-        error: "The roster is unavailable because your owner's grant to this hosted daemon is not active. This is not a missing permission.",
-        hints: [
-          `${renewGrantPath}. Then come back here and press Refresh.`,
-        ],
+        error: "Inactive delegation: your owner's grant to this hosted daemon is not active. This is not a missing permission.",
+        hints: [`${renewGrantPath}. Then come back here and press Refresh.`],
+        details: [accessModel],
       };
+}
+
+function UnavailableDetails({ details, open, onToggle }: { details: string[]; open: boolean; onToggle: () => void }) {
+  return (
+    <>
+      <SettingsAction label="Why this happens and how access works" actionLabel={open ? "Hide details" : "Show details"} onPress={onToggle} />
+      {open && details.map((hint) => <SettingsRow key={hint} label={hint} />)}
+    </>
+  );
 }
 
 /** Pure view of a snapshot. Uses no hooks. */
@@ -549,22 +573,23 @@ export function ChannelMembersView({
           />
         )}
         <SettingsAction
-          label={loading ? "Reading members from the relay…" : "Re-read channel members from the relay"}
+          label={loading ? "Reading members from the relay…" : failed && !data && unavailable ? "After fixing this on your personal host, re-read channel members" : "Re-read channel members from the relay"}
           actionLabel="Refresh"
           disabled={blocked || loading || applying}
           onPress={() => controller.refresh()}
         />
         {failed && !data && unavailable && (() => {
-          const { label, error, hints } = unavailableRows(unavailable);
+          const { label, error, hints, details } = unavailableRows(unavailable);
           return (
             <>
               <SettingsRow label={label} error={error} />
               {hints.map((hint) => <SettingsRow key={hint} label={hint} />)}
+              <UnavailableDetails details={details} open={snapshot.detailsOpen} onToggle={() => controller.toggleDetails()} />
             </>
           );
         })()}
         {failed && !data && !unavailable && (
-          <SettingsRow label="Channel members: unknown." error="The last read failed, so nobody is shown as in or out of any channel." />
+          <SettingsRow label="Channel members: unknown." error="The last read failed, so nobody is shown as in or out of any channel. Press Refresh to retry." />
         )}
         {awaitingJob && <SettingsRow label="Applying your changes. Wait for the setup job to finish; the view then re-reads the relay." />}
         {data && data.channels.length === 0 && (

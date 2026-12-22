@@ -108,6 +108,20 @@ For publication, supply the official helper archive so verification can compare 
 From a checkout, `bash voltage/paseo-setup/install.sh` with no flags finds and downloads the newest published buzz-cli Setup bundle for this platform from `voltagecloud/ghost-kitchen-releases`. Set `BUZZ_SETUP_REPO=<mirror>` to use another repository. To pin a release, run
 `BUZZ_SETUP_REPO=<repo> install.sh --tag buzz-cli-<first-12-hex> --revision <full-sha>`.
 
+## Permissions journey
+
+A returning user opens **Channels and agents → Review permissions**, which
+renders the guarded form inline under that button (so it is not far below
+expanded channel and agent panels on a phone; the button then reads **Hide
+permissions**). **Credentials & API keys → Edit enrollment and credentials →
+Hosted channel permissions** holds the same form. The save button reads **Save
+permissions**, **Save credentials and permissions** or **Save credential
+changes** to match the draft, and **Run setup** only for first enrollment or
+renewal. `test-credential-form.mjs` covers each label, untouched-grant
+preservation and unknown versus none; `test-channel-members.mjs` covers the
+hosted recovery text; `test-onboarding-guide.mjs` checks the guide's button
+labels against the plugin. See [developer onboarding](../onboarding.md#review-and-save-hosted-permissions).
+
 ## Phone-viewport check
 
 `test-channel-members-phone.mjs` mounts the real Accounts, Routing & personas and
@@ -119,3 +133,46 @@ clipping, a successful Refresh after a simulated grant, unchanged seeded routes 
 zero writes. It skips unless `PASEO_PHONE_PLAYWRIGHT` points to an installed
 `playwright-core` with `chromium-headless-shell`; the test prefix also needs
 `react-dom`. Set `PASEO_PHONE_SHOTS` to keep screenshots.
+
+## Journey check
+
+`test-onboarding-journey.mjs` bundles the real Ghost Kitchen Setup, Agents in
+channels and People in channels in headless Chromium at a 390x844 phone and a
+1280x800 desktop viewport, with a disposable in-memory rpc and plain React DOM
+host UI. It runs (1) a brand-new owner from **Create identity** through **Run
+setup**, pairing, **Refresh Ghost Kitchen access and channels** for an unknown
+read, **Open channels and agents**, **Deploy starter team**, **Prepare a
+workspace** and **Ready**; then, from the workspace and agent that Ready names,
+the hosted chat: **Open** the workspace in a list with decoy workspaces, choose
+the agent among decoy agents, type a unique message, **Send**, **Close thread**,
+reopen and check the persisted sender and the matching reply; and (2) hosted
+**Missing permission**, then on the personal host, with the keyboard only,
+**Manage channels and agents** → **Review permissions** → Tab to **Manage channel
+members** → Space → Tab to **Save permissions** → Enter, and hosted **Refresh**
+recovering. The check never calls `focus()`, scrolls or uses a locator action in
+that section; after every keypress it reads `document.activeElement` and asserts
+the right element with nonzero bounds inside the viewport on both axes, including
+the checked switch immediately after Space and **Save permissions** before Enter. Screenshots come after the
+assertions.
+
+Both opens use the real Channels `WorkspaceScreen` and `Destination`. The host
+fixtures supply discovery and role RPCs and apply the component’s workspace
+predicate to another directory, a wrong-host match, archiving and background
+copies, then the prepared workspace. The test checks both calls to
+`navigation.openWorkspace` for the exact server and workspace IDs. The simulated
+host resolves those IDs to start agent selection. Its chat transport records
+the send and derives a `SIMULATED` reply from the submitted workspace, agent
+and text.
+Negative controls prove that a wrong Open destination, a wrong agent, an inert
+Send and a daemon that drops the message each fail. No relay, daemon, provider or
+agent is involved, so the check proves labels, order, layout, focus and request
+shape, not delivery. It skips without `PASEO_PHONE_PLAYWRIGHT`. Set
+`PASEO_JOURNEY_EVIDENCE` to a directory to rewrite `evidence/` (sanitized
+`onboarding-journey.json` and focused screenshots). The prefix needs
+`react-dom`, `esbuild`, `zod` and `@getpaseo/plugin`.
+
+```sh
+PASEO_TEST_PREFIX=<prefix> PASEO_PHONE_PLAYWRIGHT=<playwright-core> \
+  PASEO_JOURNEY_EVIDENCE=$PWD/voltage/paseo-setup/evidence \
+  node --test voltage/paseo-setup/test-onboarding-journey.mjs
+```

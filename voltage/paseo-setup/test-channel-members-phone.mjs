@@ -172,7 +172,10 @@ async function fits(label) {
   assert.deepEqual(report.bad, [], `${label}: content outside or clipped`);
   if (process.env.PASEO_PHONE_SHOTS) {
     await mkdir(process.env.PASEO_PHONE_SHOTS, { recursive: true });
-    await page.screenshot({ path: join(process.env.PASEO_PHONE_SHOTS, `${label.replace(/\W+/g, "-")}.png`), fullPage: true });
+    const target = label === "hosted-permission-missing-collapsed"
+      ? page.locator("section", { has: page.getByRole("heading", { name: "People in channels", exact: true }) })
+      : page;
+    await target.screenshot({ path: join(process.env.PASEO_PHONE_SHOTS, `${label.replace(/\W+/g, "-")}.png`), ...(target === page ? { fullPage: true } : {}) });
   }
 }
 
@@ -206,8 +209,20 @@ test("phone viewport: hosted missing permission fits, a grant then a Refresh loa
     let shown = await text();
     assert.match(shown, /No subscriptions ready yet/);
     assert.match(shown, /Developer profile can use model credentials you enroll separately/);
-    assert.match(shown, /Credentials & API keys → Edit enrollment and credentials → Hosted channel permissions → Review permissions/);
+    assert.match(shown, /on your personal host open Ghost Kitchen Setup → Channels and agents → Review permissions/);
+    assert.doesNotMatch(shown, /Advanced: the same form|Channel membership puts someone in a channel/, "secondary detail is collapsed");
     assert.match(shown, /Agents in channels\. Manage channel members does not enable it/);
+    {
+      // Reason, personal-host path and Refresh sit within one phone screen of each other.
+      const top = (await page.getByText("Missing permission:").boundingBox()).y;
+      const path = (await page.getByText("on your personal host open Ghost Kitchen Setup").boundingBox()).y;
+      const refreshAt = (await page.getByRole("button", { name: "Refresh", exact: true }).boundingBox()).y;
+      assert.ok(Math.abs(path - top) < VIEWPORT.height && Math.abs(refreshAt - top) < VIEWPORT.height, "remedy and Refresh are together");
+      await fits("hosted-permission-missing-collapsed");
+      await page.getByRole("button", { name: "Show details", exact: true }).click();
+      assert.match(await text(), /Advanced: the same form is under Credentials & API keys → Edit enrollment and credentials → Hosted channel permissions → Review permissions/);
+      await page.getByRole("button", { name: "Hide details", exact: true }).click();
+    }
     assert.equal(await page.getByLabel("Channel", { exact: true }).count(), 0, "the roster stays unknown");
     assert.match(shown, /Work Claude/, "the Accounts section rendered its seeded account");
     await fits("hosted-permission-missing");

@@ -1,0 +1,440 @@
+{
+  "simulated": true,
+  "notes": [
+    "Disposable fixture: in-memory rpc, plain React DOM host UI. No relay, daemon, provider, grant, credential or agent reply is real.",
+    "Simulated: discovery and role RPCs, workspace index, host navigation, agent picker and thread chrome, the hosted daemon and the reply. The reply is derived by the fixture from the workspace, agent and text of the recorded send; it is not evidence of delivery.",
+    "Real: WorkspaceScreen and Destination on both opens, the bundled Setup, Agents in channels and People in channels code, Chromium layout, Tab order and focus. Keyboard section uses only Tab, Space and Enter presses: no focus(), scrolling or locator actions; screenshots are taken after the assertions.",
+    "Negative controls (not in this file): wrong Open destination, wrong agent, an inert Send and a daemon that drops the owner message each fail the first-chat proof.",
+    "Gaps: no live relay, daemon, provider, account or Paseo host was used; the host chrome is a stand-in and its checkbox is native, not Paseo's switch; WebKit/Firefox and screen readers were not run."
+  ],
+  "evidence": {
+    "phone": {
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "fresh": [
+        {
+          "label": "Create identity"
+        },
+        {
+          "label": "Copy owner public key"
+        },
+        {
+          "label": "Check Ghost Kitchen access"
+        },
+        {
+          "label": "Run setup"
+        },
+        {
+          "label": "Copy pairing link"
+        },
+        {
+          "label": "Refresh Ghost Kitchen access and channels"
+        },
+        {
+          "label": "Open channels and agents"
+        },
+        {
+          "label": "Check invitations"
+        },
+        {
+          "label": "Deploy starter team"
+        },
+        {
+          "label": "Prepare a workspace"
+        },
+        {
+          "label": "Prepare workspace"
+        },
+        {
+          "label": "Ready",
+          "text": "Ready: open your workspace to start a chat."
+        },
+        {
+          "label": "On the hosted daemon, open team-main and choose Scout."
+        },
+        {
+          "label": "Hosted: Open team-main, choose Scout from a list with decoy workspaces and agents"
+        },
+        {
+          "label": "Hosted: Send; the simulated reply arrives in the same thread"
+        },
+        {
+          "label": "Hosted: Close thread and reopen; persisted sender and matching reply are shown again"
+        }
+      ],
+      "chat": {
+        "simulated": "reply text is derived by the disposable host from the workspace, agent and text in the recorded send; no relay, daemon or provider",
+        "navigation": [
+          {
+            "workspaceId": "ws-prepared",
+            "serverId": "server-hosted"
+          },
+          {
+            "workspaceId": "ws-prepared",
+            "serverId": "server-hosted"
+          }
+        ],
+        "decoyWorkspaces": [
+          "scratch",
+          "wrong host",
+          "archiving",
+          "background"
+        ],
+        "decoyAgents": [
+          "Ranger",
+          "Scout Archive"
+        ],
+        "workspace": "team-main",
+        "agent": "Scout",
+        "send": {
+          "kind": "chat.send",
+          "workspace": "team-main",
+          "agent": "1111111111111111111111111111111111111111111111111111111111111111",
+          "text": "first chat phone <nonce>"
+        },
+        "reopenedThread": [
+          {
+            "sender": "You",
+            "text": "first chat phone <nonce>"
+          },
+          {
+            "sender": "Scout",
+            "text": "SIMULATED reply from Scout in team-main: received \"first chat phone <nonce>\""
+          }
+        ],
+        "persistedSenders": [
+          "owner",
+          "chosen agent"
+        ],
+        "transportKinds": [
+          "chat.read",
+          "chat.send",
+          "chat.read",
+          "chat.read",
+          "chat.read"
+        ]
+      },
+      "permission": [
+        {
+          "label": "Hosted People in channels: Missing permission, path and Refresh together",
+          "height": 439,
+          "width": 366
+        },
+        {
+          "label": "Review permissions by keyboard: Tab reaches the switch, Space turns it on, Tab reaches Save permissions, all focused inside the viewport",
+          "keyboard": {
+            "tabStopsFromTopToManage": 6,
+            "reviewPermissions": {
+              "element": "Review permissions",
+              "tag": "button",
+              "bounds": {
+                "top": 801,
+                "bottom": 822,
+                "left": 230,
+                "right": 365,
+                "width": 135,
+                "height": 21
+              },
+              "viewport": {
+                "width": 390,
+                "height": 844
+              }
+            },
+            "afterActivation": {
+              "element": "Hide permissions",
+              "tag": "button",
+              "bounds": {
+                "top": 793,
+                "bottom": 814,
+                "left": 247,
+                "right": 365,
+                "width": 118,
+                "height": 21
+              },
+              "viewport": {
+                "width": 390,
+                "height": 844
+              }
+            },
+            "switch": {
+              "element": "Manage channel members",
+              "tag": "input",
+              "bounds": {
+                "top": 515,
+                "bottom": 528,
+                "left": 349,
+                "right": 362,
+                "width": 13,
+                "height": 13
+              },
+              "viewport": {
+                "width": 390,
+                "height": 844
+              },
+              "tabsFromShortcut": 2,
+              "passed": [
+                "Create channels and workspaces"
+              ]
+            },
+            "afterSpace": {
+              "element": "Manage channel members",
+              "tag": "input",
+              "bounds": {
+                "top": 499,
+                "bottom": 512,
+                "left": 349,
+                "right": 362,
+                "width": 13,
+                "height": 13
+              },
+              "viewport": {
+                "width": 390,
+                "height": 844
+              },
+              "checked": true
+            },
+            "save": {
+              "element": "Save permissions",
+              "tag": "button",
+              "bounds": {
+                "top": 412,
+                "bottom": 433,
+                "left": 244,
+                "right": 365,
+                "width": 121,
+                "height": 21
+              },
+              "viewport": {
+                "width": 390,
+                "height": 844
+              },
+              "tabsFromSwitch": 2,
+              "passed": [
+                "Manage channel admins"
+              ]
+            }
+          }
+        },
+        {
+          "label": "Hosted Refresh after Save permissions: roster loads, Missing permission is gone"
+        }
+      ]
+    },
+    "desktop": {
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "fresh": [
+        {
+          "label": "Create identity"
+        },
+        {
+          "label": "Copy owner public key"
+        },
+        {
+          "label": "Check Ghost Kitchen access"
+        },
+        {
+          "label": "Run setup"
+        },
+        {
+          "label": "Copy pairing link"
+        },
+        {
+          "label": "Refresh Ghost Kitchen access and channels"
+        },
+        {
+          "label": "Open channels and agents"
+        },
+        {
+          "label": "Check invitations"
+        },
+        {
+          "label": "Deploy starter team"
+        },
+        {
+          "label": "Prepare a workspace"
+        },
+        {
+          "label": "Prepare workspace"
+        },
+        {
+          "label": "Ready",
+          "text": "Ready: open your workspace to start a chat."
+        },
+        {
+          "label": "On the hosted daemon, open team-main and choose Scout."
+        },
+        {
+          "label": "Hosted: Open team-main, choose Scout from a list with decoy workspaces and agents"
+        },
+        {
+          "label": "Hosted: Send; the simulated reply arrives in the same thread"
+        },
+        {
+          "label": "Hosted: Close thread and reopen; persisted sender and matching reply are shown again"
+        }
+      ],
+      "chat": {
+        "simulated": "reply text is derived by the disposable host from the workspace, agent and text in the recorded send; no relay, daemon or provider",
+        "navigation": [
+          {
+            "workspaceId": "ws-prepared",
+            "serverId": "server-hosted"
+          },
+          {
+            "workspaceId": "ws-prepared",
+            "serverId": "server-hosted"
+          }
+        ],
+        "decoyWorkspaces": [
+          "scratch",
+          "wrong host",
+          "archiving",
+          "background"
+        ],
+        "decoyAgents": [
+          "Ranger",
+          "Scout Archive"
+        ],
+        "workspace": "team-main",
+        "agent": "Scout",
+        "send": {
+          "kind": "chat.send",
+          "workspace": "team-main",
+          "agent": "1111111111111111111111111111111111111111111111111111111111111111",
+          "text": "first chat desktop <nonce>"
+        },
+        "reopenedThread": [
+          {
+            "sender": "You",
+            "text": "first chat desktop <nonce>"
+          },
+          {
+            "sender": "Scout",
+            "text": "SIMULATED reply from Scout in team-main: received \"first chat desktop <nonce>\""
+          }
+        ],
+        "persistedSenders": [
+          "owner",
+          "chosen agent"
+        ],
+        "transportKinds": [
+          "chat.read",
+          "chat.send",
+          "chat.read",
+          "chat.read",
+          "chat.read"
+        ]
+      },
+      "permission": [
+        {
+          "label": "Hosted People in channels: Missing permission, path and Refresh together",
+          "height": 235,
+          "width": 1256
+        },
+        {
+          "label": "Review permissions by keyboard: Tab reaches the switch, Space turns it on, Tab reaches Save permissions, all focused inside the viewport",
+          "keyboard": {
+            "tabStopsFromTopToManage": 6,
+            "reviewPermissions": {
+              "element": "Review permissions",
+              "tag": "button",
+              "bounds": {
+                "top": 555,
+                "bottom": 576,
+                "left": 1120,
+                "right": 1255,
+                "width": 135,
+                "height": 21
+              },
+              "viewport": {
+                "width": 1280,
+                "height": 800
+              }
+            },
+            "afterActivation": {
+              "element": "Hide permissions",
+              "tag": "button",
+              "bounds": {
+                "top": 555,
+                "bottom": 576,
+                "left": 1137,
+                "right": 1255,
+                "width": 118,
+                "height": 21
+              },
+              "viewport": {
+                "width": 1280,
+                "height": 800
+              }
+            },
+            "switch": {
+              "element": "Manage channel members",
+              "tag": "input",
+              "bounds": {
+                "top": 770,
+                "bottom": 783,
+                "left": 1239,
+                "right": 1252,
+                "width": 13,
+                "height": 13
+              },
+              "viewport": {
+                "width": 1280,
+                "height": 800
+              },
+              "tabsFromShortcut": 2,
+              "passed": [
+                "Create channels and workspaces"
+              ]
+            },
+            "afterSpace": {
+              "element": "Manage channel members",
+              "tag": "input",
+              "bounds": {
+                "top": 770,
+                "bottom": 783,
+                "left": 1239,
+                "right": 1252,
+                "width": 13,
+                "height": 13
+              },
+              "viewport": {
+                "width": 1280,
+                "height": 800
+              },
+              "checked": true
+            },
+            "save": {
+              "element": "Save permissions",
+              "tag": "button",
+              "bounds": {
+                "top": 603,
+                "bottom": 624,
+                "left": 1134,
+                "right": 1255,
+                "width": 121,
+                "height": 21
+              },
+              "viewport": {
+                "width": 1280,
+                "height": 800
+              },
+              "tabsFromSwitch": 2,
+              "passed": [
+                "Manage channel admins"
+              ]
+            }
+          }
+        },
+        {
+          "label": "Hosted Refresh after Save permissions: roster loads, Missing permission is gone"
+        }
+      ]
+    }
+  }
+}
