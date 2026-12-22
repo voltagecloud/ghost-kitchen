@@ -93,6 +93,7 @@ const renderSetup = async t => {
     node.props.actionLabel === label && (!description || node.props.label.includes(description)));
   return {
     input, action,
+    section: title => by("SettingsSection", "title", title),
     refresh: () => act(async () => { t.mock.timers.tick(1500); }),
     type: (label, value) => act(() => input(label).props.onChangeText(value)),
     press: (label, description) => act(() => action(label, description).props.onPress()),
@@ -454,12 +455,16 @@ const reviewFromChannels = form => form.press("Review permissions", "hosted daem
 test("returning user reaches Review permissions from channel management and saves a permission-only edit", async t => {
   const form = await readyDaemon(t);
   assert.match(form.action("Review permissions", "hosted daemon can do").props.hint, /Current grant: Create channels/i);
+  await form.press("Manage channels and agents");
   await reviewFromChannels(form);
+  const section = form.section("Channels and agents");
+  assert.ok(section.findAllByType("SettingsSwitch").some(node => node.props.label === "Manage channel members"));
   assert.match(form.text(), /Hosted channel permissions/);
   assert.ok(form.action("Save credential changes"), "nothing changed yet");
   await form.toggle("Manage channel members", true);
   assert.equal(form.action("Save credential changes"), undefined);
   assert.equal(form.action("Run setup"), undefined);
+  assert.ok(section.findAllByType("SettingsAction").includes(form.action("Save permissions")));
   assert.match(form.action("Save permissions").props.label, /Stored credentials stay as they are/);
   assert.match(form.row("What changes on save").props.hint, /The grant changes from Create channels and workspaces to Create channels and workspaces, Manage channel members/);
   await form.press("Save permissions");
@@ -470,10 +475,11 @@ test("returning user reaches Review permissions from channel management and save
 
 test("a mixed draft is labeled as both and lists pending credential changes before save", async t => {
   const form = await readyDaemon(t);
-  await reviewFromChannels(form);
+  await form.press("Edit enrollment and credentials");
   await form.press("Show read-only credentials");
   await form.type("Paseo GitHub read token", "github_pat_daemon_fixture");
   assert.ok(form.action("Save credential changes"), "credentials only keeps its label");
+  await reviewFromChannels(form);
   await form.toggle("Manage channel members", true);
   assert.equal(form.action("Save permissions"), undefined);
   assert.match(form.row("Also saving").props.hint, /Paseo GitHub read token · set/);
@@ -520,13 +526,13 @@ test("assistant summary: an unreadable grant is unknown, never nothing", async t
   assert.doesNotMatch(can(form), /nothing while this host is offline|After saving/);
 });
 
-test("assistant summary: a readable empty grant is nothing, and a draft is described separately as unsaved", async t => {
+test("assistant summary: an empty grant only describes channel permissions, and a draft is described separately as unsaved", async t => {
   const form = await readyDaemon(t, []);
   await reviewFromChannels(form);
-  assert.match(can(form), /Right now it can do nothing while this host is offline/);
+  assert.match(can(form), /Right now it has none of these three channel permissions/);
   assert.doesNotMatch(can(form), /Unknown|After saving/);
   await form.toggle("Manage channel members", true);
-  assert.match(can(form), /Right now it can do nothing/);
+  assert.match(can(form), /Right now it has none of these three channel permissions/);
   assert.match(can(form), /After saving it could see and change who is in your channels/);
 });
 
@@ -535,4 +541,26 @@ test("assistant summary: current abilities stay those of the saved grant while a
   await reviewFromChannels(form);
   await form.toggle("Manage channel members", true);
   assert.match(can(form), /Right now it can create private channels you own\.[^]*After saving it could create private channels you own; see and change/);
+});
+
+test("a draft removing the last channel permission does not imply the gateway is disabled", async t => {
+  const form = await readyDaemon(t);
+  await reviewFromChannels(form);
+  await form.toggle("Create channels and workspaces", false);
+  assert.match(can(form), /After saving it would have none of these three channel permissions/);
+});
+
+test("refresh keeps an explicit draft and the user can restore a newly readable permission", async t => {
+  const form = await readyDaemon(t);
+  delete form.current.gateway.permissions;
+  await form.refresh();
+  await reviewFromChannels(form);
+  await form.toggle("Manage channel members", true);
+  assert.match(form.row("Your current grant could not be read.").props.error, /Refresh keeps your draft/);
+  form.current.gateway.permissions = ["channel-create"];
+  await form.refresh();
+  assert.equal(form.switchValue("Create channels and workspaces"), false);
+  await form.toggle("Create channels and workspaces", true);
+  await form.press("Save permissions");
+  assert.deepEqual(form.requests[0].gatewayPermissions, ["channel-members", "channel-create"]);
 });

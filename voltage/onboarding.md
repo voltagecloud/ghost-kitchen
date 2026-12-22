@@ -53,14 +53,12 @@ tools. If you only want it present, change its state to **In channel, private**
 before you apply. Members can still read an agent's messages in the channel even
 when it is private.
 
-If **Agents joining** shows more than the one agent you want, choose **Review
-team**, set every other agent to **Not in channel**, and check each row. Then
-read the whole pending list before **Apply changes**. **Apply changes** sends
-every pending edit, including edits staged for other channels, so the
-assurance that other channels are unchanged holds only when the pending list
-contains nothing else. Afterwards confirm the agent reads **In channel, private**
-or **Shared with channel** as intended and that the others read **Not in
-channel**.
+**Agents joining** counts candidates. For a single addition, skip the
+team-wide action. Review the pending list before **Apply changes**. It should
+contain only the intended agent, channel and sharing choice. Stop if you see
+other edits. Applying saves all pending changes across channels. Leave existing
+agents alone and check the selected agent’s state after saving. Agents marked
+**Not in channel** may disappear from the list.
 
 **Model defaults and one agent’s level.** Provider-wide model and effort
 choices live under **Routing & personas → Edit model defaults → Save model
@@ -76,8 +74,9 @@ agents**, choose **Review permissions**. (It is the same form as **Credentials
 & API keys → Edit enrollment and credentials → Hosted channel permissions**.)
 The form shows:
 
-- The **current grant**. “none” means a grant with no permissions; “unknown”
-  means it could not be read. Unknown is never treated as none.
+- The **current grant**. “none” means none of these three channel permissions.
+  The gateway can still run agents. “unknown” means Setup could not read the
+  grant.
 - Three switches: create private channels, manage channel members, and manage
   admins. **What your hosted assistant can do** states what the saved grant allows
   right now (or that it is unknown), and describes any unsaved switch changes
@@ -85,12 +84,14 @@ The form shows:
 - **What changes on save**, and **Also saving** if you have pending credential
   edits.
 
-Switches you do not touch keep the current grant. The save button says what it
-will save: **Save permissions** for a permission-only edit, **Save credentials
-and permissions** for both, **Save credential changes** when permissions are
-unchanged, and **Run setup** only for first enrollment or renewal. If the
-grant could not be read, changing a switch warns that saving replaces it with
-exactly the switches shown.
+Leave all switches untouched to keep the current grant. Once you edit any
+switch, saving sends the full set shown. Refresh keeps your draft. If a
+previously unknown grant becomes readable, compare the current grant with
+the switches and turn on every permission you want to keep before saving.
+
+Choose **Save permissions** for a permission-only edit or **Save credentials
+and permissions** for both. If permissions are unchanged, the button reads
+**Save credential changes**. **Run setup** is for first enrollment or renewal.
 
 Then return to hosted **People in channels** and choose **Refresh**.
 
@@ -206,9 +207,24 @@ with your operator, then choose **Enable setup**.
    agent 1Password service account token. Model credentials can wait. Review
    any permissions you want to delegate and choose **Run setup**. Pair the
    client with the private link or QR code. Treat either as a credential.
-4. In a private workspace, ask the agent to summarize a disposable repository
-   without editing it. Reconnect and confirm the same thread shows its reply.
-   Ask for a branch only after confirming that the agent has the expected permissions.
+4. Check **Ghost Kitchen status** on the personal host. If the status is
+   unavailable, choose **Refresh Ghost Kitchen access and channels** under
+   **Ghost Kitchen access**. Wait for confirmed access before continuing.
+5. If you have no channels, choose **Open channels and agents**. Enter your
+   **Developer handle**, select the runtime and choose **Deploy starter team**
+   to create a private team channel. Or ask an admin to invite your owner key
+   to an existing channel with posting access, then refresh access and channels.
+   Make sure the channel has an agent you can invoke. If needed, follow the
+   [single-agent steps](#channels-sharing-and-permissions).
+6. Choose **Prepare a workspace**. Select your **Existing team channel**.
+   Enter a **Workspace name** or reuse an existing workspace under **Workspace
+   for this channel** if available. Choose a **Remote agent**. Review the
+   sharing choice, then choose **Prepare workspace**. Wait for **Ready: open
+   your workspace to start a chat.**
+7. On the hosted daemon, open **Workspaces**, choose **Open** beside that
+   workspace and select the agent in a new conversation. Send a short question.
+   Reopen the thread and confirm the agent’s reply. See
+   [First conversation](#first-conversation).
 
 If you lose a device or share a pairing link accidentally, contact the operator
 to revoke its access. Never paste keys, codes or setup logs in chat.

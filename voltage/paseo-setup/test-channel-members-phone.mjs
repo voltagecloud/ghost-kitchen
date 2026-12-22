@@ -172,7 +172,10 @@ async function fits(label) {
   assert.deepEqual(report.bad, [], `${label}: content outside or clipped`);
   if (process.env.PASEO_PHONE_SHOTS) {
     await mkdir(process.env.PASEO_PHONE_SHOTS, { recursive: true });
-    await page.screenshot({ path: join(process.env.PASEO_PHONE_SHOTS, `${label.replace(/\W+/g, "-")}.png`), fullPage: true });
+    const target = label === "hosted-permission-missing-collapsed"
+      ? page.locator("section", { has: page.getByRole("heading", { name: "People in channels", exact: true }) })
+      : page;
+    await target.screenshot({ path: join(process.env.PASEO_PHONE_SHOTS, `${label.replace(/\W+/g, "-")}.png`), ...(target === page ? { fullPage: true } : {}) });
   }
 }
 
