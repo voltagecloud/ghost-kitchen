@@ -107,6 +107,62 @@ pub(super) struct Team {
     pub members: Vec<Member>,
 }
 
+#[derive(Deserialize)]
+struct TeamSnapshot {
+    format: String,
+    version: u32,
+    team: SnapshotTeam,
+    members: Vec<SnapshotMember>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotTeam {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotMember {
+    #[serde(default)]
+    profile: Option<SnapshotMemberProfile>,
+    #[serde(default)]
+    definition: Option<SnapshotMemberDefinition>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotMemberProfile {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    about: Option<String>,
+    #[serde(default)]
+    avatar_data_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotMemberDefinition {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    runtime: Option<String>,
+    #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+fn non_empty_trimmed(value: Option<String>) -> Option<String> {
+    value
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
 /// Parse a developer handle before any import writes.
 pub(super) fn name_prefix(handle: &str) -> Result<String, String> {
     if handle.is_empty()
@@ -129,38 +185,33 @@ pub(super) fn parse_snapshot(text: &str, prefix: Option<&str>) -> Result<Team, C
         Some(handle) => format!("{handle}-{name}"),
         None => name,
     };
-    let value: Value = serde_json::from_str(text).map_err(|_| invalid("invalid JSON"))?;
-    if value["format"] != "buzz-team-snapshot" || value["version"] != 1 {
+    let snapshot: TeamSnapshot = serde_json::from_str(text).map_err(|_| invalid("invalid JSON"))?;
+    if snapshot.format != "buzz-team-snapshot" || snapshot.version != 1 {
         return Err(invalid("expected format buzz-team-snapshot, version 1"));
     }
-    let text_at = |value: &Value, pointer: &str| {
-        value
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-    };
-    let name = text_at(&value, "/team/name").ok_or_else(|| invalid("the team has no name"))?;
-    let members = value["members"]
-        .as_array()
-        .ok_or_else(|| invalid("no members"))?
-        .iter()
+    let name =
+        non_empty_trimmed(snapshot.team.name).ok_or_else(|| invalid("the team has no name"))?;
+    let members = snapshot
+        .members
+        .into_iter()
         .map(|member| {
-            let name = text_at(member, "/profile/displayName")
-                .or_else(|| text_at(member, "/definition/name"))
+            let profile = member.profile;
+            let definition = member.definition;
+            let name = non_empty_trimmed(profile.as_ref().and_then(|p| p.display_name.clone()))
+                .or_else(|| non_empty_trimmed(definition.as_ref().and_then(|d| d.name.clone())))
                 .ok_or_else(|| invalid("a member has no name"))?;
-            let avatar = text_at(member, "/profile/avatarDataUrl")
-                .map(|url| decode_avatar(&url))
-                .transpose()?;
-            let model = text_at(member, "/definition/model");
+            let avatar =
+                non_empty_trimmed(profile.as_ref().and_then(|p| p.avatar_data_url.clone()))
+                    .map(|url| decode_avatar(&url))
+                    .transpose()?;
+            let model = non_empty_trimmed(definition.as_ref().and_then(|d| d.model.clone()));
             if model
                 .as_ref()
                 .is_some_and(|value| value.len() > 256 || value.chars().any(char::is_control))
             {
                 return Err(invalid("invalid member model"));
             }
-            let effort = text_at(member, "/definition/effort");
+            let effort = non_empty_trimmed(definition.as_ref().and_then(|d| d.effort.clone()));
             if effort
                 .as_deref()
                 .is_some_and(|value| !matches!(value, "low" | "medium" | "high" | "xhigh" | "max"))
@@ -169,11 +220,15 @@ pub(super) fn parse_snapshot(text: &str, prefix: Option<&str>) -> Result<Team, C
             }
             Ok(Member {
                 name: apply_prefix(name),
-                runtime: text_at(member, "/definition/runtime").unwrap_or_default(),
-                instructions: text_at(member, "/definition/systemPrompt").unwrap_or_default(),
+                runtime: non_empty_trimmed(definition.as_ref().and_then(|d| d.runtime.clone()))
+                    .unwrap_or_default(),
+                instructions: non_empty_trimmed(
+                    definition.as_ref().and_then(|d| d.system_prompt.clone()),
+                )
+                .unwrap_or_default(),
                 model,
                 effort,
-                about: text_at(member, "/profile/about"),
+                about: non_empty_trimmed(profile.and_then(|p| p.about)),
                 avatar,
             })
         })
@@ -191,7 +246,7 @@ pub(super) fn parse_snapshot(text: &str, prefix: Option<&str>) -> Result<Team, C
     }
     Ok(Team {
         name: apply_prefix(name),
-        instructions: text_at(&value, "/team/instructions").unwrap_or_default(),
+        instructions: non_empty_trimmed(snapshot.team.instructions).unwrap_or_default(),
         members,
     })
 }
@@ -292,6 +347,47 @@ enum InitialSharing {
     Private,
 }
 
+/// Pending deploy metadata persisted while a member's deploy outcome is unknown.
+#[derive(Debug, Clone, PartialEq)]
+struct PendingDeploy {
+    welcome: nostr::Event,
+    request_id: String,
+    pending_launch: Option<Value>,
+}
+
+/// Strongly-typed deploy lifecycle phase derived from [`Entry`]'s persisted
+/// journal fields, replacing ad-hoc 4-boolean inspection during team import.
+#[derive(Debug, Clone, PartialEq)]
+enum MemberDeployPhase {
+    Unpublished,
+    ProfilePublished,
+    Listed,
+    JoinedChannel,
+    Deploying(Box<PendingDeploy>),
+    Deployed,
+}
+
+impl MemberDeployPhase {
+    fn is_profile_published(&self) -> bool {
+        !matches!(self, Self::Unpublished)
+    }
+
+    fn is_listed(&self) -> bool {
+        !matches!(self, Self::Unpublished | Self::ProfilePublished)
+    }
+
+    fn is_joined(&self) -> bool {
+        matches!(
+            self,
+            Self::JoinedChannel | Self::Deploying(_) | Self::Deployed
+        )
+    }
+
+    fn is_deployed(&self) -> bool {
+        matches!(self, Self::Deployed)
+    }
+}
+
 /// One member's identity and progress. Saved before each relay write.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(super) struct Entry {
@@ -329,6 +425,149 @@ pub(super) struct Entry {
     pub request_id: Option<String>,
     #[serde(skip)]
     settings: agent_settings::State,
+}
+
+impl Entry {
+    /// Project this entry's persisted flags and pending deploy metadata into
+    /// its canonical [`MemberDeployPhase`].
+    fn deploy_phase(&self, journal_path: &Path) -> Result<MemberDeployPhase, CliError> {
+        if self.deployed {
+            return Ok(MemberDeployPhase::Deployed);
+        }
+        if !self.profile {
+            return Ok(MemberDeployPhase::Unpublished);
+        }
+        if !self.listed {
+            return Ok(MemberDeployPhase::ProfilePublished);
+        }
+        if !self.joined {
+            return Ok(MemberDeployPhase::Listed);
+        }
+        match (&self.welcome, &self.request_id) {
+            (Some(welcome), Some(request_id)) if !request_id.is_empty() => {
+                let welcome: nostr::Event =
+                    serde_json::from_value(welcome.clone()).map_err(|_| {
+                        CliError::Other(format!(
+                            "{} holds an invalid welcome",
+                            journal_path.display()
+                        ))
+                    })?;
+                Ok(MemberDeployPhase::Deploying(Box::new(PendingDeploy {
+                    welcome,
+                    request_id: request_id.clone(),
+                    pending_launch: self.pending_launch.clone(),
+                })))
+            }
+            (None, None) if self.pending_launch.is_none() => Ok(MemberDeployPhase::JoinedChannel),
+            _ => Err(CliError::Other(format!(
+                "{} has incomplete deploy intent for {}; refusing to overwrite journal",
+                journal_path.display(),
+                self.name
+            ))),
+        }
+    }
+
+    fn mark_profile_published(&mut self) {
+        self.profile = true;
+    }
+
+    fn mark_listed(&mut self) {
+        self.listed = true;
+    }
+
+    fn mark_joined(&mut self) {
+        self.joined = true;
+    }
+
+    fn record_deploy_intent(
+        &mut self,
+        welcome: &nostr::Event,
+        request_id: String,
+    ) -> Result<(), CliError> {
+        self.welcome =
+            Some(serde_json::to_value(welcome).map_err(|error| {
+                CliError::Other(format!("could not record the welcome: {error}"))
+            })?);
+        self.request_id = Some(request_id);
+        Ok(())
+    }
+
+    fn mark_deployed(&mut self) {
+        self.deployed = true;
+        self.pending_launch = None;
+    }
+}
+
+#[derive(Serialize)]
+struct DeployedAgent {
+    name: String,
+    pubkey: String,
+}
+
+#[derive(Serialize)]
+struct AgentListingContent<'a> {
+    parallelism: u32,
+    respond_to: &'static str,
+    name: &'a str,
+}
+
+#[derive(Serialize)]
+struct AgentProfileContent<'a> {
+    name: &'a str,
+    display_name: &'a str,
+    bot: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    about: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picture: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ImportAgentReport {
+    name: String,
+    pubkey: String,
+    harness: String,
+    deployed: bool,
+    shared: bool,
+}
+
+#[derive(Serialize)]
+struct ImportFailure {
+    name: String,
+    error: String,
+}
+
+#[derive(Serialize)]
+struct ImportWarning {
+    name: String,
+    paseo_sync: Value,
+}
+
+#[derive(Serialize)]
+struct PendingChannelFailure {
+    channel_id: Uuid,
+    name: String,
+    error: String,
+}
+
+#[derive(Serialize)]
+struct ImportReport {
+    team: String,
+    channel_id: Uuid,
+    agents: Vec<ImportAgentReport>,
+    failed: Vec<ImportFailure>,
+    pending_channel_count: usize,
+    pending_channels: Vec<PendingChannelFailure>,
+    warnings: Vec<ImportWarning>,
+    journal: String,
+}
+
+#[derive(Deserialize)]
+struct ImportOutcomeView {
+    #[serde(default)]
+    failed: Vec<Value>,
+    #[serde(default)]
+    pending_channel_count: u64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -554,17 +793,22 @@ pub(super) fn list_deployed(
         }
         for member in journal.members.iter().filter(|member| member.deployed) {
             if seen.insert(member.pubkey.clone()) {
-                agents.push(json!({"name": member.name, "pubkey": member.pubkey}));
+                agents.push(DeployedAgent {
+                    name: member.name.clone(),
+                    pubkey: member.pubkey.clone(),
+                });
             }
         }
     }
-    agents.sort_by(|a, b| {
-        a["name"]
-            .as_str()
-            .cmp(&b["name"].as_str())
-            .then(a["pubkey"].as_str().cmp(&b["pubkey"].as_str()))
-    });
-    Ok(agents)
+    agents.sort_by(|a, b| a.name.cmp(&b.name).then(a.pubkey.cmp(&b.pubkey)));
+    agents
+        .into_iter()
+        .map(|agent| {
+            serde_json::to_value(agent).map_err(|error| {
+                CliError::Other(format!("could not encode deployed agent: {error}"))
+            })
+        })
+        .collect()
 }
 
 /// Import `team` for the owner `client` signs as, and return the report.
@@ -703,21 +947,26 @@ pub(super) async fn import(
     // 2. Profiles and listings.
     for (member, keys) in &identities {
         let auth = entry(&journal, &member.name)?.auth_tag.clone();
-        if !entry(&journal, &member.name)?.profile {
+        let phase = entry(&journal, &member.name)?.deploy_phase(&path)?;
+        if !phase.is_profile_published() {
             publish_profile(client, member, keys, &auth).await?;
-            entry_mut(&mut journal, &member.name)?.profile = true;
+            entry_mut(&mut journal, &member.name)?.mark_profile_published();
             journal.save(&path)?;
         }
-        if !entry(&journal, &member.name)?.listed {
-            let content =
-                json!({"parallelism": 1, "respond_to": "owner-only", "name": member.name});
-            let builder =
-                EventBuilder::new(Kind::Custom(LISTING_KIND), content.to_string()).tags([
-                    tag(&["d", &keys.public_key().to_hex()])?,
-                    tag(&["runtime", REMOTE_RUNTIME])?,
-                ]);
+        let phase = entry(&journal, &member.name)?.deploy_phase(&path)?;
+        if !phase.is_listed() {
+            let content = serde_json::to_string(&AgentListingContent {
+                parallelism: 1,
+                respond_to: "owner-only",
+                name: &member.name,
+            })
+            .map_err(|error| CliError::Other(format!("could not encode agent listing: {error}")))?;
+            let builder = EventBuilder::new(Kind::Custom(LISTING_KIND), content).tags([
+                tag(&["d", &keys.public_key().to_hex()])?,
+                tag(&["runtime", REMOTE_RUNTIME])?,
+            ]);
             submit(client, client.sign_event(builder)?, "agent listing").await?;
-            entry_mut(&mut journal, &member.name)?.listed = true;
+            entry_mut(&mut journal, &member.name)?.mark_listed();
             journal.save(&path)?;
         }
     }
@@ -747,9 +996,12 @@ pub(super) async fn import(
         journal.save(&path)?;
     }
     for (member, keys) in &identities {
-        if !entry(&journal, &member.name)?.joined {
+        if !entry(&journal, &member.name)?
+            .deploy_phase(&path)?
+            .is_joined()
+        {
             join_worker(client, channel, &keys.public_key()).await?;
-            entry_mut(&mut journal, &member.name)?.joined = true;
+            entry_mut(&mut journal, &member.name)?.mark_joined();
             journal.save(&path)?;
         }
         if entry(&journal, &member.name)?.initial_sharing == Some(InitialSharing::Pending) {
@@ -765,32 +1017,34 @@ pub(super) async fn import(
 
     // 4. One deploy per agent, bound to its welcome thread.
     let solo = options.existing_channel.is_some();
-    let (mut failed, mut warnings) = (Vec::new(), Vec::new());
+    let (mut failed, mut warnings): (Vec<ImportFailure>, Vec<ImportWarning>) =
+        (Vec::new(), Vec::new());
     for (member, keys) in &identities {
-        if entry(&journal, &member.name)?.deployed {
-            continue;
-        }
-        if entry(&journal, &member.name)?.welcome.is_none() {
-            let welcome = welcome(client, member, keys, channel, solo)?;
-            let entry = entry_mut(&mut journal, &member.name)?;
-            entry.welcome = Some(serde_json::to_value(&welcome).map_err(|error| {
-                CliError::Other(format!("could not record the welcome: {error}"))
-            })?);
-            entry.request_id = Some(Uuid::new_v4().to_string());
-            journal.save(&path)?;
-        }
-        let saved = entry(&journal, &member.name)?.clone();
-        let (Some(welcome), Some(request_id)) = (saved.welcome, saved.request_id) else {
-            return Err(CliError::Other(format!(
-                "the journal lost {}'s welcome",
-                member.name
-            )));
+        let pending = match entry(&journal, &member.name)?.deploy_phase(&path)? {
+            MemberDeployPhase::Deployed => continue,
+            MemberDeployPhase::Deploying(pending) => *pending,
+            MemberDeployPhase::JoinedChannel => {
+                let welcome = welcome(client, member, keys, channel, solo)?;
+                let request_id = Uuid::new_v4().to_string();
+                let entry = entry_mut(&mut journal, &member.name)?;
+                entry.record_deploy_intent(&welcome, request_id.clone())?;
+                journal.save(&path)?;
+                PendingDeploy {
+                    welcome,
+                    request_id,
+                    pending_launch: None,
+                }
+            }
+            _ => {
+                return Err(CliError::Other(format!(
+                    "the journal lost {}'s welcome",
+                    member.name
+                )));
+            }
         };
-        let welcome: nostr::Event = serde_json::from_value(welcome)
-            .map_err(|_| CliError::Other(format!("{} holds an invalid welcome", path.display())))?;
-        let auth = saved.auth_tag;
+        let auth = entry(&journal, &member.name)?.auth_tag.clone();
         let harness = harness(&member.runtime);
-        let launch = match saved.pending_launch {
+        let launch = match pending.pending_launch {
             Some(launch) => launch,
             None => {
                 let prompt = if solo {
@@ -812,11 +1066,12 @@ pub(super) async fn import(
             keys,
             auth_tag: &auth,
             channel,
-            welcome,
-            request_id: &request_id,
+            welcome: pending.welcome,
+            request_id: &pending.request_id,
         };
         let payload = deploy_payload(client, manager, &target, launch.clone())?;
-        let request = buzz_session_control::Request::new(Op::Deploy, request_id.clone(), payload);
+        let request =
+            buzz_session_control::Request::new(Op::Deploy, pending.request_id.clone(), payload);
         if buzz_session_control::build_request(
             keys,
             &manager.manager,
@@ -831,7 +1086,10 @@ pub(super) async fn import(
             entry.pending_launch = None;
             entry.runtime = None;
             journal.save(&path)?;
-            failed.push(json!({"name": member.name, "error": "deploy request failed local validation; shorten instructions or team content and retry"}));
+            failed.push(ImportFailure {
+                name: member.name.clone(),
+                error: "deploy request failed local validation; shorten instructions or team content and retry".into(),
+            });
             continue;
         }
         if entry(&journal, &member.name)?.pending_launch.is_none() {
@@ -844,12 +1102,14 @@ pub(super) async fn import(
             Ok(paseo_sync) => {
                 agent_settings::record_launch(&path, &mut journal, &member.name, launch)?;
                 let entry = entry_mut(&mut journal, &member.name)?;
-                entry.deployed = true;
-                entry.pending_launch = None;
+                entry.mark_deployed();
                 journal.save(&path)?;
                 // The agent runs; only the daemon's agent list is stale.
                 if let Some(error) = paseo_sync {
-                    warnings.push(json!({"name": member.name, "paseo_sync": error}));
+                    warnings.push(ImportWarning {
+                        name: member.name.clone(),
+                        paseo_sync: error,
+                    });
                 }
             }
             Err(error) => {
@@ -863,7 +1123,10 @@ pub(super) async fn import(
                     entry.pending_launch = None;
                     journal.save(&path)?;
                 }
-                failed.push(json!({"name": member.name, "error": error.to_string()}));
+                failed.push(ImportFailure {
+                    name: member.name.clone(),
+                    error: error.to_string(),
+                });
             }
         }
     }
@@ -877,10 +1140,10 @@ pub(super) async fn import(
     } else {
         Ok(BTreeMap::new())
     };
-    let mut channel_failures = BTreeMap::new();
+    let mut channel_failures: BTreeMap<Uuid, PendingChannelFailure> = BTreeMap::new();
     for (member, keys) in &identities {
         let saved = entry(&journal, &member.name)?;
-        if !saved.deployed {
+        if !saved.deploy_phase(&path)?.is_deployed() {
             continue;
         }
         let share_on_join = saved.initial_sharing.is_some();
@@ -888,21 +1151,25 @@ pub(super) async fn import(
             let targets = match &channels {
                 Ok(targets) => targets,
                 Err(error) => {
-                    channel_failures.entry(id).or_insert_with(|| {
-                        json!({
-                            "channel_id": id, "name": "", "error": error.to_string(),
-                        })
-                    });
+                    channel_failures
+                        .entry(id)
+                        .or_insert_with(|| PendingChannelFailure {
+                            channel_id: id,
+                            name: String::new(),
+                            error: error.to_string(),
+                        });
                     continue;
                 }
             };
             if let Some(target) = targets.get(&id) {
                 if let Err(error) = target.join(client, &keys.public_key()).await {
-                    channel_failures.entry(id).or_insert_with(|| {
-                        json!({
-                            "channel_id": id, "name": target.name, "error": error.to_string(),
-                        })
-                    });
+                    channel_failures
+                        .entry(id)
+                        .or_insert_with(|| PendingChannelFailure {
+                            channel_id: id,
+                            name: target.name.clone(),
+                            error: error.to_string(),
+                        });
                     continue;
                 }
                 if share_on_join {
@@ -924,9 +1191,13 @@ pub(super) async fn import(
                         .as_ref()
                         .ok()
                         .and_then(|targets| targets.get(&id))
-                        .map(|target| target.name.as_str())
+                        .map(|target| target.name.clone())
                         .unwrap_or_default();
-                    json!({"channel_id": id, "name": name, "error": error.to_string()})
+                    PendingChannelFailure {
+                        channel_id: id,
+                        name,
+                        error: error.to_string(),
+                    }
                 });
                 continue;
             }
@@ -936,33 +1207,49 @@ pub(super) async fn import(
             journal.save(&path)?;
         }
     }
-    let agents: Vec<Value> = identities
+    let agents: Vec<ImportAgentReport> = identities
         .iter()
         .map(|(member, keys)| {
             let saved = entry(&journal, &member.name)?;
             let deployed = saved.deployed;
             let runtime = agent_settings::confirmed_runtime(&path, &journal, &member.name)?;
-            Ok(json!({
-                "name": member.name,
-                "pubkey": keys.public_key().to_hex(),
-                "harness": runtime.or_else(|| journal.members.iter().find(|entry| entry.name == member.name)
-                    .and_then(|entry| entry.runtime.as_deref()).map(|runtime| harness(runtime).id.to_owned()))
-                    .unwrap_or_else(|| if deployed { "unknown".into() } else { harness(&member.runtime).id.into() }),
-                "deployed": deployed,
-                "shared": saved.initial_sharing == Some(InitialSharing::Shared),
-            }))
+            Ok(ImportAgentReport {
+                name: member.name.clone(),
+                pubkey: keys.public_key().to_hex(),
+                harness: runtime
+                    .or_else(|| {
+                        journal
+                            .members
+                            .iter()
+                            .find(|entry| entry.name == member.name)
+                            .and_then(|entry| entry.runtime.as_deref())
+                            .map(|runtime| harness(runtime).id.to_owned())
+                    })
+                    .unwrap_or_else(|| {
+                        if deployed {
+                            "unknown".into()
+                        } else {
+                            harness(&member.runtime).id.into()
+                        }
+                    }),
+                deployed,
+                shared: saved.initial_sharing == Some(InitialSharing::Shared),
+            })
         })
         .collect::<Result<Vec<_>, CliError>>()?;
-    Ok(json!({
-        "team": team.name,
-        "channel_id": channel,
-        "agents": agents,
-        "failed": failed,
-        "pending_channel_count": channel_failures.len(),
-        "pending_channels": channel_failures.into_values().take(8).collect::<Vec<_>>(),
-        "warnings": warnings,
-        "journal": path.display().to_string(),
-    }))
+    let pending_channel_count = channel_failures.len();
+    let report = ImportReport {
+        team: team.name.clone(),
+        channel_id: channel,
+        agents,
+        failed,
+        pending_channel_count,
+        pending_channels: channel_failures.into_values().take(8).collect(),
+        warnings,
+        journal: path.display().to_string(),
+    };
+    serde_json::to_value(report)
+        .map_err(|error| CliError::Other(format!("could not encode import report: {error}")))
 }
 
 /// A sharing retry never restores a membership removed since the invitation.
@@ -994,15 +1281,20 @@ async fn share_joined_worker(
 /// Fail after reporting when any agent did not deploy, so a rerun is
 /// visibly needed.
 pub(super) fn outcome(report: &Value) -> Result<(), CliError> {
-    let failed = report["failed"].as_array().map_or(0, Vec::len);
-    if report["pending_channel_count"].as_u64().unwrap_or(0) > 0 {
+    let view: ImportOutcomeView =
+        serde_json::from_value(report.clone()).unwrap_or(ImportOutcomeView {
+            failed: Vec::new(),
+            pending_channel_count: 0,
+        });
+    if view.pending_channel_count > 0 {
         return Err(CliError::Other("some channel memberships or sharing grants are pending; check pending_channels and retry the same import".into()));
     }
-    if failed == 0 {
+    if view.failed.is_empty() {
         return Ok(());
     }
     Err(CliError::Other(format!(
-        "{failed} agent(s) did not deploy; rerun `buzz paseo import-team` to retry them"
+        "{} agent(s) did not deploy; rerun `buzz paseo import-team` to retry them",
+        view.failed.len()
     )))
 }
 
@@ -1078,14 +1370,19 @@ async fn publish_profile(
         Some(tag),
         Some(auth_tag.to_owned()),
     )?;
-    let mut content = json!({"name": member.name, "display_name": member.name, "bot": true});
-    if let Some(about) = &member.about {
-        content["about"] = json!(about);
-    }
-    if let Some(avatar) = &member.avatar {
-        content["picture"] = json!(agent.upload_bytes(avatar.clone()).await?.url);
-    }
-    let event = agent.sign_event(EventBuilder::new(Kind::Metadata, content.to_string()))?;
+    let picture = match &member.avatar {
+        Some(avatar) => Some(agent.upload_bytes(avatar.clone()).await?.url),
+        None => None,
+    };
+    let content = serde_json::to_string(&AgentProfileContent {
+        name: &member.name,
+        display_name: &member.name,
+        bot: true,
+        about: member.about.as_deref(),
+        picture,
+    })
+    .map_err(|error| CliError::Other(format!("could not encode agent profile: {error}")))?;
+    let event = agent.sign_event(EventBuilder::new(Kind::Metadata, content))?;
     submit(&agent, event, "agent profile").await
 }
 
@@ -1217,3 +1514,106 @@ async fn deploy(
 #[cfg(test)]
 #[path = "team_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+
+    #[test]
+    fn member_deploy_phase_progresses_cleanly_through_journal_lifecycle() {
+        let path = Path::new("/tmp/journal.json");
+        let keys = Keys::generate();
+        let mut entry = Entry {
+            name: "Frigg".into(),
+            pubkey: keys.public_key().to_hex(),
+            nsec: keys.secret_key().to_bech32().unwrap(),
+            auth_tag: String::new(),
+            profile: false,
+            listed: false,
+            joined: false,
+            pending_channels: BTreeSet::new(),
+            pending_shares: BTreeSet::new(),
+            initial_sharing: None,
+            deployed: false,
+            runtime: None,
+            pending_launch: None,
+            welcome: None,
+            request_id: None,
+            settings: agent_settings::State::default(),
+        };
+        assert_eq!(
+            entry.deploy_phase(path).unwrap(),
+            MemberDeployPhase::Unpublished
+        );
+        entry.mark_profile_published();
+        assert_eq!(
+            entry.deploy_phase(path).unwrap(),
+            MemberDeployPhase::ProfilePublished
+        );
+        entry.mark_listed();
+        assert_eq!(entry.deploy_phase(path).unwrap(), MemberDeployPhase::Listed);
+        entry.mark_joined();
+        assert_eq!(
+            entry.deploy_phase(path).unwrap(),
+            MemberDeployPhase::JoinedChannel
+        );
+        let event = EventBuilder::new(Kind::Custom(9), "hello")
+            .sign_with_keys(&keys)
+            .unwrap();
+        entry.record_deploy_intent(&event, "req-1".into()).unwrap();
+        assert!(matches!(
+            entry.deploy_phase(path).unwrap(),
+            MemberDeployPhase::Deploying(ref pending) if pending.request_id == "req-1"
+        ));
+        entry.mark_deployed();
+        assert_eq!(
+            entry.deploy_phase(path).unwrap(),
+            MemberDeployPhase::Deployed
+        );
+    }
+
+    #[test]
+    fn incomplete_deploy_intent_fails_closed_without_modifying_entry() {
+        let path = Path::new("/tmp/journal.json");
+        let keys = Keys::generate();
+        let event = EventBuilder::new(Kind::Custom(9), "hello")
+            .sign_with_keys(&keys)
+            .unwrap();
+        let welcome_val = serde_json::to_value(&event).unwrap();
+        let base = Entry {
+            name: "Frigg".into(),
+            pubkey: keys.public_key().to_hex(),
+            nsec: keys.secret_key().to_bech32().unwrap(),
+            auth_tag: String::new(),
+            profile: true,
+            listed: true,
+            joined: true,
+            pending_channels: BTreeSet::new(),
+            pending_shares: BTreeSet::new(),
+            initial_sharing: None,
+            deployed: false,
+            runtime: None,
+            pending_launch: None,
+            welcome: None,
+            request_id: None,
+            settings: agent_settings::State::default(),
+        };
+
+        // Saved welcome without request_id must fail closed (not fall back to JoinedChannel).
+        let mut welcome_only = base.clone();
+        welcome_only.welcome = Some(welcome_val.clone());
+        let snapshot = welcome_only.clone();
+        assert!(welcome_only.deploy_phase(path).is_err());
+        assert_eq!(welcome_only, snapshot);
+
+        // Saved request_id without welcome must also fail closed.
+        let mut request_only = base.clone();
+        request_only.request_id = Some("req-1".into());
+        assert!(request_only.deploy_phase(path).is_err());
+
+        // Saved pending_launch without welcome/request_id must also fail closed.
+        let mut launch_only = base;
+        launch_only.pending_launch = Some(json!({"model": "test"}));
+        assert!(launch_only.deploy_phase(path).is_err());
+    }
+}

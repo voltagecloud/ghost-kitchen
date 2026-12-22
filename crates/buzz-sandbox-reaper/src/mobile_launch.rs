@@ -24,7 +24,7 @@ pub(crate) const SELECTOR: &str = LABEL;
 /// (version 2) registration is labelled `v2`. Managers older than work
 /// account routing read and write only `v1`, so they neither launch a routed
 /// worker with the developer's profile nor overwrite its list.
-pub(crate) fn label_value(version: u32) -> &'static str {
+pub(crate) const fn label_value(version: u32) -> &'static str {
     if version >= 2 {
         "v2"
     } else {
@@ -146,6 +146,82 @@ pub(crate) struct Registration {
     pub(crate) mode: Option<crate::auto_routing::Setting>,
 }
 
+/// Valid automatic routing body setting persisted in a version 2 registration.
+/// (`Setting::Off` lives only in the Secret annotation, never the JSON body.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutomaticSetting {
+    Auto,
+    Default,
+}
+
+impl AutomaticSetting {
+    pub(crate) const fn from_setting(setting: crate::auto_routing::Setting) -> Option<Self> {
+        match setting {
+            crate::auto_routing::Setting::Auto => Some(Self::Auto),
+            crate::auto_routing::Setting::Default => Some(Self::Default),
+            crate::auto_routing::Setting::Off => None,
+        }
+    }
+
+    pub(crate) const fn into_setting(self) -> crate::auto_routing::Setting {
+        match self {
+            Self::Auto => crate::auto_routing::Setting::Auto,
+            Self::Default => crate::auto_routing::Setting::Default,
+        }
+    }
+}
+
+/// Validated custom account list state of a version 2 [`Registration`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CustomListRouting<'a> {
+    pub(crate) routes: &'a [Entry],
+    pub(crate) policy: &'a ListPolicy,
+}
+
+/// Validated automatic routing state of a version 2 [`Registration`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutomaticRouting {
+    pub(crate) setting: AutomaticSetting,
+    pub(crate) cross_provider: bool,
+}
+
+impl AutomaticRouting {
+    pub(crate) const fn setting(self) -> crate::auto_routing::Setting {
+        self.setting.into_setting()
+    }
+}
+
+/// Validated routing mode of a [`Registration`] body.
+///
+/// Captures the exact v1/v2 K8s Secret JSON invariants:
+/// - `UnroutedV1`: version 1, empty routes, default policy, no automatic body
+///   setting, `cross_provider == false`.
+/// - `CustomListV2`: version 2, non-empty valid routes, no automatic body
+///   setting, `cross_provider == false`.
+/// - `AutomaticV2`: version 2, empty routes, default policy, automatic setting
+///   (`auto` or `default`), optional `cross_provider` marker (legacy bindings
+///   from older managers may have `cross_provider == false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistrationRouting<'a> {
+    UnroutedV1,
+    CustomListV2(CustomListRouting<'a>),
+    AutomaticV2(AutomaticRouting),
+}
+
+#[cfg(test)]
+impl RegistrationRouting<'_> {
+    pub(crate) const fn version(self) -> u32 {
+        match self {
+            Self::UnroutedV1 => 1,
+            Self::CustomListV2(_) | Self::AutomaticV2(_) => 2,
+        }
+    }
+
+    pub(crate) const fn label_value(self) -> &'static str {
+        label_value(self.version())
+    }
+}
+
 impl Registration {
     /// Bind a desktop launch snapshot to its verified owner, agent and relay.
     pub fn new(owner: PublicKey, agent: PublicKey, payload: Value) -> Result<Self, Value> {
@@ -173,26 +249,46 @@ impl Registration {
         })
     }
 
-    /// A version this manager reads: 1 without a list or automatic
-    /// setting, or 2 with either a valid list or an automatic setting.
-    pub(crate) fn supported(&self) -> bool {
-        use crate::auto_routing::Setting;
+    /// Classify the registration's stored routing state, or `None` if its
+    /// fields violate v1/v2 invariants (invalid version, conflicting routes
+    /// and automatic setting, invalid routes/level, or stray `cross_provider`
+    /// marker).
+    pub(crate) fn routing(&self) -> Option<RegistrationRouting<'_>> {
         if !self
             .level
             .as_deref()
             .is_none_or(crate::model_policy::is_level_name)
         {
-            return false;
+            return None;
         }
         let unrouted = self.routes.is_empty() && self.policy.is_default();
         match (self.version, self.automatic) {
-            (1, None) => unrouted && !self.cross_provider,
-            (2, None) => {
-                !self.routes.is_empty() && routes_valid(&self.routes) && !self.cross_provider
+            (1, None) if unrouted && !self.cross_provider => Some(RegistrationRouting::UnroutedV1),
+            (2, None)
+                if !self.routes.is_empty()
+                    && routes_valid(&self.routes)
+                    && !self.cross_provider =>
+            {
+                Some(RegistrationRouting::CustomListV2(CustomListRouting {
+                    routes: &self.routes,
+                    policy: &self.policy,
+                }))
             }
-            (2, Some(Setting::Auto | Setting::Default)) => unrouted,
-            _ => false,
+            (2, Some(setting)) if unrouted => {
+                let setting = AutomaticSetting::from_setting(setting)?;
+                Some(RegistrationRouting::AutomaticV2(AutomaticRouting {
+                    setting,
+                    cross_provider: self.cross_provider,
+                }))
+            }
+            _ => None,
         }
+    }
+
+    /// A version this manager reads: 1 without a list or automatic
+    /// setting, or 2 with either a valid list or an automatic setting.
+    pub(crate) fn supported(&self) -> bool {
+        self.routing().is_some()
     }
 
     /// The version a list and automatic setting are stored as, and the

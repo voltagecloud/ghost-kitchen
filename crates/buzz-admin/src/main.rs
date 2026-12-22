@@ -876,16 +876,13 @@ async fn reconcile_channels(
             {
                 let mut tags: Vec<Tag> = vec![Tag::parse(["d", &channel_id_str])?];
                 tags.extend(group_state_identity_tags(
-                    &channel.channel_type,
+                    channel.channel_type.as_str(),
                     &channel.labels,
                     &channel.created_by,
                 )?);
-                for m in members
-                    .iter()
-                    .filter(|m| m.role == "owner" || m.role == "admin")
-                {
+                for m in members.iter().filter(|m| m.role.is_elevated()) {
                     let pk = hex::encode(&m.pubkey);
-                    tags.push(Tag::parse(["p", &pk, &m.role])?);
+                    tags.push(Tag::parse(["p", &pk, m.role.as_str()])?);
                 }
                 let event = EventBuilder::new(Kind::Custom(KIND_NIP29_GROUP_ADMINS as u16), "")
                     .tags(tags)
@@ -900,13 +897,13 @@ async fn reconcile_channels(
         {
             let mut tags: Vec<Tag> = vec![Tag::parse(["d", &channel_id_str])?];
             tags.extend(group_state_identity_tags(
-                &channel.channel_type,
+                channel.channel_type.as_str(),
                 &channel.labels,
                 &channel.created_by,
             )?);
             for m in &members {
                 let pk = hex::encode(&m.pubkey);
-                tags.push(Tag::parse(["p", &pk, "", &m.role])?);
+                tags.push(Tag::parse(["p", &pk, "", m.role.as_str()])?);
             }
             let event = EventBuilder::new(Kind::Custom(39002), "")
                 .tags(tags)

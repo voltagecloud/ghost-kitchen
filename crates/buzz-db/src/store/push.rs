@@ -3,14 +3,18 @@
 //! Every operation requires a server-resolved [`CommunityId`]. Client-provided
 //! origins never select rows in this module.
 
+use std::fmt;
+use std::str::FromStr;
+
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Row as _};
 use uuid::Uuid;
 
-use crate::error::Result;
+use crate::error::{DbError, Result};
 use crate::Db;
 use buzz_datastore_tracing::datastore_span;
 
@@ -68,6 +72,80 @@ pub struct LeaseVersion<'a> {
     pub expires_at: i64,
 }
 
+/// Push notification delivery class matching the `push_leases.max_class` and
+/// `push_wake_outbox.class` database check constraints.
+///
+/// Ordered from lowest (`Silent`) to highest (`Urgent`) priority so callers
+/// select the highest matching wake class directly with [`Ord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeClass {
+    /// Background / silent wake without a user-visible alert.
+    Silent,
+    /// Standard user-visible push notification.
+    Default,
+    /// Time-sensitive interruption level.
+    TimeSensitive,
+    /// Urgent / critical wake.
+    Urgent,
+}
+
+impl WakeClass {
+    /// Every supported wake class in ascending priority order.
+    pub const ALL: [Self; 4] = [
+        Self::Silent,
+        Self::Default,
+        Self::TimeSensitive,
+        Self::Urgent,
+    ];
+
+    /// Canonical wire and database string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Silent => "silent",
+            Self::Default => "default",
+            Self::TimeSensitive => "time_sensitive",
+            Self::Urgent => "urgent",
+        }
+    }
+
+    /// Parse a persisted or wire wake class string.
+    pub fn parse(raw: &str) -> Result<Self> {
+        raw.parse()
+            .map_err(|_| DbError::InvalidData(format!("unknown push wake class: {raw:?}")))
+    }
+}
+
+impl fmt::Display for WakeClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WakeClass {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "silent" => Ok(Self::Silent),
+            "default" => Ok(Self::Default),
+            "time_sensitive" => Ok(Self::TimeSensitive),
+            "urgent" => Ok(Self::Urgent),
+            _ => Err("unknown push wake class"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WakeClass {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 /// Effective fields for an active APNs lease.
 #[derive(Debug, Clone, Copy)]
 pub struct ActiveLease<'a> {
@@ -76,7 +154,7 @@ pub struct ActiveLease<'a> {
     /// Opaque endpoint grant issued by the stateless gateway.
     pub endpoint_grant: &'a str,
     /// Highest delivery class this lease permits.
-    pub max_class: &'a str,
+    pub max_class: WakeClass,
     /// Validated subscription array stored for matching.
     pub subscriptions: &'a Value,
 }
@@ -111,7 +189,7 @@ pub struct NewWake<'a> {
     /// Accepted event id that caused the wake (32 bytes).
     pub event_id: &'a [u8],
     /// Effective wake class.
-    pub class: &'a str,
+    pub class: WakeClass,
     /// Delivery deadline, in Unix seconds.
     pub expires_at: i64,
 }
@@ -138,7 +216,7 @@ pub struct ClaimedWake {
     /// Opaque endpoint capability for the stateless gateway.
     pub endpoint_grant: String,
     /// Wake class sent to the gateway.
-    pub class: String,
+    pub class: WakeClass,
     /// Delivery deadline, in Unix seconds.
     pub expires_at: i64,
     /// Time this durable wake entered the relay outbox.
@@ -377,7 +455,7 @@ pub async fn accept_lease_event(
                 true,
                 Some(active.endpoint_hash),
                 Some(active.endpoint_grant),
-                Some(active.max_class),
+                Some(active.max_class.as_str()),
                 Some(active.subscriptions),
             )
         });
@@ -474,7 +552,7 @@ async fn replace_lease(
             true,
             Some(active.endpoint_hash),
             Some(active.endpoint_grant),
-            Some(active.max_class),
+            Some(active.max_class.as_str()),
             Some(active.subscriptions),
         ),
         None => (false, None, None, None, None),
@@ -582,7 +660,7 @@ pub struct WakeRequest {
     /// Accepted event id that caused the wake (32 bytes).
     pub event_id: Vec<u8>,
     /// Effective wake class.
-    pub class: String,
+    pub class: WakeClass,
     /// Delivery deadline, in Unix seconds.
     pub expires_at: i64,
 }
@@ -605,7 +683,7 @@ pub async fn enqueue_wake(
             installation_id: installation_id.to_string(),
             lease_generation: wake.lease_generation,
             event_id: wake.event_id.to_vec(),
-            class: wake.class.to_string(),
+            class: wake.class,
             expires_at: wake.expires_at,
         }],
     )
@@ -710,7 +788,7 @@ pub async fn enqueue_wakes(
         ins_generations.push(request.lease_generation);
         ins_endpoints.push(endpoint_hash);
         ins_events.push(&request.event_id);
-        ins_classes.push(&request.class);
+        ins_classes.push(request.class.as_str());
         ins_expires.push(request.expires_at);
     }
 
@@ -1397,6 +1475,7 @@ pub async fn prune_wake_outbox(
 }
 
 fn row_to_claimed_wake(row: sqlx::postgres::PgRow) -> Result<ClaimedWake> {
+    let class_raw: String = row.try_get("class")?;
     Ok(ClaimedWake {
         community: CommunityId::from_uuid(row.try_get("community_id")?),
         id: row.try_get("id")?,
@@ -1407,7 +1486,7 @@ fn row_to_claimed_wake(row: sqlx::postgres::PgRow) -> Result<ClaimedWake> {
         installation_id: row.try_get("installation_id")?,
         lease_generation: row.try_get("lease_generation")?,
         endpoint_grant: row.try_get("endpoint_grant")?,
-        class: row.try_get("class")?,
+        class: WakeClass::parse(&class_raw)?,
         expires_at: row.try_get("expires_at")?,
         queued_at: row.try_get("queued_at")?,
         attempt: row.try_get("attempts")?,
@@ -1598,6 +1677,40 @@ impl Db {
 }
 
 #[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn wake_class_round_trips_strings_serde_and_priority_order() {
+        for (class, wire) in [
+            (WakeClass::Silent, "silent"),
+            (WakeClass::Default, "default"),
+            (WakeClass::TimeSensitive, "time_sensitive"),
+            (WakeClass::Urgent, "urgent"),
+        ] {
+            assert_eq!(class.as_str(), wire);
+            assert_eq!(class.to_string(), wire);
+            assert_eq!(wire.parse::<WakeClass>(), Ok(class));
+            assert_eq!(WakeClass::parse(wire).unwrap(), class);
+            let json = serde_json::to_string(&class).unwrap();
+            assert_eq!(json, format!("\"{wire}\""));
+            assert_eq!(serde_json::from_str::<WakeClass>(&json).unwrap(), class);
+        }
+        assert!(WakeClass::Silent < WakeClass::Default);
+        assert!(WakeClass::Default < WakeClass::TimeSensitive);
+        assert!(WakeClass::TimeSensitive < WakeClass::Urgent);
+        assert!(WakeClass::parse("not-a-class").is_err());
+        assert!(serde_json::from_str::<WakeClass>("\"time-sensitive\"").is_err());
+        for non_string in [r#"{"default":null}"#, r#"["default"]"#, "null", "0", "true"] {
+            assert!(
+                serde_json::from_str::<WakeClass>(non_string).is_err(),
+                "non-string wake class `{non_string}` must be rejected"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 #[path = "push/delivery_postgres_tests.rs"]
 mod delivery_postgres_tests;
 
@@ -1695,7 +1808,7 @@ mod postgres_tests {
                 ActiveLease {
                     endpoint_hash: endpoint,
                     endpoint_grant: "opaque-grant",
-                    max_class: "default",
+                    max_class: WakeClass::Default,
                     subscriptions: &serde_json::json!([]),
                 },
             )
@@ -1712,7 +1825,9 @@ mod postgres_tests {
         let community = make_community(&pool).await;
         let keys = nostr::Keys::generate();
         let event = lease_event(&keys, "install", 100);
-        let endpoint = [42; 32];
+        // 31 bytes violates `push_leases` CHECK (length(endpoint_hash) = 32),
+        // exercising rollback of the preceding `events` insert on constraint failure.
+        let endpoint = [42; 31];
         let subscriptions = serde_json::json!([]);
 
         let outcome = accept_lease_event(
@@ -1729,7 +1844,7 @@ mod postgres_tests {
             Some(ActiveLease {
                 endpoint_hash: &endpoint,
                 endpoint_grant: "opaque-grant",
-                max_class: "not-a-class",
+                max_class: WakeClass::Default,
                 subscriptions: &subscriptions,
             }),
             16,
@@ -1782,7 +1897,7 @@ mod postgres_tests {
                 Some(ActiveLease {
                     endpoint_hash: &endpoint,
                     endpoint_grant: "opaque-grant",
-                    max_class: "default",
+                    max_class: WakeClass::Default,
                     subscriptions: &subscriptions,
                 }),
                 16,
@@ -1807,7 +1922,7 @@ mod postgres_tests {
             Some(ActiveLease {
                 endpoint_hash: &[43; 32],
                 endpoint_grant: "replacement-grant",
-                max_class: "default",
+                max_class: WakeClass::Default,
                 subscriptions: &subscriptions,
             }),
             16,
@@ -1855,7 +1970,7 @@ mod postgres_tests {
             ActiveLease {
                 endpoint_hash: &endpoint,
                 endpoint_grant: "opaque-grant",
-                max_class: "default",
+                max_class: WakeClass::Default,
                 subscriptions: &subscriptions,
             },
         )
@@ -1916,7 +2031,7 @@ mod postgres_tests {
                 ActiveLease {
                     endpoint_hash: &endpoint,
                     endpoint_grant: "grant",
-                    max_class: "default",
+                    max_class: WakeClass::Default,
                     subscriptions: &serde_json::json!([]),
                 },
             )
@@ -1965,7 +2080,7 @@ mod postgres_tests {
                     NewWake {
                         lease_generation: 1,
                         event_id: &event,
-                        class: "default",
+                        class: WakeClass::Default,
                         expires_at: i64::MAX / 2,
                     },
                 )
@@ -2002,7 +2117,7 @@ mod postgres_tests {
                 NewWake {
                     lease_generation: 1,
                     event_id: &event,
-                    class: "default",
+                    class: WakeClass::Default,
                     expires_at: i64::MAX / 2,
                 },
             )
@@ -2056,7 +2171,7 @@ mod postgres_tests {
             installation_id: "install".into(),
             lease_generation: generation,
             event_id: event.to_vec(),
-            class: "default".into(),
+            class: WakeClass::Default,
             expires_at: i64::MAX / 2,
         };
         let outcomes = enqueue_wakes(
@@ -2132,7 +2247,7 @@ mod postgres_tests {
             NewWake {
                 lease_generation: generation,
                 event_id,
-                class: "default",
+                class: WakeClass::Default,
                 expires_at: i64::MAX / 2,
             },
         )
@@ -2242,7 +2357,7 @@ mod postgres_tests {
                 NewWake {
                     lease_generation: 1,
                     event_id: &[19; 32],
-                    class: "default",
+                    class: WakeClass::Default,
                     expires_at: i64::MAX / 2,
                 },
             )
@@ -2259,7 +2374,7 @@ mod postgres_tests {
                 NewWake {
                     lease_generation: 1,
                     event_id: &[19; 32],
-                    class: "default",
+                    class: WakeClass::Default,
                     expires_at: i64::MAX / 2,
                 },
             )
@@ -2283,7 +2398,7 @@ mod postgres_tests {
                 NewWake {
                     lease_generation: 2,
                     event_id: &[21; 32],
-                    class: "default",
+                    class: WakeClass::Default,
                     expires_at: i64::MAX / 2,
                 },
             )
@@ -2548,7 +2663,7 @@ mod postgres_tests {
             NewWake {
                 lease_generation: 1,
                 event_id: event.id.as_bytes(),
-                class: "default",
+                class: WakeClass::Default,
                 expires_at: i64::MAX / 2,
             },
         )
@@ -2914,7 +3029,7 @@ mod postgres_tests {
                     ActiveLease {
                         endpoint_hash: &[92; 32],
                         endpoint_grant: "opaque-grant",
-                        max_class: "default",
+                        max_class: WakeClass::Default,
                         subscriptions: &serde_json::json!([]),
                     },
                 )

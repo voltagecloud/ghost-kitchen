@@ -1,13 +1,30 @@
 //! API token CRUD operations.
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Row};
+use sqlx::{types::Json, PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{DbError, Result};
 use crate::Db;
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
+
+/// Encode an optional slice of channel UUIDs as a typed JSONB wrapper.
+///
+/// `Uuid` serializes as a canonical hyphenated JSON string, producing the
+/// exact `["<uuid>", ...]` JSONB array (or SQL `NULL` when `None`).
+fn encode_channel_ids(channel_ids: Option<&[Uuid]>) -> Option<Json<&[Uuid]>> {
+    channel_ids.map(Json)
+}
+
+/// Decode a JSONB column holding `Option<Vec<Uuid>>` into `Result<Option<Vec<Uuid>>>`.
+fn decode_channel_ids(raw: Option<serde_json::Value>) -> Result<Option<Vec<Uuid>>> {
+    raw.map(|value| {
+        serde_json::from_value::<Vec<Uuid>>(value)
+            .map_err(|e| DbError::InvalidData(format!("channel_ids JSON: {e}")))
+    })
+    .transpose()
+}
 
 /// Create a new API token record. The caller is responsible for generating
 /// the raw token and computing its SHA-256 hash.
@@ -26,17 +43,8 @@ pub async fn create_api_token(
     expires_at: Option<DateTime<Utc>>,
 ) -> Result<Uuid> {
     let id = Uuid::new_v4();
-
-    let scopes_json =
-        serde_json::to_value(scopes).map_err(|e| DbError::InvalidData(e.to_string()))?;
-
-    // Serialize channel_ids; propagate errors rather than silently dropping to NULL.
-    let channel_ids_json: Option<serde_json::Value> = channel_ids
-        .map(|ids| {
-            serde_json::to_value(ids.iter().map(|id| id.to_string()).collect::<Vec<_>>())
-                .map_err(|e| DbError::InvalidData(format!("channel_ids serialization: {e}")))
-        })
-        .transpose()?;
+    let scopes_json = Json(scopes);
+    let channel_ids_json = encode_channel_ids(channel_ids);
 
     let mut tx = crate::begin_community_write_transaction(
         pool,
@@ -56,8 +64,8 @@ pub async fn create_api_token(
     .bind(token_hash)
     .bind(owner_pubkey)
     .bind(name)
-    .bind(&scopes_json)
-    .bind(&channel_ids_json)
+    .bind(scopes_json)
+    .bind(channel_ids_json)
     .bind(expires_at)
     .execute(tx.conn())
     .await?;
@@ -86,16 +94,8 @@ pub async fn create_api_token_if_under_limit(
     expires_at: Option<DateTime<Utc>>,
 ) -> Result<Option<Uuid>> {
     let id = Uuid::new_v4();
-
-    let scopes_json =
-        serde_json::to_value(scopes).map_err(|e| DbError::InvalidData(e.to_string()))?;
-
-    let channel_ids_json: Option<serde_json::Value> = channel_ids
-        .map(|ids| {
-            serde_json::to_value(ids.iter().map(|id| id.to_string()).collect::<Vec<_>>())
-                .map_err(|e| DbError::InvalidData(format!("channel_ids serialization: {e}")))
-        })
-        .transpose()?;
+    let scopes_json = Json(scopes);
+    let channel_ids_json = encode_channel_ids(channel_ids);
 
     // Conditional INSERT: only inserts if active (non-revoked, non-expired) token count < 10
     // **for this (community, owner) pair**. The subquery and insert execute atomically --
@@ -126,8 +126,8 @@ pub async fn create_api_token_if_under_limit(
     .bind(token_hash)
     .bind(owner_pubkey)
     .bind(name)
-    .bind(&scopes_json)
-    .bind(&channel_ids_json)
+    .bind(scopes_json)
+    .bind(channel_ids_json)
     .bind(expires_at)
     .bind(owner_pubkey)
     .execute(tx.conn())
@@ -175,43 +175,7 @@ pub async fn get_api_token_by_hash_including_revoked(
     .fetch_optional(pool)
     .await?;
 
-    let row = match row {
-        None => return Ok(None),
-        Some(r) => r,
-    };
-
-    let id: Uuid = row.try_get("id")?;
-
-    let scopes_json: serde_json::Value = row.try_get("scopes")?;
-    let scopes: Vec<String> = serde_json::from_value(scopes_json)
-        .map_err(|e| DbError::InvalidData(format!("scopes JSON: {e}")))?;
-
-    let channel_ids: Option<Vec<Uuid>> = {
-        let raw: Option<serde_json::Value> = row.try_get("channel_ids")?;
-        match raw {
-            None => None,
-            Some(v) => {
-                let strings: Vec<String> = serde_json::from_value(v)
-                    .map_err(|e| DbError::InvalidData(format!("channel_ids JSON: {e}")))?;
-                let uuids: std::result::Result<Vec<Uuid>, _> =
-                    strings.iter().map(|s| s.parse::<Uuid>()).collect();
-                Some(uuids.map_err(|e| DbError::InvalidData(format!("channel_ids UUID: {e}")))?)
-            }
-        }
-    };
-
-    Ok(Some(crate::ApiTokenRecord {
-        id,
-        token_hash: row.try_get("token_hash")?,
-        owner_pubkey: row.try_get("owner_pubkey")?,
-        name: row.try_get("name")?,
-        scopes,
-        channel_ids,
-        created_at: row.try_get("created_at")?,
-        expires_at: row.try_get("expires_at")?,
-        last_used_at: row.try_get("last_used_at")?,
-        revoked_at: row.try_get("revoked_at")?,
-    }))
+    row.map(parse_api_token_row).transpose()
 }
 
 /// List all tokens (including revoked) for a (community, owner) pair,
@@ -240,45 +204,7 @@ pub async fn list_tokens_by_owner(
     .fetch_all(pool)
     .await?;
 
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let id: Uuid = row.try_get("id")?;
-
-        let scopes_json: serde_json::Value = row.try_get("scopes")?;
-        let scopes: Vec<String> = serde_json::from_value(scopes_json)
-            .map_err(|e| DbError::InvalidData(format!("scopes JSON: {e}")))?;
-
-        let channel_ids: Option<Vec<Uuid>> = {
-            let raw: Option<serde_json::Value> = row.try_get("channel_ids")?;
-            match raw {
-                None => None,
-                Some(v) => {
-                    let strings: Vec<String> = serde_json::from_value(v)
-                        .map_err(|e| DbError::InvalidData(format!("channel_ids JSON: {e}")))?;
-                    let uuids: std::result::Result<Vec<Uuid>, _> =
-                        strings.iter().map(|s| s.parse::<Uuid>()).collect();
-                    Some(
-                        uuids
-                            .map_err(|e| DbError::InvalidData(format!("channel_ids UUID: {e}")))?,
-                    )
-                }
-            }
-        };
-
-        out.push(crate::ApiTokenRecord {
-            id,
-            token_hash: row.try_get("token_hash")?,
-            owner_pubkey: row.try_get("owner_pubkey")?,
-            name: row.try_get("name")?,
-            scopes,
-            channel_ids,
-            created_at: row.try_get("created_at")?,
-            expires_at: row.try_get("expires_at")?,
-            last_used_at: row.try_get("last_used_at")?,
-            revoked_at: row.try_get("revoked_at")?,
-        });
-    }
-    Ok(out)
+    rows.into_iter().map(parse_api_token_row).collect()
 }
 
 /// Revoke a single token by ID, scoped to (community, owner).
@@ -401,19 +327,8 @@ fn parse_api_token_row(row: sqlx::postgres::PgRow) -> Result<ApiTokenRecord> {
     let scopes: Vec<String> = serde_json::from_value(scopes_json)
         .map_err(|e| DbError::InvalidData(format!("scopes JSON: {e}")))?;
 
-    let channel_ids: Option<Vec<Uuid>> = {
-        let raw: Option<serde_json::Value> = row.try_get("channel_ids")?;
-        match raw {
-            None => None,
-            Some(v) => {
-                let strings: Vec<String> = serde_json::from_value(v)
-                    .map_err(|e| DbError::InvalidData(format!("channel_ids JSON: {e}")))?;
-                let uuids: std::result::Result<Vec<Uuid>, _> =
-                    strings.iter().map(|s| s.parse::<Uuid>()).collect();
-                Some(uuids.map_err(|e| DbError::InvalidData(format!("channel_ids UUID: {e}")))?)
-            }
-        }
-    };
+    let raw_channel_ids: Option<serde_json::Value> = row.try_get("channel_ids")?;
+    let channel_ids = decode_channel_ids(raw_channel_ids)?;
 
     Ok(ApiTokenRecord {
         id,
@@ -634,6 +549,37 @@ impl Db {
             revoked_by,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn channel_ids_json_round_trips_exact_uuid_string_array() {
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let ids = [first, second];
+
+        let encoded = encode_channel_ids(Some(&ids)).expect("present");
+        let json_val = serde_json::to_value(encoded.0).expect("serialize");
+        assert_eq!(
+            json_val,
+            serde_json::json!([first.to_string(), second.to_string()])
+        );
+        assert_eq!(
+            decode_channel_ids(Some(json_val)).unwrap(),
+            Some(ids.to_vec())
+        );
+        assert!(encode_channel_ids(None).is_none());
+        assert_eq!(decode_channel_ids(None).unwrap(), None);
+    }
+
+    #[test]
+    fn channel_ids_decode_rejects_malformed_json_and_non_uuids() {
+        assert!(decode_channel_ids(Some(serde_json::json!(["not-a-uuid"]))).is_err());
+        assert!(decode_channel_ids(Some(serde_json::json!({"bad": true}))).is_err());
     }
 }
 

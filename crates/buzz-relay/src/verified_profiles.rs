@@ -117,7 +117,7 @@ async fn deliver(state: &AppState, tenant: &TenantContext, event: &nostr::Event)
 pub(crate) async fn discovery(
     state: &AppState,
     tenant: &TenantContext,
-) -> Option<serde_json::Value> {
+) -> Option<buzz_core::nip11::VerifiedProfileDiscovery> {
     let mut count = 0;
     for policy in enabled_policies(state) {
         let authorized = match state.config.nip_fi.source {
@@ -140,7 +140,9 @@ pub(crate) async fn discovery(
         }
     }
     // `searchable`: `POST /profiles/search` also matches and returns these.
-    (count > 0).then(
-        || serde_json::json!({"kind": 30382, "multiple_issuers": count > 1, "searchable": true}),
-    )
+    (count > 0).then_some(buzz_core::nip11::VerifiedProfileDiscovery {
+        kind: 30382,
+        multiple_issuers: count > 1,
+        searchable: true,
+    })
 }

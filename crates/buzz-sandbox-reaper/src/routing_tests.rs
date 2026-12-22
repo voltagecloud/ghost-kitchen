@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 const RELAY: &str = "wss://relay.example.invalid";
 const CHANNEL: &str = "0b6c1f0e-2a7d-4c1e-9f3a-5d2b8e4c7a10";
 const NS: &str = "buzz-agent-staging-dev";
+const CLAUDE: &str = Provider::Claude.as_str();
+const CODEX: &str = Provider::Codex.as_str();
+const GEMINI: &str = Provider::Gemini.as_str();
 
 fn owner() -> Keys {
     Keys::parse(&"33".repeat(32)).unwrap()
@@ -58,7 +61,7 @@ fn no_pool() -> Pooling<'static> {
     Pooling {
         pool: &EMPTY,
         fallback: Fallback::None,
-        compatible: &[CLAUDE, CODEX, GEMINI],
+        compatible: &Provider::ALL,
         spread: 0,
     }
 }
@@ -545,7 +548,7 @@ fn a_selector_spreads_within_a_tier_and_moves_tiers_only_when_exhausted() {
     let pooling = |spread| Pooling {
         pool: &pool,
         fallback: Fallback::None,
-        compatible: &[CLAUDE, CODEX, GEMINI],
+        compatible: &Provider::ALL,
         spread,
     };
     let pick = |selector: Entry,
@@ -639,7 +642,7 @@ fn a_busy_tier_falls_through_to_the_next_tier() {
         let pooling = Pooling {
             pool: &pool,
             fallback,
-            compatible: &[CLAUDE, CODEX, GEMINI],
+            compatible: &Provider::ALL,
             spread: 0,
         };
         let pick = |exhausted: &dyn Fn(&str) -> Option<Option<u64>>,
@@ -676,7 +679,7 @@ fn a_selector_without_a_usable_pool_account_is_refused() {
     let mut pooling = Pooling {
         pool: &pool,
         fallback: Fallback::None,
-        compatible: &[CLAUDE, CODEX, GEMINI],
+        compatible: &Provider::ALL,
         spread: 0,
     };
     let refused = |entry: Entry, pooling: &Pooling<'_>, requester| {
@@ -698,7 +701,7 @@ fn a_selector_without_a_usable_pool_account_is_refused() {
         refused(any_account(), &pooling, Requester::Shared),
         Err((Refusal::OwnerOnly, None))
     );
-    pooling.compatible = &[GEMINI];
+    pooling.compatible = &[Provider::Gemini];
     assert_eq!(
         refused(any_account(), &pooling, Requester::Owner),
         Err((Refusal::PoolUnavailable, None))
@@ -724,7 +727,7 @@ fn fallback_pool_follows_an_exhausted_list() {
             &Pooling {
                 pool: &pool,
                 fallback,
-                compatible: &[CLAUDE, CODEX, GEMINI],
+                compatible: &Provider::ALL,
                 spread: 1,
             },
             Requester::Owner,
@@ -1239,14 +1242,14 @@ fn isolated() -> Policy {
 #[test]
 fn shared_requesters_use_claude_and_codex_only_with_credential_isolation() {
     assert!(!Policy::on().credential_isolation);
-    for provider in [CLAUDE, "codex"] {
+    for provider in [Provider::Claude, Provider::Codex] {
         assert!(serves(Requester::Owner, provider, false));
         assert!(!serves(Requester::Shared, provider, false), "{provider}");
         assert!(serves(Requester::Shared, provider, true), "{provider}");
     }
-    assert!(serves(Requester::Owner, GEMINI, false));
-    assert!(!serves(Requester::Shared, GEMINI, false));
-    assert!(!serves(Requester::Shared, GEMINI, true));
+    assert!(serves(Requester::Owner, Provider::Gemini, false));
+    assert!(!serves(Requester::Shared, Provider::Gemini, false));
+    assert!(!serves(Requester::Shared, Provider::Gemini, true));
 
     let accounts = vec![
         account('a', GEMINI, Status::Ready, None),
@@ -1703,7 +1706,7 @@ fn expired_claude_tokens_are_skipped_in_explicit_and_pool_selection() {
     let pooling = Pooling {
         pool: &pool,
         fallback: Fallback::None,
-        compatible: &[CLAUDE, CODEX, GEMINI],
+        compatible: &Provider::ALL,
         spread: 0,
     };
     let from_pool_picked = select_at(
@@ -1778,7 +1781,8 @@ async fn codex_broker_grant_and_model_policy_apply_model_and_effort() {
 
     // Codex broker grant with deep ModelPolicy injects BUZZ_ROUTED_CODEX_GRANT + model + effort.
     let policy = crate::model_policy::ModelPolicy::defaults();
-    let resolved = crate::model_policy::resolve_target(None, Some(&policy), Some("deep"), CODEX);
+    let resolved =
+        crate::model_policy::resolve_target(None, Some(&policy), Some("deep"), Provider::Codex);
     let delivery = Delivery::Codex {
         key: "b".repeat(26),
         service_account: "claude-runner".into(),
@@ -1814,7 +1818,7 @@ async fn codex_broker_grant_and_model_policy_apply_model_and_effort() {
         Some("claude-opus-4-7"),
         Some(&policy),
         Some("standard"),
-        CLAUDE,
+        Provider::Claude,
     );
     let claude_delivery = Delivery::Claude {
         key: "a".repeat(26),
@@ -1841,4 +1845,45 @@ async fn codex_broker_grant_and_model_policy_apply_model_and_effort() {
     };
     assert_eq!(env["BUZZ_ACP_MODEL"], "claude-opus-4-7");
     assert_eq!(env["BUZZ_ACP_EFFORT_LEVEL"], "medium");
+}
+
+#[test]
+fn provider_parse_display_serde_and_policy_invariants() {
+    for (wire, expected, display, tool_readable, owner_only) in [
+        ("claude", Provider::Claude, "Claude", true, false),
+        ("codex", Provider::Codex, "Codex", true, false),
+        ("gemini", Provider::Gemini, "Gemini", false, true),
+    ] {
+        assert_eq!(Provider::parse(wire), Some(expected));
+        assert_eq!(expected.as_str(), wire);
+        assert_eq!(expected.to_string(), wire);
+        assert_eq!(expected.display_name(), display);
+        assert_eq!(expected.tool_readable(), tool_readable);
+        assert_eq!(expected.owner_only(), owner_only);
+        assert!(expected.continues());
+        assert_eq!(serde_json::to_value(expected).unwrap(), json!(wire));
+        assert_eq!(
+            serde_json::from_value::<Provider>(json!(wire)).unwrap(),
+            expected
+        );
+    }
+    assert_eq!(Provider::parse(""), None);
+    assert_eq!(Provider::parse("CLAUDE"), None);
+    assert_eq!(Provider::parse("openai"), None);
+
+    assert_eq!(
+        harness_provider(Some("/usr/local/bin/claude-agent-acp")),
+        Some(Provider::Claude)
+    );
+    assert_eq!(harness_provider(Some("codex-acp")), Some(Provider::Codex));
+    assert_eq!(
+        harness_provider(Some("/usr/local/bin/codex")),
+        Some(Provider::Codex)
+    );
+    assert_eq!(
+        harness_provider(Some("/usr/local/bin/agy")),
+        Some(Provider::Gemini)
+    );
+    assert_eq!(harness_provider(Some("unknown-bin")), None);
+    assert_eq!(harness_provider(None), None);
 }

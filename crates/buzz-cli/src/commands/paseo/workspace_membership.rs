@@ -57,10 +57,8 @@ pub(crate) async fn posting_member(
 
 /// The relay's own signing key, from its NIP-11 document.
 pub(super) async fn relay_key(client: &BuzzClient) -> Result<PublicKey, CliError> {
-    let info: serde_json::Value = serde_json::from_str(&client.get_public("/").await?)
-        .map_err(|e| CliError::Other(format!("invalid relay info: {e}")))?;
-    info["self"]
-        .as_str()
+    let info = client.fetch_relay_info().await?;
+    info.relay_self()
         .and_then(|s| PublicKey::parse(s).ok())
         .ok_or_else(|| CliError::Other("relay info missing valid self key".into()))
 }

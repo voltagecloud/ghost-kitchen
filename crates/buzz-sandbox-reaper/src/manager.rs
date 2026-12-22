@@ -950,9 +950,9 @@ impl Work {
                 requester,
                 developer,
                 request,
-            } => {
-                crate::swarm::handler::handle(manager, owner, requester, &developer, request).await
-            }
+            } => crate::swarm::handler::serialize_outcome(
+                crate::swarm::handler::handle(manager, owner, requester, &developer, request).await,
+            ),
             Work::Accounts {
                 owner,
                 developer,
@@ -1081,62 +1081,65 @@ impl Work {
                         .await
                         .map(|store| store.get(&account).map(|a| a.provider.clone()));
                         let cleaned = match provider {
-                            Ok(Some(provider)) if provider == crate::routing::CLAUDE => {
-                                crate::claude_signin::revoked(
-                                    &manager.client,
-                                    &developer.namespace,
-                                    key,
-                                )
-                                .await
-                            }
-                            Ok(Some(provider))
-                                if matches!(
-                                    provider.as_str(),
-                                    crate::routing::GEMINI | crate::routing::CODEX
-                                ) =>
-                            {
-                                let broker_deleted = if provider == crate::routing::CODEX {
-                                    let res = if let Some(broker) = &manager.codex_broker {
-                                        broker.revoke(&developer.namespace, &account).await
-                                    } else {
-                                        crate::codex_broker_k8s::delete_secret(
+                            Ok(Some(provider)) => {
+                                match crate::routing::Provider::parse(&provider) {
+                                    Some(crate::routing::Provider::Claude) => {
+                                        crate::claude_signin::revoked(
                                             &manager.client,
                                             &developer.namespace,
-                                            &account,
+                                            key,
                                         )
                                         .await
-                                    };
-                                    res.map_err(|_| {
-                                        crate::work_accounts::failed(
-                                            "work_account_revoke_incomplete",
+                                    }
+                                    Some(
+                                        provider @ (crate::routing::Provider::Gemini
+                                        | crate::routing::Provider::Codex),
+                                    ) => {
+                                        let broker_deleted = if provider
+                                            == crate::routing::Provider::Codex
+                                        {
+                                            let res = if let Some(broker) = &manager.codex_broker {
+                                                broker.revoke(&developer.namespace, &account).await
+                                            } else {
+                                                crate::codex_broker_k8s::delete_secret(
+                                                    &manager.client,
+                                                    &developer.namespace,
+                                                    &account,
+                                                )
+                                                .await
+                                            };
+                                            res.map_err(|_| {
+                                                crate::work_accounts::failed(
+                                                    "work_account_revoke_incomplete",
+                                                )
+                                            })
+                                        } else {
+                                            Ok(())
+                                        };
+                                        crate::claude_signin::delete_signin_pod_if_any(
+                                            &manager.client,
+                                            &developer.namespace,
+                                            key,
                                         )
-                                    })
-                                } else {
-                                    Ok(())
-                                };
-                                crate::claude_signin::delete_signin_pod_if_any(
-                                    &manager.client,
-                                    &developer.namespace,
-                                    key,
-                                )
-                                .await;
-                                let sessions_ended = crate::routing::revoked_sessions(
-                                    &manager.client,
-                                    &developer.namespace,
-                                    if provider == crate::routing::CODEX {
-                                        buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL
-                                    } else {
-                                        buzz_backend_kubernetes::GEMINI_ACCOUNT_LABEL
-                                    },
-                                    key,
-                                )
-                                .await
-                                .map_err(|()| {
-                                    crate::work_accounts::failed("work_account_revoke_incomplete")
-                                });
-                                broker_deleted.and(sessions_ended)
+                                        .await;
+                                        let sessions_ended = crate::routing::revoked_sessions(
+                                            &manager.client,
+                                            &developer.namespace,
+                                            provider.account_label(),
+                                            key,
+                                        )
+                                        .await
+                                        .map_err(|()| {
+                                            crate::work_accounts::failed(
+                                                "work_account_revoke_incomplete",
+                                            )
+                                        });
+                                        broker_deleted.and(sessions_ended)
+                                    }
+                                    None => Ok(()),
+                                }
                             }
-                            Ok(_) => Ok(()),
+                            Ok(None) => Ok(()),
                             Err(error) => Err(error),
                         };
                         if let Err(error) = cleaned {

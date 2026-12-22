@@ -101,55 +101,41 @@ fn default_locale() -> String {
 /// parse logic from the I/O call makes the descriptor gates directly testable
 /// without a fake HTTP server.
 pub(crate) fn parse_gif_descriptor_info(
-    info: &serde_json::Value,
+    info: &buzz_core::nip11::RelayInfo,
 ) -> Result<(String, String), CliError> {
     // Gate 1: `supported_extensions` must contain `"buzz-gif"`.
-    let extensions = info
-        .get("supported_extensions")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
-        .unwrap_or_default();
-    if !extensions.contains(&REQUIRED_EXTENSION) {
+    if !info.supports_extension(REQUIRED_EXTENSION) {
         return Err(CliError::Other(format!(
             "this relay does not support GIF search (missing \"{REQUIRED_EXTENSION}\" in supported_extensions)"
         )));
     }
 
     // Gate 2: `gif.provider` must be `"klipy"`.
-    let gif = info.get("gif").ok_or_else(|| {
+    let gif = info.gif().ok_or_else(|| {
         CliError::Other("relay advertises buzz-gif but has no \"gif\" descriptor".to_string())
     })?;
-    let provider = gif.get("provider").and_then(|v| v.as_str()).unwrap_or("");
-    if provider != REQUIRED_PROVIDER {
+    if gif.provider != REQUIRED_PROVIDER {
         return Err(CliError::Other(format!(
-            "unsupported GIF provider \"{provider}\" (only \"{REQUIRED_PROVIDER}\" is supported)"
+            "unsupported GIF provider \"{}\" (only \"{REQUIRED_PROVIDER}\" is supported)",
+            gif.provider
         )));
     }
 
     // Gate 3: both paths must be present and pass the safe-path check.
-    let search = gif
-        .get("search")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let share = gif
-        .get("share")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    if !safe_relay_path(&search) {
+    if !safe_relay_path(&gif.search) {
         return Err(CliError::Other(format!(
-            "relay gif descriptor search path is not a safe relay-relative path: {search:?}"
+            "relay gif descriptor search path is not a safe relay-relative path: {:?}",
+            gif.search
         )));
     }
-    if !safe_relay_path(&share) {
+    if !safe_relay_path(&gif.share) {
         return Err(CliError::Other(format!(
-            "relay gif descriptor share path is not a safe relay-relative path: {share:?}"
+            "relay gif descriptor share path is not a safe relay-relative path: {:?}",
+            gif.share
         )));
     }
 
-    Ok((search, share))
+    Ok((gif.search.clone(), gif.share.clone()))
 }
 
 /// Resolve the relay's `gif` descriptor from its NIP-11 document.
@@ -162,9 +148,7 @@ pub(crate) fn parse_gif_descriptor_info(
 pub(crate) async fn resolve_gif_descriptor(
     client: &BuzzClient,
 ) -> Result<(String, String), CliError> {
-    let raw = client.get_public("/info").await?;
-    let info: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| CliError::Other(format!("invalid NIP-11 response: {e}")))?;
+    let info = client.fetch_relay_info_at("/info").await?;
     parse_gif_descriptor_info(&info)
 }
 
@@ -490,10 +474,11 @@ mod tests {
 
     #[test]
     fn descriptor_missing_extension_is_rejected() {
-        let info = serde_json::json!({
+        let info: buzz_core::nip11::RelayInfo = serde_json::from_value(serde_json::json!({
             "supported_extensions": ["buzz-emoji"],
             "gif": { "provider": "klipy", "search": "/gifs/search", "share": "/gifs/share" }
-        });
+        }))
+        .unwrap();
         let err = parse_gif_descriptor_info(&info).unwrap_err();
         assert!(
             err.to_string().contains("buzz-gif"),
@@ -503,10 +488,11 @@ mod tests {
 
     #[test]
     fn descriptor_wrong_provider_is_rejected() {
-        let info = serde_json::json!({
+        let info: buzz_core::nip11::RelayInfo = serde_json::from_value(serde_json::json!({
             "supported_extensions": ["buzz-gif"],
             "gif": { "provider": "tenor", "search": "/gifs/search", "share": "/gifs/share" }
-        });
+        }))
+        .unwrap();
         let err = parse_gif_descriptor_info(&info).unwrap_err();
         assert!(
             err.to_string().contains("tenor"),
@@ -516,10 +502,11 @@ mod tests {
 
     #[test]
     fn descriptor_unsafe_search_path_is_rejected() {
-        let info = serde_json::json!({
+        let info: buzz_core::nip11::RelayInfo = serde_json::from_value(serde_json::json!({
             "supported_extensions": ["buzz-gif"],
             "gif": { "provider": "klipy", "search": "//attacker.example/x", "share": "/gifs/share" }
-        });
+        }))
+        .unwrap();
         let err = parse_gif_descriptor_info(&info).unwrap_err();
         assert!(
             err.to_string().contains("search path"),
@@ -529,10 +516,11 @@ mod tests {
 
     #[test]
     fn descriptor_unsafe_share_path_is_rejected() {
-        let info = serde_json::json!({
+        let info: buzz_core::nip11::RelayInfo = serde_json::from_value(serde_json::json!({
             "supported_extensions": ["buzz-gif"],
             "gif": { "provider": "klipy", "search": "/gifs/search", "share": "/gifs/../admin" }
-        });
+        }))
+        .unwrap();
         let err = parse_gif_descriptor_info(&info).unwrap_err();
         assert!(
             err.to_string().contains("share path"),
@@ -542,10 +530,11 @@ mod tests {
 
     #[test]
     fn descriptor_valid_passes() {
-        let info = serde_json::json!({
+        let info: buzz_core::nip11::RelayInfo = serde_json::from_value(serde_json::json!({
             "supported_extensions": ["buzz-gif"],
             "gif": { "provider": "klipy", "search": "/gifs/search", "share": "/gifs/share" }
-        });
+        }))
+        .unwrap();
         let (search, share) = parse_gif_descriptor_info(&info).unwrap();
         assert_eq!(search, "/gifs/search");
         assert_eq!(share, "/gifs/share");

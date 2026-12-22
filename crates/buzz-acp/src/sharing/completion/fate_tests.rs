@@ -46,6 +46,7 @@ async fn hard_timeout_not_requeued_idle_timeout_is_requeued() {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let mut queue = EventQueue::new(config::DedupMode::Queue);
@@ -171,6 +172,7 @@ async fn pending_owner_follows_actual_result_and_panic_queue_fates() {
                 control_tx: None,
                 steer_tx: None,
                 successful_steer_deliveries: HashSet::new(),
+                in_flight_lease: None,
             },
         );
         let config = test_config();
@@ -325,6 +327,7 @@ async fn disposed_requeued_handoffs_recover_without_restart() {
                     control_tx: None,
                     steer_tx: None,
                     successful_steer_deliveries: HashSet::new(),
+                    in_flight_lease: None,
                 },
             );
             fixture.recover_abandoned(&queue, &pool);
@@ -348,6 +351,7 @@ async fn disposed_requeued_handoffs_recover_without_restart() {
                     control_tx: None,
                     steer_tx: None,
                     successful_steer_deliveries: HashSet::new(),
+                    in_flight_lease: None,
                 },
             );
         }

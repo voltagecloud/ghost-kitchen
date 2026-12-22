@@ -3,16 +3,89 @@ use std::io::Read;
 use crate::client::{normalize_write_response, BuzzClient};
 use crate::error::CliError;
 use buzz_sdk::CustomEmoji;
+use serde::{Deserialize, Serialize};
 
 /// d-tag for a member's own custom emoji set (kind:30030). Mirrors the SDK
 /// constant; the workspace palette is the union of every member's own set.
 const CUSTOM_EMOJI_SET_D_TAG: &str = buzz_sdk::CUSTOM_EMOJI_SET_D_TAG;
 
 /// Custom emoji entry in CLI output.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct EmojiEntry {
     shortcode: String,
     url: String,
+}
+
+fn deserialize_created_at_tolerant<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_i64()
+        .unwrap_or(0))
+}
+
+fn deserialize_tags_tolerant<'de, D>(
+    deserializer: D,
+) -> Result<Vec<Vec<serde_json::Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row.as_array().cloned())
+        .collect())
+}
+
+/// Typed kind:30030 event projection for custom emoji set queries.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct EmojiSetEvent {
+    #[serde(default, deserialize_with = "deserialize_created_at_tolerant")]
+    created_at: i64,
+    #[serde(default, deserialize_with = "deserialize_tags_tolerant")]
+    tags: Vec<Vec<serde_json::Value>>,
+}
+
+/// Decode a relay kind:30030 query array with event- and row-level resilience so
+/// one malformed event or non-array tag row never aborts sibling emoji entries.
+fn parse_emoji_set_events(raw: &str, context: &str) -> Result<Vec<EmojiSetEvent>, CliError> {
+    let raw_events: Vec<serde_json::Value> =
+        serde_json::from_str(raw).map_err(|e| CliError::Other(format!("{context}: {e}")))?;
+    Ok(raw_events
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<EmojiSetEvent>(value).ok())
+        .collect())
+}
+
+/// Typed CLI output manifest for `emoji list`, `emoji export`, and `emoji import --dry-run`.
+#[derive(Debug, Serialize)]
+struct EmojiManifest {
+    emojis: Vec<EmojiEntry>,
+}
+
+/// Typed import input manifest (`{"emojis": [...]}`).
+#[derive(Debug, Deserialize)]
+struct ImportManifest {
+    emojis: Option<Vec<ImportEmojiItem>>,
+}
+
+/// One element of an import manifest.
+#[derive(Debug, Deserialize)]
+struct ImportEmojiItem {
+    #[serde(default)]
+    shortcode: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+/// Typed acknowledgement when `emoji rm` targets a shortcode that is already absent.
+#[derive(Debug, Serialize)]
+struct NotPresentAck {
+    accepted: bool,
+    message: &'static str,
 }
 
 /// Parse `["emoji", shortcode, url]` tags from one event into entries.
@@ -27,16 +100,10 @@ struct EmojiEntry {
 /// - Entries with a missing or empty URL are skipped.
 /// - Within one event the first occurrence of a normalized shortcode wins;
 ///   later duplicates are dropped.
-fn emoji_tags_of(event: &serde_json::Value) -> Vec<EmojiEntry> {
-    let Some(tags) = event.get("tags").and_then(|v| v.as_array()) else {
-        return vec![];
-    };
+fn emoji_tags_of(event: &EmojiSetEvent) -> Vec<EmojiEntry> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for tag in tags {
-        let Some(parts) = tag.as_array() else {
-            continue;
-        };
+    for parts in &event.tags {
         if parts.first().and_then(|v| v.as_str()) != Some("emoji") {
             continue;
         }
@@ -51,11 +118,6 @@ fn emoji_tags_of(event: &serde_json::Value) -> Vec<EmojiEntry> {
         if url.is_empty() {
             continue;
         }
-        // Canonicalize via the SDK normalizer: trim whitespace/colons, validate
-        // charset/length, lowercase.  Relay validates with this same fn at
-        // ingest but stores the original tag — so a relay-valid key like
-        // "  :WAVE:  " must map to "wave" here or it will never resolve against
-        // scan_shortcodes output.  Skip on Err (malformed tag).
         let shortcode = match buzz_sdk::normalize_custom_emoji_shortcode(raw_shortcode) {
             Ok(s) => s,
             Err(_) => continue,
@@ -75,14 +137,11 @@ fn emoji_tags_of(event: &serde_json::Value) -> Vec<EmojiEntry> {
 /// The most recently published set (`created_at`) wins; equal timestamps
 /// tie-break to the lexicographically-smallest URL. Deterministic and
 /// fetch-order-independent. Sorted by shortcode.
-fn union_custom_emoji(events: &[serde_json::Value]) -> Vec<EmojiEntry> {
+fn union_custom_emoji(events: &[EmojiSetEvent]) -> Vec<EmojiEntry> {
     let mut by_shortcode: std::collections::HashMap<String, (String, i64)> =
         std::collections::HashMap::new();
     for event in events {
-        let created_at = event
-            .get("created_at")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let created_at = event.created_at;
         for entry in emoji_tags_of(event) {
             match by_shortcode.get(&entry.shortcode) {
                 Some((url, at)) if *at > created_at || (*at == created_at && *url <= entry.url) => {
@@ -109,10 +168,10 @@ async fn cmd_list(client: &BuzzClient) -> Result<(), CliError> {
         "#d": [CUSTOM_EMOJI_SET_D_TAG],
     });
     let raw = client.query(&filter).await?;
-    let events: Vec<serde_json::Value> = serde_json::from_str(&raw)
-        .map_err(|e| CliError::Other(format!("failed to parse emoji set query: {e}")))?;
-    let emojis = union_custom_emoji(&events);
-    let output = serde_json::json!({ "emojis": emojis });
+    let events = parse_emoji_set_events(&raw, "failed to parse emoji set query")?;
+    let output = EmojiManifest {
+        emojis: union_custom_emoji(&events),
+    };
     println!("{}", serde_json::to_string(&output).unwrap_or_default());
     Ok(())
 }
@@ -128,8 +187,7 @@ async fn fetch_own_emoji(client: &BuzzClient) -> Result<Vec<CustomEmoji>, CliErr
         "limit": 1,
     });
     let raw = client.query(&filter).await?;
-    let events: Vec<serde_json::Value> = serde_json::from_str(&raw)
-        .map_err(|e| CliError::Other(format!("failed to parse own emoji set: {e}")))?;
+    let events = parse_emoji_set_events(&raw, "failed to parse own emoji set")?;
     // The relay keeps only the latest per (pubkey, d_tag), but be defensive.
     let Some(event) = events.last() else {
         return Ok(vec![]);
@@ -175,10 +233,11 @@ async fn cmd_rm(client: &BuzzClient, shortcode: &str) -> Result<(), CliError> {
     emojis.retain(|e| e.shortcode != normalized);
     if emojis.len() == before {
         // Nothing to remove; avoid republishing an unchanged set.
-        println!(
-            "{}",
-            serde_json::json!({"accepted": true, "message": "not present"})
-        );
+        let ack = NotPresentAck {
+            accepted: true,
+            message: "not present",
+        };
+        println!("{}", serde_json::to_string(&ack).unwrap_or_default());
         return Ok(());
     }
     publish_own_set(client, &emojis).await
@@ -249,12 +308,11 @@ async fn cmd_export(
                 "#d": [CUSTOM_EMOJI_SET_D_TAG],
             });
             let raw = client.query(&filter).await?;
-            let events: Vec<serde_json::Value> = serde_json::from_str(&raw)
-                .map_err(|e| CliError::Other(format!("failed to parse emoji set query: {e}")))?;
+            let events = parse_emoji_set_events(&raw, "failed to parse emoji set query")?;
             union_custom_emoji(&events)
         }
     };
-    let output = serde_json::to_string(&serde_json::json!({ "emojis": entries }))
+    let output = serde_json::to_string(&EmojiManifest { emojis: entries })
         .map_err(|e| CliError::Other(format!("serialization failed: {e}")))?;
     write_output(&output, file)
 }
@@ -269,32 +327,27 @@ async fn cmd_import(
     // 1. Read raw JSON
     let raw = read_source(file)?;
 
-    // 2. Parse and extract ["emojis"] array
-    let parsed: serde_json::Value =
+    // 2. Parse typed manifest
+    let parsed: ImportManifest =
         serde_json::from_str(&raw).map_err(|e| CliError::Usage(format!("invalid JSON: {e}")))?;
-    let arr = parsed
-        .get("emojis")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            CliError::Usage("input must be a JSON object with an \"emojis\" array".into())
-        })?;
+    let arr = parsed.emojis.ok_or_else(|| {
+        CliError::Usage("input must be a JSON object with an \"emojis\" array".into())
+    })?;
 
     // 3–4. Parse each element and normalize shortcodes
     let mut import_entries: Vec<CustomEmoji> = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
+    for (i, item) in arr.into_iter().enumerate() {
         let shortcode = item
-            .get("shortcode")
-            .and_then(|v| v.as_str())
+            .shortcode
             .ok_or_else(|| CliError::Usage(format!("emojis[{i}]: missing \"shortcode\" field")))?;
         let url = item
-            .get("url")
-            .and_then(|v| v.as_str())
+            .url
             .ok_or_else(|| CliError::Usage(format!("emojis[{i}]: missing \"url\" field")))?;
-        let normalized = buzz_sdk::normalize_custom_emoji_shortcode(shortcode)
+        let normalized = buzz_sdk::normalize_custom_emoji_shortcode(&shortcode)
             .map_err(|e| CliError::Usage(format!("emojis[{i}]: invalid shortcode: {e}")))?;
         import_entries.push(CustomEmoji {
             shortcode: normalized,
-            url: url.to_string(),
+            url,
         });
     }
 
@@ -326,7 +379,7 @@ async fn cmd_import(
                 url: e.url.clone(),
             })
             .collect();
-        let output = serde_json::to_string(&serde_json::json!({ "emojis": entries }))
+        let output = serde_json::to_string(&EmojiManifest { emojis: entries })
             .map_err(|e| CliError::Other(format!("serialization failed: {e}")))?;
         println!("{output}");
         eprintln!("(dry run — not published)");
@@ -365,8 +418,7 @@ pub async fn resolve_emoji_tags_for_content(
         "#d": [CUSTOM_EMOJI_SET_D_TAG],
     });
     let raw = client.query(&filter).await?;
-    let events: Vec<serde_json::Value> = serde_json::from_str(&raw)
-        .map_err(|e| CliError::Other(format!("failed to parse emoji set query: {e}")))?;
+    let events = parse_emoji_set_events(&raw, "failed to parse emoji set query")?;
     let palette = union_custom_emoji(&events);
     let url_by_shortcode: std::collections::HashMap<&str, &str> = palette
         .iter()
@@ -444,25 +496,29 @@ pub async fn dispatch(cmd: crate::EmojiCmd, client: &BuzzClient) -> Result<(), C
 mod tests {
     use super::*;
 
+    fn emoji_event(value: serde_json::Value) -> EmojiSetEvent {
+        serde_json::from_value(value).unwrap()
+    }
+
     #[test]
     fn union_latest_set_wins_per_shortcode() {
         let events = vec![
-            serde_json::json!({
+            emoji_event(serde_json::json!({
                 "created_at": 100,
                 "tags": [
                     ["d", "buzz:custom-emoji"],
                     ["emoji", "zort", "https://example.com/zort.png"],
                     ["emoji", "narf", "https://example.com/narf.png"]
                 ]
-            }),
-            serde_json::json!({
+            })),
+            emoji_event(serde_json::json!({
                 "created_at": 200,
                 "tags": [
                     ["d", "buzz:custom-emoji"],
                     // newer set claims zort with a different url — newer wins
                     ["emoji", "zort", "https://example.com/zort2.png"]
                 ]
-            }),
+            })),
         ];
         let emojis = union_custom_emoji(&events);
         let pairs: Vec<(&str, &str)> = emojis
@@ -489,14 +545,14 @@ mod tests {
     #[test]
     fn union_equal_timestamps_tie_break_to_smallest_url() {
         let events = vec![
-            serde_json::json!({
+            emoji_event(serde_json::json!({
                 "created_at": 100,
                 "tags": [["emoji", "zort", "https://example.com/zort2.png"]]
-            }),
-            serde_json::json!({
+            })),
+            emoji_event(serde_json::json!({
                 "created_at": 100,
                 "tags": [["emoji", "zort", "https://example.com/zort.png"]]
-            }),
+            })),
         ];
         let emojis = union_custom_emoji(&events);
         assert_eq!(emojis.len(), 1);
@@ -513,13 +569,13 @@ mod tests {
         // Relay stores the original case; scanner always lowercases; so a
         // stored "WAVE" must map to "wave" for resolution to work.  Also
         // covers relay-valid keys with surrounding whitespace/colons.
-        let event = serde_json::json!({
+        let event = emoji_event(serde_json::json!({
             "created_at": 100,
             "tags": [
                 ["emoji", "WAVE", "https://example.com/wave.png"],
                 ["emoji", "  :SweatBlob:  ", "https://example.com/sweatblob.gif"],
             ]
-        });
+        }));
         let entries = emoji_tags_of(&event);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].shortcode, "wave");
@@ -530,14 +586,14 @@ mod tests {
     fn emoji_tags_of_skips_empty_url() {
         // An entry with a missing or empty URL is malformed; it must be
         // dropped so palette lookups never return an unusable image URL.
-        let event = serde_json::json!({
+        let event = emoji_event(serde_json::json!({
             "created_at": 100,
             "tags": [
                 ["emoji", "good", "https://example.com/good.png"],
                 ["emoji", "bad", ""],
                 ["emoji", "alsobad"],  // missing url field entirely
             ]
-        });
+        }));
         let entries = emoji_tags_of(&event);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].shortcode, "good");
@@ -547,14 +603,14 @@ mod tests {
     fn emoji_tags_of_first_occurrence_wins_within_event() {
         // Within one event the first occurrence of a (normalized) shortcode
         // wins; a later duplicate tag for the same shortcode is dropped.
-        let event = serde_json::json!({
+        let event = emoji_event(serde_json::json!({
             "created_at": 100,
             "tags": [
                 ["emoji", "wave", "https://example.com/wave-first.png"],
                 ["emoji", "wave", "https://example.com/wave-second.png"],
                 ["emoji", "WAVE", "https://example.com/wave-uppercase.png"],
             ]
-        });
+        }));
         let entries = emoji_tags_of(&event);
         assert_eq!(
             entries.len(),
@@ -805,6 +861,60 @@ mod tests {
             tags[0],
             vec!["emoji", "wave", "https://cdn.example.com/wave.png"],
             "resolved tag must use the canonical lowercase shortcode"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_tag_rows_and_sibling_events_do_not_abort_emoji_resolution() {
+        let mixed_palette = serde_json::json!([
+            null,
+            {
+                "created_at": 100,
+                "tags": null
+            },
+            {
+                "created_at": 200,
+                "tags": [
+                    "not-an-array-tag-row",
+                    ["emoji", "wave", "https://cdn.example.com/wave.png"]
+                ]
+            },
+            {
+                "created_at": 300,
+                "tags": [
+                    ["emoji", "shipit", "https://cdn.example.com/shipit.png"]
+                ]
+            }
+        ])
+        .to_string();
+
+        let events = parse_emoji_set_events(&mixed_palette, "test").unwrap();
+        let union = union_custom_emoji(&events);
+        assert_eq!(
+            union,
+            vec![
+                EmojiEntry {
+                    shortcode: "shipit".into(),
+                    url: "https://cdn.example.com/shipit.png".into(),
+                },
+                EmojiEntry {
+                    shortcode: "wave".into(),
+                    url: "https://cdn.example.com/wave.png".into(),
+                },
+            ]
+        );
+
+        let (url, _calls) = fake_query_server(mixed_palette).await;
+        let client = test_client(&url);
+        let tags = resolve_emoji_tags_for_content(&client, "hi :wave: :shipit:")
+            .await
+            .unwrap();
+        assert_eq!(
+            tags,
+            vec![
+                vec!["emoji", "wave", "https://cdn.example.com/wave.png"],
+                vec!["emoji", "shipit", "https://cdn.example.com/shipit.png"],
+            ]
         );
     }
 }

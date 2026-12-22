@@ -961,9 +961,7 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "show",
-        "",
-        None,
+        agent_settings::AgentSettingsAction::Show,
     )
     .await
     .unwrap();
@@ -978,9 +976,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "save",
-        &update,
-        None,
+        agent_settings::AgentSettingsAction::Save {
+            input: update.clone(),
+        },
     )
     .await
     .unwrap();
@@ -997,9 +995,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "save",
-        &update,
-        None
+        agent_settings::AgentSettingsAction::Save {
+            input: update.clone(),
+        },
     )
     .await
     .is_err());
@@ -1008,9 +1006,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "apply",
-        "",
-        Some(0)
+        agent_settings::AgentSettingsAction::Apply {
+            expected_revision: Some(0),
+        },
     )
     .await
     .is_err());
@@ -1020,9 +1018,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "prepare",
-        "",
-        Some(1),
+        agent_settings::AgentSettingsAction::Prepare {
+            expected_revision: Some(1),
+        },
     )
     .await
     .unwrap();
@@ -1047,9 +1045,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "prepare",
-        "",
-        Some(1)
+        agent_settings::AgentSettingsAction::Prepare {
+            expected_revision: Some(1),
+        },
     )
     .await
     .is_err());
@@ -1059,9 +1057,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "prepare",
-        "",
-        Some(1),
+        agent_settings::AgentSettingsAction::Prepare {
+            expected_revision: Some(1),
+        },
     )
     .await
     .unwrap();
@@ -1077,9 +1075,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "apply",
-        "",
-        Some(1)
+        agent_settings::AgentSettingsAction::Apply {
+            expected_revision: Some(1),
+        },
     )
     .await
     .is_err());
@@ -1088,9 +1086,7 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "show",
-        "",
-        None,
+        agent_settings::AgentSettingsAction::Show,
     )
     .await
     .unwrap();
@@ -1111,9 +1107,7 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
             &manager,
             directory.path(),
             &agent,
-            "show",
-            "",
-            None
+            agent_settings::AgentSettingsAction::Show,
         )
         .await
         .unwrap()["pending"],
@@ -1135,9 +1129,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "save",
-        &update,
-        None
+        agent_settings::AgentSettingsAction::Save {
+            input: update.clone(),
+        },
     )
     .await
     .is_err());
@@ -1147,9 +1141,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "apply",
-        "",
-        Some(1),
+        agent_settings::AgentSettingsAction::Apply {
+            expected_revision: Some(1),
+        },
     )
     .await
     .unwrap();
@@ -1169,9 +1163,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "apply",
-        "",
-        Some(1)
+        agent_settings::AgentSettingsAction::Apply {
+            expected_revision: Some(1),
+        },
     )
     .await
     .is_err());
@@ -1182,9 +1176,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "apply",
-        "",
-        Some(1),
+        agent_settings::AgentSettingsAction::Apply {
+            expected_revision: Some(1),
+        },
     )
     .await
     .unwrap();
@@ -1219,9 +1213,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "save",
-        &updated,
-        None,
+        agent_settings::AgentSettingsAction::Save {
+            input: updated.clone(),
+        },
     )
     .await
     .unwrap();
@@ -1244,9 +1238,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "apply",
-        "",
-        Some(2)
+        agent_settings::AgentSettingsAction::Apply {
+            expected_revision: Some(2),
+        },
     )
     .await
     .is_err());
@@ -1258,9 +1252,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "apply",
-        "",
-        Some(2)
+        agent_settings::AgentSettingsAction::Apply {
+            expected_revision: Some(2),
+        },
     )
     .await
     .is_err());
@@ -1269,9 +1263,7 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "show",
-        "",
-        None,
+        agent_settings::AgentSettingsAction::Show,
     )
     .await
     .unwrap();
@@ -1285,9 +1277,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "apply",
-        "",
-        Some(2),
+        agent_settings::AgentSettingsAction::Apply {
+            expected_revision: Some(2),
+        },
     )
     .await
     .unwrap();
@@ -1306,9 +1298,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "save",
-        &correction.to_string(),
-        None,
+        agent_settings::AgentSettingsAction::Save {
+            input: correction.to_string(),
+        },
     )
     .await
     .unwrap();
@@ -1318,9 +1310,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "apply",
-        "",
-        Some(3)
+        agent_settings::AgentSettingsAction::Apply {
+            expected_revision: Some(3),
+        },
     )
     .await
     .is_err());
@@ -1331,9 +1323,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "save",
-        &correction.to_string(),
-        None,
+        agent_settings::AgentSettingsAction::Save {
+            input: correction.to_string(),
+        },
     )
     .await
     .unwrap();
@@ -1343,9 +1335,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "apply",
-        "",
-        Some(4),
+        agent_settings::AgentSettingsAction::Apply {
+            expected_revision: Some(4),
+        },
     )
     .await
     .unwrap();
@@ -1359,9 +1351,7 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "show",
-        "",
-        None,
+        agent_settings::AgentSettingsAction::Show,
     )
     .await
     .unwrap();
@@ -1372,9 +1362,9 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "save",
-        &update,
-        None
+        agent_settings::AgentSettingsAction::Save {
+            input: update.clone(),
+        },
     )
     .await
     .is_err());
@@ -1385,9 +1375,7 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &manager,
         directory.path(),
         &agent,
-        "show",
-        "",
-        None
+        agent_settings::AgentSettingsAction::Show,
     )
     .await
     .is_err());
@@ -1401,20 +1389,22 @@ async fn editor_saves_locally_and_retries_same_identity_thread_and_snapshot() {
         &other_manager,
         directory.path(),
         &agent,
-        "show",
-        "",
-        None
+        agent_settings::AgentSettingsAction::Show,
     )
     .await
     .is_err());
     let empty = tempfile::tempdir().unwrap();
-    assert!(
-        agent_settings::run(&client, &manager, empty.path(), &agent, "show", "", None)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("original enrolled host")
-    );
+    assert!(agent_settings::run(
+        &client,
+        &manager,
+        empty.path(),
+        &agent,
+        agent_settings::AgentSettingsAction::Show,
+    )
+    .await
+    .unwrap_err()
+    .to_string()
+    .contains("original enrolled host"));
     assert!(!saved.to_string().contains("nsec"));
     assert!(!saved.to_string().contains("auth_tag"));
 }

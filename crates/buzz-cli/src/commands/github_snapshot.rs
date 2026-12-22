@@ -1,7 +1,11 @@
-use std::{collections::BTreeSet, process::Stdio, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    process::Stdio,
+    time::Duration,
+};
 
 use clap::Args;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
@@ -15,6 +19,215 @@ const MAX_PRS: usize = 8;
 const MAX_CONTEXTS: usize = 50;
 const MAX_RESPONSE_BYTES: u64 = 512 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Distinguishes an omitted GraphQL field from an explicit `null` or a typed value.
+#[derive(Debug, Default)]
+enum FieldPresence<T> {
+    #[default]
+    Missing,
+    Null,
+    Present(T),
+}
+
+fn deserialize_field_presence<'de, T, D>(deserializer: D) -> Result<FieldPresence<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<T>::deserialize(deserializer)? {
+        Some(value) => FieldPresence::Present(value),
+        None => FieldPresence::Null,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphQlResponse {
+    #[serde(default)]
+    data: Option<GraphQlData>,
+    #[serde(default)]
+    errors: Vec<GraphQlError>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphQlData {
+    #[serde(default)]
+    repository: Option<BTreeMap<String, Option<Value>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphQlError {
+    #[serde(default, rename = "type")]
+    error_type: Option<String>,
+    #[serde(default)]
+    path: Vec<Value>,
+}
+
+impl GraphQlError {
+    fn pr_alias(&self) -> Option<&str> {
+        (self.path.first().and_then(Value::as_str) == Some("repository"))
+            .then(|| self.path.get(1).and_then(Value::as_str))
+            .flatten()
+    }
+
+    fn is_not_found_for(&self, alias: &str) -> bool {
+        self.error_type.as_deref() == Some("NOT_FOUND")
+            && self.path.len() == 2
+            && self.pr_alias() == Some(alias)
+    }
+
+    fn targets_field(&self, alias: &str, field: &str) -> bool {
+        self.pr_alias() == Some(alias) && self.path.get(2).and_then(Value::as_str) == Some(field)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphQlPullRequest {
+    #[serde(default)]
+    head_ref_oid: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    is_draft: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_field_presence")]
+    review_decision: FieldPresence<String>,
+    #[serde(default)]
+    commits: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphQlCommits {
+    #[serde(default)]
+    nodes: Option<Vec<Option<GraphQlCommitNode>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphQlCommitNode {
+    #[serde(default)]
+    commit: Option<GraphQlCommit>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphQlCommit {
+    #[serde(default)]
+    oid: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_field_presence")]
+    status_check_rollup: FieldPresence<GraphQlRollup>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphQlRollup {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    contexts: Option<GraphQlContexts>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphQlContexts {
+    #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
+    page_info: Option<GraphQlPageInfo>,
+    #[serde(default)]
+    check_run_counts_by_state: Option<Vec<Option<GraphQlStateCount>>>,
+    #[serde(default)]
+    status_context_counts_by_state: Option<Vec<Option<GraphQlStateCount>>>,
+    #[serde(default)]
+    nodes: Option<Vec<Option<GraphQlContextNode>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphQlPageInfo {
+    #[serde(default)]
+    has_next_page: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GraphQlStateCount {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    count: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphQlContextNode {
+    #[serde(default)]
+    is_required: Option<bool>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PrState {
+    Open,
+    Closed,
+    Merged,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReviewDecision {
+    Approved,
+    ChangesRequested,
+    ReviewRequired,
+    None,
+    Inaccessible,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Availability {
+    Available,
+    Missing,
+    Inaccessible,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SignalKind {
+    Baseline,
+    Unchanged,
+    Changed,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+struct BaseSnapshot<'a> {
+    version: u32,
+    repo: &'a str,
+    required_checks_scope: &'static str,
+    prs: &'a [PullRequest],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_error: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct SnapshotOutput<'a> {
+    #[serde(flatten)]
+    base: BaseSnapshot<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resumed_notification_event: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signal: Option<SignalKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notification_event: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signal_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unavailable_prs: Option<Vec<i32>>,
+    comparison_key: String,
+}
 
 #[derive(Args)]
 pub(crate) struct SnapshotArgs {
@@ -45,7 +258,7 @@ pub(crate) struct SnapshotArgs {
     prs: Vec<i32>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Status {
     Passed,
@@ -108,26 +321,26 @@ impl Evidence {
 }
 
 #[derive(Serialize)]
-struct PullRequest<'a> {
+struct PullRequest {
     number: i32,
     url: String,
     checks_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    head_sha: Option<&'a str>,
+    head_sha: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    state: Option<&'static str>,
+    state: Option<PrState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     draft: Option<bool>,
-    review_decision: &'static str,
-    availability: &'static str,
+    review_decision: ReviewDecision,
+    availability: Availability,
     observed_ci: Evidence,
     required_checks: Evidence,
 }
 
-impl PullRequest<'_> {
+impl PullRequest {
     fn signal_available(&self) -> bool {
-        self.availability == "available"
-            && self.review_decision != "inaccessible"
+        self.availability == Availability::Available
+            && self.review_decision != ReviewDecision::Inaccessible
             && !self.required_checks.incomplete
             && self
                 .observed_ci
@@ -220,26 +433,38 @@ async fn read_and_deliver(
     };
     let query = snapshot_query(owner, repo, &numbers);
     let (response, request_error) = match read_github(&query).await {
-        Ok(response) => (response, None),
-        Err(error) => (Value::Null, Some(error)),
+        Ok(response) => (Some(response), None),
+        Err(error) => (None, Some(error)),
     };
     let repo = normalized_repo;
-    let repository = &response["data"]["repository"];
-    let errors = response["errors"].as_array().map_or(&[][..], Vec::as_slice);
+    let repository = response
+        .as_ref()
+        .and_then(|r| r.data.as_ref())
+        .and_then(|d| d.repository.as_ref());
+    let errors = response.as_ref().map_or(&[][..], |r| r.errors.as_slice());
     let prs: Vec<_> = numbers
         .iter()
         .map(|&number| pull_request(&repo, number, repository, errors))
         .collect();
-    let mut snapshot = serde_json::json!({
-        "version": 1,
-        "repo": repo,
-        "required_checks_scope": "reported_contexts",
-        "prs": prs,
-    });
-    if let Some(error) = request_error {
-        snapshot["request_error"] = Value::from(error);
-    }
-    let comparison_key = hex::encode(Sha256::digest(snapshot.to_string()));
+    let base = BaseSnapshot {
+        version: 1,
+        repo: &repo,
+        required_checks_scope: "reported_contexts",
+        prs: &prs,
+        request_error,
+    };
+    let base_value = serde_json::to_value(&base)
+        .map_err(|error| CliError::Other(format!("failed to encode PR snapshot: {error}")))?;
+    let comparison_key = hex::encode(Sha256::digest(base_value.to_string()));
+    let mut output = SnapshotOutput {
+        base,
+        resumed_notification_event: None,
+        signal: None,
+        notification_event: None,
+        signal_key: None,
+        unavailable_prs: None,
+        comparison_key: comparison_key.clone(),
+    };
     if let Some(scope) = scope {
         let unavailable: Vec<_> = prs
             .iter()
@@ -250,31 +475,40 @@ async fn read_and_deliver(
             let key = format!("{scope}:{comparison_key}");
             if let Some(delivery) = &mut delivery {
                 if let Some(id) = delivery.resume(&key).await? {
-                    snapshot["resumed_notification_event"] = Value::from(id.to_hex());
+                    output.resumed_notification_event = Some(id.to_hex());
                 }
             }
             let previous = delivery
                 .as_ref()
                 .and_then(delivery::Delivery::previous)
                 .or(previous);
-            snapshot["signal"] = Value::from(match previous {
-                None => "baseline",
-                Some(previous) if previous == key => "unchanged",
-                Some(_) => "changed",
+            output.signal = Some(match previous {
+                None => SignalKind::Baseline,
+                Some(previous) if previous == key => SignalKind::Unchanged,
+                Some(_) => SignalKind::Changed,
             });
             if let Some(delivery) = &mut delivery {
-                if let Some(id) = delivery.observe(&key, &snapshot).await? {
-                    snapshot["notification_event"] = Value::from(id.to_hex());
+                let mut observe_snapshot = base_value;
+                if let Some(resumed) = &output.resumed_notification_event {
+                    observe_snapshot["resumed_notification_event"] = Value::from(resumed.as_str());
+                }
+                if let Some(signal) = output.signal {
+                    observe_snapshot["signal"] =
+                        serde_json::to_value(signal).unwrap_or(Value::Null);
+                }
+                if let Some(id) = delivery.observe(&key, &observe_snapshot).await? {
+                    output.notification_event = Some(id.to_hex());
                 }
             }
-            snapshot["signal_key"] = Value::from(key);
+            output.signal_key = Some(key);
         } else {
-            snapshot["signal"] = Value::from("unavailable");
-            snapshot["unavailable_prs"] = serde_json::json!(unavailable);
+            output.signal = Some(SignalKind::Unavailable);
+            output.unavailable_prs = Some(unavailable);
         }
     }
-    snapshot["comparison_key"] = Value::from(comparison_key);
-    println!("{snapshot}");
+    let rendered = serde_json::to_value(&output)
+        .map_err(|error| CliError::Other(format!("failed to encode PR snapshot: {error}")))?;
+    println!("{rendered}");
     match request_error {
         Some(error) => Err(CliError::Other(error.into())),
         None => Ok(()),
@@ -340,7 +574,7 @@ fn interruption() -> Result<impl std::future::Future<Output = ()>, &'static str>
     })
 }
 
-async fn read_github(query: &str) -> Result<Value, &'static str> {
+async fn read_github(query: &str) -> Result<GraphQlResponse, &'static str> {
     let cancelled = interruption()?;
 
     let mut command = Command::new("gh");
@@ -388,97 +622,113 @@ async fn read_github(query: &str) -> Result<Value, &'static str> {
         child.kill().await.map_err(|_| "gh_cleanup_failed")?;
     }
     let exit = result?;
-    let response: Value = serde_json::from_slice(&body).map_err(|_| "gh_request_failed")?;
+    let response: GraphQlResponse =
+        serde_json::from_slice(&body).map_err(|_| "gh_request_failed")?;
+    let Some(repository) = response.data.as_ref().and_then(|d| d.repository.as_ref()) else {
+        return Err("gh_request_failed");
+    };
     // gh exits 1 when GraphQL provides data alongside PR-scoped errors.
     let partial = exit.code() == Some(1)
-        && response["errors"].as_array().is_some_and(|errors| {
-            !errors.is_empty()
-                && errors.iter().all(|error| {
-                    error["path"][0] == "repository"
-                        && error["path"][1].as_str().is_some_and(|alias| {
-                            response["data"]["repository"].get(alias).is_some()
-                        })
-                })
+        && !response.errors.is_empty()
+        && response.errors.iter().all(|error| {
+            error
+                .pr_alias()
+                .is_some_and(|alias| repository.contains_key(alias))
         });
-    if !response["data"]["repository"].is_object() || (!exit.success() && !partial) {
+    if !exit.success() && !partial {
         return Err("gh_request_failed");
     }
     Ok(response)
 }
 
-fn pull_request<'a>(
+fn pull_request(
     repo: &str,
     number: i32,
-    repository: &'a Value,
-    errors: &[Value],
-) -> PullRequest<'a> {
+    repository: Option<&BTreeMap<String, Option<Value>>>,
+    errors: &[GraphQlError],
+) -> PullRequest {
     let alias = format!("p{number}");
-    let pr = &repository[&alias];
-    let pr_errors = errors
-        .iter()
-        .filter(|error| error["path"][0] == "repository" && error["path"][1] == alias);
-    let missing = pr.is_null()
-        && repository.is_object()
-        && pr_errors.clone().any(|error| {
-            error["type"] == "NOT_FOUND"
-                && error["path"].as_array().is_some_and(|path| path.len() == 2)
+    let raw_entry = repository.and_then(|map| map.get(&alias));
+    let raw_pr = raw_entry.and_then(Option::as_ref);
+    let missing = raw_pr.is_none()
+        && repository.is_some()
+        && errors.iter().any(|error| error.is_not_found_for(&alias));
+    let parsed_pr =
+        raw_pr.and_then(|val| serde_json::from_value::<GraphQlPullRequest>(val.clone()).ok());
+    let head_sha = parsed_pr
+        .as_ref()
+        .and_then(|pr| pr.head_ref_oid.as_ref())
+        .filter(|sha| sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .cloned();
+    let state = parsed_pr
+        .as_ref()
+        .and_then(|pr| pr.state.as_deref())
+        .and_then(|s| match s {
+            "OPEN" => Some(PrState::Open),
+            "CLOSED" => Some(PrState::Closed),
+            "MERGED" => Some(PrState::Merged),
+            _ => None,
         });
-    let head_sha = pr["headRefOid"]
-        .as_str()
-        .filter(|sha| sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    let state = match pr["state"].as_str() {
-        Some("OPEN") => Some("open"),
-        Some("CLOSED") => Some("closed"),
-        Some("MERGED") => Some("merged"),
-        _ => None,
+    let draft = parsed_pr.as_ref().and_then(|pr| pr.is_draft);
+    let availability = match (&head_sha, state, draft, missing) {
+        (Some(_), Some(_), Some(_), _) => Availability::Available,
+        (_, _, _, true) => Availability::Missing,
+        _ => Availability::Inaccessible,
     };
-    let draft = pr["isDraft"].as_bool();
-    let availability = match (head_sha, state, draft, missing) {
-        (Some(_), Some(_), Some(_), _) => "available",
-        (_, _, _, true) => "missing",
-        _ => "inaccessible",
-    };
-    let review_decision = match pr["reviewDecision"].as_str() {
-        Some("APPROVED") => "approved",
-        Some("CHANGES_REQUESTED") => "changes_requested",
-        Some("REVIEW_REQUIRED") => "review_required",
-        None if pr.get("reviewDecision") == Some(&Value::Null)
-            && !pr_errors
-                .clone()
-                .any(|error| error["path"][2] == "reviewDecision") =>
+    let review_decision = match parsed_pr.as_ref().map(|pr| &pr.review_decision) {
+        Some(FieldPresence::Present(value)) => match value.as_str() {
+            "APPROVED" => ReviewDecision::Approved,
+            "CHANGES_REQUESTED" => ReviewDecision::ChangesRequested,
+            "REVIEW_REQUIRED" => ReviewDecision::ReviewRequired,
+            _ => ReviewDecision::Inaccessible,
+        },
+        Some(FieldPresence::Null)
+            if !errors
+                .iter()
+                .any(|error| error.targets_field(&alias, "reviewDecision")) =>
         {
-            "none"
+            ReviewDecision::None
         }
-        _ => "inaccessible",
+        _ => ReviewDecision::Inaccessible,
     };
-    let commit = &pr["commits"]["nodes"][0]["commit"];
-    let ci_error = pr_errors.clone().any(|error| error["path"][2] == "commits");
-    let (observed_ci, required_checks) = if head_sha.is_some() && commit["oid"].as_str() == head_sha
-    {
-        let rollup = &commit["statusCheckRollup"];
-        if rollup.is_object() {
-            (observed(rollup), required(&rollup["contexts"]))
-        } else if commit.get("statusCheckRollup") == Some(&Value::Null) && !ci_error {
+    let commit = parsed_pr
+        .as_ref()
+        .and_then(|pr| pr.commits.as_ref())
+        .and_then(|commits| serde_json::from_value::<GraphQlCommits>(commits.clone()).ok())
+        .and_then(|commits| commits.nodes)
+        .and_then(|mut nodes| nodes.drain(..).next())
+        .flatten()
+        .and_then(|node| node.commit);
+    let ci_error = errors
+        .iter()
+        .any(|error| error.targets_field(&alias, "commits"));
+    let (observed_ci, required_checks) = match (head_sha.as_deref(), commit.as_ref()) {
+        (Some(sha), Some(commit)) if commit.oid.as_deref() == Some(sha) => {
+            match &commit.status_check_rollup {
+                FieldPresence::Present(rollup) => {
+                    (observed(rollup), required(rollup.contexts.as_ref()))
+                }
+                FieldPresence::Null if !ci_error => (
+                    Evidence::without_counts(Status::Missing),
+                    Evidence::without_counts(Status::Missing),
+                ),
+                _ => (
+                    Evidence::without_counts(Status::Inaccessible),
+                    Evidence::without_counts(Status::Inaccessible),
+                ),
+            }
+        }
+        _ => {
+            let status = if missing {
+                Status::Missing
+            } else {
+                Status::Inaccessible
+            };
             (
-                Evidence::without_counts(Status::Missing),
-                Evidence::without_counts(Status::Missing),
-            )
-        } else {
-            (
-                Evidence::without_counts(Status::Inaccessible),
-                Evidence::without_counts(Status::Inaccessible),
+                Evidence::without_counts(status),
+                Evidence::without_counts(status),
             )
         }
-    } else {
-        let status = if missing {
-            Status::Missing
-        } else {
-            Status::Inaccessible
-        };
-        (
-            Evidence::without_counts(status),
-            Evidence::without_counts(status),
-        )
     };
     let url = format!("https://github.com/{repo}/pull/{number}");
     let checks_url = format!("{url}/checks");
@@ -496,16 +746,22 @@ fn pull_request<'a>(
     }
 }
 
-fn observed(rollup: &Value) -> Evidence {
-    let contexts = &rollup["contexts"];
-    let total = context_count(&contexts["totalCount"]);
+fn observed(rollup: &GraphQlRollup) -> Evidence {
+    let contexts = rollup.contexts.as_ref();
+    let total = contexts.and_then(|c| c.total_count).and_then(context_count);
     let mut counts = Counts::default();
     let mut reported = 0;
-    for field in ["checkRunCountsByState", "statusContextCountsByState"] {
-        if let Some(entries) = contexts[field].as_array() {
-            for entry in entries.iter().take(32) {
-                if let Some(count) = context_count(&entry["count"]) {
-                    counts.add(check_status(&entry["state"]), count);
+    if let Some(contexts) = contexts {
+        for entries in [
+            contexts.check_run_counts_by_state.as_deref(),
+            contexts.status_context_counts_by_state.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for entry in entries.iter().take(32).flatten() {
+                if let Some(count) = entry.count.and_then(context_count) {
+                    counts.add(check_status(entry.state.as_deref()), count);
                     reported += count;
                 }
             }
@@ -514,7 +770,7 @@ fn observed(rollup: &Value) -> Evidence {
     let status = if total == Some(0) {
         Status::Missing
     } else {
-        check_status(&rollup["state"])
+        check_status(rollup.state.as_deref())
     };
     Evidence {
         status,
@@ -523,9 +779,16 @@ fn observed(rollup: &Value) -> Evidence {
     }
 }
 
-fn required(contexts: &Value) -> Evidence {
-    let Some(nodes) = contexts["nodes"]
-        .as_array()
+fn required(contexts: Option<&GraphQlContexts>) -> Evidence {
+    let Some(contexts) = contexts else {
+        return Evidence {
+            incomplete: true,
+            ..Evidence::without_counts(Status::Inaccessible)
+        };
+    };
+    let Some(nodes) = contexts
+        .nodes
+        .as_ref()
         .filter(|nodes| nodes.len() <= MAX_CONTEXTS)
     else {
         return Evidence {
@@ -535,12 +798,16 @@ fn required(contexts: &Value) -> Evidence {
     };
     let mut counts = Counts::default();
     for node in nodes {
-        match node["isRequired"].as_bool() {
+        let Some(node) = node else {
+            counts.add(Status::Inaccessible, 1);
+            continue;
+        };
+        match node.is_required {
             Some(true) => {
-                let state = if node["status"] == "COMPLETED" {
-                    &node["conclusion"]
+                let state = if node.status.as_deref() == Some("COMPLETED") {
+                    node.conclusion.as_deref()
                 } else {
-                    node.get("status").unwrap_or(&node["state"])
+                    node.status.as_deref().or(node.state.as_deref())
                 };
                 counts.add(check_status(state), 1);
             }
@@ -548,8 +815,8 @@ fn required(contexts: &Value) -> Evidence {
             None => counts.add(Status::Inaccessible, 1),
         }
     }
-    let incomplete = contexts["pageInfo"]["hasNextPage"] != false
-        || context_count(&contexts["totalCount"]) != Some(nodes.len() as u32)
+    let incomplete = contexts.page_info.as_ref().and_then(|p| p.has_next_page) != Some(false)
+        || contexts.total_count.and_then(context_count) != Some(nodes.len() as u32)
         || counts.inaccessible > 0;
     let status = counts.status();
     if incomplete && status != Status::Failed {
@@ -566,14 +833,14 @@ fn required(contexts: &Value) -> Evidence {
     }
 }
 
-fn context_count(value: &Value) -> Option<u32> {
+fn context_count(value: u64) -> Option<u32> {
     // GraphQL Int is signed and at most 32 bits. The smaller cap also keeps
     // sums bounded when a malformed response repeats count entries.
-    value.as_u64().filter(|&n| n <= 1_000_000).map(|n| n as u32)
+    (value <= 1_000_000).then_some(value as u32)
 }
 
-fn check_status(value: &Value) -> Status {
-    match value.as_str() {
+fn check_status(value: Option<&str>) -> Status {
+    match value {
         Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => Status::Passed,
         Some(
             "ACTION_REQUIRED" | "CANCELLED" | "ERROR" | "FAILURE" | "STALE" | "STARTUP_FAILURE"
@@ -583,5 +850,157 @@ fn check_status(value: &Value) -> Status {
             Status::Pending
         }
         _ => Status::Inaccessible,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn typed_graphql_decoding_projects_available_missing_and_inaccessible_prs() {
+        let sha = "a".repeat(40);
+        let raw = json!({
+            "data": {
+                "repository": {
+                    "p1": {
+                        "headRefOid": sha,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "reviewDecision": "APPROVED",
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": sha,
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "totalCount": 2,
+                                            "pageInfo": {"hasNextPage": false},
+                                            "checkRunCountsByState": [{"state": "SUCCESS", "count": 1}],
+                                            "statusContextCountsByState": [{"state": "SUCCESS", "count": 1}],
+                                            "nodes": [
+                                                {"status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": true},
+                                                {"state": "SUCCESS", "isRequired": true}
+                                            ]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    },
+                    "p2": null
+                }
+            },
+            "errors": [
+                {"type": "NOT_FOUND", "path": ["repository", "p2"]}
+            ]
+        });
+        let response: GraphQlResponse = serde_json::from_value(raw).unwrap();
+        let repo = response.data.as_ref().and_then(|d| d.repository.as_ref());
+        let pr1 = pull_request("owner/repo", 1, repo, &response.errors);
+        assert!(pr1.signal_available());
+        assert_eq!(pr1.availability, Availability::Available);
+        assert_eq!(pr1.state, Some(PrState::Open));
+        assert_eq!(pr1.review_decision, ReviewDecision::Approved);
+        assert_eq!(pr1.observed_ci.status, Status::Passed);
+        assert_eq!(pr1.required_checks.status, Status::Passed);
+
+        let pr2 = pull_request("owner/repo", 2, repo, &response.errors);
+        assert!(!pr2.signal_available());
+        assert_eq!(pr2.availability, Availability::Missing);
+        assert_eq!(pr2.observed_ci.status, Status::Missing);
+    }
+
+    #[test]
+    fn review_decision_null_vs_error_and_incomplete_required_checks_fail_closed() {
+        let sha = "b".repeat(40);
+        let raw = json!({
+            "data": {
+                "repository": {
+                    "p3": {
+                        "headRefOid": sha,
+                        "state": "OPEN",
+                        "isDraft": true,
+                        "reviewDecision": null,
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "oid": sha,
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "totalCount": 2,
+                                            "pageInfo": {"hasNextPage": true},
+                                            "checkRunCountsByState": [{"state": "SUCCESS", "count": 2}],
+                                            "statusContextCountsByState": [],
+                                            "nodes": [
+                                                {"status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": true}
+                                            ]
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            },
+            "errors": []
+        });
+        let response: GraphQlResponse = serde_json::from_value(raw).unwrap();
+        let repo = response.data.as_ref().and_then(|d| d.repository.as_ref());
+        let pr3 = pull_request("owner/repo", 3, repo, &response.errors);
+        assert_eq!(pr3.review_decision, ReviewDecision::None);
+        assert!(pr3.required_checks.incomplete);
+        assert_eq!(pr3.required_checks.status, Status::Inaccessible);
+        assert!(!pr3.signal_available());
+    }
+
+    #[test]
+    fn nullable_or_malformed_commits_subtree_preserves_pr_metadata() {
+        let sha = "c".repeat(40);
+        let raw = json!({
+            "data": {
+                "repository": {
+                    "p4": {
+                        "headRefOid": sha,
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "reviewDecision": "APPROVED",
+                        "commits": { "nodes": null }
+                    },
+                    "p5": {
+                        "headRefOid": sha,
+                        "state": "MERGED",
+                        "isDraft": false,
+                        "reviewDecision": null,
+                        "commits": "malformed"
+                    }
+                }
+            },
+            "errors": [
+                {"path": ["repository", "p4", "commits"], "message": "commits unavailable"}
+            ]
+        });
+        let response: GraphQlResponse = serde_json::from_value(raw).unwrap();
+        let repo = response.data.as_ref().and_then(|d| d.repository.as_ref());
+
+        let pr4 = pull_request("owner/repo", 4, repo, &response.errors);
+        assert_eq!(pr4.availability, Availability::Available);
+        assert_eq!(pr4.head_sha.as_deref(), Some(sha.as_str()));
+        assert_eq!(pr4.state, Some(PrState::Open));
+        assert_eq!(pr4.draft, Some(false));
+        assert_eq!(pr4.review_decision, ReviewDecision::Approved);
+        assert_eq!(pr4.observed_ci.status, Status::Inaccessible);
+        assert_eq!(pr4.required_checks.status, Status::Inaccessible);
+
+        let pr5 = pull_request("owner/repo", 5, repo, &response.errors);
+        assert_eq!(pr5.availability, Availability::Available);
+        assert_eq!(pr5.head_sha.as_deref(), Some(sha.as_str()));
+        assert_eq!(pr5.state, Some(PrState::Merged));
+        assert_eq!(pr5.review_decision, ReviewDecision::None);
+        assert_eq!(pr5.observed_ci.status, Status::Inaccessible);
+        assert_eq!(pr5.required_checks.status, Status::Inaccessible);
     }
 }

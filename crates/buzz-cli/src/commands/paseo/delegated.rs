@@ -2,16 +2,20 @@
 //! requests it sends (`docs/hosted-channel-management.md`). The relay decides
 //! every request against the owner's live grant at commit; these reads only
 //! choose which actions the hosted daemon offers.
-use buzz_core::kind::KIND_PASEO_DELEGATED_CHANNEL_ACTION;
 use buzz_sdk::gateway::{Live, Permissions};
-use nostr::{Event, EventBuilder, PublicKey, Tag, Timestamp};
+use buzz_sdk::paseo::{
+    build_delegated_channel_action, DelegatedChannelActionRequest, DelegatedMemberActionPayload,
+};
+use nostr::{Event, PublicKey, Timestamp};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::{client::BuzzClient, error::CliError};
 
+/// The one membership change a request asks for.
+pub(super) use buzz_sdk::paseo::DelegatedMemberChangeKind as Change;
 /// Tag naming the owner on the records a delegated create signs.
-pub(super) const OWNER_TAG: &str = "buzz-owner";
+pub(super) use buzz_sdk::paseo::DELEGATED_OWNER_TAG as OWNER_TAG;
 
 /// The owner's live grant to `gateway`, if any.
 pub(super) async fn live_grant(
@@ -63,26 +67,6 @@ pub(super) async fn status(client: &BuzzClient, owner: PublicKey) -> Result<(), 
     Ok(())
 }
 
-/// The one membership change a request asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Change {
-    Add,
-    Remove,
-    Promote,
-    Demote,
-}
-
-impl Change {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Add => "add",
-            Self::Remove => "remove",
-            Self::Promote => "promote",
-            Self::Demote => "demote",
-        }
-    }
-}
-
 /// Sign and send one membership request for `owner`.
 pub(super) async fn send_member_change(
     client: &BuzzClient,
@@ -91,24 +75,16 @@ pub(super) async fn send_member_change(
     person: PublicKey,
     change: Change,
 ) -> Result<(), CliError> {
-    // A fresh nonce keeps add, remove, add within one second three events;
-    // the relay treats a repeated event ID as a replay of the first.
-    let tags = [
-        ["h".to_owned(), channel.to_string()],
-        ["nonce".to_owned(), Uuid::new_v4().to_string()],
-    ]
-    .into_iter()
-    .map(Tag::parse)
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|error| CliError::Other(error.to_string()))?;
-    let request = EventBuilder::new(
-        nostr::Kind::Custom(KIND_PASEO_DELEGATED_CHANNEL_ACTION as u16),
-        json!({"owner": owner, "action": {"member": {
-            "channel": channel, "pubkey": person, "change": change.as_str(),
-        }}})
-        .to_string(),
-    )
-    .tags(tags);
+    let payload = DelegatedChannelActionRequest::member(
+        owner,
+        DelegatedMemberActionPayload {
+            channel,
+            pubkey: person,
+            change,
+        },
+    );
+    let request = build_delegated_channel_action(&payload)
+        .map_err(|error| CliError::Other(error.to_string()))?;
     let response = client.submit_event(client.sign_event(request)?).await?;
     super::super::parse_write_response(&response, "channel membership changed concurrently; retry")
         .map(|_| ())

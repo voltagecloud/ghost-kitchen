@@ -280,7 +280,7 @@ impl ActionSink for RelayActionSink {
                 .is_member_cached(tenant.community(), channel_uuid, &author_pubkey_bytes)
                 .await
                 .map_err(|e| ActionSinkError::Database(e.to_string()))?;
-            if !is_member && channel.visibility != "open" {
+            if !is_member && channel.visibility != buzz_core::channel::ChannelVisibility::Open {
                 return Err(ActionSinkError::InvalidInput(
                     "workflow owner does not have access to destination channel".into(),
                 ));

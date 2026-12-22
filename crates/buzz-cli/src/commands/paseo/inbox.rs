@@ -52,10 +52,16 @@ fn emit(value: Value) -> Result<(), CliError> {
     use std::io::Write;
     writeln!(std::io::stdout().lock(), "{value}").map_err(|e| CliError::Other(e.to_string()))
 }
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RowKind {
+    Thread,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct ThreadRow {
     #[serde(rename = "type")]
-    row_type: &'static str,
+    row_type: RowKind,
     channel: String,
     root_id: String,
     latest_event_id: String,
@@ -69,7 +75,7 @@ struct ThreadRow {
     owner_mention: Option<OwnerMention>,
 }
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct OwnerMention {
     event_id: String,
     event_time: u64,
@@ -141,7 +147,7 @@ struct Inbox {
     window: u64,
 }
 impl Inbox {
-    fn apply(&mut self, event: &Event) -> Option<Value> {
+    fn apply(&mut self, event: &Event) -> Option<ThreadRow> {
         let cutoff = Timestamp::now().as_secs().saturating_sub(self.window);
         if event.kind.as_u16() != 9 || event.created_at.as_secs() < cutoff {
             return None;
@@ -179,14 +185,14 @@ impl Inbox {
                 previous.owner_mention = Some(OwnerMention::from_event(event, unread));
             }
             if (previous.latest_event_time, &previous.latest_event_id) >= (time, &id) {
-                return new_direct.then(|| json!(previous));
+                return new_direct.then(|| previous.clone());
             }
             owner_mention = previous.owner_mention.take();
         } else if inbound_direct {
             owner_mention = Some(OwnerMention::from_event(event, unread));
         }
         let row = ThreadRow {
-            row_type: "thread",
+            row_type: RowKind::Thread,
             channel: channel.to_owned(),
             root_id: root.clone(),
             latest_event_id: id,
@@ -214,9 +220,9 @@ impl Inbox {
                 self.rows.remove(&old);
             }
         }
-        self.rows.get(&key).map(|r| json!(r))
+        self.rows.get(&key).cloned()
     }
-    fn update_reads(&mut self, reads: read::Reads) -> Vec<Value> {
+    fn update_reads(&mut self, reads: read::Reads) -> Vec<ThreadRow> {
         self.reads = reads;
         self.rows
             .values_mut()
@@ -230,7 +236,7 @@ impl Inbox {
                     changed |= unread != mention.unread;
                     mention.unread = unread;
                 }
-                changed.then(|| json!(row))
+                changed.then(|| row.clone())
             })
             .collect()
     }

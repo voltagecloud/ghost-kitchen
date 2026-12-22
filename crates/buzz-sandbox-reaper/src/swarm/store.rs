@@ -7,7 +7,10 @@
 
 use std::collections::BTreeMap;
 
-use buzz_session_control::swarm::{NotifyMode, WorkerRole, MAX_DETAIL_RESPONSE_BYTES};
+pub(crate) use buzz_session_control::swarm::{
+    NotifyMode, SwarmDetail, SwarmListItem, SwarmResponse, SwarmState, SwarmWorkerDetail,
+    WorkerRole, WorkerState, MAX_DETAIL_RESPONSE_BYTES,
+};
 use k8s_openapi::api::core::v1::Secret;
 use kube::{
     api::{DeleteParams, ListParams, PostParams, Preconditions},
@@ -15,7 +18,6 @@ use kube::{
 };
 use nostr::{Event, PublicKey, Timestamp};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
 pub(crate) const LABEL_SWARM: &str = "buzz.voltage.cloud/swarm";
 pub(crate) const LABEL_SWARM_OWNER: &str = "buzz.voltage.cloud/swarm-owner";
@@ -30,50 +32,6 @@ const MAX_CAS_RETRIES: usize = 6;
 /// Lease window during which a reserved owner slot without a committed swarm
 /// Secret yet MUST NOT be pruned by a competing `Create` caller.
 pub(crate) const SLOT_RESERVATION_LEASE_SECS: u64 = 60;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SwarmState {
-    Active,
-    Completed,
-    PartialFailed,
-    Cancelled,
-}
-
-impl SwarmState {
-    pub(crate) fn is_terminal(self) -> bool {
-        !matches!(self, Self::Active)
-    }
-
-    pub(crate) fn label_value(self) -> &'static str {
-        if self.is_terminal() {
-            "terminal"
-        } else {
-            "active"
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum WorkerState {
-    Queued,
-    Launching,
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-impl WorkerState {
-    pub(crate) fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
-    }
-
-    pub(crate) fn is_in_flight(self) -> bool {
-        matches!(self, Self::Launching | Self::Running)
-    }
-}
 
 /// Immutable per-worker identity captured from the original `Create` request
 /// for exact idempotent replay verification.
@@ -315,67 +273,67 @@ impl SwarmRecord {
         self.updated_at = now;
     }
 
-    fn detail_json_with_limits(
+    fn detail_with_limits(
         &self,
         max_excerpt_chars: Option<usize>,
         include_owned_paths: bool,
-    ) -> Value {
-        let workers: Vec<Value> = self
+    ) -> SwarmDetail {
+        let workers = self
             .workers
             .iter()
             .map(|w| {
-                let excerpt = w
-                    .summary_excerpt
-                    .as_deref()
-                    .and_then(|text| match max_excerpt_chars {
-                        None => Some(text.to_owned()),
-                        Some(0) => None,
-                        Some(limit) => Some(text.chars().take(limit).collect()),
-                    });
-                let owned_paths: &[String] = if include_owned_paths {
-                    &w.owned_paths
+                let summary_excerpt =
+                    w.summary_excerpt
+                        .as_deref()
+                        .and_then(|text| match max_excerpt_chars {
+                            None => Some(text.to_owned()),
+                            Some(0) => None,
+                            Some(limit) => Some(text.chars().take(limit).collect()),
+                        });
+                let owned_paths = if include_owned_paths {
+                    w.owned_paths.clone()
                 } else {
-                    &[]
+                    Vec::new()
                 };
-                json!({
-                    "roster_name": w.roster_name,
-                    "agent_pubkey": w.agent_pubkey.to_hex(),
-                    "thread_root": w.thread_root,
-                    "role": w.role,
-                    "owned_paths": owned_paths,
-                    "link": format!("buzz://message?channel={}&id={}", self.channel_id, w.thread_root),
-                    "state": w.state,
-                    "attempts": w.attempts,
-                    "stop_requested": w.stop_requested,
-                    "sandbox_name": w.sandbox_name,
-                    "generation": w.generation,
-                    "pod_uid": w.pod_uid,
-                    "last_error_code": w.last_error_code,
-                    "completion_event_id": w.completion_event_id,
-                    "summary_excerpt": excerpt,
-                    "started_at": w.started_at,
-                    "finished_at": w.finished_at,
-                })
+                SwarmWorkerDetail {
+                    roster_name: w.roster_name.clone(),
+                    agent_pubkey: w.agent_pubkey.to_hex(),
+                    thread_root: w.thread_root.clone(),
+                    role: w.role,
+                    owned_paths,
+                    link: format!(
+                        "buzz://message?channel={}&id={}",
+                        self.channel_id, w.thread_root
+                    ),
+                    state: w.state,
+                    attempts: w.attempts,
+                    stop_requested: w.stop_requested,
+                    sandbox_name: w.sandbox_name.clone(),
+                    generation: w.generation.clone(),
+                    pod_uid: w.pod_uid.clone(),
+                    last_error_code: w.last_error_code.clone(),
+                    completion_event_id: w.completion_event_id.clone(),
+                    summary_excerpt,
+                    started_at: w.started_at,
+                    finished_at: w.finished_at,
+                }
             })
             .collect();
-        let mut detail = json!({
-            "swarm_id": self.swarm_id,
-            "channel_id": self.channel_id,
-            "parent_thread_root": self.parent_thread_root,
-            "title": self.title,
-            "state": self.state,
-            "cancel_requested": self.cancel_requested,
-            "max_concurrency": self.max_concurrency,
-            "notify_mode": self.notify_mode,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-            "parent_summary_event_id": self.parent_summary_event_id,
-            "workers": workers,
-        });
-        if !include_owned_paths {
-            detail["owned_paths_truncated"] = json!(true);
+        SwarmDetail {
+            swarm_id: self.swarm_id.clone(),
+            channel_id: self.channel_id.clone(),
+            parent_thread_root: self.parent_thread_root.clone(),
+            title: self.title.clone(),
+            state: self.state,
+            cancel_requested: self.cancel_requested,
+            max_concurrency: self.max_concurrency,
+            notify_mode: self.notify_mode,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            parent_summary_event_id: self.parent_summary_event_id.clone(),
+            workers,
+            owned_paths_truncated: (!include_owned_paths).then_some(true),
         }
-        detail
     }
 
     /// Projected serialized size of the **untruncated**
@@ -392,9 +350,8 @@ impl SwarmRecord {
         const ERROR_CODE_RESERVE: usize = 48;
         const TIMESTAMP_RESERVE: usize = 12;
 
-        let full = self.detail_json_with_limits(None, true);
-        let current = serde_json::to_vec(&json!({"ok": true, "swarm": full}))
-            .map_or(usize::MAX, |bytes| bytes.len());
+        let full = SwarmResponse::detail(self.detail_with_limits(None, true));
+        let current = serde_json::to_vec(&full).map_or(usize::MAX, |bytes| bytes.len());
         let reserve: usize = self
             .workers
             .iter()
@@ -412,51 +369,45 @@ impl SwarmRecord {
         current.saturating_add(reserve)
     }
 
-    /// Public JSON view returned by `Create`, `AddWorkers`, `Status`, `Cancel`.
+    /// Public typed detail view returned by `Create`, `AddWorkers`, `Status`, `Cancel`.
     ///
     /// Guarantees the resulting `{"ok":true,"swarm":...}` reply fits within
     /// [`MAX_DETAIL_RESPONSE_BYTES`] by trimming `summary_excerpt` (and, as a
     /// last-resort fallback for legacy oversized records, omitting
     /// `owned_paths` with `owned_paths_truncated: true`) rather than returning
     /// an unreadable oversized payload.
-    pub(crate) fn to_detail_json(&self) -> Value {
+    pub(crate) fn to_detail(&self) -> SwarmDetail {
         for (limit, include_paths) in [(None, true), (Some(80), true), (Some(0), true)] {
-            let detail = self.detail_json_with_limits(limit, include_paths);
-            if serde_json::to_vec(&json!({"ok": true, "swarm": &detail}))
+            let detail = self.detail_with_limits(limit, include_paths);
+            if serde_json::to_vec(&SwarmResponse::detail(detail.clone()))
                 .is_ok_and(|bytes| bytes.len() <= MAX_DETAIL_RESPONSE_BYTES)
             {
                 return detail;
             }
         }
-        self.detail_json_with_limits(Some(0), false)
+        self.detail_with_limits(Some(0), false)
     }
 
-    /// Compact JSON summary returned by `List`.
-    pub(crate) fn to_list_json(&self) -> Value {
-        let mut counts = BTreeMap::<&'static str, usize>::new();
+    /// Compact typed summary returned by `List`.
+    pub(crate) fn to_list_item(&self) -> SwarmListItem {
+        let mut counts = BTreeMap::<String, usize>::new();
         for worker in &self.workers {
-            let key = match worker.state {
-                WorkerState::Queued => "queued",
-                WorkerState::Launching => "launching",
-                WorkerState::Running => "running",
-                WorkerState::Completed => "completed",
-                WorkerState::Failed => "failed",
-                WorkerState::Cancelled => "cancelled",
-            };
-            *counts.entry(key).or_default() += 1;
+            *counts
+                .entry(worker.state.count_key().to_owned())
+                .or_default() += 1;
         }
-        json!({
-            "swarm_id": self.swarm_id,
-            "channel_id": self.channel_id,
-            "parent_thread_root": self.parent_thread_root,
-            "title": self.title,
-            "state": self.state,
-            "cancel_requested": self.cancel_requested,
-            "worker_count": self.workers.len(),
-            "counts": counts,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-        })
+        SwarmListItem {
+            swarm_id: self.swarm_id.clone(),
+            channel_id: self.channel_id.clone(),
+            parent_thread_root: self.parent_thread_root.clone(),
+            title: self.title.clone(),
+            state: self.state,
+            cancel_requested: self.cancel_requested,
+            worker_count: self.workers.len(),
+            counts,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
     }
 }
 

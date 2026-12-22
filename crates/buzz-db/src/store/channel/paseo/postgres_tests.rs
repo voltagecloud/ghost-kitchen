@@ -1,5 +1,6 @@
 use super::*;
 
+use buzz_core::channel::MemberRole;
 use buzz_core::kind::KIND_PROJECT;
 use buzz_sdk::gateway::Delegation;
 use nostr::{EventBuilder, Keys, Kind, Tag};
@@ -649,7 +650,7 @@ async fn hosted_approval_enrolls_only_eligible_owned_agents_with_optional_teamma
         assert_eq!(members.len(), 3 + usize::from(teammate.is_some()));
         assert!(members
             .iter()
-            .any(|m| m.pubkey == active.to_bytes() && m.role == "member"));
+            .any(|m| m.pubkey == active.to_bytes() && m.role == MemberRole::Member));
         assert_eq!(
             members.iter().any(|m| m.pubkey == f.teammate.to_bytes()),
             teammate.is_some()
@@ -746,14 +747,14 @@ async fn reuse_checks_the_human_roster_and_preserves_roles_and_sharing() {
                 .await
                 .unwrap()
                 .iter()
-                .any(|m| m.pubkey == person.to_bytes() && m.role == "admin"));
+                .any(|m| m.pubkey == person.to_bytes() && m.role == MemberRole::Admin));
         }
         let settings = f.db.get_channel(f.community, channel).await.unwrap();
         assert_eq!(
             settings.description.as_deref(),
             Some("Retain the description")
         );
-        assert_eq!(settings.channel_type, "forum");
+        assert_eq!(settings.channel_type, ChannelType::Forum);
         let grant =
             f.db.get_event_by_id_for_event_write(f.community, shared.id.as_bytes())
                 .await

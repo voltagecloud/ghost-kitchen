@@ -11,13 +11,16 @@ use buzz_core::kind::{
     event_kind_u32, KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION,
     KIND_NIP29_CREATE_GROUP, KIND_PROJECT,
 };
+use buzz_core::paseo::{
+    DelegatedChannelAction, DelegatedChannelActionRequest, DelegatedChannelCreate,
+    DelegatedMemberActionPayload, DelegatedMemberChangeKind, DELEGATED_OWNER_TAG,
+};
 use buzz_core::tenant::TenantContext;
 use buzz_db::channel::{
     ChannelType, ChannelVisibility, DelegatedMemberAction, DelegatedMemberChange,
     DelegatedMemberOutcome, HostedSigner, HostedWorkspaceApproval, NewChannel, MAX_SELECTED_AGENTS,
 };
 use nostr::{Event, PublicKey};
-use serde::Deserialize;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -31,36 +34,7 @@ use crate::handlers::side_effects;
 use crate::state::AppState;
 
 /// Tag naming the owner on every gateway-signed record a request creates.
-pub(crate) const OWNER_TAG: &str = "buzz-owner";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    owner: PublicKey,
-    action: Action,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "snake_case")]
-enum Action {
-    /// A new private channel and its workspace. The channel UUID is the
-    /// request ID; the gateway keeps both events to retry exactly.
-    Create {
-        project: Box<Event>,
-        channel_create: Box<Event>,
-        /// The owner's agents to enroll. Absent enrolls every eligible
-        /// agent, as older gateways expect; present enrolls only these.
-        /// `null` is malformed, never "absent".
-        #[serde(default, deserialize_with = "present_list")]
-        agents: Option<Vec<PublicKey>>,
-    },
-    /// One person's membership in one channel.
-    Member {
-        channel: Uuid,
-        pubkey: PublicKey,
-        change: Change,
-    },
-}
+pub(crate) const OWNER_TAG: &str = DELEGATED_OWNER_TAG;
 
 /// Refuse a selection longer than the relay enrolls in one write.
 pub(super) fn bounded_selection(agents: Option<&[PublicKey]>) -> Result<(), IngestError> {
@@ -72,30 +46,12 @@ pub(super) fn bounded_selection(agents: Option<&[PublicKey]>) -> Result<(), Inge
     Ok(())
 }
 
-/// A field that, when present, must be a list: `null` fails to parse.
-pub(super) fn present_list<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Vec<PublicKey>>, D::Error> {
-    Vec::deserialize(deserializer).map(Some)
-}
-
-#[derive(Deserialize, Clone, Copy)]
-#[serde(rename_all = "snake_case")]
-enum Change {
-    Add,
-    Remove,
-    Promote,
-    Demote,
-}
-
-impl From<Change> for DelegatedMemberChange {
-    fn from(change: Change) -> Self {
-        match change {
-            Change::Add => Self::Add,
-            Change::Remove => Self::Remove,
-            Change::Promote => Self::Promote,
-            Change::Demote => Self::Demote,
-        }
+fn to_db_change(change: DelegatedMemberChangeKind) -> DelegatedMemberChange {
+    match change {
+        DelegatedMemberChangeKind::Add => DelegatedMemberChange::Add,
+        DelegatedMemberChangeKind::Remove => DelegatedMemberChange::Remove,
+        DelegatedMemberChangeKind::Promote => DelegatedMemberChange::Promote,
+        DelegatedMemberChangeKind::Demote => DelegatedMemberChange::Demote,
     }
 }
 
@@ -115,13 +71,13 @@ pub(crate) async fn handle(
     let gateway = command.pubkey;
     let content = command.content.clone();
     let request = tokio::task::spawn_blocking(move || {
-        let request: Request = serde_json::from_str(&content)
+        let request: DelegatedChannelActionRequest = serde_json::from_str(&content)
             .map_err(|_| invalid("malformed delegated channel request"))?;
-        if let Action::Create {
+        if let DelegatedChannelAction::Create(DelegatedChannelCreate {
             project,
             channel_create,
             agents,
-        } = &request.action
+        }) = &request.action
         {
             bounded_selection(agents.as_deref())?;
             validate_signed_record(project, gateway, KIND_PROJECT)?;
@@ -149,11 +105,11 @@ pub(crate) async fn handle(
         return Err(invalid("an agent cannot act as a gateway"));
     }
     match request.action {
-        Action::Create {
+        DelegatedChannelAction::Create(DelegatedChannelCreate {
             project,
             channel_create,
             agents,
-        } => {
+        }) => {
             if command.tags.iter().next().is_some() {
                 return Err(invalid("a delegated create carries its records in content"));
             }
@@ -169,11 +125,11 @@ pub(crate) async fn handle(
             .await?;
             Ok(false)
         }
-        Action::Member {
+        DelegatedChannelAction::Member(DelegatedMemberActionPayload {
             channel,
             pubkey,
             change,
-        } => {
+        }) => {
             // The stored request is scoped to its channel like any channel
             // event. The nonce makes each intended change a distinct event,
             // so a later identical change is never mistaken for a replay.
@@ -192,7 +148,7 @@ pub(crate) async fn handle(
                 command,
                 channel,
                 pubkey,
-                change.into(),
+                to_db_change(change),
             )
             .await
         }
@@ -364,10 +320,10 @@ mod tests {
     use super::*;
 
     fn agents_of(content: &str) -> Result<Option<Vec<PublicKey>>, serde_json::Error> {
-        let request: Request = serde_json::from_str(content)?;
+        let request: DelegatedChannelActionRequest = serde_json::from_str(content)?;
         match request.action {
-            Action::Create { agents, .. } => Ok(agents),
-            Action::Member { .. } => panic!("not a create"),
+            DelegatedChannelAction::Create(DelegatedChannelCreate { agents, .. }) => Ok(agents),
+            DelegatedChannelAction::Member(_) => panic!("not a create"),
         }
     }
 

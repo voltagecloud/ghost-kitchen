@@ -361,7 +361,7 @@ impl Routing {
                 let Some(account) = store.get(id) else {
                     continue;
                 };
-                if account.provider != crate::routing::CODEX {
+                if account.provider != crate::routing::Provider::Codex.as_str() {
                     continue;
                 }
                 if let Some(reset) = exhausted(id) {

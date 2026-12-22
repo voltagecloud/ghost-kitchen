@@ -39,7 +39,7 @@ fn a_stopped_runner_is_read_from_its_termination_message() {
             pod: "pod-1".into(),
             session: "s".into(),
             account: format!("wa_{KEY}"),
-            provider: crate::routing::CLAUDE,
+            provider: crate::routing::Provider::Claude,
             agent: agent().public_key(),
             channel: "0b6c1f0e-2a7d-4c1e-9f3a-5d2b8e4c7a10".into(),
             root: "ab".repeat(32),
@@ -59,10 +59,10 @@ fn gemini_and_codex_stops_are_attributed_to_their_named_account() {
     }})
     .to_string();
     let stopped = Stopped::of(&pod(labels, &message)).unwrap();
-    assert_eq!(stopped.provider, crate::routing::GEMINI);
+    assert_eq!(stopped.provider, crate::routing::Provider::Gemini);
     let labels = json!({buzz_backend_kubernetes::CODEX_ACCOUNT_LABEL: KEY});
     let codex = Stopped::of(&pod(labels, &message)).unwrap();
-    assert_eq!(codex.provider, crate::routing::CODEX);
+    assert_eq!(codex.provider, crate::routing::Provider::Codex);
     assert_eq!(codex.account, format!("wa_{KEY}"));
     assert_eq!(stopped.account, format!("wa_{KEY}"));
 }

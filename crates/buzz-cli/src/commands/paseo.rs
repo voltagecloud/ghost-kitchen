@@ -5,6 +5,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use buzz_core::dispatch::{DispatchRequest, DispatchResult};
 use buzz_session_control::{build_request, open_reply, Op, Request, Status, KIND};
 use buzz_ws_client::{NostrWsConnection, RelayMessage};
 use nostr::{Keys, PublicKey, Timestamp};
@@ -261,6 +262,35 @@ pub(crate) enum PaseoCmd {
     },
 }
 
+#[derive(serde::Deserialize)]
+struct DispatchAck {
+    accepted: bool,
+    event_id: String,
+    message: String,
+}
+
+#[derive(serde::Serialize)]
+struct DispatchDecision {
+    request: DispatchRequest,
+    caller: PublicKey,
+    result: DispatchResult,
+}
+
+impl DispatchDecision {
+    fn from_ack(event: &nostr::Event, request: DispatchRequest, raw: &str) -> Option<Self> {
+        let ack: DispatchAck = serde_json::from_str(raw).ok()?;
+        if !ack.accepted || ack.event_id != event.id.to_hex() {
+            return None;
+        }
+        let result = serde_json::from_str(&ack.message).ok()?;
+        request.accepts(&result).then_some(Self {
+            request,
+            caller: event.pubkey,
+            result,
+        })
+    }
+}
+
 pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(), CliError> {
     if client.auth_tag_owner_hex().is_some()
         && !matches!(
@@ -275,21 +305,15 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
     match command {
         PaseoCmd::OrderUp { request } => {
             let invalid = || CliError::Other("invalid dispatch decision".into());
-            let body: buzz_core::dispatch::DispatchRequest =
-                serde_json::from_str(&request).map_err(|_| invalid())?;
+            let body: DispatchRequest = serde_json::from_str(&request).map_err(|_| invalid())?;
             let event = client.sign_event(body.builder().map_err(|_| invalid())?)?;
             let raw = client
                 .post_json_once_authed("/events", &json!(event))
                 .await?;
-            let ack: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
-            if ack["accepted"] != true || ack["event_id"] != event.id.to_hex() {
-                return Err(invalid());
-            }
-            let result: Value = serde_json::from_str(ack["message"].as_str().ok_or_else(invalid)?)
-                .map_err(|_| invalid())?;
+            let decision = DispatchDecision::from_ack(&event, body, &raw).ok_or_else(invalid)?;
             println!(
                 "{}",
-                json!({"request":body,"caller":event.pubkey,"result":result})
+                serde_json::to_string(&decision).map_err(|_| invalid())?
             );
             Ok(())
         }
@@ -299,8 +323,9 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
             agent,
             action,
         } => {
+            let action = registered_settings::AgentConfigAction::parse(&action, agent)?;
             let manager = Manager::new(client, &manager)?;
-            registered_settings::run(&manager, agent, &action).await
+            registered_settings::run(&manager, action).await
         }
         PaseoCmd::WorkAccounts {
             manager,
@@ -337,17 +362,15 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
             } else {
                 Zeroizing::new(String::new())
             };
-            let manager = Manager::new(client, &manager)?;
-            let report = team::agent_settings::run(
-                client,
-                &manager,
-                &team_journal_dir()?,
-                &agent,
+            let action = team::agent_settings::AgentSettingsAction::parse(
                 &action,
-                &input,
+                input.as_str().to_owned(),
                 revision,
-            )
-            .await?;
+            )?;
+            let manager = Manager::new(client, &manager)?;
+            let report =
+                team::agent_settings::run(client, &manager, &team_journal_dir()?, &agent, action)
+                    .await?;
             println!("{report}");
             Ok(())
         }
@@ -733,6 +756,16 @@ impl Manager {
         )
     }
 
+    /// Send one typed `Op::AgentConfig` request and return the manager's
+    /// success payload.
+    pub(super) async fn call_typed_agent_config(
+        &self,
+        request: &buzz_session_control::AgentConfigRequest,
+    ) -> Result<Value, CliError> {
+        let payload = serde_json::to_value(request).map_err(|_| unavailable())?;
+        self.call(Op::AgentConfig, payload, PROFILE_BUDGET).await
+    }
+
     pub(super) fn relay(&self) -> &str {
         &self.relay
     }
@@ -741,20 +774,29 @@ impl Manager {
 /// The manager's response, or its refusal (`ok: false`) as an error naming
 /// the code.
 fn refusal(response: Value) -> Result<Value, CliError> {
-    if response["ok"] == true {
+    if response.get("ok").and_then(Value::as_bool) == Some(true) {
         return Ok(response);
     }
-    if response["write_indeterminate"] == true {
-        return Err(CliError::Other(
-            "The profile write could not be confirmed. Check profile status before retrying".into(),
-        ));
+    if let Ok(error) = serde_json::from_value::<buzz_session_control::ManagerError>(response) {
+        if error.write_indeterminate {
+            return Err(CliError::Other(
+                "The profile write could not be confirmed. Check profile status before retrying"
+                    .into(),
+            ));
+        }
+        let code = if error.code.is_empty() {
+            "unknown"
+        } else {
+            &error.code
+        };
+        let message = if error.error.is_empty() {
+            "unknown"
+        } else {
+            &error.error
+        };
+        return Err(CliError::Other(format!("{REFUSED} ({code}): {message}")));
     }
-    let text = |key: &str| response[key].as_str().unwrap_or("unknown").to_owned();
-    Err(CliError::Other(format!(
-        "{REFUSED} ({}): {}",
-        text("code"),
-        text("error")
-    )))
+    Err(CliError::Other(format!("{REFUSED} (unknown): unknown")))
 }
 
 /// How a definite manager refusal begins, unlike an ambiguous lost reply.

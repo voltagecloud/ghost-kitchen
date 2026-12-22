@@ -569,3 +569,76 @@ fn every_automatic_setting_carries_the_cross_provider_marker() {
     saved.cross_provider = true;
     assert!(!saved.supported(), "a custom list with the marker");
 }
+
+#[test]
+fn registration_routing_distinguishes_v1_custom_v2_and_automatic_v2_states() {
+    use crate::auto_routing::Setting;
+    use buzz_session_control::work_accounts::{Fallback, ListPolicy, Route};
+
+    let mut saved =
+        Registration::new(owner().public_key(), agent().public_key(), launch()).unwrap();
+    assert_eq!(saved.routing(), Some(RegistrationRouting::UnroutedV1));
+    assert_eq!(saved.routing().unwrap().version(), 1);
+    assert_eq!(saved.routing().unwrap().label_value(), "v1");
+
+    // Automatic v2 (auto & default), with and without legacy cross_provider marker.
+    saved.set_setting(Some(Setting::Auto));
+    assert_eq!(
+        saved.routing(),
+        Some(RegistrationRouting::AutomaticV2(AutomaticRouting {
+            setting: AutomaticSetting::Auto,
+            cross_provider: true,
+        }))
+    );
+    assert_eq!(saved.routing().unwrap().label_value(), "v2");
+
+    saved.set_setting(Some(Setting::Default));
+    saved.cross_provider = false;
+    assert_eq!(
+        saved.routing(),
+        Some(RegistrationRouting::AutomaticV2(AutomaticRouting {
+            setting: AutomaticSetting::Default,
+            cross_provider: false,
+        }))
+    );
+
+    // Off drops back to UnroutedV1 in the body (annotation holds `off`).
+    saved.set_setting(Some(Setting::Off));
+    assert_eq!(saved.routing(), Some(RegistrationRouting::UnroutedV1));
+    // Corrupt body carrying `automatic: Some(Setting::Off)` is rejected.
+    saved.version = 2;
+    saved.automatic = Some(Setting::Off);
+    assert_eq!(saved.routing(), None);
+    assert!(!saved.supported());
+
+    // Custom list v2 with explicit policy.
+    let route: Entry = Route {
+        provider: "claude".into(),
+        account: format!("wa_{}", "c".repeat(26)),
+        model: None,
+    }
+    .into();
+    let policy = ListPolicy {
+        fallback: Fallback::Pool,
+        ..ListPolicy::default()
+    };
+    saved.set_routes(vec![route.clone()], policy);
+    assert_eq!(
+        saved.routing(),
+        Some(RegistrationRouting::CustomListV2(CustomListRouting {
+            routes: std::slice::from_ref(&route),
+            policy: &policy,
+        }))
+    );
+    // Exact JSON round-trip preserves v2 wire shape.
+    let json = serde_json::to_string(&saved).unwrap();
+    let decoded: Registration = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded.routing(), saved.routing());
+
+    // Invalid combinations fail closed to None.
+    saved.automatic = Some(Setting::Auto);
+    assert_eq!(saved.routing(), None, "custom list + automatic conflict");
+    saved.automatic = None;
+    saved.level = Some("INVALID LEVEL!".into());
+    assert_eq!(saved.routing(), None, "invalid level name");
+}

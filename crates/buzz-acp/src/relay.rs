@@ -322,23 +322,19 @@ impl RestClient {
                 continue;
             }
 
-            let document: serde_json::Value = match response.json().await {
+            let document: buzz_core::nip11::RelayInfo = match response.json().await {
                 Ok(document) => document,
                 Err(error) => {
                     failures.push(format!("GET {path} returned invalid NIP-11 JSON: {error}"));
                     continue;
                 }
             };
-            let Some(relay_self) = document.get("self") else {
-                saw_document_without_self = true;
-                continue;
-            };
-            let Some(relay_self) = relay_self.as_str() else {
-                failures.push(format!("GET {path} returned a non-string NIP-11 self key"));
-                continue;
-            };
-            let relay_self = match nostr::PublicKey::from_hex(relay_self) {
-                Ok(pubkey) => pubkey.to_hex(),
+            let relay_self = match document.relay_self_pubkey() {
+                Ok(Some(pubkey)) => pubkey.to_hex(),
+                Ok(None) => {
+                    saw_document_without_self = true;
+                    continue;
+                }
                 Err(error) => {
                     failures.push(format!(
                         "GET {path} returned an invalid NIP-11 self key: {error}"

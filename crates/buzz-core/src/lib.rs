@@ -34,10 +34,14 @@ pub mod kind;
 pub mod network;
 /// NIP-10 thread-marker parsing — shared `root`/`reply` marker resolver.
 pub mod nip10;
+/// NIP-11 relay information document and capability descriptors.
+pub mod nip11;
 /// Agent observer frame helpers.
 pub mod observer;
 /// NIP-AB device pairing — crypto primitives, message types, and errors.
 pub mod pairing;
+/// Shared Paseo delegated channel/workspace actions and pending sharing choices.
+pub mod paseo;
 /// Scheduled workflow YAML builder binding NIP-SM playbooks to per-user prefs.
 pub mod playbook_workflow;
 /// Presence status types shared across crates.
@@ -64,6 +68,8 @@ pub mod tenant;
 pub mod thread_window;
 /// Schnorr signature and event ID verification.
 pub mod verification;
+/// Typed HTTP `/events` write acknowledgement contract.
+pub mod write_ack;
 
 pub use error::VerificationError;
 pub use event::StoredEvent;
@@ -71,6 +77,7 @@ pub use nostr::{Event, EventId, Filter, Keys, Kind, PublicKey};
 pub use presence::PresenceStatus;
 pub use tenant::{normalize_host, CommunityId, TenantContext};
 pub use verification::verify_event;
+pub use write_ack::{DuplicateAck, RelayWriteAck, WriteAckMessage, WriteAckResponse};
 
 #[cfg(any(test, feature = "test-utils"))]
 /// Test helper utilities for creating events and stored events.

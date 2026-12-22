@@ -1620,21 +1620,24 @@ fn v2_heads_parse_with_allowlist_and_reject_malformed_people() {
         .sign_with_keys(&owner)
         .unwrap();
     assert!(grant_v2::parse_head(&repeated).is_none());
+    let info = |raw: Value| -> buzz_core::nip11::RelayInfo {
+        serde_json::from_value(raw).expect("parse NIP-11 fixture")
+    };
     assert_eq!(
-        grant_v2::Features::from_info(&json!({"supported_extensions": ["grant-v2"]})),
+        grant_v2::Features::from_info(&info(json!({"supported_extensions": ["grant-v2"]}))),
         grant_v2::Features {
             grant_v2: true,
             ..Default::default()
         }
     );
     assert_eq!(
-        grant_v2::Features::from_info(&json!({})),
+        grant_v2::Features::from_info(&info(json!({}))),
         grant_v2::Features::default()
     );
     // The relay lists these in NIP-11 `supported_extensions` (buzz-relay
     // nip11.rs GRANT_FEATURES); any other field is not an advertisement.
     assert_eq!(
-        grant_v2::Features::from_info(&json!({"supported_features": ["grant-v2"]})),
+        grant_v2::Features::from_info(&info(json!({"supported_features": ["grant-v2"]}))),
         grant_v2::Features::default()
     );
 }

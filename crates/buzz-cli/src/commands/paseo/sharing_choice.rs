@@ -6,17 +6,15 @@
 //! `sharing-choice`; otherwise nothing is written and the caller shows
 //! "Share in Ghost Kitchen Setup".
 use buzz_core::kind::KIND_AGENT_CHANNEL_GRANT;
+use buzz_sdk::paseo::{build_sharing_choice, AgentSharingChoicePayload, SharingChoiceAgainst};
 use buzz_sdk::sharing::Grant;
-use nostr::{EventBuilder, Kind, PublicKey, Tag};
+use nostr::PublicKey;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::channel_agents::{events, strong};
 use crate::commands::grant_v2::Features;
 use crate::{client::BuzzClient, commands::parse_write_response, error::CliError};
-
-/// Kind 30183, sharing choice. Mirrors the relay's registry.
-pub(super) const KIND_SHARING_CHOICE: u16 = 30183;
 
 /// Wording for a relay that does not accept pending choices.
 pub(super) const NEEDS_SHARING_CHOICE: &str =
@@ -66,22 +64,9 @@ pub(super) async fn choose_private(
         .iter()
         .filter(|head| head.pubkey == owner)
         .max_by_key(|head| (head.created_at, head.id));
-    let against = head.map_or_else(|| "none".to_owned(), |head| head.id.to_hex());
-    let content = json!({
-        "version": 1, "agent": agent, "channel": channel, "owner": owner,
-        "choice": "private", "against": against,
-    })
-    .to_string();
-    let tags = [
-        vec!["d".to_owned(), format!("{agent}:{channel}")],
-        vec!["h".to_owned(), channel.to_string()],
-        vec!["p".to_owned(), owner.to_hex()],
-    ]
-    .into_iter()
-    .map(Tag::parse)
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| CliError::Other(e.to_string()))?;
-    let builder = EventBuilder::new(Kind::Custom(KIND_SHARING_CHOICE), content).tags(tags);
+    let against = SharingChoiceAgainst::from_head(head.map(|head| head.id));
+    let payload = AgentSharingChoicePayload::private(agent, channel, owner, against);
+    let builder = build_sharing_choice(&payload).map_err(|e| CliError::Other(e.to_string()))?;
     let response = client.submit_event(client.sign_event(builder)?).await?;
     parse_write_response(&response, "a sharing choice is already pending; rerun")?;
     Ok(json!({"ok": true, "written": true, "against": against}))

@@ -50,7 +50,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::client::{normalize_write_response, to_ws_url, BuzzClient};
+use crate::client::{to_ws_url, BuzzClient};
 use crate::commands::messages::{prepare_message, SendMessageParams};
 use crate::error::CliError;
 use crate::validate::parse_uuid;
@@ -193,11 +193,12 @@ impl BridgeRelay for ClientRelay {
     async fn relay_identity(&self) -> Result<PublicKey, CliError> {
         self.identity
             .get_or_try_init(|| async {
-                let info: serde_json::Value =
-                    serde_json::from_str(&self.client.get_public("/").await?)
-                        .map_err(|e| CliError::Other(format!("invalid relay info: {e}")))?;
-                PublicKey::from_hex(info["self"].as_str().unwrap_or_default())
-                    .map_err(|e| CliError::Other(format!("relay identity unavailable: {e}")))
+                let info = self.client.fetch_relay_info().await?;
+                info.relay_self_pubkey()
+                    .map_err(|e| CliError::Other(format!("relay identity unavailable: {e}")))?
+                    .ok_or_else(|| {
+                        CliError::Other("relay identity unavailable: missing NIP-11 self".into())
+                    })
             })
             .await
             .copied()
@@ -351,13 +352,7 @@ impl BridgeRelay for ClientRelay {
 
     async fn submit(&self, event: Event) -> Result<(), CliError> {
         let raw = self.client.submit_event(event).await?;
-        let response: serde_json::Value =
-            serde_json::from_str(&normalize_write_response(&raw)).unwrap_or_default();
-        if response
-            .get("accepted")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        {
+        if buzz_core::RelayWriteAck::parse_strict(&raw).is_ok_and(|ack| ack.accepted) {
             Ok(())
         } else {
             Err(CliError::Relay {

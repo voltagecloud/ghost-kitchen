@@ -77,7 +77,52 @@ pub struct DispatchRequest {
     pub action: DispatchAction,
 }
 
+/// Existing relay message shapes. Reject mixed replies instead of choosing
+/// whichever variant happens to deserialize first.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum DispatchResult {
+    /// Nothing pending, or a committed withdrawal.
+    Empty,
+    /// Membership check.
+    Channel {
+        /// Whether the gateway can access the channel.
+        allowed: bool,
+    },
+    /// A candidate for the single-use take.
+    Pending {
+        /// Signed intent.
+        handoff_id: EventId,
+        /// Signed thread root.
+        root: EventId,
+    },
+    /// Time-limited evidence of a reservation or permission.
+    Receipt {
+        /// Durable reservation identity.
+        delivery_id: Uuid,
+        /// Unix seconds.
+        expires: u64,
+    },
+}
+
 impl DispatchRequest {
+    /// Check the reply against the action before forwarding a relay decision.
+    pub fn accepts(&self, result: &DispatchResult) -> bool {
+        use DispatchAction::*;
+        match self.action {
+            RevokeDispatch | RevokeRead => matches!(result, DispatchResult::Empty),
+            Pending => matches!(
+                result,
+                DispatchResult::Pending { .. } | DispatchResult::Empty
+            ),
+            Channel => matches!(result, DispatchResult::Channel { allowed: true }),
+            Reserve { .. } | Take | Original | Dispatch | Lookup | ReadRun(_) => {
+                matches!(result, DispatchResult::Receipt { delivery_id, .. }
+                    if !delivery_id.is_nil() && self.delivery_id.is_none_or(|id| id == *delivery_id))
+            }
+        }
+    }
+
     /// Immutable coordinates. Withdrawals are terminal and independent.
     pub fn coordinate(&self) -> String {
         use DispatchAction::*;
@@ -109,6 +154,51 @@ impl DispatchRequest {
 /// Distinct operation so legacy controllers cannot enqueue a trackerless fallback.
 pub const LIFIC_TASK: &str = "order-up.enqueue.lific.v1";
 
+/// Operation in a signed Order Up intent. Only string tags are valid.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum TaskOperation {
+    /// Ordinary task without a tracker binding.
+    Enqueue,
+    /// Requires the signed Lific reference and enrolled destination.
+    Lific,
+}
+
+impl TryFrom<String> for TaskOperation {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "order-up.enqueue.v1" => Ok(Self::Enqueue),
+            LIFIC_TASK => Ok(Self::Lific),
+            _ => Err("unknown Order Up task operation"),
+        }
+    }
+}
+
+/// Shared by relay admission and CLI thread evidence checks. Decoding alone
+/// does not establish the signer, thread, or enrollment.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchTask {
+    /// Signed operation version.
+    pub operation: TaskOperation,
+    /// Destination channel.
+    pub channel: Uuid,
+    /// Original thread.
+    pub root: EventId,
+    /// Controller owner.
+    pub owner: String,
+    /// Registry target.
+    pub target: String,
+    /// Repository slug.
+    pub repository: String,
+    /// Short task description.
+    pub title: String,
+    /// Work and optional signed tracker reference.
+    pub instructions: String,
+}
+
 /// Canonical signed destination and snapshot. The relay never contacts this URL.
 pub fn lific_reference(instructions: &str) -> Option<(&str, i64, i64, i64)> {
     let (header, work) = instructions.split_once('\n')?;
@@ -134,10 +224,9 @@ pub fn lific_reference(instructions: &str) -> Option<(&str, i64, i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn approval_commits_to_destination_and_read_bit() {
+    fn reservation() -> (nostr::Keys, DispatchRequest) {
         let key = nostr::Keys::generate();
-        let mut request = DispatchRequest {
+        let request = DispatchRequest {
             scope: DispatchScope {
                 community: Uuid::new_v4(),
                 destination: Uuid::new_v4(),
@@ -158,6 +247,51 @@ mod tests {
                 result_read: true,
             },
         };
+        (key, request)
+    }
+
+    #[test]
+    fn dispatch_results_preserve_legacy_shapes_and_reject_mixed_evidence() {
+        use serde_json::json;
+        let (_, mut request) = reservation();
+        let id = Uuid::new_v4();
+        let receipt = json!({"delivery_id":id, "expires":123});
+        let pointer = json!({"handoff_id":request.handoff_id, "root":request.root});
+        for wire in [
+            json!(null),
+            json!({"allowed":true}),
+            receipt.clone(),
+            pointer.clone(),
+        ] {
+            let result: DispatchResult = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(result).unwrap(), wire);
+        }
+        for bad in [
+            json!({"allowed":true, "delivery_id":id, "expires":123}),
+            json!({"delivery_id":id}),
+            json!({"expires":123}),
+            json!({"allowed":"true"}),
+        ] {
+            assert!(serde_json::from_value::<DispatchResult>(bad).is_err());
+        }
+        let receipt = serde_json::from_value(receipt).unwrap();
+        request.action = DispatchAction::Pending;
+        assert!(request.accepts(&DispatchResult::Empty));
+        assert!(request.accepts(&serde_json::from_value(pointer).unwrap()));
+        assert!(!request.accepts(&receipt));
+        request.action = DispatchAction::Take;
+        assert!(!request.accepts(&DispatchResult::Empty));
+        assert!(request.accepts(&receipt));
+        request.action = DispatchAction::Lookup;
+        request.delivery_id = Some(Uuid::new_v4());
+        assert!(!request.accepts(&receipt));
+        request.delivery_id = Some(id);
+        assert!(request.accepts(&receipt));
+    }
+
+    #[test]
+    fn approval_commits_to_destination_and_read_bit() {
+        let (key, mut request) = reservation();
         let event = request.builder().unwrap().sign_with_keys(&key).unwrap();
         let check = |r: &DispatchRequest| r.commitment(key.public_key(), event.created_at);
         assert_eq!(check(&request), Some(event.id));

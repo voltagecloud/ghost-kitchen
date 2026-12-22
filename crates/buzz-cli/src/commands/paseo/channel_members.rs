@@ -339,18 +339,10 @@ pub(crate) const GATEWAY_OWNER_ROLE: &str = "buzz-gateway-owner-role";
 /// Whether the relay advertises [`GATEWAY_OWNER_ROLE`]. Fails closed: an
 /// unreadable or malformed document is `false`.
 pub(super) async fn guest_assignment(client: &BuzzClient) -> bool {
-    let Ok(text) = client.get_public("/").await else {
-        return false;
-    };
-    serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|info| {
-            info["supported_extensions"].as_array().map(|list| {
-                list.iter()
-                    .any(|ext| ext.as_str() == Some(GATEWAY_OWNER_ROLE))
-            })
-        })
-        .unwrap_or(false)
+    client
+        .fetch_relay_info()
+        .await
+        .is_ok_and(|info| info.supports_extension(GATEWAY_OWNER_ROLE))
 }
 
 /// Every member and role of a relay-signed kind:39002, or `None` when a key
@@ -1339,9 +1331,9 @@ pub(super) async fn set_with(
     let mut gateway_rows: Vec<Vec<Value>> = Vec::new();
     for (channel, key, desired) in &changes {
         let current = before.role(*channel, key).flatten();
-        let entry = log.entry(*channel, *key)?.filter(|entry| {
-            !entry.gateways.is_empty() || entry.invite_pending || entry.pending_remove
-        });
+        let entry = log
+            .entry(*channel, *key)?
+            .filter(|entry| !entry.gateways.is_empty() || entry.pending.is_pending());
         let mut rows = Vec::new();
         // A restriction changes the person's gateways first.
         let restrict =
@@ -1356,9 +1348,13 @@ pub(super) async fn set_with(
             // A removal ends any unfinished invite, so converge cannot add
             // the person back.
             if *desired == Desired::Absent
-                && entry.as_ref().is_some_and(|entry| entry.invite_pending)
+                && entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.pending.is_invited())
             {
-                log.update(*channel, *key, |current| current.invite_pending = false)?;
+                log.update(*channel, *key, |current| {
+                    current.pending = super::channel_invite::InvitePendingState::None;
+                })?;
             }
             if let Some(entry) = entry.clone().filter(|e| !e.gateways.is_empty()) {
                 rows = if *desired == Desired::Guest {
@@ -1370,7 +1366,9 @@ pub(super) async fn set_with(
                             follow_gateways(client, owner, acting, &entry, Desired::Guest).await?;
                         if rows.iter().any(|row| row["ok"] != true) {
                             // `converge` retries with the person's current role.
-                            log.update(*channel, *key, |entry| entry.invite_pending = true)?;
+                            log.update(*channel, *key, |entry| {
+                                entry.pending = super::channel_invite::InvitePendingState::Invited;
+                            })?;
                         }
                         rows
                     } else {
@@ -1413,7 +1411,11 @@ pub(super) async fn set_with(
         };
         if !restrict && *desired != Desired::Absent && !matches!(outcome, Outcome::Refused(_)) {
             let added = current.is_none() && matches!(outcome, Outcome::Sent(_, None));
-            if added || entry.as_ref().is_some_and(|entry| entry.invite_pending) {
+            if added
+                || entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.pending.is_invited())
+            {
                 let report =
                     invite(client, owner, acting, log, *channel, *key, Some(*desired)).await?;
                 rows = report["gateways"].as_array().cloned().unwrap_or_default();

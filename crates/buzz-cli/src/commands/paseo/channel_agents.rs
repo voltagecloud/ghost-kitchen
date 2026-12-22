@@ -511,10 +511,8 @@ impl Snapshot {
 }
 
 pub(super) async fn relay_key(client: &BuzzClient) -> Result<PublicKey, CliError> {
-    let info: Value = serde_json::from_str(&client.get_public("/").await?)
-        .map_err(|e| CliError::Other(format!("invalid relay info: {e}")))?;
-    info["self"]
-        .as_str()
+    let info = client.fetch_relay_info().await?;
+    info.relay_self()
         .and_then(|key| PublicKey::parse(key).ok())
         .ok_or_else(|| CliError::Other("relay info missing valid self key".into()))
 }
@@ -1146,7 +1144,7 @@ fn missing_private(pair: Pair) -> bool {
 }
 
 fn explicitly_rejected(response: &str) -> bool {
-    serde_json::from_str::<Value>(response).is_ok_and(|value| value["accepted"] == false)
+    buzz_core::RelayWriteAck::parse_strict(response).is_ok_and(|ack| !ack.accepted)
 }
 
 async fn join_private(client: &BuzzClient, input: &str) -> Result<Value, CliError> {

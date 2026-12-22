@@ -7,26 +7,15 @@
 
 use std::sync::Arc;
 
+use buzz_core::paseo::{AgentSharingChoicePayload, SHARING_CHOICE_VERSION};
 use buzz_db::EventQuery;
 use buzz_sdk::sharing::{profile_owner, Grant};
-use nostr::{Event, EventId, PublicKey, Timestamp};
-use serde::Deserialize;
+use nostr::{Event, PublicKey, Timestamp};
 use uuid::Uuid;
 
 use super::ingest::IngestError;
 use crate::state::AppState;
 use buzz_core::tenant::TenantContext;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WireChoice {
-    version: u32,
-    agent: PublicKey,
-    channel: Uuid,
-    owner: PublicKey,
-    choice: String,
-    against: String,
-}
 
 /// A choice whose signed content and tags agree.
 pub(super) struct ParsedChoice {
@@ -52,19 +41,13 @@ pub(super) fn parse(event: &Event) -> Result<ParsedChoice, &'static str> {
     {
         return Err("malformed signed choice");
     }
-    let choice: WireChoice =
+    let choice: AgentSharingChoicePayload =
         serde_json::from_str(&event.content).map_err(|_| "malformed signed choice")?;
-    if choice.version != 1 || choice.agent == event.pubkey || choice.owner == event.pubkey {
+    if choice.version != SHARING_CHOICE_VERSION
+        || choice.agent == event.pubkey
+        || choice.owner == event.pubkey
+    {
         return Err("malformed signed choice");
-    }
-    // A gateway cannot widen access: only `private` is accepted.
-    if choice.choice != "private" {
-        return Err("only a private choice is supported");
-    }
-    let against_ok = choice.against == "none"
-        || (choice.against.len() == 64 && EventId::from_hex(&choice.against).is_ok());
-    if !against_ok {
-        return Err("against must be a grant event id or none");
     }
     for (name, value) in [
         ("d", Grant::coordinate(choice.agent, choice.channel)),

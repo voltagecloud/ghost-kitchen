@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 const RELAY: &str = "wss://relay.example.invalid";
 const CHANNEL: &str = "0b6c1f0e-2a7d-4c1e-9f3a-5d2b8e4c7a10";
 const NS: &str = "buzz-agent-staging-dev";
+const CLAUDE: &str = Provider::Claude.as_str();
+const CODEX: &str = Provider::Codex.as_str();
+const GEMINI: &str = Provider::Gemini.as_str();
 
 fn owner() -> Keys {
     Keys::parse(&"33".repeat(32)).unwrap()

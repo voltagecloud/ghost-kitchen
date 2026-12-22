@@ -257,7 +257,11 @@ mod postgres_tests {
         assert_eq!(body["events"], json!([event]));
         let info = crate::nip11::nip11_document(&state, &host).await;
         assert_eq!(
-            info.read_state_snapshot.as_ref().unwrap()["community_id"],
+            info.read_state_snapshot
+                .as_ref()
+                .unwrap()
+                .community_id
+                .to_string(),
             body["community_id"]
         );
         assert!(crate::nip11::nip11_document(&state, "unmapped.invalid")
@@ -355,9 +359,12 @@ mod postgres_tests {
         let (state, host, community, key) = setup().await;
         let info = crate::nip11::nip11_document(&state, &host).await;
         let descriptor = info.read_state_snapshot.unwrap();
-        let budget = descriptor["max_event_array_bytes"].as_u64().unwrap() as usize;
+        let budget = descriptor.max_event_array_bytes;
         assert_eq!(budget, buzz_db::read_state::MAX_SNAPSHOT_BYTES);
-        assert!(descriptor.get("max_bytes").is_none());
+        assert!(serde_json::to_value(&descriptor)
+            .unwrap()
+            .get("max_bytes")
+            .is_none());
 
         // ASCII content adds exactly one encoded byte per character; timestamp,
         // event id and signature widths stay fixed across these signed events.

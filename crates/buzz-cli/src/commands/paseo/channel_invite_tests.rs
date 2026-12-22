@@ -336,14 +336,15 @@ async fn a_reinvite_clears_a_pending_removal() {
     let (_dir, log) = log();
     log.update(team, ada.public_key(), |entry| {
         entry.gateways.push(gateway);
-        entry.pending_remove = true;
+        entry.pending = InvitePendingState::Removing;
     })
     .unwrap();
     let report = f.invite(&log, team, ada.public_key()).await;
     assert_eq!(report["ok"], true, "{report}");
     let entry = log.entry(team, ada.public_key()).unwrap().unwrap();
-    assert!(
-        !entry.pending_remove,
+    assert_ne!(
+        entry.pending,
+        InvitePendingState::Removing,
         "converge must not remove the re-added gateway"
     );
     assert!(entry.gateways.contains(&gateway));
@@ -401,7 +402,7 @@ async fn an_unconfirmed_removal_stays_pending_and_converge_finishes_it() {
         .await;
     assert_eq!(report["results"][0]["ok"], false);
     let entry = log.entry(team, ada.public_key()).unwrap().unwrap();
-    assert!(entry.pending_remove);
+    assert_eq!(entry.pending, InvitePendingState::Removing);
     assert_eq!(entry.gateways, vec![gateway]);
 
     // The person was removed by hand meanwhile; converge retries the gateway.
@@ -454,8 +455,7 @@ fn concurrent_puts_for_different_people_keep_every_entry() {
                         channel,
                         person: Keys::generate().public_key(),
                         gateways: vec![Keys::generate().public_key()],
-                        pending_remove: false,
-                        invite_pending: false,
+                        pending: InvitePendingState::None,
                     })
                     .unwrap();
             })
@@ -608,7 +608,7 @@ async fn an_invite_whose_gateway_lookup_fails_stays_pending_without_a_logged_gat
     );
     let entry = log.entry(team, ada.public_key()).unwrap().unwrap();
     assert!(
-        entry.invite_pending && entry.gateways.is_empty(),
+        entry.pending == InvitePendingState::Invited && entry.gateways.is_empty(),
         "{entry:?}"
     );
 
@@ -617,7 +617,7 @@ async fn an_invite_whose_gateway_lookup_fails_stays_pending_without_a_logged_gat
     converge(&f.client, None, &log).await.unwrap();
     assert!(f.roles(team).contains(&(gateway.to_hex(), "member".into())));
     let entry = log.entry(team, ada.public_key()).unwrap().unwrap();
-    assert!(!entry.invite_pending && entry.gateways == vec![gateway]);
+    assert!(entry.pending == InvitePendingState::None && entry.gateways == vec![gateway]);
 }
 
 #[test]
@@ -674,11 +674,9 @@ async fn a_removed_person_with_an_unfinished_invite_is_not_added_back() {
     )
     .await;
     assert!(first.is_err(), "{first:?}");
-    assert!(
-        log.entry(team, ada.public_key())
-            .unwrap()
-            .unwrap()
-            .invite_pending
+    assert_eq!(
+        log.entry(team, ada.public_key()).unwrap().unwrap().pending,
+        InvitePendingState::Invited
     );
 
     f.relay.lock().unwrap().heads_fail = None;
@@ -713,8 +711,10 @@ async fn converge_drops_an_unfinished_invite_for_a_person_no_longer_in_the_chann
     let (_dir, log) = log();
     // A pending invite whose person is not in the channel, for example one
     // removed by another client before this log saw it.
-    log.update(team, ada.public_key(), |entry| entry.invite_pending = true)
-        .unwrap();
+    log.update(team, ada.public_key(), |entry| {
+        entry.pending = InvitePendingState::Invited;
+    })
+    .unwrap();
     let report = converge(&f.client, None, &log).await.unwrap();
     assert_eq!(report["results"][0]["skipped"], "not_a_member", "{report}");
     assert!(log.entry(team, ada.public_key()).unwrap().is_none());
@@ -739,10 +739,9 @@ async fn gateway_without_member_grant_can_only_converge_an_idle_log() {
     log.update(team, person, |entry| entry.gateways.push(key()))
         .unwrap();
     assert_eq!(converge(&f.client, owner, &log).await.unwrap(), idle);
-    for removal in [false, true] {
+    for pending in [InvitePendingState::Invited, InvitePendingState::Removing] {
         log.update(team, person, |entry| {
-            entry.pending_remove = removal;
-            entry.invite_pending = !removal;
+            entry.pending = pending;
         })
         .unwrap();
         let before = fs::read(&log.path).unwrap();
@@ -752,4 +751,89 @@ async fn gateway_without_member_grant_can_only_converge_an_idle_log() {
     }
     fs::write(&log.path, "{").unwrap();
     assert!(converge(&f.client, owner, &log).await.is_err());
+}
+
+#[test]
+fn invite_pending_state_roundtrips_and_resolves_legacy_overlap() {
+    let channel = Uuid::new_v4();
+    let person = key();
+    let gw = key();
+
+    for (state, expected_remove, expected_invite) in [
+        (InvitePendingState::None, false, false),
+        (InvitePendingState::Invited, false, true),
+        (InvitePendingState::Removing, true, false),
+        (InvitePendingState::RemovingAndInvited, true, true),
+    ] {
+        let entry = Entry {
+            channel,
+            person,
+            gateways: vec![gw],
+            pending: state,
+        };
+        let encoded = serde_json::to_value(&entry).unwrap();
+        assert_eq!(encoded["pending_remove"], expected_remove);
+        assert_eq!(encoded["invite_pending"], expected_invite);
+        let decoded: Entry = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, entry);
+    }
+
+    // Starting an invite over a pending removal preserves removal precedence
+    // until the person write succeeds.
+    assert_eq!(
+        InvitePendingState::Removing.with_invite_started(),
+        InvitePendingState::RemovingAndInvited
+    );
+    assert_eq!(
+        InvitePendingState::None.with_invite_started(),
+        InvitePendingState::Invited
+    );
+
+    // Missing flags default cleanly to None.
+    let minimal: Entry = serde_json::from_value(json!({
+        "channel": channel,
+        "person": person,
+        "gateways": [],
+    }))
+    .unwrap();
+    assert_eq!(minimal.pending, InvitePendingState::None);
+}
+
+#[tokio::test]
+async fn converge_removes_recorded_gateway_after_crash_between_invite_log_and_send() {
+    let f = Fixture::new().await;
+    let team = f.channel("team", "stream", false, "owner");
+    let ada = f.invitee("Ada");
+    let gateway = f.bound_gateway(&ada, true);
+    let (_dir, log) = log();
+
+    // First invite Ada + her gateway so the gateway is genuinely a channel member.
+    let report = f.invite(&log, team, ada.public_key()).await;
+    assert_eq!(report["ok"], true, "{report}");
+    assert!(f.roles(team).iter().any(|(k, _)| *k == gateway.to_hex()));
+
+    // Remove Ada from the channel while her gateway remains in the channel,
+    // then simulate a prior pending removal followed by a new invite that wrote
+    // its intent (`with_invite_started`) and crashed before `send` executed.
+    crate::commands::paseo::channels::remove_member(&f.client, team, &ada.public_key().to_hex())
+        .await
+        .unwrap();
+    log.update(team, ada.public_key(), |entry| {
+        entry.pending = InvitePendingState::Removing.with_invite_started();
+    })
+    .unwrap();
+    assert_eq!(
+        log.entry(team, ada.public_key()).unwrap().unwrap().pending,
+        InvitePendingState::RemovingAndInvited
+    );
+
+    let report = converge(&f.client, None, &log).await.unwrap();
+    assert_eq!(report["results"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["results"][0]["removed"][0]["status"], "removed");
+    let roles = f.roles(team);
+    assert!(
+        !roles.iter().any(|(k, _)| *k == gateway.to_hex()),
+        "converge must remove the recorded gateway instead of dropping the removal: {roles:?}"
+    );
+    assert!(log.entry(team, ada.public_key()).unwrap().is_none());
 }

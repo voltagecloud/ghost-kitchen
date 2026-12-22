@@ -217,7 +217,9 @@ impl Stored {
     pub(crate) fn worker_token(&self) -> Option<&AccountToken> {
         match &self.codex_worker {
             Some(CodexWorker::Active(token))
-                if self.provider == crate::routing::CODEX && self.status == Status::Ready =>
+                if crate::routing::Provider::parse(&self.provider)
+                    == Some(crate::routing::Provider::Codex)
+                    && self.status == Status::Ready =>
             {
                 Some(token)
             }
@@ -227,7 +229,8 @@ impl Stored {
 
     /// The per-account K8s-CAS Codex broker grant for a ready Codex account.
     pub(crate) fn codex_grant(&self) -> Option<&CodexBrokerGrant> {
-        (self.provider == crate::routing::CODEX && self.status == Status::Ready)
+        (crate::routing::Provider::parse(&self.provider) == Some(crate::routing::Provider::Codex)
+            && self.status == Status::Ready)
             .then_some(self.codex_grant.as_ref())
             .flatten()
     }
@@ -241,7 +244,8 @@ impl Stored {
     /// Claude account. Unlimited concurrent pods share this token via their
     /// launch Secret without a 1-pod EBS PVC or `runner_busy` lock.
     pub(crate) fn claude_token(&self) -> Option<&AccountToken> {
-        (self.provider == crate::routing::CLAUDE && self.status == Status::Ready)
+        (crate::routing::Provider::parse(&self.provider) == Some(crate::routing::Provider::Claude)
+            && self.status == Status::Ready)
             .then_some(self.token.as_ref())
             .flatten()
     }
@@ -661,11 +665,11 @@ pub(crate) enum SignIn<'a> {
 /// The alias of an account connected without one: its provider's name.
 /// A sign-in that reports an email replaces it.
 pub(crate) fn default_alias(provider: &str) -> &'static str {
-    match provider {
-        crate::routing::CLAUDE => "Claude Code",
-        "codex" => "Codex",
-        crate::routing::GEMINI => "Gemini",
-        _ => "Work account",
+    match crate::routing::Provider::parse(provider) {
+        Some(crate::routing::Provider::Claude) => "Claude Code",
+        Some(crate::routing::Provider::Codex) => "Codex",
+        Some(crate::routing::Provider::Gemini) => "Gemini",
+        None => "Work account",
     }
 }
 
@@ -897,7 +901,8 @@ impl Request {
                     .iter_mut()
                     .find(|a| {
                         a.id == account
-                            && a.provider == crate::routing::GEMINI
+                            && crate::routing::Provider::parse(&a.provider)
+                                == Some(crate::routing::Provider::Gemini)
                             && a.status != Status::Revoked
                     })
                     .filter(|_| login.allowed())
@@ -910,7 +915,11 @@ impl Request {
             Self::EnableCodex { revision, account } => {
                 let entry = accounts
                     .iter_mut()
-                    .find(|a| a.id == account && a.provider == crate::routing::CODEX)
+                    .find(|a| {
+                        a.id == account
+                            && crate::routing::Provider::parse(&a.provider)
+                                == Some(crate::routing::Provider::Codex)
+                    })
                     .ok_or_else(|| failed("invalid_work_accounts"))?;
                 if entry.status == Status::Pending {
                     let token = entry
@@ -944,7 +953,8 @@ impl Request {
                 // A Claude subscription setup token (`sk-ant-oat01-...`) never
                 // refreshes and needs no interactive `claude-signin` Pod or EBS
                 // PVC, so storing one makes a pending Claude account Ready.
-                if entry.provider == crate::routing::CLAUDE
+                if crate::routing::Provider::parse(&entry.provider)
+                    == Some(crate::routing::Provider::Claude)
                     && token.is_some()
                     && entry.status == Status::Pending
                 {
@@ -1077,7 +1087,10 @@ impl Request {
 
 /// Whether `provider` takes a subscription token ([`Request::SetToken`]).
 fn takes_token(provider: &str) -> bool {
-    provider == crate::routing::CLAUDE || provider == "codex"
+    matches!(
+        crate::routing::Provider::parse(provider),
+        Some(crate::routing::Provider::Claude | crate::routing::Provider::Codex)
+    )
 }
 
 /// Version 1 of [`hosted_accounts`]: token-only Claude/Codex entries, kept
@@ -1149,14 +1162,14 @@ pub(crate) fn hosted_accounts_at(
                 && !account.is_token_expired(now)
         })
         .filter_map(|account| {
-            let hosted = match account.provider.as_str() {
-                crate::routing::CLAUDE => Hosted::Token {
+            let hosted = match crate::routing::Provider::parse(&account.provider)? {
+                crate::routing::Provider::Claude => Hosted::Token {
                     id: &account.id,
                     provider: &account.provider,
                     alias: &account.alias,
                     token: account.token.as_ref()?.value(),
                 },
-                crate::routing::CODEX => {
+                crate::routing::Provider::Codex => {
                     if let Some(grant) = account.codex_grant() {
                         Hosted::Grant {
                             id: &account.id,
@@ -1173,7 +1186,7 @@ pub(crate) fn hosted_accounts_at(
                         }
                     }
                 }
-                crate::routing::GEMINI => {
+                crate::routing::Provider::Gemini => {
                     if account.status != Status::Ready {
                         return None;
                     }
@@ -1184,7 +1197,6 @@ pub(crate) fn hosted_accounts_at(
                         login: account.gemini_login.as_ref()?.value(),
                     }
                 }
-                _ => return None,
             };
             Some((account.created_at, hosted))
         })

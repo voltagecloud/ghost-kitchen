@@ -111,9 +111,11 @@ pub(crate) async fn relay_key(relay: &str) -> Result<PublicKey, policy::Error> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    let info: Value = serde_json::from_slice(&bytes).map_err(|_| policy::Error::Unavailable)?;
-    PublicKey::from_hex(info["self"].as_str().ok_or(policy::Error::Unavailable)?)
-        .map_err(|_| policy::Error::Unavailable)
+    let info: buzz_sdk::nip11::RelayInfo =
+        serde_json::from_slice(&bytes).map_err(|_| policy::Error::Unavailable)?;
+    info.relay_self_pubkey()
+        .map_err(|_| policy::Error::Unavailable)?
+        .ok_or(policy::Error::Unavailable)
 }
 
 // Deliberately exclude Display/Debug error strings: relay frames and URLs can

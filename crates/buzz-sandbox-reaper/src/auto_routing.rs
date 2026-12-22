@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::mobile_launch::Registration;
-use crate::routing::{Policy, Refusal, CLAUDE, CODEX, GEMINI, PIN_LABEL, PIN_WORKER_LABEL};
+use crate::mobile_launch::{Registration, RegistrationRouting};
+use crate::routing::{Policy, Provider, Refusal, PIN_LABEL, PIN_WORKER_LABEL};
 use crate::work_accounts::{hex, Store};
 
 /// The annotation on a registration Secret whose worker the owner set to
@@ -45,7 +45,7 @@ pub(crate) const PIN_SOURCE_LABEL: &str = "buzz.voltage.cloud/work-pin-source";
 pub(crate) const PIN_SOURCE_AUTO: &str = "auto";
 
 /// Providers this manager can deliver to a hosted worker.
-const AUTO_PROVIDERS: &[&str] = &[CLAUDE, CODEX, GEMINI];
+const AUTO_PROVIDERS: &[Provider] = &Provider::ALL;
 
 /// The owner's default for workers that follow it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,7 +179,7 @@ fn setting<'a>(saved: &'a Registration, name: &str) -> Option<&'a str> {
 }
 
 /// The subscription provider of the worker's harness, or why it has none.
-fn harness(saved: &Registration) -> Result<&'static str, Why> {
+fn harness(saved: &Registration) -> Result<Provider, Why> {
     crate::routing::harness_provider(saved.payload["launch"]["command"].as_str())
         .ok_or(Why::NoHarness)
 }
@@ -200,7 +200,7 @@ fn shared(saved: &Registration) -> bool {
 
 /// The checks that need no store: a custom list, the worker's own `off`,
 /// the operator switch, and the worker's harness and audience.
-fn candidate(saved: &Registration, policy: &Policy) -> Result<&'static str, Plan> {
+fn candidate(saved: &Registration, policy: &Policy) -> Result<Provider, Plan> {
     if !saved.routes.is_empty() {
         return Err(Plan::Custom);
     }
@@ -233,16 +233,19 @@ fn candidate(saved: &Registration, policy: &Policy) -> Result<&'static str, Plan
 /// account of another provider leaves an unbound worker that never routed
 /// on its developer profile. A Codex account counts only after worker
 /// enrollment.
-fn revoked(store: &Store, provider: &str, cross_provider: bool) -> bool {
+fn revoked(store: &Store, provider: Provider, cross_provider: bool) -> bool {
     store.accounts.iter().any(|account| {
+        let Some(account_provider) = Provider::parse(&account.provider) else {
+            return false;
+        };
         let matches_provider = if cross_provider {
-            AUTO_PROVIDERS.contains(&account.provider.as_str())
+            AUTO_PROVIDERS.contains(&account_provider)
         } else {
-            account.provider == provider
+            account_provider == provider
         };
         matches_provider
             && account.status == Status::Revoked
-            && (account.provider != CODEX || account.codex_worker.is_some())
+            && (account_provider != Provider::Codex || account.codex_worker.is_some())
     })
 }
 
@@ -251,7 +254,8 @@ fn revoked(store: &Store, provider: &str, cross_provider: bool) -> bool {
 /// signed in; a revoked one was disconnected.
 fn connected(store: &Store) -> bool {
     store.accounts.iter().any(|account| {
-        AUTO_PROVIDERS.contains(&account.provider.as_str())
+        Provider::parse(&account.provider)
+            .is_some_and(|provider| AUTO_PROVIDERS.contains(&provider))
             && matches!(account.status, Status::Ready | Status::OnHold)
     })
 }
@@ -260,13 +264,14 @@ fn connected(store: &Store) -> bool {
 /// without a pool one tier of every account in connection order, keeping
 /// only ready accounts whose provider `compatible` names. Empty tiers are
 /// dropped. Selection still skips exhausted and busy accounts at launch.
-pub(crate) fn auto_pool(store: &Store, compatible: &[&str]) -> Pool {
+pub(crate) fn auto_pool(store: &Store, compatible: &[Provider]) -> Pool {
     let now = nostr::Timestamp::now().as_secs();
     let usable = |id: &String| {
         store.get(id).is_some_and(|account| {
             account.status == Status::Ready
                 && !account.is_token_expired(now)
-                && compatible.contains(&account.provider.as_str())
+                && Provider::parse(&account.provider)
+                    .is_some_and(|provider| compatible.contains(&provider))
         })
     };
     let tiers: Vec<Vec<String>> = if store.pool.is_empty() {
@@ -518,16 +523,34 @@ pub(crate) async fn fence(
             .and_then(|data| serde_json::from_slice(&data.0).ok())
             .ok_or_else(store_failed)?;
         saved.mode = setting_of(&secret, &saved).map_err(|()| store_failed())?;
+        let Some(routing) = saved.routing() else {
+            return Err(store_failed());
+        };
         if !labelled(&secret, &saved)
-            || !saved.supported()
             || saved.owner != owner
             || saved.agent != agent
             || saved.relay != relay
         {
             return Err(store_failed());
         }
-        if !saved.routes.is_empty() {
-            return Err(store_failed());
+        match routing {
+            RegistrationRouting::CustomListV2(_) => return Err(store_failed()),
+            // A binding written by a manager that routed only the worker's own
+            // provider lacks the cross-provider marker, so that manager would
+            // read it after a rollback and could launch on the developer
+            // profile. Rewrite it with the marker before any automatic pin.
+            RegistrationRouting::AutomaticV2(auto) if auto.cross_provider => {
+                // Still verify planned.mode matches stored mode below before returning Ok(None).
+                let _ = match (planned.mode, saved.mode) {
+                    (_, Some(Setting::Off)) => return Err(store_failed()),
+                    (planned, Some(stored)) if planned == Some(stored) => stored,
+                    (None, Some(Setting::Default)) => Setting::Default,
+                    (None, None) => Setting::Default,
+                    _ => return Err(store_failed()),
+                };
+                return Ok(None);
+            }
+            RegistrationRouting::UnroutedV1 | RegistrationRouting::AutomaticV2(_) => {}
         }
         let setting = match (planned.mode, saved.mode) {
             (_, Some(Setting::Off)) => return Err(store_failed()),
@@ -537,13 +560,6 @@ pub(crate) async fn fence(
             (None, None) => Setting::Default,
             _ => return Err(store_failed()),
         };
-        // A binding written by a manager that routed only the worker's own
-        // provider lacks the cross-provider marker, so that manager would
-        // read it after a rollback and could launch on the developer
-        // profile. Rewrite it with the marker before any automatic pin.
-        if saved.automatic.is_some() && saved.cross_provider {
-            return Ok(None);
-        }
         saved.set_setting(Some(setting));
         let text = serde_json::to_vec(&saved).map_err(|_| store_failed())?;
         secret

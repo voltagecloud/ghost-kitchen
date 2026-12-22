@@ -175,7 +175,7 @@ async fn connector_access_respects_owner_overrides_and_does_not_accept_an_accoun
     let result =
         crate::swarm::handler::handle(&f.manager, owner, owner, dev, Request::ConnectorAccess {})
             .await;
-    assert_eq!(result["ok"], false);
+    assert!(result.is_err());
 }
 
 #[tokio::test]
@@ -394,7 +394,7 @@ async fn check_worker_launch(state: State) {
     let key = owner().public_key();
     let dev = manager.config().developer(&key).unwrap();
     let response = crate::swarm::handler::handle(&manager, key, key, dev, request).await;
-    assert_eq!(response["ok"], true, "{response}");
+    assert!(response.is_ok(), "{response:?}");
     crate::swarm::scheduler::run_once(&manager, &Arc::new(tokio::sync::Semaphore::new(2)), false)
         .await;
     let pins = crate::routing::list_pins(
@@ -411,7 +411,7 @@ async fn check_worker_launch(state: State) {
             .await
             .unwrap()
             .unwrap();
-        let detail = stored.record.to_detail_json();
+        let detail = serde_json::to_value(stored.record.to_detail()).unwrap();
         let worker = &detail["workers"][0];
         assert_eq!(
             worker["last_error_code"], "work_account_apps_missing",

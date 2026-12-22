@@ -1,9 +1,10 @@
 //! Dedicated ChatGPT device sign-in through a release-verified native Codex helper.
 use crate::error::CliError;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, fmt, path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const LIMIT: usize = 16_384;
 
@@ -20,52 +21,141 @@ const TARGET: &str = match option_env!("GHOST_KITCHEN_CHATGPT_TARGET") {
     }
 };
 
-/// Parse a compiled target. Anything but a `wss://` relay URL and a lowercase hex key
-/// fails closed: sign-in sends a ChatGPT credential to this relay, never over plain `ws://`.
-fn parse_target(text: &str) -> Option<(String, String)> {
-    let value: Value = serde_json::from_str(text).ok()?;
-    let object = value.as_object()?;
-    let relay = object.get("relay")?.as_str()?;
-    let manager = object.get("manager")?.as_str()?;
-    let relay_ok = relay.starts_with("wss://") && !relay.chars().any(char::is_whitespace);
-    let manager_ok = manager.len() == 64
-        && manager
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    (object.len() == 2 && relay_ok && manager_ok).then(|| {
-        (
-            crate::client::normalize_relay_url(relay),
-            manager.to_owned(),
-        )
-    })
+/// Compiled enrollment target `{relay, manager}` for dedicated ChatGPT logins.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LoginTarget {
+    relay: String,
+    manager: String,
+}
+
+impl LoginTarget {
+    /// Parse a compiled target. Anything but a `wss://` relay URL and a
+    /// lowercase 64-char hex manager key fails closed: sign-in sends a ChatGPT
+    /// credential to this relay, never over plain `ws://`.
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        let parsed: Self = serde_json::from_str(text).ok()?;
+        let relay_ok =
+            parsed.relay.starts_with("wss://") && !parsed.relay.chars().any(char::is_whitespace);
+        let manager_ok = parsed.manager.len() == 64
+            && parsed
+                .manager
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        (relay_ok && manager_ok).then(|| Self {
+            relay: crate::client::normalize_relay_url(&parsed.relay),
+            manager: parsed.manager,
+        })
+    }
+
+    /// Whether `(relay, manager)` matches this authorized destination.
+    pub(super) fn matches(&self, relay: &str, manager: &str) -> bool {
+        crate::client::normalize_relay_url(relay) == self.relay && manager == self.manager
+    }
 }
 
 /// Whether a relay and manager are this build's authorized enrollment destination.
 pub(super) fn allowed_target(relay: &str, manager: &str) -> bool {
-    parse_target(TARGET).is_some_and(|(allowed_relay, allowed_manager)| {
-        crate::client::normalize_relay_url(relay) == allowed_relay && manager == allowed_manager
-    })
+    LoginTarget::parse(TARGET).is_some_and(|target| target.matches(relay, manager))
+}
+
+/// Validated OAuth token bundle inside a Codex dedicated login cache.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct TokenSet {
+    pub id_token: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub account_id: String,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+impl TokenSet {
+    fn valid(&self) -> bool {
+        [
+            self.id_token.as_str(),
+            self.access_token.as_str(),
+            self.refresh_token.as_str(),
+            self.account_id.as_str(),
+        ]
+        .iter()
+        .all(|token| {
+            !token.is_empty() && token.len() <= 8192 && !token.chars().any(char::is_whitespace)
+        })
+    }
+}
+
+impl fmt::Debug for TokenSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenSet")
+            .field("id_token", &"<redacted>")
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .field("account_id", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for TokenSet {
+    fn drop(&mut self) {
+        self.id_token.zeroize();
+        self.access_token.zeroize();
+        self.refresh_token.zeroize();
+        self.account_id.zeroize();
+    }
+}
+
+/// Typed dedicated ChatGPT login cache (`auth.json`).
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct TokenCache {
+    pub auth_mode: String,
+    #[serde(
+        default,
+        rename = "OPENAI_API_KEY",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub openai_api_key: Option<Value>,
+    pub tokens: TokenSet,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+impl TokenCache {
+    /// Parse and validate a dedicated ChatGPT cache without accepting API-key
+    /// authentication or unbounded tokens.
+    pub(super) fn parse(text: &str) -> Result<Self, CliError> {
+        let invalid =
+            || CliError::Usage("the dedicated ChatGPT login is invalid; sign in again".into());
+        if text.len() > LIMIT {
+            return Err(invalid());
+        }
+        let cache: Self = serde_json::from_str(text).map_err(|_| invalid())?;
+        if cache.auth_mode != "chatgpt" || cache.openai_api_key.is_some() || !cache.tokens.valid() {
+            return Err(invalid());
+        }
+        Ok(cache)
+    }
+
+    /// Serialize this validated cache for inclusion in an encrypted enroll request.
+    pub(super) fn to_value(&self) -> Result<Value, CliError> {
+        serde_json::to_value(self).map_err(|_| {
+            CliError::Usage("the dedicated ChatGPT login is invalid; sign in again".into())
+        })
+    }
+}
+
+impl fmt::Debug for TokenCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenCache")
+            .field("auth_mode", &self.auth_mode)
+            .field("tokens", &self.tokens)
+            .finish()
+    }
 }
 
 /// Parse the dedicated cache without accepting API-key authentication or unbounded tokens.
-pub(super) fn parse_cache(text: &str) -> Result<Value, CliError> {
-    let invalid =
-        || CliError::Usage("the dedicated ChatGPT login is invalid; sign in again".into());
-    if text.len() > LIMIT {
-        return Err(invalid());
-    }
-    let value: Value = serde_json::from_str(text).map_err(|_| invalid())?;
-    let tokens_ok = ["id_token", "access_token", "refresh_token", "account_id"]
-        .iter()
-        .all(|key| {
-            value["tokens"][*key].as_str().is_some_and(|token| {
-                !token.is_empty() && token.len() <= 8192 && !token.chars().any(char::is_whitespace)
-            })
-        });
-    if value["auth_mode"] != "chatgpt" || !value["OPENAI_API_KEY"].is_null() || !tokens_ok {
-        return Err(invalid());
-    }
-    Ok(value)
+pub(super) fn parse_cache(text: &str) -> Result<TokenCache, CliError> {
+    TokenCache::parse(text)
 }
 
 fn device_code(bytes: &[u8]) -> Option<String> {
@@ -207,11 +297,11 @@ mod tests {
             device_code(b"access_token=at-fixture-not-a-device-code"),
             None
         );
-        let (relay, manager) = parse_target(TARGET).unwrap();
-        let relay = relay.replace("https://", "wss://");
-        assert!(allowed_target(&relay, &manager));
-        assert!(allowed_target(&format!("{relay}/"), &manager));
-        assert!(!allowed_target("wss://other.invalid", &manager));
+        let target = LoginTarget::parse(TARGET).unwrap();
+        let relay = target.relay.replace("https://", "wss://");
+        assert!(allowed_target(&relay, &target.manager));
+        assert!(allowed_target(&format!("{relay}/"), &target.manager));
+        assert!(!allowed_target("wss://other.invalid", &target.manager));
         assert!(!allowed_target(&relay, &"a".repeat(64)));
     }
 
@@ -219,10 +309,13 @@ mod tests {
     fn compiled_target_fails_closed_unless_exact() {
         let key = "1".repeat(64);
         assert_eq!(
-            parse_target(&format!(
+            LoginTarget::parse(&format!(
                 r#"{{"relay":"wss://relay.test/","manager":"{key}"}}"#
             )),
-            Some(("https://relay.test".into(), key.clone()))
+            Some(LoginTarget {
+                relay: "https://relay.test".into(),
+                manager: key.clone(),
+            })
         );
         for text in [
             String::new(),
@@ -240,7 +333,26 @@ mod tests {
             ),
             format!(r#"{{"relay":"wss://relay.test","manager":"{key}","extra":1}}"#),
         ] {
-            assert_eq!(parse_target(&text), None, "{text}");
+            assert_eq!(LoginTarget::parse(&text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn token_cache_validates_fields_rejects_api_keys_and_redacts_debug() {
+        let valid = r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"id_token":"SYNTHETIC_ID","access_token":"SYNTHETIC_ACCESS","refresh_token":"SYNTHETIC_REFRESH","account_id":"SYNTHETIC_ACCOUNT"}}"#;
+        let parsed = TokenCache::parse(valid).unwrap();
+        assert_eq!(parsed.tokens.refresh_token, "SYNTHETIC_REFRESH");
+        let debug = format!("{parsed:?}");
+        for secret in ["SYNTHETIC_ID", "SYNTHETIC_ACCESS", "SYNTHETIC_REFRESH"] {
+            assert!(!debug.contains(secret), "{secret} leaked in {debug}");
+        }
+        for bad in [
+            r#"{"auth_mode":"apikey","tokens":{"id_token":"a","access_token":"b","refresh_token":"c","account_id":"d"}}"#,
+            r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":"sk-live","tokens":{"id_token":"a","access_token":"b","refresh_token":"c","account_id":"d"}}"#,
+            r#"{"auth_mode":"chatgpt","tokens":{"id_token":"a b","access_token":"b","refresh_token":"c","account_id":"d"}}"#,
+            r#"{"auth_mode":"chatgpt","tokens":{"id_token":"a","access_token":"b","refresh_token":"c"}}"#,
+        ] {
+            assert!(TokenCache::parse(bad).is_err(), "{bad}");
         }
     }
 

@@ -1,6 +1,12 @@
 //! NIP-11 relay information document.
 
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub use buzz_core::nip11::{
+    ArtifactCapabilityDescriptor, ArtifactSyncDescriptor, AssertionFreshnessDescriptor,
+    BuzzV1Descriptor, FederatedIdentityDescriptor, GifDescriptor, PushDescriptor, PushExecutorKey,
+    PushLimitation, ReadStateSnapshotDescriptor, RelayInfo, RelayLimitation,
+};
 
 #[cfg(test)]
 use crate::config::DEFAULT_MAX_FRAME_BYTES;
@@ -10,7 +16,7 @@ use crate::config::DEFAULT_MAX_FRAME_BYTES;
 /// constructing a full `Config` (which reads env vars and races with
 /// config.rs tests).
 ///
-/// NIP-43 (relay membership) is advertised separately by [`RelayInfo::build`]
+/// NIP-43 (relay membership) is advertised separately by [`build_relay_info`]
 /// only when membership enforcement is actually enabled — see that function.
 pub(crate) const SUPPORTED_NIPS: &[u32] = &[1, 2, 10, 11, 16, 17, 23, 25, 29, 33, 38, 42, 50, 56];
 
@@ -19,136 +25,6 @@ pub(crate) const SUPPORTED_NIPS: &[u32] = &[1, 2, 10, 11, 16, 17, 23, 25, 29, 33
 /// stable signing key — both are required for kind 13534/8000/8001 events
 /// to be verifiable by clients.
 pub(crate) const NIP_RELAY_MEMBERSHIP: u32 = 43;
-
-/// Relay information document served at `GET /` with `Accept: application/nostr+json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayInfo {
-    /// Human-readable relay name.
-    pub name: String,
-    /// Human-readable relay description.
-    pub description: String,
-    /// Workspace icon URL (NIP-11 `icon`), per-community, set by relay
-    /// admins/owners via the kind:9033 command. Omitted when no icon is set.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
-    /// Host-bound atomic read-state snapshot capability; absent on unresolved hosts.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub read_state_snapshot: Option<serde_json::Value>,
-    /// Opt-in, host-bound private accessory API; separate from legacy NIP-RS.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub buzz_v1: Option<BuzzV1Descriptor>,
-    /// NIP-AR artifact query transport and enforced resource limits.
-    pub artifacts: serde_json::Value,
-    /// Relay operator's public key (hex), if published.
-    pub pubkey: Option<String>,
-    /// Contact address for the relay operator.
-    pub contact: Option<String>,
-    /// NIPs supported by this relay.
-    pub supported_nips: Vec<u32>,
-    /// Draft/extension protocol identifiers supported by this relay.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supported_extensions: Option<Vec<String>>,
-    /// NIP-PL executor descriptor. Present only when push delivery is configured.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub push: Option<serde_json::Value>,
-    /// URL of the relay software repository.
-    pub software: String,
-    /// Relay software version string.
-    pub version: String,
-    /// Protocol and resource limits advertised to clients.
-    pub limitation: Option<RelayLimitation>,
-    /// Public WebSocket URL of the dedicated NIP-AB device-pairing relay.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pairing_relay_url: Option<String>,
-    /// Hex public key of the Sandbox manager for this relay's owners, so an
-    /// owner client can send it encrypted work-account operations. Present
-    /// only when `BUZZ_SANDBOX_MANAGER_PUBKEY` is configured.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sandbox_manager: Option<String>,
-    /// Canonical origin (`scheme://host[:port]`, no path) of the deployment
-    /// admin API, advertised only when the admin surface is configured
-    /// (`config.admin.is_some()`). Lets desktop auto-discover the admin
-    /// console instead of requiring manual URL entry. Scheme follows the same
-    /// loopback rule as NIP-98 `u`-tag verification (see
-    /// [`crate::api::admin::admin_api_origin`]).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub admin_api: Option<String>,
-    /// Relay-owned GIF search integration. The descriptor is public and
-    /// provider-agnostic; provider credentials remain server-side.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gif: Option<GifDescriptor>,
-    /// Relay's own signing pubkey (NIP-11 `self` field, NIP-43).
-    #[serde(rename = "self", skip_serializing_if = "Option::is_none")]
-    pub relay_self: Option<String>,
-    /// NIP-FI federated identity capability descriptor.
-    /// Absent when the relay is in `Off` mode. [FI-TRACE-DISCOVERY-PRIVATE]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub federated_identity: Option<serde_json::Value>,
-}
-
-/// Private read-state accessory contract and enforced client request limits.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BuzzV1Descriptor {
-    /// Accessory contract version, not a Nostr protocol number.
-    pub version: u32,
-    /// Relay-relative API prefix; callers retain the requesting origin.
-    pub base_path: String,
-    /// Author-time unread horizon; does not expire messages or frontiers.
-    pub retention_seconds: u32,
-    /// Maximum joined channels per sidebar page.
-    pub max_channels: usize,
-    /// Maximum independent write intents per request.
-    pub max_intents: usize,
-    /// Message kinds that count as unread and as latest activity. Clients
-    /// classify live arrivals with this set instead of keeping a copy.
-    pub eligible_kinds: [i32; 4],
-}
-
-/// Public capability descriptor for relay-proxied GIF search.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GifDescriptor {
-    /// Provider identifier understood by Buzz clients.
-    pub provider: String,
-    /// Relay-relative authenticated metadata search endpoint.
-    pub search: String,
-    /// Relay-relative authenticated share-reporting endpoint.
-    pub share: String,
-}
-
-/// Protocol and resource limits advertised in the NIP-11 document.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayLimitation {
-    /// Maximum WebSocket frame size in bytes.
-    pub max_message_length: Option<u64>,
-    /// Maximum number of concurrent subscriptions per connection.
-    pub max_subscriptions: Option<u32>,
-    /// Maximum number of filters per subscription.
-    pub max_filters: Option<u32>,
-    /// Maximum value of the `limit` field in a filter.
-    pub max_limit: Option<u32>,
-    /// Maximum length of a subscription ID string.
-    pub max_subid_length: Option<u32>,
-    /// Minimum proof-of-work difficulty required for events.
-    pub min_pow_difficulty: Option<u32>,
-    /// Whether NIP-42 authentication is required before subscribing or
-    /// publishing events.
-    pub auth_required: bool,
-    /// Whether payment is required to use the relay.
-    pub payment_required: bool,
-    /// Whether writes are restricted to authorized pubkeys.
-    pub restricted_writes: bool,
-    /// Whether the relay supports NIP-FI federated identity assertions.
-    /// Advertised `true` in `Enforce` and `Shadow` mode, so clients attach
-    /// evidence; in `Shadow` the relay evaluates it without requiring it.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub federated_identity: bool,
-    /// NIP-ER: how the relay delivers due reminders ("push" or "lazy").
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub due_delivery_mode: Option<String>,
-    /// NIP-ER: maximum allowed `not_before` horizon in seconds from now.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_not_before_delta: Option<u64>,
-}
 
 /// Canonical `RelayLimitation` advertised by this relay.
 ///
@@ -183,10 +59,10 @@ fn relay_limitation(max_message_length: usize, advertise_fi: bool) -> RelayLimit
     }
 }
 
-/// Build-time capability flags for [`RelayInfo::build`].
+/// Build-time capability flags for [`build_relay_info`].
 ///
-/// Grouping the boolean capability flags gives `build` a named seam for
-/// protocol advertisement decisions and drops the argument count below the
+/// Grouping the boolean capability flags gives `build_relay_info` a named seam
+/// for protocol advertisement decisions and drops the argument count below the
 /// clippy threshold.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct RelayCapabilityFlags {
@@ -196,131 +72,138 @@ pub(crate) struct RelayCapabilityFlags {
     pub advertise_fi: bool,
 }
 
-impl RelayInfo {
-    /// Builds the relay's NIP-11 information document.
-    ///
-    /// `relay_self` is the relay's own signing pubkey (hex), advertised as the
-    /// NIP-11 `self` field. NIP-11 defines `self` generically as the relay's
-    /// identity key; other NIPs reference it. Notably NIP-29 (group metadata
-    /// kinds 39000/39001/39002, which Buzz signs with `state.relay_keypair`
-    /// unconditionally) requires clients to verify those events against
-    /// `self`. Pass `Some` whenever the relay has a stable signing key.
-    ///
-    /// `icon` is the community's workspace icon (see
-    /// [`workspace_icon_for_host`]) — a host-scoped scalar, pre-fetched by
-    /// the caller so `build` itself stays static-input.
-    ///
-    /// `advertise_nip43` controls whether NIP-43 (relay membership) is added
-    /// to `supported_nips`. Set `true` only when the relay actually emits and
-    /// gates on NIP-43 events — i.e. has a stable key AND enforces
-    /// membership. NIP-43 events are verified against `self`, so it is a
-    /// programmer error to advertise NIP-43 without a `relay_self`.
-    ///
-    /// `admin_api` is the canonical admin API origin, advertised only when the
-    /// admin surface is configured; a per-deployment scalar derived from
-    /// config by the caller (see [`nip11_document`]).
-    ///
-    /// `gif_provider` is a config-derived provider identifier. When present,
-    /// `build` advertises the provider-agnostic `buzz-gif` extension and the
-    /// relay-relative metadata search endpoint. It must never contain a
-    /// provider credential.
-    pub(crate) fn build(
-        relay_self: Option<&str>,
-        icon: Option<&str>,
-        flags: RelayCapabilityFlags,
-        max_message_length: usize,
-        pairing_relay_url: Option<&str>,
-        admin_api: Option<&str>,
-        gif_provider: Option<&str>,
-    ) -> Self {
-        let RelayCapabilityFlags {
-            advertise_nip43,
-            advertise_fi,
-        } = flags;
-        debug_assert!(
-            !advertise_nip43 || relay_self.is_some(),
-            "advertise_nip43=true requires relay_self=Some — NIP-43 events are verified against `self`"
-        );
+/// Builds the relay's NIP-11 information document.
+///
+/// `relay_self` is the relay's own signing pubkey (hex), advertised as the
+/// NIP-11 `self` field. NIP-11 defines `self` generically as the relay's
+/// identity key; other NIPs reference it. Notably NIP-29 (group metadata
+/// kinds 39000/39001/39002, which Buzz signs with `state.relay_keypair`
+/// unconditionally) requires clients to verify those events against
+/// `self`. Pass `Some` whenever the relay has a stable signing key.
+///
+/// `icon` is the community's workspace icon (see
+/// [`workspace_icon_for_host`]) — a host-scoped scalar, pre-fetched by
+/// the caller so `build_relay_info` itself stays static-input.
+///
+/// `advertise_nip43` controls whether NIP-43 (relay membership) is added
+/// to `supported_nips`. Set `true` only when the relay actually emits and
+/// gates on NIP-43 events — i.e. has a stable key AND enforces
+/// membership. NIP-43 events are verified against `self`, so it is a
+/// programmer error to advertise NIP-43 without a `relay_self`.
+///
+/// `admin_api` is the canonical admin API origin, advertised only when the
+/// admin surface is configured; a per-deployment scalar derived from
+/// config by the caller (see [`nip11_document`]).
+///
+/// `gif_provider` is a config-derived provider identifier. When present,
+/// `build_relay_info` advertises the provider-agnostic `buzz-gif` extension and
+/// the relay-relative metadata search endpoint. It must never contain a
+/// provider credential.
+pub(crate) fn build_relay_info(
+    relay_self: Option<&str>,
+    icon: Option<&str>,
+    flags: RelayCapabilityFlags,
+    max_message_length: usize,
+    pairing_relay_url: Option<&str>,
+    admin_api: Option<&str>,
+    gif_provider: Option<&str>,
+) -> RelayInfo {
+    let RelayCapabilityFlags {
+        advertise_nip43,
+        advertise_fi,
+    } = flags;
+    debug_assert!(
+        !advertise_nip43 || relay_self.is_some(),
+        "advertise_nip43=true requires relay_self=Some — NIP-43 events are verified against `self`"
+    );
 
-        let mut supported_nips = SUPPORTED_NIPS.to_vec();
-        if advertise_nip43 {
-            supported_nips.push(NIP_RELAY_MEMBERSHIP);
+    let mut supported_nips = SUPPORTED_NIPS.to_vec();
+    if advertise_nip43 {
+        supported_nips.push(NIP_RELAY_MEMBERSHIP);
+    }
+
+    let mut supported_extensions = vec![
+        "nip-er".to_string(),
+        "nip-ar".to_string(),
+        // NIP-CL: identity tags, labels and system channels.
+        "nip-cl".to_string(),
+        // Bridge `/query` search accepts `search_sort: "newest"`.
+        "buzz-search-sort".to_string(),
+        // kind:9002 `unlisted` (NOSTR.md, Unlisted channels). A relay
+        // without it ignores the tag beside `visibility`, so a client
+        // checks this before opening a channel as unlisted.
+        "buzz-unlisted-channels".to_string(),
+    ];
+    let gif = gif_provider.map(|provider| {
+        supported_extensions.push("buzz-gif".to_string());
+        GifDescriptor {
+            provider: provider.to_string(),
+            search: crate::api::gifs::SEARCH_PATH.to_string(),
+            share: crate::api::gifs::SHARE_PATH.to_string(),
         }
+    });
 
-        let mut supported_extensions = vec![
-            "nip-er".to_string(),
-            "nip-ar".to_string(),
-            // NIP-CL: identity tags, labels and system channels.
-            "nip-cl".to_string(),
-            // Bridge `/query` search accepts `search_sort: "newest"`.
-            "buzz-search-sort".to_string(),
-            // kind:9002 `unlisted` (NOSTR.md, Unlisted channels). A relay
-            // without it ignores the tag beside `visibility`, so a client
-            // checks this before opening a channel as unlisted.
-            "buzz-unlisted-channels".to_string(),
-        ];
-        let gif = gif_provider.map(|provider| {
-            supported_extensions.push("buzz-gif".to_string());
-            GifDescriptor {
-                provider: provider.to_string(),
-                search: crate::api::gifs::SEARCH_PATH.to_string(),
-                share: crate::api::gifs::SHARE_PATH.to_string(),
-            }
-        });
+    // NIP-FI discovery descriptor. Per [FI-TRACE-DISCOVERY-PRIVATE], the
+    // document is byte-identical across all enrollment modes — no issuer
+    // URLs, audiences, claim names, or per-tenant details. Only the
+    // capability fact (core transport profile + freshness class) is public.
+    let federated_identity = advertise_fi.then(|| FederatedIdentityDescriptor {
+        core: "client-attached".to_string(),
+        assertion_freshness: AssertionFreshnessDescriptor {
+            class: "offline-jwt".to_string(),
+            maximum_residual_upstream_revocation_seconds: None,
+        },
+        public_profile: None,
+    });
 
-        // NIP-FI discovery descriptor. Per [FI-TRACE-DISCOVERY-PRIVATE], the
-        // document is byte-identical across all enrollment modes — no issuer
-        // URLs, audiences, claim names, or per-tenant details. Only the
-        // capability fact (core transport profile + freshness class) is public.
-        let federated_identity = advertise_fi.then(|| {
-            serde_json::json!({
-                "core": "client-attached",
-                "assertion_freshness": {
-                    "class": "offline-jwt",
-                    "maximum_residual_upstream_revocation_seconds": null
-                }
-            })
-        });
-
-        Self {
-            name: "Ghost Kitchen Relay".to_string(),
-            description: "Ghost Kitchen relay for remote coding agents".to_string(),
-            icon: icon.filter(|s| !s.is_empty()).map(|s| s.to_string()),
-            read_state_snapshot: None,
-            buzz_v1: None,
-            artifacts: serde_json::json!({
-                "version": 1, "revision_kind": 45010, "removal_kind": 45011,
-                "query": "/query", "count": "/count",
-                "modes": ["current", "history", "head"],
-                "sync": {
-                    "version": 1,
-                    "max_events": buzz_core::artifact_sync::MAX_SYNC_EVENTS,
-                },
-                "websocket_query_extensions": true,
-                "max_tags": buzz_core::artifact::MAX_TAGS,
-                "max_tag_name_bytes": buzz_core::artifact::MAX_TAG_NAME_BYTES,
-                "max_tag_value_bytes": buzz_core::artifact::MAX_TAG_VALUE_BYTES,
-                "max_tag_bytes": buzz_core::artifact::MAX_TAG_BYTES,
-                "max_predicates": buzz_core::artifact::MAX_PREDICATES,
-                "max_values": buzz_core::artifact::MAX_QUERY_VALUES,
-                "max_page_size": buzz_core::artifact::MAX_PAGE_SIZE,
-                "max_offset": buzz_core::artifact::MAX_OFFSET, "max_filters": 1, "query_timeout_ms": 2000
-            }),
-            pubkey: None,
-            contact: None,
-            supported_nips,
-            supported_extensions: Some(supported_extensions),
-            push: None,
-            software: "https://github.com/voltagecloud/ghost-kitchen".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            limitation: Some(relay_limitation(max_message_length, advertise_fi)),
-            pairing_relay_url: pairing_relay_url.map(str::to_string),
-            sandbox_manager: None,
-            admin_api: admin_api.map(str::to_string),
-            gif,
-            relay_self: relay_self.map(|s| s.to_string()),
-            federated_identity,
-        }
+    RelayInfo {
+        name: "Ghost Kitchen Relay".to_string(),
+        description: "Ghost Kitchen relay for remote coding agents".to_string(),
+        icon: icon.filter(|s| !s.is_empty()).map(|s| s.to_string()),
+        read_state_snapshot: None,
+        buzz_v1: None,
+        artifacts: Some(ArtifactCapabilityDescriptor {
+            version: 1,
+            revision_kind: 45010,
+            removal_kind: 45011,
+            query: "/query".to_string(),
+            count: "/count".to_string(),
+            modes: vec![
+                "current".to_string(),
+                "history".to_string(),
+                "head".to_string(),
+            ],
+            sync: ArtifactSyncDescriptor {
+                version: 1,
+                max_events: buzz_core::artifact_sync::MAX_SYNC_EVENTS,
+            },
+            websocket_query_extensions: true,
+            max_tags: buzz_core::artifact::MAX_TAGS,
+            max_tag_name_bytes: buzz_core::artifact::MAX_TAG_NAME_BYTES,
+            max_tag_value_bytes: buzz_core::artifact::MAX_TAG_VALUE_BYTES,
+            max_tag_bytes: buzz_core::artifact::MAX_TAG_BYTES,
+            max_predicates: buzz_core::artifact::MAX_PREDICATES,
+            max_values: buzz_core::artifact::MAX_QUERY_VALUES,
+            max_page_size: buzz_core::artifact::MAX_PAGE_SIZE,
+            max_offset: buzz_core::artifact::MAX_OFFSET,
+            max_filters: 1,
+            query_timeout_ms: 2000,
+            incremental: None,
+        }),
+        pubkey: None,
+        contact: None,
+        supported_nips,
+        supported_extensions: Some(supported_extensions),
+        push: None,
+        software: "https://github.com/voltagecloud/ghost-kitchen".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        limitation: Some(relay_limitation(max_message_length, advertise_fi)),
+        pairing_relay_url: pairing_relay_url.map(str::to_string),
+        sandbox_manager: None,
+        admin_api: admin_api.map(str::to_string),
+        gif,
+        relay_self: relay_self.map(|s| s.to_string()),
+        federated_identity,
     }
 }
 
@@ -342,7 +225,7 @@ fn push_descriptor(
     executor_key_id: &str,
     relay_keypair: &nostr::Keys,
     tenant_host: Option<&str>,
-) -> Option<serde_json::Value> {
+) -> Option<PushDescriptor> {
     let host = tenant_host?;
     push_configured.then_some(())?;
     let scheme = if relay_url.starts_with("wss://") {
@@ -350,31 +233,33 @@ fn push_descriptor(
     } else {
         "ws"
     };
-    Some(serde_json::json!({
-        "origin": format!("{scheme}://{host}"),
-        "keys": [{
-            "id": executor_key_id,
-            "pubkey": relay_keypair.public_key().to_hex(),
-            "current": true
+    let mut class_support = BTreeMap::new();
+    class_support.insert("apns".to_string(), vec!["default".to_string()]);
+    Some(PushDescriptor {
+        origin: format!("{scheme}://{host}"),
+        keys: vec![PushExecutorKey {
+            id: executor_key_id.to_string(),
+            pubkey: relay_keypair.public_key().to_hex(),
+            current: true,
         }],
-        "push_kinds": crate::handlers::push_lease::PUSH_KINDS,
-        "h_grammar": "uuid-v4-lowercase",
-        "class_support": {"apns": ["default"]},
-        "limitation": {
-            "max_lease_ttl": 2592000,
-            "max_leases_per_pubkey": 16,
-            "max_subscriptions_per_lease": 16,
-            "max_kinds": 16,
-            "max_authors": 20,
-            "max_h": 50,
-            "max_tag_values": 20,
-            "max_ignore": 8,
-            "max_content_len": 65536,
-            "max_plaintext_len": 32768,
-            "max_endpoint_len": 4096,
-            "max_string_len": 512
-        }
-    }))
+        push_kinds: crate::handlers::push_lease::PUSH_KINDS.to_vec(),
+        h_grammar: "uuid-v4-lowercase".to_string(),
+        class_support,
+        limitation: PushLimitation {
+            max_lease_ttl: 2_592_000,
+            max_leases_per_pubkey: 16,
+            max_subscriptions_per_lease: 16,
+            max_kinds: 16,
+            max_authors: 20,
+            max_h: 50,
+            max_tag_values: 20,
+            max_ignore: 8,
+            max_content_len: 65_536,
+            max_plaintext_len: 32_768,
+            max_endpoint_len: 4096,
+            max_string_len: 512,
+        },
+    })
 }
 
 /// Extension identifiers advertised once every replica enforces the stage 7
@@ -383,14 +268,13 @@ fn push_descriptor(
 pub(crate) const GRANT_FEATURES: [&str; 3] = ["grant-create-only", "grant-v2", "sharing-choice"];
 
 fn advertise_grant_features(info: &mut RelayInfo) {
-    let extensions = info.supported_extensions.get_or_insert_with(Vec::new);
-    extensions.extend(GRANT_FEATURES.map(str::to_string));
+    info.extend_extensions(GRANT_FEATURES);
 }
 
 /// Builds the served NIP-11 document for a request arriving on `raw_host`.
 ///
 /// Centralised so the content-negotiated root handler and the dedicated
-/// `/info` endpoint can't drift apart. Every input to `RelayInfo::build`
+/// `/info` endpoint can't drift apart. Every input to `build_relay_info`
 /// stays a pre-derived scalar: [`nip11_facts`] (config + keypair) plus the
 /// host-scoped workspace icon. Optional provider capabilities are passed as
 /// config-derived scalar identifiers; no provider credential enters NIP-11.
@@ -399,7 +283,7 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
     let icon = workspace_icon_for_host(state, raw_host).await;
     let admin_api = admin_api_advertisement(state.config.admin.as_ref());
     let advertise_fi = state.config.nip_fi.mode.evaluates();
-    let mut info = RelayInfo::build(
+    let mut info = build_relay_info(
         relay_self.as_deref(),
         icon.as_deref(),
         RelayCapabilityFlags {
@@ -411,7 +295,9 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
         admin_api.as_deref(),
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
-    info.artifacts["incremental"] = crate::api::artifact_sync::capability();
+    if let Some(artifacts) = info.artifacts.as_mut() {
+        artifacts.incremental = Some(crate::api::artifact_sync::capability());
+    }
     info.sandbox_manager = state.config.sandbox_manager_pubkey.clone();
     if state.config.grant_create_only {
         advertise_grant_features(&mut info);
@@ -419,14 +305,12 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
     // A post by a live gateway also needs its owner's posting role. Advertised
     // only once every replica enforces it (see `gateway_owner_role_advertised`).
     if state.config.gateway_owner_role_advertised {
-        info.supported_extensions
-            .get_or_insert_with(Vec::new)
-            .push("buzz-gateway-owner-role".to_string());
+        info.add_extension("buzz-gateway-owner-role");
     }
     if let Ok(tenant) = crate::tenant::bind_community(state, raw_host).await {
         if let Some(profile) = crate::verified_profiles::discovery(state, &tenant).await {
             if let Some(fi) = info.federated_identity.as_mut() {
-                fi["public_profile"] = profile;
+                fi.public_profile = Some(profile);
             }
         }
         if state.config.buzz_v1_enabled {
@@ -440,12 +324,12 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
                 eligible_kinds: ELIGIBLE_KINDS,
             });
         }
-        info.read_state_snapshot = Some(serde_json::json!({
-            "version": 1,
-            "community_id": tenant.community().as_uuid(),
-            "max_events": buzz_db::read_state::MAX_SNAPSHOT_EVENTS,
-            "max_event_array_bytes": buzz_db::read_state::MAX_SNAPSHOT_BYTES,
-        }));
+        info.read_state_snapshot = Some(ReadStateSnapshotDescriptor {
+            version: 1,
+            community_id: *tenant.community().as_uuid(),
+            max_events: buzz_db::read_state::MAX_SNAPSHOT_EVENTS,
+            max_event_array_bytes: buzz_db::read_state::MAX_SNAPSHOT_BYTES,
+        });
     }
     let tenant_host = if state.config.push_enabled {
         crate::tenant::bind_community(state, raw_host)
@@ -462,9 +346,7 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
         &state.relay_keypair,
         tenant_host.as_deref(),
     ) {
-        info.supported_extensions
-            .get_or_insert_default()
-            .push("buzz-push-v1".to_string());
+        info.add_extension("buzz-push-v1");
         info.push = Some(push);
     }
     info
@@ -549,7 +431,7 @@ const _RELAY_INFO_BUILD_STATIC_INPUT_FENCE: fn(
     Option<&str>,
     Option<&str>,
     Option<&str>,
-) -> RelayInfo = RelayInfo::build;
+) -> RelayInfo = build_relay_info;
 
 #[cfg(test)]
 mod tests {
@@ -589,10 +471,10 @@ mod tests {
         assert!(push_descriptor(true, "ws://relay", "key", &keys, None).is_none());
         let descriptor = push_descriptor(true, "ws://relay", "key", &keys, Some("tenant.example"))
             .expect("configured push descriptor");
-        assert_eq!(descriptor["origin"], "ws://tenant.example");
+        assert_eq!(descriptor.origin, "ws://tenant.example");
         assert_eq!(
-            descriptor["push_kinds"],
-            serde_json::json!(crate::handlers::push_lease::PUSH_KINDS)
+            descriptor.push_kinds,
+            crate::handlers::push_lease::PUSH_KINDS
         );
     }
 
@@ -628,7 +510,7 @@ mod tests {
 
     #[test]
     fn build_advertises_buzz_repository_url() {
-        let info = RelayInfo::build(
+        let info = build_relay_info(
             None,
             None,
             RelayCapabilityFlags::default(),
@@ -645,7 +527,7 @@ mod tests {
 
     #[test]
     fn grant_features_are_advertised_only_through_the_operator_flag() {
-        let mut info = RelayInfo::build(
+        let mut info = build_relay_info(
             None,
             None,
             RelayCapabilityFlags::default(),
@@ -670,7 +552,7 @@ mod tests {
 
     #[test]
     fn sandbox_manager_is_advertised_only_when_set() {
-        let mut info = RelayInfo::build(
+        let mut info = build_relay_info(
             None,
             None,
             RelayCapabilityFlags::default(),
@@ -688,7 +570,7 @@ mod tests {
 
     #[test]
     fn configured_pairing_relay_is_advertised_and_unset_value_is_omitted() {
-        let info = RelayInfo::build(
+        let info = build_relay_info(
             None,
             None,
             RelayCapabilityFlags::default(),
@@ -704,7 +586,7 @@ mod tests {
             Some("wss://pairing.buzz.example")
         );
 
-        let info = RelayInfo::build(
+        let info = build_relay_info(
             None,
             None,
             RelayCapabilityFlags::default(),
@@ -719,7 +601,7 @@ mod tests {
 
     #[test]
     fn gif_descriptor_and_extension_are_config_gated_and_credential_free() {
-        let info = RelayInfo::build(
+        let info = build_relay_info(
             None,
             None,
             RelayCapabilityFlags::default(),
@@ -739,7 +621,7 @@ mod tests {
             .contains(&serde_json::json!("buzz-gif")));
         assert!(!json.to_string().contains("api_key"));
 
-        let unconfigured = RelayInfo::build(
+        let unconfigured = build_relay_info(
             None,
             None,
             RelayCapabilityFlags::default(),
@@ -760,7 +642,7 @@ mod tests {
     /// so every document must advertise all three.
     #[test]
     fn advertises_nip_cl_search_sort_and_unlisted_extensions() {
-        let info = RelayInfo::build(
+        let info = build_relay_info(
             None,
             None,
             RelayCapabilityFlags::default(),
@@ -780,7 +662,7 @@ mod tests {
     /// entirely so the JSON matches pre-icon documents byte-for-byte.
     #[test]
     fn icon_is_mirrored_and_empty_or_absent_is_omitted() {
-        let info = RelayInfo::build(
+        let info = build_relay_info(
             None,
             Some("data:image/webp;base64,UklGRg=="),
             RelayCapabilityFlags::default(),
@@ -800,7 +682,7 @@ mod tests {
         );
 
         for icon in [None, Some("")] {
-            let info = RelayInfo::build(
+            let info = build_relay_info(
                 None,
                 icon,
                 RelayCapabilityFlags::default(),
@@ -828,7 +710,7 @@ mod tests {
 
     #[test]
     fn max_message_length_uses_configured_frame_limit() {
-        let info = RelayInfo::build(
+        let info = build_relay_info(
             None,
             None,
             RelayCapabilityFlags::default(),
@@ -867,7 +749,7 @@ mod tests {
     /// Open relay, ephemeral key — both `self` and NIP-43 are absent.
     #[test]
     fn build_open_relay_ephemeral_key_omits_self_and_nip43() {
-        let info = RelayInfo::build(
+        let info = build_relay_info(
             None,
             None,
             RelayCapabilityFlags::default(),
@@ -888,7 +770,7 @@ mod tests {
     #[test]
     fn build_open_relay_stable_key_advertises_self_but_not_nip43() {
         let pk = "0000000000000000000000000000000000000000000000000000000000000001";
-        let info = RelayInfo::build(
+        let info = build_relay_info(
             Some(pk),
             None,
             RelayCapabilityFlags::default(),
@@ -905,7 +787,7 @@ mod tests {
     #[test]
     fn build_membership_relay_advertises_self_and_nip43() {
         let pk = "0000000000000000000000000000000000000000000000000000000000000001";
-        let info = RelayInfo::build(
+        let info = build_relay_info(
             Some(pk),
             None,
             RelayCapabilityFlags {
@@ -928,7 +810,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "advertise_nip43=true requires relay_self=Some")]
     fn build_nip43_without_self_panics_in_debug() {
-        let _ = RelayInfo::build(
+        let _ = build_relay_info(
             None,
             None,
             RelayCapabilityFlags {
@@ -956,7 +838,7 @@ mod tests {
     fn admin_api_absent_when_admin_surface_not_configured() {
         assert_eq!(admin_api_advertisement(None), None);
 
-        let info = RelayInfo::build(
+        let info = build_relay_info(
             None,
             None,
             RelayCapabilityFlags::default(),
@@ -981,7 +863,7 @@ mod tests {
         let advertised = admin_api_advertisement(Some(&admin_config("127.0.0.1:3000")));
         assert_eq!(advertised.as_deref(), Some("http://127.0.0.1:3000"));
 
-        let info = RelayInfo::build(
+        let info = build_relay_info(
             None,
             None,
             RelayCapabilityFlags::default(),
