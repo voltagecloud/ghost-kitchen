@@ -189,15 +189,17 @@ async fn tool_question_starts_with_discovery_but_a_real_search_still_needs_the_a
         assert_eq!(answer["status"], "complete", "{answer}");
         assert_eq!(answer["verified_groups"], json!([]));
 
-        let mut f = fixture(Value::Null).await;
-        enable_connectors(&mut f, Ok(Default::default()));
-        let event = connector_event(
-            &signer,
+        for text in [
             "@agent use the HubSpot contact search tool to find Alex",
-        );
-        let response = f.mention(&event, delegated.as_ref()).await;
-        assert_eq!(response["code"], "work_account_apps_missing", "{response}");
-        f.no_sandbox();
+            "@agent check Alex’s email with the HubSpot contact search tool",
+        ] {
+            let mut f = fixture(Value::Null).await;
+            enable_connectors(&mut f, Ok(Default::default()));
+            let event = connector_event(&signer, text);
+            let response = f.mention(&event, delegated.as_ref()).await;
+            assert_eq!(response["code"], "work_account_apps_missing", "{response}");
+            f.no_sandbox();
+        }
     }
 }
 

@@ -139,17 +139,7 @@ fn asks_about_tools(words: &[&str]) -> bool {
         [first, rest @ ..] if App::named(first).is_some() => rest,
         _ => return false,
     };
-    let question = status
-        || prefix.iter().any(|word| {
-            matches!(
-                *word,
-                "have" | "has" | "check" | "verify" | "which" | "what" | "access" | "see"
-            )
-        });
-    question
-        && prefix
-            .iter()
-            .all(|w| !ACTIONS.contains(w) || matches!(*w, "check" | "access"))
+    tool_question_prefix(prefix, status)
         && matches!(
             modifiers,
             [] | ["search" | "lookup"]
@@ -158,6 +148,32 @@ fn asks_about_tools(words: &[&str]) -> bool {
                     "search" | "lookup"
                 ]
         )
+}
+
+// Once a routing verb occurs, consume the entire phrase up to the app.
+// An object before the tool (e.g. "check Alex's email with") is work.
+fn tool_question_prefix(prefix: &[&str], status: bool) -> bool {
+    let prefix = match prefix {
+        [rest @ .., "a" | "an" | "any" | "the" | "your"] => rest,
+        _ => prefix,
+    };
+    let start = prefix.iter().position(|word| ACTIONS.contains(word));
+    let cue = match start {
+        Some(i) => &prefix[i..],
+        None => return status || matches!(prefix, [.., "have" | "has" | "see" | "got"]),
+    };
+    let cue = match cue {
+        ["check", "if" | "whether", rest @ ..] | ["check", rest @ ..] => rest,
+        _ => cue,
+    };
+    matches!(
+        cue,
+        [] | ["you", "have" | "see"]
+            | ["you", "can", "see"]
+            | ["there", "is"]
+            | ["you", "have", "access", "to"]
+            | ["access", "to"]
+    )
 }
 
 // "Do you have access to X or Y?" asks for an inventory, not a
@@ -438,6 +454,14 @@ mod tests {
             ),
             ("Use the HubSpot contact search tool", vec![HubSpot]),
             ("Search HubSpot contacts", vec![HubSpot]),
+            (
+                "Check Alex’s email with the HubSpot contact search tool",
+                vec![HubSpot],
+            ),
+            (
+                "Check whether Alex is a customer using the HubSpot contact search tool.",
+                vec![HubSpot],
+            ),
             (
                 "Check HubSpot contacts and search Gmail tools",
                 vec![Gmail, HubSpot],
