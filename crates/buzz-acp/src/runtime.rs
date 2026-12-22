@@ -141,7 +141,7 @@ fn make_prompt_context(
                 team.get_or_insert_default().push_str("\n\nFor ordinary same-owner handoffs in this thread, use the buzz-swarm handoff tool with agent (hex), from (incoming task ID), and message. Do not fall back to a CLI handoff or a mention for this task. Only a picked_up receipt confirms pickup. Report refusals and unknowns accurately.");
             }
             if can_delegate {
-                team.get_or_insert_default().push_str("\n\nUse the buzz-swarm MCP tools to delegate independent tasks to other registered Buzz personas or duplicate workers. Use personas to find workers, then spawn with a focused brief and a distinct deliverable for each. Use status with its roster name for replies and message for follow-ups. Worker threads are visible to the channel. Keep credentials private. You own the final integration and job outcome.");
+                team.get_or_insert_default().push_str("\n\nUse the buzz-swarm MCP tools to delegate independent tasks to other registered Buzz personas or duplicate workers. Before calling spawn, inspect the task read-only and plan the split: stay single-agent unless deliverables separate cleanly into disjoint paths. Start minimal and use add later only if more parallel work emerges. Use personas to find workers, then spawn with an explicit role (builder, verifier, or research), disjoint owned_paths for every builder, and a focused brief with a distinct deliverable for each. Prefer one builder plus one independent verifier over competing builders on coupled changes. Use status with a roster name for replies, message for follow-ups, and cancel to stop workers you no longer need. Worker threads are visible to the channel. Keep credentials private. You own the final integration and job outcome.");
             }
             if can_reply {
                 team.get_or_insert_default().push_str("\n\nFor this delegated thread, use the buzz-swarm reply tool to publish each answer, blocker and final result. This supersedes the ordinary messages send instruction. Your shell has no Buzz signing key. Verify the receipt before finishing.");
@@ -214,6 +214,8 @@ fn make_prompt_context(
 }
 
 pub(crate) fn render_swarm_worker_section(swarm: &crate::config::SwarmContext) -> String {
+    use buzz_session_control::swarm::WorkerRole;
+
     let mut attrs: Vec<(&str, &str)> = vec![
         ("id", swarm.swarm_id.as_str()),
         ("worker", swarm.worker.as_str()),
@@ -221,13 +223,50 @@ pub(crate) fn render_swarm_worker_section(swarm: &crate::config::SwarmContext) -
     if let Some(parent) = swarm.parent_thread_root.as_deref() {
         attrs.push(("parent_thread", parent));
     }
-    let body = format!(
-        "You are running as worker `{worker}` in a coordinated Ghost Kitchen swarm.\n\
-         Focus strictly on the task slice assigned in this thread.\n\
-         Prefix your final result message with `[{worker}]` and include your concrete deliverable (PR link, branch, findings, or blocker).\n\
-         Do not wake unrelated personas or modify files outside your assigned slice.",
-        worker = swarm.worker
-    );
+    if let Some(role) = swarm.role {
+        attrs.push(("role", role.as_str()));
+    }
+    let mut lines = vec![format!(
+        "You are running as worker `{}` in a coordinated Ghost Kitchen swarm.",
+        swarm.worker
+    )];
+    match swarm.role {
+        Some(WorkerRole::Builder) => {
+            lines.push(
+                "Role: `builder`. You are the sole writer for your assigned slice; do not modify files outside your owned paths."
+                    .into(),
+            );
+        }
+        Some(WorkerRole::Verifier) => {
+            lines.push(
+                "Role: `verifier` (read-only). First derive the required behavior and edge cases independently from the task requirements before reading the builder's changes, then verify every requirement and report concrete failing cases, gaps, or diffs without editing builder-owned files."
+                    .into(),
+            );
+        }
+        Some(WorkerRole::Research) => {
+            lines.push(
+                "Role: `research` (read-only). Investigate and return grounded findings with exact paths and symbols without modifying repository files."
+                    .into(),
+            );
+        }
+        None => {
+            lines.push("Focus strictly on the task slice assigned in this thread.".into());
+        }
+    }
+    if !swarm.owned_paths.is_empty() {
+        let label = match swarm.role {
+            Some(WorkerRole::Verifier | WorkerRole::Research) => "Assigned focus paths (read-only)",
+            _ => "Exclusive owned paths (sole writer)",
+        };
+        lines.push(format!("{label}: {}", swarm.owned_paths.join(", ")));
+    }
+    lines.push(format!(
+        "Prefix your final result message with `[{}]` and include your concrete deliverable (PR link, branch, findings, or blocker).",
+        swarm.worker
+    ));
+    lines
+        .push("Do not wake unrelated personas or modify files outside your assigned slice.".into());
+    let body = lines.join("\n");
     crate::prompt_framing::semantic_section_with_attributes("swarm-worker", &attrs, &body)
 }
 
@@ -275,7 +314,55 @@ mod tests {
             assert_eq!(team.contains("buzz-swarm handoff"), signed);
             assert_eq!(team.contains("buzz agents handoff"), !signed);
             assert!(team.contains("buzz agents return"));
+            if signed {
+                assert!(team.contains("inspect the task read-only"));
+                assert!(team.contains("use add later"));
+                assert!(team.contains("disjoint owned_paths"));
+            }
         }
+    }
+
+    #[test]
+    fn swarm_worker_section_renders_roles_and_owned_paths() {
+        let swarm_id = "11111111-2222-4333-8444-555555555555";
+        let builder = SwarmContext::from_raw_with_scope(
+            Some(swarm_id),
+            Some("brokkr-1"),
+            None,
+            Some("builder"),
+            Some(r#"["./crates/buzz-acp/","crates/buzz-cli"]"#),
+        )
+        .unwrap();
+        let rendered = render_swarm_worker_section(&builder);
+        assert!(rendered.contains("role=\"builder\""));
+        assert!(rendered.contains("sole writer for your assigned slice"));
+        assert!(rendered
+            .contains("Exclusive owned paths (sole writer): crates/buzz-acp, crates/buzz-cli"));
+
+        let verifier = SwarmContext::from_raw_with_scope(
+            Some(swarm_id),
+            Some("tyr-1"),
+            None,
+            Some("verifier"),
+            Some(r#"["crates/buzz-acp"]"#),
+        )
+        .unwrap();
+        let rendered_v = render_swarm_worker_section(&verifier);
+        assert!(rendered_v.contains("role=\"verifier\""));
+        assert!(rendered_v.contains("derive the required behavior and edge cases independently"));
+        assert!(rendered_v.contains("Assigned focus paths (read-only): crates/buzz-acp"));
+
+        let research = SwarmContext::from_raw_with_scope(
+            Some(swarm_id),
+            Some("mimir-1"),
+            None,
+            Some("research"),
+            None,
+        )
+        .unwrap();
+        let rendered_r = render_swarm_worker_section(&research);
+        assert!(rendered_r.contains("role=\"research\""));
+        assert!(rendered_r.contains("without modifying repository files"));
     }
 
     #[test]

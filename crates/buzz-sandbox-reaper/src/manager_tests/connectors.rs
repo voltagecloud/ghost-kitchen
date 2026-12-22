@@ -386,6 +386,8 @@ async fn check_worker_launch(state: State) {
             roster_name: "worker-1".into(),
             agent_pubkey: agent().public_key(),
             trigger,
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     let manager = Arc::new(f.manager);

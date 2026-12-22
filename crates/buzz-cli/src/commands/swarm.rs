@@ -6,8 +6,9 @@ use std::io::Read;
 use std::time::Duration;
 
 use buzz_session_control::swarm::{
-    is_canonical_uuid, is_hex_id, is_roster_name, parse_list_cursor, AddWorkersRequest,
-    CreateRequest, NotifyMode, Request as SwarmRequest, WorkerSpec, MAX_LIST_LIMIT, SWARM_TAG,
+    is_canonical_uuid, is_hex_id, is_roster_name, normalize_owned_paths, owned_paths_overlap,
+    parse_list_cursor, AddWorkersRequest, CreateRequest, NotifyMode, Request as SwarmRequest,
+    WorkerRole, WorkerSpec, MAX_LIST_LIMIT, SWARM_TAG,
 };
 use buzz_session_control::{build_request, open_reply, Op, Request as Envelope, Status, KIND};
 use buzz_ws_client::{NostrWsConnection, RelayMessage};
@@ -134,6 +135,69 @@ struct ManifestWorker {
     #[serde(default)]
     roster_name: Option<String>,
     brief: String,
+    #[serde(default)]
+    role: Option<WorkerRole>,
+    #[serde(default)]
+    owned_paths: Vec<String>,
+}
+
+struct ResolvedWorker {
+    roster_name: String,
+    agent_pubkey: PublicKey,
+    brief: String,
+    role: Option<WorkerRole>,
+    owned_paths: Vec<String>,
+}
+
+impl ResolvedWorker {
+    fn is_writer(&self) -> bool {
+        self.role.is_none_or(WorkerRole::is_writer)
+    }
+}
+
+fn check_resolved_ownership(
+    resolved: &[ResolvedWorker],
+    existing_writer_paths: &[Vec<String>],
+) -> Result<(), CliError> {
+    let mut seen: Vec<&[String]> = existing_writer_paths.iter().map(Vec::as_slice).collect();
+    for worker in resolved {
+        if worker.is_writer() && !worker.owned_paths.is_empty() {
+            if seen
+                .iter()
+                .any(|prev| owned_paths_overlap(prev, &worker.owned_paths))
+            {
+                return Err(CliError::Usage(
+                    "builder workers in the same swarm cannot claim overlapping owned_paths".into(),
+                ));
+            }
+            seen.push(&worker.owned_paths);
+        }
+    }
+    Ok(())
+}
+
+fn active_writer_paths_from_status(status: &Value) -> Vec<Vec<String>> {
+    status["swarm"]["workers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|w| {
+            let state = w["state"].as_str().unwrap_or("");
+            let stopping = w["stop_requested"].as_bool().unwrap_or(false);
+            let active = !matches!(state, "completed" | "failed" | "cancelled") || stopping;
+            let is_writer = !matches!(w["role"].as_str(), Some("verifier" | "research"));
+            active && is_writer
+        })
+        .filter_map(|w| {
+            let raw: Vec<String> = w["owned_paths"]
+                .as_array()?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            let norm = normalize_owned_paths(&raw).ok()?;
+            (!norm.is_empty()).then_some(norm)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -197,6 +261,8 @@ pub(crate) async fn dispatch(cmd: SwarmCmd, client: &BuzzClient) -> Result<(), C
                         persona,
                         roster_name: None,
                         brief,
+                        role: None,
+                        owned_paths: Vec::new(),
                     })
                     .collect();
                 RunManifest {
@@ -233,22 +299,25 @@ pub(crate) async fn dispatch(cmd: SwarmCmd, client: &BuzzClient) -> Result<(), C
             let resolved =
                 resolve_and_assign_workers(client, owner_pk, &run_spec.workers, &BTreeSet::new())
                     .await?;
+            check_resolved_ownership(&resolved, &[])?;
             let mut specs = Vec::with_capacity(resolved.len());
-            for (roster, agent_pk, brief) in resolved {
+            for worker in resolved {
                 let trigger = worker_trigger(
                     client,
                     &run_spec.channel_id,
                     &swarm_id,
                     &run_spec.title,
-                    &roster,
-                    agent_pk,
-                    &brief,
+                    &worker.roster_name,
+                    worker.agent_pubkey,
+                    &worker.brief,
                 )?;
-                publish(client, &trigger, &roster).await?;
+                publish(client, &trigger, &worker.roster_name).await?;
                 specs.push(WorkerSpec {
-                    roster_name: roster,
-                    agent_pubkey: agent_pk,
+                    roster_name: worker.roster_name,
+                    agent_pubkey: worker.agent_pubkey,
                     trigger,
+                    role: worker.role,
+                    owned_paths: worker.owned_paths,
                 });
             }
             let relay_ws = ws_relay_url(client.relay_url())?;
@@ -296,6 +365,8 @@ pub(crate) async fn dispatch(cmd: SwarmCmd, client: &BuzzClient) -> Result<(), C
                         persona,
                         roster_name: None,
                         brief,
+                        role: None,
+                        owned_paths: Vec::new(),
                     })
                     .collect();
                 AddManifest { swarm_id, workers }
@@ -326,6 +397,15 @@ pub(crate) async fn dispatch(cmd: SwarmCmd, client: &BuzzClient) -> Result<(), C
                 .as_str()
                 .unwrap_or("swarm")
                 .to_owned();
+            let existing_workers = current["swarm"]["workers"].as_array().map_or(0, Vec::len);
+            if existing_workers + add_spec.workers.len()
+                > buzz_session_control::swarm::MAX_WORKERS_HARD_CAP
+            {
+                return Err(CliError::Usage(format!(
+                    "adding these workers exceeds the maximum of {} workers per swarm",
+                    buzz_session_control::swarm::MAX_WORKERS_HARD_CAP
+                )));
+            }
             let existing_rosters: BTreeSet<String> = current["swarm"]["workers"]
                 .as_array()
                 .into_iter()
@@ -333,25 +413,29 @@ pub(crate) async fn dispatch(cmd: SwarmCmd, client: &BuzzClient) -> Result<(), C
                 .filter_map(|w| w["roster_name"].as_str().map(str::to_owned))
                 .collect();
 
+            let existing_writer_paths = active_writer_paths_from_status(&current);
             let resolved =
                 resolve_and_assign_workers(client, owner_pk, &add_spec.workers, &existing_rosters)
                     .await?;
+            check_resolved_ownership(&resolved, &existing_writer_paths)?;
             let mut specs = Vec::with_capacity(resolved.len());
-            for (roster, agent_pk, brief) in resolved {
+            for worker in resolved {
                 let trigger = worker_trigger(
                     client,
                     &channel_id,
                     &add_spec.swarm_id,
                     &title,
-                    &roster,
-                    agent_pk,
-                    &brief,
+                    &worker.roster_name,
+                    worker.agent_pubkey,
+                    &worker.brief,
                 )?;
-                publish(client, &trigger, &roster).await?;
+                publish(client, &trigger, &worker.roster_name).await?;
                 specs.push(WorkerSpec {
-                    roster_name: roster,
-                    agent_pubkey: agent_pk,
+                    roster_name: worker.roster_name,
+                    agent_pubkey: worker.agent_pubkey,
                     trigger,
+                    role: worker.role,
+                    owned_paths: worker.owned_paths,
                 });
             }
             let req = SwarmRequest::AddWorkers(AddWorkersRequest {
@@ -625,7 +709,7 @@ async fn resolve_and_assign_workers(
     owner: PublicKey,
     workers: &[ManifestWorker],
     existing_rosters: &BTreeSet<String>,
-) -> Result<Vec<(String, PublicKey, String)>, CliError> {
+) -> Result<Vec<ResolvedWorker>, CliError> {
     if workers.is_empty() {
         return Err(CliError::Usage("swarm requires at least one worker".into()));
     }
@@ -683,15 +767,25 @@ async fn resolve_and_assign_workers(
                 }
             }
         };
+        let owned_paths = normalize_owned_paths(&worker.owned_paths)
+            .map_err(|e| CliError::Usage(e.to_string()))?;
         pairs.push((label, worker.roster_name.clone()));
-        resolved_pks.push((pk, brief.to_owned()));
+        resolved_pks.push((pk, brief.to_owned(), worker.role, owned_paths));
     }
 
     let rosters = assign_roster_names(&pairs, existing_rosters)?;
     Ok(rosters
         .into_iter()
         .zip(resolved_pks)
-        .map(|(roster, (pk, brief))| (roster, pk, brief))
+        .map(
+            |(roster_name, (agent_pubkey, brief, role, owned_paths))| ResolvedWorker {
+                roster_name,
+                agent_pubkey,
+                brief,
+                role,
+                owned_paths,
+            },
+        )
         .collect())
 }
 

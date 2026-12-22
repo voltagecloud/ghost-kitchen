@@ -245,8 +245,12 @@ act only on swarms it created, and a request for another channel, thread or
 relay is denied (`delegation_denied`).
 
 Worker limits (see [swarm-routing.md](swarm-routing.md#security-and-limits)):
-`buzz-swarm spawn` accepts 1 to 8 tasks (8,192 B per brief, 24,000 B total),
-has no `add` tool, and requests a default concurrency of 6. At the protocol
+`buzz-swarm spawn` and `buzz-swarm add` each accept 1 to 8 tasks (8,192 B per brief, 24,000 B total),
+and `spawn` requests a default concurrency of 6. Each task may specify `role`
+(`builder`, `verifier`, or `research`) and up to 32 repository-relative `owned_paths`;
+active builders in the same swarm cannot claim overlapping paths (rejected with
+`swarm_overlapping_paths`), while read-only verifiers and research workers may
+overlap builder paths. At the protocol
 layer (`Op::Swarm`), the hard cap is 16 workers per batch (not tunable), and
 the built-in defaults are 32 workers per swarm and a `max_concurrency` of 12,
 which a manager's `swarm_limits` can tune. Private workers and cross-owner

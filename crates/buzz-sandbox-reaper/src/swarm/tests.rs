@@ -174,6 +174,8 @@ async fn create_add_workers_list_and_cancel_duplicate_personas() {
                     "brokkr-1",
                     "slice 1",
                 ),
+                role: None,
+                owned_paths: Vec::new(),
             },
             WorkerSpec {
                 roster_name: "brokkr-2".into(),
@@ -186,6 +188,8 @@ async fn create_add_workers_list_and_cancel_duplicate_personas() {
                     "brokkr-2",
                     "slice 2",
                 ),
+                role: None,
+                owned_paths: Vec::new(),
             },
             WorkerSpec {
                 roster_name: "tyr-1".into(),
@@ -198,6 +202,8 @@ async fn create_add_workers_list_and_cancel_duplicate_personas() {
                     "tyr-1",
                     "review",
                 ),
+                role: None,
+                owned_paths: Vec::new(),
             },
         ],
     });
@@ -224,6 +230,8 @@ async fn create_add_workers_list_and_cancel_duplicate_personas() {
                 "brokkr-3",
                 "slice 3",
             ),
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     let added = send_swarm(&manager, &owner, "swarm-add-1", add).await;
@@ -252,6 +260,8 @@ async fn create_add_workers_list_and_cancel_duplicate_personas() {
                 "brokkr-1",
                 "other task",
             ),
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     let resp_2 = send_swarm(&manager, &owner, "swarm-create-2", create_2).await;
@@ -319,6 +329,8 @@ async fn create_add_workers_list_and_cancel_duplicate_personas() {
                     "brokkr-4",
                     "late",
                 ),
+                role: None,
+                owned_paths: Vec::new(),
             }],
         }),
     )
@@ -357,6 +369,8 @@ async fn scheduler_respects_max_concurrency_and_launches_duplicate_personas() {
                     "brokkr-1",
                     "task 1",
                 ),
+                role: None,
+                owned_paths: Vec::new(),
             },
             WorkerSpec {
                 roster_name: "brokkr-2".into(),
@@ -369,6 +383,8 @@ async fn scheduler_respects_max_concurrency_and_launches_duplicate_personas() {
                     "brokkr-2",
                     "task 2",
                 ),
+                role: None,
+                owned_paths: Vec::new(),
             },
             WorkerSpec {
                 roster_name: "brokkr-3".into(),
@@ -381,6 +397,8 @@ async fn scheduler_respects_max_concurrency_and_launches_duplicate_personas() {
                     "brokkr-3",
                     "task 3",
                 ),
+                role: None,
+                owned_paths: Vec::new(),
             },
         ],
     });
@@ -579,6 +597,8 @@ async fn rejects_foreign_trigger_signer_and_unregistered_persona() {
                 "brokkr-1",
                 "hi",
             ),
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     let resp = send_swarm(&manager, &owner, "swarm-forged", bad_signer).await;
@@ -606,6 +626,8 @@ async fn rejects_foreign_trigger_signer_and_unregistered_persona() {
                 "brokkr-1",
                 "hi",
             ),
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     let resp = send_swarm(&manager, &owner, "swarm-unreg", unregistered).await;
@@ -656,6 +678,8 @@ fn retryable_classification_and_limits_validation() {
                 "brokkr-1",
                 "x",
             ),
+            role: None,
+            owned_paths: Vec::new(),
             state: WorkerState::Completed,
             attempts: 1,
             retry_after: 0,
@@ -752,6 +776,8 @@ async fn competing_launch_claims_and_restart_recovery_on_both_sides_of_provider_
                     "brokkr-1",
                     "t1",
                 ),
+                role: None,
+                owned_paths: Vec::new(),
             },
             WorkerSpec {
                 roster_name: "brokkr-2".into(),
@@ -764,6 +790,8 @@ async fn competing_launch_claims_and_restart_recovery_on_both_sides_of_provider_
                     "brokkr-2",
                     "t2",
                 ),
+                role: None,
+                owned_paths: Vec::new(),
             },
         ],
     });
@@ -864,6 +892,8 @@ async fn cancel_while_launch_is_in_flight_fences_and_stops_sandbox() {
                 "brokkr-1",
                 "task",
             ),
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     assert_eq!(
@@ -905,6 +935,8 @@ async fn cancel_while_launch_is_in_flight_fences_and_stops_sandbox() {
         swarm_id: swarm_id.clone(),
         worker: w1.roster_name.clone(),
         parent_thread_root: None,
+        role: None,
+        owned_paths: Vec::new(),
     };
     let start = crate::mobile_launch::Start::swarm(
         owner.public_key(),
@@ -1051,11 +1083,15 @@ async fn dispatch_rechecks_private_workers_and_applies_job_binding() {
                 roster_name: "brokkr-1".into(),
                 agent_pubkey: brokkr.public_key(),
                 trigger: t_brokkr,
+                role: None,
+                owned_paths: Vec::new(),
             },
             WorkerSpec {
                 roster_name: "tyr-1".into(),
                 agent_pubkey: tyr.public_key(),
                 trigger: t_tyr,
+                role: None,
+                owned_paths: Vec::new(),
             },
         ],
     });
@@ -1183,6 +1219,8 @@ async fn create_replay_capacity_race_and_add_replay_after_finish() {
             roster_name: "brokkr-1".into(),
             agent_pubkey: brokkr.public_key(),
             trigger: signed_trigger(&owner, CHANNEL, brokkr.public_key(), &s1, "brokkr-1", "a"),
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     let c2 = SwarmRequest::Create(CreateRequest {
@@ -1198,6 +1236,8 @@ async fn create_replay_capacity_race_and_add_replay_after_finish() {
             roster_name: "brokkr-1".into(),
             agent_pubkey: brokkr.public_key(),
             trigger: signed_trigger(&owner, CHANNEL, brokkr.public_key(), &s2, "brokkr-1", "b"),
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     let (r1, r2) = tokio::join!(
@@ -1244,6 +1284,8 @@ async fn create_replay_capacity_race_and_add_replay_after_finish() {
                 "brokkr-2",
                 "added",
             ),
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     assert_eq!(
@@ -1309,6 +1351,8 @@ async fn check_fan_in(coder: Option<PublicKey>) {
                 "brokkr-1",
                 "task",
             ),
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     assert_eq!(
@@ -1431,6 +1475,8 @@ async fn deleted_sandbox_reconciles_running_worker_and_list_paginates_with_curso
                     "brokkr-1",
                     &format!("task {i}"),
                 ),
+                role: None,
+                owned_paths: Vec::new(),
             }],
         });
         assert_eq!(
@@ -1533,6 +1579,8 @@ async fn interrupted_bind_requeues_and_finishes_secret_creation() {
                 "brokkr-1",
                 "task",
             ),
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     assert_eq!(
@@ -1639,6 +1687,8 @@ async fn delayed_stop_retry_does_not_suspend_newer_generation() {
                 "brokkr-1",
                 "task",
             ),
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     assert_eq!(
@@ -1751,6 +1801,8 @@ async fn live_slot_reservation_survives_competing_create_and_replay_survives_def
                 "brokkr-1",
                 "b",
             ),
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     let blocked = send_swarm(&manager_a, &owner, "b-blocked", create_b.clone()).await;
@@ -1900,6 +1952,8 @@ async fn reclamation_vs_creator_commit_is_strictly_linearizable() {
                         agent_pubkey: brokkr_pk,
                         thread_root: trig.id.to_hex(),
                         trigger: trig,
+                        role: None,
+                        owned_paths: Vec::new(),
                         state: WorkerState::Queued,
                         attempts: 0,
                         retry_after: 0,
@@ -1972,6 +2026,8 @@ async fn reclamation_vs_creator_commit_is_strictly_linearizable() {
             agent_pubkey: brokkr_pk,
             thread_root: trig_u.id.to_hex(),
             trigger: trig_u,
+            role: None,
+            owned_paths: Vec::new(),
             state: WorkerState::Queued,
             attempts: 0,
             retry_after: 0,
@@ -2048,6 +2104,8 @@ async fn missing_generation_cancel_never_suspends_replacement_sandbox() {
                 "brokkr-1",
                 "task",
             ),
+            role: None,
+            owned_paths: Vec::new(),
         }],
     });
     assert_eq!(
@@ -2181,6 +2239,8 @@ async fn admission_cleanup_paused_before_retire_never_deletes_committed_swarm() 
             agent_pubkey: brokkr_pk,
             thread_root: trig.id.to_hex(),
             trigger: trig,
+            role: None,
+            owned_paths: Vec::new(),
             state: WorkerState::Queued,
             attempts: 0,
             retry_after: 0,
@@ -2301,6 +2361,8 @@ async fn replacement_then_reconcile_then_cancel_never_suspends_replacement() {
                     "brokkr-1",
                     "running worker",
                 ),
+                role: None,
+                owned_paths: Vec::new(),
             },
             WorkerSpec {
                 roster_name: "brokkr-2".into(),
@@ -2313,6 +2375,8 @@ async fn replacement_then_reconcile_then_cancel_never_suspends_replacement() {
                     "brokkr-2",
                     "stranded launching worker",
                 ),
+                role: None,
+                owned_paths: Vec::new(),
             },
         ],
     });
@@ -2408,4 +2472,548 @@ async fn replacement_then_reconcile_then_cancel_never_suspends_replacement() {
             expected_gen
         );
     }
+}
+
+#[tokio::test]
+async fn builder_owned_paths_enforced_across_create_add_and_release_on_completion() {
+    use buzz_session_control::swarm::WorkerRole;
+
+    let cluster = sandbox_fake::Shared::default();
+    let manager = make_manager(&cluster);
+    let owner = owner_keys();
+    let brokkr = Keys::generate();
+    let tyr = Keys::generate();
+    register_persona(manager.cluster(), &owner, &brokkr).await;
+    register_persona(manager.cluster(), &owner, &tyr).await;
+
+    let swarm_id = uuid::Uuid::new_v4().to_string();
+
+    // 1. Create with overlapping builders is rejected at admission.
+    let bad_create = send_swarm(
+        &manager,
+        &owner,
+        "own-bad-create",
+        SwarmRequest::Create(CreateRequest {
+            swarm_id: swarm_id.clone(),
+            relay_url: RELAY.into(),
+            channel_id: CHANNEL.into(),
+            parent_thread_root: None,
+            title: "Overlap test".into(),
+            max_concurrency: 2,
+            notify_mode: NotifyMode::None,
+            worker_inactivity_seconds: Some(300),
+            workers: vec![
+                WorkerSpec {
+                    roster_name: "brokkr-1".into(),
+                    agent_pubkey: brokkr.public_key(),
+                    trigger: signed_trigger(
+                        &owner,
+                        CHANNEL,
+                        brokkr.public_key(),
+                        &swarm_id,
+                        "brokkr-1",
+                        "a",
+                    ),
+                    role: Some(WorkerRole::Builder),
+                    owned_paths: vec!["./crates/a/".into()],
+                },
+                WorkerSpec {
+                    roster_name: "brokkr-2".into(),
+                    agent_pubkey: brokkr.public_key(),
+                    trigger: signed_trigger(
+                        &owner,
+                        CHANNEL,
+                        brokkr.public_key(),
+                        &swarm_id,
+                        "brokkr-2",
+                        "b",
+                    ),
+                    role: Some(WorkerRole::Builder),
+                    owned_paths: vec!["crates/a/src/lib.rs".into()],
+                },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(bad_create["code"], "swarm_invalid", "{bad_create}");
+
+    // 2. Create with one builder owning `crates/a`.
+    let created = send_swarm(
+        &manager,
+        &owner,
+        "own-create",
+        SwarmRequest::Create(CreateRequest {
+            swarm_id: swarm_id.clone(),
+            relay_url: RELAY.into(),
+            channel_id: CHANNEL.into(),
+            parent_thread_root: None,
+            title: "Disjoint test".into(),
+            max_concurrency: 3,
+            notify_mode: NotifyMode::None,
+            worker_inactivity_seconds: Some(300),
+            workers: vec![WorkerSpec {
+                roster_name: "brokkr-1".into(),
+                agent_pubkey: brokkr.public_key(),
+                trigger: signed_trigger(
+                    &owner,
+                    CHANNEL,
+                    brokkr.public_key(),
+                    &swarm_id,
+                    "brokkr-1",
+                    "a",
+                ),
+                role: Some(WorkerRole::Builder),
+                owned_paths: vec!["./crates/a/".into()],
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["swarm"]["workers"][0]["role"], "builder");
+    assert_eq!(
+        created["swarm"]["workers"][0]["owned_paths"],
+        json!(["crates/a"])
+    );
+
+    // 3. AddWorkers with another builder overlapping `crates/a` fails with swarm_overlapping_paths.
+    let bad_add = send_swarm(
+        &manager,
+        &owner,
+        "own-bad-add",
+        SwarmRequest::AddWorkers(AddWorkersRequest {
+            swarm_id: swarm_id.clone(),
+            workers: vec![WorkerSpec {
+                roster_name: "brokkr-2".into(),
+                agent_pubkey: brokkr.public_key(),
+                trigger: signed_trigger(
+                    &owner,
+                    CHANNEL,
+                    brokkr.public_key(),
+                    &swarm_id,
+                    "brokkr-2",
+                    "b",
+                ),
+                role: Some(WorkerRole::Builder),
+                owned_paths: vec!["crates/a/src/main.rs".into()],
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(bad_add["code"], "swarm_overlapping_paths", "{bad_add}");
+
+    // 4. AddWorkers with a read-only verifier on `crates/a` and a disjoint builder on `crates/b` succeeds.
+    let ok_add = send_swarm(
+        &manager,
+        &owner,
+        "own-ok-add",
+        SwarmRequest::AddWorkers(AddWorkersRequest {
+            swarm_id: swarm_id.clone(),
+            workers: vec![
+                WorkerSpec {
+                    roster_name: "tyr-1".into(),
+                    agent_pubkey: tyr.public_key(),
+                    trigger: signed_trigger(
+                        &owner,
+                        CHANNEL,
+                        tyr.public_key(),
+                        &swarm_id,
+                        "tyr-1",
+                        "verify",
+                    ),
+                    role: Some(WorkerRole::Verifier),
+                    owned_paths: vec!["crates/a".into()],
+                },
+                WorkerSpec {
+                    roster_name: "brokkr-2".into(),
+                    agent_pubkey: brokkr.public_key(),
+                    trigger: signed_trigger(
+                        &owner,
+                        CHANNEL,
+                        brokkr.public_key(),
+                        &swarm_id,
+                        "brokkr-2",
+                        "b",
+                    ),
+                    role: Some(WorkerRole::Builder),
+                    owned_paths: vec!["crates/b".into()],
+                },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(ok_add["ok"], true, "{ok_add}");
+
+    // 5. While `brokkr-1` still has `stop_requested = true` (unconfirmed shutdown),
+    //    it retains ownership and blocks a replacement builder on `crates/a`.
+    store::update_cas(&manager.cluster(), NAMESPACE, &swarm_id, |rec| {
+        rec.workers[0].state = WorkerState::Running;
+        rec.workers[0].stop_requested = true;
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    let blocked_while_stopping = send_swarm(
+        &manager,
+        &owner,
+        "own-stopping-add",
+        SwarmRequest::AddWorkers(AddWorkersRequest {
+            swarm_id: swarm_id.clone(),
+            workers: vec![WorkerSpec {
+                roster_name: "brokkr-3".into(),
+                agent_pubkey: brokkr.public_key(),
+                trigger: signed_trigger(
+                    &owner,
+                    CHANNEL,
+                    brokkr.public_key(),
+                    &swarm_id,
+                    "brokkr-3",
+                    "too early",
+                ),
+                role: Some(WorkerRole::Builder),
+                owned_paths: vec!["crates/a/src/lib.rs".into()],
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(
+        blocked_while_stopping["code"], "swarm_overlapping_paths",
+        "{blocked_while_stopping}"
+    );
+
+    // 6. Once `brokkr-1` reaches confirmed terminal state (`!stop_requested`),
+    //    a new builder may claim `crates/a`.
+    store::update_cas(&manager.cluster(), NAMESPACE, &swarm_id, |rec| {
+        rec.workers[0].state = WorkerState::Cancelled;
+        rec.workers[0].stop_requested = false;
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    let reused_add = send_swarm(
+        &manager,
+        &owner,
+        "own-reuse-add",
+        SwarmRequest::AddWorkers(AddWorkersRequest {
+            swarm_id: swarm_id.clone(),
+            workers: vec![WorkerSpec {
+                roster_name: "brokkr-3".into(),
+                agent_pubkey: brokkr.public_key(),
+                trigger: signed_trigger(
+                    &owner,
+                    CHANNEL,
+                    brokkr.public_key(),
+                    &swarm_id,
+                    "brokkr-3",
+                    "follow-up",
+                ),
+                role: Some(WorkerRole::Builder),
+                owned_paths: vec!["crates/a/src/lib.rs".into()],
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(reused_add["ok"], true, "{reused_add}");
+}
+
+#[tokio::test]
+async fn swarm_detail_response_bounded_across_incremental_adds() {
+    use buzz_session_control::swarm::{WorkerRole, MAX_DETAIL_RESPONSE_BYTES};
+
+    let cluster = sandbox_fake::Shared::default();
+    let manager = make_manager(&cluster);
+    let owner = owner_keys();
+    let brokkr = Keys::generate();
+    register_persona(manager.cluster(), &owner, &brokkr).await;
+
+    let swarm_id = uuid::Uuid::new_v4().to_string();
+    let big_paths = |prefix: &str| -> Vec<String> {
+        (0..32)
+            .map(|i| format!("{prefix}/p{i:02}/{}", "x".repeat(235)))
+            .collect()
+    };
+
+    let created = send_swarm(
+        &manager,
+        &owner,
+        "size-create",
+        SwarmRequest::Create(CreateRequest {
+            swarm_id: swarm_id.clone(),
+            relay_url: RELAY.into(),
+            channel_id: CHANNEL.into(),
+            parent_thread_root: None,
+            title: "Bounded detail".into(),
+            max_concurrency: 2,
+            notify_mode: NotifyMode::None,
+            worker_inactivity_seconds: Some(300),
+            workers: vec![WorkerSpec {
+                roster_name: "w-0".into(),
+                agent_pubkey: brokkr.public_key(),
+                trigger: signed_trigger(
+                    &owner,
+                    CHANNEL,
+                    brokkr.public_key(),
+                    &swarm_id,
+                    "w-0",
+                    "task 0",
+                ),
+                role: Some(WorkerRole::Builder),
+                owned_paths: big_paths("w0"),
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(created["ok"], true, "{created}");
+
+    let mut admitted_rosters = vec!["w-0".to_owned()];
+    let mut rejected = false;
+    for idx in 1..=10 {
+        // Mark previously admitted workers as Running with runtime IDs already
+        // populated so AddWorkers exercises the reserve for completion_event_id,
+        // last_error_code, finished_at, and summary_excerpt on active workers.
+        store::update_cas(&manager.cluster(), NAMESPACE, &swarm_id, |rec| {
+            for (i, w) in rec.workers.iter_mut().enumerate() {
+                if w.sandbox_name.is_none() {
+                    w.state = WorkerState::Running;
+                    w.sandbox_name = Some(format!("buzz-agent-0123456789ab-{i:012}"));
+                    w.generation = Some(format!("gen-{i:032}"));
+                    w.pod_uid = Some(uuid::Uuid::new_v4().to_string());
+                    w.started_at = Some(1_700_000_000);
+                }
+            }
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        let roster = format!("w-{idx}");
+        let resp = send_swarm(
+            &manager,
+            &owner,
+            &format!("size-add-{idx}"),
+            SwarmRequest::AddWorkers(AddWorkersRequest {
+                swarm_id: swarm_id.clone(),
+                workers: vec![WorkerSpec {
+                    roster_name: roster.clone(),
+                    agent_pubkey: brokkr.public_key(),
+                    trigger: signed_trigger(
+                        &owner,
+                        CHANNEL,
+                        brokkr.public_key(),
+                        &swarm_id,
+                        &roster,
+                        "task",
+                    ),
+                    role: Some(WorkerRole::Builder),
+                    owned_paths: big_paths(&format!("w{idx}")),
+                }],
+            }),
+        )
+        .await;
+        if resp["ok"] != true {
+            assert_eq!(resp["code"], "swarm_too_large", "{resp}");
+            rejected = true;
+            break;
+        }
+        admitted_rosters.push(roster);
+    }
+    assert!(rejected, "expected incremental adds to hit swarm_too_large");
+
+    // Even after every admitted worker finishes with a worst-case 240 four-byte
+    // UTF-8 summary excerpt and runtime IDs, Status must stay strictly under
+    // MAX_DETAIL_RESPONSE_BYTES and MAX_PLAINTEXT_BYTES.
+    let worst_excerpt = "🦀".repeat(240);
+    store::update_cas(&manager.cluster(), NAMESPACE, &swarm_id, |rec| {
+        for (i, w) in rec.workers.iter_mut().enumerate() {
+            w.state = WorkerState::Completed;
+            w.sandbox_name = Some(format!("buzz-agent-0123456789ab-{i:012}"));
+            w.generation = Some(format!("gen-{i:032}"));
+            w.pod_uid = Some(uuid::Uuid::new_v4().to_string());
+            w.completion_event_id = Some(format!("{i:064x}"));
+            w.summary_excerpt = Some(worst_excerpt.clone());
+            w.started_at = Some(1_700_000_000);
+            w.finished_at = Some(1_700_000_300);
+        }
+        rec.refresh_state(1_700_000_300);
+        Ok(true)
+    })
+    .await
+    .unwrap();
+
+    let status = send_swarm(
+        &manager,
+        &owner,
+        "size-status",
+        SwarmRequest::Status {
+            swarm_id: swarm_id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(status["ok"], true, "{status}");
+    assert!(
+        status["swarm"].get("owned_paths_truncated").is_none(),
+        "admitted swarm must not require owned_paths truncation"
+    );
+    let returned_workers = status["swarm"]["workers"].as_array().unwrap();
+    let returned_rosters: Vec<&str> = returned_workers
+        .iter()
+        .map(|w| w["roster_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        returned_rosters,
+        admitted_rosters
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        "status must return every admitted worker without omitting any"
+    );
+    for w in returned_workers {
+        assert_eq!(
+            w["summary_excerpt"].as_str(),
+            Some(worst_excerpt.as_str()),
+            "admission reserve must keep every admitted worker's 240-char excerpt intact without truncation"
+        );
+    }
+    let bytes = serde_json::to_vec(&status).unwrap();
+    assert!(
+        bytes.len() <= MAX_DETAIL_RESPONSE_BYTES,
+        "status reply {} exceeded {MAX_DETAIL_RESPONSE_BYTES}",
+        bytes.len()
+    );
+    assert!(bytes.len() < buzz_session_control::MAX_PLAINTEXT_BYTES);
+}
+
+#[tokio::test]
+async fn replay_rejects_mismatched_role_or_owned_paths() {
+    use buzz_session_control::swarm::WorkerRole;
+
+    let cluster = sandbox_fake::Shared::default();
+    let manager = make_manager(&cluster);
+    let owner = owner_keys();
+    let brokkr = Keys::generate();
+    register_persona(manager.cluster(), &owner, &brokkr).await;
+
+    let swarm_id = uuid::Uuid::new_v4().to_string();
+    let t1 = signed_trigger(
+        &owner,
+        CHANNEL,
+        brokkr.public_key(),
+        &swarm_id,
+        "brokkr-1",
+        "build a",
+    );
+    let create_req = CreateRequest {
+        swarm_id: swarm_id.clone(),
+        relay_url: RELAY.into(),
+        channel_id: CHANNEL.into(),
+        parent_thread_root: None,
+        title: "Replay scope".into(),
+        max_concurrency: 2,
+        notify_mode: NotifyMode::None,
+        worker_inactivity_seconds: Some(300),
+        workers: vec![WorkerSpec {
+            roster_name: "brokkr-1".into(),
+            agent_pubkey: brokkr.public_key(),
+            trigger: t1.clone(),
+            role: Some(WorkerRole::Builder),
+            owned_paths: vec!["crates/a".into()],
+        }],
+    };
+    let created = send_swarm(
+        &manager,
+        &owner,
+        "rep-create",
+        SwarmRequest::Create(create_req.clone()),
+    )
+    .await;
+    assert_eq!(created["ok"], true, "{created}");
+
+    // 1. Exact AddWorkers replay with mutated role (builder -> verifier) must fail.
+    let bad_exact_replay = send_swarm(
+        &manager,
+        &owner,
+        "rep-add-exact-mismatch",
+        SwarmRequest::AddWorkers(AddWorkersRequest {
+            swarm_id: swarm_id.clone(),
+            workers: vec![WorkerSpec {
+                roster_name: "brokkr-1".into(),
+                agent_pubkey: brokkr.public_key(),
+                trigger: t1.clone(),
+                role: Some(WorkerRole::Verifier),
+                owned_paths: vec!["crates/a".into()],
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(
+        bad_exact_replay["code"], "swarm_duplicate_roster",
+        "{bad_exact_replay}"
+    );
+
+    // 2. Mixed-batch AddWorkers replay with mutated owned_paths must fail.
+    let t2 = signed_trigger(
+        &owner,
+        CHANNEL,
+        brokkr.public_key(),
+        &swarm_id,
+        "brokkr-2",
+        "build b",
+    );
+    let bad_mixed_replay = send_swarm(
+        &manager,
+        &owner,
+        "rep-add-mixed-mismatch",
+        SwarmRequest::AddWorkers(AddWorkersRequest {
+            swarm_id: swarm_id.clone(),
+            workers: vec![
+                WorkerSpec {
+                    roster_name: "brokkr-1".into(),
+                    agent_pubkey: brokkr.public_key(),
+                    trigger: t1.clone(),
+                    role: Some(WorkerRole::Builder),
+                    owned_paths: vec!["crates/other".into()],
+                },
+                WorkerSpec {
+                    roster_name: "brokkr-2".into(),
+                    agent_pubkey: brokkr.public_key(),
+                    trigger: t2,
+                    role: Some(WorkerRole::Builder),
+                    owned_paths: vec!["crates/b".into()],
+                },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(
+        bad_mixed_replay["code"], "swarm_duplicate_roster",
+        "{bad_mixed_replay}"
+    );
+
+    // 3. Legacy Create replay (initial_spec = None) with mutated role must fail with swarm_exists.
+    store::update_cas(&manager.cluster(), NAMESPACE, &swarm_id, |rec| {
+        rec.initial_spec = None;
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    let mut mutated_create = create_req.clone();
+    mutated_create.workers[0].role = Some(WorkerRole::Verifier);
+    let bad_legacy_create = send_swarm(
+        &manager,
+        &owner,
+        "rep-create-legacy-mismatch",
+        SwarmRequest::Create(mutated_create),
+    )
+    .await;
+    assert_eq!(
+        bad_legacy_create["code"], "swarm_exists",
+        "{bad_legacy_create}"
+    );
+    // Exact legacy Create replay still succeeds.
+    let ok_legacy_create = send_swarm(
+        &manager,
+        &owner,
+        "rep-create-legacy-ok",
+        SwarmRequest::Create(create_req),
+    )
+    .await;
+    assert_eq!(ok_legacy_create["ok"], true, "{ok_legacy_create}");
 }

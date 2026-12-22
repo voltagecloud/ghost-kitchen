@@ -366,10 +366,10 @@ async fn assert_parent_tools(discovery: bool) {
         .collect();
     names.sort();
     let mut expected = vec![
-        "cancel", "handoff", "message", "personas", "spawn", "status",
+        "add", "cancel", "handoff", "message", "personas", "spawn", "status",
     ];
     if discovery {
-        expected.insert(1, "connector_access");
+        expected.insert(2, "connector_access");
     }
     assert_eq!(names, expected);
     let rejected = server
@@ -380,6 +380,37 @@ async fn assert_parent_tools(discovery: bool) {
         )
         .await;
     assert!(rejected.get("error").is_some() || rejected["result"]["isError"] == true);
+    let overlapping = server
+        .request(
+            4,
+            "tools/call",
+            json!({
+                "name":"spawn",
+                "arguments":{
+                    "title":"overlap",
+                    "tasks":[
+                        {"persona":agent.public_key().to_hex(),"brief":"a","role":"builder","owned_paths":["crates/a"]},
+                        {"persona":agent.public_key().to_hex(),"brief":"b","role":"builder","owned_paths":["crates/a/src/lib.rs"]}
+                    ]
+                }
+            }),
+        )
+        .await;
+    assert!(overlapping.get("error").is_some() || overlapping["result"]["isError"] == true);
+    let bad_add = server
+        .request(
+            5,
+            "tools/call",
+            json!({
+                "name":"add",
+                "arguments":{
+                    "swarm_id":"not-a-uuid",
+                    "tasks":[{"persona":agent.public_key().to_hex(),"brief":"a"}]
+                }
+            }),
+        )
+        .await;
+    assert!(bad_add.get("error").is_some() || bad_add["result"]["isError"] == true);
     server.child.kill().await.unwrap();
 }
 

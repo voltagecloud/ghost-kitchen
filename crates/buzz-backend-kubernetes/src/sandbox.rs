@@ -18,8 +18,8 @@ use crate::lifecycle::{
     OperatingMode, BIND_TIMEOUT_SECS, CHANNEL, CHECKPOINT, CHECKPOINTING, CHECKPOINTING_DISABLED,
     CHECKPOINTING_ENABLED, CHECKPOINT_SOURCE, ENDED_AT, ENDED_REASON, GENERATION, INITIAL_POD,
     LABEL_SWARM_ID, LIFECYCLE, LIFECYCLE_ENDING, OWNER, RECOVERED_FROM, RESTORE_CHECKPOINT,
-    RESTORE_CHECKPOINT_SOURCE, SANDBOX_BINDING_VERSION, SESSION, SWARM_ID, SWARM_PARENT_THREAD,
-    SWARM_WORKER, THREAD,
+    RESTORE_CHECKPOINT_SOURCE, SANDBOX_BINDING_VERSION, SESSION, SWARM_ID, SWARM_OWNED_PATHS,
+    SWARM_PARENT_THREAD, SWARM_ROLE, SWARM_WORKER, THREAD,
 };
 use crate::watch::Observation;
 use chrono::{DateTime, Utc};
@@ -60,6 +60,8 @@ pub const RESTORE_SOURCE_ENV: &str = "BUZZ_CHECKPOINT_RESTORE_SOURCE";
 pub const SWARM_ID_ENV: &str = "BUZZ_SWARM_ID";
 pub const SWARM_WORKER_ENV: &str = "BUZZ_SWARM_WORKER";
 pub const SWARM_PARENT_THREAD_ENV: &str = "BUZZ_SWARM_PARENT_THREAD";
+pub const SWARM_ROLE_ENV: &str = "BUZZ_SWARM_ROLE";
+pub const SWARM_OWNED_PATHS_ENV: &str = "BUZZ_SWARM_OWNED_PATHS";
 
 /// Job reporting settings bound to one launch attempt.
 pub(crate) const JOB_EVENT_PREFIX: &str = "BUZZ_JOB_EVENT_";
@@ -114,6 +116,10 @@ pub struct SwarmMeta {
     pub worker: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_paths: Vec<String>,
 }
 
 /// Immutable workspace scope plus an optional explicit recovery request.
@@ -257,6 +263,32 @@ impl Options {
                         );
                     }
                 }
+                if let Some(role) = &meta.role {
+                    if !matches!(role.as_str(), "builder" | "verifier" | "research") {
+                        return Err(
+                            "sandbox swarm.role must be one of builder, verifier, or research"
+                                .into(),
+                        );
+                    }
+                }
+                if meta.owned_paths.len() > 32
+                    || meta.owned_paths.iter().any(|p| {
+                        p.is_empty()
+                            || p.len() > 256
+                            || p.trim() != p
+                            || p.starts_with('/')
+                            || p.ends_with('/')
+                            || p.contains('\\')
+                            || p.chars().any(char::is_control)
+                            || p.split('/')
+                                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+                    })
+                {
+                    return Err(
+                        "sandbox swarm.owned_paths must contain at most 32 normalized relative paths"
+                            .into(),
+                    );
+                }
             }
         }
         Ok(Some(options))
@@ -370,6 +402,14 @@ fn build(
         annotations.insert(SWARM_WORKER.into(), meta.worker.clone());
         if let Some(parent) = &meta.parent_thread_root {
             annotations.insert(SWARM_PARENT_THREAD.into(), parent.clone());
+        }
+        if let Some(role) = &meta.role {
+            annotations.insert(SWARM_ROLE.into(), role.clone());
+        }
+        if !meta.owned_paths.is_empty() {
+            if let Ok(encoded) = serde_json::to_string(&meta.owned_paths) {
+                annotations.insert(SWARM_OWNED_PATHS.into(), encoded);
+            }
         }
     }
     if let Some(journal) = &fingerprints.journal {
@@ -1050,6 +1090,10 @@ async fn recover(
                     .ok_or("missing swarm worker")?
                     .to_owned(),
                 parent_thread_root: annotation(&tombstone, SWARM_PARENT_THREAD).map(str::to_owned),
+                role: annotation(&tombstone, SWARM_ROLE).map(str::to_owned),
+                owned_paths: annotation(&tombstone, SWARM_OWNED_PATHS)
+                    .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                    .unwrap_or_default(),
             }),
         }),
         _ => None,
@@ -1448,6 +1492,12 @@ fn bound_secret(
     }
     if let Some(parent) = annotation(sandbox, SWARM_PARENT_THREAD) {
         env.insert(SWARM_PARENT_THREAD_ENV.into(), parent.into());
+    }
+    if let Some(role) = annotation(sandbox, SWARM_ROLE) {
+        env.insert(SWARM_ROLE_ENV.into(), role.into());
+    }
+    if let Some(owned_paths) = annotation(sandbox, SWARM_OWNED_PATHS) {
+        env.insert(SWARM_OWNED_PATHS_ENV.into(), owned_paths.into());
     }
     let mut secret = pod::build_secret(identity, &cfg.namespace, generation, env);
     secret.labels_mut().insert(

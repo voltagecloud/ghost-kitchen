@@ -1111,6 +1111,8 @@ async fn launch_worker(
         swarm_id: swarm.swarm_id.clone(),
         worker: worker.roster_name.clone(),
         parent_thread_root: swarm.parent_thread_root.clone(),
+        role: worker.role.map(|r| r.as_str().to_owned()),
+        owned_paths: worker.owned_paths.clone(),
     };
     let start = Start::swarm(
         swarm.owner,

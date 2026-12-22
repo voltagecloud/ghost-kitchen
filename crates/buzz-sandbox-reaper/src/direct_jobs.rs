@@ -1419,6 +1419,8 @@ mod tests {
                 roster_name: "review-1".into(),
                 agent_pubkey: agent,
                 trigger,
+                role: None,
+                owned_paths: Vec::new(),
             }],
         });
         let send = async |key: &Keys, request: Swarm| {
@@ -1488,6 +1490,75 @@ mod tests {
         );
         assert!(child.get("BUZZ_CODER_SECRET").is_none());
         assert!(child.get("BUZZ_JOB_EVENT_SCOPE").is_none());
+
+        // Authorized parent can incrementally add a builder + verifier with role/owned_paths.
+        let trigger_builder = EventBuilder::new(Kind::Custom(9), "build crate a")
+            .allow_self_tagging()
+            .tag(Tag::parse(["h", &channel]).unwrap())
+            .tag(Tag::public_key(agent))
+            .tag(Tag::parse([SWARM_TAG, &id, "builder-1"]).unwrap())
+            .sign_with_keys(&f.agent)
+            .unwrap();
+        let trigger_verifier = EventBuilder::new(Kind::Custom(9), "verify crate a")
+            .allow_self_tagging()
+            .tag(Tag::parse(["h", &channel]).unwrap())
+            .tag(Tag::public_key(agent))
+            .tag(Tag::parse([SWARM_TAG, &id, "verifier-1"]).unwrap())
+            .sign_with_keys(&f.agent)
+            .unwrap();
+        let add_req = Swarm::AddWorkers(buzz_session_control::swarm::AddWorkersRequest {
+            swarm_id: id.clone(),
+            workers: vec![
+                WorkerSpec {
+                    roster_name: "builder-1".into(),
+                    agent_pubkey: agent,
+                    trigger: trigger_builder,
+                    role: Some(buzz_session_control::swarm::WorkerRole::Builder),
+                    owned_paths: vec!["crates/a".into()],
+                },
+                WorkerSpec {
+                    roster_name: "verifier-1".into(),
+                    agent_pubkey: agent,
+                    trigger: trigger_verifier,
+                    role: Some(buzz_session_control::swarm::WorkerRole::Verifier),
+                    owned_paths: vec!["crates/a".into()],
+                },
+            ],
+        });
+        assert_eq!(
+            send(&Keys::generate(), add_req.clone()).await["code"],
+            "delegation_denied"
+        );
+        let added = send(&signer, add_req).await;
+        assert_eq!(added["ok"], true, "{added}");
+
+        // Overlapping builder on `crates/a/src` is refused while `builder-1` is active.
+        let trigger_overlap = EventBuilder::new(Kind::Custom(9), "overlap crate a")
+            .allow_self_tagging()
+            .tag(Tag::parse(["h", &channel]).unwrap())
+            .tag(Tag::public_key(agent))
+            .tag(Tag::parse([SWARM_TAG, &id, "builder-2"]).unwrap())
+            .sign_with_keys(&f.agent)
+            .unwrap();
+        let overlap_resp = send(
+            &signer,
+            Swarm::AddWorkers(buzz_session_control::swarm::AddWorkersRequest {
+                swarm_id: id.clone(),
+                workers: vec![WorkerSpec {
+                    roster_name: "builder-2".into(),
+                    agent_pubkey: agent,
+                    trigger: trigger_overlap,
+                    role: Some(buzz_session_control::swarm::WorkerRole::Builder),
+                    owned_paths: vec!["crates/a/src".into()],
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(
+            overlap_resp["code"], "swarm_overlapping_paths",
+            "{overlap_resp}"
+        );
+
         f.state.lock().unwrap().sandboxes.get_mut(name).unwrap()["metadata"]["annotations"]
             [buzz_backend_kubernetes::lifecycle::LIFECYCLE] = json!("ending");
         let denied = send(

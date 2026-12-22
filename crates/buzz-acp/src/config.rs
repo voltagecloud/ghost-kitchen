@@ -618,6 +618,14 @@ pub struct CliArgs {
     #[arg(long, env = "BUZZ_SWARM_PARENT_THREAD")]
     pub swarm_parent_thread: Option<String>,
 
+    /// Optional swarm worker role (`builder` | `verifier` | `research`).
+    #[arg(long, env = "BUZZ_SWARM_ROLE")]
+    pub swarm_role: Option<String>,
+
+    /// Optional JSON array of repository-relative owned/focus paths for a swarm worker.
+    #[arg(long, env = "BUZZ_SWARM_OWNED_PATHS")]
+    pub swarm_owned_paths: Option<String>,
+
     /// Session manager that authorizes shared channel turns. Requires a bound thread.
     #[arg(long, env = "BUZZ_ACP_SHARING_MANAGER")]
     pub sharing_manager: Option<PublicKey>,
@@ -856,13 +864,26 @@ pub struct SwarmContext {
     pub swarm_id: String,
     pub worker: String,
     pub parent_thread_root: Option<String>,
+    pub role: Option<buzz_session_control::swarm::WorkerRole>,
+    pub owned_paths: Vec<String>,
 }
 
 impl SwarmContext {
+    #[cfg(test)]
     pub fn from_raw(
         swarm_id: Option<&str>,
         worker: Option<&str>,
         parent_thread_root: Option<&str>,
+    ) -> Option<Self> {
+        Self::from_raw_with_scope(swarm_id, worker, parent_thread_root, None, None)
+    }
+
+    pub fn from_raw_with_scope(
+        swarm_id: Option<&str>,
+        worker: Option<&str>,
+        parent_thread_root: Option<&str>,
+        role: Option<&str>,
+        owned_paths: Option<&str>,
     ) -> Option<Self> {
         let swarm_id = swarm_id.map(str::trim).filter(|s| !s.is_empty())?;
         let worker = worker.map(str::trim).filter(|s| !s.is_empty())?;
@@ -889,10 +910,19 @@ impl SwarmContext {
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
             .map(str::to_owned);
+        let role = role.and_then(buzz_session_control::swarm::WorkerRole::parse);
+        let owned_paths = owned_paths
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .and_then(|paths| buzz_session_control::swarm::normalize_owned_paths(&paths).ok())
+            .unwrap_or_default();
         Some(Self {
             swarm_id: swarm_id.to_owned(),
             worker: worker.to_owned(),
             parent_thread_root,
+            role,
+            owned_paths,
         })
     }
 }
@@ -1563,10 +1593,12 @@ impl Config {
             agent_owner: args.agent_owner.map(|s| s.trim().to_ascii_lowercase()),
             no_base_prompt: args.no_base_prompt,
             base_prompt_content,
-            swarm_context: SwarmContext::from_raw(
+            swarm_context: SwarmContext::from_raw_with_scope(
                 args.swarm_id.as_deref(),
                 args.swarm_worker.as_deref(),
                 args.swarm_parent_thread.as_deref(),
+                args.swarm_role.as_deref(),
+                args.swarm_owned_paths.as_deref(),
             ),
         };
 

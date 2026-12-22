@@ -1712,6 +1712,8 @@ fn swarm_metadata_preserves_fingerprint_and_propagates_to_bound_secret() {
             "swarm_id": swarm_id,
             "worker": "brokkr-1",
             "parent_thread_root": parent,
+            "role": "builder",
+            "owned_paths": ["crates/buzz-acp", "crates/buzz-cli"],
         }
     }}))
     .unwrap()
@@ -1762,6 +1764,11 @@ fn swarm_metadata_preserves_fingerprint_and_propagates_to_bound_secret() {
         annotation(&sandbox, SWARM_PARENT_THREAD),
         Some(parent.as_str())
     );
+    assert_eq!(annotation(&sandbox, SWARM_ROLE), Some("builder"));
+    assert_eq!(
+        annotation(&sandbox, SWARM_OWNED_PATHS),
+        Some(r#"["crates/buzz-acp","crates/buzz-cli"]"#)
+    );
 
     // Non-swarm deploy on the same thread produces an identical fingerprint.
     let mut plain_env = fixture_env();
@@ -1806,12 +1813,22 @@ fn swarm_metadata_preserves_fingerprint_and_propagates_to_bound_secret() {
         data.get(SWARM_PARENT_THREAD_ENV).map(String::as_str),
         Some(parent.as_str())
     );
+    assert_eq!(
+        data.get(SWARM_ROLE_ENV).map(String::as_str),
+        Some("builder")
+    );
+    assert_eq!(
+        data.get(SWARM_OWNED_PATHS_ENV).map(String::as_str),
+        Some(r#"["crates/buzz-acp","crates/buzz-cli"]"#)
+    );
 
     // Invalid swarm metadata is rejected at parse time.
     for bad in [
         json!({"sandbox":{"channel_id":channel,"thread_root":root_a,"swarm":{"swarm_id":"not-a-uuid","worker":"brokkr-1"}}}),
         json!({"sandbox":{"channel_id":channel,"thread_root":root_a,"swarm":{"swarm_id":swarm_id,"worker":"BadUpper"}}}),
         json!({"sandbox":{"channel_id":channel,"thread_root":root_a,"swarm":{"swarm_id":swarm_id,"worker":"brokkr-1","parent_thread_root":"short"}}}),
+        json!({"sandbox":{"channel_id":channel,"thread_root":root_a,"swarm":{"swarm_id":swarm_id,"worker":"brokkr-1","role":"admin"}}}),
+        json!({"sandbox":{"channel_id":channel,"thread_root":root_a,"swarm":{"swarm_id":swarm_id,"worker":"brokkr-1","owned_paths":["../escape"]}}}),
     ] {
         assert!(Options::parse(&bad).is_err(), "accepted invalid {bad}");
     }

@@ -35,6 +35,135 @@ pub const MAX_TITLE_BYTES: usize = 160;
 pub const MAX_ROSTER_NAME_LEN: usize = 32;
 /// Maximum serialized byte size of one worker trigger event.
 pub const MAX_TRIGGER_EVENT_BYTES: usize = 60_000;
+/// Maximum number of repository-relative `owned_paths` declared per worker.
+pub const MAX_OWNED_PATHS_PER_WORKER: usize = 32;
+/// Maximum UTF-8 byte length of a single `owned_paths` entry.
+pub const MAX_OWNED_PATH_LEN: usize = 256;
+
+/// Explicit role assigned to a swarm worker.
+///
+/// Builders hold exclusive write ownership over their declared `owned_paths`.
+/// Verifiers and research workers are read-only and may overlap builder paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerRole {
+    /// Modifies files strictly within its assigned `owned_paths` / slice.
+    Builder,
+    /// Read-only independent verifier that checks requirements and reports defects.
+    Verifier,
+    /// Read-only investigator that gathers facts and reports findings.
+    Research,
+}
+
+impl WorkerRole {
+    /// Canonical lowercase string representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Builder => "builder",
+            Self::Verifier => "verifier",
+            Self::Research => "research",
+        }
+    }
+
+    /// Parse a canonical lowercase role string.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "builder" => Some(Self::Builder),
+            "verifier" => Some(Self::Verifier),
+            "research" => Some(Self::Research),
+            _ => None,
+        }
+    }
+
+    /// Whether this role may write repository files (and therefore requires
+    /// disjoint `owned_paths` with other writer workers).
+    pub fn is_writer(self) -> bool {
+        matches!(self, Self::Builder)
+    }
+}
+
+impl std::fmt::Display for WorkerRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Normalize and validate one repository-relative path for `owned_paths`.
+///
+/// Strips redundant leading `./` and trailing `/`, while rejecting empty paths,
+/// `.` / `..` traversal segments, leading `/`, backslashes, control characters,
+/// and entries exceeding [`MAX_OWNED_PATH_LEN`] bytes.
+pub fn normalize_owned_path(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.len() > MAX_OWNED_PATH_LEN
+        || raw.trim() != raw
+        || raw.starts_with('/')
+        || raw.contains('\\')
+        || raw.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let mut trimmed = raw;
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    trimmed = trimmed.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.trim() != trimmed {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        segments.push(seg);
+    }
+    Some(segments.join("/"))
+}
+
+/// Validate and normalize a worker's `owned_paths` list.
+pub fn normalize_owned_paths(paths: &[String]) -> Result<Vec<String>, ValidationError> {
+    if paths.len() > MAX_OWNED_PATHS_PER_WORKER {
+        return Err(ValidationError::InvalidOwnedPath);
+    }
+    let mut normalized = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let Some(norm) = normalize_owned_path(raw) else {
+            return Err(ValidationError::InvalidOwnedPath);
+        };
+        if !normalized
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&norm))
+        {
+            normalized.push(norm);
+        }
+    }
+    Ok(normalized)
+}
+
+/// Whether two normalized relative paths refer to the same path or one is a
+/// directory prefix of the other (respecting `/` segment boundaries).
+pub fn paths_overlap(a: &str, b: &str) -> bool {
+    let a = a.to_ascii_lowercase();
+    let b = b.to_ascii_lowercase();
+    if a == b {
+        return true;
+    }
+    let is_prefix = |parent: &str, child: &str| {
+        child.len() > parent.len()
+            && child.starts_with(parent)
+            && child.as_bytes()[parent.len()] == b'/'
+    };
+    is_prefix(&a, &b) || is_prefix(&b, &a)
+}
+
+/// Whether any path in `left` overlaps any path in `right`.
+///
+/// Callers should pass normalized paths (e.g. from [`normalize_owned_paths`]).
+pub fn owned_paths_overlap(left: &[String], right: &[String]) -> bool {
+    left.iter()
+        .any(|l| right.iter().any(|r| paths_overlap(l, r)))
+}
 
 fn default_concurrency() -> u8 {
     DEFAULT_MAX_CONCURRENCY
@@ -65,6 +194,11 @@ pub const DEFAULT_LIST_LIMIT: usize = 20;
 /// Maximum serialized JSON byte size for one `List` reply (well below the
 /// 65,535-byte session-control plaintext limit).
 pub const MAX_LIST_RESPONSE_BYTES: usize = 48_000;
+
+/// Maximum serialized JSON byte size for one swarm detail reply (`Create`,
+/// `AddWorkers`, `Status`, `Cancel`), leaving >5 KB headroom below the
+/// 65,535-byte session-control plaintext limit for the reply envelope.
+pub const MAX_DETAIL_RESPONSE_BYTES: usize = 60_000;
 
 /// Parse a `List` pagination cursor of the form `<created_at>:<swarm_id>`.
 pub fn parse_list_cursor(cursor: &str) -> Option<(u64, &str)> {
@@ -180,6 +314,22 @@ pub struct WorkerSpec {
     /// `p`-tagging `agent_pubkey` and carrying
     /// `["buzz-swarm", "<swarm_id>", "<roster_name>"]`.
     pub trigger: Event,
+    /// Optional explicit worker role (`builder`, `verifier`, or `research`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<WorkerRole>,
+    /// Optional repository-relative paths owned by this worker (exclusive write
+    /// ownership for builders/default writers; read-only focus paths for
+    /// verifiers and research workers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_paths: Vec<String>,
+}
+
+impl WorkerSpec {
+    /// Whether this worker may write repository files (builders and legacy
+    /// workers without an explicit read-only role).
+    pub fn is_writer(&self) -> bool {
+        self.role.is_none_or(WorkerRole::is_writer)
+    }
 }
 
 /// Why a swarm request failed structural validation.
@@ -224,6 +374,12 @@ pub enum ValidationError {
     /// Invalid pagination limit.
     #[error("limit must be between 1 and {MAX_LIST_LIMIT}")]
     InvalidLimit,
+    /// Invalid `owned_paths` entry or count.
+    #[error("owned_paths must contain at most {MAX_OWNED_PATHS_PER_WORKER} relative repository paths (1..={MAX_OWNED_PATH_LEN} bytes, no leading '/', '..', '\\\\', or control characters)")]
+    InvalidOwnedPath,
+    /// Two writer workers in the same swarm claimed overlapping `owned_paths`.
+    #[error("builder workers in the same swarm cannot claim overlapping owned_paths")]
+    OverlappingOwnedPaths,
 }
 
 /// Whether `value` is a canonical lowercase hyphenated UUID (`8-4-4-4-12`).
@@ -323,6 +479,25 @@ pub fn is_swarm_root_trigger(event: &Event) -> bool {
     swarm_root_tag(event).is_some()
 }
 
+/// Validate worker `owned_paths` and enforce disjoint write ownership across
+/// all writer workers in `workers`.
+pub fn validate_worker_ownership(workers: &[WorkerSpec]) -> Result<(), ValidationError> {
+    let mut writer_paths: Vec<Vec<String>> = Vec::new();
+    for worker in workers {
+        let normalized = normalize_owned_paths(&worker.owned_paths)?;
+        if worker.is_writer() && !normalized.is_empty() {
+            if writer_paths
+                .iter()
+                .any(|existing| owned_paths_overlap(existing, &normalized))
+            {
+                return Err(ValidationError::OverlappingOwnedPaths);
+            }
+            writer_paths.push(normalized);
+        }
+    }
+    Ok(())
+}
+
 /// Validate a batch of [`WorkerSpec`] entries against `(swarm_id, channel_id)`.
 pub fn validate_worker_batch(
     swarm_id: &str,
@@ -352,6 +527,7 @@ pub fn validate_worker_batch(
         }
         validate_worker_trigger(swarm_id, channel_id, worker)?;
     }
+    validate_worker_ownership(workers)?;
     Ok(())
 }
 
@@ -482,6 +658,7 @@ impl Request {
                         return Err(ValidationError::DuplicateTriggerId);
                     }
                 }
+                validate_worker_ownership(&add.workers)?;
                 Ok(())
             }
             Self::Status { swarm_id } => {
@@ -707,6 +884,8 @@ mod tests {
                     trigger: signed_trigger(
                         &owner, CHANNEL_ID, brokkr, SWARM_ID, "brokkr-1", "task 1",
                     ),
+                    role: None,
+                    owned_paths: Vec::new(),
                 },
                 WorkerSpec {
                     roster_name: "brokkr-2".into(),
@@ -714,6 +893,8 @@ mod tests {
                     trigger: signed_trigger(
                         &owner, CHANNEL_ID, brokkr, SWARM_ID, "brokkr-2", "task 2",
                     ),
+                    role: None,
+                    owned_paths: Vec::new(),
                 },
             ],
         };
@@ -736,11 +917,15 @@ mod tests {
                         roster_name: "brokkr-1".into(),
                         agent_pubkey: brokkr,
                         trigger: t1,
+                        role: None,
+                        owned_paths: Vec::new(),
                     },
                     WorkerSpec {
                         roster_name: "brokkr-1".into(),
                         agent_pubkey: brokkr,
                         trigger: t2,
+                        role: None,
+                        owned_paths: Vec::new(),
                     },
                 ],
             ),
@@ -763,6 +948,8 @@ mod tests {
                     roster_name: "brokkr-3".into(),
                     agent_pubkey: brokkr,
                     trigger: reply,
+                    role: None,
+                    owned_paths: Vec::new(),
                 }],
             ),
             Err(ValidationError::InvalidTrigger(_))
@@ -779,6 +966,8 @@ mod tests {
                 roster_name: "brokkr-3".into(),
                 agent_pubkey: brokkr,
                 trigger: signed_trigger(&owner, CHANNEL_ID, brokkr, SWARM_ID, "brokkr-3", "task 3"),
+                role: None,
+                owned_paths: Vec::new(),
             }],
         };
         assert_eq!(add.validate(CHANNEL_ID), Ok(()));
@@ -829,5 +1018,128 @@ mod tests {
             bad_cursor.validate_shape(),
             Err(ValidationError::InvalidCursor)
         );
+    }
+
+    #[test]
+    fn owned_paths_normalization_and_overlap_checks() {
+        assert_eq!(
+            normalize_owned_path("./crates/buzz-acp/"),
+            Some("crates/buzz-acp".into())
+        );
+        assert_eq!(
+            normalize_owned_path(".github/workflows/ci.yml"),
+            Some(".github/workflows/ci.yml".into())
+        );
+        for good in [
+            "./crates/buzz-acp/",
+            ".github/workflows/ci.yml",
+            "src/lib.rs",
+        ] {
+            let norm = normalize_owned_path(good).expect("expected valid path");
+            assert_eq!(
+                normalize_owned_path(&norm).as_deref(),
+                Some(norm.as_str()),
+                "normalization must be idempotent for {good:?} -> {norm:?}"
+            );
+        }
+        for bad in [
+            "",
+            ".",
+            "./",
+            "/etc/passwd",
+            "crates/../other",
+            "crates\\foo",
+            "crates//foo",
+            " crates/foo",
+            "crates/foo ",
+            "foo /",
+            "./ foo",
+            "./ foo /",
+            "crates/foo\n",
+        ] {
+            assert_eq!(normalize_owned_path(bad), None, "expected {bad:?} invalid");
+        }
+        assert!(paths_overlap("crates/foo", "crates/foo/src/lib.rs"));
+        assert!(paths_overlap("crates/foo/src/lib.rs", "crates/foo"));
+        assert!(paths_overlap("README.md", "readme.md"));
+        assert!(!paths_overlap("crates/foo", "crates/foobar"));
+        assert!(!paths_overlap("crates/foo", "crates/bar"));
+
+        let owner = Keys::generate();
+        let brokkr = Keys::generate().public_key();
+        let tyr = Keys::generate().public_key();
+        let make =
+            |roster: &str, pk: PublicKey, role: Option<WorkerRole>, paths: &[&str]| WorkerSpec {
+                roster_name: roster.into(),
+                agent_pubkey: pk,
+                trigger: signed_trigger(&owner, CHANNEL_ID, pk, SWARM_ID, roster, "task"),
+                role,
+                owned_paths: paths.iter().map(|s| (*s).to_owned()).collect(),
+            };
+
+        // Two builders with overlapping nested paths fail.
+        assert_eq!(
+            validate_worker_batch(
+                SWARM_ID,
+                CHANNEL_ID,
+                &[
+                    make(
+                        "brokkr-1",
+                        brokkr,
+                        Some(WorkerRole::Builder),
+                        &["./crates/a/"]
+                    ),
+                    make(
+                        "brokkr-2",
+                        brokkr,
+                        Some(WorkerRole::Builder),
+                        &["crates/a/src/lib.rs"],
+                    ),
+                ],
+            ),
+            Err(ValidationError::OverlappingOwnedPaths)
+        );
+
+        // Unspecified role defaults to writer and still conflicts with a builder.
+        assert_eq!(
+            validate_worker_batch(
+                SWARM_ID,
+                CHANNEL_ID,
+                &[
+                    make("brokkr-1", brokkr, None, &["crates/a"]),
+                    make("brokkr-2", brokkr, Some(WorkerRole::Builder), &["crates/a"]),
+                ],
+            ),
+            Err(ValidationError::OverlappingOwnedPaths)
+        );
+
+        // Builder + Verifier + Research on the same paths succeed, as do disjoint builders.
+        assert_eq!(
+            validate_worker_batch(
+                SWARM_ID,
+                CHANNEL_ID,
+                &[
+                    make("brokkr-1", brokkr, Some(WorkerRole::Builder), &["crates/a"]),
+                    make(
+                        "brokkr-2",
+                        brokkr,
+                        Some(WorkerRole::Builder),
+                        &["crates/ab"]
+                    ),
+                    make("tyr-1", tyr, Some(WorkerRole::Verifier), &["crates/a"]),
+                    make("tyr-2", tyr, Some(WorkerRole::Research), &["crates/a/src"]),
+                ],
+            ),
+            Ok(())
+        );
+
+        // Backwards-compatible wire deserialization omits role and owned_paths.
+        let legacy_spec = make("brokkr-1", brokkr, None, &[]);
+        let json = serde_json::to_value(&legacy_spec).unwrap();
+        assert!(json.get("role").is_none());
+        assert!(json.get("owned_paths").is_none());
+        let decoded: WorkerSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.role, None);
+        assert!(decoded.owned_paths.is_empty());
     }
 }
