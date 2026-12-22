@@ -426,16 +426,31 @@ class Forge:
             # Name resolution cannot be interrupted here. The deadlines are rechecked after it.
             address = socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)[0]
             sock = socket.socket(address[0], address[1], address[2])
-            # A watchdog bounds connect and the TLS handshake as a whole.
-            watchdog = threading.Timer(min(limit(), TOOLING_READ_SECONDS), lambda: _shutdown(sock))
+            # One budget bounds connect and the TLS handshake as a whole. The watchdog always
+            # targets the live descriptor: the TCP socket until it is wrapped, then the TLS socket.
+            budget = min(limit(), TOOLING_READ_SECONDS)
+            cutoff = time.monotonic() + budget
+            live = [sock]
+            watchdog = threading.Timer(budget, lambda: _shutdown(live[0]))
             watchdog.start()
             try:
-                sock.settimeout(max(min(limit(), TOOLING_READ_SECONDS), 0.001))
+                sock.settimeout(max(budget, 0.001))
                 sock.connect(address[4])
+                limit()  # the grant and the fetch deadline are rechecked after connect
                 if parts.scheme == 'https':
-                    sock = ssl.create_default_context().wrap_socket(sock, server_hostname=parts.hostname)
+                    # wrap_socket detaches the TCP socket, so the handshake runs separately and
+                    # the TLS socket is the one the watchdog and the cleanup see.
+                    context = ssl.create_default_context()
+                    sock = live[0] = context.wrap_socket(sock, server_hostname=parts.hostname,
+                                                         do_handshake_on_connect=False)
+                    left = min(limit(), cutoff - time.monotonic())
+                    check(left > 0, 'tooling fetch timed out')
+                    sock.settimeout(left)
+                    sock.do_handshake()
             finally:
                 watchdog.cancel()
+                watchdog.join()  # no late shutdown can reach the socket once it is handed on
+            check(cutoff - time.monotonic() > 0, 'tooling fetch timed out')
             limit()
             conn = http.client.HTTPConnection(parts.hostname, port)
             conn.sock = DeadlineSocket(sock, limit, lambda: TOOLING_READ_SECONDS)
@@ -446,7 +461,12 @@ class Forge:
         except (OSError, http.client.HTTPException, ssl.SSLError):
             if sock is not None:
                 sock.close()
-            limit()  # an expired deadline is reported as that
+            # An expired deadline is reported as that. A cut at the deadline can land a hair
+            # before it, so a sliver left is waited out rather than reported as the upstream.
+            left = limit()
+            if left < 0.05:
+                time.sleep(left + 0.001)
+                limit()
             raise Refused('tooling input unavailable') from None
         except Refused:
             if sock is not None:

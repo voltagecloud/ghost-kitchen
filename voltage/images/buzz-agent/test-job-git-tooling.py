@@ -287,6 +287,56 @@ with tempfile.TemporaryDirectory() as tmp:
         refused(deliver, lapse, reason='expired')
         assert time.time() - started < bound, mode + ' outlived the grant'
         Upstream.mode = {}
+    # Delayed connect, then a real TLS handshake that never completes. The whole connect plus
+    # handshake stays inside the grant or fetch deadline, not the deadline again after connect.
+    import types
+    CONNECT_DELAY = 0.6
+
+    class SlowConnect(socket.socket):
+        def connect(self, address):
+            time.sleep(CONNECT_DELAY)
+            return super().connect(address)
+
+    slow_socket = types.SimpleNamespace(**{k: v for k, v in vars(socket).items() if not k.startswith('__')})
+    slow_socket.socket = SlowConnect
+    stalled = socket.socket()
+    stalled.bind(('127.0.0.1', 0))
+    stalled.listen(8)
+    stalled_in, stalled_conns = [], []
+
+    def stall_server():
+        while True:
+            try:
+                conn, _ = stalled.accept()
+            except OSError:
+                return
+            stalled_conns.append(conn)  # reads the ClientHello, never answers
+            conn.settimeout(3)
+            try:
+                stalled_in.append(conn.recv(65536))
+            except OSError:
+                pass
+    threading.Thread(target=stall_server, daemon=True).start()
+    stalled_files = (('terraform-helm.sh', 'https://127.0.0.1:%d/installer' % stalled.getsockname()[1],
+                      hashlib.sha256(INSTALLER).hexdigest(), 64 * 1024), pinned()[1])
+    for label, reason, forge, kwargs in (
+            ('grant', 'expired', make('hs-grant', tooling=[ID]), dict(TOOLING_FETCH_SECONDS=60)),
+            ('fetch', 'timed out', make('hs-fetch', tooling=[ID]), dict(TOOLING_FETCH_SECONDS=1.0))):
+        if label == 'grant':
+            forge.expires = time.time() + 1.0
+        Upstream.seen.clear()
+        stalled_in.clear()
+        started = time.monotonic()
+        with patch.dict(G, socket=slow_socket, TOOLING_SCHEME='https', TOOLING_FILES=stalled_files, **kwargs):
+            refused(deliver, forge, reason=reason)
+        elapsed = time.monotonic() - started
+        print('handshake %s-limited: refused after %.2fs (budget 1.0s, connect delay %.1fs)' % (label, elapsed, CONNECT_DELAY))
+        assert CONNECT_DELAY < elapsed < 1.3, (label, elapsed)
+        assert not Upstream.seen and not any(b'GET ' in data for data in stalled_in)
+    stalled.close()
+    for conn in stalled_conns:
+        conn.close()
+
     # Unreachable upstream (closed port).
     with patch.dict(G, TOOLING_FILES=(('terraform-helm.sh', 'http://127.0.0.1:9/installer', 'a' * 64, 1024),
                                       pinned()[1])):
