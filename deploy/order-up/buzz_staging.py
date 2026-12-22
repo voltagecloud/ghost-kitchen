@@ -115,7 +115,10 @@ def respond(bridge, origin, text, update=None):
     read = text == "staging status"
     scope = parse_scope(text)
     if not read and not scope:
-        return HELP
+        if text.startswith("deploy Ghost Kitchen to staging"):
+            return HELP
+        return ("Nothing changed. Execution is unavailable for this request. "
+                "For a read-only review, return to an authorized private session.")
     # Atomic owner + canonical scope lookup shared with Paseo. Reads can only
     # resolve a previously bound release in this exact owner/agent/thread.
     if update is None:

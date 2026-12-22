@@ -3,6 +3,7 @@ import json
 import time
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 from uuid import uuid4
 
 from coincurve import PrivateKey
@@ -122,6 +123,32 @@ class Fixture(unittest.TestCase):
             self.auth = replace(auth, **change)
             self.assertFalse(buzz.handle(self, root))
         self.assertFalse(self.messages or self.calls or self.runs)
+
+    @patch("time.time", return_value=1797940800)  # 2026-12-22T12:00:00Z
+    def test_investigation_cannot_reuse_staging_approval(self, _clock):
+        root = self.sign(EXACT)
+        self.assertTrue(buzz.handle(self, root))
+        key, release = next(iter(self.runs.items()))
+        self.runs[key] = replace(release, decision="approved")
+        private = self.auth
+        for request in ("Read inventory", "Read metrics", "Read inventory and metrics for seven days",
+                        "Restart payments-example", "Rollback payments", "Close 9007199254740993",
+                        "Approved. " + EXACT):
+            content = "Brokkr, " + request
+            self.assertFalse(buzz.handle(self, self.sign(content)))
+            event = self.sign(content, root)
+            self.auth = replace(private, private=False)
+            before = len(self.messages)
+            self.assertFalse(buzz.handle(self, event))
+            self.assertEqual(len(self.messages), before)
+            self.auth = private
+            self.assertTrue(buzz.handle(self, event))
+            self.assertEqual(self.messages[-1], (
+                root, "Nothing changed. Execution is unavailable for this request. "
+                "For a read-only review, return to an authorized private session."))
+            self.assertFalse(buzz.handle(self, event))
+        self.assertFalse(self.calls or self.effects)
+        self.assertEqual(len(self.runs), 1)
 
     def test_partial_and_isolation(self):
         buzz.handle(self, self.sign(EXACT))

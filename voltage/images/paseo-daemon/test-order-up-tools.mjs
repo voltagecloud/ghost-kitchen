@@ -482,8 +482,32 @@ try {
     assert.ok(!(await call("order_up_write", "cancel_worker", ["worker-t1"])).isError);
     assert.equal(requests.at(-1).url, "/api/v1/cluster/workers/worker-t1/cancel");
 
+    // A conversation proof routes the result. It conveys no read authority.
+    const review = { target_id: "demo", kind: "review", pr_number: 42, instructions: "Review only" };
+    assert.ok(!(await call("order_up_write", "enqueue_run", [], JSON.stringify(review))).isError);
+    assert.deepEqual(requests.at(-1).body, review);
+
     const countBeforeRejections = requests.length;
+    for (const [operation, task] of [
+      ["enqueue_run", review],
+      ["attach_session", { target: "demo", session_id: agentId }],
+      ["spawn_worker", { task_id: "t1", prompt: "review only" }],
+    ]) {
+      for (const extra of [
+        { scopes: ["metrics"] }, { scopes: ["inventory"] }, { scopes: ["metrics", "inventory"] },
+        { env: { SESSION_GRANT: "synthetic" } }, { grant: "replayed" }, { owner: "other" },
+        { execute: true }, { approval: "pasted" }, { [Object.keys(task)[0]]: { grant: "nested" } },
+      ]) {
+        const rejection = await call("order_up_write", operation, [], JSON.stringify({ ...task, ...extra }));
+        assert.equal(rejection.isError, true);
+        assert.match(rejection.content[0].text, /authorized private session/);
+      }
+    }
     for (const bad of [
+      ["order_up_read", "production_read", ["metrics"]],
+      ["order_up_write", "execute", ["restart"]],
+      ["order_up_write", "rollback", [runId]],
+      ["order_up_write", "close", ["9007199254740993"]],
       ["order_up_read", "summary", ["extra"]],
       ["order_up_read", "summary", [], "{}"],
       ["order_up_read", "digest", ["999"]],
