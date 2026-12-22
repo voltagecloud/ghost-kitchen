@@ -160,6 +160,14 @@ export const channelViewerRole = defineRpc({
   output: z.object({ role: z.string().nullable() }),
 });
 
+export const workerMentionRole = defineRpc({
+  name: "channel.worker-mention-role",
+  input: channelViewerRole.input.extend({
+    agentId: z.string().min(1).max(256), provider: z.string().min(1).max(256), root: threadOpen.input.shape.root,
+  }),
+  output: channelViewerRole.output,
+});
+
 export const inboxItem = z.object({
   type: z.literal("thread"),
   channel: z.string().uuid(),

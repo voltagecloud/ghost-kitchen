@@ -20,8 +20,9 @@ const host = {
   "react-native": 'export const Pressable = "Pressable", Text = "Text", TextInput = "TextInput", View = "View", ScrollView = "ScrollView";'
     + 'export const StyleSheet = { create: (styles) => styles }, Linking = {};'
     + 'export const Platform = { OS: "web", select: (options) => options.web ?? options.default };',
-  "@getpaseo/plugin/client": `export const ${["openExternalUrl", "useComposer"]
+  "@getpaseo/plugin/client": `export const ${["openExternalUrl"]
     .map((name) => `${name} = () => { throw new Error("Unexpected call to ${name}"); }`).join(", ")};
+    export const useComposer = () => globalThis.draftComposer;
     export const useComposers = (query) => globalThis.mentionComposers(query);
     export const useAgent = (id, select) => select ? select(globalThis.taskAgent) : globalThis.taskAgent;
     export const usePaseo = () => globalThis.paseoHost;
@@ -71,7 +72,7 @@ const start = () => () => {};
  * panel the client opened and each RPC it called; `rpc(name, input)` answers
  * RPCs (by default it rejects).
  */
-function fixture({ pills, rpc = async (name) => { throw new Error(`Unexpected RPC ${name}`); } } = {}) {
+function fixture({ pills, items = new Map(), rpc = async (name) => { throw new Error(`Unexpected RPC ${name}`); } } = {}) {
   const transformers = new Map();
   const renderers = new Map(), screens = new Map(), sidebar = new Map(), badges = new Map(), views = new Map(), subscriptions = new Map();
   const newWorkspaceItems = new Map(), panels = new Map();
@@ -86,7 +87,7 @@ function fixture({ pills, rpc = async (name) => { throw new Error(`Unexpected RP
     addSidebarView: register(views),
     addNewWorkspaceItem: register(newWorkspaceItems),
     addWorkspacePanel: register(panels),
-    addComposerItem: start,
+    addComposerItem: register(items),
     ...(pills ? { addComposerPillItem: register(pills), composers: globalThis.mentionComposers } : {}),
     openScreen: (input) => opened.push({ screen: input }),
     openPanel: (panel, options) => opened.push({ panel, options }),
@@ -784,6 +785,16 @@ test("a verified child opens in Paseo even before the bridge records its thread"
   await assert.rejects(invoke("worker.open", worker), /access/);
   assert.equal(checked.at(-1), id(3), "a first binding during provider lookup requires a new roster check");
   onLookup = undefined;
+  const permission = { agentId: child.id, provider: child.provider, channel: id(3), root: hex(42) };
+  const verify = input => invoke("channel.worker-mention-role", input);
+  assert.deepEqual(await verify(permission), { role: null });
+  role = "member";
+  assert.deepEqual(await verify(permission), { role: "member" });
+  assert.deepEqual(await verify({ ...permission, root: hex(43) }), { role: null });
+  child.background = true;
+  assert.deepEqual(await verify(permission), { role: null });
+  delete child.background;
+  role = null;
   delete child.metadata["buzz-channels.thread"];
   command.push("--channel", id(3));
   await assert.rejects(invoke("worker.open", worker), /access/);
@@ -989,6 +1000,13 @@ for (const compact of [true, false]) test("Workspaces checks access before Open,
   rows = [{ ...entry, directory, guest: false }];
   await press("Retry");
   assert.match(action("Open").props.hint, /Workspace requests → Invited workspaces/);
+  await app.publish("channels.activity", { ...activity, channels: [
+    { ...quiet, path: directory, directory: "@" + entry.channel, older: [thread(42), { ...thread(43), rootPreview: "[order-up-worker run=sample]" }] }, payments,
+  ] });
+  await press("Show threads");
+  assert.deepEqual(screen.root.findAllByType("SettingsAction").filter(n => n.props.actionLabel === "Open thread")
+    .map(n => n.props.label), ["Preview 42"]);
+  assert.deepEqual(app.opened, [], "expanding activity never imports a session");
   const openCount = () => screen.root.findAllByType("SettingsAction").filter(node => node.props.actionLabel === "Open").length;
   assert.equal(openCount(), 1);
   await press("Open");
@@ -1061,7 +1079,7 @@ test("a Buzz selection reads past another tab's roster and checks live cwd and m
   });
   await act(async () => {
     view = create(React.createElement(Component, {
-      agentId: "one", workspaceId: "ws", host: { id: "host" }, layout: { compact: false },
+      theme, agentId: "one", workspaceId: "ws", host: { id: "host" }, layout: { compact: false },
     }));
   });
   const press = () => view.root.findByType("ComposerPill").props.onPress();
@@ -1097,7 +1115,7 @@ test("a Buzz selection reads past another tab's roster and checks live cwd and m
   await act(async () => { await pending; });
   assert.deepEqual((await first).members, [sam]);
   assert.equal(edits.length, 1, "the second tab must not insert the departed member");
-  assert.equal(view.root.findAllByType("ComposerPill").length, 0);
+  assert.match(view.root.findByType("ComposerPill").props.label, /No matches/);
 });
 
 test("mention pills follow the posting session, recheck identity and edit only its trailing token", async (t) => {
@@ -1122,7 +1140,7 @@ test("mention pills follow the posting session, recheck identity and edit only i
     return [composer];
   };
   const app = fixture({ pills, rpc: async (name, { channel }) => {
-    if (name === "channel.role") return { role };
+    if (name === "channel.role" || name === "channel.worker-mention-role") return { role };
     assert.equal(name, "channel.members");
     reads.push(channel);
     if (wait) await wait.promise;
@@ -1154,7 +1172,7 @@ test("mention pills follow the posting session, recheck identity and edit only i
   assert.deepEqual(reads, [payments.channel]);
   assert.equal(choices().length, 3);
   await render("first\n@AL");
-  assert.deepEqual(choices().map(p => p.title), ["Mention Alice"]);
+  assert.deepEqual(choices().map(p => p.title), ["Channel post · Mention Alice"]);
   await act(() => choices()[0].onPress());
   assert.equal(edits[0], "first\n@Alice ");
   assert.deepEqual(resolveMentions(edits[0], members).mentions.map(m => m.pubkey), [alice.pubkey]);
@@ -1176,7 +1194,7 @@ test("mention pills follow the posting session, recheck identity and edit only i
   agentId = "two";
   agent.metadata = {};
   await render("@s");
-  assert.deepEqual(choices(), []);
+  assert.deepEqual(choices().map(p => p.label), ["Loading…"]);
   assert.equal(reads.at(-1), quiet.channel);
   await act(async () => { wait.resolve(); await pending; });
   await act(() => old.onPress());
@@ -1206,7 +1224,23 @@ test("mention pills follow the posting session, recheck identity and edit only i
   agent.provider = PROVIDER;
   role = "guest";
   await render("@");
-  assert.deepEqual(choices(), []);
+  assert.match(choices()[0].label, /Unavailable · Retry/);
+  role = "member";
+  await act(() => choices()[0].onPress());
+  assert.match(choices()[0].label, /@Sam/);
+  agent.provider = "builder";
+  agent.metadata[THREAD_KEY] = link(payments.channel, hex(42));
+  members = [alice, bot, person, { ...alice, pubkey: hex(13), name: "Zoe" }];
+  await render("@", true);
+  assert.equal(choices().at(-1).label, "More");
+  await act(() => choices().at(-1).onPress());
+  assert.equal(choices()[0].label, "@Zoe");
+  await act(() => choices()[0].onPress());
+  assert.equal(edits.at(-1), "@Zoe ");
+  assert.deepEqual(app.opened.at(-1), { rpc: "channel.worker-mention-role",
+    input: { agentId, provider: "builder", root: hex(42), channel: payments.channel } });
+  await render("@al", true);
+  assert.equal(choices()[0].label, "@Alice");
 });
 
 test("mention pills in personal assistant chats insert references only, for the exactly mapped workspace", async (t) => {
@@ -1322,7 +1356,8 @@ test("mention pills in personal assistant chats insert references only, for the 
   }
   agent.provider = "codex";
   role = "guest";
-  await none("guest role")();
+  await render("@");
+  assert.match(choices()[0].label, /Unavailable · Retry/);
   role = "member";
   agent.workspaceId = "elsewhere";
   await none("agent in another workspace")();
@@ -1456,4 +1491,42 @@ test("the plugin does not offer personal chat suggestions where Buzz thread sess
     { agentId: "a", workspaceId: "ws", host: { id: "host" }, layout: { compact: false }, theme })); });
   // A thread session keeps its `@Name` text: only private chats are reference-only.
   assert.equal(view.root.findAllByType("ComposerPill").length, 1);
+});
+
+test("a draft needs its own channel before first send and rechecks selection", async t => {
+  const { CHANNEL_KEY, PROVIDER } = await import("./channels/shared/threads.mjs");
+  const items = new Map(), edits = [];
+  const draft = globalThis.draftComposer = {
+    context: "draft", agent: { provider: PROVIDER, metadata: {} }, prompt: "sample @",
+    setPrompt: value => edits.push(value), focus() {},
+  };
+  let role = "member";
+  const app = fixture({ items, pills: new Map(), rpc: async (name, input) => {
+    assert.equal(input.channel, payments.channel);
+    return name === "channel.role" ? { role } : { members: [{ pubkey: hex(8), name: "Amy", role: "member" }] };
+  } });
+  let view;
+  const render = () => act(async () => {
+    const element = React.createElement(items.get("buzz-mention").Component, { theme });
+    if (view) view.update(element); else view = create(element);
+  });
+  t.after(async () => {
+    await act(() => view.unmount());
+    delete globalThis.draftComposer;
+    app.cleanup();
+  });
+  await app.publish("channels.activity", activity);
+  await render();
+  assert.deepEqual(app.opened, [], "never guess from focus");
+  draft.agent.metadata[CHANNEL_KEY] = payments.channel;
+  await render();
+  const choose = () => act(async () => {
+    view.root.findByProps({ accessibilityLabel: "Mention Amy" }).props.onPress();
+    await new Promise(resolve => setImmediate(resolve));
+  });
+  await choose();
+  assert.deepEqual(edits, ["sample @Amy "]);
+  role = "guest";
+  await choose();
+  assert.equal(edits.length, 1);
 });

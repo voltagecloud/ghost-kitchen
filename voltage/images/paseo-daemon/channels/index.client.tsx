@@ -65,7 +65,7 @@ export function registerClient(client: PluginClientContext, useRead?: Parameters
   const cleanups = [
     contributeInbox(client, useActivity),
     contributeRecentSidebar(client),
-    client.addScreen({ id: "team-workspaces", title: "Workspaces", Component: WorkspaceScreen }),
+    client.addScreen({ id: "team-workspaces", title: "Workspaces", Component: props => <WorkspaceScreen {...props} activity={useActivity()} /> }),
     client.addSidebarHeaderItem({ id: "team-workspaces", title: "Workspaces", Component: ({ openScreen, currentScreen }) =>
       <SidebarRow icon="FolderPlus" label="Workspaces" active={currentScreen?.screenId === "team-workspaces"} onPress={() => openScreen({ screenId: "team-workspaces" })} /> }),
     ...(typeof client.addNewWorkspaceItem === "function"

@@ -25,7 +25,7 @@ const OLD_CLI_STDERR = `${JSON.stringify({
 })}\n`;
 const ok = (value) => ({ code: 0, stdout: JSON.stringify(value), stderr: "" });
 
-async function fixture({ listing } = {}) {
+async function fixture({ listing, viewer = owner } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "thread-watch-"));
   const f = {
     dir, stateFile: join(dir, "buzz-thread-watch.json"), clock: NOW * 1000,
@@ -54,13 +54,13 @@ async function fixture({ listing } = {}) {
       return ok({ agentId: id });
     }
     const line = args.join(" ");
-    if (line === `paseo workspace list --owner ${owner} --with-shared`) {
+    if (line === `paseo workspace list --owner ${viewer} --with-shared`) {
       if (f.listError) return f.listError;
       // An older CLI rejects the flag; it prints a bare array.
       const listed = f.listing();
       return Array.isArray(listed) ? { code: 1, stdout: "", stderr: OLD_CLI_STDERR } : ok(listed);
     }
-    if (line === `paseo workspace list --owner ${owner}`) {
+    if (line === `paseo workspace list --owner ${viewer}`) {
       const listed = f.listing();
       return ok(Array.isArray(listed) ? listed : listed.workspaces);
     }
@@ -95,10 +95,10 @@ async function fixture({ listing } = {}) {
       ref: (id) => ({ async setMetadata(patch) { f.onMetadata?.(f.agents.find((agent) => agent.id === id)); Object.assign(f.agents.find((agent) => agent.id === id).metadata, patch); } }),
     },
   };
-  f.threads = createThreads({ owner, exec: f.exec, home });
+  f.threads = createThreads({ owner: viewer, exec: f.exec, home });
   f.watch = (options = {}) => {
     const watch = createThreadWatch({
-      owner, providers: async () => ({ worker: { extends: "acp", command: ["buzz", "acp-bridge"] } }), threads: f.threads, stateFile: f.stateFile, exec: f.exec, now: () => f.clock, intervalMs: 3_600_000, maxLive: MAX_LIVE,
+      owner: viewer, providers: async () => ({ worker: { extends: "acp", command: ["buzz", "acp-bridge"] } }), threads: f.threads, stateFile: f.stateFile, exec: f.exec, now: () => f.clock, intervalMs: 3_600_000, maxLive: MAX_LIVE,
       log: (line) => f.logs.push(line), ...options,
     });
     // Attach through the same path the plugin uses, without starting a timed tick.
@@ -1417,4 +1417,40 @@ test("unreaped readers cap startup work and late replies cannot change the check
   await adaptThreadRecords(f.dir, true);
   await adaptThreadRecords(f.dir, true);
   assert.deepEqual(JSON.parse(await readFile(marker, "utf8")).retry, []);
+});
+
+test("three member instances discover shared conversations without mentions, even across reconnect", async () => {
+  const team = { channel: shared, name: "Engineering", directory: `@${shared}`, can_post: true };
+  const authorized = new Set([owner, alice, bob]);
+  const clients = await Promise.all([owner, alice, bob, hex(9)].map(async member => {
+    const f = await fixture({ viewer: member, listing: () => ({ workspaces: [], shared: authorized.has(member) ? [team] : [] }) });
+    return { member, f };
+  }));
+  const source = clients[0].f;
+  const channelRoot = source.root(shared, NOW - 3, owner);
+  const agentRoot = source.root(shared, NOW - 2, owner);
+  source.events[shared].push({ id: hex(800), pubkey: hex(801), kind: 9, created_at: NOW - 1,
+    content: "Synthetic agent reply", tags: [["h", shared], ["e", agentRoot, "", "reply"]] });
+  const pass = async () => Promise.all(clients.map(async ({ f }) => {
+    f.events[shared] = source.events[shared];
+    const watch = f.watch();
+    await settle(watch);
+    await watch.close();
+  }));
+  await pass();
+  source.events[shared].push({ id: hex(802), pubkey: bob, kind: 9, created_at: NOW,
+    content: "Follow-up", tags: [["h", shared], ["e", channelRoot, "", "reply"]] });
+  await pass();
+  for (const { member, f } of clients) {
+    assert.deepEqual(f.imports.map(i => i.sessionId).sort(), authorized.has(member) ? [channelRoot, agentRoot] : []);
+    assert.ok(f.imports.every(i => i.cwd === home + "/workspaces/" + team.directory));
+    assert.ok(!f.calls.some(call => /messages send|paseo run/.test(call)));
+  }
+  authorized.delete(bob);
+  const before = clients[2].f.reads.length;
+  source.root(shared, NOW, owner);
+  await pass();
+  assert.equal(clients[2].f.reads.length, before);
+  assert.equal(clients[3].f.reads.length, 0);
+  assert.deepEqual(clients.map(({ f }) => f.imports.length), [3, 3, 2, 0]);
 });

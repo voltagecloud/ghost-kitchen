@@ -2,25 +2,47 @@ import { useRpc, useWorkspaces, type PluginScreenProps } from "@getpaseo/plugin/
 import { SettingsCard, SettingsAction, SettingsRow } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
 import { ScrollView } from "react-native";
-import { discoverWorkspaces, workspaceViewerRole } from "../shared/contracts";
+import { requestThread } from "./open-thread";
+import { isOrderUpWorkerText } from "../shared/threads.mjs";
+import { plainText } from "../shared/status.mjs";
+import { type ActivitySnapshot, discoverWorkspaces, workspaceViewerRole } from "../shared/contracts";
 import { WorkspaceRequestForm } from "./workspace-request";
 
 type Entry = { channel: string; name: string; directory: string; guest: boolean };
 
-function Destination({ entry, host, navigation, open }: Pick<PluginScreenProps, "host" | "navigation"> & {
+function Destination({ entry, host, navigation, open, openScreen, activity }: Pick<PluginScreenProps, "host" | "navigation" | "openScreen"> & {
+  activity?: ActivitySnapshot | null;
   entry: Entry; open(entry: Entry, go: () => void): void;
 }) {
   const [ref] = useWorkspaces({ where: w => w.hostId === host.id && !w.background && !w.archivingAt &&
     w.directory.replace(/\/+$/, "") === entry.directory });
-  return <SettingsAction label={entry.name} actionLabel="Open" disabled={!ref || !navigation}
+  const [expanded, setExpanded] = useState(false);
+  const summary = activity?.status === "live" && activity.channels.find(row =>
+    row.channel === entry.channel && row.path === entry.directory);
+  const threads = summary ? [...summary.threads, ...(summary.older ?? [])].filter(t =>
+    t.openable && !isOrderUpWorkerText(t.rootPreview) && (!t.workspace || t.workspace === summary.slug)) : [];
+  return <><SettingsAction label={entry.name} actionLabel="Open" disabled={!ref || !navigation}
     hint={!navigation ? "Update Paseo to open here." : !ref ? "Waiting for hosted sync. Check again shortly." :
       entry.guest ? "Guest · read only" : entry.directory.endsWith("/@" + entry.channel) ?
       "Open now. For pending team approval, use Workspace requests → Invited workspaces on your personal host." : "Open without changing membership."}
-    onPress={() => ref && navigation && open(entry, () => navigation.openWorkspace({ workspaceId: ref.id, serverId: host.id }))} />;
+    onPress={() => ref && navigation && open(entry, () => navigation.openWorkspace({ workspaceId: ref.id, serverId: host.id }))} />
+    {summary && threads.length > 0 && <>
+      <SettingsAction label={`Channel activity · ${threads.length}`} actionLabel={expanded ? "Hide" : "Show threads"}
+        onPress={() => setExpanded(!expanded)} />
+      {expanded && threads.map(thread => {
+        const title = plainText(thread.rootPreview || thread.lastPreview || "") || "Channel thread";
+        return <SettingsAction key={thread.root} label={title} actionLabel="Open thread" disabled={!navigation}
+          hint={new Date(thread.lastAt * 1000).toLocaleString()}
+          onPress={() => open(entry, () => requestThread(openScreen, {
+            channel: entry.channel, root: thread.root, directory: summary.directory, title,
+          }))} />;
+      })}
+    </>}
+  </>;
 }
 
 /** Discovery and returning opens never submit a membership change. */
-export function WorkspaceScreen({ host, navigation }: PluginScreenProps) {
+export function WorkspaceScreen({ host, navigation, activity, openScreen }: PluginScreenProps & { activity?: ActivitySnapshot | null }) {
   const list = useRpc(discoverWorkspaces);
   const role = useRpc(workspaceViewerRole);
   const generation = useRef(0);
@@ -54,7 +76,7 @@ export function WorkspaceScreen({ host, navigation }: PluginScreenProps) {
       {status === "busy" && <SettingsRow label="Checking workspace access…" />}
       {status === "failed" && <SettingsRow label="Workspace access could not be confirmed." />}
       {status === "ready" && !entries.length && <SettingsRow label="No workspaces yet" hint="Ask a teammate to invite you from People or create a workspace." />}
-      {status === "ready" && entries.map(entry => <Destination key={entry.directory} {...{ entry, host, navigation }} open={refresh} />)}
+      {status === "ready" && entries.map(entry => <Destination key={entry.directory} {...{ entry, host, navigation, activity, openScreen }} open={refresh} />)}
       <SettingsAction label="Refresh workspace access" disabled={status === "busy"}
         actionLabel={status === "failed" ? "Retry" : "Check again"} onPress={() => void refresh()} />
       {status === "ready" && !entries.length && <SettingsAction label="Continue without a workspace" actionLabel="Skip for now" onPress={() => setStatus("skipped")} />}
