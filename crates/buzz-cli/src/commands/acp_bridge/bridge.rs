@@ -1063,7 +1063,8 @@ impl<R: BridgeRelay> Bridge<R> {
         if session.channel.is_none() {
             return self.resolve_prompt_route(id, session_id, text).await;
         }
-        self.begin_prompt(id, session_id, text.clone(), text);
+        let replay = text.clone_without_images();
+        self.begin_prompt(id, session_id, text, replay);
         Ok(())
     }
 
@@ -1099,16 +1100,19 @@ impl<R: BridgeRelay> Bridge<R> {
         };
         // Older managers may omit recovery guidance. Only an explicit
         // no-checkpoint refusal rules out a manual same-thread retry.
-        let command = parse_recovery(&text.text).filter(|(command, _)| {
-            *command != Recovery::SameThread || !session.ended.as_deref().is_some_and(no_checkpoint)
-        });
-        let body = match command {
+        let command = parse_recovery(&text.text)
+            .filter(|(command, _)| {
+                *command != Recovery::SameThread
+                    || !session.ended.as_deref().is_some_and(no_checkpoint)
+            })
+            .map(|(command, rest)| (command, rest.to_owned()));
+        let body = match &command {
             Some((_, rest))
                 if !rest.is_empty() || !text.images.is_empty() || !text.context.is_empty() =>
             {
                 Some(Prompt {
-                    text: rest.to_owned(),
-                    ..text.clone()
+                    text: rest.clone(),
+                    ..text
                 })
             }
             Some(_) => session.recovery.latest(),
@@ -1132,7 +1136,8 @@ impl<R: BridgeRelay> Bridge<R> {
                 wire::available_commands(&[]),
             ))
             .await?;
-            self.begin_prompt(id, session_id, body.clone(), body);
+            let replay = body.clone_without_images();
+            self.begin_prompt(id, session_id, body, replay);
             return Ok(());
         }
         // A new root posts where the working directory routes now: a moved
@@ -1211,17 +1216,15 @@ impl<R: BridgeRelay> Bridge<R> {
         }
         session.ended = None;
         session.recovery.clear_submissions();
-        let posted = match (session.root.take(), session.channel) {
-            (Some(old_root), Some(channel)) => Prompt {
-                text: format!(
-                    "{}\n\nPrevious thread (its agent session ended): {}",
-                    body.text,
-                    message_link(channel, &old_root)
-                ),
-                ..body.clone()
-            },
-            _ => body.clone(),
-        };
+        let replay = body.clone_without_images();
+        let mut posted = body;
+        if let (Some(old_root), Some(channel)) = (session.root.take(), session.channel) {
+            posted.text = format!(
+                "{}\n\nPrevious thread (its agent session ended): {}",
+                posted.text,
+                message_link(channel, &old_root)
+            );
+        }
         session.channel = Some(route.channel);
         session.workspace = route.workspace;
         self.send(wire::session_update(
@@ -1229,7 +1232,7 @@ impl<R: BridgeRelay> Bridge<R> {
             wire::available_commands(&[]),
         ))
         .await?;
-        self.begin_prompt(id, session_id, posted, body);
+        self.begin_prompt(id, session_id, posted, replay);
         Ok(())
     }
 
@@ -1277,10 +1280,8 @@ impl<R: BridgeRelay> Bridge<R> {
         session.generation += 1;
         session.streamed.clear();
         session.deferred.clear();
-        let replay = Some(Prompt {
-            images: Vec::new(),
-            ..user_text
-        });
+        user_text.images.clear();
+        let replay = Some(user_text);
         session.pending = Some(PendingPrompt::awaiting_relay(
             id,
             session.generation,
@@ -1871,15 +1872,16 @@ impl<R: BridgeRelay> Bridge<R> {
             match frames::decode_telemetry(&self.scope, &event) {
                 Ok(events) => {
                     for observer_event in events {
-                        if self.accepts_telemetry(&observer_event) {
-                            if let Some(channel) = observer_event
-                                .channel_id
-                                .as_deref()
-                                .and_then(|channel| channel.parse().ok())
-                            {
-                                self.on_signal(frames::signal_of(observer_event), channel)
-                                    .await?;
-                            }
+                        let Some(channel) = observer_event
+                            .channel_id
+                            .as_deref()
+                            .and_then(|channel| channel.parse().ok())
+                        else {
+                            continue;
+                        };
+                        let signal = frames::signal_of(observer_event);
+                        if self.accepts_signal(&signal, channel) {
+                            self.on_signal(signal, channel).await?;
                         }
                     }
                 }
@@ -1893,11 +1895,9 @@ impl<R: BridgeRelay> Bridge<R> {
             || kind == buzz_core::kind::KIND_STREAM_MESSAGE_V2
         {
             if self.loading.values().any(|load| !load.overflowed) {
-                let bytes = self.history_live_bytes.saturating_add(
-                    serde_json::to_vec(&event)
-                        .map_err(|error| CliError::Other(error.to_string()))?
-                        .len(),
-                );
+                let bytes = self
+                    .history_live_bytes
+                    .saturating_add(serialized_json_len(&event)?);
                 if self.history_live.len() >= 1024 || bytes > HISTORY_LIVE_BYTES {
                     // Only snapshots overlapping this gap are invalid. Keep the
                     // bridge and its existing prompt/cancellation paths alive.
@@ -1916,14 +1916,16 @@ impl<R: BridgeRelay> Bridge<R> {
         Ok(())
     }
 
-    fn accepts_telemetry(&self, event: &frames::ObserverEvent) -> bool {
-        let signal = frames::signal_of(event.clone());
+    fn accepts_signal(&self, signal: &Signal, channel: uuid::Uuid) -> bool {
         self.sessions.values().any(|session| {
+            if session.channel != Some(channel) {
+                return false;
+            }
             let Some(submitted) = session.pending.as_ref().and_then(PendingPrompt::submitted)
             else {
                 return false;
             };
-            let owns = match &signal {
+            match signal {
                 Signal::Liveness { turn_id, .. } if submitted.turn_id().is_some() => {
                     submitted.turn_id() == Some(turn_id.as_str())
                 }
@@ -1934,16 +1936,14 @@ impl<R: BridgeRelay> Bridge<R> {
                     .cancel
                     .as_ref()
                     .is_some_and(|cancel| &cancel.request_id == request_id),
-                _ => event
-                    .turn_id
-                    .as_deref()
-                    .is_some_and(|turn| submitted.turn_id() == Some(turn)),
-            };
-            owns && event
-                .channel_id
-                .as_deref()
-                .and_then(|channel| channel.parse().ok())
-                == session.channel
+                Signal::TurnCompleted { turn_id, .. }
+                | Signal::TurnFailed { turn_id, .. }
+                | Signal::Update { turn_id, .. }
+                | Signal::StopReason { turn_id, .. } => {
+                    submitted.turn_id() == Some(turn_id.as_str())
+                }
+                Signal::Ignored => false,
+            }
         })
     }
     /// Find the session whose current prompt is running `turn_id`.
@@ -2809,4 +2809,55 @@ fn cancel_failed(error: &CliError) -> String {
     format!(
         "could not deliver the cancel request to the agent ({error}); the turn may still be running in Buzz"
     )
+}
+
+/// Zero-allocation `std::io::Write` sink that counts serialized byte length.
+#[derive(Default)]
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_len<T: serde::Serialize>(value: &T) -> Result<usize, CliError> {
+    let mut counter = ByteCounter::default();
+    serde_json::to_writer(&mut counter, value)
+        .map_err(|error| CliError::Other(error.to_string()))?;
+    Ok(counter.0)
+}
+
+#[cfg(test)]
+mod byte_counter_tests {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind};
+
+    #[test]
+    fn byte_counter_matches_to_vec_len_for_json_and_events() {
+        let samples = [
+            json!(null),
+            json!({}),
+            json!({"a": 1, "b": "hello \"world\" é 🚀", "c": [1, 2, 3]}),
+        ];
+        for sample in &samples {
+            assert_eq!(
+                serialized_json_len(sample).unwrap(),
+                serde_json::to_vec(sample).unwrap().len()
+            );
+        }
+        let keys = Keys::generate();
+        let event = EventBuilder::new(Kind::Custom(9), "hello\nworld \"quoted\"")
+            .sign_with_keys(&keys)
+            .unwrap();
+        assert_eq!(
+            serialized_json_len(&event).unwrap(),
+            serde_json::to_vec(&event).unwrap().len()
+        );
+    }
 }

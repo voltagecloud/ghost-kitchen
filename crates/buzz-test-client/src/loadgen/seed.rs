@@ -10,8 +10,8 @@ use reqwest::StatusCode;
 use serde_json::json;
 
 use super::identity::{self, Role};
-use super::net::{http_reason, truncate, Net};
-use super::scenario::{Community, Member, Members, Scenario};
+use super::net::{http_reason, truncate, Net, SubmitAck};
+use super::scenario::{Community, Members, Scenario};
 use super::stats::{Op, Snapshot, Stats};
 
 /// Content prefix of seeded thread roots; `run` finds roots by it.
@@ -36,14 +36,15 @@ pub async fn seed(scenario: &Scenario, net: &Net, stats: &Arc<Stats>) -> anyhow:
         .shape
         .private_channels
         .then(|| scenario.channel_members());
-    for community in scenario.communities() {
+    let communities = scenario.communities();
+    for community in &communities {
         let owner = identity::keys(&scenario.run_id, Role::Owner, community.index);
         if let Some(host) = &community.host {
             provision(scenario, net, host, &owner).await?;
         }
-        create_channels(scenario, net, &community, &owner).await?;
+        create_channels(scenario, net, community, &owner).await?;
         if let Some(members) = &members {
-            let ensured = add_members(scenario, net, &community, &owner, members).await?;
+            let ensured = add_members(scenario, net, community, &owner, members).await?;
             eprintln!(
                 "seed: community {} memberships ensured ({ensured} people)",
                 community.index
@@ -55,7 +56,6 @@ pub async fn seed(scenario: &Scenario, net: &Net, stats: &Arc<Stats>) -> anyhow:
         );
     }
 
-    let communities = scenario.communities();
     let started = Instant::now();
     let before = stats.snapshot();
     let (roots, rest) = plan_posts(scenario);
@@ -200,10 +200,18 @@ async fn provision_host(
             http_reason(status, &text)
         );
     }
-    let owned: serde_json::Value = serde_json::from_str(&text)?;
-    let owns = owned["communities"]
-        .as_array()
-        .is_some_and(|list| list.iter().any(|c| c["host"] == host));
+    #[derive(serde::Deserialize)]
+    struct OwnedCommunity {
+        #[serde(default)]
+        host: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct OwnedCommunities {
+        #[serde(default)]
+        communities: Vec<OwnedCommunity>,
+    }
+    let owned: OwnedCommunities = serde_json::from_str(&text)?;
+    let owns = owned.communities.iter().any(|c| c.host == host);
     if !owns {
         anyhow::bail!(
             "provision {host}: it already exists and is not owned by this run's fixture owner \
@@ -260,30 +268,38 @@ async fn add_members(
     members: &Members,
 ) -> anyhow::Result<usize> {
     let run_id = &scenario.run_id;
+    let mut pubkeys: HashMap<(Role, usize), Arc<str>> = HashMap::new();
     let mut adds = Vec::new();
     for (channel, list) in members[community.index].iter().enumerate() {
-        let mut people: Vec<Keys> = list
-            .iter()
-            .map(|m| identity::keys(run_id, m.role, m.index))
-            .collect();
+        let mut people: Vec<Arc<str>> = Vec::with_capacity(list.len());
+        for m in list {
+            let hex = pubkeys.entry((m.role, m.index)).or_insert_with(|| {
+                Arc::from(
+                    identity::keys(run_id, m.role, m.index)
+                        .public_key()
+                        .to_hex(),
+                )
+            });
+            people.push(Arc::clone(hex));
+        }
         if community.index == 0 && channel == 0 && scenario.hot_thread.enabled() {
-            people.push(hot_root_keys(run_id));
-            people.extend(
-                (0..scenario.peak().hot_authors)
-                    .map(|i| identity::keys(run_id, Role::HotAuthor, i)),
-            );
+            people.push(Arc::from(hot_root_keys(run_id).public_key().to_hex()));
+            people.extend((0..scenario.peak().hot_authors).map(|i| {
+                Arc::from(
+                    identity::keys(run_id, Role::HotAuthor, i)
+                        .public_key()
+                        .to_hex(),
+                )
+            }));
         }
         let id = identity::channel_id(run_id, community.index, channel);
         for chunk in people.chunks(MAX_ADDS_PER_EVENT) {
-            adds.push((
-                id.clone(),
-                chunk.iter().map(|k| k.public_key().to_hex()).collect(),
-            ));
+            adds.push((id.clone(), chunk.to_vec()));
         }
     }
     let named: usize = adds
         .iter()
-        .map(|(_, p): &(String, Vec<String>)| p.len())
+        .map(|(_, p): &(String, Vec<Arc<str>>)| p.len())
         .sum();
     let failures: Vec<String> = stream::iter(adds)
         .map(|(channel, people)| async move {
@@ -314,9 +330,10 @@ async fn put_users(
     community: &Community,
     owner: &Keys,
     channel: &str,
-    people: &[String],
+    people: &[Arc<str>],
 ) -> anyhow::Result<()> {
-    let tags = std::iter::once(tag(["h", channel])).chain(people.iter().map(|p| tag(["p", p])));
+    let tags =
+        std::iter::once(tag(["h", channel])).chain(people.iter().map(|p| tag(["p", p.as_ref()])));
     let event = EventBuilder::new(Kind::Custom(9000), "")
         .tags(tags)
         .sign_with_keys(owner)?;
@@ -332,9 +349,9 @@ async fn put_users(
     if !status.is_success() {
         anyhow::bail!("{}", http_reason(status, &body));
     }
-    let reply: serde_json::Value = serde_json::from_str(&body)?;
-    let message = reply["message"].as_str().unwrap_or_default();
-    if reply["accepted"].as_bool() != Some(true) || message.contains("\"rejected\"") {
+    let reply: SubmitAck = serde_json::from_str(&body)?;
+    let message = reply.message.as_deref().unwrap_or_default();
+    if !reply.accepted || message.contains("\"rejected\"") {
         anyhow::bail!("rejected: {}", truncate(message));
     }
     Ok(())
@@ -368,8 +385,21 @@ fn hot_key(scenario: &Scenario) -> (usize, usize, usize) {
 /// root directly, so they post concurrently.
 fn plan_posts(scenario: &Scenario) -> (Vec<Chain>, Vec<Chain>) {
     let shape = &scenario.shape;
-    let mut roots = Vec::new();
-    let mut rest = Vec::new();
+    let total_channels = shape.communities * shape.channels_per_community;
+    let mut roots = Vec::with_capacity(
+        total_channels * shape.thread_roots_per_channel
+            + usize::from(scenario.hot_thread.enabled()),
+    );
+    let mut rest = Vec::with_capacity(
+        total_channels
+            * (shape.history_messages_per_channel
+                + usize::from(shape.thread_depth > 0) * shape.thread_roots_per_channel)
+            + if scenario.hot_thread.enabled() {
+                scenario.hot_thread.seed_replies
+            } else {
+                0
+            },
+    );
     for community in 0..shape.communities {
         for channel in 0..shape.channels_per_community {
             for seq in 0..shape.history_messages_per_channel {
@@ -505,13 +535,29 @@ pub async fn find_roots(
     if !status.is_success() {
         anyhow::bail!("{}", http_reason(status, &body));
     }
-    let events: Vec<Event> = serde_json::from_str(&body)?;
+    let roots = parse_root_events(&body, prefix)?;
+    Ok(roots)
+}
+
+fn parse_root_events(body: &str, prefix: &str) -> anyhow::Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct RootEvent {
+        id: nostr::EventId,
+        created_at: u64,
+        content: String,
+        tags: Vec<Vec<String>>,
+    }
+    let events: Vec<RootEvent> = serde_json::from_str(body)?;
     let mut roots: Vec<(u64, String)> = events
         .into_iter()
         .filter(|e| {
-            e.content.starts_with(prefix) && !e.tags.iter().any(|t| t.kind().as_str() == "e")
+            e.content.starts_with(prefix)
+                && !e
+                    .tags
+                    .iter()
+                    .any(|t| t.first().map(String::as_str) == Some("e"))
         })
-        .map(|e| (e.created_at.as_secs(), e.id.to_hex()))
+        .map(|e| (e.created_at, e.id.to_hex()))
         .collect();
     roots.sort();
     Ok(roots.into_iter().map(|(_, id)| id).collect())
@@ -528,11 +574,16 @@ impl Post {
             let index = (self.seq * scenario.shape.communities + self.community) % humans;
             return identity::keys(run_id, Role::Human, index);
         };
-        let humans: Vec<&Member> = members[self.community][self.channel]
-            .iter()
-            .filter(|m| m.role == Role::Human)
-            .collect();
-        match humans.get(self.seq % humans.len().max(1)) {
+        let list = &members[self.community][self.channel];
+        let count = list.iter().filter(|m| m.role == Role::Human).count();
+        match (count > 0)
+            .then(|| {
+                list.iter()
+                    .filter(|m| m.role == Role::Human)
+                    .nth(self.seq % count)
+            })
+            .flatten()
+        {
             Some(m) => identity::keys(run_id, Role::Human, m.index),
             None => identity::keys(run_id, Role::Owner, self.community),
         }
@@ -1069,5 +1120,46 @@ hold_secs = 1
             .await
             .expect_err("a missing community is not an existing channel");
         assert!(err.to_string().contains("does not exist"), "{err}");
+    }
+
+    #[test]
+    fn parse_root_events_rejects_malformed_id_and_missing_tags() {
+        let valid_id = "ab".repeat(32);
+        let good = json!([
+            {
+                "id": valid_id.to_uppercase(),
+                "created_at": 100,
+                "content": "seed-root-0",
+                "tags": [["h", "chan-1"]],
+            },
+            {
+                "id": "cd".repeat(32),
+                "created_at": 101,
+                "content": "seed-root-reply",
+                "tags": [["h", "chan-1"], ["e", valid_id]],
+            }
+        ])
+        .to_string();
+        assert_eq!(
+            parse_root_events(&good, "seed-root-").unwrap(),
+            vec![valid_id.clone()]
+        );
+
+        let bad_id = json!([{
+            "id": "bad",
+            "created_at": 100,
+            "content": "seed-root-0",
+            "tags": [],
+        }])
+        .to_string();
+        assert!(parse_root_events(&bad_id, "seed-root-").is_err());
+
+        let missing_tags = json!([{
+            "id": valid_id,
+            "created_at": 100,
+            "content": "seed-root-0",
+        }])
+        .to_string();
+        assert!(parse_root_events(&missing_tags, "seed-root-").is_err());
     }
 }

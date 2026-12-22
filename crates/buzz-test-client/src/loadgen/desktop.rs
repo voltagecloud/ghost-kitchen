@@ -9,6 +9,7 @@
 //! task per client. See `perf/LOADGEN.md` for the model and what it omits.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -105,18 +106,35 @@ pub(super) struct Req {
     pub(super) route: Route,
 }
 
+/// Serializes a slice of string-like handles (`&[Arc<str>]` or `&[String]`) as a
+/// JSON array of strings without copying into `Vec<String>` or needing `serde/rc`.
+struct StrSlice<'a, S>(&'a [S]);
+
+impl<S: AsRef<str>> serde::Serialize for StrSlice<'_, S> {
+    fn serialize<Ser: serde::Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for item in self.0 {
+            seq.serialize_element(item.as_ref())?;
+        }
+        seq.end()
+    }
+}
+
 impl Req {
-    fn frame(&self) -> Value {
-        let mut frame = vec![json!("REQ"), json!(self.id)];
-        frame.extend(self.filters.iter().cloned());
+    fn frame(self) -> Value {
+        let mut frame = Vec::with_capacity(2 + self.filters.len());
+        frame.push(Value::String("REQ".to_owned()));
+        frame.push(Value::String(self.id));
+        frame.extend(self.filters);
         Value::Array(frame)
     }
 
     /// A route whose replay counts as cut whatever it sends: a live-only
     /// channel batch over more than ten channels replays nothing itself.
     fn cut_by_design(&self) -> bool {
-        let live_only =
-            self.route == Route::Channels && self.filters.iter().all(|f| f["limit"] == json!(0));
+        let live_only = self.route == Route::Channels
+            && self.filters.iter().all(|f| f["limit"].as_u64() == Some(0));
         let scope: usize = self
             .filters
             .iter()
@@ -132,14 +150,14 @@ pub(super) fn limited(cut_by_design: bool, events: usize) -> bool {
     cut_by_design || events >= REPLAY_LIMIT
 }
 
-fn channel_filter(ids: &[String], since: u64, limit: usize) -> Value {
-    json!({"kinds": CHANNEL_KINDS, "#h": ids, "since": since, "limit": limit})
+fn channel_filter<S: AsRef<str>>(ids: &[S], since: u64, limit: usize) -> Value {
+    json!({"kinds": CHANNEL_KINDS, "#h": StrSlice(ids), "since": since, "limit": limit})
 }
 
 /// The global subscriptions: profiles, membership and, while the client
 /// watches anyone's presence, a live-only presence route over those
 /// `presence` authors.
-fn global_reqs(viewer: &str, presence: &[String], since: u64) -> Vec<Req> {
+fn global_reqs<S: AsRef<str>>(viewer: &str, presence: &[S], since: u64) -> Vec<Req> {
     let limit = REPLAY_LIMIT;
     let mut reqs = vec![
         Req {
@@ -166,7 +184,7 @@ fn global_reqs(viewer: &str, presence: &[String], since: u64) -> Vec<Req> {
         reqs.push(Req {
             id: "presence".into(),
             filters: vec![
-                json!({"kinds": [KIND_PRESENCE_UPDATE], "authors": presence, "since": since, "limit": 0}),
+                json!({"kinds": [KIND_PRESENCE_UPDATE], "authors": StrSlice(presence), "since": since, "limit": 0}),
             ],
             route: Route::Presence,
         });
@@ -180,9 +198,9 @@ fn global_reqs(viewer: &str, presence: &[String], since: u64) -> Vec<Req> {
 /// channels and replays separately ([`replay_reqs`]). `limit` applies to
 /// per-channel filters: [`REPLAY_LIMIT`] on connect, 0 for a tick's
 /// replacement.
-pub(super) fn batch_reqs(
+pub(super) fn batch_reqs<S: AsRef<str>>(
     mode: DesktopMode,
-    channels: &[String],
+    channels: &[S],
     since: u64,
     limit: usize,
     generation: u64,
@@ -216,9 +234,9 @@ pub(super) fn batch_reqs(
 
 /// `current` mode's replay of more than 10 channels behind live-only
 /// batches: a REQ per 10 channels, one filter each, closed at its EOSE.
-pub(super) fn replay_reqs(
+pub(super) fn replay_reqs<S: AsRef<str>>(
     mode: DesktopMode,
-    channels: &[String],
+    channels: &[S],
     since: u64,
     generation: u64,
 ) -> Vec<Req> {
@@ -240,11 +258,11 @@ pub(super) fn replay_reqs(
 }
 
 /// Every REQ a connection sends while it establishes, in order.
-pub(super) fn connect_reqs(
+pub(super) fn connect_reqs<S: AsRef<str>>(
     mode: DesktopMode,
     viewer: &str,
-    presence: &[String],
-    channels: &[String],
+    presence: &[S],
+    channels: &[S],
     since: u64,
     generation: u64,
 ) -> Vec<Req> {
@@ -539,13 +557,50 @@ pub(super) fn tick_fetches(due: Due) -> Vec<Fetch> {
 /// starts after.
 pub(super) type Cursor = (u64, String);
 
+/// Minimal typed event fields needed to inspect a channel window page.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub(super) struct WindowEvent {
+    #[serde(default)]
+    pub(super) kind: u32,
+    #[serde(default)]
+    pub(super) pubkey: String,
+    #[serde(default)]
+    pub(super) content: String,
+    #[serde(default)]
+    pub(super) tags: Vec<Vec<String>>,
+}
+
+/// Minimal typed row fields needed to paginate roster reads.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub(super) struct RosterRow {
+    #[serde(default)]
+    pub(super) created_at: Option<u64>,
+    #[serde(default)]
+    pub(super) id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct WindowBoundsContent {
+    has_more: Option<bool>,
+    #[serde(default)]
+    next_cursor: Option<WindowCursorPayload>,
+}
+
+#[derive(serde::Deserialize)]
+struct WindowCursorPayload {
+    #[serde(default)]
+    created_at: Option<u64>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
 /// The relay's verdict on a window page: the cursor of the next page, or
 /// `None` once history is exhausted. The relay answers every window with
 /// one kind 39006 bounds event for this channel and cursor, signed by
 /// `relay` (when known); rows, aux events and summaries say nothing about
 /// exhaustion. Anything else is an error, as in the app.
 pub(super) fn window_bounds(
-    events: &[Value],
+    events: &[WindowEvent],
     channel: &str,
     cursor: Option<&Cursor>,
     relay: Option<&str>,
@@ -554,11 +609,11 @@ pub(super) fn window_bounds(
         Some((until, id)) => format!("{channel}:{until}:{id}"),
         None => format!("{channel}:head"),
     };
-    let bounds: Vec<&Value> = events
+    let bounds: Vec<&WindowEvent> = events
         .iter()
         .filter(|e| {
-            e["kind"] == json!(39006)
-                && relay.is_none_or(|r| e["pubkey"] == json!(r))
+            e.kind == 39006
+                && relay.is_none_or(|r| e.pubkey == r)
                 && has_tag(e, "h", channel)
                 && has_tag(e, "d", &suffix)
         })
@@ -566,20 +621,18 @@ pub(super) fn window_bounds(
     let [bound] = bounds[..] else {
         return Err(format!("{} window bounds for {suffix}", bounds.len()));
     };
-    let body: Value = serde_json::from_str(bound["content"].as_str().unwrap_or_default())
-        .map_err(|e| format!("window bounds: {e}"))?;
-    let has_more = body["has_more"]
-        .as_bool()
-        .ok_or("window bounds omit has_more")?;
-    let next = match &body["next_cursor"] {
-        Value::Null => None,
-        next => {
-            let until = next["created_at"].as_u64();
-            let id = next["id"].as_str().filter(|id| id.len() == 64);
+    let body: WindowBoundsContent =
+        serde_json::from_str(&bound.content).map_err(|e| format!("window bounds: {e}"))?;
+    let has_more = body.has_more.ok_or("window bounds omit has_more")?;
+    let next = match body.next_cursor {
+        None => None,
+        Some(next) => {
+            let until = next.created_at;
+            let id = next.id.filter(|id| id.len() == 64);
             let (Some(until), Some(id)) = (until, id) else {
                 return Err("window cursor is malformed".into());
             };
-            Some((until, id.to_string()))
+            Some((until, id))
         }
     };
     if has_more != next.is_some() {
@@ -594,18 +647,17 @@ pub(super) fn window_bounds(
     Ok(next)
 }
 
-fn has_tag(event: &Value, name: &str, value: &str) -> bool {
-    event["tags"].as_array().is_some_and(|tags| {
-        tags.iter()
-            .any(|t| t[0] == json!(name) && t[1] == json!(value))
+fn has_tag(event: &WindowEvent, name: &str, value: &str) -> bool {
+    event.tags.iter().any(|t| {
+        t.first().map(String::as_str) == Some(name) && t.get(1).map(String::as_str) == Some(value)
     })
 }
 
 /// The last row of a page in the relay's order (newest first, then by
 /// ascending id): the cursor of the page after it.
-pub(super) fn last_row(page: &[Value]) -> Option<(u64, &str)> {
+pub(super) fn last_row(page: &[RosterRow]) -> Option<(u64, &str)> {
     page.iter()
-        .filter_map(|e| Some((e["created_at"].as_u64()?, e["id"].as_str()?)))
+        .filter_map(|e| Some((e.created_at?, e.id.as_deref()?)))
         .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(a.1)))
 }
 
@@ -616,15 +668,92 @@ fn page_before(filter: &mut Value, (until, id): (u64, &str)) {
     filter["before_id"] = json!(id);
 }
 
-/// The events of a `/query` response: an array, or the object a read-state
-/// snapshot answers with.
-fn events(text: &str) -> serde_json::Result<Vec<Value>> {
-    match serde_json::from_str(text)? {
-        Value::Object(mut body) => {
-            serde_json::from_value(body.remove("events").unwrap_or_default())
+enum EventsField {
+    Events,
+    Ignore,
+}
+
+impl<'de> serde::Deserialize<'de> for EventsField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldVisitor;
+        impl serde::de::Visitor<'_> for FieldVisitor {
+            type Value = EventsField;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(if v == "events" {
+                    EventsField::Events
+                } else {
+                    EventsField::Ignore
+                })
+            }
         }
-        other => serde_json::from_value(other),
+        deserializer.deserialize_identifier(FieldVisitor)
     }
+}
+
+/// Streaming deserializer for `/query` responses: either `[T, ...]` or the
+/// read-state snapshot object `{"events": [T, ...], ...}`, avoiding any
+/// intermediate `Value` or `serde::Content` DOM allocation.
+struct QueryEvents<T>(Vec<T>);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for QueryEvents<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EventsVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for EventsVisitor<T> {
+            type Value = QueryEvents<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON array of events or an object with an \"events\" array")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(item) = seq.next_element::<T>()? {
+                    out.push(item);
+                }
+                Ok(QueryEvents(out))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut events: Option<Vec<T>> = None;
+                while let Some(key) = map.next_key::<EventsField>()? {
+                    match key {
+                        EventsField::Events => {
+                            if events.is_some() {
+                                return Err(serde::de::Error::duplicate_field("events"));
+                            }
+                            events = Some(map.next_value::<Vec<T>>()?);
+                        }
+                        EventsField::Ignore => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                events
+                    .map(QueryEvents)
+                    .ok_or_else(|| serde::de::Error::missing_field("events"))
+            }
+        }
+
+        deserializer.deserialize_any(EventsVisitor(std::marker::PhantomData))
+    }
+}
+
+/// The events of a `/query` response: an array, or the object a read-state
+/// snapshot answers with, deserialized directly into `Vec<T>`.
+fn parse_events<T: serde::de::DeserializeOwned>(text: &str) -> serde_json::Result<Vec<T>> {
+    serde_json::from_str::<QueryEvents<T>>(text).map(|QueryEvents(events)| events)
 }
 
 /// Where a resumed subscription starts: [`RESUME_LAG_SECS`] before the
@@ -652,13 +781,13 @@ fn co_members(
     community: usize,
     me: usize,
     channels: &[usize],
-) -> Vec<String> {
+) -> Vec<Arc<str>> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for &channel in channels {
         for member in &directory.members[community][channel] {
             if member.role == Role::Human && member.index != me && seen.insert(member.index) {
-                out.push(directory.humans[member.index].clone());
+                out.push(Arc::clone(&directory.humans[member.index]));
                 if out.len() == PROFILE_CAP {
                     return out;
                 }
@@ -682,34 +811,38 @@ struct Reader {
     shared: Arc<Shared>,
     community: usize,
     keys: Keys,
-    viewer: String,
-    channels: Vec<String>,
-    profiles: Vec<String>,
+    viewer: Arc<str>,
+    channels: Vec<Arc<str>>,
+    profiles: Vec<Arc<str>>,
     windows: usize,
     /// The relay's own pubkey from NIP-11 `self`, the author of notices and
     /// window bounds.
-    relay: std::sync::Mutex<Option<String>>,
-    /// When the last unread repair started (Unix seconds).
-    unread_mark: std::sync::Mutex<Option<u64>>,
+    relay: tokio::sync::watch::Sender<Option<Arc<str>>>,
+    /// When the last unread repair started (Unix seconds; `0` means unset).
+    unread_mark: AtomicU64,
     ledger: std::sync::Mutex<Ledger>,
 }
 
 impl Reader {
-    /// One `POST /query`, timed as `op`. Returns the events, or `None` once
-    /// it failed (recorded) or the run is stopping (not started).
-    async fn query(&self, op: Op, filters: Value) -> Option<Vec<Value>> {
-        self.query_with(op, filters, |events| Ok(events.to_vec()))
+    /// One `POST /query`, timed as `op`, validating the response envelope and
+    /// discarding events without building a `Value` DOM.
+    async fn query_discard(&self, op: Op, filters: Value) -> bool {
+        self.query_with::<serde::de::IgnoredAny, _>(op, filters, |_| Ok(()))
             .await
+            .is_some()
     }
 
-    /// [`Reader::query`], where the response only succeeds once `check`
-    /// accepts its events.
-    async fn query_with<T>(
+    /// One `POST /query`, timed as `op`, deserializing events directly into
+    /// `Vec<E>` and passing them owned to `check`.
+    async fn query_with<E, T>(
         &self,
         op: Op,
         filters: Value,
-        check: impl FnOnce(&[Value]) -> Result<T, String>,
-    ) -> Option<T> {
+        check: impl FnOnce(Vec<E>) -> Result<T, String>,
+    ) -> Option<T>
+    where
+        E: serde::de::DeserializeOwned,
+    {
         if stopped(&self.shared) {
             return None;
         }
@@ -733,8 +866,8 @@ impl Reader {
             Ok(Ok((status, text))) if !status.is_success() => {
                 pending.err(&http_reason(status, &text))
             }
-            Ok(Ok((_, text))) => match events(&text) {
-                Ok(events) => match check(&events) {
+            Ok(Ok((_, text))) => match parse_events::<E>(&text) {
+                Ok(events) => match check(events) {
                     Ok(value) => {
                         pending.ok();
                         return Some(value);
@@ -752,7 +885,7 @@ impl Reader {
     }
 
     async fn fetch(&self, fetch: Fetch) {
-        let viewer = &self.viewer;
+        let viewer = self.viewer.as_ref();
         match fetch {
             Fetch::Nip11 => self.nip11().await,
             Fetch::Roster => {
@@ -765,8 +898,8 @@ impl Reader {
             }
             Fetch::Metadata => {
                 for ids in self.channels.chunks(PAGE) {
-                    let filter = json!([{"kinds": [39000], "#d": ids, "limit": PAGE}]);
-                    self.query(Op::DesktopMetadata, filter).await;
+                    let filter = json!([{"kinds": [39000], "#d": StrSlice(ids), "limit": PAGE}]);
+                    self.query_discard(Op::DesktopMetadata, filter).await;
                 }
             }
             Fetch::Sidebar => {
@@ -780,14 +913,16 @@ impl Reader {
                 .iter()
                 .map(|d| json!({"kinds": [30078], "authors": [viewer], "#d": [d], "limit": 1}))
                 .collect();
-                self.query(Op::DesktopSidebar, Value::Array(filters)).await;
+                self.query_discard(Op::DesktopSidebar, Value::Array(filters))
+                    .await;
             }
             Fetch::Profiles => {
                 lock(&self.ledger).owed.profiles = true;
                 let mut read = true;
                 for authors in self.profiles.chunks(PAGE) {
-                    let filter = json!([{"kinds": [0], "authors": authors, "limit": PAGE}]);
-                    read &= self.query(Op::DesktopProfiles, filter).await.is_some();
+                    let filter =
+                        json!([{"kinds": [0], "authors": StrSlice(authors), "limit": PAGE}]);
+                    read &= self.query_discard(Op::DesktopProfiles, filter).await;
                 }
                 lock(&self.ledger).owed.profiles = !read;
             }
@@ -795,14 +930,14 @@ impl Reader {
                 let authors = &self.profiles[..self.profiles.len().min(STATUS_AUTHORS)];
                 if !authors.is_empty() {
                     let filter = json!([{
-                        "kinds": [30315], "#d": ["general"], "authors": authors, "limit": authors.len(),
+                        "kinds": [30315], "#d": ["general"], "authors": StrSlice(authors), "limit": authors.len(),
                     }]);
-                    self.query(Op::DesktopStatuses, filter).await;
+                    self.query_discard(Op::DesktopStatuses, filter).await;
                 }
             }
             Fetch::Emoji => {
                 let filter = json!([{"kinds": [30030], "#d": [EMOJI_SET], "limit": PAGE}]);
-                self.query(Op::DesktopEmoji, filter).await;
+                self.query_discard(Op::DesktopEmoji, filter).await;
             }
             Fetch::Unread { snapshot } => {
                 // The snapshot and the channel repair settle separately:
@@ -811,7 +946,7 @@ impl Reader {
                     let filter = json!([{
                         "kinds": [30078], "authors": [viewer], "read_state_snapshot": 1,
                     }]);
-                    let read = self.query(Op::DesktopReadState, filter).await.is_some();
+                    let read = self.query_discard(Op::DesktopReadState, filter).await;
                     let mut ledger = lock(&self.ledger);
                     ledger.owed.snapshot = !read;
                     if !read {
@@ -825,7 +960,7 @@ impl Reader {
             }
             Fetch::Reminders => {
                 let filter = json!([{"kinds": [30300], "authors": [viewer], "limit": 201}]);
-                self.query(Op::DesktopReminders, filter).await;
+                self.query_discard(Op::DesktopReminders, filter).await;
             }
             Fetch::Window(i) => self.window(&self.channels[i]).await,
             Fetch::Thread(i) => self.thread(i).await,
@@ -834,9 +969,12 @@ impl Reader {
 
     /// The roster in pages until a short page. Whether every page was read.
     async fn roster(&self) -> bool {
-        let mut filter = json!({"kinds": [39002], "#p": [self.viewer], "limit": PAGE});
+        let mut filter = json!({"kinds": [39002], "#p": [self.viewer.as_ref()], "limit": PAGE});
         for _ in 0..MAX_ROSTER_PAGES {
-            let Some(page) = self.query(Op::DesktopRoster, json!([filter])).await else {
+            let Some(page) = self
+                .query_with::<RosterRow, _>(Op::DesktopRoster, json!([filter]), Ok)
+                .await
+            else {
                 return false;
             };
             match last_row(&page) {
@@ -850,20 +988,17 @@ impl Reader {
     /// An unread repair of the channels, one chunk after another, as the
     /// app does. Whether it all succeeded.
     async fn repair(&self) -> bool {
-        let now = unix_now();
-        let mark = lock(&self.unread_mark).replace(now);
+        let now = unix_now().max(1);
+        let prev = self.unread_mark.swap(now, Ordering::AcqRel);
+        let mark = (prev != 0).then_some(prev);
         for ids in self.channels.chunks(UNREAD_CHANNELS) {
             let mut filter = json!({
-                "kinds": [9, 40002, 40008], "#h": ids, "include_aux": true, "limit": REPLAY_LIMIT,
+                "kinds": [9, 40002, 40008], "#h": StrSlice(ids), "include_aux": true, "limit": REPLAY_LIMIT,
             });
             if let Some(mark) = mark {
                 filter["since"] = json!(mark.saturating_sub(RESUME_LAG_SECS));
             }
-            if self
-                .query(Op::DesktopUnread, json!([filter]))
-                .await
-                .is_none()
-            {
+            if !self.query_discard(Op::DesktopUnread, json!([filter])).await {
                 return false;
             }
         }
@@ -891,9 +1026,22 @@ impl Reader {
             }
             Ok(Ok((_, text))) => {
                 pending.ok();
-                let info: Value = serde_json::from_str(&text).unwrap_or_default();
-                if let Some(relay) = info["self"].as_str() {
-                    *lock(&self.relay) = Some(relay.to_string());
+                #[derive(serde::Deserialize)]
+                struct Nip11Self {
+                    #[serde(rename = "self")]
+                    pubkey: Option<String>,
+                }
+                if let Ok(Nip11Self {
+                    pubkey: Some(relay),
+                }) = serde_json::from_str(&text)
+                {
+                    self.relay.send_if_modified(|slot| {
+                        if slot.as_deref() == Some(relay.as_str()) {
+                            return false;
+                        }
+                        *slot = Some(Arc::from(relay));
+                        true
+                    });
                 }
             }
         }
@@ -903,7 +1051,7 @@ impl Reader {
     /// bounds say there are more (at most [`CATCH_UP_PAGES`]), then the
     /// channel's notices.
     async fn window(&self, channel: &str) {
-        let relay = lock(&self.relay).clone();
+        let relay = self.relay.borrow().clone();
         let mut cursor: Option<Cursor> = None;
         for _ in 0..=CATCH_UP_PAGES {
             let mut filter = json!({
@@ -915,8 +1063,8 @@ impl Reader {
             }
             let at = cursor.as_ref();
             let next = self
-                .query_with(Op::DesktopWindow, json!([filter]), |events| {
-                    window_bounds(events, channel, at, relay.as_deref())
+                .query_with::<WindowEvent, _>(Op::DesktopWindow, json!([filter]), |events| {
+                    window_bounds(&events, channel, at, relay.as_deref())
                 })
                 .await;
             match next {
@@ -925,17 +1073,18 @@ impl Reader {
             }
         }
         let mut notices = json!({"kinds": [40099], "#h": [channel], "limit": REPLAY_LIMIT});
-        if let Some(relay) = relay {
+        if let Some(relay) = relay.as_deref() {
             notices["authors"] = json!([relay]);
         }
-        self.query(Op::DesktopNotices, json!([notices])).await;
+        self.query_discard(Op::DesktopNotices, json!([notices]))
+            .await;
     }
 
     /// Refreshes open thread `i`: a seeded root in one of the open windows'
     /// channels, read by id and then its first thread window page.
     async fn thread(&self, i: usize) {
         let windows = self.windows.clamp(1, self.channels.len());
-        let channel = &self.channels[i % windows];
+        let channel = self.channels[i % windows].as_ref();
         let shared = &self.shared;
         let community = &shared.communities[self.community];
         let found = roots(shared, community, &self.keys, channel, Some(HTTP_TIMEOUT)).await;
@@ -943,14 +1092,14 @@ impl Reader {
             return;
         };
         let lookup = json!([{"ids": [root], "#h": [channel], "limit": 1}]);
-        if self.query(Op::DesktopThreadRoot, lookup).await.is_none() {
+        if !self.query_discard(Op::DesktopThreadRoot, lookup).await {
             return;
         }
         let page = json!([{
             "kinds": [9, 40002], "#h": [channel], "#e": [root], "depth_limit": 100,
             "include_aux": true, "thread_window": true, "limit": 10,
         }]);
-        self.query(Op::DesktopThreadWindow, page).await;
+        self.query_discard(Op::DesktopThreadWindow, page).await;
     }
 }
 
@@ -1130,13 +1279,20 @@ async fn run_client(shared: Arc<Shared>, global: usize, req_timeout: Duration) {
     let reader = Arc::new(Reader {
         shared: shared.clone(),
         community,
-        viewer: keys.public_key().to_hex(),
+        viewer: directory
+            .humans
+            .get(global)
+            .cloned()
+            .unwrap_or_else(|| Arc::from(keys.public_key().to_hex())),
         keys: keys.clone(),
-        channels: scenario.member_channels(community, Role::Human, global),
+        channels: indices
+            .iter()
+            .map(|&ch| Arc::clone(&directory.channels[community][ch]))
+            .collect(),
         profiles: co_members(&directory, community, global, &indices),
         windows: profile.windows.min(indices.len()),
-        relay: Default::default(),
-        unread_mark: Default::default(),
+        relay: tokio::sync::watch::channel(None).0,
+        unread_mark: AtomicU64::new(0),
         ledger: std::sync::Mutex::new(Ledger {
             owed: Owed {
                 profiles: true,
@@ -1290,22 +1446,26 @@ impl Client {
                 let Some((req, slot)) = setup.pop_front() else {
                     break;
                 };
-                if let Err(e) = conn.send_raw(&req.frame()).await {
+                let route = req.route;
+                let cut = req.cut_by_design();
+                let id = req.id.clone();
+                let frame = req.frame();
+                if let Err(e) = conn.send_raw(&frame).await {
                     break 'session disconnected(e);
                 }
-                let op = match req.route {
+                let op = match route {
                     Route::Replay => Op::DesktopReplay,
                     _ => Op::DesktopLive,
                 };
                 let waited = Waiting {
-                    route: req.route,
-                    cut: req.cut_by_design(),
+                    route,
+                    cut,
                     slot,
                     events: 0,
                     pending: stats.begin(op),
                     sent: Instant::now(),
                 };
-                waiting.insert(req.id, waited);
+                waiting.insert(id, waited);
             }
 
             let due = [
@@ -1437,15 +1597,21 @@ impl Client {
                 waiting.values().any(overdue),
                 self.req_timeout,
             );
-            let timed_out: Vec<String> = waiting
-                .iter()
-                .filter(|(_, w)| !deferring && overdue(w))
-                .map(|(id, _)| id.clone())
-                .collect();
             // A REQ whose EOSE came late timed out, whatever the backlog
             // still holds.
             let mut expired = late;
-            expired.extend(timed_out.iter().filter_map(|id| waiting.remove_entry(id)));
+            if !deferring && !waiting.is_empty() {
+                let timed_out: Vec<String> = waiting
+                    .iter()
+                    .filter(|(_, w)| overdue(w))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                expired.extend(
+                    timed_out
+                        .into_iter()
+                        .filter_map(|id| waiting.remove_entry(&id)),
+                );
+            }
             for (id, w) in expired {
                 w.pending.err("EOSE timeout");
                 if w.route == Route::Replay || w.slot.is_some() {
@@ -1497,6 +1663,7 @@ impl Client {
                     &shared,
                     community,
                     &reader.keys,
+                    &reader.viewer,
                     channels,
                     conn,
                     &mut self.rng,
@@ -1555,8 +1722,11 @@ impl Client {
                     }
                     self.probes += 1;
                     let id = format!("probe-{}", self.probes);
-                    let req =
-                        json!(["REQ", id, {"kinds": [44100], "#p": [reader.viewer], "limit": 0}]);
+                    let req = json!([
+                        "REQ",
+                        id,
+                        {"kinds": [44100], "#p": [reader.viewer.as_ref()], "limit": 0}
+                    ]);
                     if let Err(e) = conn.send_raw(&req).await {
                         break disconnected(e);
                     }
@@ -1942,17 +2112,22 @@ mod tests {
         std::iter::repeat_n(c, 64).collect()
     }
 
-    fn bound(d: &str, content: Value) -> Value {
-        json!({
-            "kind": 39006, "pubkey": "relay", "content": content.to_string(),
-            "tags": [["d", d], ["h", "c0"]],
-        })
+    fn bound(d: &str, content: Value) -> WindowEvent {
+        WindowEvent {
+            kind: 39006,
+            pubkey: "relay".into(),
+            content: content.to_string(),
+            tags: vec![vec!["d".into(), d.into()], vec!["h".into(), "c0".into()]],
+        }
     }
 
     #[test]
     fn window_pages_follow_the_relays_bounds() {
         let next = json!({"has_more": true, "next_cursor": {"created_at": 1000, "id": hex('b')}});
-        let row = json!({"kind": 9, "created_at": 1000, "id": hex('a')});
+        let row = WindowEvent {
+            kind: 9,
+            ..WindowEvent::default()
+        };
         let head = [row.clone(), bound("c0:head", next.clone())];
         let cursor = (1000, hex('b'));
         assert_eq!(
@@ -1987,13 +2162,60 @@ mod tests {
     }
 
     #[test]
+    fn window_bounds_typed_json_deserialization_parity() {
+        let next = json!({"has_more": true, "next_cursor": {"created_at": 1000, "id": hex('b')}});
+        let payload = json!([
+            {"kind": 9, "created_at": 1000, "id": hex('a'), "extra_ignored": [1, 2, 3]},
+            {
+                "kind": 39006,
+                "pubkey": "relay",
+                "content": next.to_string(),
+                "tags": [["d", "c0:head"], ["h", "c0"]],
+                "sig": "deadbeef"
+            }
+        ])
+        .to_string();
+        let parsed: Vec<WindowEvent> = parse_events(&payload).expect("typed parse");
+        assert_eq!(
+            window_bounds(&parsed, "c0", None, Some("relay")),
+            Ok(Some((1000, hex('b'))))
+        );
+    }
+
+    #[test]
+    fn query_discard_validates_array_and_snapshot_envelopes() {
+        assert_eq!(
+            parse_events::<serde::de::IgnoredAny>(r#"[{"id":"a","kind":9},{"id":"b"}]"#)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            parse_events::<serde::de::IgnoredAny>(
+                r#"{"snapshot_at":123,"events":[{"id":"a"}],"extra":{"nested":[1,2]}}"#
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert!(parse_events::<serde::de::IgnoredAny>(r#"{"snapshot_at":123}"#).is_err());
+        assert!(parse_events::<serde::de::IgnoredAny>(r#"{"events":"not-an-array"}"#).is_err());
+        assert!(parse_events::<serde::de::IgnoredAny>(r#"{"events":null,"events":[]}"#).is_err());
+        assert!(parse_events::<serde::de::IgnoredAny>(r#"{"events":[],"events":[]}"#).is_err());
+        assert!(parse_events::<serde::de::IgnoredAny>("null").is_err());
+        assert!(parse_events::<serde::de::IgnoredAny>("[{\"broken\":").is_err());
+    }
+
+    #[test]
     fn the_last_row_is_the_oldest_then_the_highest_id() {
-        let page = [
-            json!({"created_at": 1000, "id": "b"}),
-            json!({"created_at": 999, "id": "a"}),
-            json!({"created_at": 999, "id": "c"}),
-            json!({"created_at": 1001, "id": "z"}),
-        ];
+        let raw = json!([
+            {"created_at": 1000, "id": "b"},
+            {"created_at": 999, "id": "a"},
+            {"created_at": 999, "id": "c"},
+            {"created_at": 1001, "id": "z"},
+        ])
+        .to_string();
+        let page: Vec<RosterRow> = parse_events(&raw).unwrap();
         assert_eq!(last_row(&page), Some((999, "c")));
         assert_eq!(last_row(&[]), None);
     }

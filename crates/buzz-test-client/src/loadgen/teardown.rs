@@ -124,9 +124,14 @@ async fn teardown_community(
     if !status.is_success() {
         return Err(format!("delete {host}: {}", http_reason(status, &text)));
     }
-    let accepted: serde_json::Value = serde_json::from_str(&text)
+    #[derive(serde::Deserialize)]
+    struct DeleteAck {
+        #[serde(default)]
+        status: Option<String>,
+    }
+    let accepted: DeleteAck = serde_json::from_str(&text)
         .map_err(|e| format!("delete {host}: unreadable response: {e}"))?;
-    let stage = accepted["status"].as_str().unwrap_or("unknown").to_string();
+    let stage = accepted.status.unwrap_or_else(|| "unknown".to_string());
     Ok(Outcome::Requested(stage))
 }
 

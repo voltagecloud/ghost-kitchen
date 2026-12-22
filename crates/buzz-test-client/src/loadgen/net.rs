@@ -1,5 +1,6 @@
 //! Connection helpers that honor the scenario's `connect_addr` override.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -9,6 +10,15 @@ use nostr::{Event, JsonUtil, Keys, Tag};
 
 use super::identity;
 use super::scenario::{Community, Scenario};
+
+/// Minimal typed reply for HTTP `/events` acknowledgements.
+#[derive(serde::Deserialize)]
+pub(super) struct SubmitAck {
+    #[serde(default)]
+    pub(super) accepted: bool,
+    #[serde(default)]
+    pub(super) message: Option<String>,
+}
 
 /// Shared endpoints for one shard. When `connect_addr` is set, community hosts
 /// resolve to it and are dialled in plaintext there, while requests are still
@@ -73,16 +83,16 @@ impl Net {
 
     /// The URL to send a request signed for `url` to: plain `http://` for a
     /// community host dialled at `connect_addr`, otherwise `url` itself.
-    fn transport_url(&self, url: &str) -> String {
+    fn transport_url<'a>(&self, url: &'a str) -> Cow<'a, str> {
         match url.strip_prefix("https://") {
             Some(rest)
                 if self
                     .plaintext_hosts
                     .contains(rest.split(['/', '?']).next().unwrap_or_default()) =>
             {
-                format!("http://{rest}")
+                Cow::Owned(format!("http://{rest}"))
             }
-            _ => url.to_string(),
+            _ => Cow::Borrowed(url),
         }
     }
 
@@ -93,19 +103,19 @@ impl Net {
         base: &str,
         path: &str,
         body: Vec<u8>,
-        auth_tag: Option<&Tag>,
+        auth_tag_json: Option<&str>,
     ) -> anyhow::Result<(reqwest::StatusCode, String)> {
         let url = format!("{base}{path}");
         let mut request = self
             .http
-            .post(self.transport_url(&url))
+            .post(self.transport_url(&url).as_ref())
             .header(
                 "Authorization",
                 identity::nip98_header(keys, "POST", &url, &body),
             )
             .header("Content-Type", "application/json");
-        if let Some(tag) = auth_tag {
-            request = request.header("x-auth-tag", serde_json::to_string(tag.as_slice())?);
+        if let Some(tag_json) = auth_tag_json {
+            request = request.header("x-auth-tag", tag_json);
         }
         let response = request.body(body).send().await?;
         let status = response.status();
@@ -120,7 +130,7 @@ impl Net {
     ) -> anyhow::Result<(reqwest::StatusCode, String)> {
         let response = self
             .http
-            .get(self.transport_url(url))
+            .get(self.transport_url(url).as_ref())
             .header(
                 "Authorization",
                 identity::nip98_header(keys, "GET", url, &[]),
@@ -133,9 +143,10 @@ impl Net {
 
     /// `GET {base}/` for the relay's NIP-11 information document.
     pub async fn relay_info(&self, base: &str) -> anyhow::Result<(reqwest::StatusCode, String)> {
+        let url = format!("{base}/");
         let response = self
             .http
-            .get(self.transport_url(&format!("{base}/")))
+            .get(self.transport_url(&url).as_ref())
             .header("Accept", "application/nostr+json")
             .send()
             .await?;
@@ -149,7 +160,7 @@ impl Net {
         keys: &Keys,
         community: &Community,
         event: &Event,
-        auth_tag: Option<&Tag>,
+        auth_tag_json: Option<&str>,
     ) -> anyhow::Result<()> {
         let (status, body) = self
             .post(
@@ -157,15 +168,15 @@ impl Net {
                 &community.http_url,
                 "/events",
                 event.as_json().into_bytes(),
-                auth_tag,
+                auth_tag_json,
             )
             .await?;
         if !status.is_success() {
             anyhow::bail!("{}", http_reason(status, &body));
         }
-        let value: serde_json::Value = serde_json::from_str(&body)?;
-        if value["accepted"].as_bool() != Some(true) {
-            anyhow::bail!("rejected: {}", value["message"].as_str().unwrap_or(&body));
+        let ack: SubmitAck = serde_json::from_str(&body)?;
+        if !ack.accepted {
+            anyhow::bail!("rejected: {}", ack.message.as_deref().unwrap_or(&body));
         }
         Ok(())
     }

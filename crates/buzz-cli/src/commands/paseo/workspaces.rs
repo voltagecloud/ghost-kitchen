@@ -119,42 +119,105 @@ pub(crate) fn marked(event: &Event) -> bool {
     tags.len() == 1 && tags[0].as_slice() == ["buzz-paseo", "workspace"]
 }
 
+/// Borrowed view over a channel metadata event (`nostr::Event` or JSON `Value`),
+/// letting callers that already hold typed `Event`s avoid `serde_json::to_value`.
+pub(crate) trait MetadataEvent {
+    fn is_group_metadata_for(&self, channel: Uuid) -> bool;
+    fn is_stream_or_forum(&self) -> bool;
+    fn is_archived(&self) -> bool;
+    fn channel_name_for(&self, channel: Uuid) -> Option<String>;
+}
+
+impl MetadataEvent for Value {
+    fn is_group_metadata_for(&self, channel: Uuid) -> bool {
+        self["kind"] == 39000
+            && self["tags"].as_array().is_some_and(|tags| {
+                tags.iter().any(|t| {
+                    t[0] == "d"
+                        && t[1]
+                            .as_str()
+                            .is_some_and(|s| Uuid::parse_str(s).ok() == Some(channel))
+                })
+            })
+    }
+
+    fn is_stream_or_forum(&self) -> bool {
+        let Some(tags) = self["tags"].as_array() else {
+            return false;
+        };
+        tags.iter()
+            .find(|t| t[0] == "t")
+            .is_some_and(|tag| matches!(tag[1].as_str(), Some("stream" | "forum")))
+    }
+
+    fn is_archived(&self) -> bool {
+        self["tags"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().any(|t| t[0] == "archived" && t[1] != "false"))
+    }
+
+    fn channel_name_for(&self, channel: Uuid) -> Option<String> {
+        super::channels::Channel::parse(self)
+            .filter(|c| c.id == channel)
+            .map(|c| c.name)
+    }
+}
+
+impl MetadataEvent for Event {
+    fn is_group_metadata_for(&self, channel: Uuid) -> bool {
+        self.kind.as_u16() == 39000
+            && self.tags.iter().any(|t| {
+                let parts = t.as_slice();
+                parts.first().map(String::as_str) == Some("d")
+                    && parts.get(1).and_then(|s| Uuid::parse_str(s).ok()) == Some(channel)
+            })
+    }
+
+    fn is_stream_or_forum(&self) -> bool {
+        self.tags
+            .iter()
+            .map(nostr::Tag::as_slice)
+            .find(|t| t.first().map(String::as_str) == Some("t"))
+            .is_some_and(|tag| matches!(tag.get(1).map(String::as_str), Some("stream" | "forum")))
+    }
+
+    fn is_archived(&self) -> bool {
+        self.tags.iter().any(|t| {
+            let parts = t.as_slice();
+            parts.first().map(String::as_str) == Some("archived")
+                && parts.get(1).map(String::as_str) != Some("false")
+        })
+    }
+
+    fn channel_name_for(&self, channel: Uuid) -> Option<String> {
+        let id = tag_value(self, "d").and_then(|d| Uuid::parse_str(d).ok())?;
+        if id != channel {
+            return None;
+        }
+        // Match `Channel::parse`: require a `t` tag with a value before reading `name`.
+        tag_value(self, "t")?;
+        Some(tag_value(self, "name").unwrap_or_default().to_owned())
+    }
+}
+
 /// Channel policy: a workspace needs exactly one stream or forum channel,
 /// unarchived. Returns `Some(archived)` for such a channel, None otherwise.
 /// Metadata comes from the relay's authenticated, strong kind:39000 query,
 /// never from project tags.
-pub(crate) fn channel_state(channel: Uuid, metadata: &[Value]) -> Option<bool> {
-    let matches: Vec<_> = metadata
-        .iter()
-        .filter(|e| {
-            e["kind"] == 39000
-                && e["tags"].as_array().is_some_and(|tags| {
-                    tags.iter().any(|t| {
-                        t[0] == "d"
-                            && t[1]
-                                .as_str()
-                                .is_some_and(|s| Uuid::parse_str(s).ok() == Some(channel))
-                    })
-                })
-        })
-        .collect();
-    let [event] = matches.as_slice() else {
+pub(crate) fn channel_state<M: MetadataEvent>(channel: Uuid, metadata: &[M]) -> Option<bool> {
+    let mut matches = metadata.iter().filter(|e| e.is_group_metadata_for(channel));
+    let event = matches.next()?;
+    if matches.next().is_some() {
         return None;
-    };
-    let tags = event["tags"].as_array()?;
-    let types: Vec<_> = tags.iter().filter(|t| t[0] == "t").collect();
-    types
-        .first()
-        .is_some_and(|tag| matches!(tag[1].as_str(), Some("stream" | "forum")))
-        .then(|| tags.iter().any(|t| t[0] == "archived" && t[1] != "false"))
+    }
+    event.is_stream_or_forum().then(|| event.is_archived())
 }
 
 /// The `name` of the channel's metadata, or "" when it has none.
-pub(crate) fn channel_name(channel: Uuid, metadata: &[Value]) -> String {
+pub(crate) fn channel_name<M: MetadataEvent>(channel: Uuid, metadata: &[M]) -> String {
     metadata
         .iter()
-        .find_map(|event| super::channels::Channel::parse(event).filter(|c| c.id == channel))
-        .map(|c| c.name)
+        .find_map(|event| event.channel_name_for(channel))
         .unwrap_or_default()
 }
 
@@ -170,9 +233,9 @@ fn activity_of(event: &Event) -> &'static str {
 }
 
 /// Validate one head. `archived_ok` accepts an archived channel.
-pub(crate) fn parse(
+pub(crate) fn parse<M: MetadataEvent>(
     event: &Event,
-    metadata: &[Value],
+    metadata: &[M],
     archived_ok: bool,
 ) -> Result<Workspace, String> {
     buzz_sdk::validate_project_envelope(
@@ -248,6 +311,17 @@ pub(crate) fn select_with_gateways(
     select_with_directory(owner, gateways, events, metadata, directory_name)
 }
 
+/// [`select_with_gateways`] accepting typed `nostr::Event` metadata directly,
+/// avoiding a `serde_json::to_value` round-trip when callers already hold `Event`s.
+pub(crate) fn select_with_gateways_events(
+    owner: PublicKey,
+    gateways: &[PublicKey],
+    events: &[Event],
+    metadata: &[Event],
+) -> Selection {
+    select_with_directory(owner, gateways, events, metadata, directory_name)
+}
+
 /// Whether `event` is a workspace record `owner` or a trusted gateway signed.
 pub(crate) fn signed_for(event: &Event, owner: PublicKey, gateways: &[PublicKey]) -> bool {
     let owners: Vec<_> = event
@@ -267,11 +341,11 @@ pub(crate) fn signed_for(event: &Event, owner: PublicKey, gateways: &[PublicKey]
 /// Tag naming the owner on a workspace a gateway created for it.
 const OWNER_TAG: &str = "buzz-owner";
 
-fn select_with_directory(
+fn select_with_directory<M: MetadataEvent>(
     owner: PublicKey,
     gateways: &[PublicKey],
     events: &[Event],
-    metadata: &[Value],
+    metadata: &[M],
     directory: impl Fn(&str) -> String,
 ) -> Selection {
     let mut result = Selection::default();

@@ -358,10 +358,18 @@ struct LogFile {
 /// The host's invite log, a JSON file replaced atomically on every save.
 pub(super) struct InviteLog {
     path: PathBuf,
+    max_write_bytes: usize,
+    max_read_bytes: usize,
 }
 
 const LOG_VERSION: u32 = 1;
 const MAX_LOG_ENTRIES: usize = 10_000;
+/// Maximum encoded size for new or growing invite logs (32 MiB).
+const MAX_LOG_BYTES: usize = 32 * 1024 * 1024;
+/// Hard safety cap when reading an existing log so oversized logs written by
+/// older versions can still be loaded and shrunk via removal / `converge`
+/// without allowing unbounded OOM reads (128 MiB).
+const MAX_LOG_READ_BYTES: usize = 128 * 1024 * 1024;
 
 fn log_error(what: &str) -> CliError {
     CliError::Other(format!("the invite log {what}; nothing was changed"))
@@ -369,7 +377,18 @@ fn log_error(what: &str) -> CliError {
 
 impl InviteLog {
     pub(super) fn at(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            max_write_bytes: MAX_LOG_BYTES,
+            max_read_bytes: MAX_LOG_READ_BYTES,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_limits(mut self, max_write_bytes: usize, max_read_bytes: usize) -> Self {
+        self.max_write_bytes = max_write_bytes;
+        self.max_read_bytes = max_read_bytes;
+        self
     }
 
     pub(super) fn default_path() -> Result<Self, CliError> {
@@ -380,31 +399,78 @@ impl InviteLog {
     }
 
     fn read(&self) -> Result<LogFile, CliError> {
-        match fs::read_to_string(&self.path) {
-            Ok(text) => {
-                let file: LogFile =
-                    serde_json::from_str(&text).map_err(|_| log_error("is unreadable"))?;
-                if file.version != LOG_VERSION {
-                    return Err(log_error("has an unknown version"));
-                }
-                Ok(file)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LogFile {
-                version: LOG_VERSION,
-                entries: Vec::new(),
-            }),
-            Err(_) => Err(log_error("could not be read")),
-        }
+        self.read_with_limit(self.max_read_bytes)
     }
 
+    fn read_with_limit(&self, max_read_bytes: usize) -> Result<LogFile, CliError> {
+        use std::io::Read;
+        let file = match fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LogFile {
+                    version: LOG_VERSION,
+                    entries: Vec::new(),
+                });
+            }
+            Err(_) => return Err(log_error("could not be read")),
+        };
+        let mut buf = Vec::new();
+        file.take(max_read_bytes as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| log_error("could not be read"))?;
+        if buf.len() > max_read_bytes {
+            return Err(log_error("exceeds size limit"));
+        }
+        let file: LogFile = serde_json::from_slice(&buf).map_err(|_| log_error("is unreadable"))?;
+        if file.version != LOG_VERSION {
+            return Err(log_error("has an unknown version"));
+        }
+        Ok(file)
+    }
+
+    #[cfg(test)]
     fn write(&self, file: &LogFile) -> Result<(), CliError> {
+        self.write_with_policy(file, self.max_write_bytes, self.max_read_bytes, false)
+    }
+
+    #[cfg(test)]
+    fn write_with_limit(&self, file: &LogFile, max_write_bytes: usize) -> Result<(), CliError> {
+        self.write_with_policy(file, max_write_bytes, self.max_read_bytes, false)
+    }
+
+    fn write_with_policy(
+        &self,
+        file: &LogFile,
+        max_write_bytes: usize,
+        max_read_bytes: usize,
+        allow_non_growing_removal: bool,
+    ) -> Result<(), CliError> {
         if file.entries.len() > MAX_LOG_ENTRIES {
             return Err(log_error("is full"));
+        }
+        let text = serde_json::to_vec(file).map_err(|_| log_error("could not be encoded"))?;
+        if text.len() > max_read_bytes {
+            return Err(log_error("exceeds size limit"));
+        }
+        if text.len() > max_write_bytes {
+            // Allow strictly shrinking writes (or non-growing removal state
+            // transitions) on an already-oversized log so removals and
+            // `converge` can recover it back under the limit, while never
+            // letting a write create or grow a log past `max_write_bytes`.
+            let existing_oversized = fs::metadata(&self.path)
+                .ok()
+                .and_then(|meta| usize::try_from(meta.len()).ok())
+                .filter(|&existing| existing > max_write_bytes);
+            let permitted = existing_oversized.is_some_and(|existing| {
+                text.len() < existing || (allow_non_growing_removal && text.len() == existing)
+            });
+            if !permitted {
+                return Err(log_error("exceeds size limit"));
+            }
         }
         let directory = self.path.parent().ok_or_else(|| log_error("has no path"))?;
         fs::create_dir_all(directory).map_err(|_| log_error("could not be created"))?;
         let temporary = self.path.with_extension("tmp");
-        let text = serde_json::to_vec(file).map_err(|_| log_error("could not be encoded"))?;
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -466,25 +532,43 @@ impl InviteLog {
     ) -> Result<Entry, CliError> {
         let _lock = self.lock()?;
         let mut file = self.read()?;
-        let mut entry = file
+        let previous = file
             .entries
             .iter()
             .find(|e| e.channel == channel && e.person == person)
-            .cloned()
-            .unwrap_or(Entry {
-                channel,
-                person,
-                gateways: Vec::new(),
-                pending: InvitePendingState::None,
-            });
+            .cloned();
+        let mut entry = previous.clone().unwrap_or(Entry {
+            channel,
+            person,
+            gateways: Vec::new(),
+            pending: InvitePendingState::None,
+        });
         change(&mut entry);
+        // An unfinished invite is kept even before any gateway is recorded.
+        let keep = !entry.gateways.is_empty() || entry.pending.is_invited();
+        // If the durable state for this entry is unchanged, skip the rewrite
+        // under the lock so resuming an already-durable removal on an oversized
+        // log does not stall before removing gateways.
+        if (keep && previous.as_ref() == Some(&entry)) || (!keep && previous.is_none()) {
+            return Ok(entry);
+        }
+        let allow_non_growing_removal = !keep
+            || previous.as_ref().is_some_and(|prev| {
+                entry.gateways.len() < prev.gateways.len()
+                    || (entry.pending == InvitePendingState::Removing
+                        && entry.gateways.len() <= prev.gateways.len())
+            });
         file.entries
             .retain(|e| !(e.channel == channel && e.person == person));
-        // An unfinished invite is kept even before any gateway is recorded.
-        if !entry.gateways.is_empty() || entry.pending.is_invited() {
+        if keep {
             file.entries.push(entry.clone());
         }
-        self.write(&file)?;
+        self.write_with_policy(
+            &file,
+            self.max_write_bytes,
+            self.max_read_bytes,
+            allow_non_growing_removal,
+        )?;
         Ok(entry)
     }
 

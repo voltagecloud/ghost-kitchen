@@ -1,11 +1,12 @@
 //! Presentation-only profile lookup, bounded independently of prompt handling.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use nostr::{Event, PublicKey};
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use super::bridge::BridgeRelay;
@@ -83,7 +84,7 @@ impl Names {
     ) -> Vec<PublicKey> {
         let keys: Vec<_> = keys.into_iter().collect();
         self.resolve(relay, keys.iter().copied()).await;
-        let cache = self.cache.lock().await;
+        let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         let mut agents: Vec<_> = keys
             .into_iter()
             .filter(|key| cache.get(key).is_some_and(|(_, _, agent)| *agent))
@@ -109,7 +110,7 @@ impl Names {
         let now = Instant::now();
         let mut labels = HashMap::new();
         {
-            let mut cache = self.cache.lock().await;
+            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             cache.retain(|_, (inserted, _, _)| now.duration_since(*inserted) < TTL);
             for author in &authors {
                 if let Some((_, name, _)) = cache.get(author) {
@@ -154,24 +155,33 @@ impl Names {
                     .cmp(&a.created_at)
                     .then_with(|| a.id.cmp(&b.id))
             });
-            let mut cache = self.cache.lock().await;
-            for author in batch {
-                let (name, agent) = valid
-                    .iter()
-                    .find(|event| event.pubkey == *author)
-                    .map(profile)
-                    .unwrap_or_else(|| (fallback(*author), false));
-                if cache.len() >= CACHE_CAP {
-                    if let Some(oldest) = cache
+            let resolved: Vec<(PublicKey, String, bool)> = batch
+                .iter()
+                .map(|author| {
+                    let (name, agent) = valid
                         .iter()
-                        .min_by_key(|(_, (inserted, _, _))| *inserted)
-                        .map(|(key, _)| *key)
-                    {
-                        cache.remove(&oldest);
+                        .find(|event| event.pubkey == *author)
+                        .map(profile)
+                        .unwrap_or_else(|| (fallback(*author), false));
+                    (*author, name, agent)
+                })
+                .collect();
+            {
+                let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+                let now = Instant::now();
+                for (author, name, agent) in resolved {
+                    if !cache.contains_key(&author) && cache.len() >= CACHE_CAP {
+                        if let Some(oldest) = cache
+                            .iter()
+                            .min_by_key(|(_, (inserted, _, _))| *inserted)
+                            .map(|(key, _)| *key)
+                        {
+                            cache.remove(&oldest);
+                        }
                     }
+                    cache.insert(author, (now, name.clone(), agent));
+                    labels.insert(author, name);
                 }
-                cache.insert(*author, (Instant::now(), name.clone(), agent));
-                labels.insert(*author, name);
             }
         }
         labels
@@ -257,7 +267,7 @@ mod tests {
         assert_eq!(relay.queries.load(Ordering::SeqCst), 1);
         assert_eq!(names.cached(author.public_key()), Some("x".repeat(64)));
         {
-            let _locked = names.cache.lock().await;
+            let _locked = names.cache.lock().unwrap();
             assert!(names.cached(author.public_key()).is_none());
         }
         tokio::time::advance(TTL + Duration::from_secs(1)).await;
@@ -278,6 +288,88 @@ mod tests {
                 .collect::<Vec<_>>();
             names.resolve(&relay, authors).await;
         }
-        assert_eq!(names.cache.lock().await.len(), CACHE_CAP);
+        assert_eq!(names.cache.lock().unwrap().len(), CACHE_CAP);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refreshing_existing_author_at_capacity_does_not_evict_unrelated_entry() {
+        use std::sync::Arc;
+
+        struct ConcurrentFillRelay {
+            names: Arc<Names>,
+            oldest: PublicKey,
+            target: PublicKey,
+            profile: Event,
+        }
+
+        impl BridgeRelay for ConcurrentFillRelay {
+            async fn query(&self, _filter: Value) -> Result<Vec<Event>, CliError> {
+                // Simulate a concurrent lookup populating the cache to exact
+                // capacity (including both `oldest` and `target`) while this
+                // query was in flight.
+                let mut cache = self.names.cache.lock().unwrap();
+                let base = Instant::now();
+                cache.insert(self.oldest, (base, "Oldest".to_string(), false));
+                cache.insert(
+                    self.target,
+                    (
+                        base + Duration::from_secs(1),
+                        "StaleTarget".to_string(),
+                        false,
+                    ),
+                );
+                for i in 2..CACHE_CAP {
+                    cache.insert(
+                        Keys::generate().public_key(),
+                        (
+                            base + Duration::from_secs(i as u64),
+                            format!("user-{i}"),
+                            false,
+                        ),
+                    );
+                }
+                Ok(vec![self.profile.clone()])
+            }
+            async fn prepare_prompt(
+                &self,
+                _: uuid::Uuid,
+                _: String,
+                _: Option<String>,
+            ) -> Result<Event, CliError> {
+                Err(CliError::Other("unused".into()))
+            }
+            async fn submit(&self, _: Event) -> Result<(), CliError> {
+                Err(CliError::Other("unused".into()))
+            }
+            async fn publish_ephemeral(&self, _: Event) -> Result<(), CliError> {
+                Err(CliError::Other("unused".into()))
+            }
+        }
+
+        let target = Keys::generate();
+        let target_profile =
+            EventBuilder::new(Kind::from(0), json!({"display_name":"Target"}).to_string())
+                .sign_with_keys(&target)
+                .unwrap();
+        let oldest = Keys::generate().public_key();
+        let names = Arc::new(Names::default());
+        let relay = ConcurrentFillRelay {
+            names: Arc::clone(&names),
+            oldest,
+            target: target.public_key(),
+            profile: target_profile,
+        };
+        let labels = names.resolve(&relay, [target.public_key()]).await;
+        assert_eq!(labels[&target.public_key()], "Target");
+        let cache = names.cache.lock().unwrap();
+        assert_eq!(cache.len(), CACHE_CAP);
+        assert!(
+            cache.contains_key(&oldest),
+            "refreshing an existing key at capacity must not evict an unrelated entry"
+        );
+        assert_eq!(
+            cache.get(&target.public_key()).map(|(_, n, _)| n.as_str()),
+            Some("Target")
+        );
     }
 }

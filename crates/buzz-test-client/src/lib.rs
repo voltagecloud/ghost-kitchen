@@ -152,8 +152,8 @@ impl BuzzTestClient {
         filters: Vec<Filter>,
     ) -> Result<(), TestClientError> {
         let mut msg: Vec<Value> = Vec::with_capacity(2 + filters.len());
-        msg.push(json!("REQ"));
-        msg.push(json!(sub_id));
+        msg.push(Value::String("REQ".to_owned()));
+        msg.push(Value::String(sub_id.to_owned()));
         for f in filters {
             msg.push(serde_json::to_value(&f).map_err(WsClientError::Json)?);
         }

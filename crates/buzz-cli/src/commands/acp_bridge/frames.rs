@@ -186,29 +186,31 @@ pub(crate) fn decode_own_telemetry(
 /// Verify and decrypt a telemetry frame, with batch envelopes flattened.
 fn open_frame(scope: &Scope, event: &Event) -> Result<Vec<ObserverEvent>, FrameError> {
     event.verify().map_err(|_| FrameError::BadSignature)?;
-    let outer: ObserverEvent = decrypt_observer_payload(&scope.signer, event)
+    let mut outer: ObserverEvent = decrypt_observer_payload(&scope.signer, event)
         .map_err(|e| FrameError::Decrypt(e.to_string()))?;
 
     let mut events = Vec::new();
     if outer.kind == BATCH_KIND {
-        let inner = outer
+        if let Some(inner) = outer
             .payload
-            .get("events")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        for value in inner.iter().take(MAX_BATCH_EVENTS) {
-            match serde_json::from_value::<ObserverEvent>(value.clone()) {
-                Ok(event) if event.kind != BATCH_KIND => events.push(event),
-                Ok(_) => eprintln!("acp-bridge: ignored a nested observer batch"),
-                Err(e) => eprintln!("acp-bridge: ignored a malformed observer event: {e}"),
+            .get_mut("events")
+            .and_then(Value::as_array_mut)
+        {
+            let total = inner.len();
+            let take = total.min(MAX_BATCH_EVENTS);
+            events.reserve(take);
+            for value in inner.drain(..take) {
+                match serde_json::from_value::<ObserverEvent>(value) {
+                    Ok(event) if event.kind != BATCH_KIND => events.push(event),
+                    Ok(_) => eprintln!("acp-bridge: ignored a nested observer batch"),
+                    Err(e) => eprintln!("acp-bridge: ignored a malformed observer event: {e}"),
+                }
             }
-        }
-        if inner.len() > MAX_BATCH_EVENTS {
-            eprintln!(
-                "acp-bridge: observer batch has {} events; read the first {MAX_BATCH_EVENTS}",
-                inner.len()
-            );
+            if total > MAX_BATCH_EVENTS {
+                eprintln!(
+                    "acp-bridge: observer batch has {total} events; read the first {MAX_BATCH_EVENTS}"
+                );
+            }
         }
     } else {
         events.push(outer);
@@ -435,4 +437,64 @@ pub(crate) fn cancel_turn_frame(
         .map_err(|e| CliError::Other(format!("cancel frame build failed: {e}")))?
         .sign_with_keys(&scope.signer)
         .map_err(|e| CliError::Other(format!("cancel frame signing failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::{EventBuilder, Kind};
+    use std::path::PathBuf;
+
+    fn test_scope(signer: Keys, agent: PublicKey) -> Scope {
+        Scope {
+            owner: signer.public_key(),
+            signer,
+            agent: Some(agent),
+            channel: None,
+            home: PathBuf::from("/nonexistent"),
+            paseo_code: PathBuf::from("/nonexistent/paseo-code"),
+        }
+    }
+
+    fn encrypted_frame(agent: &Keys, recipient: &PublicKey, payload: &Value) -> Event {
+        let ciphertext = encrypt_observer_payload(agent, recipient, payload).unwrap();
+        EventBuilder::new(Kind::Custom(KIND_AGENT_OBSERVER_FRAME as u16), ciphertext)
+            .sign_with_keys(agent)
+            .unwrap()
+    }
+
+    #[test]
+    fn open_frame_drains_batch_events_filters_nested_and_caps_at_max() {
+        let signer = Keys::generate();
+        let agent = Keys::generate();
+        let scope = test_scope(signer.clone(), agent.public_key());
+
+        let batch = json!({
+            "kind": "batch",
+            "payload": {
+                "events": [
+                    {"kind": "turn_started", "turnId": "t1", "payload": {"triggeringEventIds": ["e1"]}},
+                    {"kind": "batch", "payload": {"events": []}},
+                    {"notAnEvent": true},
+                    {"kind": "turn_completed", "turnId": "t1", "payload": {"outcome": "ok"}}
+                ]
+            }
+        });
+        let event = encrypted_frame(&agent, &signer.public_key(), &batch);
+        let decoded = open_frame(&scope, &event).unwrap();
+        let kinds: Vec<&str> = decoded.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["turn_started", "turn_completed"]);
+
+        // Over-cap batch reads only the first MAX_BATCH_EVENTS items.
+        let many: Vec<Value> = (0..=MAX_BATCH_EVENTS)
+            .map(|_| json!({"kind": "k"}))
+            .collect();
+        let big_event = encrypted_frame(
+            &agent,
+            &signer.public_key(),
+            &json!({"kind": "batch", "payload": {"events": many}}),
+        );
+        let decoded_many = open_frame(&scope, &big_event).unwrap();
+        assert_eq!(decoded_many.len(), MAX_BATCH_EVENTS);
+    }
 }

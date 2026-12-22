@@ -24,6 +24,18 @@ pub(super) struct Image {
 }
 
 impl Prompt {
+    /// Clone every field except `images` (which can hold up to 2 MiB of raw bytes
+    /// and are never kept for `/recover` or `/fresh` replay).
+    pub fn clone_without_images(&self) -> Self {
+        Self {
+            text: self.text.clone(),
+            images: Vec::new(),
+            media: self.media.clone(),
+            context: self.context.clone(),
+            context_channel: self.context_channel,
+        }
+    }
+
     pub fn from_event(event: &Event) -> Self {
         Self {
             text: event.content.clone(),

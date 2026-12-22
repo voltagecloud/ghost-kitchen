@@ -251,20 +251,38 @@ const STDIN_MAX_BYTES: u64 = 10_000_000;
 /// `CliError::Other` on I/O failure.
 fn read_source(file: Option<&str>) -> Result<String, CliError> {
     match file {
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|e| CliError::Other(format!("failed to read file '{path}': {e}"))),
+        Some(path) => {
+            let file = std::fs::File::open(path)
+                .map_err(|e| CliError::Other(format!("failed to read file '{path}': {e}")))?;
+            let mut buf = Vec::new();
+            file.take(STDIN_MAX_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| CliError::Other(format!("failed to read file '{path}': {e}")))?;
+            if buf.len() as u64 > STDIN_MAX_BYTES {
+                return Err(CliError::Usage(format!(
+                    "file '{path}' exceeds {STDIN_MAX_BYTES}-byte limit"
+                )));
+            }
+            String::from_utf8(buf)
+                .map_err(|e| CliError::Other(format!("failed to read file '{path}': {e}")))
+        }
         None => {
-            let mut buf = String::new();
+            let mut buf = Vec::new();
             std::io::stdin()
-                .take(STDIN_MAX_BYTES)
-                .read_to_string(&mut buf)
+                .take(STDIN_MAX_BYTES + 1)
+                .read_to_end(&mut buf)
                 .map_err(|e| CliError::Other(format!("stdin read failed: {e}")))?;
+            if buf.len() as u64 > STDIN_MAX_BYTES {
+                return Err(CliError::Usage(format!(
+                    "stdin exceeds {STDIN_MAX_BYTES}-byte limit"
+                )));
+            }
             if buf.is_empty() {
                 return Err(CliError::Usage(
                     "no input: provide --file or pipe JSON to stdin".into(),
                 ));
             }
-            Ok(buf)
+            String::from_utf8(buf).map_err(|e| CliError::Other(format!("stdin read failed: {e}")))
         }
     }
 }

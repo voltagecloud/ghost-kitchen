@@ -27,11 +27,12 @@
 //!   the signer counts as, so a live gateway's stop is its owner's.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use nostr::{Event, PublicKey};
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -528,9 +529,12 @@ impl Speakers {
         author: PublicKey,
         channel: Uuid,
     ) -> Option<Controller> {
-        if let Some((at, human)) = self.humans.lock().await.get(&(author, channel)) {
-            if at.elapsed() < HUMAN_TTL {
-                return human.clone();
+        {
+            let humans = self.humans.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((at, human)) = humans.get(&(author, channel)) {
+                if at.elapsed() < HUMAN_TTL {
+                    return human.clone();
+                }
             }
         }
         let relay_key = tokio::time::timeout(LOOKUP_TIMEOUT, relay.relay_identity())
@@ -553,7 +557,7 @@ impl Speakers {
                 Err(buzz_sdk::sharing::policy::Error::Denied(_)) => None,
                 Err(buzz_sdk::sharing::policy::Error::Unavailable) => return None,
             };
-        let mut humans = self.humans.lock().await;
+        let mut humans = self.humans.lock().unwrap_or_else(PoisonError::into_inner);
         if humans.len() >= CACHE_CAP {
             humans.clear();
         }
@@ -570,9 +574,15 @@ impl Speakers {
         owner: PublicKey,
         channel: Uuid,
     ) -> bool {
-        if let Some((at, public)) = self.publicity.lock().await.get(&(owner, channel)) {
-            if at.elapsed() < PUBLIC_TTL {
-                return *public;
+        {
+            let publicity = self
+                .publicity
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((at, public)) = publicity.get(&(owner, channel)) {
+                if at.elapsed() < PUBLIC_TTL {
+                    return *public;
+                }
             }
         }
         let heads = self
@@ -595,7 +605,10 @@ impl Speakers {
         };
         let records = parse_events(records, buzz_core::kind::KIND_PROJECT as u16);
         let public = buzz_sdk::workspace_activity::is_public_owner(&owner, channel, &records);
-        let mut publicity = self.publicity.lock().await;
+        let mut publicity = self
+            .publicity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if publicity.len() >= CACHE_CAP {
             publicity.clear();
         }
@@ -609,9 +622,12 @@ impl Speakers {
     /// that owner's own heads delegate it live. Heads other keys sign are
     /// never read. A failed read is no answer and is not cached.
     async fn binding<R: BridgeRelay>(&self, relay: &R, gateway: PublicKey) -> Option<PublicKey> {
-        if let Some((at, owner)) = self.bindings.lock().await.get(&gateway) {
-            if at.elapsed() < BINDING_TTL {
-                return *owner;
+        {
+            let bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((at, owner)) = bindings.get(&gateway) {
+                if at.elapsed() < BINDING_TTL {
+                    return *owner;
+                }
             }
         }
         let query = |mut filter: Value| {
@@ -628,7 +644,7 @@ impl Speakers {
                 None
             }
         };
-        let mut bindings = self.bindings.lock().await;
+        let mut bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
         if bindings.len() >= CACHE_CAP {
             bindings.clear();
         }
