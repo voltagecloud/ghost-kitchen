@@ -25,6 +25,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Hard cap on bytes we will read from disk / URL / data: URL.
@@ -92,17 +93,21 @@ pub async fn run(state: &SharedState, p: ViewImageParams) -> Result<CallToolResu
         .clamp(MIN_MAX_DIM, MAX_MAX_DIM);
 
     let (raw, source_label) = load_source(state, &p).await?;
-    let prepared = prepare(&raw, max_dim).map_err(invalid_params)?;
-
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&prepared.bytes);
-    let header = format!(
-        "{} ({} from {source_label})",
-        prepared.summary, prepared.mime
-    );
+    let (header, encoded, mime) = tokio::task::spawn_blocking(move || {
+        let prepared = prepare(raw, max_dim).map_err(invalid_params)?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&prepared.bytes);
+        let header = format!(
+            "{} ({} from {source_label})",
+            prepared.summary, prepared.mime
+        );
+        Ok::<_, ErrorData>((header, encoded, prepared.mime))
+    })
+    .await
+    .map_err(|e| ErrorData::internal_error(format!("view_image task failed: {e}"), None))??;
 
     Ok(CallToolResult::success(vec![
         ContentBlock::text(header),
-        ContentBlock::image(encoded, prepared.mime.to_string()),
+        ContentBlock::image(encoded, mime.to_string()),
     ]))
 }
 
@@ -117,7 +122,11 @@ async fn load_source(
 ) -> Result<(Vec<u8>, String), ErrorData> {
     let src = p.source.trim();
     if src.starts_with("data:") {
-        let bytes = decode_data_url(src).map_err(invalid_params)?;
+        let src_owned = src.to_string();
+        let bytes = tokio::task::spawn_blocking(move || decode_data_url(&src_owned))
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("view_image task failed: {e}"), None))?
+            .map_err(invalid_params)?;
         // `decode_data_url` enforces an encoded-length precheck so we never
         // allocate past the source cap. Re-verify the decoded length for
         // belt-and-braces.
@@ -143,45 +152,53 @@ async fn load_source(
             Some(w) => PathBuf::from(w),
             None => state.cwd.clone(),
         };
-        let target = resolve_path(&workspace_root, src).map_err(invalid_params)?;
-        let meta = std::fs::metadata(&target).map_err(|e| {
-            ErrorData::internal_error(format!("cannot stat {}: {e}", target.display()), None)
-        })?;
-        if !meta.is_file() {
-            return Err(invalid_params(format!(
-                "not a regular file: {}",
-                target.display()
-            )));
-        }
-        if meta.len() as usize > MAX_SOURCE_BYTES {
-            return Err(invalid_params(format!(
-                "file too large: {} is {} bytes (limit {} bytes)",
-                target.display(),
-                meta.len(),
-                MAX_SOURCE_BYTES
-            )));
-        }
-        // Use `take(cap + 1)` so a file that grows between the metadata
-        // check and the read still cannot exceed our budget. The +1
-        // distinguishes "exactly at cap" from "grew past cap".
-        let file = std::fs::File::open(&target).map_err(|e| {
-            ErrorData::internal_error(format!("cannot open {}: {e}", target.display()), None)
-        })?;
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        use std::io::Read;
-        file.take(MAX_SOURCE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| {
-                ErrorData::internal_error(format!("cannot read {}: {e}", target.display()), None)
+        let src_owned = src.to_string();
+        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), ErrorData> {
+            let target = resolve_path(&workspace_root, &src_owned).map_err(invalid_params)?;
+            let meta = std::fs::metadata(&target).map_err(|e| {
+                ErrorData::internal_error(format!("cannot stat {}: {e}", target.display()), None)
             })?;
-        if bytes.len() > MAX_SOURCE_BYTES {
-            return Err(invalid_params(format!(
-                "file {} grew past {} byte cap during read",
-                target.display(),
-                MAX_SOURCE_BYTES
-            )));
-        }
-        Ok((bytes, target.display().to_string()))
+            if !meta.is_file() {
+                return Err(invalid_params(format!(
+                    "not a regular file: {}",
+                    target.display()
+                )));
+            }
+            if meta.len() as usize > MAX_SOURCE_BYTES {
+                return Err(invalid_params(format!(
+                    "file too large: {} is {} bytes (limit {} bytes)",
+                    target.display(),
+                    meta.len(),
+                    MAX_SOURCE_BYTES
+                )));
+            }
+            // Use `take(cap + 1)` so a file that grows between the metadata
+            // check and the read still cannot exceed our budget. The +1
+            // distinguishes "exactly at cap" from "grew past cap".
+            let file = std::fs::File::open(&target).map_err(|e| {
+                ErrorData::internal_error(format!("cannot open {}: {e}", target.display()), None)
+            })?;
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            use std::io::Read;
+            file.take(MAX_SOURCE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| {
+                    ErrorData::internal_error(
+                        format!("cannot read {}: {e}", target.display()),
+                        None,
+                    )
+                })?;
+            if bytes.len() > MAX_SOURCE_BYTES {
+                return Err(invalid_params(format!(
+                    "file {} grew past {} byte cap during read",
+                    target.display(),
+                    MAX_SOURCE_BYTES
+                )));
+            }
+            Ok((bytes, target.display().to_string()))
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("view_image task failed: {e}"), None))?
     }
 }
 
@@ -318,6 +335,40 @@ fn relay_media_get_auth(url: &reqwest::Url) -> Option<String> {
     }
 }
 
+static PLAIN_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static AUTH_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static AUTH_HTTPS_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_http_client(
+    authed: bool,
+    https_only: bool,
+) -> Result<&'static reqwest::Client, ErrorData> {
+    let slot = match (authed, https_only) {
+        (false, _) => &PLAIN_HTTP_CLIENT,
+        (true, false) => &AUTH_HTTP_CLIENT,
+        (true, true) => &AUTH_HTTPS_CLIENT,
+    };
+    if let Some(client) = slot.get() {
+        return Ok(client);
+    }
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(FETCH_TIMEOUT)
+        .timeout(FETCH_TIMEOUT);
+    if authed {
+        // Do not forward Buzz auth headers to a redirect target. reqwest strips
+        // Authorization cross-host, but `x-auth-tag` is not on reqwest's
+        // sensitive-header list.
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+        if https_only {
+            builder = builder.https_only(true);
+        }
+    }
+    let client = builder
+        .build()
+        .map_err(|e| ErrorData::internal_error(format!("http client init failed: {e}"), None))?;
+    Ok(slot.get_or_init(|| client))
+}
+
 /// Fetch an http(s) URL with a streaming read and a hard byte cap.
 /// Refuses up-front if `Content-Length` advertises more than the cap.
 /// Relay-hosted `/media/` URLs get a signed Blossom `t=get` header when
@@ -326,23 +377,9 @@ async fn fetch_url(url: &str) -> Result<Vec<u8>, ErrorData> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|e| invalid_params(format!("invalid URL: {url} ({e})")))?;
     let auth = relay_media_get_auth(&parsed);
-    let mut client_builder = reqwest::Client::builder()
-        .connect_timeout(FETCH_TIMEOUT)
-        .timeout(FETCH_TIMEOUT);
-    if auth.is_some() {
-        // Do not forward Buzz auth headers to a redirect target. reqwest strips
-        // Authorization cross-host, but `x-auth-tag` is not on reqwest's
-        // sensitive-header list.
-        client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
-        if parsed.scheme() == "https" {
-            client_builder = client_builder.https_only(true);
-        }
-    }
-    let client = client_builder
-        .build()
-        .map_err(|e| ErrorData::internal_error(format!("http client init failed: {e}"), None))?;
-    let mut req = client.get(parsed);
     let authed = auth.is_some();
+    let client = shared_http_client(authed, parsed.scheme() == "https")?;
+    let mut req = client.get(parsed);
     if let Some(header) = auth {
         req = req.header("Authorization", header);
         if let Ok(auth_tag) = std::env::var("BUZZ_AUTH_TAG") {
@@ -534,18 +571,18 @@ fn skip_subblocks(bytes: &[u8], mut i: usize) -> Option<usize> {
 
 /// Either pass the bytes through verbatim (when they already fit) or
 /// decode, resize, and re-encode them.
-fn prepare(bytes: &[u8], max_dim: u32) -> Result<PreparedImage, String> {
+fn prepare(bytes: Vec<u8>, max_dim: u32) -> Result<PreparedImage, String> {
     if bytes.is_empty() {
         return Err("empty image payload".to_string());
     }
-    let mime = sniff_mime(bytes)?;
-    if is_animated(bytes, mime) {
+    let mime = sniff_mime(&bytes)?;
+    if is_animated(&bytes, mime) {
         return Err("animated images not supported; provide a still frame".to_string());
     }
 
     // Cheap header-only dimension read via ImageReader::with_guessed_format
     // — no pixel decoding yet.
-    let reader = ImageReader::new(Cursor::new(bytes))
+    let reader = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|e| format!("image header read failed: {e}"))?;
     let (w, h) = reader
@@ -566,17 +603,18 @@ fn prepare(bytes: &[u8], max_dim: u32) -> Result<PreparedImage, String> {
 
     // Pass-through path: already small enough in both dims and bytes.
     if longest <= max_dim && bytes.len() <= MAX_FINAL_RAW_BYTES {
+        let summary = format!("{w}×{h}, {}", human_bytes(bytes.len()));
         return Ok(PreparedImage {
             mime,
-            bytes: bytes.to_vec(),
-            summary: format!("{w}×{h}, {}", human_bytes(bytes.len())),
+            bytes,
+            summary,
         });
     }
 
     // Resize path: decode, resize, re-encode (PNG if alpha, JPEG otherwise).
     // The `Limits` cap is defence-in-depth for the case the dimension check
     // missed (e.g. some progressive JPEG re-allocations).
-    let mut decoder = ImageReader::new(Cursor::new(bytes))
+    let mut decoder = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|e| format!("image header read failed: {e}"))?;
     decoder.limits(decode_limits());
@@ -998,7 +1036,7 @@ mod tests {
         // `ImageReader::into_dimensions`. By constructing the file ourselves
         // we avoid allocating an 81M-element pixel buffer in the test.
         let png = synth_oversized_png(9000, 9000);
-        let err = prepare(&png, 1568).unwrap_err();
+        let err = prepare(png, 1568).unwrap_err();
         assert!(err.contains("pixels"), "{err}");
     }
 

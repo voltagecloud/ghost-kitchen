@@ -13,14 +13,14 @@ use buzz_sdk::job_events::{
     owner::{Observation, ObservationId},
 };
 use reqwest::header::{HeaderValue, AUTHORIZATION};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TOKEN_BYTES: u64 = 4096;
+const MAX_REPLY_BYTES: usize = 64 * 1024;
 
 /// Authentication mode for `POST /api/v1/events`.
 #[derive(Debug, Clone)]
@@ -60,6 +60,25 @@ struct EventReply {
     status: String,
     #[serde(default)]
     job_observation_stored: bool,
+}
+
+#[derive(Serialize)]
+struct CommitEventRow<'a> {
+    schema_version: u8,
+    observer: &'static str,
+    kind: &'static str,
+    source_event_id: &'a str,
+    kitchen_id: &'a str,
+    repo: &'a str,
+    run_id: &'a str,
+    attempt: u32,
+    source_time_ns: i64,
+    payload: CommitEventPayload<'a>,
+}
+
+#[derive(Serialize)]
+struct CommitEventPayload<'a> {
+    job_observation: &'a buzz_sdk::job_events::Body,
 }
 
 impl OrderUpClient {
@@ -133,20 +152,20 @@ impl OrderUpClient {
             .ok()
             .and_then(|s| s.checked_mul(1_000_000_000))
             .context("issued_at timestamp overflow")?;
-        let row = json!({
-            "schema_version": 1,
-            "observer": "gate",
-            "kind": "point",
-            "source_event_id": source_event_id,
-            "kitchen_id": id.scope.kitchen,
-            "repo": issued.binding.repository,
-            "run_id": id.scope.run,
-            "attempt": issued.binding.attempt_number,
-            "source_time_ns": source_time_ns,
-            "payload": {
-                "job_observation": observation.body,
+        let row = CommitEventRow {
+            schema_version: 1,
+            observer: "gate",
+            kind: "point",
+            source_event_id: &source_event_id,
+            kitchen_id: &id.scope.kitchen,
+            repo: &issued.binding.repository,
+            run_id: &id.scope.run,
+            attempt: issued.binding.attempt_number,
+            source_time_ns,
+            payload: CommitEventPayload {
+                job_observation: &observation.body,
             },
-        });
+        };
 
         let mut req = self.http.post(&self.events_url).json(&[row]);
         match &self.auth {
@@ -166,16 +185,32 @@ impl OrderUpClient {
             }
         }
 
-        let response = req
+        let mut response = req
             .send()
             .await
             .context("sending job observation to Order Up")?
             .error_for_status()
             .context("Order Up rejected job observation batch")?;
-        let reply: BatchReply = response
-            .json()
+        if let Some(len) = response.content_length() {
+            ensure!(
+                len <= MAX_REPLY_BYTES as u64,
+                "Order Up event acknowledgement exceeds {MAX_REPLY_BYTES} bytes"
+            );
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .context("decoding Order Up event acknowledgement")?;
+            .context("reading Order Up event acknowledgement")?
+        {
+            ensure!(
+                body.len().saturating_add(chunk.len()) <= MAX_REPLY_BYTES,
+                "Order Up event acknowledgement exceeds {MAX_REPLY_BYTES} bytes"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        let reply: BatchReply =
+            serde_json::from_slice(&body).context("decoding Order Up event acknowledgement")?;
         let [ack] = reply.events.as_slice() else {
             bail!("expected exactly one Order Up event acknowledgement");
         };
@@ -256,4 +291,50 @@ pub fn read_private_token(path: &Path) -> Result<Zeroizing<String>> {
         path.display()
     );
     Ok(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buzz_sdk::job_events::{Body, WorkSplit};
+
+    #[test]
+    fn commit_event_row_serializes_without_dom_identically() {
+        let body = Body::WorkSplit(WorkSplit {
+            observed_ms: 10,
+            managed_ms: 20,
+            idle_ms: 30,
+        });
+        let row = CommitEventRow {
+            schema_version: 1,
+            observer: "gate",
+            kind: "point",
+            source_event_id: "evt-1",
+            kitchen_id: "k1",
+            repo: "owner/repo",
+            run_id: "run-1",
+            attempt: 2,
+            source_time_ns: 1_700_000_000_000_000_000,
+            payload: CommitEventPayload {
+                job_observation: &body,
+            },
+        };
+        let actual: serde_json::Value =
+            serde_json::from_slice(&serde_json::to_vec(&[row]).unwrap()).unwrap();
+        let expected = serde_json::json!([{
+            "schema_version": 1,
+            "observer": "gate",
+            "kind": "point",
+            "source_event_id": "evt-1",
+            "kitchen_id": "k1",
+            "repo": "owner/repo",
+            "run_id": "run-1",
+            "attempt": 2,
+            "source_time_ns": 1_700_000_000_000_000_000_i64,
+            "payload": {
+                "job_observation": body,
+            },
+        }]);
+        assert_eq!(actual, expected);
+    }
 }

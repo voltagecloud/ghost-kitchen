@@ -275,6 +275,19 @@ impl<T: for<'de> Deserialize<'de>> ManagerResponse<T> {
             None => Err(WireError::MalformedEnvelope),
         }
     }
+
+    /// Decode a wire reply body by reference without cloning the JSON value.
+    pub fn from_value_ref(value: &serde_json::Value) -> Result<Self, WireError> {
+        match value.get("ok").and_then(serde_json::Value::as_bool) {
+            Some(true) => T::deserialize(value)
+                .map(Self::Ok)
+                .map_err(|_| WireError::MalformedEnvelope),
+            Some(false) => ManagerError::deserialize(value)
+                .map(Self::Err)
+                .map_err(|_| WireError::MalformedEnvelope),
+            None => Err(WireError::MalformedEnvelope),
+        }
+    }
 }
 
 /// Helper to distinguish an omitted optional field (`None`) from explicit `null` (`Some(None)`).
@@ -650,6 +663,57 @@ impl TypedPayload {
             Op::Delegate => Self::Delegate(serde_json::from_value(payload).map_err(bad)?),
         })
     }
+
+    fn from_op_and_value_ref(op: Op, payload: &serde_json::Value) -> Result<Self, WireError> {
+        let bad = |_| WireError::MalformedEnvelope;
+        Ok(match op {
+            Op::Info => Self::Info(InfoRequest::deserialize(payload).map_err(bad)?),
+            Op::Deploy => Self::Deploy(DeployRequest::deserialize(payload).map_err(bad)?),
+            Op::Stop => Self::Stop(StopRequest::deserialize(payload).map_err(bad)?),
+            Op::Enroll => Self::Enroll(EnrollRequest::deserialize(payload).map_err(bad)?),
+            Op::Profile => Self::Profile(ProfileRequest::deserialize(payload).map_err(bad)?),
+            Op::Start => Self::Start(StartRequest::deserialize(payload).map_err(bad)?),
+            Op::Admit => Self::Admit(AdmitRequest::deserialize(payload).map_err(bad)?),
+            Op::AgentConfig => {
+                Self::AgentConfig(AgentConfigRequest::deserialize(payload).map_err(bad)?)
+            }
+            Op::WorkAccounts => {
+                Self::WorkAccounts(WorkAccountAction::deserialize(payload).map_err(bad)?)
+            }
+            Op::JobBind => Self::JobBind(JobBindRequest::deserialize(payload).map_err(bad)?),
+            Op::Swarm => Self::Swarm(swarm::Request::deserialize(payload).map_err(bad)?),
+            Op::Delegate => Self::Delegate(DelegateRequest::deserialize(payload).map_err(bad)?),
+        })
+    }
+}
+
+struct BorrowedTypedPayload<'a>(&'a TypedPayload);
+
+impl Serialize for BorrowedTypedPayload<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            TypedPayload::Info(req) => req.serialize(serializer),
+            TypedPayload::Deploy(req) => req.serialize(serializer),
+            TypedPayload::Stop(req) => req.serialize(serializer),
+            TypedPayload::Enroll(req) => req.serialize(serializer),
+            TypedPayload::Profile(req) => req.serialize(serializer),
+            TypedPayload::Start(req) => req.serialize(serializer),
+            TypedPayload::Admit(req) => req.serialize(serializer),
+            TypedPayload::AgentConfig(req) => req.serialize(serializer),
+            TypedPayload::WorkAccounts(req) => req.serialize(serializer),
+            TypedPayload::JobBind(req) => req.serialize(serializer),
+            TypedPayload::Swarm(req) => req.serialize(serializer),
+            TypedPayload::Delegate(req) => req.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct WireTypedRequest<'a> {
+    v: u32,
+    op: Op,
+    request_id: &'a str,
+    payload: BorrowedTypedPayload<'a>,
 }
 
 impl fmt::Debug for TypedPayload {
@@ -699,10 +763,19 @@ impl TypedRequest {
 
     /// Decode a low-level wire [`Request`] into a [`TypedRequest`].
     pub fn from_wire(request: &Request) -> Result<Self, WireError> {
-        let payload = TypedPayload::from_op_and_value(request.op, request.payload.clone())?;
+        let payload = TypedPayload::from_op_and_value_ref(request.op, &request.payload)?;
         Ok(Self {
             v: request.v,
             request_id: request.request_id.clone(),
+            payload,
+        })
+    }
+
+    fn from_wire_owned(request: Request) -> Result<Self, WireError> {
+        let payload = TypedPayload::from_op_and_value(request.op, request.payload)?;
+        Ok(Self {
+            v: request.v,
+            request_id: request.request_id,
             payload,
         })
     }
@@ -721,17 +794,20 @@ impl fmt::Debug for TypedRequest {
 
 impl Serialize for TypedRequest {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let wire = self
-            .to_wire()
-            .map_err(|_| serde::ser::Error::custom("failed to serialize typed request payload"))?;
-        wire.serialize(serializer)
+        WireTypedRequest {
+            v: self.v,
+            op: self.payload.op(),
+            request_id: &self.request_id,
+            payload: BorrowedTypedPayload(&self.payload),
+        }
+        .serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for TypedRequest {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = Request::deserialize(deserializer)?;
-        Self::from_wire(&wire)
+        Self::from_wire_owned(wire)
             .map_err(|_| serde::de::Error::custom("malformed typed request payload"))
     }
 }
@@ -808,8 +884,8 @@ impl Reply {
         if self.status != Status::Done {
             return Err(WireError::MalformedEnvelope);
         }
-        let body = self.response.clone().ok_or(WireError::MalformedEnvelope)?;
-        ManagerResponse::from_value(body)
+        let body = self.response.as_ref().ok_or(WireError::MalformedEnvelope)?;
+        ManagerResponse::from_value_ref(body)
     }
 
     fn new(
@@ -979,13 +1055,7 @@ pub fn build_request(
     request: &Request,
     created_at: Timestamp,
 ) -> Result<Event, WireError> {
-    let mut tags = vec![Tag::public_key(*manager)];
-    if let Some(auth_tag) = auth_tag {
-        tags.push(
-            buzz_sdk::nip_oa::parse_auth_tag(auth_tag).map_err(|_| WireError::MalformedAuthTag)?,
-        );
-    }
-    seal(signer, manager, request, tags, created_at)
+    build_request_envelope(signer, manager, auth_tag, request, created_at)
 }
 
 /// Encrypt a [`TypedRequest`] to `manager` and sign it with `signer`.
@@ -996,8 +1066,23 @@ pub fn build_typed_request(
     request: &TypedRequest,
     created_at: Timestamp,
 ) -> Result<Event, WireError> {
-    let wire = request.to_wire()?;
-    build_request(signer, manager, auth_tag, &wire, created_at)
+    build_request_envelope(signer, manager, auth_tag, request, created_at)
+}
+
+fn build_request_envelope<T: Serialize>(
+    signer: &Keys,
+    manager: &PublicKey,
+    auth_tag: Option<&str>,
+    envelope: &T,
+    created_at: Timestamp,
+) -> Result<Event, WireError> {
+    let mut tags = vec![Tag::public_key(*manager)];
+    if let Some(auth_tag) = auth_tag {
+        tags.push(
+            buzz_sdk::nip_oa::parse_auth_tag(auth_tag).map_err(|_| WireError::MalformedAuthTag)?,
+        );
+    }
+    seal(signer, manager, envelope, tags, created_at)
 }
 
 /// Encrypt `reply` to `requester` and sign it with the manager key.
@@ -1022,15 +1107,20 @@ pub fn open_request(event: &Event, manager: &Keys) -> Result<OpenedRequest, Wire
         return Err(WireError::UnexpectedTag);
     }
     let value = unseal(event, manager)?;
-    let request_id = header(&value)?;
+    header_ref(&value)?;
     let mut fields = match value {
         serde_json::Value::Object(fields) => fields,
         _ => return Err(WireError::MalformedEnvelope),
     };
+    let request_id = match fields.remove("request_id") {
+        Some(serde_json::Value::String(id)) => id,
+        _ => return Err(WireError::MalformedEnvelope),
+    };
     let op = match fields.get("op") {
-        Some(serde_json::Value::String(op)) => Op::parse(op).ok_or(WireError::UnsupportedOp {
-            request_id: request_id.clone(),
-        })?,
+        Some(serde_json::Value::String(op)) => match Op::parse(op) {
+            Some(op) => op,
+            None => return Err(WireError::UnsupportedOp { request_id }),
+        },
         _ => return Err(WireError::MalformedEnvelope),
     };
     let payload = fields
@@ -1073,7 +1163,7 @@ pub fn open_reply(
         return Err(WireError::WrongRequest);
     }
     let value = unseal(event, requester)?;
-    header(&value)?;
+    header_ref(&value)?;
     serde_json::from_value(value).map_err(|_| WireError::MalformedEnvelope)
 }
 
@@ -1131,14 +1221,14 @@ fn unseal(event: &Event, recipient: &Keys) -> Result<serde_json::Value, WireErro
 
 /// Check the envelope version and return its request id. Read before the
 /// rest of the envelope so a refusal can answer an unknown version.
-fn header(value: &serde_json::Value) -> Result<String, WireError> {
+fn header_ref(value: &serde_json::Value) -> Result<&str, WireError> {
     let request_id = match value.get("request_id") {
         Some(serde_json::Value::String(id))
             if !id.is_empty()
                 && id.len() <= MAX_REQUEST_ID_BYTES
                 && id.bytes().all(|b| b.is_ascii_graphic()) =>
         {
-            id.clone()
+            id.as_str()
         }
         _ => return Err(WireError::MalformedEnvelope),
     };
@@ -1146,7 +1236,7 @@ fn header(value: &serde_json::Value) -> Result<String, WireError> {
         Some(v) if v == u64::from(VERSION) => Ok(request_id),
         Some(v) => Err(WireError::UnsupportedVersion {
             version: u32::try_from(v).unwrap_or(u32::MAX),
-            request_id,
+            request_id: request_id.to_owned(),
         }),
         None => Err(WireError::MalformedEnvelope),
     }

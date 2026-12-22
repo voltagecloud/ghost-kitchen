@@ -67,6 +67,28 @@ pub enum HistoryItem {
     ToolResult(ToolResult),
 }
 
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    let mut counter = ByteCounter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        0
+    }
+}
+
 impl HistoryItem {
     pub fn estimated_bytes(&self) -> usize {
         self.size_with(ToolResultContent::estimated_bytes)
@@ -95,23 +117,15 @@ impl HistoryItem {
                         .map(|c| {
                             c.provider_id.len()
                                 + c.name.len()
-                                + serde_json::to_vec(&c.arguments)
-                                    .map(|b| b.len())
-                                    .unwrap_or(0)
+                                + json_encoded_len(&c.arguments)
                                 // `provider_extra` (e.g. a Gemini
                                 // `thoughtSignature`) is re-serialized into
                                 // every replayed call, so it counts toward the
                                 // request body and the context-pressure gate.
-                                + serde_json::to_vec(&c.provider_extra)
-                                    .map(|b| b.len())
-                                    .unwrap_or(0)
+                                + json_encoded_len(&c.provider_extra)
                         })
                         .sum::<usize>()
-                    + reasoning_details
-                        .as_ref()
-                        .and_then(|v| serde_json::to_vec(v).ok())
-                        .map(|b| b.len())
-                        .unwrap_or(0)
+                    + reasoning_details.as_ref().map_or(0, json_encoded_len)
             }
             Self::ToolResult(r) => {
                 r.provider_id.len() + r.content.iter().map(content_size).sum::<usize>()
@@ -1143,5 +1157,40 @@ mod turn_io_state_tests {
         assert_eq!(TurnIOState::Exact(42).exact_value(), Some(42));
         assert_eq!(TurnIOState::Unseen.exact_value(), None);
         assert_eq!(TurnIOState::Poisoned.exact_value(), None);
+    }
+
+    #[test]
+    fn history_item_byte_counter_matches_serde_json_vec_len() {
+        let mut extra = Map::new();
+        extra.insert(
+            "thoughtSignature".into(),
+            serde_json::json!("opaque-token-123"),
+        );
+        let arguments = serde_json::json!({
+            "cmd": "echo \"hello\\nworld\"",
+            "nested": [1, true, null, { "k": "v" }]
+        });
+        let reasoning_details = serde_json::json!([
+            { "type": "thinking", "text": "step 1 → step 2" }
+        ]);
+        let item = HistoryItem::Assistant {
+            text: "running".into(),
+            tool_calls: vec![ToolCall {
+                provider_id: "call_42".into(),
+                name: "dev__shell".into(),
+                arguments: arguments.clone(),
+                provider_extra: extra.clone(),
+            }],
+            reasoning_details: Some(reasoning_details.clone()),
+        };
+
+        let expected = "running".len()
+            + "call_42".len()
+            + "dev__shell".len()
+            + serde_json::to_vec(&arguments).unwrap().len()
+            + serde_json::to_vec(&extra).unwrap().len()
+            + serde_json::to_vec(&reasoning_details).unwrap().len();
+        assert_eq!(item.estimated_bytes(), expected);
+        assert_eq!(item.context_pressure_bytes(), expected);
     }
 }

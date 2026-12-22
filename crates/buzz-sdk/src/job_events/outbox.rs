@@ -10,11 +10,11 @@
 //! one. A corrupt journal is an error, never an empty outbox.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nostr::hashes::{sha256::Hash as Sha256Hash, Hash};
+use nostr::hashes::{sha256::Hash as Sha256Hash, Hash, HashEngine};
 use nostr::{Event, EventId, Keys, PublicKey, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +24,8 @@ use super::{
 
 /// Most unacknowledged messages one outbox holds; `enqueue` refuses beyond it.
 pub const MAX_PENDING: usize = 1024;
+/// Largest on-disk journal snapshot [`Outbox::open`] will read (16 MiB).
+pub const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 /// First retry delay, doubled per attempt.
 pub const BACKOFF_BASE_SECS: u64 = 2;
 /// Longest retry delay.
@@ -146,9 +148,100 @@ fn write_atomic(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), OutboxErr
     Ok(())
 }
 
+struct HashEngineWriter<E>(E);
+
+impl<E: HashEngine> Write for HashEngineWriter<E> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.input(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn body_digest(body: &Body) -> Result<[u8; 32], OutboxError> {
-    let bytes = serde_json::to_vec(body).map_err(|e| OutboxError::Corrupt(e.to_string()))?;
-    Ok(Sha256Hash::hash(&bytes).to_byte_array())
+    let mut writer = HashEngineWriter(Sha256Hash::engine());
+    serde_json::to_writer(&mut writer, body).map_err(|e| OutboxError::Corrupt(e.to_string()))?;
+    Ok(Sha256Hash::from_engine(writer.0).to_byte_array())
+}
+
+#[derive(Serialize)]
+struct JournalSnapshot<P: Serialize> {
+    next_seq: u64,
+    pending: P,
+}
+
+#[derive(Serialize)]
+struct EntryView<'a> {
+    seq: u64,
+    project: &'a str,
+    body: &'a Body,
+    attempts: u32,
+    next_attempt_at: u64,
+}
+
+struct ChainedEntries<'a>(&'a [Entry], &'a [Entry]);
+
+impl Serialize for ChainedEntries<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len() + self.1.len()))?;
+        for entry in self.0 {
+            seq.serialize_element(entry)?;
+        }
+        for entry in self.1 {
+            seq.serialize_element(entry)?;
+        }
+        seq.end()
+    }
+}
+
+struct FilteredEntries<'a, F>(&'a [Entry], usize, F);
+
+impl<F: Fn(&Entry) -> bool> Serialize for FilteredEntries<'_, F> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.1))?;
+        for entry in self.0 {
+            if (self.2)(entry) {
+                seq.serialize_element(entry)?;
+            }
+        }
+        seq.end()
+    }
+}
+
+struct UpdatedEntries<'a> {
+    entries: &'a [Entry],
+    /// Sorted by entry index: `(idx, attempts, next_attempt_at)`.
+    updates: &'a [(usize, u32, u64)],
+}
+
+impl Serialize for UpdatedEntries<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.entries.len()))?;
+        let mut cursor = 0usize;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if let Some(&(u_idx, attempts, next_attempt_at)) = self.updates.get(cursor) {
+                if u_idx == idx {
+                    cursor += 1;
+                    seq.serialize_element(&EntryView {
+                        seq: entry.seq,
+                        project: &entry.project,
+                        body: &entry.body,
+                        attempts,
+                        next_attempt_at,
+                    })?;
+                    continue;
+                }
+            }
+            seq.serialize_element(entry)?;
+        }
+        seq.end()
+    }
 }
 
 /// One pending outbox observation ready for direct HTTP ingest delivery.
@@ -333,8 +426,15 @@ impl Outbox {
     /// Open (or create) the journal at `path`. A corrupt journal is an error.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, OutboxError> {
         let path = resolve_journal_path(&path.into())?;
-        let journal = match fs::read(&path) {
-            Ok(bytes) => {
+        let journal = match File::open(&path) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+                    return Err(OutboxError::Corrupt(format!(
+                        "outbox journal exceeds {MAX_JOURNAL_BYTES} bytes"
+                    )));
+                }
                 serde_json::from_slice(&bytes).map_err(|e| OutboxError::Corrupt(e.to_string()))?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Journal::default(),
@@ -406,15 +506,13 @@ impl Outbox {
             return Err(OutboxError::Full);
         }
         let first = self.journal.next_seq;
-        let mut next = Journal {
-            next_seq: first,
-            pending: self.journal.pending.clone(),
-        };
+        let mut next_seq = first;
+        let mut added = Vec::with_capacity(bodies.len());
         for body in bodies {
             body.validate()?;
-            let seq = next.next_seq;
-            next.next_seq = seq.checked_add(1).ok_or(OutboxError::Full)?;
-            next.pending.push(Entry {
+            let seq = next_seq;
+            next_seq = seq.checked_add(1).ok_or(OutboxError::Full)?;
+            added.push(Entry {
                 seq,
                 project: project.to_owned(),
                 body,
@@ -422,7 +520,9 @@ impl Outbox {
                 next_attempt_at: 0,
             });
         }
-        self.commit(next)?;
+        self.persist_snapshot(next_seq, ChainedEntries(&self.journal.pending, &added))?;
+        self.journal.next_seq = next_seq;
+        self.journal.pending.extend(added);
         Ok(first)
     }
 
@@ -456,15 +556,15 @@ impl Outbox {
         if seqs.is_empty() {
             return Ok(0);
         }
-        let mut next = Journal {
-            next_seq: self.journal.next_seq,
-            pending: self.journal.pending.clone(),
-        };
-        next.pending
-            .retain(|e| !(e.project == project && seqs.contains(&e.seq)));
-        let removed = self.journal.pending.len() - next.pending.len();
+        let keep = |e: &Entry| !(e.project == project && seqs.contains(&e.seq));
+        let kept = self.journal.pending.iter().filter(|e| keep(e)).count();
+        let removed = self.journal.pending.len() - kept;
         if removed > 0 {
-            self.commit(next)?;
+            self.persist_snapshot(
+                self.journal.next_seq,
+                FilteredEntries(&self.journal.pending, kept, keep),
+            )?;
+            self.journal.pending.retain(keep);
         }
         Ok(removed)
     }
@@ -490,12 +590,12 @@ impl Outbox {
             return Err(JobEventError::NotBound.into());
         }
         grant.check_live(now)?;
-        let mut next = Journal {
-            next_seq: self.journal.next_seq,
-            pending: self.journal.pending.clone(),
-        };
         let mut due = DueTransmissions::default();
-        for entry in next.pending.iter_mut().filter(|e| e.next_attempt_at <= now) {
+        let mut updates: Vec<(usize, u32, u64)> = Vec::new();
+        for (idx, entry) in self.journal.pending.iter().enumerate() {
+            if entry.next_attempt_at > now {
+                continue;
+            }
             let digest = body_digest(&entry.body)?;
             let built = build_message(
                 producer,
@@ -505,11 +605,12 @@ impl Outbox {
                 entry.body.clone(),
                 Timestamp::from(now),
             );
-            entry.attempts = entry.attempts.saturating_add(1);
+            let attempts = entry.attempts.saturating_add(1);
             let delay = BACKOFF_BASE_SECS
-                .saturating_mul(1u64 << entry.attempts.min(16))
+                .saturating_mul(1u64 << attempts.min(16))
                 .min(BACKOFF_MAX_SECS);
-            entry.next_attempt_at = now.saturating_add(delay);
+            let next_attempt_at = now.saturating_add(delay);
+            updates.push((idx, attempts, next_attempt_at));
             match built {
                 Ok(event) => due.transmissions.push(PendingTransmission {
                     outbox_id: self.outbox_id,
@@ -522,8 +623,19 @@ impl Outbox {
                 Err(e) => due.unbuildable.push((entry.seq, e)),
             }
         }
-        if !due.transmissions.is_empty() || !due.unbuildable.is_empty() {
-            self.commit(next)?;
+        if !updates.is_empty() {
+            self.persist_snapshot(
+                self.journal.next_seq,
+                UpdatedEntries {
+                    entries: &self.journal.pending,
+                    updates: &updates,
+                },
+            )?;
+            for (idx, attempts, next_attempt_at) in updates {
+                let entry = &mut self.journal.pending[idx];
+                entry.attempts = attempts;
+                entry.next_attempt_at = next_attempt_at;
+            }
         }
         Ok(due)
     }
@@ -600,25 +712,59 @@ impl Outbox {
     }
 
     fn remove_pending(&mut self, seq: u64, project: &str) -> Result<bool, OutboxError> {
-        let mut next = Journal {
-            next_seq: self.journal.next_seq,
-            pending: self.journal.pending.clone(),
-        };
-        next.pending
-            .retain(|e| !(e.seq == seq && e.project == project));
-        let removed = next.pending.len() != self.journal.pending.len();
+        let keep = |e: &Entry| !(e.seq == seq && e.project == project);
+        let kept = self.journal.pending.iter().filter(|e| keep(e)).count();
+        let removed = kept != self.journal.pending.len();
         if removed {
-            self.commit(next)?;
+            self.persist_snapshot(
+                self.journal.next_seq,
+                FilteredEntries(&self.journal.pending, kept, keep),
+            )?;
+            self.journal.pending.retain(keep);
         }
         Ok(removed)
     }
 
-    /// Write `next` as one atomic snapshot, then adopt it in memory.
-    fn commit(&mut self, next: Journal) -> Result<(), OutboxError> {
-        let bytes = serde_json::to_vec(&next).map_err(|e| OutboxError::Corrupt(e.to_string()))?;
+    /// Serialize and write a borrowing journal snapshot atomically without
+    /// cloning `self.journal.pending`. Callers mutate in-memory state only
+    /// after this returns `Ok(())`.
+    fn persist_snapshot<P: Serialize>(&self, next_seq: u64, pending: P) -> Result<(), OutboxError> {
+        let snapshot = JournalSnapshot { next_seq, pending };
+        let bytes =
+            serde_json::to_vec(&snapshot).map_err(|e| OutboxError::Corrupt(e.to_string()))?;
         let tmp = self.path.with_extension("tmp");
-        write_atomic(&self.path, &tmp, &bytes)?;
-        self.journal = next;
-        Ok(())
+        write_atomic(&self.path, &tmp, &bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_body_digest_matches_buffered_sha256() {
+        let body = Body::WorkSplit(super::super::WorkSplit {
+            observed_ms: 100,
+            managed_ms: 250,
+            idle_ms: 50,
+        });
+        let streamed = body_digest(&body).expect("streaming digest");
+        let buffered = Sha256Hash::hash(&serde_json::to_vec(&body).unwrap()).to_byte_array();
+        assert_eq!(streamed, buffered);
+    }
+
+    #[test]
+    fn outbox_open_rejects_oversized_journal() {
+        let dir = std::env::temp_dir().join(format!("buzz-outbox-oversized-{}", next_outbox_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal.json");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_JOURNAL_BYTES + 1).unwrap();
+        let err = Outbox::open(&path).unwrap_err();
+        assert!(
+            matches!(err, OutboxError::Corrupt(ref msg) if msg.contains("exceeds")),
+            "expected Corrupt size error, got: {err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

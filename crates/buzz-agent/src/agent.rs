@@ -187,7 +187,7 @@ pub struct RunCtx<'a> {
     /// LLM call): queued messages are appended to history as user turns so the
     /// model sees them on its next request, without restarting the turn. Fed by
     /// the `_goose/unstable/session/steer` handler.
-    pub steer: &'a mut mpsc::UnboundedReceiver<Vec<ContentBlock>>,
+    pub steer: &'a mut mpsc::Receiver<Vec<ContentBlock>>,
     pub history: &'a mut Vec<HistoryItem>,
     pub original_task: &'a mut Option<String>,
     pub handoff_count: &'a mut usize,
@@ -393,16 +393,22 @@ impl RunCtx<'_> {
             HandoffOutcome::Skipped => truncate_history(self.history, self.cfg.max_history_bytes),
         }
 
-        let mut tools = self.mcp.tools();
-        if !self.skills.is_empty() {
-            tools.push(builtin::load_skill_def());
-        }
+        let tools = self.mcp.tools_arc();
+        let extra_tools: &[ToolDef] = if self.skills.is_empty() {
+            &[]
+        } else {
+            std::slice::from_ref(builtin::load_skill_def_ref())
+        };
         turn.round = turn.round.saturating_add(1);
-        let response = match self.complete_round_with_keepalive(&tools, turn).await? {
+        let response = match self
+            .complete_round_with_keepalive(&tools, extra_tools, turn)
+            .await?
+        {
             RoundCompletion::Response(resp) => *resp,
             RoundCompletion::RetryRound => return Ok(RoundOutcome::Continue),
             RoundCompletion::Stop(reason) => return Ok(RoundOutcome::Stop(reason)),
         };
+        drop(tools);
 
         self.record_round_usage(&response).await;
         self.emit_round_chunks(turn.round, &response).await;
@@ -419,12 +425,13 @@ impl RunCtx<'_> {
     async fn complete_round_with_keepalive(
         &mut self,
         tools: &[ToolDef],
+        extra_tools: &[ToolDef],
         turn: &mut TurnLoopState,
     ) -> Result<RoundCompletion, AgentError> {
         let response_result = tokio::select! {
             biased;
             _ = self.cancel.changed() => return Ok(RoundCompletion::Stop(StopReason::Cancelled)),
-            r = self.llm.complete(self.cfg, self.system_prompt, self.history, tools, self.effective_model)
+            r = self.llm.complete_with_extra_tools(self.cfg, self.system_prompt, self.history, tools, extra_tools, self.effective_model)
                     .instrument(tracing::info_span!("llm", session_id = %self.session_id)) => r,
             _ = async {
                 // Keepalive ticker: emit a lightweight session update every 30s
@@ -603,7 +610,7 @@ impl RunCtx<'_> {
         self.history.push(HistoryItem::Assistant {
             text: response.text,
             tool_calls: Vec::new(),
-            reasoning_details: response.reasoning_details.clone(),
+            reasoning_details: response.reasoning_details,
         });
         let stop = map_stop(response.stop);
         warn_if_silent_turn(
@@ -657,12 +664,15 @@ impl RunCtx<'_> {
         if !turn.buzz_reply_call_seen {
             turn.buzz_reply_call_seen = calls.iter().any(|c| is_buzz_reply_call(c, self.mcp));
         }
+        let (stop, tool_results) = self.execute_calls(&calls).await;
         self.history.push(HistoryItem::Assistant {
             text: response.text,
-            tool_calls: calls.clone(),
+            tool_calls: calls,
             reasoning_details: response.reasoning_details,
         });
-        match self.execute_calls(&calls).await {
+        self.history
+            .extend(tool_results.into_iter().map(HistoryItem::ToolResult));
+        match stop {
             Some(stop) => RoundOutcome::Stop(stop),
             None => RoundOutcome::Continue,
         }
@@ -703,7 +713,7 @@ impl RunCtx<'_> {
     /// `max_parallel_tools = 1` makes phase 2 effectively sequential
     /// (one in-flight call at a time via the semaphore). Larger values
     /// run that many calls concurrently.
-    async fn execute_calls(&mut self, calls: &[ToolCall]) -> Option<StopReason> {
+    async fn execute_calls(&mut self, calls: &[ToolCall]) -> (Option<StopReason>, Vec<ToolResult>) {
         let mut results: Vec<Option<ToolResult>> = vec![None; calls.len()];
         let mut runnable: Vec<usize> = Vec::with_capacity(calls.len());
 
@@ -720,8 +730,10 @@ impl RunCtx<'_> {
                         results[j] = Some(synthetic_tool_result(c, "cancelled".into()));
                     }
                 }
-                self.append_results(calls, &mut results);
-                return Some(StopReason::Cancelled);
+                return (
+                    Some(StopReason::Cancelled),
+                    Self::finalize_results(calls, &mut results),
+                );
             }
             emit_pending(self.wire, self.session_id, call).await;
 
@@ -749,16 +761,17 @@ impl RunCtx<'_> {
 
         self.execute_parallel(calls, &runnable, &mut results).await;
 
-        self.append_results(calls, &mut results);
+        let finalized = Self::finalize_results(calls, &mut results);
 
         if *self.cancel.borrow() {
-            Some(StopReason::Cancelled)
+            (Some(StopReason::Cancelled), finalized)
         } else {
-            None
+            (None, finalized)
         }
     }
 
-    fn append_results(&mut self, calls: &[ToolCall], results: &mut [Option<ToolResult>]) {
+    fn finalize_results(calls: &[ToolCall], results: &mut [Option<ToolResult>]) -> Vec<ToolResult> {
+        let mut out = Vec::with_capacity(calls.len());
         for (i, call) in calls.iter().enumerate() {
             let mut result = results[i].take().unwrap_or_else(|| ToolResult {
                 provider_id: call.provider_id.clone(),
@@ -774,8 +787,9 @@ impl RunCtx<'_> {
                     .content
                     .push(ToolResultContent::Text(ERROR_REFLECTION_SUFFIX.to_string()));
             }
-            self.history.push(HistoryItem::ToolResult(result));
+            out.push(result);
         }
+        out
     }
 
     async fn execute_parallel(

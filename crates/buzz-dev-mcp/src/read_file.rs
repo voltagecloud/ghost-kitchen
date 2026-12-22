@@ -47,19 +47,22 @@ pub fn run(state: &SharedState, p: ReadFileParams) -> Result<String, ErrorData> 
     let start_line = offset + 1;
     let end_line = offset + slice.len();
 
+    use std::fmt::Write as _;
+
     let mut out = format!(
         "{} (lines {}-{} of {})\n",
         p.path, start_line, end_line, total
     );
     for (i, line) in slice.iter().enumerate() {
         let line_number = offset + i + 1;
-        out.push_str(&format!("{line_number}:{line}\n"));
+        let _ = writeln!(out, "{line_number}:{line}");
     }
 
     if end_line < total {
-        out.push_str(&format!(
-            "[showing lines {start_line}-{end_line} of {total}; use offset={end_line} to continue]\n"
-        ));
+        let _ = writeln!(
+            out,
+            "[showing lines {start_line}-{end_line} of {total}; use offset={end_line} to continue]"
+        );
     }
 
     Ok(out)

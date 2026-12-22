@@ -329,6 +329,24 @@ pub struct Pool {
     pub tiers: Vec<Vec<String>>,
 }
 
+fn tiers_valid(tiers: &[Vec<String>]) -> bool {
+    if tiers.len() > MAX_TIERS || tiers.iter().any(Vec::is_empty) {
+        return false;
+    }
+    let mut total = 0usize;
+    for tier in tiers {
+        total = total.saturating_add(tier.len());
+        if total > MAX_ACCOUNTS {
+            return false;
+        }
+    }
+    let mut seen = std::collections::HashSet::with_capacity(total);
+    tiers
+        .iter()
+        .flatten()
+        .all(|id| is_account_id(id) && seen.insert(id.as_str()))
+}
+
 impl Pool {
     /// A pool with no tiers.
     pub fn is_empty(&self) -> bool {
@@ -339,15 +357,7 @@ impl Pool {
     /// most once in the whole pool. An empty pool clears it. Whether each
     /// account exists is checked by the manager.
     pub fn valid(&self) -> bool {
-        let ids: Vec<&String> = self.tiers.iter().flatten().collect();
-        self.tiers.len() <= MAX_TIERS
-            && self.tiers.iter().all(|tier| !tier.is_empty())
-            && ids.len() <= MAX_ACCOUNTS
-            && ids.iter().all(|id| is_account_id(id))
-            && ids
-                .iter()
-                .enumerate()
-                .all(|(index, id)| !ids[..index].contains(id))
+        tiers_valid(&self.tiers)
     }
 }
 
@@ -791,11 +801,7 @@ pub struct SetPoolRequest {
 impl SetPoolRequest {
     /// Validate revision and pool tiers.
     pub fn valid(&self) -> bool {
-        is_revision(&self.revision, false)
-            && Pool {
-                tiers: self.tiers.clone(),
-            }
-            .valid()
+        is_revision(&self.revision, false) && tiers_valid(&self.tiers)
     }
 }
 

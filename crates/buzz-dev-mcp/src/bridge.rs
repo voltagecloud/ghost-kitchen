@@ -191,11 +191,14 @@ const TAG_ERR: u8 = 2;
 const TAG_EXIT: u8 = 3;
 
 async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, tag: u8, data: &[u8]) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(data.len() + 5);
-    buf.push(tag);
-    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    buf.extend_from_slice(data);
-    w.write_all(&buf).await
+    let mut head = [0u8; 5];
+    head[0] = tag;
+    head[1..5].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    w.write_all(&head).await?;
+    if !data.is_empty() {
+        w.write_all(data).await?;
+    }
+    Ok(())
 }
 
 /// Bind `socket` and serve until the process ends. `workspace` is the only
@@ -548,7 +551,9 @@ pub struct ExecOutput {
 }
 
 /// Run `bash argv...` in the tools container. `extra_env` is filtered by the
-/// same policy as every other client environment.
+/// same policy as every other client environment. When `sink` is `Some`,
+/// stdout/stderr frames are streamed directly to it rather than duplicated
+/// into [`ExecOutput::stdout`]/[`ExecOutput::stderr`].
 pub async fn exec(
     socket: &Path,
     argv: Vec<String>,
@@ -572,6 +577,7 @@ pub async fn exec(
         stderr: vec![],
         code: -1,
     };
+    let mut data = Vec::new();
     loop {
         let mut head = [0u8; 5];
         if r.read_exact(&mut head).await.is_err() {
@@ -587,17 +593,16 @@ pub async fn exec(
                 "frame too large",
             ));
         }
-        let mut data = vec![0u8; len];
+        data.resize(len, 0);
         r.read_exact(&mut data).await?;
         match head[0] {
             TAG_OUT | TAG_ERR => {
                 if let Some(s) = sink.as_deref_mut() {
                     s(head[0], &data);
-                }
-                if head[0] == TAG_OUT {
-                    out.stdout.extend(data)
+                } else if head[0] == TAG_OUT {
+                    out.stdout.extend_from_slice(&data);
                 } else {
-                    out.stderr.extend(data)
+                    out.stderr.extend_from_slice(&data);
                 }
             }
             TAG_EXIT if len == 4 => {
