@@ -23,10 +23,11 @@
 //! ends validates the fence against Redis.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::endpoint::{direct_addr, MeshEndpoint};
@@ -47,6 +48,7 @@ pub const DEFAULT_GOSSIP_INTERVAL: Duration = Duration::from_secs(2);
 const CONTROL_QUEUE_DEPTH: usize = 64;
 
 struct PeerEntry {
+    connection_id: u64,
     peer: MeshPeer,
     /// Writer queue for the peer's control stream. Present once the control
     /// stream is up (dialer opens it; acceptor receives it).
@@ -62,11 +64,55 @@ impl PeerEntry {
     }
 }
 
+enum DialSlot<'a> {
+    Owned(InFlightDialGuard<'a>),
+    Wait(watch::Receiver<bool>),
+}
+
+struct InFlightDialGuard<'a> {
+    in_flight: &'a Mutex<HashMap<RuntimeId, watch::Sender<bool>>>,
+    runtime_id: RuntimeId,
+    tx: watch::Sender<bool>,
+}
+
+impl<'a> InFlightDialGuard<'a> {
+    fn acquire_or_wait(
+        in_flight: &'a Mutex<HashMap<RuntimeId, watch::Sender<bool>>>,
+        runtime_id: RuntimeId,
+    ) -> DialSlot<'a> {
+        let mut guard = in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(&runtime_id) {
+            return DialSlot::Wait(existing.subscribe());
+        }
+        let (tx, _rx) = watch::channel(false);
+        guard.insert(runtime_id, tx.clone());
+        DialSlot::Owned(Self {
+            in_flight,
+            runtime_id,
+            tx,
+        })
+    }
+}
+
+impl Drop for InFlightDialGuard<'_> {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.runtime_id);
+        let _ = self.tx.send(true);
+    }
+}
+
 struct Inner {
     endpoint: MeshEndpoint,
     membership: MeshMembership,
     registry: Option<ReadyRegistry>,
     peers: RwLock<HashMap<RuntimeId, PeerEntry>>,
+    in_flight_dials: Mutex<HashMap<RuntimeId, watch::Sender<bool>>>,
+    next_connection_id: AtomicU64,
     handler: Mutex<Option<Arc<dyn InboundHandler>>>,
     gossip_interval: Duration,
     reconcile_interval: Duration,
@@ -112,6 +158,8 @@ impl MeshRuntime {
             membership,
             registry,
             peers: RwLock::new(HashMap::new()),
+            in_flight_dials: Mutex::new(HashMap::new()),
+            next_connection_id: AtomicU64::new(1),
             handler: Mutex::new(None),
             gossip_interval,
             reconcile_interval,
@@ -230,9 +278,18 @@ fn install_peer(inner: &Arc<Inner>, peer: MeshPeer, dialed_by_us: bool) -> bool 
         existing.abort();
     }
 
+    let connection_id = inner.next_connection_id.fetch_add(1, Ordering::Relaxed);
     let mut tasks = vec![
-        tokio::spawn(datagram_recv_loop(Arc::clone(inner), peer.clone())),
-        tokio::spawn(stream_accept_loop(Arc::clone(inner), peer.clone())),
+        tokio::spawn(datagram_recv_loop(
+            Arc::clone(inner),
+            peer.clone(),
+            connection_id,
+        )),
+        tokio::spawn(stream_accept_loop(
+            Arc::clone(inner),
+            peer.clone(),
+            connection_id,
+        )),
     ];
 
     // Dialer opens the control stream for the connection.
@@ -241,6 +298,7 @@ fn install_peer(inner: &Arc<Inner>, peer: MeshPeer, dialed_by_us: bool) -> bool 
         tasks.push(tokio::spawn(open_control_stream(
             Arc::clone(inner),
             peer.clone(),
+            connection_id,
             rx,
         )));
         Some(tx)
@@ -251,6 +309,7 @@ fn install_peer(inner: &Arc<Inner>, peer: MeshPeer, dialed_by_us: bool) -> bool 
     peers.insert(
         remote,
         PeerEntry {
+            connection_id,
             peer,
             control_tx,
             tasks,
@@ -266,9 +325,20 @@ fn install_peer(inner: &Arc<Inner>, peer: MeshPeer, dialed_by_us: bool) -> bool 
     true
 }
 
-fn remove_peer(inner: &Inner, runtime_id: RuntimeId) {
-    let mut peers = inner.peers.write().expect("peer lock poisoned");
-    if let Some(entry) = peers.remove(&runtime_id) {
+fn remove_peer(inner: &Inner, runtime_id: RuntimeId, connection_id: u64) {
+    let mut peers = inner
+        .peers
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let removed = match peers.entry(runtime_id) {
+        std::collections::hash_map::Entry::Occupied(occupied)
+            if occupied.get().connection_id == connection_id =>
+        {
+            Some(occupied.remove())
+        }
+        _ => None,
+    };
+    if let Some(entry) = removed {
         entry.abort();
         inner
             .membership
@@ -338,10 +408,16 @@ async fn reconcile_loop(inner: Arc<Inner>) {
     }
 }
 
+/// Maximum concurrent outbound mesh peer dials during a reconcile pass.
+const MAX_CONCURRENT_DIALS: usize = 8;
+
 async fn reconcile_once(inner: &Arc<Inner>) {
     let started = Instant::now();
     {
-        let peers = inner.peers.read().expect("peer lock poisoned");
+        let peers = inner
+            .peers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner
             .membership
             .sync_connection_states(|runtime_id| peers.contains_key(&runtime_id));
@@ -361,16 +437,27 @@ async fn reconcile_once(inner: &Arc<Inner>) {
 
     let candidates = dial_candidates(inner);
     metrics::gauge!(telemetry::RECONCILE_CANDIDATES).set(candidates.len() as f64);
+    let mut dials = tokio::task::JoinSet::new();
     for runtime_id in candidates {
-        dial_peer(inner, runtime_id).await;
+        while dials.len() >= MAX_CONCURRENT_DIALS {
+            let _ = dials.join_next().await;
+        }
+        let inner = Arc::clone(inner);
+        dials.spawn(async move {
+            dial_peer(&inner, runtime_id).await;
+        });
     }
+    while dials.join_next().await.is_some() {}
     metrics::histogram!(telemetry::RECONCILE_PASS_SECONDS).record(started.elapsed().as_secs_f64());
 }
 
 /// Unconnected, non-draining, unexpired peers, snapshotted at pass start.
 fn dial_candidates(inner: &Inner) -> Vec<RuntimeId> {
     let local = inner.endpoint.runtime_id();
-    let peers = inner.peers.read().expect("peer lock poisoned");
+    let peers = inner
+        .peers
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     inner
         .membership
         .records()
@@ -389,6 +476,13 @@ fn dial_candidates(inner: &Inner) -> Vec<RuntimeId> {
 /// once it has expired or started draining, or a connection has landed
 /// (inbound accept, or a tie-break).
 async fn dial_peer(inner: &Arc<Inner>, runtime_id: RuntimeId) {
+    let _in_flight = match InFlightDialGuard::acquire_or_wait(&inner.in_flight_dials, runtime_id) {
+        DialSlot::Owned(guard) => guard,
+        DialSlot::Wait(mut rx) => {
+            let _ = rx.wait_for(|done| *done).await;
+            return;
+        }
+    };
     let Some(record) = inner.membership.dial_record(runtime_id) else {
         return;
     };
@@ -428,7 +522,7 @@ async fn dial_peer(inner: &Arc<Inner>, runtime_id: RuntimeId) {
     mark_dial_state(inner, runtime_id, ConnectionState::Disconnected);
 }
 
-async fn datagram_recv_loop(inner: Arc<Inner>, peer: MeshPeer) {
+async fn datagram_recv_loop(inner: Arc<Inner>, peer: MeshPeer, connection_id: u64) {
     let remote = peer.runtime_id();
     loop {
         match peer.recv_datagram().await {
@@ -440,21 +534,21 @@ async fn datagram_recv_loop(inner: Arc<Inner>, peer: MeshPeer) {
             }
             Err(err) => {
                 tracing::debug!(peer = %remote, %err, "mesh: datagram loop ended");
-                remove_peer(&inner, remote);
+                remove_peer(&inner, remote, connection_id);
                 return;
             }
         }
     }
 }
 
-async fn stream_accept_loop(inner: Arc<Inner>, peer: MeshPeer) {
+async fn stream_accept_loop(inner: Arc<Inner>, peer: MeshPeer, connection_id: u64) {
     let remote = peer.runtime_id();
     loop {
         let mut stream = match peer.accept_bi().await {
             Ok(stream) => stream,
             Err(err) => {
                 tracing::debug!(peer = %remote, %err, "mesh: stream accept loop ended");
-                remove_peer(&inner, remote);
+                remove_peer(&inner, remote, connection_id);
                 return;
             }
         };
@@ -474,23 +568,32 @@ async fn stream_accept_loop(inner: Arc<Inner>, peer: MeshPeer) {
 
         match hello.role {
             StreamRole::Control => {
-                // Acceptor side of the per-connection control stream: register
-                // a writer queue and start the gossip exchange.
-                let (tx, rx) = mpsc::channel(CONTROL_QUEUE_DEPTH);
-                if let Some(entry) = inner
+                // Acceptor side of the per-connection control stream: enforce at
+                // most one control exchange per generation under the peers lock
+                // before spawning so duplicate control streams cannot leak tasks.
+                let mut peers = inner
                     .peers
                     .write()
-                    .expect("peer lock poisoned")
-                    .get_mut(&remote)
-                {
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(entry) = peers.get_mut(&remote).filter(|entry| {
+                    entry.connection_id == connection_id && entry.control_tx.is_none()
+                }) {
+                    let (tx, rx) = mpsc::channel(CONTROL_QUEUE_DEPTH);
                     entry.control_tx = Some(tx);
+                    entry.tasks.push(tokio::spawn(control_stream_exchange(
+                        Arc::clone(&inner),
+                        remote,
+                        connection_id,
+                        stream,
+                        rx,
+                    )));
+                } else {
+                    tracing::debug!(
+                        peer = %remote,
+                        connection_id,
+                        "mesh: ignored duplicate or stale control stream"
+                    );
                 }
-                tokio::spawn(control_stream_exchange(
-                    Arc::clone(&inner),
-                    remote,
-                    stream,
-                    rx,
-                ));
             }
             StreamRole::Session { .. } => {
                 inner.membership.record_stream_received(remote);
@@ -508,9 +611,13 @@ async fn stream_accept_loop(inner: Arc<Inner>, peer: MeshPeer) {
 }
 
 /// Dialer side: open the control stream, send Hello{Control}, then exchange.
+///
+/// Any control-stream open, Hello, or exchange failure retires `connection_id`
+/// so a live QUIC connection cannot stay stuck with a dead control stream.
 async fn open_control_stream(
     inner: Arc<Inner>,
     peer: MeshPeer,
+    connection_id: u64,
     rx: mpsc::Receiver<MeshStreamFrame>,
 ) {
     let remote = peer.runtime_id();
@@ -518,6 +625,7 @@ async fn open_control_stream(
         Ok(stream) => stream,
         Err(err) => {
             tracing::warn!(peer = %remote, %err, "mesh: control stream open failed");
+            remove_peer(&inner, remote, connection_id);
             return;
         }
     };
@@ -527,65 +635,82 @@ async fn open_control_stream(
     });
     if let Err(err) = stream.send_frame(hello).await {
         tracing::warn!(peer = %remote, %err, "mesh: control Hello send failed");
+        remove_peer(&inner, remote, connection_id);
         return;
     }
-    control_stream_exchange(inner, remote, stream, rx).await;
+    control_stream_exchange(inner, remote, connection_id, stream, rx).await;
 }
 
 /// Both sides: pump queued outbound frames and dispatch inbound gossip.
 ///
 /// Scuttlebutt: a received `Digest` is answered with a `Delta` of records the
 /// digest is missing/behind on; a received `Delta` is applied to membership.
+/// When either half exits, retires `connection_id` so gossip never degrades
+/// silently on a still-open QUIC transport.
 async fn control_stream_exchange(
     inner: Arc<Inner>,
     remote: RuntimeId,
+    connection_id: u64,
     stream: MeshStream,
     mut rx: mpsc::Receiver<MeshStreamFrame>,
 ) {
     let MeshStream { mut send, mut recv } = stream;
 
-    let send_inner = Arc::clone(&inner);
-    let send_task = tokio::spawn(async move {
+    // Run both halves inline under `select!` so aborting this task on peer
+    // replacement or shutdown immediately cancels any blocked `send_frame`
+    // without leaving a detached writer task behind.
+    let send_loop = async {
         while let Some(frame) = rx.recv().await {
             if let Err(err) = send.send_frame(frame).await {
                 tracing::debug!(peer = %remote, %err, "mesh: control send ended");
                 return;
             }
-            send_inner.membership.record_gossip_frame_sent(remote);
+            inner.membership.record_gossip_frame_sent(remote);
         }
-    });
+    };
 
-    loop {
-        match recv.recv_frame().await {
-            Ok(Some(MeshStreamFrame::Gossip { payload })) => {
-                inner.membership.record_gossip_frame_received(remote);
-                match decode_message(&payload) {
-                    Ok(GossipMessage::Digest { entries, .. }) => {
-                        let delta = inner.membership.delta_for(&entries);
-                        if let Ok(payload) = encode_message(&delta) {
-                            send_control_frame(&inner, remote, MeshStreamFrame::Gossip { payload });
+    let recv_loop = async {
+        loop {
+            match recv.recv_frame().await {
+                Ok(Some(MeshStreamFrame::Gossip { payload })) => {
+                    inner.membership.record_gossip_frame_received(remote);
+                    match decode_message(&payload) {
+                        Ok(GossipMessage::Digest { entries, .. }) => {
+                            let delta = inner.membership.delta_for(&entries);
+                            if let Ok(payload) = encode_message(&delta) {
+                                send_control_frame(
+                                    &inner,
+                                    remote,
+                                    MeshStreamFrame::Gossip { payload },
+                                );
+                            }
                         }
-                    }
-                    Ok(GossipMessage::Delta { records, .. }) => {
-                        for record in records {
-                            inner.membership.apply_gossip_record(record);
+                        Ok(GossipMessage::Delta { records, .. }) => {
+                            for record in records {
+                                inner.membership.apply_gossip_record(record);
+                            }
                         }
-                    }
-                    Err(err) => {
-                        tracing::warn!(peer = %remote, %err, "mesh: bad gossip payload");
+                        Err(err) => {
+                            tracing::warn!(peer = %remote, %err, "mesh: bad gossip payload");
+                        }
                     }
                 }
-            }
-            Ok(Some(other)) => {
-                tracing::warn!(peer = %remote, ?other, "mesh: non-gossip frame on control stream");
-            }
-            Ok(None) | Err(_) => {
-                tracing::debug!(peer = %remote, "mesh: control stream closed");
-                send_task.abort();
-                return;
+                Ok(Some(other)) => {
+                    tracing::warn!(peer = %remote, ?other, "mesh: non-gossip frame on control stream");
+                }
+                Ok(None) | Err(_) => {
+                    tracing::debug!(peer = %remote, "mesh: control stream closed");
+                    return;
+                }
             }
         }
+    };
+
+    tokio::select! {
+        () = send_loop => {}
+        () = recv_loop => {}
     }
+    remove_peer(&inner, remote, connection_id);
 }
 
 fn send_control_frame(inner: &Inner, remote: RuntimeId, frame: MeshStreamFrame) {
@@ -769,8 +894,15 @@ mod tests {
     }
 
     async fn connected_pair() -> (MeshRuntime, MeshRuntime) {
-        let (a, a_addrs) = runtime(1).await;
-        let (b, b_addrs) = runtime(2).await;
+        // Use QUIET reconcile intervals and let both background reconcile loops
+        // complete their empty startup pass before seeding membership so only
+        // `a.reconcile_now()` dials here; simultaneous-dial convergence has its
+        // own dedicated test below.
+        let (a, a_addrs) = runtime_with(1, |m| m, QUIET).await;
+        let (b, b_addrs) = runtime_with(2, |m| m, QUIET).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         // Both directions: with no registry to rescan, the acceptor's
         // admission gate requires the dialer to already be in its membership
         // table (production gets this from the attested ready registry).
@@ -1276,5 +1408,232 @@ mod tests {
         // large dials small: loses on both ends.
         assert!(!new_connection_wins(large, small, true));
         assert!(!new_connection_wins(small, large, false));
+    }
+
+    #[tokio::test]
+    async fn stale_connection_removal_does_not_evict_replacement() {
+        let (a, b) = connected_pair().await;
+        let b_id = b.local_runtime_id();
+        let current_conn_id = a
+            .inner
+            .peers
+            .read()
+            .unwrap()
+            .get(&b_id)
+            .expect("peer should be installed")
+            .connection_id;
+
+        remove_peer(&a.inner, b_id, current_conn_id.wrapping_sub(1));
+        assert!(a.connected_peers().contains(&b_id));
+        assert_eq!(state_of(&a, b_id), Some(ConnectionState::Connected));
+
+        remove_peer(&a.inner, b_id, current_conn_id);
+        assert!(!a.connected_peers().contains(&b_id));
+        assert_eq!(state_of(&a, b_id), Some(ConnectionState::Disconnected));
+
+        a.shutdown();
+        b.shutdown();
+    }
+
+    #[tokio::test]
+    async fn concurrent_dials_to_same_peer_deduplicate_and_await_pending_handshake() {
+        use metrics_util::debugging::DebuggingRecorder;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let (a, _) = runtime_with(15, |m| m, QUIET).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let (b, b_addrs, b_accept) = accepting_endpoint(16, false).await;
+        let b_id = b.runtime_id();
+        a.membership()
+            .apply_gossip_record(GossipRecord::new(b_id, b_addrs, 1));
+        assert!(mark_dial_state(&a.inner, b_id, ConnectionState::Connecting));
+
+        // Hold an in-flight dial slot to simulate an active handshake from a
+        // startup reconcile pass while a second caller enters `reconcile_now`.
+        let DialSlot::Owned(in_flight) =
+            InFlightDialGuard::acquire_or_wait(&a.inner.in_flight_dials, b_id)
+        else {
+            panic!("first in-flight dial guard should acquire");
+        };
+
+        let waiter = {
+            let a = a.clone();
+            tokio::spawn(async move {
+                a.reconcile_now().await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !waiter.is_finished(),
+            "overlapping reconcile_now must wait for the pending handshake instead of returning early"
+        );
+        assert_eq!(
+            dial_count(&snapshotter),
+            0,
+            "overlapping reconcile_now must not open a duplicate dial"
+        );
+        assert_eq!(
+            state_of(&a, b_id),
+            Some(ConnectionState::Connecting),
+            "waiting caller must not clobber Connecting state"
+        );
+
+        drop(in_flight);
+        timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("overlapping reconcile_now should complete once the pending dial finishes")
+            .unwrap();
+
+        dial_peer(&a.inner, b_id).await;
+        assert_eq!(dial_count(&snapshotter), 1);
+        assert_eq!(a.connected_peers(), vec![b_id]);
+        a.shutdown();
+        b_accept.abort();
+    }
+
+    #[tokio::test]
+    async fn reconcile_starts_both_peer_dials_concurrently_regardless_of_iteration_order() {
+        let (a, _) = runtime_with(17, |m| m, QUIET).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // Two silent UDP sockets that absorb QUIC Initial packets without
+        // replying. A serial reconcile loop stalls on whichever peer comes
+        // first from the HashMap and NEVER sends a packet to the second socket
+        // within 2s; concurrent `JoinSet` dialing hits both sockets at once.
+        let silent_one = tokio::net::UdpSocket::bind(loopback_any()).await.unwrap();
+        let silent_two = tokio::net::UdpSocket::bind(loopback_any()).await.unwrap();
+        let id_one =
+            crate::endpoint::runtime_id_from_public_key(SecretKey::from_bytes(&[18; 32]).public());
+        let id_two =
+            crate::endpoint::runtime_id_from_public_key(SecretKey::from_bytes(&[19; 32]).public());
+        let (healthy, healthy_addrs, accept_healthy) = accepting_endpoint(20, false).await;
+        let healthy_id = healthy.runtime_id();
+
+        a.membership().apply_gossip_record(GossipRecord::new(
+            id_one,
+            vec![silent_one.local_addr().unwrap().to_string()],
+            1,
+        ));
+        a.membership().apply_gossip_record(GossipRecord::new(
+            id_two,
+            vec![silent_two.local_addr().unwrap().to_string()],
+            1,
+        ));
+        a.membership()
+            .apply_gossip_record(GossipRecord::new(healthy_id, healthy_addrs, 1));
+
+        let reconcile_task = {
+            let a = a.clone();
+            tokio::spawn(async move {
+                a.reconcile_now().await;
+            })
+        };
+
+        let mut buf_one = [0u8; 2048];
+        let mut buf_two = [0u8; 2048];
+        let (n1, n2) = timeout(Duration::from_secs(2), async {
+            tokio::join!(silent_one.recv(&mut buf_one), silent_two.recv(&mut buf_two))
+        })
+        .await
+        .expect("both stalled peers must receive QUIC Initial packets concurrently");
+        assert!(n1.unwrap() > 0);
+        assert!(n2.unwrap() > 0);
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if a.connected_peers().contains(&healthy_id) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("healthy peer must connect while both stalled peers remain pending");
+        assert!(!reconcile_task.is_finished());
+
+        reconcile_task.abort();
+        a.shutdown();
+        accept_healthy.abort();
+    }
+
+    #[tokio::test]
+    async fn control_stream_close_retires_peer_generation_while_transport_lives() {
+        let (a, _) = runtime_with(21, |m| m, QUIET).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let b =
+            MeshEndpoint::bind_with_secret_key(SecretKey::from_bytes(&[22; 32]), loopback_any())
+                .await
+                .unwrap();
+        let b_id = b.runtime_id();
+        let b_addrs: Vec<String> = b.ip_addrs().iter().map(|s| s.to_string()).collect();
+
+        // Accept `a`'s connection, keep the QUIC transport alive, accept the
+        // control stream, read its Hello, wait until the test observes `Connected`,
+        // and then drop ONLY the control stream.
+        let (hello_read_tx, hello_read_rx) = tokio::sync::oneshot::channel::<()>();
+        let (allow_drop_tx, allow_drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (control_dropped_tx, control_dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let b_task = tokio::spawn({
+            let b = b.clone();
+            async move {
+                let peer = b.accept().await.unwrap().expect("b should accept a");
+                let mut control_stream = peer.accept_bi().await.unwrap();
+                let hello = control_stream.recv_frame().await.unwrap();
+                assert!(matches!(
+                    hello,
+                    Some(MeshStreamFrame::Hello(StreamHello {
+                        role: StreamRole::Control,
+                        ..
+                    }))
+                ));
+                let _ = hello_read_tx.send(());
+                let _ = allow_drop_rx.await;
+                drop(control_stream);
+                let _ = control_dropped_tx.send(());
+                // Hold the underlying QUIC peer open so only the control stream closed.
+                let _held_peer = peer;
+                std::future::pending::<()>().await;
+            }
+        });
+
+        a.membership()
+            .apply_gossip_record(GossipRecord::new(b_id, b_addrs, 1));
+        a.reconcile_now().await;
+        timeout(Duration::from_secs(2), hello_read_rx)
+            .await
+            .expect("peer should read control Hello")
+            .unwrap();
+        assert!(a.connected_peers().contains(&b_id));
+        assert_eq!(state_of(&a, b_id), Some(ConnectionState::Connected));
+
+        let _ = allow_drop_tx.send(());
+        timeout(Duration::from_secs(2), control_dropped_rx)
+            .await
+            .expect("peer should drop the control stream once signaled")
+            .unwrap();
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if !a.connected_peers().contains(&b_id)
+                    && state_of(&a, b_id) == Some(ConnectionState::Disconnected)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("control-stream close must retire peer generation even while QUIC peer lives");
+
+        b_task.abort();
+        a.shutdown();
     }
 }

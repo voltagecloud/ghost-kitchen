@@ -235,82 +235,288 @@ impl RecentIds {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    /// A `/fresh` waiting for its workspace lookup; nothing is prepared yet.
-    Resolving,
-    /// Waiting for the relay subscription before posting.
-    AwaitingRelay,
-    Preparing,
-    Submitting,
-    Posted,
-}
-
 struct CancelState {
     request_id: String,
     deadline: Instant,
 }
 
-struct PendingPrompt {
-    request_id: Value,
-    generation: u64,
-    prompt: Prompt,
-    /// Original input for recovery, promoted only when the relay holds the event.
-    replay: Option<Prompt>,
-    phase: Phase,
-    /// The posted prompt's event id, known once it is signed.
-    event_id: Option<String>,
-    /// The posted prompt's timestamp, known once it is signed.
-    created_at: Option<nostr::Timestamp>,
-    /// Whether this prompt created the thread root.
-    is_root: bool,
+/// Lifecycle state of an in-flight ACP prompt. Each phase carries only the
+/// fields that are valid in that phase, making invalid state combinations
+/// (such as a live `PrepareTask` after submission or a `fallback_deadline`
+/// alongside a bound remote turn) unrepresentable.
+enum PromptPhase {
+    /// A `/fresh` waiting for its workspace lookup; nothing is prepared yet.
+    Resolving { prompt: Prompt },
+    /// Waiting for the relay subscription before posting.
+    AwaitingRelay {
+        prompt: Prompt,
+        replay: Option<Prompt>,
+        job_bind_nonce: Option<String>,
+    },
+    /// Preparing media and signing the event in the background.
+    Preparing {
+        replay: Option<Prompt>,
+        job_bind_nonce: Option<String>,
+        prepare: Option<PrepareTask>,
+    },
+    /// Signed and submitted (or submitting) to the relay, tracking pickup or a bound turn.
+    Submitted(SubmittedPrompt),
+}
+
+struct SubmittedPrompt {
+    /// The posted prompt's event id.
+    event_id: String,
+    /// The posted prompt's signed timestamp.
+    created_at: nostr::Timestamp,
     unaddressed: bool,
-    /// The remote turn whose triggering events include this prompt.
-    turn_id: Option<String>,
-    stop_reason: Option<String>,
-    /// The remote prompt response's validated ACP `Usage`, if it reported one.
-    usage: Option<Value>,
-    cancel: Option<CancelState>,
-    fallback_deadline: Option<Instant>,
-    legacy_completion: Option<Instant>,
-    silence_deadline: Option<Instant>,
     /// Thread mode: the agents this prompt mentioned, each with whether it
     /// has replied since. The prompt ends once all have replied and gone
     /// quiet for [`Timing::no_telemetry_grace`].
     awaiting: Vec<(nostr::PublicKey, bool)>,
-    /// Thread mode: when the wait on [`Self::awaiting`] gives up, moved on
-    /// by each reply or typing indicator of a mentioned agent.
-    wait_deadline: Option<Instant>,
-    /// The background preparation, stopped when this prompt is dropped.
-    prepare: Option<PrepareTask>,
-    /// Single-use Order Up bind nonce stripped from the incoming prompt text.
-    job_bind_nonce: Option<String>,
+    cancel: Option<CancelState>,
+    tracking: TurnTracking,
+}
+
+enum TurnTracking {
+    /// No remote turn telemetry has bound to this prompt yet.
+    Unbound {
+        fallback_deadline: Option<Instant>,
+        wait_deadline: Option<Instant>,
+    },
+    /// Remote turn telemetry bound this prompt to `turn_id`.
+    Bound(BoundTurn),
+}
+
+struct BoundTurn {
+    /// The remote turn whose triggering events include this prompt.
+    turn_id: String,
+    stop_reason: Option<String>,
+    /// The remote prompt response's validated ACP `Usage`, if it reported one.
+    usage: Option<Value>,
+    legacy_completion: Option<Instant>,
+    silence_deadline: Option<Instant>,
+}
+
+impl SubmittedPrompt {
+    fn turn_id(&self) -> Option<&str> {
+        match &self.tracking {
+            TurnTracking::Bound(bound) => Some(&bound.turn_id),
+            TurnTracking::Unbound { .. } => None,
+        }
+    }
+
+    fn bound(&self) -> Option<&BoundTurn> {
+        match &self.tracking {
+            TurnTracking::Bound(bound) => Some(bound),
+            TurnTracking::Unbound { .. } => None,
+        }
+    }
+
+    fn bound_mut(&mut self) -> Option<&mut BoundTurn> {
+        match &mut self.tracking {
+            TurnTracking::Bound(bound) => Some(bound),
+            TurnTracking::Unbound { .. } => None,
+        }
+    }
+
+    fn deadlines(&self) -> [Option<Instant>; 3] {
+        let cancel = self.cancel.as_ref().map(|c| c.deadline);
+        match &self.tracking {
+            TurnTracking::Unbound {
+                fallback_deadline,
+                wait_deadline,
+            } => [cancel, *fallback_deadline, *wait_deadline],
+            TurnTracking::Bound(bound) => [cancel, bound.legacy_completion, bound.silence_deadline],
+        }
+    }
+
+    fn first_expiry(&self, now: Instant) -> Option<Expiry> {
+        let due = |deadline: Option<Instant>| deadline.is_some_and(|d| d <= now);
+        if due(self.cancel.as_ref().map(|c| c.deadline)) {
+            return Some(Expiry::Cancel);
+        }
+        match &self.tracking {
+            TurnTracking::Bound(bound) => {
+                if due(bound.legacy_completion) {
+                    Some(Expiry::Legacy)
+                } else if due(bound.silence_deadline) {
+                    Some(Expiry::Silence)
+                } else {
+                    None
+                }
+            }
+            TurnTracking::Unbound {
+                fallback_deadline,
+                wait_deadline,
+            } => {
+                if due(*fallback_deadline) {
+                    Some(Expiry::NoTelemetry)
+                } else if due(*wait_deadline) {
+                    Some(Expiry::MentionWait)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+struct PendingPrompt {
+    request_id: Value,
+    generation: u64,
+    phase: PromptPhase,
 }
 
 impl PendingPrompt {
-    fn new(request_id: Value, generation: u64, prompt: Prompt, phase: Phase) -> Self {
+    fn resolving(request_id: Value, generation: u64, prompt: Prompt) -> Self {
         Self {
             request_id,
             generation,
-            prompt,
-            replay: None,
-            phase,
-            event_id: None,
-            created_at: None,
-            is_root: false,
-            unaddressed: false,
-            turn_id: None,
-            stop_reason: None,
-            usage: None,
-            cancel: None,
-            fallback_deadline: None,
-            legacy_completion: None,
-            silence_deadline: None,
-            awaiting: Vec::new(),
-            wait_deadline: None,
-            prepare: None,
-            job_bind_nonce: None,
+            phase: PromptPhase::Resolving { prompt },
         }
+    }
+
+    fn awaiting_relay(
+        request_id: Value,
+        generation: u64,
+        prompt: Prompt,
+        replay: Option<Prompt>,
+        job_bind_nonce: Option<String>,
+    ) -> Self {
+        Self {
+            request_id,
+            generation,
+            phase: PromptPhase::AwaitingRelay {
+                prompt,
+                replay,
+                job_bind_nonce,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn submitted_for_test(request_id: Value, generation: u64, event_id: &str) -> Self {
+        Self {
+            request_id,
+            generation,
+            phase: PromptPhase::Submitted(SubmittedPrompt {
+                event_id: event_id.to_owned(),
+                created_at: nostr::Timestamp::now(),
+                unaddressed: false,
+                awaiting: Vec::new(),
+                cancel: None,
+                tracking: TurnTracking::Unbound {
+                    fallback_deadline: None,
+                    wait_deadline: None,
+                },
+            }),
+        }
+    }
+
+    fn is_awaiting_relay(&self) -> bool {
+        matches!(self.phase, PromptPhase::AwaitingRelay { .. })
+    }
+
+    fn is_resolving(&self) -> bool {
+        matches!(self.phase, PromptPhase::Resolving { .. })
+    }
+
+    fn submitted(&self) -> Option<&SubmittedPrompt> {
+        match &self.phase {
+            PromptPhase::Submitted(sub) => Some(sub),
+            _ => None,
+        }
+    }
+
+    fn submitted_mut(&mut self) -> Option<&mut SubmittedPrompt> {
+        match &mut self.phase {
+            PromptPhase::Submitted(sub) => Some(sub),
+            _ => None,
+        }
+    }
+
+    fn event_id(&self) -> Option<&str> {
+        self.submitted().map(|sub| sub.event_id.as_str())
+    }
+
+    fn created_at(&self) -> Option<nostr::Timestamp> {
+        self.submitted().map(|sub| sub.created_at)
+    }
+
+    fn turn_id(&self) -> Option<&str> {
+        self.submitted().and_then(SubmittedPrompt::turn_id)
+    }
+
+    fn cancel(&self) -> Option<&CancelState> {
+        self.submitted().and_then(|sub| sub.cancel.as_ref())
+    }
+
+    fn replay(&self) -> Option<&Prompt> {
+        match &self.phase {
+            PromptPhase::AwaitingRelay { replay, .. } | PromptPhase::Preparing { replay, .. } => {
+                replay.as_ref()
+            }
+            PromptPhase::Resolving { .. } | PromptPhase::Submitted(_) => None,
+        }
+    }
+
+    fn set_prepare(&mut self, task: PrepareTask) {
+        if let PromptPhase::Preparing { prepare, .. } = &mut self.phase {
+            *prepare = Some(task);
+        }
+    }
+
+    fn stop_preparation(&mut self) {
+        if let PromptPhase::Preparing { prepare, .. } = &mut self.phase {
+            *prepare = None;
+        }
+    }
+
+    /// Transition from `Preparing` to `Submitted`, returning the prompt's
+    /// recovery replay payload and single-use Order Up job-bind nonce.
+    fn mark_submitted(
+        &mut self,
+        event_id: String,
+        created_at: nostr::Timestamp,
+        unaddressed: bool,
+        awaiting: Vec<(nostr::PublicKey, bool)>,
+    ) -> (Option<Prompt>, Option<String>) {
+        let next = PromptPhase::Submitted(SubmittedPrompt {
+            event_id,
+            created_at,
+            unaddressed,
+            awaiting,
+            cancel: None,
+            tracking: TurnTracking::Unbound {
+                fallback_deadline: None,
+                wait_deadline: None,
+            },
+        });
+        match std::mem::replace(&mut self.phase, next) {
+            PromptPhase::Preparing {
+                replay,
+                job_bind_nonce,
+                ..
+            }
+            | PromptPhase::AwaitingRelay {
+                replay,
+                job_bind_nonce,
+                ..
+            } => (replay, job_bind_nonce),
+            PromptPhase::Resolving { .. } | PromptPhase::Submitted(_) => (None, None),
+        }
+    }
+
+    fn take_usage(&mut self) -> Option<Value> {
+        self.submitted_mut()
+            .and_then(SubmittedPrompt::bound_mut)
+            .and_then(|bound| bound.usage.take())
+    }
+
+    fn deadlines(&self) -> [Option<Instant>; 3] {
+        self.submitted()
+            .map(SubmittedPrompt::deadlines)
+            .unwrap_or([None, None, None])
     }
 }
 
@@ -962,7 +1168,7 @@ impl<R: BridgeRelay> Bridge<R> {
         let cwd = session.cwd.clone();
         // Block other prompts and accept cancellation while resolving.
         // For `/fresh`, retain the ended state until the lookup succeeds.
-        session.pending = Some(PendingPrompt::new(id, generation, body, Phase::Resolving));
+        session.pending = Some(PendingPrompt::resolving(id, generation, body));
         let (relay, scope, cache, ops) = (
             Arc::clone(&self.relay),
             self.scope.clone(),
@@ -1071,13 +1277,17 @@ impl<R: BridgeRelay> Bridge<R> {
         session.generation += 1;
         session.streamed.clear();
         session.deferred.clear();
-        let mut pending = PendingPrompt::new(id, session.generation, posted, Phase::AwaitingRelay);
-        pending.job_bind_nonce = bind_nonce;
-        pending.replay = Some(Prompt {
+        let replay = Some(Prompt {
             images: Vec::new(),
             ..user_text
         });
-        session.pending = Some(pending);
+        session.pending = Some(PendingPrompt::awaiting_relay(
+            id,
+            session.generation,
+            posted,
+            replay,
+            bind_nonce,
+        ));
         if self.relay_live {
             self.start_prepare(session_id.to_owned(), Duration::ZERO);
         }
@@ -1090,7 +1300,7 @@ impl<R: BridgeRelay> Bridge<R> {
             .filter(|s| {
                 s.pending
                     .as_ref()
-                    .is_some_and(|p| p.phase == Phase::AwaitingRelay)
+                    .is_some_and(PendingPrompt::is_awaiting_relay)
             })
             .map(|s| s.id.clone())
             .collect();
@@ -1111,9 +1321,25 @@ impl<R: BridgeRelay> Bridge<R> {
         let Some(pending) = session.pending.as_mut() else {
             return;
         };
-        pending.phase = Phase::Preparing;
+        let (prompt, replay, job_bind_nonce) = match std::mem::replace(
+            &mut pending.phase,
+            PromptPhase::Preparing {
+                replay: None,
+                job_bind_nonce: None,
+                prepare: None,
+            },
+        ) {
+            PromptPhase::AwaitingRelay {
+                prompt,
+                replay,
+                job_bind_nonce,
+            } => (prompt, replay, job_bind_nonce),
+            other => {
+                pending.phase = other;
+                return;
+            }
+        };
         let generation = pending.generation;
-        let prompt = std::mem::take(&mut pending.prompt);
         let relay = Arc::clone(&self.relay);
         let ops = self.ops.clone();
         let prepares = Arc::clone(&self.prepares);
@@ -1161,7 +1387,11 @@ impl<R: BridgeRelay> Bridge<R> {
                 })
                 .await;
         });
-        pending.prepare = Some(PrepareTask(task.abort_handle()));
+        pending.phase = PromptPhase::Preparing {
+            replay,
+            job_bind_nonce,
+            prepare: Some(PrepareTask(task.abort_handle())),
+        };
     }
 
     async fn on_cancel(&mut self, params: &Value) -> Result<(), CliError> {
@@ -1175,16 +1405,14 @@ impl<R: BridgeRelay> Bridge<R> {
         let Some(pending) = session.pending.as_mut() else {
             return Ok(());
         };
-        if pending.cancel.is_some() {
-            return Ok(());
-        }
-        if matches!(
-            pending.phase,
-            Phase::Resolving | Phase::AwaitingRelay | Phase::Preparing
-        ) {
+        let generation = pending.generation;
+        let Some(submitted) = pending.submitted_mut() else {
             // Nothing reached the relay; a late Prepared result is fenced out
             // because the pending prompt is gone.
             return self.finish(session_id, "cancelled").await;
+        };
+        if submitted.cancel.is_some() {
+            return Ok(());
         }
         if self.scope.agent.is_none() {
             // The message is posted and stays in the thread. Thread mode
@@ -1193,14 +1421,14 @@ impl<R: BridgeRelay> Bridge<R> {
             return self.finish(session_id, "cancelled").await;
         }
         let request_id = uuid::Uuid::new_v4().to_string();
-        let generation = pending.generation;
         let Some(channel) = session.channel else {
             return self.fail(session_id, "session has no resolved route").await;
         };
-        pending.cancel = Some(CancelState {
+        submitted.cancel = Some(CancelState {
             request_id: request_id.clone(),
             deadline: Instant::now() + self.timing.cancel_wait,
         });
+        let turn_id = submitted.turn_id().map(str::to_owned);
         let Some(root) = session.root.as_deref() else {
             return self
                 .fail(session_id, "cannot cancel without a signed thread root")
@@ -1210,7 +1438,7 @@ impl<R: BridgeRelay> Bridge<R> {
             &self.scope,
             channel,
             root,
-            pending.turn_id.as_deref(),
+            turn_id.as_deref(),
             &request_id,
         ) {
             Ok(frame) => frame,
@@ -1307,7 +1535,11 @@ impl<R: BridgeRelay> Bridge<R> {
                 let Some(state) = self.current(&session, generation) else {
                     return Ok(());
                 };
-                if state.pending.as_ref().map(|p| p.phase) != Some(Phase::Resolving) {
+                if !state
+                    .pending
+                    .as_ref()
+                    .is_some_and(PendingPrompt::is_resolving)
+                {
                     return Ok(());
                 }
                 match result {
@@ -1315,7 +1547,10 @@ impl<R: BridgeRelay> Bridge<R> {
                         let Some(pending) = state.pending.take() else {
                             return Ok(());
                         };
-                        self.start_fresh(pending.request_id, &session, pending.prompt, route)
+                        let PromptPhase::Resolving { prompt } = pending.phase else {
+                            return Ok(());
+                        };
+                        self.start_fresh(pending.request_id, &session, prompt, route)
                             .await
                     }
                     // Retain the existing route and root, if any, so the
@@ -1408,7 +1643,7 @@ impl<R: BridgeRelay> Bridge<R> {
                             .await;
                     });
                     if let Some(pending) = state.pending.as_mut() {
-                        pending.prepare = Some(PrepareTask(task.abort_handle()));
+                        pending.set_prepare(PrepareTask(task.abort_handle()));
                     }
                     return Ok(());
                 }
@@ -1433,7 +1668,7 @@ impl<R: BridgeRelay> Bridge<R> {
                 // A recovery that creates a root still needs confirmation.
                 let literal_fresh = !is_root
                     && state.pending.as_ref().is_some_and(|pending| {
-                        pending.replay.as_ref().is_some_and(|input| {
+                        pending.replay().is_some_and(|input| {
                             matches!(parse_recovery(&input.text), Some((Recovery::NewThread, _)))
                         })
                     });
@@ -1445,20 +1680,20 @@ impl<R: BridgeRelay> Bridge<R> {
                 }
                 let mut job_bind_nonce = None;
                 if let Some(pending) = state.pending.as_mut() {
-                    if let Some(mut replay) = pending.replay.take() {
+                    let (replay, nonce) = pending.mark_submitted(
+                        event_id.clone(),
+                        event.created_at,
+                        followup::unaddressed(&event),
+                        awaiting.into_iter().map(|agent| (agent, false)).collect(),
+                    );
+                    if let Some(mut replay) = replay {
                         replay.media = prepared.media;
                         if !replay.context.is_empty() {
                             replay.context_channel = state.channel;
                         }
                         state.recovery.track(generation, event.id, replay);
                     }
-                    pending.event_id = Some(event_id.clone());
-                    pending.created_at = Some(event.created_at);
-                    pending.is_root = is_root;
-                    pending.unaddressed = followup::unaddressed(&event);
-                    pending.phase = Phase::Submitting;
-                    pending.awaiting = awaiting.into_iter().map(|agent| (agent, false)).collect();
-                    job_bind_nonce = pending.job_bind_nonce.take();
+                    job_bind_nonce = nonce;
                 }
                 // Record the signed identity before submission. A restart may lose both
                 // the acknowledgement and the final link. Signing proves no delivery,
@@ -1554,21 +1789,31 @@ impl<R: BridgeRelay> Bridge<R> {
                 match result {
                     Ok(()) => {
                         let mut done = false;
-                        if let Some(pending) = state.pending.as_mut() {
-                            pending.phase = Phase::Posted;
-                            if threads && pending.awaiting.is_empty() {
+                        if let Some(submitted) = state
+                            .pending
+                            .as_mut()
+                            .and_then(PendingPrompt::submitted_mut)
+                        {
+                            if threads && submitted.awaiting.is_empty() {
                                 // No agent was mentioned: the message is
                                 // posted, and nothing is owed an answer.
                                 done = true;
-                            } else if pending.turn_id.is_none()
-                                && pending.fallback_deadline.is_none()
+                            } else if let TurnTracking::Unbound {
+                                fallback_deadline: None,
+                                wait_deadline,
+                            } = &mut submitted.tracking
                             {
                                 let wait = if threads { mention_wait } else { startup_wait };
-                                pending.wait_deadline = Some(Instant::now() + wait);
+                                *wait_deadline = Some(Instant::now() + wait);
                             }
                         }
                         if done {
-                            if state.pending.as_ref().is_some_and(|p| p.unaddressed) {
+                            if state
+                                .pending
+                                .as_ref()
+                                .and_then(PendingPrompt::submitted)
+                                .is_some_and(|s| s.unaddressed)
+                            {
                                 let note = "Posted to the thread. To request an agent reply, @mention the agent.";
                                 self.send(wire::session_update(
                                     &session,
@@ -1674,27 +1919,25 @@ impl<R: BridgeRelay> Bridge<R> {
     fn accepts_telemetry(&self, event: &frames::ObserverEvent) -> bool {
         let signal = frames::signal_of(event.clone());
         self.sessions.values().any(|session| {
-            let Some(pending) = session.pending.as_ref() else {
+            let Some(submitted) = session.pending.as_ref().and_then(PendingPrompt::submitted)
+            else {
                 return false;
             };
             let owns = match &signal {
-                Signal::Liveness { turn_id, .. } if pending.turn_id.is_some() => {
-                    pending.turn_id.as_ref() == Some(turn_id)
+                Signal::Liveness { turn_id, .. } if submitted.turn_id().is_some() => {
+                    submitted.turn_id() == Some(turn_id.as_str())
                 }
                 Signal::TurnStarted { triggering, .. } | Signal::Liveness { triggering, .. } => {
-                    pending
-                        .event_id
-                        .as_ref()
-                        .is_some_and(|id| triggering.contains(id))
+                    triggering.contains(&submitted.event_id)
                 }
-                Signal::CancelResult { request_id, .. } => pending
+                Signal::CancelResult { request_id, .. } => submitted
                     .cancel
                     .as_ref()
                     .is_some_and(|cancel| &cancel.request_id == request_id),
                 _ => event
                     .turn_id
                     .as_deref()
-                    .is_some_and(|turn| pending.turn_id.as_deref() == Some(turn)),
+                    .is_some_and(|turn| submitted.turn_id() == Some(turn)),
             };
             owns && event
                 .channel_id
@@ -1711,7 +1954,7 @@ impl<R: BridgeRelay> Bridge<R> {
                 s.channel == Some(channel)
                     && s.pending
                         .as_ref()
-                        .and_then(|p| p.turn_id.as_deref())
+                        .and_then(PendingPrompt::turn_id)
                         .is_some_and(|t| t == turn_id)
             })
             .map(|s| s.id.clone())
@@ -1736,17 +1979,24 @@ impl<R: BridgeRelay> Bridge<R> {
                     .values_mut()
                     .filter(|s| s.channel == Some(channel))
                 {
-                    if let Some(pending) = session.pending.as_mut() {
-                        let Some(prompt) = &pending.event_id else {
-                            continue;
-                        };
-                        if triggering.contains(prompt) && pending.turn_id.is_none() {
-                            pending.turn_id = Some(turn_id.clone());
-                            pending.fallback_deadline = None;
-                            pending.wait_deadline = None;
+                    if let Some(submitted) = session
+                        .pending
+                        .as_mut()
+                        .and_then(PendingPrompt::submitted_mut)
+                    {
+                        if triggering.contains(&submitted.event_id)
+                            && matches!(submitted.tracking, TurnTracking::Unbound { .. })
+                        {
+                            submitted.tracking = TurnTracking::Bound(BoundTurn {
+                                turn_id: turn_id.clone(),
+                                stop_reason: None,
+                                usage: None,
+                                legacy_completion: None,
+                                silence_deadline: None,
+                            });
                             pickups.push(worker_marker(
                                 &session.id,
-                                prompt,
+                                &submitted.event_id,
                                 "started",
                                 "Worker picked up prompt",
                             ));
@@ -1763,7 +2013,7 @@ impl<R: BridgeRelay> Bridge<R> {
             }
             Signal::CancelResult { request_id, status } => {
                 let target = self.sessions.values().find_map(|s| {
-                    let cancel = s.pending.as_ref()?.cancel.as_ref()?;
+                    let cancel = s.pending.as_ref()?.cancel()?;
                     (s.channel == Some(channel) && cancel.request_id == request_id)
                         .then(|| s.id.clone())
                 });
@@ -1785,7 +2035,7 @@ impl<R: BridgeRelay> Bridge<R> {
                     .sessions
                     .get(&id)
                     .and_then(|s| s.pending.as_ref())
-                    .is_some_and(|p| p.cancel.is_some())
+                    .is_some_and(|p| p.cancel().is_some())
                 {
                     return self.finish(&id, "cancelled").await;
                 }
@@ -1799,24 +2049,35 @@ impl<R: BridgeRelay> Bridge<R> {
                 let Some(id) = self.session_for_turn(&turn_id, channel) else {
                     return Ok(());
                 };
-                let Some(p) = self.sessions.get_mut(&id).and_then(|s| s.pending.as_mut()) else {
+                let Some(submitted) = self
+                    .sessions
+                    .get_mut(&id)
+                    .and_then(|s| s.pending.as_mut())
+                    .and_then(PendingPrompt::submitted_mut)
+                else {
                     return Ok(());
                 };
-                if cancelled || p.cancel.is_some() {
+                if cancelled || submitted.cancel.is_some() {
                     return self.finish(&id, "cancelled").await;
                 }
+                let Some(bound) = submitted.bound_mut() else {
+                    return Ok(());
+                };
                 // Older harnesses raced the task guard against turn_error.
                 if legacy {
-                    p.legacy_completion
+                    bound
+                        .legacy_completion
                         .get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
-                    p.silence_deadline = None;
+                    bound.silence_deadline = None;
                     return Ok(());
                 }
                 // The harness also reports "ok" for a refusal or token limit.
                 // The response fallback cannot attest to successful completion.
-                let reason = p.stop_reason.clone();
-                if let (Some("end_turn"), Some(prompt)) = (reason.as_deref(), &p.event_id) {
-                    let update = worker_marker(&id, prompt, "completed", "Worker turn completed");
+                let reason = bound.stop_reason.clone();
+                let prompt_id = submitted.event_id.clone();
+                if reason.as_deref() == Some("end_turn") {
+                    let update =
+                        worker_marker(&id, &prompt_id, "completed", "Worker turn completed");
                     self.send(update).await?;
                 }
                 self.finish(&id, reason.as_deref().unwrap_or("end_turn"))
@@ -1827,9 +2088,9 @@ impl<R: BridgeRelay> Bridge<R> {
                 reason,
                 usage,
             } => {
-                if let Some(pending) = self.touch_turn(&turn_id, channel, false) {
-                    pending.stop_reason = Some(reason);
-                    pending.usage = usage;
+                if let Some(bound) = self.touch_turn(&turn_id, channel, false) {
+                    bound.stop_reason = Some(reason);
+                    bound.usage = usage;
                 }
                 Ok(())
             }
@@ -1865,18 +2126,20 @@ impl<R: BridgeRelay> Bridge<R> {
         turn_id: &str,
         channel: uuid::Uuid,
         liveness: bool,
-    ) -> Option<&mut PendingPrompt> {
+    ) -> Option<&mut BoundTurn> {
         let silence = self.timing.turn_silence;
-        let pending = self
+        let bound = self
             .sessions
             .values_mut()
             .filter(|s| s.channel == Some(channel))
             .filter_map(|s| s.pending.as_mut())
-            .find(|p| p.turn_id.as_deref() == Some(turn_id))?;
-        if liveness || pending.silence_deadline.is_some() {
-            pending.silence_deadline = Some(Instant::now() + silence);
+            .filter_map(PendingPrompt::submitted_mut)
+            .filter_map(SubmittedPrompt::bound_mut)
+            .find(|b| b.turn_id == turn_id)?;
+        if liveness || bound.silence_deadline.is_some() {
+            bound.silence_deadline = Some(Instant::now() + silence);
         }
-        Some(pending)
+        Some(bound)
     }
 
     async fn on_thread_message(&mut self, event: &Event) -> Result<(), CliError> {
@@ -1922,7 +2185,8 @@ impl<R: BridgeRelay> Bridge<R> {
                 session
                     .pending
                     .as_ref()
-                    .is_some_and(|p| p.awaiting.iter().any(|(author, _)| *author == event.pubkey))
+                    .and_then(PendingPrompt::submitted)
+                    .is_some_and(|s| s.awaiting.iter().any(|(author, _)| *author == event.pubkey))
             },
             |agent| agent == event.pubkey,
         );
@@ -1941,8 +2205,8 @@ impl<R: BridgeRelay> Bridge<R> {
             let Some(pending) = session.pending.as_ref() else {
                 return Ok(());
             };
-            let target = markers.as_ref().map(|(_, parent)| parent);
-            if !expected || target.is_none() || pending.event_id.as_ref() != target {
+            let target = markers.as_ref().map(|(_, parent)| parent.as_str());
+            if !expected || target.is_none() || pending.event_id() != target {
                 return Ok(());
             }
         }
@@ -1996,35 +2260,44 @@ impl<R: BridgeRelay> Bridge<R> {
         let Some(session) = self.sessions.get_mut(&session_id) else {
             return Ok(());
         };
-        if let Some(pending) = session.pending.as_mut() {
-            let after_prompt = pending
-                .created_at
-                .is_some_and(|prompted| event.created_at >= prompted);
-            if pending.turn_id.is_some() {
-                // Telemetry is live for this turn and may still stream this
-                // text; hold the reply briefly so trailing telemetry can
-                // arrive, then show it without waiting for the turn to end.
-                if streamed_contains(&session.streamed, &event.content) {
+        if let Some(submitted) = session
+            .pending
+            .as_mut()
+            .and_then(PendingPrompt::submitted_mut)
+        {
+            let after_prompt = event.created_at >= submitted.created_at;
+            match &mut submitted.tracking {
+                TurnTracking::Bound(_) => {
+                    // Telemetry is live for this turn and may still stream this
+                    // text; hold the reply briefly so trailing telemetry can
+                    // arrive, then show it without waiting for the turn to end.
+                    if streamed_contains(&session.streamed, &event.content) {
+                        return Ok(());
+                    }
+                    if session.deferred.len() < DEFERRED_REPLY_CAP {
+                        let show_at = Instant::now() + self.timing.live_reply_delay;
+                        session.deferred.push((event.content.clone(), show_at));
+                    } else {
+                        // Sending it now could duplicate text telemetry streams
+                        // later, so count it and point to the thread at turn end.
+                        session.deferred_dropped = session.deferred_dropped.saturating_add(1);
+                        eprintln!(
+                            "acp-bridge: more than {DEFERRED_REPLY_CAP} agent replies in one turn; the rest stay in the Buzz thread"
+                        );
+                    }
                     return Ok(());
                 }
-                if session.deferred.len() < DEFERRED_REPLY_CAP {
-                    let show_at = Instant::now() + self.timing.live_reply_delay;
-                    session.deferred.push((event.content.clone(), show_at));
-                } else {
-                    // Sending it now could duplicate text telemetry streams
-                    // later, so count it and point to the thread at turn end.
-                    session.deferred_dropped = session.deferred_dropped.saturating_add(1);
-                    eprintln!(
-                        "acp-bridge: more than {DEFERRED_REPLY_CAP} agent replies in one turn; the rest stay in the Buzz thread"
-                    );
+                TurnTracking::Unbound {
+                    fallback_deadline,
+                    wait_deadline,
+                } => {
+                    // Without telemetry, an agent reply after this prompt ends it once
+                    // the grace period passes with no turn_started to bind the turn.
+                    if after_prompt && submitted.cancel.is_none() && fallback_deadline.is_none() {
+                        *fallback_deadline = Some(Instant::now() + grace);
+                        *wait_deadline = None;
+                    }
                 }
-                return Ok(());
-            }
-            // Without telemetry, an agent reply after this prompt ends it once
-            // the grace period passes with no turn_started to bind the turn.
-            if after_prompt && pending.cancel.is_none() && pending.fallback_deadline.is_none() {
-                pending.fallback_deadline = Some(Instant::now() + grace);
-                pending.wait_deadline = None;
             }
         }
         if streamed_contains(&session.streamed, &event.content) {
@@ -2069,17 +2342,16 @@ impl<R: BridgeRelay> Bridge<R> {
         replied_at: Option<nostr::Timestamp>,
     ) {
         let (grace, wait) = (self.timing.no_telemetry_grace, self.timing.mention_wait);
-        let Some(pending) = self
+        let Some(submitted) = self
             .sessions
             .get_mut(session_id)
             .and_then(|session| session.pending.as_mut())
+            .and_then(PendingPrompt::submitted_mut)
         else {
             return;
         };
-        let Some(prompted) = pending.created_at else {
-            return;
-        };
-        let Some(entry) = pending
+        let prompted = submitted.created_at;
+        let Some(entry) = submitted
             .awaiting
             .iter_mut()
             .find(|(agent, _)| *agent == author)
@@ -2092,12 +2364,19 @@ impl<R: BridgeRelay> Bridge<R> {
             Some(_) => entry.1 = true,
             None => {}
         }
-        let now = Instant::now();
-        if pending.awaiting.iter().all(|(_, replied)| *replied) {
-            pending.fallback_deadline = Some(now + grace);
-            pending.wait_deadline = None;
-        } else {
-            pending.wait_deadline = Some(now + wait);
+        let all_replied = submitted.awaiting.iter().all(|(_, replied)| *replied);
+        if let TurnTracking::Unbound {
+            fallback_deadline,
+            wait_deadline,
+        } = &mut submitted.tracking
+        {
+            let now = Instant::now();
+            if all_replied {
+                *fallback_deadline = Some(now + grace);
+                *wait_deadline = None;
+            } else {
+                *wait_deadline = Some(now + wait);
+            }
         }
     }
 
@@ -2118,11 +2397,11 @@ impl<R: BridgeRelay> Bridge<R> {
             .resolve()
             .map(|(_, parent)| parent);
         let for_pending = session.pending.as_ref().is_some_and(|p| {
-            (p.event_id.is_some() && p.event_id == trigger)
+            (p.event_id().is_some() && p.event_id() == trigger.as_deref())
                 || (is_sandbox_failed
                     && trigger.is_some()
                     && trigger == session.root
-                    && p.created_at.is_none_or(|t| event.created_at >= t))
+                    && p.created_at().is_none_or(|t| event.created_at >= t))
         });
         let stale = !is_sandbox_failed
             && trigger
@@ -2160,15 +2439,7 @@ impl<R: BridgeRelay> Bridge<R> {
         self.sessions
             .values()
             .filter_map(|s| s.pending.as_ref())
-            .flat_map(|p| {
-                [
-                    p.fallback_deadline,
-                    p.legacy_completion,
-                    p.silence_deadline,
-                    p.wait_deadline,
-                    p.cancel.as_ref().map(|c| c.deadline),
-                ]
-            })
+            .flat_map(PendingPrompt::deadlines)
             .flatten()
             .chain(replies)
             .min()
@@ -2204,35 +2475,30 @@ impl<R: BridgeRelay> Bridge<R> {
         self.release_replies(now).await?;
         let mut expired = Vec::new();
         for session in self.sessions.values() {
-            let Some(pending) = session.pending.as_ref() else {
+            let Some(submitted) = session.pending.as_ref().and_then(PendingPrompt::submitted)
+            else {
                 continue;
             };
-            let due = |deadline: Option<Instant>| deadline.is_some_and(|d| d <= now);
-            if due(pending.cancel.as_ref().map(|c| c.deadline)) {
-                expired.push((session.id.clone(), Expiry::Cancel));
-            } else if due(pending.legacy_completion) {
-                expired.push((session.id.clone(), Expiry::Legacy));
-            } else if due(pending.silence_deadline) {
-                expired.push((session.id.clone(), Expiry::Silence));
-            } else if due(pending.fallback_deadline) {
-                expired.push((session.id.clone(), Expiry::NoTelemetry));
-            } else if due(pending.wait_deadline) {
-                expired.push((session.id.clone(), Expiry::MentionWait));
+            if let Some(expiry) = submitted.first_expiry(now) {
+                expired.push((session.id.clone(), expiry));
             }
         }
         for (session_id, expiry) in expired {
             match expiry {
                 Expiry::Legacy => {
-                    let Some(p) = self
+                    let Some(submitted) = self
                         .sessions
                         .get(&session_id)
                         .and_then(|s| s.pending.as_ref())
+                        .and_then(PendingPrompt::submitted)
                     else {
                         continue;
                     };
-                    if p.cancel.is_some() {
+                    if submitted.cancel.is_some() {
                         self.finish(&session_id, "cancelled").await?;
-                    } else if let Some(reason) = p.stop_reason.clone() {
+                    } else if let Some(reason) =
+                        submitted.bound().and_then(|b| b.stop_reason.clone())
+                    {
                         self.finish(&session_id, &reason).await?;
                     } else {
                         self.fail(&session_id,"Worker outcome unconfirmed. Retry status unknown. Check the thread before resending.").await?;
@@ -2284,8 +2550,9 @@ impl<R: BridgeRelay> Bridge<R> {
             .sessions
             .get(session_id)
             .and_then(|session| session.pending.as_ref())
-            .map(|pending| {
-                pending
+            .and_then(PendingPrompt::submitted)
+            .map(|submitted| {
+                submitted
                     .awaiting
                     .iter()
                     .filter(|(_, replied)| !replied)
@@ -2336,11 +2603,11 @@ impl<R: BridgeRelay> Bridge<R> {
     async fn finish(&mut self, session_id: &str, stop_reason: &str) -> Result<(), CliError> {
         self.stop_preparation(session_id);
         self.flush_deferred(session_id).await?;
-        let Some(pending) = self.end_turn(session_id).await? else {
+        let Some(mut pending) = self.end_turn(session_id).await? else {
             return Ok(());
         };
         let mut result = json!({ "stopReason": stop_reason });
-        if let Some(usage) = pending.usage {
+        if let Some(usage) = pending.take_usage() {
             result["usage"] = usage;
         }
         self.send(wire::ok(pending.request_id, result)).await
@@ -2354,7 +2621,7 @@ impl<R: BridgeRelay> Bridge<R> {
             .get_mut(session_id)
             .and_then(|session| session.pending.as_mut())
         {
-            pending.prepare = None;
+            pending.stop_preparation();
         }
     }
 
@@ -2370,7 +2637,7 @@ impl<R: BridgeRelay> Bridge<R> {
         let Some(pending) = session.pending.take() else {
             return Ok(None);
         };
-        let link = match (session.channel, session.root.as_deref(), &pending.event_id) {
+        let link = match (session.channel, session.root.as_deref(), pending.event_id()) {
             (Some(channel), Some(root), Some(prompt))
                 if session.confirmed_root.as_deref() == Some(root) =>
             {
@@ -2392,7 +2659,7 @@ impl<R: BridgeRelay> Bridge<R> {
             return Ok(());
         };
         // Correlate post-submission failures, including a silence timeout.
-        let message = pending.event_id.map_or_else(
+        let message = pending.event_id().map_or_else(
             || message.to_owned(),
             |id| format!("{message} Buzz prompt {id}"),
         );

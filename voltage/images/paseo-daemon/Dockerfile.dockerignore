@@ -133,7 +133,6 @@ voltage/
 
 !voltage/images/paseo-daemon/uploaded-files.mjs
 !voltage/images/paseo-daemon/read-uploaded-document.py
-!voltage/images/paseo-daemon/patch-order-up-card.mjs
 !voltage/images/paseo-daemon/patch-uploaded-files.mjs
 !voltage/images/paseo-daemon/patch-hosted-runtime.mjs
 !voltage/images/paseo-daemon/patch-finish-cycles.mjs

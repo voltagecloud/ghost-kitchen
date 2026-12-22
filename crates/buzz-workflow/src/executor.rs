@@ -589,6 +589,79 @@ pub async fn dispatch_action(
     .await
 }
 
+/// Maximum allowed inline workflow delay (4.5 minutes), below the 300s step timeout.
+const MAX_DELAY_SECS: u64 = 270;
+
+fn parse_delay_secs(duration: &str) -> Result<u64, WorkflowError> {
+    let secs = parse_duration_secs(duration)?;
+    if secs > MAX_DELAY_SECS {
+        return Err(WorkflowError::InvalidDefinition(format!(
+            "delay exceeds maximum of {MAX_DELAY_SECS} seconds (got {secs}s); \
+             use the scheduled resume pattern for long delays"
+        )));
+    }
+    Ok(secs)
+}
+
+/// Acquire, verify, and immediately release the community serving-write fence.
+///
+/// Used around non-DB waits such as [`ActionDef::Delay`] so a sleeping workflow
+/// never pins a community write lease or database pool connection while still
+/// failing closed before and after the wait if the community is deleted.
+async fn verify_community_write_fence(
+    db: &buzz_db::Db,
+    community_id: CommunityId,
+) -> Result<(), WorkflowError> {
+    let serving_write = buzz_deletion::acquire_serving_write(db, community_id, "workflow_action")
+        .await
+        .map_err(|error| {
+            WorkflowError::WebhookError(format!(
+                "community write fence rejected workflow side effect: {error}"
+            ))
+        })?;
+    let verified = serving_write.verify().await.map_err(|error| {
+        WorkflowError::WebhookError(format!("community write lease lost: {error}"))
+    });
+    let release = serving_write.finish().await.map_err(|error| {
+        WorkflowError::WebhookError(format!("community write lease release failed: {error}"))
+    });
+    match verified {
+        Ok(()) => release,
+        Err(error) => {
+            let _ = release;
+            Err(error)
+        }
+    }
+}
+
+/// Execute a workflow delay without holding a serving-write lease across the sleep.
+///
+/// Validates the duration up front, checks the community write fence before
+/// sleeping, releases the lease for the entire wait, and re-checks the fence
+/// on resume so community deletion during the delay fails closed.
+async fn execute_lease_free_delay<F, Fut, S, SFut>(
+    duration: &str,
+    run_id: Uuid,
+    step_id: &str,
+    mut verify_fence: F,
+    mut sleep: S,
+) -> Result<StepResult, WorkflowError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), WorkflowError>>,
+    S: FnMut(std::time::Duration) -> SFut,
+    SFut: std::future::Future<Output = ()>,
+{
+    let secs = parse_delay_secs(duration)?;
+    verify_fence().await?;
+    info!(run_id = %run_id, step = step_id, "Delay {duration} ({secs}s)");
+    sleep(std::time::Duration::from_secs(secs)).await;
+    verify_fence().await?;
+    Ok(StepResult::Completed(
+        serde_json::json!({ "slept_secs": secs }),
+    ))
+}
+
 async fn dispatch_action_with_claim(
     step: &Step,
     action: &ActionDef,
@@ -602,9 +675,23 @@ async fn dispatch_action_with_claim(
 
     let step_id = &step.id;
 
+    // Delay never performs DB work while sleeping, so verify and release the
+    // community write fence on both sides of the sleep instead of pinning a
+    // lease + DB connection for up to 270 seconds.
+    if let Delay { duration } = action {
+        return execute_lease_free_delay(
+            duration,
+            run_id,
+            step_id,
+            || verify_community_write_fence(&engine.db, community_id),
+            tokio::time::sleep,
+        )
+        .await;
+    }
+
     // The workflow engine can outlive the serving request that spawned it.
     // Revalidate the durable community fence immediately before every external
-    // side effect (message publish, webhook, delay/resume). A storage failure is
+    // side effect (message publish, webhook, approval). A storage failure is
     // a denial, never permission to continue.
     let serving_write =
         buzz_deletion::acquire_serving_write(&engine.db, community_id, "workflow_action")
@@ -808,23 +895,8 @@ async fn dispatch_action_with_claim(
                     })
                 }
 
-                Delay { duration } => {
-                    let secs = parse_duration_secs(duration)?;
-                    // Cap delay at 270 seconds (4.5 minutes) — must be less than default_timeout_secs (300s)
-                    // to avoid non-deterministic StepTimeout. Long delays (hours/days)
-                    // should use the scheduled resume pattern (future work: WF-09).
-                    const MAX_DELAY_SECS: u64 = 270;
-                    if secs > MAX_DELAY_SECS {
-                        return Err(WorkflowError::InvalidDefinition(format!(
-                            "delay exceeds maximum of {MAX_DELAY_SECS} seconds (got {secs}s); \
-                     use the scheduled resume pattern for long delays"
-                        )));
-                    }
-                    info!(run_id = %run_id, step = step_id, "Delay {duration} ({secs}s)");
-                    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
-                    Ok(StepResult::Completed(
-                        serde_json::json!({ "slept_secs": secs }),
-                    ))
+                Delay { .. } => {
+                    unreachable!("ActionDef::Delay is handled lease-free before serving_write")
                 }
             }
         })
@@ -2300,5 +2372,109 @@ mod tests {
             resolve_send_message_channel(Some(&override_channel_id.to_string()), "", None)
                 .expect("override should be accepted");
         assert_eq!(resolved, override_channel_id.to_string());
+    }
+
+    #[tokio::test]
+    async fn lease_free_delay_verifies_fence_before_and_after_sleep_without_holding_lease() {
+        use std::sync::{Arc, Mutex};
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let fence_events = Arc::clone(&events);
+        let sleep_events = Arc::clone(&events);
+        let result = execute_lease_free_delay(
+            "30s",
+            Uuid::new_v4(),
+            "wait",
+            move || {
+                let fence_events = Arc::clone(&fence_events);
+                async move {
+                    fence_events.lock().unwrap().push("fence".to_owned());
+                    Ok(())
+                }
+            },
+            move |dur| {
+                let sleep_events = Arc::clone(&sleep_events);
+                async move {
+                    sleep_events
+                        .lock()
+                        .unwrap()
+                        .push(format!("sleep:{}s", dur.as_secs()));
+                }
+            },
+        )
+        .await
+        .expect("lease-free delay should succeed");
+
+        assert!(matches!(
+            result,
+            StepResult::Completed(ref value) if value["slept_secs"] == 30
+        ));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "fence".to_owned(),
+                "sleep:30s".to_owned(),
+                "fence".to_owned()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn lease_free_delay_fails_closed_if_community_fence_closes_during_sleep() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let err = execute_lease_free_delay(
+            "5s",
+            Uuid::new_v4(),
+            "wait",
+            move || {
+                let calls = Arc::clone(&calls_ref);
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Ok(())
+                    } else {
+                        Err(WorkflowError::WebhookError(
+                            "community write fence rejected workflow side effect: deleting".into(),
+                        ))
+                    }
+                }
+            },
+            |_dur| async {},
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(matches!(err, WorkflowError::WebhookError(msg) if msg.contains("deleting")));
+    }
+
+    #[tokio::test]
+    async fn lease_free_delay_rejects_excessive_duration_before_touching_fence() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let err = execute_lease_free_delay(
+            "5m",
+            Uuid::new_v4(),
+            "wait",
+            move || {
+                let calls = Arc::clone(&calls_ref);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+            |_dur| async {},
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(err, WorkflowError::InvalidDefinition(_)));
     }
 }
