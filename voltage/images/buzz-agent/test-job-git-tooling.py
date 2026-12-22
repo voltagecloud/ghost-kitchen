@@ -264,7 +264,7 @@ with tempfile.TemporaryDirectory() as tmp:
     Upstream.mode = {}
     # The same stall is cut at grant expiry.
     Upstream.mode = {'/helm': 'dripstall'}
-    lapse = make('lapse', tooling=[ID], expires=int(time.time()) + 3)
+    lapse = make('lapse', tooling=[ID])
     lapse.expires = time.time() + 2.0
     started = time.time()
     refused(deliver, lapse)
@@ -281,7 +281,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert time.time() - started < bound, mode + ' outlived the fetch deadline'
         Upstream.mode = {}
         Upstream.mode = {'/helm': mode}
-        lapse = make('lapse-' + mode, tooling=[ID], expires=int(time.time()) + 3)
+        lapse = make('lapse-' + mode, tooling=[ID])
         lapse.expires = time.time() + 1.0
         started = time.time()
         refused(deliver, lapse, reason='expired')
@@ -349,10 +349,24 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # Expiry during the fetch.
     Upstream.mode = {'/helm': 'slow'}
-    short = make('short', tooling=[ID], expires=int(time.time()) + 1)
+    # Cross a whole second between Git init and config, then restore real time for delivery.
+    real_git = Forge.git
+
+    def setup_git(forge, *args, **kwargs):
+        result = real_git(forge, *args, **kwargs)
+        if args[0] == 'init':
+            clock.return_value += 1
+        return result
+
+    with patch.object(time, 'time', return_value=int(time.time()) + 0.9) as clock, \
+            patch.object(Forge, 'git', setup_git):
+        short = make('short', tooling=[ID])
+    Upstream.seen.clear()
     started = time.time()
     with patch.dict(G, TOOLING_FILES=(pinned()[0], pinned()[1][:3] + (len(ARCHIVE),))):
-        refused(deliver, short)
+        short.expires = time.time() + 1.0
+        refused(deliver, short, reason='expired')
+    assert [path for path, _ in Upstream.seen] == ['/installer', '/helm']
     assert time.time() - started < 10
     Upstream.mode = {}
     # Expiry before the fetch even starts: nothing reaches the network.
@@ -379,7 +393,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # Expiry during transfer to the tools side: the socket reader stalls and the grant lapses.
     big = os.urandom(6 * 1024 * 1024)
     BODIES['/helm'] = big
-    stall = make('stall', tooling=[ID], expires=int(time.time()) + 2)
+    stall = make('stall', tooling=[ID])
     stall.expires = time.time() + 2
     big_files = (pinned()[0], ('helm-v3.17.3-linux-arm64.tar.gz', BASE + '/helm', hashlib.sha256(big).hexdigest(), 16 << 20))
     with patch.dict(G, TOOLING_FILES=big_files):
