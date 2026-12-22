@@ -600,14 +600,26 @@ A prefix, branch name, project alone, environment variable, tools request or
 source access authorizes nothing. A missing `tooling` key, a missing entry or an
 unlisted run is denied, and `buzz-job-git status` then shows no `tooling` field.
 A malformed entry (short or uppercase ID, wildcard, empty list, extra key,
-unknown name) stops the job's Git provider instead of widening access.
+unknown name) stops the job's Git provider instead of widening access. This
+fails closed for every launch of that named project, not only the run the entry
+meant: all of them lose Git provider access (checkout, publish, status) until
+the policy is fixed, so a typo is an outage for that project. Safe recovery:
+correct or remove the `tooling` entry in the private policy (removing it only
+denies tooling and never widens anything), then start new jobs; running jobs
+keep their already-issued grant and are not repaired by the edit.
 
 Provider path: it reuses the job's signed grant expiry, rechecked before each
-fetch, on every received block, before release, and on every block sent. It uses
+fetch, before every receive (each receive's socket timeout is the smaller of
+the 15 second per-read limit, the remaining 120 second fetch budget and the
+remaining grant, so a stall after a slow drip is cut at the deadline), before
+release, and on every block sent. It uses
 anonymous HTTPS with no token or cookie, refuses redirects, any non-200 reply,
 oversize bodies (64 KiB for the installer, 32 MiB for the archive, also without
 `Content-Length`), a short body, a 15 second per-read and a 120 second total
-timeout. It checks each SHA-256 once after download and again from the stored
+timeout. Limitation: the socket timeouts cover connect and reads but not
+name resolution, which the system resolver can hold past the deadline; the
+grant is rechecked once the lookup returns and nothing is released late. It
+checks each SHA-256 once after download and again from the stored
 bytes before sending. It never runs the downloaded files.
 
 Client path: files go only into a new directory under `$HOME/.local` (excluded

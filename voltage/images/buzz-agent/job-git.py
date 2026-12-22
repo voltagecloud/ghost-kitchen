@@ -359,6 +359,16 @@ class Forge:
         except (urllib.error.URLError, OSError, http.client.HTTPException):
             raise Refused('tooling input unavailable') from None
 
+    @staticmethod
+    def tooling_bound(reply, seconds):
+        """Limit the next socket receive. Fail closed if the socket cannot be reached."""
+        if reply.fp is None:  # the body is fully read and closed: nothing left to wait on
+            return
+        try:
+            reply.fp.raw._sock.settimeout(max(seconds, 0.001))
+        except (AttributeError, OSError):
+            raise Refused('tooling input unavailable') from None
+
     def tooling_fetch(self, url, digest, limit, out, deadline):
         check(urllib.parse.urlsplit(url).scheme == TOOLING_SCHEME, 'tooling input unavailable')
 
@@ -375,11 +385,16 @@ class Forge:
             check(length is None or (length.isdecimal() and 0 < int(length) <= limit), 'tooling input too large')
             hasher, size = hashlib.sha256(), 0
             while True:
-                remaining()
+                # Each receive may wait no longer than the fetch deadline and grant expiry
+                # allow, so a stall after a slow drip cannot outlive either.
+                self.tooling_bound(reply, min(TOOLING_READ_SECONDS, remaining()))
                 try:
                     # One receive at a time, so the deadline is rechecked even for a slow drip.
                     block = reply.read1(min(65536, limit + 1 - size))
                 except (OSError, TimeoutError, http.client.HTTPException):
+                    # A receive cut at the deadline or expiry is reported as that, not as the upstream.
+                    check(self.expires - time.time() > 0.05, 'job grant expired')
+                    check(deadline - time.monotonic() > 0.05, 'tooling fetch timed out')
                     raise Refused('tooling input unavailable') from None
                 if not block:
                     break

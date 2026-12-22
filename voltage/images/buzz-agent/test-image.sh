@@ -10,7 +10,13 @@ python3 -I "$HERE/test-tool-isolation.py"
 python3 -I "$HERE/test-fast-compile.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git.py"
 docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-source.py"
-docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-job-git-tooling.py"
+# The image deliberately lacks the installer. Mount the two checked-in files read-only at a test
+# location, run by path as the nonroot user, and require the packaged buzz-job-git.
+docker run --rm --network none --user 10001:10001 \
+  -v "$HERE/test-job-git-tooling.py:/opt/test/test-job-git-tooling.py:ro" \
+  -v "$HERE/terraform-helm.sh:/opt/test/terraform-helm.sh:ro" \
+  -e REQUIRE_PACKAGED_JOB_GIT=1 -e TERRAFORM_HELM_INSTALLER=/opt/test/terraform-helm.sh \
+  --entrypoint python3 "$IMAGE" -I /opt/test/test-job-git-tooling.py
 python3 -I "$HERE/test-terraform-helm.py"
 python3 -I "$HERE/test-codex-worker.py"
 # check-bwrap.sh must reject a setuid Bubblewrap and accept the same file without it.

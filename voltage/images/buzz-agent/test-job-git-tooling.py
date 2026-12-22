@@ -17,17 +17,19 @@ import time
 from unittest.mock import patch
 
 source = Path(os.environ.get('JOB_GIT_UNDER_TEST') or '/usr/local/bin/buzz-job-git')
-if not source.exists():
+if os.environ.get('REQUIRE_PACKAGED_JOB_GIT') == '1':
+    # Image run: the packaged program only, never a host fallback.
+    assert source == Path('/usr/local/bin/buzz-job-git') and source.is_file(), 'packaged buzz-job-git missing'
+elif not source.exists():
     source = Path(__file__).with_name('job-git.py')
 lib = runpy.run_path(str(source))
 Forge, Refused = lib['Forge'], lib['Refused']
 G = lib['Forge'].dispatch.__globals__
 ID = 'terraform-helm'
 
-try:
-    INSTALLER = Path(__file__).with_name('terraform-helm.sh').read_bytes()
-except NameError:  # piped into a container: the installer is not beside the test
-    INSTALLER = b'#!/bin/sh\nfail() { echo "terraform-helm: checksum mismatch" >&2; exit 1; }\nfail\n'
+# The real checked-in installer is read beside this file, or from TERRAFORM_HELM_INSTALLER when the
+# image test mounts the two files read-only at a test location. The image itself does not carry it.
+INSTALLER = Path(os.environ.get('TERRAFORM_HELM_INSTALLER') or Path(__file__).with_name('terraform-helm.sh')).read_bytes()
 ARCHIVE = bytes(range(256)) * 40
 BODIES = {'/installer': INSTALLER, '/helm': ARCHIVE}
 
@@ -69,6 +71,12 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                     time.sleep(0.2)
             elif mode == 'hang':
                 time.sleep(3)
+            elif mode == 'dripstall':
+                for index in range(3):  # a slow drip that eats part of the budget, then a stall
+                    self.wfile.write(body[index * 64:(index + 1) * 64])
+                    self.wfile.flush()
+                    time.sleep(0.5)
+                time.sleep(6)
             else:
                 self.wfile.write(body)
         except OSError:
@@ -227,6 +235,22 @@ with tempfile.TemporaryDirectory() as tmp:
     Upstream.mode = {}
     upstream_failure('/helm', 'hang', 'unavailable', TOOLING_READ_SECONDS=1)
     upstream_failure('/helm', 'slow', 'timed out', TOOLING_FETCH_SECONDS=1)
+    # A slow drip then a stall: the stalled receive is cut at the remaining fetch deadline,
+    # not at the 15 second per-read timeout.
+    Upstream.mode = {'/helm': 'dripstall'}
+    started = time.time()
+    with patch.dict(G, TOOLING_FETCH_SECONDS=2):
+        refused(deliver, allowed)
+    assert time.time() - started < 2.8, 'stalled receive outlived the fetch deadline'
+    Upstream.mode = {}
+    # The same stall is cut at grant expiry.
+    Upstream.mode = {'/helm': 'dripstall'}
+    lapse = make('lapse', tooling=[ID], expires=int(time.time()) + 3)
+    lapse.expires = time.time() + 2.0
+    started = time.time()
+    refused(deliver, lapse)
+    assert time.time() - started < 2.8, 'stalled receive outlived the grant'
+    Upstream.mode = {}
     # Unreachable upstream (closed port).
     with patch.dict(G, TOOLING_FILES=(('terraform-helm.sh', 'http://127.0.0.1:9/installer', 'a' * 64, 1024),
                                       pinned()[1])):
