@@ -83,6 +83,16 @@ class ToolIsolation(unittest.TestCase):
             rev_launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
             self.assertIs(rev_launch['allow_open_revision'], True)
             self.assertNotIn('mirror_dir', rev_launch)
+            self.assertNotIn('sources', launch)
+            sources = {'tf': dict(repository='org/other', commit='b' * 40)}
+            policy.write_text(json.dumps({'fixture': dict(controller=owner, projects={'p': dict(
+                repository='org/project', base='main', sources=sources)})}))
+            profile.start_job_git(record, events, policy)
+            self.assertEqual(json.loads(spawn.return_value.stdin.write.call_args.args[0])['sources'], sources)
+            # A request-time environment cannot add sources or change the assigned repository.
+            with patch.dict(os.environ, {'BUZZ_JOB_SOURCES': json.dumps({'x': {}})}):
+                profile.start_job_git(record, events, policy)
+            self.assertEqual(json.loads(spawn.return_value.stdin.write.call_args.args[0])['sources'], sources)
             with patch.dict(os.environ, {'BUZZ_GIT_MIRROR_DIR': '/var/lib/buzz-git-mirror'}):
                 profile.start_job_git(record, events, policy)
             mirror_launch = json.loads(spawn.return_value.stdin.write.call_args.args[0])
@@ -464,6 +474,8 @@ class ProjectedProfileFile(unittest.TestCase):
                 self.profile.verified_profile()
 
             # Untrusted UID refused; UID 0 accepted.
+            # The offline runner can itself be the tools user.
+            untrusted = 10002 if os.getuid() != 10002 else 10003
             real_fstat = os.fstat
 
             def fake_fstat(uid):
@@ -474,7 +486,7 @@ class ProjectedProfileFile(unittest.TestCase):
                 return _inner
 
             with patch.dict(os.environ, {**self.base_env, 'BUZZ_DEVELOPER_PROFILE_FILE': str(valid)}, clear=True), \
-                    patch.object(self.profile.os, 'fstat', side_effect=fake_fstat(10002)), \
+                    patch.object(self.profile.os, 'fstat', side_effect=fake_fstat(untrusted)), \
                     self.assertRaises(self.profile.Refused):
                 self.profile.verified_profile()
             with patch.dict(os.environ, {**self.base_env, 'BUZZ_DEVELOPER_PROFILE_FILE': str(valid)}, clear=True), \
