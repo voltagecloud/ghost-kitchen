@@ -603,10 +603,59 @@ async fn account_tiers_require_all_apps_on_one_login_and_honor_pool_exclusions()
     assert_eq!(answer["status"], "partial", "{answer}");
     assert!(answer["probe_error"].as_str().unwrap().contains("refresh"));
     assert_eq!(answer["verified_groups"], json!([["Gmail"], ["HubSpot"]]));
+
+    // Continue with the exhausted account and one email-only alternative.
+    // A missing HubSpot tool on the latter must not look like another limit.
+    f.clear_sandboxes();
+    let pool = Pool {
+        tiers: vec![vec![both.id.clone(), store.pool.tiers[0][0].clone()]],
+    };
+    Store::write(
+        client.clone(),
+        NAMESPACE,
+        owner().public_key(),
+        &store.revision,
+        store.accounts,
+        pool,
+    )
+    .await
+    .unwrap();
+    let continuation = crate::mobile_launch::Start::continuation(
+        owner().public_key(),
+        agent().public_key(),
+        RELAY,
+        (CHANNEL, &event.id.to_hex()),
+        now,
+        true,
+    )
+    .unwrap();
+    let refusal = continuation
+        .pin(client.clone(), NAMESPACE, f.manager.routing())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal["code"], "work_account_apps_missing", "{refusal}");
+    assert!(crate::connectors::notice(&refusal)
+        .unwrap()
+        .contains("HubSpot"));
+    let unchanged = crate::routing::list_pins(
+        &client,
+        NAMESPACE,
+        owner().public_key(),
+        agent().public_key(),
+        RELAY,
+    )
+    .await
+    .unwrap();
+    assert_eq!(unchanged[0].account, both.id);
+    f.no_sandbox();
 }
 
 #[tokio::test]
 async fn connector_refusals_only_report_the_requested_services() {
+    use std::io::{Read, Seek};
+    use tracing::instrument::WithSubscriber;
+
     let mut f = fixture(Value::Null).await;
     enable_connectors(
         &mut f,
@@ -616,9 +665,6 @@ async fn connector_refusals_only_report_the_requested_services() {
         ]
         .into()),
     );
-    use std::io::{Read, Seek};
-    use tracing::instrument::WithSubscriber;
-
     let event = connector_event(&owner(), "Use Grain and DocuSign to check the meeting");
     let output = tempfile::tempfile().unwrap();
     let mut reader = output.try_clone().unwrap();
@@ -651,5 +697,47 @@ async fn connector_refusals_only_report_the_requested_services() {
     assert!(message.contains("didn't report Grain"), "{message}");
     assert!(!response.to_string().contains("HubSpot"));
     assert!(!response.to_string().contains(&codex_id()));
+    f.no_sandbox();
+}
+
+#[tokio::test]
+async fn connector_reconnect_discards_a_stale_refusal() {
+    struct Reconnect(kube::Client);
+    impl crate::connectors::Inventory for Reconnect {
+        fn list<'a>(
+            &'a self,
+            namespace: &'a str,
+            _: &'a Stored,
+        ) -> futures_util::future::BoxFuture<'a, Probe> {
+            Box::pin(async move {
+                let key = owner().public_key();
+                let store = Store::load(self.0.clone(), namespace, key).await.unwrap();
+                Store::write(
+                    self.0.clone(),
+                    namespace,
+                    key,
+                    &store.revision,
+                    store.accounts,
+                    Pool {
+                        tiers: vec![vec![claude_id()]],
+                    },
+                )
+                .await
+                .unwrap();
+                Ok([(App::Grain, State::Disabled)].into())
+            })
+        }
+    }
+    let mut f = fixture(Value::Null).await;
+    enable_connectors(&mut f, Err(ProbeError::Refresh));
+    f.manager.config.routing.connectors.inventory = Some(Arc::new(Reconnect(f.manager.cluster())));
+    let event = connector_event(&owner(), "Check Grain meetings");
+    let response = f.mention(&event, None).await;
+    assert_eq!(response["code"], "work_account_apps_unknown", "{response}");
+    assert!(response["error"]
+        .as_str()
+        .unwrap()
+        .contains("routing configuration changed"));
+    assert!(!response.to_string().contains("disabled"));
     f.no_sandbox();
 }

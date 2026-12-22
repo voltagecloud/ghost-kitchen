@@ -34,7 +34,7 @@ pub(crate) enum ProbeError {
 }
 
 impl ProbeError {
-    pub(super) fn reason(self) -> &'static str {
+    pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::Login => "the routed Codex sign-in was unavailable",
             Self::Server => "the Codex app server could not complete the check",
@@ -69,15 +69,9 @@ impl Check {
         }
     }
 
-    pub(crate) fn reply(&self, namespace: &str) -> Value {
+    pub(crate) fn reply(&self) -> Value {
         let mut reply = self.refusal().reply(None);
         reply["connector_check"] = json!(self);
-        tracing::warn!(
-            namespace,
-            code = reply["code"].as_str(),
-            check = %reply["connector_check"],
-            "connector routing refused launch"
-        );
         reply["error"] = self.message().into();
         reply
     }

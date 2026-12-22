@@ -150,7 +150,7 @@ fn duplicate_is_terminal_but_original_pickup_is_unknown() {
 fn connector_notice_rebuilds_the_reason_without_echoing_untrusted_text() {
     use crate::connectors::{App, Check, State};
     let (identity, event) = fixture();
-    let mut reply = Check::Checked([(App::Grain, State::NoCallableTool)].into()).reply("fixture");
+    let mut reply = Check::Checked([(App::Grain, State::NoCallableTool)].into()).reply();
     let expected = reply["error"].as_str().unwrap().to_owned();
     reply["error"] = json!("private provider output");
     let code = "work_account_apps_missing";

@@ -134,7 +134,7 @@ fn a_continuation_keeps_the_stopped_pods_profile() {
 #[test]
 fn continuation_keeps_the_sanitized_connector_failure() {
     use crate::connectors::{App, Check, ProbeError};
-    let mut reply = Check::Unverified([App::DocuSign].into(), ProbeError::Timeout).reply("fixture");
+    let mut reply = Check::Unverified([App::DocuSign].into(), ProbeError::Timeout).reply();
     reply["error"] = json!("private upstream text");
     let notice = refusal_text(&reply, 0);
     assert!(

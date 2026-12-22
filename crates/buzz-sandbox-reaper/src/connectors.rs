@@ -344,8 +344,8 @@ impl Routing {
         pool: &Pool,
         required: &Apps,
         exhausted: impl Fn(&str) -> Option<Option<u64>>,
-    ) -> Result<Pool, serde_json::Value> {
-        let unverified = |error| Check::Unverified(required.clone(), error).reply(namespace);
+    ) -> Result<(Pool, Option<ProbeError>), serde_json::Value> {
+        let unverified = |error| Check::Unverified(required.clone(), error).reply();
         let inventory = self
             .inventory
             .as_ref()
@@ -354,8 +354,7 @@ impl Routing {
         let mut unknown = None;
         let mut best = Catalog::new();
         let mut limited = None;
-        let started = tokio::time::Instant::now();
-        let deadline = started + PROBE_BUDGET;
+        let deadline = tokio::time::Instant::now() + PROBE_BUDGET;
         for tier in &pool.tiers {
             let mut matches = Vec::new();
             for id in tier {
@@ -392,26 +391,23 @@ impl Routing {
                 }
             }
             if !matches.is_empty() {
-                tracing::info!(
-                    namespace,
-                    requested = ?required,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    probe_error = unknown.map(ProbeError::reason),
-                    "connector routing found a matching account"
-                );
-                return Ok(Pool {
-                    tiers: vec![matches],
-                });
+                return Ok((
+                    Pool {
+                        tiers: vec![matches],
+                    },
+                    unknown,
+                ));
             }
         }
         if let Some(error) = unknown {
             Err(unverified(error))
+        } else if !best.is_empty() {
+            // A quota hold on another account cannot explain a checked app failure.
+            Err(Check::Checked(best).reply())
         } else if let Some(reset) = limited {
             Err(Refusal::Exhausted(reset).reply(None))
-        } else if best.is_empty() {
-            Err(Check::NoAccount(required.clone()).reply(namespace))
         } else {
-            Err(Check::Checked(best).reply(namespace))
+            Err(Check::NoAccount(required.clone()).reply())
         }
     }
 }
