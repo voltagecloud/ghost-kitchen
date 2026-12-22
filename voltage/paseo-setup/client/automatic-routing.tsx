@@ -4,7 +4,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSelect } from "@getpaseo/plugin/client/ui";
 import {
   defaultModelPolicy, hostedList, hostedProviders, hostedRouting, hostedSetDefault, hostedSetLevel, hostedSetMode, providerLabel, workerAssign,
-  type HostedAccounts, type HostedProvider, type OwnerDefault, type RoutingPreview, type RoutingRow,
+  type HostedAccounts, type HostedProvider, type OwnerDefault, type RoutingPreview, type RoutingRow, type WorkerAccounts,
 } from "../shared/hosted-accounts";
 import { Announce, message, useOnce, type Notice } from "./hosted-accounts";
 import { ModelPolicyEditor, ModelSummary } from "./model-policy";
@@ -61,8 +61,9 @@ function summary(row: RoutingRow, accounts: HostedAccounts | null, expanded: boo
  * - Pool order (priority tiers via gateway-allowed `pool`)
  * - Defaults (provider × `standard`/`deep` model & effort via gateway-allowed `set_model_policy`)
  */
-export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, onModeChanged, refreshRevision = 0 }: {
+export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, onModeChanged, onLevelSaved, refreshRevision = 0 }: {
   refreshRevision?: number;
+  onLevelSaved?: (worker: WorkerAccounts, previousRevision: string) => void;
   targetRevision: string; disabled: boolean; snapshot?: HostedAccounts;
   onRead?: (store: HostedAccounts) => void; onModeChanged?: (agent: string) => void;
 }) {
@@ -85,10 +86,14 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
   const [notice, setNotice] = useState<Notice>(null);
   const { busy, perform, active } = useOnce();
 
-  const read = async (saved?: { agent: string; field: "mode" | "level" }) => {
+  // A successful write can outlive several failed attempts to confirm the new preview.
+  type SavedField = { agent: string; field: "mode" | "level" };
+  const pending = useRef<SavedField | null>(null);
+  const read = async (saved?: SavedField) => {
+    if (saved) pending.current = saved;
     let store: HostedAccounts;
     try {
-      store = !accounts && snapshot ? snapshot : await list({ targetRevision });
+      store = !accounts && !failed && snapshot ? snapshot : await list({ targetRevision });
     } catch {
       if (active.current) {
         setFailed(true);
@@ -97,22 +102,29 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
       return false;
     }
     if (!active.current) return;
-    setAccounts(store);
-    if (store !== snapshot) onRead?.(store);
+
     try {
       const result = await routing({ targetRevision });
       if (!active.current) return;
+      setAccounts(store);
+      if (store !== snapshot) onRead?.(store);
       setReviewed(onRead ? store : snapshot);
       if (result.default_revision !== lastPreview?.default_revision) setDefaultDraft(null);
-      const revisions = new Map(lastPreview?.workers.map(row => [row.agent, row.revision]));
+      const previous = new Map(lastPreview?.workers.map(row => [row.agent, row] as const));
       const retained: Record<string, Choice> = {};
       const retainedLevels: Record<string, string> = {};
       for (const row of result.workers) {
+        const base = previous.get(row.agent);
+        if (!base) continue;
+        const written = pending.current?.agent === row.agent ? pending.current.field : undefined;
+        const sameMode = base.setting === row.setting && (base.setting !== "custom" ||
+          (base.provider === row.provider && JSON.stringify(base.accounts) === JSON.stringify(row.accounts)));
         const draft = drafts[row.agent];
-        if (draft && (saved?.agent === row.agent ? saved.field !== "mode" : revisions.get(row.agent) === row.revision)) retained[row.agent] = draft;
+        if (draft && sameMode && written !== "mode") retained[row.agent] = draft;
         const levelDraft = levelDrafts[row.agent];
-        if (levelDraft !== undefined && (saved?.agent === row.agent ? saved.field !== "level" : revisions.get(row.agent) === row.revision)) retainedLevels[row.agent] = levelDraft;
+        if (levelDraft !== undefined && base.level === row.level && written !== "level") retainedLevels[row.agent] = levelDraft;
       }
+      pending.current = null;
       setDrafts(retained);
       setLevelDrafts(retainedLevels);
       setLastPreview(result); setFailed(false); setNotice(null);
@@ -133,7 +145,7 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
 
   if (!accounts?.enabled && !preview && !notice) return null;
   const routingOff = accounts?.enabled === false;
-  const locked = busy || disabled || !preview;
+  const locked = busy || disabled || !preview || reviewed !== snapshot;
   const ownerChoice = defaultDraft ?? preview?.default ?? "auto";
   const readyAccounts = (accounts?.accounts ?? []).filter(a => a.status === "ready" && !a.cleanup_pending);
 
@@ -170,7 +182,8 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
         }, error => setNotice({ message: message(error, "Could not save the default."), error: true }))} />
       </>}
 
-      {accounts && !routingOff && <>
+    </View>}
+    {accounts && !routingOff && <View>
         <ModelSummary accounts={accounts} />
         <SettingsAction
           label="Routed models and effort"
@@ -204,8 +217,8 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
           active={active}
           onUpdated={handleStoreUpdated}
         />
-      </>}
-
+    </View>}
+    {preview && reviewed === snapshot && <View>
       {preview.workers.length === 0 && <SettingsRow label="No agents are registered yet. New agents follow your default." />}
       {preview.workers.length > 0 && <SettingsRow label="Agent models and accounts"
         hint="Save level, routing and pins separately. Routing changes affect new threads. Existing pins stay in place. Model changes apply on the next launch." />}
@@ -257,12 +270,13 @@ export function AutomaticRouting({ targetRevision, disabled, snapshot, onRead, o
               actionLabel={`Save level for ${name}`}
               disabled={locked || routingOff || levelChoice === currentLevel}
               onPress={() => !locked && !routingOff && levelChoice !== currentLevel && void perform(async () => {
-                await setLevel({
+                const worker = await setLevel({
                   targetRevision,
                   agent: row.agent,
                   revision: row.revision,
                   level: levelChoice || null,
                 });
+                if (active.current) onLevelSaved?.(worker, row.revision);
                 const refreshed = active.current && await read({ agent: row.agent, field: "level" });
                 if (refreshed && active.current) setNotice({ message: `${name}: ${levelChoice ? displayLevel(levelChoice) : "inherited"} level saved.`, error: false });
               }, error => setNotice({ message: message(error, `Could not update level for ${name}.`), error: true }))}

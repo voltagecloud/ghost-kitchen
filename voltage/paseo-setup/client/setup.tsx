@@ -6,7 +6,7 @@ import { BundleUpdates } from "./bundle-updates";
 import { WorkspaceRequestInbox } from "./workspace-requests";
 import { RegisteredSettingsEditor } from "./registered-settings";
 import { firstChatStep } from "./first-chat";
-import { HostedAgentAccounts, HostedWorkAccounts, type AccountLiveMark } from "./hosted-accounts";
+import { HostedAgentAccounts, HostedWorkAccounts, type AccountLiveMark, type LevelUpdate } from "./hosted-accounts";
 import { HostedCredentials } from "./hosted-credentials";
 import { AutomaticRouting } from "./automatic-routing";
 import { AgentSettingsEditor } from "./agent-settings";
@@ -161,6 +161,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
   const [accountSnapshot, setAccountSnapshot] = useState<{ targetRevision: string; store: HostedAccounts }>();
   const [liveMarks, setLiveMarks] = useState<Record<string, AccountLiveMark>>({});
   useEffect(() => { setLiveMarks({}); }, [current.targetRevision]);
+  const [levelUpdate, setLevelUpdate] = useState<LevelUpdate>();
   const [orderVersions, setOrderVersions] = useState<Record<string, number>>({});
   const refreshOrder = (agent: string) => setOrderVersions(previous => ({ ...previous, [agent]: (previous[agent] ?? 0) + 1 }));
   const [routingRevision, setRoutingRevision] = useState(0);
@@ -295,8 +296,9 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       <HostedCredentials key={`creds-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={working} theme={theme} />
       <HostedWorkAccounts theme={theme} hosted liveMarks={liveMarks} onAccountsChanged={refreshAssignments} key={`accounts-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={working}>
         {(store, update) => <>
-          <AutomaticRouting refreshRevision={routingRevision} snapshot={store} onRead={update} onModeChanged={refreshOrder} targetRevision={current.targetRevision} disabled={working} />
-          <HostedAgentAccounts refreshRevision={routingRevision} snapshot={store} orderVersions={orderVersions} onAssigned={refreshAssignments} onMarks={setLiveMarks} targetRevision={current.targetRevision} disabled={working} />
+          <AutomaticRouting refreshRevision={routingRevision} snapshot={store} onRead={update} onModeChanged={refreshOrder}
+            onLevelSaved={(worker, previousRevision) => setLevelUpdate({ targetRevision: current.targetRevision, worker, previousRevision })} targetRevision={current.targetRevision} disabled={working} />
+          <HostedAgentAccounts refreshRevision={routingRevision} snapshot={store} levelUpdate={levelUpdate} orderVersions={orderVersions} onAssigned={refreshAssignments} onMarks={setLiveMarks} targetRevision={current.targetRevision} disabled={working} />
         </>}
       </HostedWorkAccounts>
       <SettingsSection title="Workspaces">
@@ -952,7 +954,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       {peopleTools && <>
       {approved && <Agents targetRevision={current.targetRevision} disabled={!!disabled} job={current.job} channels={current.channels} canAdd={!!gateway?.admitted} textStyle={textStyle} />}
       {approved && <ChannelAgents targetRevision={current.targetRevision} disabled={!!disabled} job={current.job} />}
-      {approved && <RegisteredSettingsEditor snapshot={accountSnapshot?.targetRevision === current.targetRevision ? accountSnapshot.store : undefined} orderVersions={orderVersions} onAssigned={refreshAssignments} key={current.targetRevision} targetRevision={current.targetRevision} disabled={!!disabled} theme={theme} />}
+      {approved && <RegisteredSettingsEditor snapshot={accountSnapshot?.targetRevision === current.targetRevision ? accountSnapshot.store : undefined} levelUpdate={levelUpdate} orderVersions={orderVersions} onAssigned={refreshAssignments} key={current.targetRevision} targetRevision={current.targetRevision} disabled={!!disabled} theme={theme} />}
       {approved && <AgentSettingsEditor targetRevision={current.targetRevision} agents={current.agents} disabled={!!disabled} job={current.job} theme={theme} />}
       {approved && <ChannelMembers targetRevision={current.targetRevision} disabled={!!disabled} job={current.job} workspaces={current.workspaces} />}
       {approved && gateway?.admitted && (
@@ -1060,7 +1062,8 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       )}
       </>}
       {approved && enrolled && <HostedWorkAccounts theme={theme} onSnapshot={setAccountSnapshot} onAccountsChanged={refreshAssignments} key={`accounts-${current.targetRevision}`} targetRevision={current.targetRevision} disabled={!!disabled}>
-        {(store, update) => <AutomaticRouting refreshRevision={routingRevision} snapshot={store} onRead={update} onModeChanged={refreshOrder} targetRevision={current.targetRevision} disabled={!!disabled} />}
+        {(store, update) => <AutomaticRouting refreshRevision={routingRevision} snapshot={store} onRead={update} onModeChanged={refreshOrder}
+            onLevelSaved={(worker, previousRevision) => setLevelUpdate({ targetRevision: current.targetRevision, worker, previousRevision })} targetRevision={current.targetRevision} disabled={!!disabled} />}
       </HostedWorkAccounts>}
       {approved && enrolled && hostedSetup}
       <SettingsSection title="Maintenance">

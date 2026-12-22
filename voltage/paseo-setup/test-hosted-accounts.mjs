@@ -1323,3 +1323,86 @@ test("seven agents share one editor and saving a level preserves an independent 
   assert.match(view.text(), /Deep \(override\)/);
   await view.unmount();
 });
+
+test("saving a level advances an open account order without replacing its draft", async () => {
+  const fixture = rpc();
+  const props = { targetRevision: "t", disabled: false, snapshot: claudeStore() };
+  function Editors() {
+    const [levelUpdate, setUpdate] = React.useState();
+    return React.createElement(React.Fragment, null,
+      React.createElement(AutomaticRouting, { ...props, onLevelSaved: (worker, previousRevision) =>
+        setUpdate({ targetRevision: "t", worker, previousRevision }) }),
+      React.createElement(WorkerAccountList, { ...props, agent: AGENT, name: "Scout", levelUpdate }));
+  }
+  const view = await mount(Editors, {});
+  const routes = [{ provider: "claude", account: id("b") }];
+  const base = row({ setting: "custom", uses: "custom", accounts: [id("b")] });
+  await fixture.answer("show", worker(routes));
+  await fixture.answer("routing", preview([base]));
+  await act(() => view.field("Add to this list").props.onValueChange(id("c")));
+  await act(() => view.action("Edit routing").props.onPress());
+  await act(() => view.action("Edit Scout").props.onPress());
+  await act(() => view.field("Level for Scout").props.onValueChange("deep"));
+  await act(() => view.action("Save level for Scout").props.onPress());
+  await fixture.answer("set-level", { ...worker(routes), revision: "10", level: "deep" });
+  await fixture.answer("list", claudeStore());
+  await fixture.answer("routing", preview([{ ...base, revision: "10", level: "deep" }]));
+  await act(() => view.action("Save account list").props.onPress());
+  const sent = fixture.last("assign").input;
+  assert.equal(sent.revision, "10");
+  assert.deepEqual(sent.routes, [...routes, { provider: "claude", account: id("c") }]);
+  await fixture.answer("assign", { ...worker(sent.routes), revision: "11", level: "deep" });
+  assert.match(view.text(), /Account list saved/);
+  await view.unmount();
+});
+
+for (const level of [true, false]) {
+  test(`retry after saving ${level ? "level" : "mode"} retains the independent draft`, async () => {
+    const fixture = rpc();
+    const view = await mount(AutomaticRouting, { targetRevision: "t", disabled: false, snapshot: claudeStore() });
+    await fixture.answer("routing", preview([row()]));
+    await act(() => view.action("Edit routing").props.onPress());
+    await act(() => view.action("Edit Scout").props.onPress());
+    await act(() => view.field("Level for Scout").props.onValueChange("deep"));
+    await act(() => view.field("Routing for Scout").props.onValueChange("off"));
+    await act(() => view.action(level ? "Save level for Scout" : "Apply to Scout").props.onPress());
+    const updated = row({ revision: "10", ...(level ? { level: "deep" } : { setting: "off", uses: "developer" }) });
+    if (level) await fixture.answer("set-level", { ...worker([]), revision: "10", level: "deep" });
+    else await fixture.answer("set-mode", { worker: updated });
+    await fixture.answer("list", claudeStore());
+    await fixture.refuse("routing", "offline");
+    await act(() => view.action("Refresh routing").props.onPress());
+    await fixture.answer("list", claudeStore());
+    await fixture.answer("routing", preview([updated]));
+    assert.equal(view.field("Level for Scout").props.value, "deep");
+    assert.equal(view.field("Routing for Scout").props.value, "off");
+    assert.equal(view.action("Save level for Scout").props.disabled, level);
+    assert.equal(view.action("Apply to Scout").props.disabled, !level);
+    await view.unmount();
+  });
+}
+
+test("a changed snapshot and failed refresh lock model and tier drafts until retry", async () => {
+  const fixture = rpc();
+  const props = { targetRevision: "t", disabled: false, snapshot: claudeStore() };
+  const view = await mount(AutomaticRouting, props);
+  await fixture.answer("routing", preview([row()]));
+  await act(() => view.action("Edit model defaults").props.onPress());
+  await act(() => view.field("Standard · Claude Code model").props.onChangeText("manual-test"));
+  await act(() => view.action("Edit pool order").props.onPress());
+  await act(() => view.field("Add account to pool order").props.onValueChange(id("b")));
+  await act(() => view.rendered.update(React.createElement(AutomaticRouting, { ...props, snapshot: claudeStore() })));
+  assert.equal(view.action("Save pool order").props.disabled, true);
+  await act(() => view.action("Refresh routing").props.onPress());
+  await fixture.answer("list", claudeStore());
+  await fixture.refuse("routing", "offline");
+  assert.equal(view.action("Save model defaults").props.disabled, true);
+  assert.equal(view.action("Save pool order").props.disabled, true);
+  await act(() => view.action("Refresh routing").props.onPress());
+  await fixture.answer("list", claudeStore());
+  await fixture.answer("routing", preview([row()]));
+  assert.equal(view.field("Standard · Claude Code model").props.initialValue, "manual-test");
+  await act(() => view.action("Save pool order").props.onPress());
+  assert.deepEqual(fixture.last("pool").input.tiers, [[id("b")]]);
+  await view.unmount();
+});
