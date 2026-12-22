@@ -654,8 +654,10 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
             // kind:9002 scope split: archived or auto_join tag → AdminChannels,
             // else ChannelsWrite
             let has_admin_tag = event.tags.iter().any(|t| {
-                let k = t.kind().to_string();
-                k == "archived" || k == "auto_join"
+                matches!(
+                    t.as_slice().first().map(String::as_str),
+                    Some("archived" | "auto_join")
+                )
             });
             if has_admin_tag {
                 Ok(Scope::AdminChannels)
@@ -711,7 +713,7 @@ pub(crate) fn extract_channel_id(event: &Event) -> Option<Uuid> {
 pub(crate) fn extract_channel_id_strict(event: &Event) -> Result<Option<Uuid>, &'static str> {
     let mut found: Option<Uuid> = None;
     for tag in event.tags.iter() {
-        if tag.kind().to_string() != "h" {
+        if tag.as_slice().first().map(String::as_str) != Some("h") {
             continue;
         }
         let Some(val) = tag.content() else {
@@ -760,7 +762,7 @@ pub(crate) async fn derive_reaction_channel(
     reader: &[u8],
 ) -> ReactionChannelResult {
     let target_hex = match event.tags.iter().rev().find_map(|tag| {
-        if tag.kind().to_string() == "e" {
+        if tag.as_slice().first().map(String::as_str) == Some("e") {
             tag.content().and_then(|v| {
                 if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
                     Some(v.to_string())
@@ -1550,7 +1552,7 @@ fn count_e_tags(event: &Event) -> usize {
     event
         .tags
         .iter()
-        .filter(|t| t.kind().to_string() == "e")
+        .filter(|t| t.as_slice().first().map(String::as_str) == Some("e"))
         .count()
 }
 
@@ -1561,7 +1563,7 @@ pub(crate) fn effective_message_author(event: &Event, relay_pubkey: &nostr::Publ
         // Workflow-generated or legacy relay-signed attributed event — real author
         // in "actor" or "p" tag.
         if let Some(hex) = event.tags.iter().find_map(|t| {
-            if t.kind().to_string() == "actor" {
+            if t.as_slice().first().map(String::as_str) == Some("actor") {
                 t.content().map(|s| s.to_string())
             } else {
                 None
@@ -1574,7 +1576,7 @@ pub(crate) fn effective_message_author(event: &Event, relay_pubkey: &nostr::Publ
             }
         }
         for tag in event.tags.iter() {
-            if tag.kind().to_string() == "p" {
+            if tag.as_slice().first().map(String::as_str) == Some("p") {
                 if let Some(hex) = tag.content() {
                     if let Ok(bytes) = hex::decode(hex) {
                         if bytes.len() == 32 {
@@ -1603,7 +1605,7 @@ async fn validate_edit_ownership(
         .tags
         .iter()
         .find_map(|t| {
-            if t.kind().to_string() == "e" {
+            if t.as_slice().first().map(String::as_str) == Some("e") {
                 t.content().and_then(|v| {
                     if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
                         Some(v.to_string())
@@ -1675,7 +1677,7 @@ async fn validate_forum_vote_target(
         .tags
         .iter()
         .find_map(|t| {
-            if t.kind().to_string() == "e" {
+            if t.as_slice().first().map(String::as_str) == Some("e") {
                 t.content().and_then(|v| {
                     if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
                         Some(v.to_string())
@@ -1897,7 +1899,7 @@ fn parse_shared_memory_a_tag(event: &Event) -> Option<SharedMemoryATagTarget> {
     let a_val = event
         .tags
         .iter()
-        .find(|t| t.kind().to_string() == "a")
+        .find(|t| t.as_slice().first().map(String::as_str) == Some("a"))
         .and_then(|t| t.content())?;
     let mut parts = a_val.splitn(3, ':');
     let kind_str = parts.next()?;
@@ -3315,11 +3317,13 @@ async fn ingest_event_inner_operation(
 
     if kind_u32 == buzz_core::kind::KIND_ARTIFACT
         && event.pubkey == *auth.pubkey()
-        && state
-            .db
-            .artifact_accepted(tenant.community(), event.id.as_bytes())
-            .await
-            .map_err(|e| IngestError::Internal(e.to_string()))?
+        && Box::pin(
+            state
+                .db
+                .artifact_accepted(tenant.community(), event.id.as_bytes()),
+        )
+        .await
+        .map_err(|e| IngestError::Internal(e.to_string()))?
     {
         emit(
             tracer,
@@ -3417,42 +3421,45 @@ async fn ingest_event_inner_operation(
     // Private commands terminate here, before message storage, search,
     // notifications or fan-out. Only the authenticated sender receives the ACK.
     if kind_u32 == buzz_core::kind::KIND_DISPATCH_CONTROL {
-        let refused = || IngestError::AuthFailed("restricted: dispatch unavailable".into());
-        if !matches!(
-            auth,
-            IngestAuth::Http {
-                auth_method: HttpAuthMethod::PayloadBoundNip98,
-                ..
+        return Box::pin(async {
+            let refused = || IngestError::AuthFailed("restricted: dispatch unavailable".into());
+            if !matches!(
+                auth,
+                IngestAuth::Http {
+                    auth_method: HttpAuthMethod::PayloadBoundNip98,
+                    ..
+                }
+            ) {
+                return Err(refused());
             }
-        ) {
-            return Err(refused());
-        }
-        let request: buzz_core::dispatch::DispatchRequest =
-            serde_json::from_str(&event.content).map_err(|_| refused())?;
-        let scopes = &state.config.dispatch_scopes;
-        let scope = &request.scope;
-        if !scopes.contains(scope)
-            || scopes.iter().any(|other| {
-                other != scope
-                    && (other.gateway == scope.gateway
-                        || other.destination == scope.destination
-                        || other.owner_key == scope.gateway
-                        || other.gateway == scope.owner_key)
+            let request: buzz_core::dispatch::DispatchRequest =
+                serde_json::from_str(&event.content).map_err(|_| refused())?;
+            let scopes = &state.config.dispatch_scopes;
+            let scope = &request.scope;
+            if !scopes.contains(scope)
+                || scopes.iter().any(|other| {
+                    other != scope
+                        && (other.gateway == scope.gateway
+                            || other.destination == scope.destination
+                            || other.owner_key == scope.gateway
+                            || other.gateway == scope.owner_key)
+                })
+            {
+                return Err(refused());
+            }
+            let decision = state
+                .db
+                .dispatch_control(tenant.community(), &event, &request)
+                .await
+                .map_err(map_dispatch_error)?;
+            emit_unstored_write_success(tracer, tenant, &event, &auth);
+            Ok(IngestResult {
+                event_id: event_id_hex,
+                accepted: true,
+                message: serde_json::to_string(&decision).map_err(|_| refused())?,
             })
-        {
-            return Err(refused());
-        }
-        let decision = state
-            .db
-            .dispatch_control(tenant.community(), &event, &request)
-            .await
-            .map_err(map_dispatch_error)?;
-        emit_unstored_write_success(tracer, tenant, &event, &auth);
-        return Ok(IngestResult {
-            event_id: event_id_hex,
-            accepted: true,
-            message: serde_json::to_string(&decision).map_err(|_| refused())?,
-        });
+        })
+        .await;
     }
 
     if kind_u32 == buzz_core::kind::KIND_PASEO_WORKSPACE_APPROVAL {
@@ -3462,7 +3469,7 @@ async fn ingest_event_inner_operation(
                     .into(),
             ));
         }
-        paseo::approve(tenant, state, &event).await?;
+        Box::pin(paseo::approve(tenant, state, &event)).await?;
         emit_unstored_write_success(tracer, tenant, &event, &auth);
         return Ok(IngestResult {
             event_id: event_id_hex,
@@ -3478,7 +3485,7 @@ async fn ingest_event_inner_operation(
                     .into(),
             ));
         }
-        let duplicate = paseo::delegated::handle(tenant, state, &event).await?;
+        let duplicate = Box::pin(paseo::delegated::handle(tenant, state, &event)).await?;
         emit_unstored_write_success(tracer, tenant, &event, &auth);
         return Ok(IngestResult {
             event_id: event_id_hex,
@@ -3506,13 +3513,16 @@ async fn ingest_event_inner_operation(
     // Command kinds are routed AFTER signature verification, timestamp check,
     // pubkey/auth match, and scope validation — never before.
     if buzz_core::kind::is_command_kind(kind_u32) {
-        return super::command_executor::handle_command(tenant, state, event, auth).await;
+        return Box::pin(super::command_executor::handle_command(
+            tenant, state, event, auth,
+        ))
+        .await;
     }
 
     // Product feedback is sidecarred directly into its private deployment table.
     // It never enters ordinary event storage or subscription fan-out.
     if kind_u32 == KIND_PRODUCT_FEEDBACK {
-        super::product_feedback::handle(tenant, &event, state)
+        Box::pin(super::product_feedback::handle(tenant, &event, state))
             .await
             .map_err(IngestError::Rejected)?;
         // Feedback is a host-resolved, channel-less write. Although its row is
@@ -3533,9 +3543,14 @@ async fn ingest_event_inner_operation(
     // report; that is tolerated because reports are non-actioning signals and
     // remain visible only to moderators.
     if kind_u32 == KIND_REPORT {
-        super::report::handle_report_event(tenant, &event, state, auth.channel_ids())
-            .await
-            .map_err(IngestError::Rejected)?;
+        Box::pin(super::report::handle_report_event(
+            tenant,
+            &event,
+            state,
+            auth.channel_ids(),
+        ))
+        .await
+        .map_err(IngestError::Rejected)?;
         return Ok(IngestResult {
             event_id: event_id_hex,
             accepted: true,
@@ -3551,7 +3566,10 @@ async fn ingest_event_inner_operation(
     // The handler independently checks the durable ban state before executing
     // any command, which also covers NIP-98 and missed live disconnects.
     if buzz_core::kind::is_moderation_command_kind(kind_u32) {
-        super::moderation_commands::handle_moderation_command(tenant, state, &event).await?;
+        Box::pin(super::moderation_commands::handle_moderation_command(
+            tenant, state, &event,
+        ))
+        .await?;
         return Ok(IngestResult {
             event_id: event_id_hex,
             accepted: true,
@@ -3567,7 +3585,7 @@ async fn ingest_event_inner_operation(
         let a_count = event
             .tags
             .iter()
-            .filter(|t| t.kind().to_string() == "a")
+            .filter(|t| t.as_slice().first().map(String::as_str) == Some("a"))
             .count();
         if (e_count + a_count) != 1 {
             return Err(IngestError::Rejected(format!(
@@ -3599,7 +3617,14 @@ async fn ingest_event_inner_operation(
     let target_denied = |reason: &str| IngestError::Rejected(format!("invalid: {reason}"));
     let mut channel_id = if kind_u32 == KIND_REACTION {
         let reader = effective_message_author(&event, &state.relay_keypair.public_key());
-        match derive_reaction_channel(tenant.community(), &state.db, &event, &reader).await {
+        match Box::pin(derive_reaction_channel(
+            tenant.community(),
+            &state.db,
+            &event,
+            &reader,
+        ))
+        .await
+        {
             ReactionChannelResult::Channel(ch_id) => Some(ch_id),
             ReactionChannelResult::NoChannel => None,
             ReactionChannelResult::NotFound => {
@@ -3628,8 +3653,10 @@ async fn ingest_event_inner_operation(
             crate::handlers::side_effects::extract_target_event_ids(&event).first()
         {
             let actor = effective_message_author(&event, &state.relay_keypair.public_key());
-            crate::handlers::side_effects::authorized_standard_deletion_target(
-                tenant, state, &actor, target_id,
+            Box::pin(
+                crate::handlers::side_effects::authorized_standard_deletion_target(
+                    tenant, state, &actor, target_id,
+                ),
             )
             .await
             .map_err(|e| IngestError::Internal(format!("error: looking up deletion target: {e}")))?
@@ -3648,15 +3675,17 @@ async fn ingest_event_inner_operation(
                 } => {
                     let actor = effective_message_author(&event, &state.relay_keypair.public_key());
                     let authorized = pubkey_bytes == actor
-                        || state
-                            .db
-                            .is_agent_owner(tenant.community(), &pubkey_bytes, &actor)
-                            .await
-                            .map_err(|e| {
-                                IngestError::Internal(format!(
-                                    "error: checking shared-memory deletion authority: {e}"
-                                ))
-                            })?;
+                        || Box::pin(state.db.is_agent_owner(
+                            tenant.community(),
+                            &pubkey_bytes,
+                            &actor,
+                        ))
+                        .await
+                        .map_err(|e| {
+                            IngestError::Internal(format!(
+                                "error: checking shared-memory deletion authority: {e}"
+                            ))
+                        })?;
                     if !authorized {
                         return Err(target_denied(
                             crate::handlers::side_effects::DELETION_TARGET_DENIED,
@@ -3702,45 +3731,50 @@ async fn ingest_event_inner_operation(
     // could never be live or revoke, so a coordinate always holds a parseable
     // head.
     if kind_u32 == buzz_core::kind::KIND_AGENT_GATEWAY_DELEGATION {
-        let (delegation, _) = buzz_sdk::gateway::Delegation::parse(&event)
-            .map_err(|_| IngestError::Rejected("invalid: malformed gateway delegation".into()))?;
-        if expected_gateway_revision.is_some() && !delegation.enabled {
-            return Err(IngestError::Rejected(
-                "invalid: an enabled gateway delegation is required".into(),
-            ));
-        }
-        if delegation.enabled {
-            let policies = state
-                .db
-                .get_agent_channel_policies(
-                    tenant.community(),
-                    &[
-                        event.pubkey.to_bytes().to_vec(),
-                        delegation.gateway.to_bytes().to_vec(),
-                    ],
-                )
-                .await
-                .map_err(|error| IngestError::Internal(error.to_string()))?;
-            if policies.values().any(|(_, owner)| owner.is_some())
-                || buzz_sdk::gateway::profile_claims_agent(&event)
-            {
+        Box::pin(async {
+            let (delegation, _) = buzz_sdk::gateway::Delegation::parse(&event).map_err(|_| {
+                IngestError::Rejected("invalid: malformed gateway delegation".into())
+            })?;
+            if expected_gateway_revision.is_some() && !delegation.enabled {
                 return Err(IngestError::Rejected(
-                    "restricted: agent keys cannot grant or receive gateway authority".into(),
+                    "invalid: an enabled gateway delegation is required".into(),
                 ));
             }
-        }
+            if delegation.enabled {
+                let policies = state
+                    .db
+                    .get_agent_channel_policies(
+                        tenant.community(),
+                        &[
+                            event.pubkey.to_bytes().to_vec(),
+                            delegation.gateway.to_bytes().to_vec(),
+                        ],
+                    )
+                    .await
+                    .map_err(|error| IngestError::Internal(error.to_string()))?;
+                if policies.values().any(|(_, owner)| owner.is_some())
+                    || buzz_sdk::gateway::profile_claims_agent(&event)
+                {
+                    return Err(IngestError::Rejected(
+                        "restricted: agent keys cannot grant or receive gateway authority".into(),
+                    ));
+                }
+            }
+            Ok::<(), IngestError>(())
+        })
+        .await?;
     }
 
     // A verified owner must be able to revoke after removal or archive.
     // Enabling still requires explicit membership in the grant validator.
     let agent_grant = if kind_u32 == buzz_core::kind::KIND_AGENT_CHANNEL_GRANT {
-        Some(super::agent_grant::validate(tenant, state, &event).await?)
+        Some(Box::pin(super::agent_grant::validate(tenant, state, &event)).await?)
     } else {
         None
     };
     let disabled_agent_grant = agent_grant.as_ref().is_some_and(|grant| !grant.enabled);
     if kind_u32 == buzz_core::kind::KIND_AGENT_SHARING_CHOICE {
-        super::agent_sharing_choice::validate(tenant, state, &event).await?;
+        Box::pin(super::agent_sharing_choice::validate(tenant, state, &event)).await?;
     }
 
     if let Some(ch_id) = channel_id {
@@ -3851,9 +3885,11 @@ async fn ingest_event_inner_operation(
     // gate above exempts relay-admin kinds so timed-out admins keep their
     // administrative capability, which leaves bans to the handler.
     if is_relay_admin_kind(event.kind.as_u16() as u32) {
-        crate::handlers::relay_admin::handle_relay_admin_event(tenant, state, &event)
-            .await
-            .map_err(map_relay_admin_error)?;
+        Box::pin(crate::handlers::relay_admin::handle_relay_admin_event(
+            tenant, state, &event,
+        ))
+        .await
+        .map_err(map_relay_admin_error)?;
         return Ok(IngestResult {
             event_id: event_id_hex,
             accepted: true,
@@ -3863,116 +3899,135 @@ async fn ingest_event_inner_operation(
 
     // Handled directly — removes the sender from relay_members. NOT stored.
     if kind_u32 == KIND_NIP43_LEAVE_REQUEST {
-        if !state.config.require_relay_membership {
-            return Err(IngestError::Rejected(
-                "invalid: relay membership is not enabled".into(),
-            ));
-        }
-
-        // Freshness check: reject events outside ±120s of now (same as admin commands).
-        {
-            let event_ts = event.created_at.as_secs() as i64;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            if (event_ts - now).abs() > 120 {
-                return Err(IngestError::Rejected(format!(
-                    "invalid: leave request timestamp out of range (delta={}s, max ±120s)",
-                    event_ts - now
-                )));
-            }
-        }
-
-        // NIP-43 spec: "This event MUST include a NIP-70 `-` tag."
-        let has_protected_tag = event
-            .tags
-            .iter()
-            .any(|t| t.as_slice().first().map(|s| s.as_str()) == Some("-"));
-        if !has_protected_tag {
-            return Err(IngestError::Rejected(
-                "invalid: leave request must include NIP-70 protected event tag [\"-\"]".into(),
-            ));
-        }
-
-        let sender_hex = event.pubkey.to_hex();
-
-        // remove_relay_member handles both the NotFound and IsOwner cases atomically.
-        let write = state
-            .db
-            .remove_relay_member(tenant.community(), &sender_hex, &state.relay_keypair)
-            .await
-            .map_err(|e| IngestError::Internal(format!("database error: {e}")))?;
-
-        match write.outcome {
-            buzz_db::relay_members::RemoveResult::Removed => {}
-            buzz_db::relay_members::RemoveResult::NotFound => {
+        return Box::pin(async {
+            if !state.config.require_relay_membership {
                 return Err(IngestError::Rejected(
-                    "invalid: you are not a relay member".into(),
+                    "invalid: relay membership is not enabled".into(),
                 ));
             }
-            buzz_db::relay_members::RemoveResult::IsOwner => {
-                return Err(IngestError::Rejected(
-                    "invalid: relay owner cannot leave".into(),
-                ));
-            }
-            buzz_db::relay_members::RemoveResult::RoleMismatch => {
-                // remove_relay_member (no role filter) never returns RoleMismatch —
-                // this arm is unreachable but exhaustiveness requires it.
-                return Err(IngestError::Internal(
-                    "unexpected RoleMismatch from remove_relay_member".into(),
-                ));
-            }
-        }
 
-        // Leaving ends access now, exactly like admin removal: close the
-        // member's and their agents' live sessions on every pod.
-        let revoked = state
-            .revoke_live_access(
+            // Freshness check: reject events outside ±120s of now (same as admin commands).
+            {
+                let event_ts = event.created_at.as_secs() as i64;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                if (event_ts - now).abs() > 120 {
+                    return Err(IngestError::Rejected(format!(
+                        "invalid: leave request timestamp out of range (delta={}s, max ±120s)",
+                        event_ts - now
+                    )));
+                }
+            }
+
+            // NIP-43 spec: "This event MUST include a NIP-70 `-` tag."
+            let has_protected_tag = event
+                .tags
+                .iter()
+                .any(|t| t.as_slice().first().map(|s| s.as_str()) == Some("-"));
+            if !has_protected_tag {
+                return Err(IngestError::Rejected(
+                    "invalid: leave request must include NIP-70 protected event tag [\"-\"]".into(),
+                ));
+            }
+
+            let sender_hex = event.pubkey.to_hex();
+
+            // remove_relay_member handles both the NotFound and IsOwner cases atomically.
+            let write = state
+                .db
+                .remove_relay_member(tenant.community(), &sender_hex, &state.relay_keypair)
+                .await
+                .map_err(|e| IngestError::Internal(format!("database error: {e}")))?;
+
+            match write.outcome {
+                buzz_db::relay_members::RemoveResult::Removed => {}
+                buzz_db::relay_members::RemoveResult::NotFound => {
+                    return Err(IngestError::Rejected(
+                        "invalid: you are not a relay member".into(),
+                    ));
+                }
+                buzz_db::relay_members::RemoveResult::IsOwner => {
+                    return Err(IngestError::Rejected(
+                        "invalid: relay owner cannot leave".into(),
+                    ));
+                }
+                buzz_db::relay_members::RemoveResult::RoleMismatch => {
+                    // remove_relay_member (no role filter) never returns RoleMismatch —
+                    // this arm is unreachable but exhaustiveness requires it.
+                    return Err(IngestError::Internal(
+                        "unexpected RoleMismatch from remove_relay_member".into(),
+                    ));
+                }
+            }
+
+            // Leaving ends access now, exactly like admin removal: close the
+            // member's and their agents' live sessions on every pod.
+            let revoked = state
+                .revoke_live_access(
+                    tenant,
+                    &event.pubkey.to_bytes(),
+                    &event_id_hex,
+                    "restricted: you left this relay",
+                )
+                .await;
+
+            // Publish NIP-43 announcements — fire-and-forget.
+            if let Err(e) = crate::handlers::side_effects::publish_nip43_member_removed(
                 tenant,
-                &event.pubkey.to_bytes(),
-                &event_id_hex,
-                "restricted: you left this relay",
+                state,
+                &sender_hex,
+            )
+            .await
+            {
+                warn!(error = %e, "failed to publish NIP-43 member removed event");
+            }
+            crate::handlers::side_effects::fan_out_nip43_membership_list(
+                tenant,
+                state,
+                write.snapshot,
             )
             .await;
 
-        // Publish NIP-43 announcements — fire-and-forget.
-        if let Err(e) =
-            crate::handlers::side_effects::publish_nip43_member_removed(tenant, state, &sender_hex)
-                .await
-        {
-            warn!(error = %e, "failed to publish NIP-43 member removed event");
-        }
-        crate::handlers::side_effects::fan_out_nip43_membership_list(tenant, state, write.snapshot)
-            .await;
+            info!(pubkey = %sender_hex, "relay member left via NIP-43 leave request");
+            revoked.map_err(|e| {
+                IngestError::Internal(format!("left relay but live revoke incomplete: {e}"))
+            })?;
 
-        info!(pubkey = %sender_hex, "relay member left via NIP-43 leave request");
-        revoked.map_err(|e| {
-            IngestError::Internal(format!("left relay but live revoke incomplete: {e}"))
-        })?;
-
-        return Ok(IngestResult {
-            event_id: event_id_hex,
-            accepted: true,
-            message: "info: you have left this relay".into(),
-        });
+            Ok(IngestResult {
+                event_id: event_id_hex,
+                accepted: true,
+                message: "info: you have left this relay".into(),
+            })
+        })
+        .await;
     }
 
-    validate_huddle_lifecycle_event(tenant, state, &event, kind_u32).await?;
+    if kind_u32 == KIND_HUDDLE_STARTED || kind_u32 == KIND_HUDDLE_ENDED {
+        Box::pin(validate_huddle_lifecycle_event(
+            tenant, state, &event, kind_u32,
+        ))
+        .await?;
+    }
 
     // kind:9000 is checked person by person; the plan carries each result
     // to `persist_put_user`, which stores the event and applies it.
     let put_user = if kind_u32 == KIND_NIP29_PUT_USER {
         Some(
-            crate::handlers::side_effects::validate_put_user(tenant, &event, state)
-                .await
-                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?,
+            Box::pin(crate::handlers::side_effects::validate_put_user(
+                tenant, &event, state,
+            ))
+            .await
+            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?,
         )
     } else {
         if crate::handlers::side_effects::is_admin_kind(kind_u32) {
-            crate::handlers::side_effects::validate_admin_event(tenant, kind_u32, &event, state)
-                .await
-                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+            Box::pin(crate::handlers::side_effects::validate_admin_event(
+                tenant, kind_u32, &event, state,
+            ))
+            .await
+            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         }
         None
     };
@@ -3982,9 +4037,11 @@ async fn ingest_event_inner_operation(
     // NIP-43 admin commands above — the request itself falls through to normal
     // storage so the delta's `["e", request_id]` audit reference resolves.
     if is_identity_archive_request_kind(kind_u32) {
-        crate::handlers::identity_archive::handle_identity_archive_event(tenant, state, &event)
-            .await
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        Box::pin(
+            crate::handlers::identity_archive::handle_identity_archive_event(tenant, state, &event),
+        )
+        .await
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
     if kind_u32 == KIND_DELETION {
@@ -3998,9 +4055,11 @@ async fn ingest_event_inner_operation(
                 return Err(target_denied(reason));
             }
         }
-        crate::handlers::side_effects::validate_standard_deletion_event(tenant, &event, state)
-            .await
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        Box::pin(
+            crate::handlers::side_effects::validate_standard_deletion_event(tenant, &event, state),
+        )
+        .await
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
     if channel_id.is_some() {
@@ -4027,7 +4086,7 @@ async fn ingest_event_inner_operation(
     // Artifact revisions passed the same home-channel write gates as kind 9
     // above; they are stored and published without conversation side effects.
     if kind_u32 == buzz_core::kind::KIND_ARTIFACT {
-        let result = super::artifact::accept(state, tenant, &event, &auth).await?;
+        let result = Box::pin(super::artifact::accept(state, tenant, &event, &auth)).await?;
         if let Some(ch_id) = channel_id {
             emit(
                 tracer,
@@ -4043,15 +4102,19 @@ async fn ingest_event_inner_operation(
     }
 
     if kind_u32 == KIND_STREAM_MESSAGE_EDIT {
-        validate_edit_ownership(tenant.community(), &event, state)
+        Box::pin(validate_edit_ownership(tenant.community(), &event, state))
             .await
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
     if kind_u32 == KIND_FORUM_VOTE {
-        validate_forum_vote_target(tenant.community(), &event, state)
-            .await
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        Box::pin(validate_forum_vote_target(
+            tenant.community(),
+            &event,
+            state,
+        ))
+        .await
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
     if kind_u32 == KIND_STREAM_MESSAGE_DIFF {
@@ -4064,81 +4127,96 @@ async fn ingest_event_inner_operation(
     }
 
     if let Some(ref parsed) = parsed_shared_memory {
-        validate_shared_memory_sources(tenant, state, &event, parsed, channel_row.as_ref()).await?;
+        Box::pin(validate_shared_memory_sources(
+            tenant,
+            state,
+            &event,
+            parsed,
+            channel_row.as_ref(),
+        ))
+        .await?;
     }
 
     if kind_u32 == KIND_AGENT_TURN_METRIC {
-        validate_agent_turn_metric_envelope(&event)
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        Box::pin(async {
+            validate_agent_turn_metric_envelope(&event)
+                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
 
-        // Ownership check: `p` tag must be the registered owner of `event.pubkey`.
-        // Tag shape is already verified above; these extractions are infallible.
-        let owner_hex = event
-            .tags
-            .iter()
-            .find_map(|t| {
-                let parts = t.as_slice();
-                if parts.len() >= 2 && parts[0].as_str() == "p" {
-                    Some(parts[1].as_str())
-                } else {
-                    None
-                }
-            })
-            .expect("p tag present (validated above)");
-        let agent_bytes = event.pubkey.to_bytes().to_vec();
-        let owner_bytes = hex::decode(owner_hex).expect("hex validated above");
-        let is_owner = state
-            .db
-            .is_agent_owner(tenant.community(), &agent_bytes, &owner_bytes)
-            .await
-            .map_err(|e| {
-                IngestError::Internal(format!(
-                    "error: db error checking agent-turn-metric ownership: {e}"
-                ))
-            })?;
-        if !is_owner {
-            return Err(IngestError::AuthFailed(
-                "restricted: agent-turn-metric `p` tag must be the registered owner of this agent"
-                    .into(),
-            ));
-        }
+            // Ownership check: `p` tag must be the registered owner of `event.pubkey`.
+            // Tag shape is already verified above; these extractions are infallible.
+            let owner_hex = event
+                .tags
+                .iter()
+                .find_map(|t| {
+                    let parts = t.as_slice();
+                    if parts.len() >= 2 && parts[0].as_str() == "p" {
+                        Some(parts[1].as_str())
+                    } else {
+                        None
+                    }
+                })
+                .expect("p tag present (validated above)");
+            let agent_bytes = event.pubkey.to_bytes().to_vec();
+            let owner_bytes = hex::decode(owner_hex).expect("hex validated above");
+            let is_owner = state
+                .db
+                .is_agent_owner(tenant.community(), &agent_bytes, &owner_bytes)
+                .await
+                .map_err(|e| {
+                    IngestError::Internal(format!(
+                        "error: db error checking agent-turn-metric ownership: {e}"
+                    ))
+                })?;
+            if !is_owner {
+                return Err(IngestError::AuthFailed(
+                    "restricted: agent-turn-metric `p` tag must be the registered owner of this agent"
+                        .into(),
+                ));
+            }
+            Ok::<(), IngestError>(())
+        })
+        .await?;
     }
 
     if kind_u32 == buzz_core::kind::KIND_AGENT_SESSION_TRANSCRIPT {
-        let envelope = buzz_sdk::transcript::parse_envelope(&event)
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
-        // The `p` recipient must be the agent's registered owner or a gateway
-        // the owner currently delegates to. Lookup failures fail closed.
-        let agent_bytes = event.pubkey.to_bytes().to_vec();
-        let recipient_bytes = envelope.recipient.to_bytes().to_vec();
-        let is_owner = state
-            .db
-            .is_agent_owner(tenant.community(), &agent_bytes, &recipient_bytes)
-            .await
-            .map_err(|e| {
-                IngestError::Internal(format!(
-                    "error: db error checking agent-session-transcript ownership: {e}"
-                ))
-            })?;
-        let authorized = is_owner
-            || super::event::gateway_observer_authorized(
-                state,
-                tenant.community(),
-                event.pubkey,
-                envelope.recipient,
-            )
-            .await
-            .map_err(|e| {
-                IngestError::Internal(format!(
-                    "error: db error checking agent-session-transcript gateway: {e}"
-                ))
-            })?;
-        if !authorized {
-            return Err(IngestError::AuthFailed(
-                "restricted: agent-session-transcript `p` tag must be this agent's owner or a live gateway"
-                    .into(),
-            ));
-        }
+        Box::pin(async {
+            let envelope = buzz_sdk::transcript::parse_envelope(&event)
+                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+            // The `p` recipient must be the agent's registered owner or a gateway
+            // the owner currently delegates to. Lookup failures fail closed.
+            let agent_bytes = event.pubkey.to_bytes().to_vec();
+            let recipient_bytes = envelope.recipient.to_bytes().to_vec();
+            let is_owner = state
+                .db
+                .is_agent_owner(tenant.community(), &agent_bytes, &recipient_bytes)
+                .await
+                .map_err(|e| {
+                    IngestError::Internal(format!(
+                        "error: db error checking agent-session-transcript ownership: {e}"
+                    ))
+                })?;
+            let authorized = is_owner
+                || super::event::gateway_observer_authorized(
+                    state,
+                    tenant.community(),
+                    event.pubkey,
+                    envelope.recipient,
+                )
+                .await
+                .map_err(|e| {
+                    IngestError::Internal(format!(
+                        "error: db error checking agent-session-transcript gateway: {e}"
+                    ))
+                })?;
+            if !authorized {
+                return Err(IngestError::AuthFailed(
+                    "restricted: agent-session-transcript `p` tag must be this agent's owner or a live gateway"
+                        .into(),
+                ));
+            }
+            Ok::<(), IngestError>(())
+        })
+        .await?;
     }
 
     if kind_u32 == KIND_EVENT_REMINDER {
@@ -4179,7 +4257,7 @@ async fn ingest_event_inner_operation(
     if kind_u32 == KIND_NIP29_CREATE_GROUP {
         // Validate name tag is present and non-empty before any DB work.
         let create_name = event.tags.iter().find_map(|t| {
-            if t.kind().to_string() == "name" {
+            if t.as_slice().first().map(String::as_str) == Some("name") {
                 t.content().map(|s| s.to_string())
             } else {
                 None
@@ -4199,7 +4277,7 @@ async fn ingest_event_inner_operation(
             .tags
             .iter()
             .find_map(|t| {
-                if t.kind().to_string() == "channel_type" {
+                if t.as_slice().first().map(String::as_str) == Some("channel_type") {
                     t.content().map(|s| s.to_string())
                 } else {
                     None
@@ -4212,7 +4290,7 @@ async fn ingest_event_inner_operation(
             })?;
         let visibility: buzz_db::channel::ChannelVisibility =
             match event.tags.iter().find_map(|t| {
-                if t.kind().to_string() == "visibility" {
+                if t.as_slice().first().map(String::as_str) == Some("visibility") {
                     t.content().map(|s| s.to_string())
                 } else {
                     None
@@ -4239,7 +4317,7 @@ async fn ingest_event_inner_operation(
                 channel_type,
                 visibility,
                 description: event.tags.iter().find_map(|t| {
-                    if t.kind().to_string() == "about" {
+                    if t.as_slice().first().map(String::as_str) == Some("about") {
                         t.content().map(|s| s.to_string())
                     } else {
                         None
@@ -4282,7 +4360,7 @@ async fn ingest_event_inner_operation(
     }
 
     if kind_u32 == super::push_lease::KIND_PUSH_LEASE {
-        let outcome = super::push_lease::accept(tenant, state, &event, now)
+        let outcome = Box::pin(super::push_lease::accept(tenant, state, &event, now))
             .await
             .map_err(map_push_accept_error)?;
         match outcome {
@@ -4339,63 +4417,74 @@ async fn ingest_event_inner_operation(
     let imeta_tags: Vec<Vec<String>> = event
         .tags
         .iter()
-        .filter(|t| t.kind().to_string() == "imeta")
+        .filter(|t| t.as_slice().first().map(String::as_str) == Some("imeta"))
         .map(|t| t.as_slice().iter().map(|s| s.to_string()).collect())
         .collect();
     if !imeta_tags.is_empty() {
         crate::api::validate_imeta_tags(&imeta_tags, &tenant_media_base)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
-        crate::api::verify_imeta_blobs(tenant, &imeta_tags, &state.media_storage)
-            .await
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        Box::pin(crate::api::verify_imeta_blobs(
+            tenant,
+            &imeta_tags,
+            &state.media_storage,
+        ))
+        .await
+        .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
     // Status heads are ordering watermarks. Clearing replaces them; deletion
     // must not permit an older still-live label to become current again.
     if matches!(kind_u32, KIND_DELETION | KIND_NIP29_DELETE_EVENT) {
-        if event
-            .tags
-            .iter()
-            .filter(|t| t.as_slice().first().is_some_and(|s| s == "e"))
-            .count()
-            > 256
-        {
-            return Err(IngestError::Rejected(
-                "invalid: at most 256 deletion targets per event".into(),
-            ));
-        }
-        for tag in event.tags.iter() {
-            let parts = tag.as_slice();
-            if parts.first().is_some_and(|s| s == "a")
-                && parts.get(1).is_some_and(|s| s.starts_with("30623:"))
+        Box::pin(async {
+            if event
+                .tags
+                .iter()
+                .filter(|t| t.as_slice().first().is_some_and(|s| s == "e"))
+                .count()
+                > 256
             {
                 return Err(IngestError::Rejected(
-                    "invalid: clear team status instead of deleting its head".into(),
+                    "invalid: at most 256 deletion targets per event".into(),
                 ));
             }
-            if parts.first().is_some_and(|s| s == "e") {
-                if let Some(id) = parts.get(1).and_then(|s| hex::decode(s).ok()) {
-                    let target = state
-                        .db
-                        .get_event_by_id_including_deleted_for_event_write(tenant.community(), &id)
-                        .await
-                        .map_err(|e| {
-                            IngestError::Internal(format!(
-                                "status deletion check failed: {}",
-                                e.kind()
-                            ))
-                        })?;
-                    if target.is_some_and(|e| {
-                        buzz_core::kind::event_kind_u32(&e.event)
-                            == buzz_core::kind::KIND_TEAM_AGENT_STATUS
-                    }) {
-                        return Err(IngestError::Rejected(
-                            "invalid: clear team status instead of deleting its head".into(),
-                        ));
+            for tag in event.tags.iter() {
+                let parts = tag.as_slice();
+                if parts.first().is_some_and(|s| s == "a")
+                    && parts.get(1).is_some_and(|s| s.starts_with("30623:"))
+                {
+                    return Err(IngestError::Rejected(
+                        "invalid: clear team status instead of deleting its head".into(),
+                    ));
+                }
+                if parts.first().is_some_and(|s| s == "e") {
+                    if let Some(id) = parts.get(1).and_then(|s| hex::decode(s).ok()) {
+                        let target = state
+                            .db
+                            .get_event_by_id_including_deleted_for_event_write(
+                                tenant.community(),
+                                &id,
+                            )
+                            .await
+                            .map_err(|e| {
+                                IngestError::Internal(format!(
+                                    "status deletion check failed: {}",
+                                    e.kind()
+                                ))
+                            })?;
+                        if target.is_some_and(|e| {
+                            buzz_core::kind::event_kind_u32(&e.event)
+                                == buzz_core::kind::KIND_TEAM_AGENT_STATUS
+                        }) {
+                            return Err(IngestError::Rejected(
+                                "invalid: clear team status instead of deleting its head".into(),
+                            ));
+                        }
                     }
                 }
             }
-        }
+            Ok::<(), IngestError>(())
+        })
+        .await?;
     }
 
     let thread_meta = if requires_h_channel_scope(kind_u32)
@@ -4430,119 +4519,123 @@ async fn ingest_event_inner_operation(
     // reaction row (dedup via ON CONFLICT) with reaction_event_id already set and
     // store the kind:7 event. This replaces the post-storage side-effect handler.
     if kind_u32 == KIND_REACTION {
-        // Extract target event hex from last e-tag (NIP-25).
-        let target_hex = event
-            .tags
-            .iter()
-            .rev()
-            .find_map(|tag| {
-                if tag.kind().to_string() == "e" {
-                    tag.content().and_then(|v| {
-                        if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
-                            Some(v.to_string())
-                        } else {
-                            None
-                        }
-                    })
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| {
-                IngestError::Rejected(
-                    "invalid: reaction must reference a target event via e tag".into(),
-                )
+        return Box::pin(async {
+            // Extract target event hex from last e-tag (NIP-25).
+            let target_hex = event
+                .tags
+                .iter()
+                .rev()
+                .find_map(|tag| {
+                    if tag.as_slice().first().map(String::as_str) == Some("e") {
+                        tag.content().and_then(|v| {
+                            if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
+                                Some(v.to_string())
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    IngestError::Rejected(
+                        "invalid: reaction must reference a target event via e tag".into(),
+                    )
+                })?;
+
+            let target_id = hex::decode(&target_hex).map_err(|_| {
+                IngestError::Rejected("invalid: malformed reaction target id".into())
             })?;
 
-        let target_id = hex::decode(&target_hex)
-            .map_err(|_| IngestError::Rejected("invalid: malformed reaction target id".into()))?;
+            let actor_bytes = effective_message_author(&event, &state.relay_keypair.public_key());
+            let emoji = if event.content.is_empty() {
+                "+"
+            } else {
+                &event.content
+            };
 
-        let actor_bytes = effective_message_author(&event, &state.relay_keypair.public_key());
-        let emoji = if event.content.is_empty() {
-            "+"
-        } else {
-            &event.content
-        };
+            validate_reaction_emoji(&event, emoji)?;
 
-        validate_reaction_emoji(&event, emoji)?;
+            // Atomically upsert the reaction row with this kind:7 event id, then store
+            // the event in the same transaction. Ordering is load-bearing: active
+            // duplicate reactions must return before storing a duplicate kind:7 event.
+            let thread_params = thread_meta.as_ref().map(|m| m.as_params());
+            let (stored_event, was_inserted) = match state
+                .db
+                .insert_reaction_event_with_thread_metadata(
+                    tenant.community(),
+                    &event,
+                    channel_id,
+                    thread_params,
+                    &target_id,
+                    &actor_bytes,
+                    emoji,
+                )
+                .await
+                .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+            {
+                buzz_db::ReactionEventInsertOutcome::TargetMissing => {
+                    return Err(IngestError::Rejected(format!(
+                        "invalid: {REACTION_TARGET_NOT_FOUND}"
+                    )));
+                }
+                buzz_db::ReactionEventInsertOutcome::Duplicate => {
+                    return Ok(IngestResult {
+                        event_id: event_id_hex,
+                        accepted: false,
+                        message: "duplicate: reaction already exists".into(),
+                    });
+                }
+                buzz_db::ReactionEventInsertOutcome::Inserted {
+                    stored_event,
+                    was_inserted,
+                } => (stored_event, was_inserted),
+            };
 
-        // Atomically upsert the reaction row with this kind:7 event id, then store
-        // the event in the same transaction. Ordering is load-bearing: active
-        // duplicate reactions must return before storing a duplicate kind:7 event.
-        let thread_params = thread_meta.as_ref().map(|m| m.as_params());
-        let (stored_event, was_inserted) = match state
-            .db
-            .insert_reaction_event_with_thread_metadata(
-                tenant.community(),
-                &event,
-                channel_id,
-                thread_params,
-                &target_id,
-                &actor_bytes,
-                emoji,
+            let pubkey_hex = auth.pubkey().to_hex();
+            // Spec WriteInsert (line 514) / WriteDuplicate (line 606) /
+            // WriteInsertGlobal (line 559): emit the abstract write action. The
+            // persist API returns `was_inserted` (true → Insert/Global, false →
+            // Duplicate). Reactions on project events (issue/PR roots and their
+            // comments) carry no `h` tag, so `channel_id` can be `None` here —
+            // mirror the message write's three-way split instead of asserting a
+            // channel, which panicked the ingest worker on those events.
+            let claimed = claimed_community_from_event(&event);
+            let action = match (channel_id, was_inserted) {
+                (Some(ch), true) => TraceAction::WriteInsert {
+                    msg_id: msg_id_label(event.id.as_bytes()),
+                    channel: channel_label(ch),
+                    claimed_community: claimed,
+                },
+                (Some(ch), false) => TraceAction::WriteDuplicate {
+                    msg_id: msg_id_label(event.id.as_bytes()),
+                    channel: channel_label(ch),
+                    claimed_community: claimed,
+                },
+                (None, _) => TraceAction::WriteInsertGlobal {
+                    msg_id: msg_id_label(event.id.as_bytes()),
+                    claimed_community: claimed,
+                },
+            };
+            emit(tracer, action, state_for_request(tenant, auth.pubkey()));
+            dispatch_persistent_event(
+                tenant,
+                state,
+                &stored_event,
+                kind_u32,
+                &pubkey_hex,
+                threaded_visibility.clone(),
             )
-            .await
-            .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
-        {
-            buzz_db::ReactionEventInsertOutcome::TargetMissing => {
-                return Err(IngestError::Rejected(format!(
-                    "invalid: {REACTION_TARGET_NOT_FOUND}"
-                )));
-            }
-            buzz_db::ReactionEventInsertOutcome::Duplicate => {
-                return Ok(IngestResult {
-                    event_id: event_id_hex,
-                    accepted: false,
-                    message: "duplicate: reaction already exists".into(),
-                });
-            }
-            buzz_db::ReactionEventInsertOutcome::Inserted {
-                stored_event,
-                was_inserted,
-            } => (stored_event, was_inserted),
-        };
+            .await;
 
-        let pubkey_hex = auth.pubkey().to_hex();
-        // Spec WriteInsert (line 514) / WriteDuplicate (line 606) /
-        // WriteInsertGlobal (line 559): emit the abstract write action. The
-        // persist API returns `was_inserted` (true → Insert/Global, false →
-        // Duplicate). Reactions on project events (issue/PR roots and their
-        // comments) carry no `h` tag, so `channel_id` can be `None` here —
-        // mirror the message write's three-way split instead of asserting a
-        // channel, which panicked the ingest worker on those events.
-        let claimed = claimed_community_from_event(&event);
-        let action = match (channel_id, was_inserted) {
-            (Some(ch), true) => TraceAction::WriteInsert {
-                msg_id: msg_id_label(event.id.as_bytes()),
-                channel: channel_label(ch),
-                claimed_community: claimed,
-            },
-            (Some(ch), false) => TraceAction::WriteDuplicate {
-                msg_id: msg_id_label(event.id.as_bytes()),
-                channel: channel_label(ch),
-                claimed_community: claimed,
-            },
-            (None, _) => TraceAction::WriteInsertGlobal {
-                msg_id: msg_id_label(event.id.as_bytes()),
-                claimed_community: claimed,
-            },
-        };
-        emit(tracer, action, state_for_request(tenant, auth.pubkey()));
-        dispatch_persistent_event(
-            tenant,
-            state,
-            &stored_event,
-            kind_u32,
-            &pubkey_hex,
-            threaded_visibility.clone(),
-        )
+            Ok(IngestResult {
+                event_id: event_id_hex,
+                accepted: true,
+                message: String::new(),
+            })
+        })
         .await;
-
-        return Ok(IngestResult {
-            event_id: event_id_hex,
-            accepted: true,
-            message: String::new(),
-        });
     }
 
     // Parse a canvas or engram `expected-revision` precondition once, ahead of
@@ -4560,6 +4653,11 @@ async fn ingest_event_inner_operation(
         None
     };
 
+    enum ColdWriteOutcome {
+        Stored(Box<buzz_core::StoredEvent>, bool),
+        Return { accepted: bool, message: String },
+    }
+
     let workflow_deletion = crate::handlers::side_effects::is_workflow_deletion(&event);
     let atomic_deletion = crate::handlers::side_effects::is_atomic_deletion(kind_u32, &event);
     let mut message = String::new();
@@ -4576,16 +4674,17 @@ async fn ingest_event_inner_operation(
             unlisted: create.unlisted,
             members: &create.members,
         };
-        match state
-            .db
-            .create_channel_with_event(tenant.community(), create.channel_id, channel, &event)
-            .await
-            .map_err(|e| match e {
-                buzz_db::DbError::ChannelNameTaken(_) => {
-                    IngestError::Rejected(format!("invalid: {e}"))
-                }
-                _ => IngestError::Internal(format!("error: {}", e.kind())),
-            })? {
+        match Box::pin(state.db.create_channel_with_event(
+            tenant.community(),
+            create.channel_id,
+            channel,
+            &event,
+        ))
+        .await
+        .map_err(|e| match e {
+            buzz_db::DbError::ChannelNameTaken(_) => IngestError::Rejected(format!("invalid: {e}")),
+            _ => IngestError::Internal(format!("error: {}", e.kind())),
+        })? {
             buzz_db::channel::ChannelCreate::Created(stored) => {
                 metrics::counter!(
                     "buzz_channels_created_total",
@@ -4614,21 +4713,23 @@ async fn ingest_event_inner_operation(
         // A single commit owns public acceptance, domain mutation, and dispatch.
         // Failure rolls everything back; identical concurrent requests cannot
         // divide insertion and repair ownership between two relay workers.
-        crate::handlers::side_effects::persist_workflow_deletion(tenant, &event, state)
-            .await
-            .map_err(|e| IngestError::Internal(format!("error: workflow deletion failed: {e}")))?
+        Box::pin(crate::handlers::side_effects::persist_workflow_deletion(
+            tenant, &event, state,
+        ))
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: workflow deletion failed: {e}")))?
     } else if atomic_deletion {
         // One commit stores the deletion and soft-deletes its targets, so an
         // accepted deletion never leaves its target live. Failure stores
         // nothing; the client is told and can resend.
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
-        crate::handlers::side_effects::persist_deletion(
+        Box::pin(crate::handlers::side_effects::persist_deletion(
             tenant,
             &event,
             state,
             channel_id,
             thread_params,
-        )
+        ))
         .await
         .map_err(|e| IngestError::Internal(format!("error: deletion failed: {e}")))?
     } else if let Some(plan) = put_user {
@@ -4637,20 +4738,21 @@ async fn ingest_event_inner_operation(
         // Refusing everyone under the membership lock is the client's error;
         // anything else is ours.
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
-        let (stored, inserted, ok_message) = crate::handlers::side_effects::persist_put_user(
-            tenant,
-            &event,
-            state,
-            plan,
-            thread_params,
-        )
-        .await
-        .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
-            Some(buzz_db::DbError::AccessDenied(reason)) => {
-                IngestError::Rejected(format!("invalid: {reason}"))
-            }
-            _ => IngestError::Internal(format!("error: membership write failed: {e}")),
-        })?;
+        let (stored, inserted, ok_message) =
+            Box::pin(crate::handlers::side_effects::persist_put_user(
+                tenant,
+                &event,
+                state,
+                plan,
+                thread_params,
+            ))
+            .await
+            .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
+                Some(buzz_db::DbError::AccessDenied(reason)) => {
+                    IngestError::Rejected(format!("invalid: {reason}"))
+                }
+                _ => IngestError::Internal(format!("error: membership write failed: {e}")),
+            })?;
         message = ok_message;
         (stored, inserted)
     } else if kind_u32 == KIND_NIP29_EDIT_METADATA {
@@ -4658,29 +4760,31 @@ async fn ingest_event_inner_operation(
         // failure stores nothing, so the client is told and can resend it.
         // A refusal decided under the lock (for example, restoring a channel
         // that is not archived) is the client's error; anything else is ours.
-        crate::handlers::side_effects::persist_edit_metadata(tenant, &event, state)
-            .await
-            .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
-                Some(buzz_db::DbError::AccessDenied(reason)) => {
-                    IngestError::Rejected(format!("invalid: {reason}"))
-                }
-                Some(taken @ buzz_db::DbError::ChannelNameTaken(_)) => {
-                    IngestError::Rejected(format!("invalid: {taken}"))
-                }
-                _ => IngestError::Internal(format!("error: channel update failed: {e}")),
-            })?
+        Box::pin(crate::handlers::side_effects::persist_edit_metadata(
+            tenant, &event, state,
+        ))
+        .await
+        .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
+            Some(buzz_db::DbError::AccessDenied(reason)) => {
+                IngestError::Rejected(format!("invalid: {reason}"))
+            }
+            Some(taken @ buzz_db::DbError::ChannelNameTaken(_)) => {
+                IngestError::Rejected(format!("invalid: {taken}"))
+            }
+            _ => IngestError::Internal(format!("error: channel update failed: {e}")),
+        })?
     } else if buzz_core::kind::is_replaceable(kind_u32) {
         // NIP-16 replaceable event — atomic replace with stale-write protection.
         // channel_id is None for global kinds (0, 1, 3) due to step 5b above.
-        state
-            .db
-            .replace_addressable_event(tenant.community(), &event, channel_id)
-            .await
-            .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+        Box::pin(
+            state
+                .db
+                .replace_addressable_event(tenant.community(), &event, channel_id),
+        )
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
     } else if kind_u32 == buzz_core::kind::KIND_TEAM_AGENT_STATUS {
-        state
-            .db
-            .replace_team_status(tenant.community(), &event)
+        Box::pin(state.db.replace_team_status(tenant.community(), &event))
             .await
             .map_err(|e| match e {
                 buzz_db::DbError::AccessDenied(reason) => {
@@ -4691,147 +4795,180 @@ async fn ingest_event_inner_operation(
                 }
             })?
     } else if let Some((expected, cancel)) = expected_gateway_revision {
-        use buzz_db::replaceable::ParameterizedReplaceStatus;
-        let cancelled =
-            || IngestError::Rejected("restricted: gateway renewal connection closed".into());
-        let mut tx = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(cancelled()),
-            result = state.db.begin_event_write_transaction(tenant.community()) =>
-                result.map_err(|error| IngestError::Internal(error.to_string()))?,
-        };
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => None,
-            result = state.db.renew_gateway_delegation_in_transaction(&mut tx, &event, expected) => Some(result),
-        };
-        let Some(result) = result else {
-            tx.rollback()
-                .await
-                .map_err(|error| IngestError::Internal(error.to_string()))?;
-            return Err(cancelled());
-        };
-        let result = result.map_err(|error| IngestError::Internal(error.to_string()))?;
-        if cancel.is_cancelled() {
-            tx.rollback()
-                .await
-                .map_err(|error| IngestError::Internal(error.to_string()))?;
-            return Err(cancelled());
-        }
-        // Once COMMIT starts, a disconnect may leave its outcome unknown to
-        // the caller. The exact pending candidate remains its recovery proof.
-        if result.status == ParameterizedReplaceStatus::Duplicate && expected == event.id {
-            tx.commit()
-                .await
-                .map_err(|error| IngestError::Internal(error.to_string()))?;
-            // The conformance model represents channel-less duplicates with
-            // WriteInsertGlobal, like the normal global no-op dispatch below.
-            emit(
-                tracer,
-                TraceAction::WriteInsertGlobal {
-                    msg_id: msg_id_label(event.id.as_bytes()),
-                    claimed_community: claimed_community_from_event(&event),
-                },
-                state_for_request(tenant, auth.pubkey()),
-            );
-            return Ok(IngestResult {
-                event_id: event_id_hex,
-                accepted: true,
-                message: buzz_sdk::gateway::CONFIRMED_ACK.into(),
-            });
-        }
-        if result.status != ParameterizedReplaceStatus::Inserted {
-            return Err(IngestError::Rejected(
-                buzz_sdk::gateway::RENEWAL_CONFLICT.into(),
-            ));
-        }
-        tx.commit()
-            .await
-            .map_err(|error| IngestError::Internal(error.to_string()))?;
-        (result.event, true)
-    } else if kind_u32 == buzz_core::kind::KIND_AGENT_GATEWAY_DELEGATION {
-        use buzz_db::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
-        let (delegation, _) = buzz_sdk::gateway::Delegation::parse(&event)
-            .map_err(|_| IngestError::Rejected("invalid: malformed gateway delegation".into()))?;
-        let mut tx = state
-            .db
-            .begin_event_write_transaction(tenant.community())
-            .await
-            .map_err(|error| IngestError::Internal(error.to_string()))?;
-        let result = state
-            .db
-            .replace_parameterized_event_in_transaction(
-                &mut tx,
-                &event,
-                &delegation.gateway.to_hex(),
-                channel_id,
-                ParameterizedReplacePrecondition::Unconditional,
-            )
-            .await
-            .map_err(|error| IngestError::Internal(error.to_string()))?;
-        if !delegation.enabled && result.status == ParameterizedReplaceStatus::Superseded {
-            emit(
-                tracer,
-                TraceAction::SanitizedError {
-                    reason: conf::SanitizedReason::Invalid,
-                },
-                state_for_request(tenant, auth.pubkey()),
-            );
-            return Ok(IngestResult {
-                event_id: event_id_hex,
-                accepted: false,
-                message: buzz_sdk::gateway::REVOKE_CONFLICT.into(),
-            });
-        }
-        tx.commit()
-            .await
-            .map_err(|error| IngestError::Internal(error.to_string()))?;
-        (
-            result.event,
-            result.status == ParameterizedReplaceStatus::Inserted,
-        )
-    } else if let Some(grant) = agent_grant.as_ref() {
-        use buzz_db::replaceable::{AgentGrantWrite, ParameterizedReplaceStatus};
-        let mut tx = state
-            .db
-            .begin_event_write_transaction(tenant.community())
-            .await
-            .map_err(|error| IngestError::Internal(error.to_string()))?;
-        let outcome = state
-            .db
-            .replace_agent_grant_in_transaction(
-                &mut tx,
-                &event,
-                &grant.coordinate,
-                channel_id,
-                grant.shape,
-                grant.create_only,
-            )
-            .await
-            .map_err(|error| IngestError::Internal(error.to_string()))?;
-        let conflict = |message: &str| IngestError::CanvasConflict(message.into());
-        let result = match outcome {
-            AgentGrantWrite::RestrictionConflict => {
-                return Err(conflict(
-                    "conflict: sharing has a person allowlist; write a version 2 grant to change it",
+        match Box::pin(async {
+            use buzz_db::replaceable::ParameterizedReplaceStatus;
+            let cancelled =
+                || IngestError::Rejected("restricted: gateway renewal connection closed".into());
+            let mut tx = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(cancelled()),
+                result = state.db.begin_event_write_transaction(tenant.community()) =>
+                    result.map_err(|error| IngestError::Internal(error.to_string()))?,
+            };
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                result = state.db.renew_gateway_delegation_in_transaction(&mut tx, &event, expected) => Some(result),
+            };
+            let Some(result) = result else {
+                tx.rollback()
+                    .await
+                    .map_err(|error| IngestError::Internal(error.to_string()))?;
+                return Err(cancelled());
+            };
+            let result = result.map_err(|error| IngestError::Internal(error.to_string()))?;
+            if cancel.is_cancelled() {
+                tx.rollback()
+                    .await
+                    .map_err(|error| IngestError::Internal(error.to_string()))?;
+                return Err(cancelled());
+            }
+            // Once COMMIT starts, a disconnect may leave its outcome unknown to
+            // the caller. The exact pending candidate remains its recovery proof.
+            if result.status == ParameterizedReplaceStatus::Duplicate && expected == event.id {
+                tx.commit()
+                    .await
+                    .map_err(|error| IngestError::Internal(error.to_string()))?;
+                // The conformance model represents channel-less duplicates with
+                // WriteInsertGlobal, like the normal global no-op dispatch below.
+                emit(
+                    tracer,
+                    TraceAction::WriteInsertGlobal {
+                        msg_id: msg_id_label(event.id.as_bytes()),
+                        claimed_community: claimed_community_from_event(&event),
+                    },
+                    state_for_request(tenant, auth.pubkey()),
+                );
+                return Ok(ColdWriteOutcome::Return {
+                    accepted: true,
+                    message: buzz_sdk::gateway::CONFIRMED_ACK.into(),
+                });
+            }
+            if result.status != ParameterizedReplaceStatus::Inserted {
+                return Err(IngestError::Rejected(
+                    buzz_sdk::gateway::RENEWAL_CONFLICT.into(),
                 ));
             }
-            AgentGrantWrite::Written(result) => *result,
-        };
-        if grant.create_only && result.status == ParameterizedReplaceStatus::RevisionMismatch {
-            return Err(conflict("conflict: sharing already set"));
-        }
-        let inserted = result.status == ParameterizedReplaceStatus::Inserted;
-        if inserted {
             tx.commit()
                 .await
                 .map_err(|error| IngestError::Internal(error.to_string()))?;
-        } else {
-            tx.rollback()
+            Ok::<ColdWriteOutcome, IngestError>(ColdWriteOutcome::Stored(
+                Box::new(result.event),
+                true,
+            ))
+        })
+        .await?
+        {
+            ColdWriteOutcome::Stored(stored, inserted) => (*stored, inserted),
+            ColdWriteOutcome::Return { accepted, message } => {
+                return Ok(IngestResult {
+                    event_id: event_id_hex,
+                    accepted,
+                    message,
+                });
+            }
+        }
+    } else if kind_u32 == buzz_core::kind::KIND_AGENT_GATEWAY_DELEGATION {
+        match Box::pin(async {
+            use buzz_db::replaceable::{
+                ParameterizedReplacePrecondition, ParameterizedReplaceStatus,
+            };
+            let (delegation, _) = buzz_sdk::gateway::Delegation::parse(&event).map_err(|_| {
+                IngestError::Rejected("invalid: malformed gateway delegation".into())
+            })?;
+            let mut tx = state
+                .db
+                .begin_event_write_transaction(tenant.community())
                 .await
                 .map_err(|error| IngestError::Internal(error.to_string()))?;
+            let result = state
+                .db
+                .replace_parameterized_event_in_transaction(
+                    &mut tx,
+                    &event,
+                    &delegation.gateway.to_hex(),
+                    channel_id,
+                    ParameterizedReplacePrecondition::Unconditional,
+                )
+                .await
+                .map_err(|error| IngestError::Internal(error.to_string()))?;
+            if !delegation.enabled && result.status == ParameterizedReplaceStatus::Superseded {
+                emit(
+                    tracer,
+                    TraceAction::SanitizedError {
+                        reason: conf::SanitizedReason::Invalid,
+                    },
+                    state_for_request(tenant, auth.pubkey()),
+                );
+                return Ok(ColdWriteOutcome::Return {
+                    accepted: false,
+                    message: buzz_sdk::gateway::REVOKE_CONFLICT.into(),
+                });
+            }
+            tx.commit()
+                .await
+                .map_err(|error| IngestError::Internal(error.to_string()))?;
+            Ok::<ColdWriteOutcome, IngestError>(ColdWriteOutcome::Stored(
+                Box::new(result.event),
+                result.status == ParameterizedReplaceStatus::Inserted,
+            ))
+        })
+        .await?
+        {
+            ColdWriteOutcome::Stored(stored, inserted) => (*stored, inserted),
+            ColdWriteOutcome::Return { accepted, message } => {
+                return Ok(IngestResult {
+                    event_id: event_id_hex,
+                    accepted,
+                    message,
+                });
+            }
         }
-        (result.event, inserted)
+    } else if let Some(grant) = agent_grant.as_ref() {
+        Box::pin(async {
+            use buzz_db::replaceable::{AgentGrantWrite, ParameterizedReplaceStatus};
+            let mut tx = state
+                .db
+                .begin_event_write_transaction(tenant.community())
+                .await
+                .map_err(|error| IngestError::Internal(error.to_string()))?;
+            let outcome = state
+                .db
+                .replace_agent_grant_in_transaction(
+                    &mut tx,
+                    &event,
+                    &grant.coordinate,
+                    channel_id,
+                    grant.shape,
+                    grant.create_only,
+                )
+                .await
+                .map_err(|error| IngestError::Internal(error.to_string()))?;
+            let conflict = |message: &str| IngestError::CanvasConflict(message.into());
+            let result = match outcome {
+                AgentGrantWrite::RestrictionConflict => {
+                    return Err(conflict(
+                        "conflict: sharing has a person allowlist; write a version 2 grant to change it",
+                    ));
+                }
+                AgentGrantWrite::Written(result) => *result,
+            };
+            if grant.create_only && result.status == ParameterizedReplaceStatus::RevisionMismatch {
+                return Err(conflict("conflict: sharing already set"));
+            }
+            let inserted = result.status == ParameterizedReplaceStatus::Inserted;
+            if inserted {
+                tx.commit()
+                    .await
+                    .map_err(|error| IngestError::Internal(error.to_string()))?;
+            } else {
+                tx.rollback()
+                    .await
+                    .map_err(|error| IngestError::Internal(error.to_string()))?;
+            }
+            Ok::<(buzz_core::StoredEvent, bool), IngestError>((result.event, inserted))
+        })
+        .await?
     } else if is_parameterized_replaceable(kind_u32) {
         // NIP-33 parameterized replaceable — keyed by (kind, pubkey, d_tag).
         let d_tag = buzz_db::event::extract_d_tag(&event).unwrap_or_default();
@@ -4852,17 +4989,15 @@ async fn ingest_event_inner_operation(
                     ParameterizedReplacePrecondition::ExpectedRevision(id.as_slice())
                 }
             };
-            let result = state
-                .db
-                .replace_parameterized_event_with_precondition(
-                    tenant.community(),
-                    &event,
-                    &d_tag,
-                    channel_id,
-                    precondition,
-                )
-                .await
-                .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?;
+            let result = Box::pin(state.db.replace_parameterized_event_with_precondition(
+                tenant.community(),
+                &event,
+                &d_tag,
+                channel_id,
+                precondition,
+            ))
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?;
             match result.status {
                 ParameterizedReplaceStatus::RevisionMissing => {
                     return Err(IngestError::CanvasConflict(
@@ -4888,11 +5023,14 @@ async fn ingest_event_inner_operation(
                 ParameterizedReplaceStatus::Duplicate => (result.event, false),
             }
         } else {
-            state
-                .db
-                .replace_parameterized_event(tenant.community(), &event, &d_tag, channel_id)
-                .await
-                .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+            Box::pin(state.db.replace_parameterized_event(
+                tenant.community(),
+                &event,
+                &d_tag,
+                channel_id,
+            ))
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
         }
     } else if let Some(spec) = canvas_revision_spec.as_ref() {
         // Canvas write carrying an optimistic-concurrency precondition. Plain
@@ -4906,11 +5044,14 @@ async fn ingest_event_inner_operation(
             CanvasRevisionSpec::NoHead => buzz_db::ChannelHeadPrecondition::ExpectNoHead,
             CanvasRevisionSpec::Head(id) => buzz_db::ChannelHeadPrecondition::ExpectedHead(id),
         };
-        let (stored_event, status) = state
-            .db
-            .insert_canvas_head_checked(tenant.community(), &event, channel, precondition)
-            .await
-            .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?;
+        let (stored_event, status) = Box::pin(state.db.insert_canvas_head_checked(
+            tenant.community(),
+            &event,
+            channel,
+            precondition,
+        ))
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?;
         match status {
             buzz_db::ChannelHeadWriteStatus::RevisionMissing => {
                 return Err(IngestError::CanvasConflict(
@@ -4994,9 +5135,10 @@ async fn ingest_event_inner_operation(
         || kind_u32 == KIND_NIP29_PUT_USER
         || kind_u32 == KIND_NIP29_EDIT_METADATA;
     if !persisted_atomically && crate::handlers::side_effects::is_side_effect_kind(kind_u32) {
-        if let Err(e) =
-            crate::handlers::side_effects::handle_side_effects(tenant, kind_u32, &event, state)
-                .await
+        if let Err(e) = Box::pin(crate::handlers::side_effects::handle_side_effects(
+            tenant, kind_u32, &event, state,
+        ))
+        .await
         {
             // error!, not warn!: the event was accepted but its side effects
             // (channel creation, git repo seeding, …) did not run — the relay

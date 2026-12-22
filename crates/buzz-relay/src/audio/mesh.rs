@@ -48,9 +48,11 @@
 //! is guaranteed by the directory's companion INCR counter (session-directory
 //! lane); this module trusts that and only enforces "reject < known".
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use bytes::Bytes;
+use dashmap::DashMap;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -82,20 +84,56 @@ pub struct Ownership {
     pub generation: u64,
 }
 
-/// Tracks the highest generation this pod has observed per session, so stale
-/// frames are rejected at every hop (fencing law). Monotonic-only: a frame is
-/// accepted iff its generation is `>=` the highest seen; observing a higher
-/// generation advances the floor (and signals a takeover the caller may act on).
-#[derive(Default)]
+/// Tracks the highest generation this pod has observed per live session, so
+/// stale frames are rejected at every hop (fencing law). Monotonic-only: a
+/// frame is accepted iff its generation is `>=` the highest seen; observing a
+/// higher generation advances the floor (and signals a takeover the caller may
+/// act on).
+///
+/// When bound to an [`AudioRoomManager`] via [`MeshAudioRouter`], each live
+/// [`super::room::Room`] owns its generation floor directly, so ordinary room
+/// teardown (`cleanup_if_empty`) frees the floor automatically and a
+/// replacement room for the same channel starts with an independent floor
+/// without accumulating entries in a process-wide map.
 pub struct GenerationFloor {
-    seen: dashmap::DashMap<Uuid, u64>,
+    rooms: OnceLock<Weak<AudioRoomManager>>,
+    seen: DashMap<Uuid, AtomicU64>,
+}
+
+impl Default for GenerationFloor {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GenerationFloor {
     /// Create an empty floor (no sessions observed yet).
     pub fn new() -> Self {
         Self {
-            seen: dashmap::DashMap::new(),
+            rooms: OnceLock::new(),
+            seen: DashMap::new(),
+        }
+    }
+
+    pub(crate) fn bind_rooms(&self, rooms: Weak<AudioRoomManager>) {
+        let _ = self.rooms.set(rooms);
+    }
+
+    pub(crate) fn check_atomic(floor: &AtomicU64, generation: u64) -> FenceVerdict {
+        loop {
+            let known = floor.load(Ordering::Acquire);
+            if generation < known {
+                return FenceVerdict::RejectStale { known };
+            }
+            if generation == known {
+                return FenceVerdict::Accept { advanced: false };
+            }
+            if floor
+                .compare_exchange_weak(known, generation, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return FenceVerdict::Accept { advanced: true };
+            }
         }
     }
 
@@ -106,30 +144,43 @@ impl GenerationFloor {
     /// - `RejectStale { known }` — generation is below the floor; drop the
     ///   frame. This is the fence.
     pub fn check(&self, session_id: Uuid, generation: u64) -> FenceVerdict {
-        use dashmap::mapref::entry::Entry;
-        match self.seen.entry(session_id) {
-            Entry::Occupied(mut e) => {
-                let known = *e.get();
-                if generation < known {
-                    FenceVerdict::RejectStale { known }
-                } else {
-                    if generation > known {
-                        *e.get_mut() = generation;
-                    }
-                    FenceVerdict::Accept {
-                        advanced: generation > known,
-                    }
+        if let Some(rooms_weak) = self.rooms.get() {
+            if let Some(rooms) = rooms_weak.upgrade() {
+                if let Some(room) = rooms.get_unambiguous_by_channel(session_id) {
+                    return room.check_mesh_generation(generation);
                 }
             }
-            Entry::Vacant(e) => {
-                e.insert(generation);
+            return FenceVerdict::Accept { advanced: false };
+        }
+        if let Some(floor) = self.seen.get(&session_id) {
+            return Self::check_atomic(floor.value(), generation);
+        }
+        match self.seen.entry(session_id) {
+            dashmap::mapref::entry::Entry::Occupied(occ) => {
+                Self::check_atomic(occ.get(), generation)
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                vac.insert(AtomicU64::new(generation));
                 FenceVerdict::Accept { advanced: false }
             }
         }
     }
 
+    /// Drop state for a specific live [`super::room::Room`] instance (and any
+    /// standalone fallback entry), without relying on channel-only lookup so
+    /// two communities sharing a channel UUID remain isolated.
+    pub(crate) fn forget_room(&self, room: &Weak<super::room::Room>, session_id: Uuid) {
+        if let Some(room) = room.upgrade() {
+            room.forget_mesh_generation();
+        }
+        self.seen.remove(&session_id);
+    }
+
     /// Drop all state for a session (room ended / owner teardown).
     pub fn forget(&self, session_id: Uuid) {
+        if let Some(rooms) = self.rooms.get().and_then(Weak::upgrade) {
+            rooms.forget_mesh_generation(session_id);
+        }
         self.seen.remove(&session_id);
     }
 }
@@ -181,6 +232,7 @@ impl MeshAudioRouter {
         local_runtime_id: RuntimeId,
         fence: Arc<GenerationFloor>,
     ) -> Self {
+        fence.bind_rooms(Arc::downgrade(&rooms));
         Self {
             rooms,
             fence,
@@ -215,7 +267,21 @@ impl MeshAudioRouter {
     /// owner-side inbound datagram only needs local delivery here.
     pub fn on_media_datagram(&self, dgram: &MeshDatagram) -> FenceVerdict {
         let session_id = dgram.fenced.session_id;
-        let verdict = self.fence.check(session_id, dgram.fenced.generation);
+        // Check local room existence BEFORE inserting into `fence`: unknown or
+        // remote session UUIDs must not pollute or evict live floors.
+        let Some(room) = self.rooms.get_unambiguous_by_channel(session_id) else {
+            // No local room for this session: nothing to deliver to. Not an
+            // error — membership can race a datagram in flight. An ambiguous
+            // same-UUID room collision is also dropped because the current
+            // media envelope has no community label.
+            return FenceVerdict::Accept { advanced: false };
+        };
+
+        // Check the generation floor directly on the resolved Room instance so
+        // ordinary room teardown frees it automatically and an in-flight
+        // datagram holding an old `Arc<Room>` can never pollute a replacement
+        // room for the same channel UUID.
+        let verdict = room.check_mesh_generation(dgram.fenced.generation);
         if let FenceVerdict::RejectStale { known } = verdict {
             debug!(
                 %session_id,
@@ -225,14 +291,6 @@ impl MeshAudioRouter {
             );
             return verdict;
         }
-
-        let Some(room) = self.rooms.get_unambiguous_by_channel(session_id) else {
-            // No local room for this session: nothing to deliver to. Not an
-            // error — membership can race a datagram in flight. An ambiguous
-            // same-UUID room collision is also dropped because the current
-            // media envelope has no community label.
-            return verdict;
-        };
 
         let Some((&author_index, rest)) = dgram.payload.split_first() else {
             warn!(%session_id, "empty media datagram payload — dropping");
@@ -349,6 +407,8 @@ mod tests {
         let rooms = Arc::new(AudioRoomManager::new());
         let router = MeshAudioRouter::new(Arc::clone(&rooms), rt(1));
         let s = Uuid::new_v4();
+        let community = buzz_core::CommunityId::from_uuid(Uuid::from_u128(1));
+        let _room = rooms.get_or_create(community, s);
         // Establish a floor at generation 5.
         assert!(matches!(
             router.on_media_datagram(&MeshDatagram {
@@ -367,6 +427,159 @@ mod tests {
             }),
             FenceVerdict::RejectStale { known: 5 }
         );
+    }
+
+    #[test]
+    fn router_does_not_insert_fence_entry_when_no_local_room() {
+        let rooms = Arc::new(AudioRoomManager::new());
+        let router = MeshAudioRouter::new(Arc::clone(&rooms), rt(1));
+        let unknown = Uuid::new_v4();
+        assert_eq!(
+            router.on_media_datagram(&MeshDatagram {
+                fenced: fenced(unknown, 99),
+                seq: 0,
+                payload: vec![0, 1, 2],
+            }),
+            FenceVerdict::Accept { advanced: false }
+        );
+        // Because no local room existed, `unknown` must not have been inserted
+        // into the floor cache: a subsequent check at generation 1 starts fresh.
+        assert_eq!(
+            router.fence().check(unknown, 1),
+            FenceVerdict::Accept { advanced: false }
+        );
+    }
+
+    #[test]
+    fn generation_floor_retains_live_room_until_forget() {
+        let floor = Arc::new(GenerationFloor::new());
+        let live = Uuid::new_v4();
+        assert_eq!(
+            floor.check(live, 10),
+            FenceVerdict::Accept { advanced: false }
+        );
+        // Other rooms must never evict a live room's generation floor.
+        for _ in 0..64 {
+            let other = Uuid::new_v4();
+            assert_eq!(
+                floor.check(other, 1),
+                FenceVerdict::Accept { advanced: false }
+            );
+            floor.forget(other);
+        }
+        assert_eq!(
+            floor.check(live, 9),
+            FenceVerdict::RejectStale { known: 10 },
+            "live room must retain its floor until explicit forget"
+        );
+        floor.forget(live);
+        assert_eq!(
+            floor.check(live, 9),
+            FenceVerdict::Accept { advanced: false },
+            "forgotten room starts a fresh floor on next join"
+        );
+    }
+
+    #[test]
+    fn room_teardown_frees_floor_and_isolates_replacement_room() {
+        let rooms = Arc::new(AudioRoomManager::new());
+        let router = MeshAudioRouter::new(Arc::clone(&rooms), rt(1));
+        let community = buzz_core::CommunityId::from_uuid(Uuid::from_u128(2));
+        let session = Uuid::new_v4();
+
+        let room_v1 = rooms.get_or_create(community, session);
+        assert_eq!(
+            router.on_media_datagram(&MeshDatagram {
+                fenced: fenced(session, 10),
+                seq: 0,
+                payload: vec![0, 1, 2],
+            }),
+            FenceVerdict::Accept { advanced: false }
+        );
+        assert_eq!(
+            router.on_media_datagram(&MeshDatagram {
+                fenced: fenced(session, 9),
+                seq: 1,
+                payload: vec![0, 1, 2],
+            }),
+            FenceVerdict::RejectStale { known: 10 }
+        );
+        assert!(
+            router.fence().seen.is_empty(),
+            "room-bound router must not insert entries into process-wide map"
+        );
+
+        // Ordinary teardown via cleanup_if_empty (without calling fence.forget)
+        // removes the room and its floor.
+        assert!(rooms.cleanup_if_empty(community, session));
+
+        // Even if an in-flight datagram still holds the old Arc<Room> and
+        // advances its floor after removal, a replacement room for the same
+        // channel UUID starts with an independent floor.
+        assert_eq!(
+            room_v1.check_mesh_generation(99),
+            FenceVerdict::Accept { advanced: true }
+        );
+        drop(room_v1);
+
+        let _room_v2 = rooms.get_or_create(community, session);
+        assert_eq!(
+            router.on_media_datagram(&MeshDatagram {
+                fenced: fenced(session, 1),
+                seq: 2,
+                payload: vec![0, 1, 2],
+            }),
+            FenceVerdict::Accept { advanced: false },
+            "replacement room must start with a fresh generation floor"
+        );
+        assert!(router.fence().seen.is_empty());
+    }
+
+    #[test]
+    fn forget_room_resets_only_target_community_when_channel_uuid_collides() {
+        let rooms = Arc::new(AudioRoomManager::new());
+        let router = MeshAudioRouter::new(Arc::clone(&rooms), rt(1));
+        let community_a = buzz_core::CommunityId::from_uuid(Uuid::from_u128(0xA));
+        let community_b = buzz_core::CommunityId::from_uuid(Uuid::from_u128(0xB));
+        let shared_channel = Uuid::new_v4();
+
+        let room_a = rooms.get_or_create(community_a, shared_channel);
+        let room_b = rooms.get_or_create(community_b, shared_channel);
+        assert_eq!(
+            room_a.check_mesh_generation(10),
+            FenceVerdict::Accept { advanced: false }
+        );
+        assert_eq!(
+            room_b.check_mesh_generation(20),
+            FenceVerdict::Accept { advanced: false }
+        );
+        // Channel-only lookup is ambiguous while both communities hold the UUID.
+        assert!(rooms.get_unambiguous_by_channel(shared_channel).is_none());
+
+        // Resetting A's room directly clears A's floor and leaves B's intact.
+        router
+            .fence()
+            .forget_room(&Arc::downgrade(&room_a), shared_channel);
+        assert_eq!(
+            room_b.check_mesh_generation(19),
+            FenceVerdict::RejectStale { known: 20 },
+            "other community's floor must remain untouched"
+        );
+
+        // Once B closes and A becomes unambiguous on the same Room instance,
+        // A accepts a lower post-teardown generation.
+        assert!(rooms.cleanup_if_empty(community_b, shared_channel));
+        drop(room_b);
+        assert_eq!(
+            router.on_media_datagram(&MeshDatagram {
+                fenced: fenced(shared_channel, 1),
+                seq: 0,
+                payload: vec![0, 1, 2],
+            }),
+            FenceVerdict::Accept { advanced: false },
+            "target community's floor must have been reset despite UUID collision"
+        );
+        drop(room_a);
     }
 
     #[test]

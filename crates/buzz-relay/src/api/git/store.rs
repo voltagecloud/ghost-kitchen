@@ -327,6 +327,15 @@ impl GitStore {
         content_type: &str,
     ) -> Result<String, StoreError> {
         let key = Self::content_key(prefix, bytes);
+        self.put_immutable_with_key(key, bytes, content_type).await
+    }
+
+    async fn put_immutable_with_key(
+        &self,
+        key: String,
+        bytes: &[u8],
+        content_type: &str,
+    ) -> Result<String, StoreError> {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(axum::http::header::IF_NONE_MATCH, "*".parse().unwrap());
         match self
@@ -351,6 +360,46 @@ impl GitStore {
     pub async fn put_pack(&self, bytes: &[u8]) -> Result<String, StoreError> {
         self.put_immutable("packs", bytes, "application/x-git-pack")
             .await
+    }
+
+    /// Write a pack object from an on-disk file. Computes the content-addressed
+    /// key (`packs/<hex>`) while reading and drops the temporary upload buffer
+    /// immediately after the S3 PUT completes so callers do not hold pack bytes
+    /// in memory across index generation or validation.
+    pub async fn put_pack_file(&self, path: &std::path::Path) -> Result<String, StoreError> {
+        use tokio::io::AsyncReadExt;
+
+        let mut file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| StoreError::Backend(S3Error::Io(e)))?;
+        let initial_cap = file
+            .metadata()
+            .await
+            .ok()
+            .and_then(|meta| usize::try_from(meta.len()).ok())
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        let mut hasher = Sha256::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let n = file
+                .read(&mut chunk)
+                .await
+                .map_err(|e| StoreError::Backend(S3Error::Io(e)))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&chunk[..n]);
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+        drop(chunk);
+        drop(file);
+        let key = format!("packs/{}", hex::encode(hasher.finalize()));
+        let result = self
+            .put_immutable_with_key(key, &bytes, "application/x-git-pack")
+            .await;
+        drop(bytes);
+        result
     }
 
     /// Best-effort create-only write of an idx sidecar for `packs/<pack_digest>`.
@@ -415,7 +464,7 @@ impl GitStore {
     /// digest).
     pub async fn get(&self, key: &str) -> Result<Bytes, StoreError> {
         match self.bucket.get_object(key).await {
-            Ok(resp) => Ok(Bytes::from(resp.to_vec())),
+            Ok(resp) => Ok(resp.into_bytes()),
             Err(S3Error::HttpFailWithBody(404, _)) => Err(StoreError::NotFound(key.into())),
             Err(e) => Err(StoreError::Backend(e)),
         }
@@ -510,7 +559,7 @@ impl GitStore {
                 status, diagnostic,
             )));
         }
-        if let Some(content_length) = resp.content_length() {
+        let initial_cap = if let Some(content_length) = resp.content_length() {
             if content_length > max_bytes {
                 return Err(StoreError::ObjectTooLarge {
                     key: key.into(),
@@ -518,9 +567,12 @@ impl GitStore {
                     max: max_bytes,
                 });
             }
-        }
+            usize::try_from(content_length).unwrap_or(0)
+        } else {
+            0
+        };
 
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(initial_cap);
         let mut total: u64 = 0;
         while let Some(chunk) = resp
             .chunk()
@@ -566,7 +618,7 @@ impl GitStore {
                             "GET pointer: response missing ETag".into(),
                         ))
                     })?;
-                Ok(Some((ETag(etag), Bytes::from(resp.to_vec()))))
+                Ok(Some((ETag(etag), resp.into_bytes())))
             }
             Err(S3Error::HttpFailWithBody(404, _)) => Ok(None),
             Err(e) => Err(StoreError::Backend(e)),

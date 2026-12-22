@@ -1018,7 +1018,7 @@ async fn handle_channel_window_filter(
     filter: &nostr::Filter,
     accessible_channels: &[uuid::Uuid],
     reader_pubkey_bytes: &[u8],
-    events: &mut Vec<Value>,
+    events: &mut Vec<nostr::Event>,
 ) -> Result<(), (StatusCode, Json<Value>)> {
     use buzz_core::kind::{KIND_THREAD_SUMMARY, KIND_WINDOW_BOUNDS};
 
@@ -1086,12 +1086,18 @@ async fn handle_channel_window_filter(
         .map_err(|e| internal_error(&format!("channel window error: {e}")))?;
 
     // 1. Rows, in keyset order.
+    let include_summaries = extension_flag(raw, "include_summaries");
     let mut row_ids_hex = Vec::with_capacity(window.rows.len());
-    for row in &window.rows {
-        row_ids_hex.push(row.stored_event.event.id.to_hex());
-        let v = serde_json::to_value(&row.stored_event.event)
-            .map_err(|e| internal_error(&format!("window row serialize: {e}")))?;
-        events.push(v);
+    let mut summaries = Vec::new();
+    for row in window.rows {
+        let id_hex = row.stored_event.event.id.to_hex();
+        if include_summaries {
+            if let Some(summary) = row.thread_summary {
+                summaries.push((id_hex.clone(), summary));
+            }
+        }
+        row_ids_hex.push(id_hex);
+        events.push(row.stored_event.event);
     }
 
     // 2. Aux closure: reactions/deletions/edits targeting retained rows, plus
@@ -1105,7 +1111,7 @@ async fn handle_channel_window_filter(
     if extension_flag(raw, "include_aux") && !row_ids_hex.is_empty() {
         let mut seen_aux: std::collections::HashSet<nostr::EventId> =
             std::collections::HashSet::new();
-        let mut hop_ids = row_ids_hex.clone();
+        let mut hop_ids = row_ids_hex;
         for hop_kinds in [&WINDOW_AUX_KINDS[..], &WINDOW_AUX_DELETE_KINDS[..]] {
             let aux_query =
                 build_aux_query(tenant.community(), std::mem::take(&mut hop_ids), hop_kinds);
@@ -1131,9 +1137,7 @@ async fn handle_channel_window_filter(
                     continue;
                 }
                 hop_ids.push(se.event.id.to_hex());
-                let v = serde_json::to_value(&se.event)
-                    .map_err(|e| internal_error(&format!("window aux serialize: {e}")))?;
-                events.push(v);
+                events.push(se.event);
             }
             if hop_ids.is_empty() {
                 break;
@@ -1153,28 +1157,20 @@ async fn handle_channel_window_filter(
     let ch_hex = ch_id.to_string();
 
     // 3. Thread-summary overlays: one relay-signed 39005 per row with replies.
-    if extension_flag(raw, "include_summaries") {
-        for row in &window.rows {
-            let Some(summary) = &row.thread_summary else {
-                continue;
-            };
-            let root_hex = row.stored_event.event.id.to_hex();
-            let content = serde_json::json!({
-                "reply_count": summary.reply_count,
-                "descendant_count": summary.descendant_count,
-                "last_reply_at": summary.last_reply_at.map(|t| t.timestamp()),
-                "participants": summary.participants.iter().map(hex::encode).collect::<Vec<_>>(),
-            });
-            let tags = vec![
-                parse_tag(["e", &root_hex])?,
-                parse_tag(["d", &root_hex])?,
-                parse_tag(["h", &ch_hex])?,
-            ];
-            let overlay = sign_overlay(KIND_THREAD_SUMMARY, tags, content.to_string())?;
-            let v = serde_json::to_value(&overlay)
-                .map_err(|e| internal_error(&format!("window overlay serialize: {e}")))?;
-            events.push(v);
-        }
+    for (root_hex, summary) in summaries {
+        let content = serde_json::json!({
+            "reply_count": summary.reply_count,
+            "descendant_count": summary.descendant_count,
+            "last_reply_at": summary.last_reply_at.map(|t| t.timestamp()),
+            "participants": summary.participants.iter().map(hex::encode).collect::<Vec<_>>(),
+        });
+        let tags = vec![
+            parse_tag(["e", &root_hex])?,
+            parse_tag(["d", &root_hex])?,
+            parse_tag(["h", &ch_hex])?,
+        ];
+        let overlay = sign_overlay(KIND_THREAD_SUMMARY, tags, content.to_string())?;
+        events.push(overlay);
     }
 
     // 4. Window bounds: exactly one 39006 per window response — the only
@@ -1194,9 +1190,7 @@ async fn handle_channel_window_filter(
     });
     let tags = vec![parse_tag(["d", &d_val])?, parse_tag(["h", &ch_hex])?];
     let overlay = sign_overlay(KIND_WINDOW_BOUNDS, tags, content.to_string())?;
-    let v = serde_json::to_value(&overlay)
-        .map_err(|e| internal_error(&format!("window overlay serialize: {e}")))?;
-    events.push(v);
+    events.push(overlay);
 
     Ok(())
 }
@@ -1654,16 +1648,10 @@ pub async fn query_events(
     let result = query_events_authed(&state, &tenant, &headers, &body, &mut caller).await;
     // A generic or artifact read returns its events; an incremental read
     // returns `{changes: [...]}`, removals included.
-    let returned = match &result {
-        Ok(Json(Value::Array(events))) => Some(events.len()),
-        Ok(Json(value))
-            if value.get("member_channel").is_some() || value.get("private_channel").is_some() =>
-        {
-            value.get("events").and_then(Value::as_array).map(Vec::len)
-        }
-        Ok(Json(value)) => value.get("changes").and_then(Value::as_array).map(Vec::len),
-        Err(_) => None,
-    };
+    let returned = result
+        .as_ref()
+        .ok()
+        .and_then(QueryAuthedResponse::result_count);
     if let Some(n) = returned {
         caller.complete(crate::access::Detail {
             result_count: Some(n as u64),
@@ -1671,6 +1659,95 @@ pub async fn query_events(
         });
     }
     Ok(result.into_response())
+}
+
+/// Response payload for `/query`: typed event lists serialize directly without
+/// intermediate `serde_json::Value` DOM trees, while structured sub-endpoints
+/// (artifacts, thread windows, read-state snapshots) retain their `Value` body.
+enum BridgeQueryPayload {
+    Events(Vec<nostr::Event>),
+    Value(Value),
+}
+
+impl BridgeQueryPayload {
+    fn is_event_array(&self) -> bool {
+        match self {
+            Self::Events(_) => true,
+            Self::Value(value) => value.is_array(),
+        }
+    }
+
+    fn result_count(&self) -> Option<usize> {
+        match self {
+            Self::Events(events) => Some(events.len()),
+            Self::Value(Value::Array(events)) => Some(events.len()),
+            Self::Value(value)
+                if value.get("member_channel").is_some()
+                    || value.get("private_channel").is_some() =>
+            {
+                value.get("events").and_then(Value::as_array).map(Vec::len)
+            }
+            Self::Value(value) => value.get("changes").and_then(Value::as_array).map(Vec::len),
+        }
+    }
+}
+
+impl serde::Serialize for BridgeQueryPayload {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Events(events) => events.serialize(serializer),
+            Self::Value(value) => value.serialize(serializer),
+        }
+    }
+}
+
+enum ChannelReceiptKind {
+    PrivateChannel,
+    MemberChannel,
+}
+
+struct ChannelReceiptResponse {
+    kind: ChannelReceiptKind,
+    channel: uuid::Uuid,
+    events: BridgeQueryPayload,
+}
+
+impl serde::Serialize for ChannelReceiptResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(Some(2))?;
+        let key = match self.kind {
+            ChannelReceiptKind::PrivateChannel => "private_channel",
+            ChannelReceiptKind::MemberChannel => "member_channel",
+        };
+        map.serialize_entry(key, &self.channel)?;
+        map.serialize_entry("events", &self.events)?;
+        map.end()
+    }
+}
+
+enum QueryAuthedResponse {
+    Direct(BridgeQueryPayload),
+    WithReceipt(ChannelReceiptResponse),
+}
+
+impl QueryAuthedResponse {
+    fn result_count(&self) -> Option<usize> {
+        match self {
+            Self::Direct(payload) => payload.result_count(),
+            Self::WithReceipt(receipt) => receipt.events.result_count(),
+        }
+    }
+}
+
+impl IntoResponse for QueryAuthedResponse {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Direct(payload) => Json(payload).into_response(),
+            Self::WithReceipt(receipt) => Json(receipt).into_response(),
+        }
+    }
 }
 
 /// Filter execution for [`query_events`], run once NIP-98 auth succeeds.
@@ -1684,7 +1761,7 @@ async fn query_events_authed(
     headers: &HeaderMap,
     body: &[u8],
     caller: &mut ProvenCaller,
-) -> Result<Json<Value>, Response> {
+) -> Result<QueryAuthedResponse, Response> {
     caller
         .rate_limit_and_replay(state, tenant)
         .await
@@ -1711,18 +1788,18 @@ async fn query_events_authed(
         .map_err(IntoResponse::into_response)?;
     let (required, receipt, require_private) =
         if let Some(required) = headers.get("x-buzz-require-private-channel") {
-            (required, "private_channel", true)
+            (required, ChannelReceiptKind::PrivateChannel, true)
         } else if let Some(required) = headers.get("x-buzz-require-channel-member") {
-            (required, "member_channel", false)
+            (required, ChannelReceiptKind::MemberChannel, false)
         } else {
-            return Ok(result);
+            return Ok(QueryAuthedResponse::Direct(result));
         };
     let channel = required
         .to_str()
         .ok()
         .and_then(|s| uuid::Uuid::parse_str(s).ok())
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "invalid channel").into_response())?;
-    if !result.0.is_array() {
+    if !result.is_event_array() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "channel membership check requires an event array",
@@ -1746,9 +1823,11 @@ async fn query_events_authed(
         );
     }
     // An older relay ignores the opt-in header and returns a bare array.
-    Ok(Json(
-        serde_json::json!({(receipt): channel, "events": result.0}),
-    ))
+    Ok(QueryAuthedResponse::WithReceipt(ChannelReceiptResponse {
+        kind: receipt,
+        channel,
+        events: result,
+    }))
 }
 
 /// The rest of [`query_events_authed`], once the caller is admitted as a relay member.
@@ -1757,23 +1836,23 @@ async fn query_member_events(
     tenant: &TenantContext,
     body: &[u8],
     caller: &ProvenCaller,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<BridgeQueryPayload, (StatusCode, Json<Value>)> {
     let pubkey = caller.pubkey;
     let pubkey_bytes = pubkey.to_bytes().to_vec();
-    // Two-pass parse: preserve raw JSON for custom extension fields (before_id,
-    // depth_limit, feed_types) that nostr::Filter silently drops.
+    // Preserve raw JSON for custom extension fields (before_id, depth_limit,
+    // feed_types) that nostr::Filter silently drops, without cloning each Value.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
     let routed = || caller.read_artifact(&raw_filters);
     if let Some(result) =
         super::artifact::query(state, tenant, &pubkey, &raw_filters, false, routed).await
     {
-        return result;
+        return result.map(|Json(v)| BridgeQueryPayload::Value(v));
     }
     let thread_windows = thread_window::parse(&raw_filters)?;
     let filters: Vec<nostr::Filter> = raw_filters
         .iter()
-        .map(|v| serde_json::from_value(v.clone()))
+        .map(<nostr::Filter as serde::Deserialize>::deserialize)
         .collect::<Result<_, _>>()
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
     caller.read(&filters);
@@ -1820,10 +1899,12 @@ async fn query_member_events(
                 "thread window deadline exceeded",
             )
         })?
-        .map(|events| Json(Value::Array(events)));
+        .map(|events| BridgeQueryPayload::Value(Value::Array(events)));
     }
     if read_state_snapshot::requested(&raw_filters) {
-        return read_state_snapshot::query(state, tenant, &pubkey, &raw_filters).await;
+        return read_state_snapshot::query(state, tenant, &pubkey, &raw_filters)
+            .await
+            .map(|Json(v)| BridgeQueryPayload::Value(v));
     }
 
     // Get channels this user can access — same enforcement as WS REQ handler.
@@ -1882,10 +1963,10 @@ async fn query_member_events(
     if let Some(presence_result) =
         synthesize_presence(&state.pubsub, &state.relay_keypair, tenant, &filters).await
     {
-        return presence_result.map(|events| Json(Value::Array(events)));
+        return presence_result.map(BridgeQueryPayload::Events);
     }
 
-    let mut events: Vec<Value> = Vec::new();
+    let mut events: Vec<nostr::Event> = Vec::new();
     let mut handled: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     let ownership_targets: usize = raw_filters
@@ -2020,10 +2101,8 @@ async fn query_member_events(
                 if !buzz_core::filter::reader_authorized_for_event(&se.event, &authed_pubkey_hex) {
                     continue;
                 }
-                if let Ok(v) = serde_json::to_value(&se.event) {
-                    events.push(v);
-                    feed_count += 1;
-                }
+                events.push(se.event);
+                feed_count += 1;
             }
         }
         handled.insert(idx);
@@ -2094,9 +2173,7 @@ async fn query_member_events(
                 continue;
             }
             thread_row_ids.push(se.event.id.to_hex());
-            if let Ok(v) = serde_json::to_value(&se.event) {
-                events.push(v);
-            }
+            events.push(se.event);
         }
 
         if extension_flag(raw, "include_aux") && !thread_row_ids.is_empty() {
@@ -2123,9 +2200,7 @@ async fn query_member_events(
                         continue;
                     }
                     hop_ids.push(se.event.id.to_hex());
-                    if let Ok(value) = serde_json::to_value(&se.event) {
-                        events.push(value);
-                    }
+                    events.push(se.event);
                 }
                 if hop_ids.is_empty() {
                     break;
@@ -2284,9 +2359,7 @@ async fn query_member_events(
                     if !crate::handlers::req::event_visible_to_reader(&se.event, &pubkey_bytes) {
                         continue;
                     }
-                    if let Ok(v) = serde_json::to_value(&se.event) {
-                        events.push(v);
-                    }
+                    events.push(se.event);
                 }
             }
             Err(e) => {
@@ -2295,7 +2368,7 @@ async fn query_member_events(
         }
     }
 
-    Ok(Json(Value::Array(events)))
+    Ok(BridgeQueryPayload::Events(events))
 }
 
 pub(crate) async fn repair_requested_channel_access(
@@ -2460,7 +2533,10 @@ async fn count_member_events(
     if let Some(result) = super::artifact::query(state, tenant, &pubkey, &raw, true, routed).await {
         return result;
     }
-    let filters: Vec<nostr::Filter> = serde_json::from_slice(body)
+    let filters: Vec<nostr::Filter> = raw
+        .iter()
+        .map(<nostr::Filter as serde::Deserialize>::deserialize)
+        .collect::<Result<_, _>>()
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
     caller.read(&filters);
     crate::handlers::req::extract_channel_ids_from_filters_limited(&filters)
@@ -2758,8 +2834,8 @@ async fn handle_bridge_search(
     tenant: &buzz_core::tenant::TenantContext,
     reader_pubkey_hex: &str,
     pubkey_bytes: &[u8],
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let mut events: Vec<Value> = Vec::new();
+) -> Result<BridgeQueryPayload, (StatusCode, Json<Value>)> {
+    let mut events: Vec<nostr::Event> = Vec::new();
     let mut seen_ids: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
 
     for (raw, filter) in raw_filters.iter().zip(filters) {
@@ -2861,17 +2937,18 @@ async fn handle_bridge_search(
             .map_err(|e| db_read_error("search fetch error", &e))?;
 
         // Build lookup map to preserve FTS ordering.
-        let event_map: std::collections::HashMap<[u8; 32], &buzz_core::StoredEvent> = stored_events
-            .iter()
-            .map(|ev| (ev.event.id.to_bytes(), ev))
-            .collect();
+        let mut event_map: std::collections::HashMap<[u8; 32], buzz_core::StoredEvent> =
+            stored_events
+                .into_iter()
+                .map(|ev| (ev.event.id.to_bytes(), ev))
+                .collect();
 
         for id_array in &hit_ids {
-            let stored = match event_map.get(id_array) {
+            let stored = match event_map.remove(id_array) {
                 Some(ev) => ev,
                 None => continue,
             };
-            if !search_hit_accepted(filter, stored, accessible_channels, reader_pubkey_hex) {
+            if !search_hit_accepted(filter, &stored, accessible_channels, reader_pubkey_hex) {
                 continue;
             }
             // Defense-in-depth: apply the full per-event visibility gate, which
@@ -2888,13 +2965,11 @@ async fn handle_bridge_search(
             if !seen_ids.insert(*id_array) {
                 continue;
             }
-            if let Ok(v) = serde_json::to_value(&stored.event) {
-                events.push(v);
-            }
+            events.push(stored.event);
         }
     }
 
-    Ok(Json(Value::Array(events)))
+    Ok(BridgeQueryPayload::Events(events))
 }
 
 /// Query parameters for the webhook trigger endpoint.
@@ -3097,7 +3172,7 @@ async fn synthesize_presence(
     relay_keypair: &nostr::Keys,
     tenant: &buzz_core::tenant::TenantContext,
     filters: &[nostr::Filter],
-) -> Option<Result<Vec<Value>, (StatusCode, Json<Value>)>> {
+) -> Option<Result<Vec<nostr::Event>, (StatusCode, Json<Value>)>> {
     use buzz_core::kind::{KIND_PRESENCE_SNAPSHOT, KIND_PRESENCE_UPDATE};
 
     // Only intercept if every filter targets kind:20001 or 40902 with authors.
@@ -3163,9 +3238,7 @@ async fn synthesize_presence(
             Err(e) => return Some(Err(internal_error(&format!("presence sign: {e}")))),
         };
 
-        if let Ok(v) = serde_json::to_value(&event) {
-            events.push(v);
-        }
+        events.push(event);
     }
 
     Some(Ok(events))

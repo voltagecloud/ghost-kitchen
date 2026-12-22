@@ -6,7 +6,7 @@ use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 fn observe_tick(
     db: &Db,
-    state: &Mutex<StorageSweepState>,
+    state: &mut StorageSweepState,
     mode: StorageMetricsMode,
     hosts: &HashMap<Uuid, String>,
 ) -> (anyhow::Result<()>, HashMap<String, f64>) {
@@ -55,9 +55,9 @@ async fn worker_publication_activates_reader_without_restart_or_mode_change() {
             .execute(&pool)
             .await
             .expect("clear isolated snapshot");
-        let state = Mutex::new(StorageSweepState::default());
+        let mut state = StorageSweepState::default();
         let mode = parse_storage_metrics_mode(configured);
-        let (result, values) = observe_tick(&db, &state, mode, &hosts);
+        let (result, values) = observe_tick(&db, &mut state, mode, &hosts);
         result.expect("no worker is normal");
         assert!(
             values.is_empty(),
@@ -82,7 +82,7 @@ async fn worker_publication_activates_reader_without_restart_or_mode_change() {
                 )
                 .await
                 .expect("publish through production worker session");
-            let (result, values) = observe_tick(&db, &state, mode, &hosts);
+            let (result, values) = observe_tick(&db, &mut state, mode, &hosts);
             result.expect("same running reader picks up worker publication");
             assert_eq!(values["buzz_community_storage_bytes"], bytes as f64);
             assert_eq!(values["buzz_total_storage_bytes"], bytes as f64);
@@ -101,7 +101,7 @@ async fn worker_publication_activates_reader_without_restart_or_mode_change() {
             )
             .await
             .unwrap();
-        let (result, values) = observe_tick(&db, &state, mode, &hosts);
+        let (result, values) = observe_tick(&db, &mut state, mode, &hosts);
         assert!(result.is_err());
         assert_eq!(values["buzz_storage_snapshot_load_ok"], 0.0);
         assert_eq!(values["buzz_community_storage_bytes"], 250.0);
@@ -113,7 +113,7 @@ async fn worker_publication_activates_reader_without_restart_or_mode_change() {
             .await
             .unwrap();
         let started = std::time::Instant::now();
-        let (result, values) = observe_tick(&db, &state, mode, &hosts);
+        let (result, values) = observe_tick(&db, &mut state, mode, &hosts);
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(8));
         assert_eq!(values["buzz_storage_snapshot_load_ok"], 0.0);
@@ -124,7 +124,7 @@ async fn worker_publication_activates_reader_without_restart_or_mode_change() {
             .execute(&pool)
             .await
             .unwrap();
-        let (result, values) = observe_tick(&db, &state, mode, &hosts);
+        let (result, values) = observe_tick(&db, &mut state, mode, &hosts);
         result.expect("removed worker snapshot is inactive");
         assert!(
             values.is_empty(),
@@ -140,7 +140,7 @@ async fn worker_publication_activates_reader_without_restart_or_mode_change() {
             )
             .await
             .unwrap();
-        let (result, values) = observe_tick(&db, &state, mode, &hosts);
+        let (result, values) = observe_tick(&db, &mut state, mode, &hosts);
         result.expect("reader reactivates after removal and transient failure");
         assert_eq!(values["buzz_storage_snapshot_load_ok"], 1.0);
         assert_eq!(

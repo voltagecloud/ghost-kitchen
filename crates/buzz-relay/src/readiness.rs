@@ -17,8 +17,12 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
+
+use arc_swap::ArcSwapOption;
 
 use buzz_db::{Db, DbError, DbReadinessOutcome};
 use tokio::time::Instant;
@@ -464,7 +468,7 @@ pub fn dependency_sample_completion_republish_interval(gauge_idle_timeout_secs: 
 /// dependency.
 pub(crate) struct DependencyDiagnostics {
     evaluator: Arc<dyn DependencyEvaluator>,
-    latest: Mutex<Option<DependencySample>>,
+    latest: ArcSwapOption<DependencySample>,
     sample_completion_epoch_seconds: AtomicU64,
     sample_completion_written: AtomicBool,
 }
@@ -479,7 +483,7 @@ impl DependencyDiagnostics {
     pub(crate) fn with_evaluator(evaluator: Arc<dyn DependencyEvaluator>) -> Self {
         Self {
             evaluator,
-            latest: Mutex::new(None),
+            latest: ArcSwapOption::empty(),
             sample_completion_epoch_seconds: AtomicU64::new(0),
             sample_completion_written: AtomicBool::new(false),
         }
@@ -498,14 +502,14 @@ impl DependencyDiagnostics {
             report,
             observed_at: Instant::now(),
         };
-        *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(sample);
+        self.latest.store(Some(Arc::new(sample)));
         self.record_dependency_sample_completion(SystemTime::now());
     }
 
     /// The latest completed evaluation with its age. Starts no dependency work.
     pub(crate) fn snapshot(&self) -> DependencySnapshot {
-        let latest = *self.latest.lock().unwrap_or_else(PoisonError::into_inner);
-        match latest {
+        let latest = self.latest.load();
+        match latest.as_deref() {
             None => DependencySnapshot::NotYetSampled,
             Some(sample) => {
                 let age = sample.observed_at.elapsed();

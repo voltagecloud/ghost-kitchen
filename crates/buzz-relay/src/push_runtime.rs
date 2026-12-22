@@ -125,11 +125,72 @@ async fn matcher_loop(state: &AppState) {
     }
 }
 
+/// Pre-parsed subscription rule compiled once per batch lease instead of
+/// re-deserializing filter JSON on every `(job, lease)` pair.
+struct CompiledSubscription {
+    filter: Filter,
+    ignore: Vec<Filter>,
+    class: buzz_db::push::WakeClass,
+    p_tags_max: Option<u64>,
+}
+
+/// Pre-compiled push lease for one matcher batch: pre-encoded author hex and
+/// pre-parsed filters shared across all jobs in the batch.
+struct CompiledLease {
+    author: Vec<u8>,
+    author_hex: String,
+    installation_id: String,
+    generation: i64,
+    expires_at: i64,
+    subscriptions: Result<Vec<CompiledSubscription>, String>,
+}
+
+impl CompiledLease {
+    fn compile(lease: buzz_db::push::MatchLease) -> Self {
+        let author_hex = hex::encode(&lease.author);
+        let subscriptions = compile_lease_subscriptions(lease.subscriptions);
+        Self {
+            author: lease.author,
+            author_hex,
+            installation_id: lease.installation_id,
+            generation: lease.generation,
+            expires_at: lease.expires_at,
+            subscriptions,
+        }
+    }
+}
+
+fn compile_lease_subscriptions(
+    raw: serde_json::Value,
+) -> Result<Vec<CompiledSubscription>, String> {
+    let subscriptions: Vec<Subscription> =
+        serde_json::from_value(raw).map_err(|e| e.to_string())?;
+    let mut compiled = Vec::with_capacity(subscriptions.len());
+    for sub in subscriptions {
+        let filter: Filter = serde_json::from_value(serde_json::Value::Object(sub.filter))
+            .map_err(|e| e.to_string())?;
+        let ignore = sub
+            .ignore
+            .into_iter()
+            .filter_map(|raw_ignore| {
+                serde_json::from_value::<Filter>(serde_json::Value::Object(raw_ignore)).ok()
+            })
+            .collect();
+        compiled.push(CompiledSubscription {
+            filter,
+            ignore,
+            class: sub.class,
+            p_tags_max: sub.suppress.map(|s| s.p_tags_max),
+        });
+    }
+    Ok(compiled)
+}
+
 /// Per-batch state shared by every job: the community's active leases, the
 /// exact (channel, lease author) membership pairs the jobs can consult, and
 /// the batch's named-only channels (system channels and any type added later).
 struct MatchContext {
-    leases: Vec<buzz_db::push::MatchLease>,
+    leases: Vec<CompiledLease>,
     memberships: std::collections::HashSet<(uuid::Uuid, Vec<u8>)>,
     named_only: NamedOnlyChannels,
 }
@@ -138,7 +199,7 @@ async fn load_match_context(
     state: &AppState,
     batch: &buzz_db::push::ClaimedMatchBatch,
 ) -> anyhow::Result<MatchContext> {
-    let leases = state.db.active_push_match_leases(batch.community).await?;
+    let raw_leases = state.db.active_push_match_leases(batch.community).await?;
     let mut channels: Vec<uuid::Uuid> = batch
         .jobs
         .iter()
@@ -146,7 +207,10 @@ async fn load_match_context(
         .collect();
     channels.sort_unstable();
     channels.dedup();
-    let mut authors: Vec<Vec<u8>> = leases.iter().map(|lease| lease.author.clone()).collect();
+    let mut authors: Vec<Vec<u8>> = raw_leases
+        .iter()
+        .map(|lease| lease.author.clone())
+        .collect();
     authors.sort_unstable();
     authors.dedup();
     let memberships = state
@@ -161,6 +225,7 @@ async fn load_match_context(
             .named_only_channels_among(batch.community, &channels)
             .await?,
     );
+    let leases = raw_leases.into_iter().map(CompiledLease::compile).collect();
     Ok(MatchContext {
         leases,
         memberships,
@@ -293,9 +358,10 @@ fn match_job(
     context: &MatchContext,
 ) -> anyhow::Result<Vec<buzz_db::push::WakeRequest>> {
     let mut wakes = Vec::new();
+    let mut p_count: Option<u64> = None;
     for lease in &context.leases {
-        let author_hex = hex::encode(&lease.author);
-        if !reader_authorized_for_event(&job.event.event, &author_hex) {
+        let author_hex = lease.author_hex.as_str();
+        if !reader_authorized_for_event(&job.event.event, author_hex) {
             continue;
         }
         if let Some(channel) = job.event.channel_id {
@@ -306,38 +372,44 @@ fn match_job(
                 continue;
             }
         }
-        let subscriptions: Vec<Subscription> = serde_json::from_value(lease.subscriptions.clone())?;
+        let subscriptions = lease
+            .subscriptions
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut class: Option<buzz_db::push::WakeClass> = None;
-        for sub in &subscriptions {
-            let filter: Filter =
-                serde_json::from_value(serde_json::Value::Object(sub.filter.clone()))?;
-            if !push_filter_authorized_for_event(&filter, &job.event.event, &author_hex)
-                || !push_filter_reads_channel(&filter, job.event.channel_id, &context.named_only)
-                || !filters_match(std::slice::from_ref(&filter), &job.event)
+        for sub in subscriptions {
+            if !push_filter_authorized_for_event(&sub.filter, &job.event.event, author_hex)
+                || !push_filter_reads_channel(
+                    &sub.filter,
+                    job.event.channel_id,
+                    &context.named_only,
+                )
+                || !filters_match(std::slice::from_ref(&sub.filter), &job.event)
             {
                 continue;
             }
-            let ignored = sub.ignore.iter().any(|raw| {
-                serde_json::from_value::<Filter>(serde_json::Value::Object(raw.clone()))
-                    .is_ok_and(|f| filters_match(&[f], &job.event))
-            });
-            let p_count = job
-                .event
-                .event
-                .tags
+            let ignored = sub
+                .ignore
                 .iter()
-                .filter(|t| {
-                    t.kind().to_string() == "p"
-                        && !is_workflow_owner_attribution(&job.event.event, t)
-                })
-                .count() as u64;
-            if ignored
-                || sub
-                    .suppress
-                    .as_ref()
-                    .is_some_and(|s| p_count > s.p_tags_max)
-            {
+                .any(|f| filters_match(std::slice::from_ref(f), &job.event));
+            if ignored {
                 continue;
+            }
+            if let Some(p_tags_max) = sub.p_tags_max {
+                let count = *p_count.get_or_insert_with(|| {
+                    job.event
+                        .event
+                        .tags
+                        .iter()
+                        .filter(|t| {
+                            t.as_slice().first().map(String::as_str) == Some("p")
+                                && !is_workflow_owner_attribution(&job.event.event, t)
+                        })
+                        .count() as u64
+                });
+                if count > p_tags_max {
+                    continue;
+                }
             }
             if class.is_none_or(|old| sub.class > old) {
                 class = Some(sub.class);
@@ -810,13 +882,13 @@ mod tests {
         let future = uuid::Uuid::new_v4();
         let author = |keys: &nostr::Keys| keys.public_key().to_bytes().to_vec();
         let context = |keys: &nostr::Keys, filter: Value| MatchContext {
-            leases: vec![buzz_db::push::MatchLease {
+            leases: vec![CompiledLease::compile(buzz_db::push::MatchLease {
                 author: author(keys),
                 installation_id: "phone".into(),
                 generation: 1,
                 subscriptions: serde_json::json!([{"filter": filter, "class": "default"}]),
                 expires_at: Utc::now().timestamp() + 3600,
-            }],
+            })],
             memberships: [legacy, system, future]
                 .into_iter()
                 .map(|channel| (channel, author(&member)))
@@ -911,7 +983,10 @@ mod tests {
             }
         };
         let context = MatchContext {
-            leases: vec![lease(&owner), lease(&agent)],
+            leases: vec![
+                CompiledLease::compile(lease(&owner)),
+                CompiledLease::compile(lease(&agent)),
+            ],
             memberships: [&owner, &agent]
                 .into_iter()
                 .map(|keys| (channel, author(keys)))
@@ -955,14 +1030,14 @@ mod tests {
         let gated = |mentioned: &[&nostr::Keys]| {
             let me = agent.public_key().to_hex();
             let context = MatchContext {
-                leases: vec![buzz_db::push::MatchLease {
+                leases: vec![CompiledLease::compile(buzz_db::push::MatchLease {
                     subscriptions: serde_json::json!([{
                         "filter": {"kinds": [9], "#p": [me]},
                         "class": "default",
                         "suppress": {"p_tags_max": 1},
                     }]),
                     ..lease(&agent)
-                }],
+                })],
                 memberships: [(channel, author(&agent))].into_iter().collect(),
                 named_only: NamedOnlyChannels::from_typed([]),
             };

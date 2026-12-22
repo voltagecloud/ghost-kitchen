@@ -96,7 +96,7 @@ tokio::task_local! {
 /// is the verdict, else the request was admitted. Recorded once, when the
 /// request ends.
 #[derive(Default)]
-struct RequestVerdict(std::sync::Mutex<Option<AgentVerdict>>);
+struct RequestVerdict(std::cell::RefCell<Option<AgentVerdict>>);
 
 struct AgentVerdict {
     community: metrics::SharedString,
@@ -114,7 +114,7 @@ pub(crate) async fn with_enforce_verdict<F: std::future::Future>(next: F) -> F::
 fn defer_agent_verdict(community: &metrics::SharedString, pubkey: PublicKey) -> bool {
     ENFORCE_VERDICT
         .try_with(|verdict| {
-            *verdict.lock() = Some(AgentVerdict {
+            *verdict.0.borrow_mut() = Some(AgentVerdict {
                 community: community.clone(),
                 pubkey,
                 refusal: None,
@@ -128,23 +128,15 @@ fn defer_agent_verdict(community: &metrics::SharedString, pubkey: PublicKey) -> 
 /// request with no deferred agent verdict records nothing.
 pub(crate) fn owner_refused(class: DenialClass, reason: &'static str) {
     let _ = ENFORCE_VERDICT.try_with(|verdict| {
-        if let Some(agent) = verdict.lock().as_mut() {
+        if let Some(agent) = verdict.0.borrow_mut().as_mut() {
             agent.refusal.get_or_insert((class, reason));
         }
     });
 }
 
-impl RequestVerdict {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<AgentVerdict>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
 impl Drop for RequestVerdict {
     fn drop(&mut self) {
-        let Some(agent) = self.lock().take() else {
+        let Some(agent) = self.0.get_mut().take() else {
             return;
         };
         match agent.refusal {

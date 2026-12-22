@@ -392,22 +392,27 @@ fn digest_from_pack_key(key: &str) -> Result<String, CasError> {
         })
 }
 
+struct CapturedPack {
+    file: tempfile::NamedTempFile,
+    len: u64,
+}
+
 async fn write_idx_sidecar(
     store: &GitStore,
     pack_key: &str,
-    pack_bytes: &[u8],
+    pack_path: &Path,
     scratch_dir: &Path,
 ) -> Result<(), CasError> {
     let pack_digest = digest_from_pack_key(pack_key)?;
     let tempdir = TempDir::new_in(scratch_dir)
         .map_err(|e| CasError::PackCapture(format!("idx tempdir in {scratch_dir:?}: {e}")))?;
-    let pack_path = tempdir.path().join(format!("pack-{pack_digest}.pack"));
-    tokio::fs::write(&pack_path, pack_bytes)
-        .await
-        .map_err(|e| CasError::PackCapture(format!("write idx input pack {pack_digest}: {e}")))?;
+    let idx_path = tempdir.path().join(format!("pack-{pack_digest}.idx"));
 
     let mut cmd = Command::new("git");
-    cmd.args(["index-pack", pack_path.to_str().unwrap()])
+    cmd.arg("index-pack")
+        .arg("-o")
+        .arg(&idx_path)
+        .arg(pack_path)
         .current_dir(tempdir.path());
     super::transport::harden_git_env(&mut cmd);
     let out = cmd
@@ -422,7 +427,6 @@ async fn write_idx_sidecar(
         )));
     }
 
-    let idx_path = pack_path.with_extension("idx");
     let idx_bytes = tokio::fs::read(&idx_path)
         .await
         .map_err(|e| CasError::PackCapture(format!("read idx sidecar {pack_digest}: {e}")))?;
@@ -489,7 +493,7 @@ async fn capture_pack(
     refs_after: &BTreeMap<String, String>,
     max_pack_bytes: u64,
     scratch_dir: &Path,
-) -> Result<Option<Vec<u8>>, CasError> {
+) -> Result<Option<CapturedPack>, CasError> {
     // Build rev-spec stdin: positive new tips, negative old tips.
     // Deduplicate against the same-oid case — no point feeding `X ^X`.
     let mut stdin_lines = String::new();
@@ -563,10 +567,10 @@ async fn capture_pack(
     if pack_len == 0 {
         return Ok(None);
     }
-    let pack_bytes = tokio::fs::read(stdout_tmp.path())
-        .await
-        .map_err(|e| CasError::PackCapture(format!("pack-objects stdout read: {e}")))?;
-    Ok(Some(pack_bytes))
+    Ok(Some(CapturedPack {
+        file: stdout_tmp,
+        len: pack_len,
+    }))
 }
 
 fn should_compact(parent_pack_count: usize, threshold: usize) -> bool {
@@ -815,15 +819,17 @@ async fn upload_compacted_packs(
 ) -> Result<Vec<String>, CasError> {
     let mut pack_keys = Vec::with_capacity(compacted.packs.len());
     for pack in &compacted.packs {
-        let pack_bytes = tokio::fs::read(&pack.pack_path)
-            .await
-            .map_err(|e| CasError::PackCapture(format!("read compacted pack: {e}")))?;
-        if u64::try_from(pack_bytes.len()).unwrap_or(u64::MAX) != pack.pack_bytes {
-            return Err(CasError::PackCapture(
-                "compacted pack changed after size validation".into(),
-            ));
-        }
-        let pack_key = store.put_pack(&pack_bytes).await?;
+        let pack_key = {
+            let pack_bytes = tokio::fs::read(&pack.pack_path)
+                .await
+                .map_err(|e| CasError::PackCapture(format!("read compacted pack: {e}")))?;
+            if u64::try_from(pack_bytes.len()).unwrap_or(u64::MAX) != pack.pack_bytes {
+                return Err(CasError::PackCapture(
+                    "compacted pack changed after size validation".into(),
+                ));
+            }
+            store.put_pack(&pack_bytes).await?
+        };
         let pack_digest = digest_from_pack_key(&pack_key)?;
         match tokio::fs::read(&pack.idx_path).await {
             Ok(idx_bytes) => {
@@ -1115,7 +1121,7 @@ async fn cas_publish_inner(
         // the parent manifest's refs — i.e. the set the workspace was hydrated
         // against — so the delta covers exactly the objects this push
         // introduced.
-        let pack_bytes = capture_pack(
+        let captured_pack = capture_pack(
             repo_path,
             &parent_state.parent.refs,
             &refs_after,
@@ -1123,7 +1129,7 @@ async fn cas_publish_inner(
             scratch_dir,
         )
         .await?;
-        if pack_bytes.is_some() && packs_before >= MAX_MANIFEST_PACKS {
+        if captured_pack.is_some() && packs_before >= MAX_MANIFEST_PACKS {
             let error = compaction_failure
                 .map(|(_, error)| error)
                 .unwrap_or_else(|| {
@@ -1134,11 +1140,10 @@ async fn cas_publish_inner(
             metrics::counter!("buzz_git_pack_compaction_required_failures_total").increment(1);
             return Err(error);
         }
-        let new_pack_key = if let Some(bytes) = pack_bytes {
-            let new_pack_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let new_pack_key = if let Some(captured) = captured_pack {
             let total_bytes = limits
                 .parent_hydrated_bytes
-                .checked_add(new_pack_bytes)
+                .checked_add(captured.len)
                 .ok_or_else(|| CasError::ResourceLimit("repo byte count overflowed u64".into()))?;
             if total_bytes > limits.max_repo_bytes {
                 return Err(CasError::ResourceLimit(format!(
@@ -1146,9 +1151,11 @@ async fn cas_publish_inner(
                     limits.max_repo_bytes
                 )));
             }
-            debug!(bytes = bytes.len(), "captured push pack");
-            let pack_key = store.put_pack(&bytes).await?;
-            if let Err(e) = write_idx_sidecar(store, &pack_key, &bytes, scratch_dir).await {
+            debug!(bytes = captured.len, "captured push pack");
+            let pack_key = store.put_pack_file(captured.file.path()).await?;
+            if let Err(e) =
+                write_idx_sidecar(store, &pack_key, captured.file.path(), scratch_dir).await
+            {
                 warn!(
                     pack_key = %pack_key,
                     error = %e,
@@ -1646,11 +1653,19 @@ mod tests {
         .await
         .expect("capture first")
         .expect("first pack");
-        let first_pack_bytes = u64::try_from(first_pack.len()).expect("first pack length");
-        let first_pack_key = store.put_pack(&first_pack).await.expect("put first pack");
-        write_idx_sidecar(&store, &first_pack_key, &first_pack, scratch.path())
+        let first_pack_bytes = first_pack.len;
+        let first_pack_key = store
+            .put_pack_file(first_pack.file.path())
             .await
-            .expect("first idx");
+            .expect("put first pack");
+        write_idx_sidecar(
+            &store,
+            &first_pack_key,
+            first_pack.file.path(),
+            scratch.path(),
+        )
+        .await
+        .expect("first idx");
 
         tokio::fs::write(source_path.join("file.txt"), b"one\ntwo\n")
             .await
@@ -1688,11 +1703,19 @@ mod tests {
         .await
         .expect("capture second")
         .expect("second pack");
-        let second_pack_bytes = u64::try_from(second_pack.len()).expect("second pack length");
-        let second_pack_key = store.put_pack(&second_pack).await.expect("put second pack");
-        write_idx_sidecar(&store, &second_pack_key, &second_pack, scratch.path())
+        let second_pack_bytes = second_pack.len;
+        let second_pack_key = store
+            .put_pack_file(second_pack.file.path())
             .await
-            .expect("second idx");
+            .expect("put second pack");
+        write_idx_sidecar(
+            &store,
+            &second_pack_key,
+            second_pack.file.path(),
+            scratch.path(),
+        )
+        .await
+        .expect("second idx");
 
         let parent = Manifest {
             version: MANIFEST_VERSION,

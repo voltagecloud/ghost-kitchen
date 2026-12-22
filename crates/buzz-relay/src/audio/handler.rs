@@ -315,40 +315,19 @@ pub(crate) async fn handle_audio_connection(
     let run_state = Arc::clone(&state);
 
     // Fix 3 (F3 drain): mirror the root-path drain so a NIP-FI denial queued
-    // during stalled bootstrap is delivered on the audio path too.
-    // Both the run and drain closures need the socket and pre-terminal receiver;
-    // wrap each in Arc<Mutex<Option<...>>> so exactly one path takes each value.
+    // during stalled bootstrap is delivered on the audio path too. Forward
+    // `(socket, pre_terminal_ctrl_rx)` by value to whichever of `run` or
+    // `on_not_run` executes, returning any refused read half so the bounded
+    // wait for the client's Close runs after the registry entry is released.
     // [FI-TRACE-BOOTSTRAP-DENIAL-DRAIN]
-    let socket_shared = Arc::new(tokio::sync::Mutex::new(Some(socket)));
-    let socket_for_run = Arc::clone(&socket_shared);
-    let socket_for_drain = Arc::clone(&socket_shared);
-
-    let rx_shared = Arc::new(tokio::sync::Mutex::new(Some(pre_terminal_ctrl_rx)));
-    let rx_for_run = Arc::clone(&rx_shared);
-    let rx_for_drain = Arc::clone(&rx_shared);
-
-    // The drain path parks the read half here so the bounded wait for the
-    // client's Close runs after the registry entry is released.
-    let unread_shared = Arc::new(tokio::sync::Mutex::new(None));
-    let unread_for_drain = Arc::clone(&unread_shared);
-
-    run_registered_community_connection(
+    let unread = run_registered_community_connection(
         &registry,
         Uuid::new_v4(),
         community_id,
         control,
+        (socket, pre_terminal_ctrl_rx),
         move || async move { check_state.db.is_community_active(community_id).await },
-        move |control| async move {
-            let socket = socket_for_run
-                .lock()
-                .await
-                .take()
-                .expect("socket taken by audio drain before run — logic error");
-            let pre_terminal_ctrl_rx = rx_for_run
-                .lock()
-                .await
-                .take()
-                .expect("audio rx taken by drain before run — logic error");
+        move |control, (socket, pre_terminal_ctrl_rx)| async move {
             handle_active_audio_connection(
                 socket,
                 run_state,
@@ -364,22 +343,20 @@ pub(crate) async fn handle_audio_connection(
                     pre_expiry_task,
                 )),
             )
-            .await
+            .await;
+            None
         },
-        move || async move {
-            let socket = socket_for_drain.lock().await.take();
-            let queued = rx_for_drain.lock().await.take();
-            if let Some(socket) = socket {
-                // A published reason (e.g. an expiry denial) closes with its
-                // own frame, exactly as the writer would.
-                let close = drain_reason.borrow().map(|reason| reason.close_message());
-                let ws_recv = crate::connection::drain_refused_socket(socket, queued, close).await;
-                *unread_for_drain.lock().await = Some(ws_recv);
-            }
+        move |(socket, pre_terminal_ctrl_rx)| async move {
+            // A published reason (e.g. an expiry denial) closes with its
+            // own frame, exactly as the writer would.
+            let close = drain_reason.borrow().map(|reason| reason.close_message());
+            Some(
+                crate::connection::drain_refused_socket(socket, Some(pre_terminal_ctrl_rx), close)
+                    .await,
+            )
         },
     )
     .await;
-    let unread = unread_shared.lock().await.take();
     if let Some(ws_recv) = unread {
         crate::connection::await_client_close(ws_recv).await;
     }
@@ -2207,6 +2184,7 @@ async fn run_active_audio_connection(
     let reader_task = remote_stream.map(|mut stream| {
         let reader_cancel = cancel.clone();
         let fence = remote_fence.expect("remote_fence set whenever remote_stream is");
+        let remote_room = Arc::downgrade(&room);
         let fenced = remote_session
             .as_ref()
             .expect("remote_session set whenever remote_stream is")
@@ -2230,7 +2208,13 @@ async fn run_active_audio_connection(
                     roster_revision,
                     &roster_ctrl_tx,
                 ) => {
-                    teardown_remote_huddle(cause, channel_id, &reader_cancel, &fence);
+                    teardown_remote_huddle(
+                        cause,
+                        channel_id,
+                        &reader_cancel,
+                        &remote_room,
+                        &fence,
+                    );
                 }
                 _ = reader_cancel.cancelled() => {
                     crate::audio::join::send_clean_close(&mut stream, fenced, &pubkey).await;
@@ -2251,6 +2235,7 @@ async fn run_active_audio_connection(
                 .expect("owner teardown watcher only exists when mesh owner state exists")
                 .audio_fence,
         );
+        let owner_room = Arc::downgrade(&room);
         let owner_cancel = cancel.clone();
         Some(tokio::spawn(async move {
             let lost_fired = async {
@@ -2272,7 +2257,7 @@ async fn run_active_audio_connection(
                         "huddle owner is draining — closing local client for rejoin"
                     );
                     owner_cancel.cancel();
-                    fence.forget(channel_id);
+                    fence.forget_room(&owner_room, channel_id);
                 }
                 _ = lost_fired => {
                     info!(
@@ -2280,7 +2265,7 @@ async fn run_active_audio_connection(
                         "huddle owner lost its lease — closing local client for rejoin"
                     );
                     owner_cancel.cancel();
-                    fence.forget(channel_id);
+                    fence.forget_room(&owner_room, channel_id);
                 }
                 _ = owner_cancel.cancelled() => {}
             }
@@ -2305,141 +2290,146 @@ async fn run_active_audio_connection(
         .await;
     }
 
-    cancel.cancel();
-    let _ = send_task.await;
-    // The writer has sent the Close and released the write half. Nothing
-    // below may hold the socket open, including the Postgres and Redis writes.
-    hand_off_socket(ws_recv, None);
-    #[cfg(test)]
-    crate::nip_fi_test_hooks::before_audio_teardown_cleanup(tenant.community()).await;
-    let _ = heartbeat_task.await;
-    let _ = forward_task.await;
-    // The reader task owns the owner control stream; joining it here guarantees
-    // its clean-close (or teardown) completes before connection cleanup returns.
-    if let Some(reader_task) = reader_task {
-        let _ = reader_task.await;
-    }
-    // The owner teardown watcher is cancelled by `cancel.cancel()` above (or has
-    // already fired); join it so it settles before cleanup.
-    if let Some(owner_teardown_task) = owner_teardown_task {
-        let _ = owner_teardown_task.await;
-    }
-    if let Some(expiry_task) = nip_fi_audio_expiry_task {
-        let _ = expiry_task.await;
-    }
-    // Atomic owner remove + end check: remove_peer_and_check_ended holds the
-    // AdmissionGuard lock across index recycling AND the is_empty + ended=true
-    // check. Ingress mirrors never archive authoritative huddle state; they
-    // remove locally and let the owner decide room lifetime.
-    let removal = if remote_session.is_some() {
-        room.remove_peer(peer_id).map(|delta| (delta, false))
-    } else {
-        room.remove_peer_and_check_ended(peer_id)
-    };
-    let removal_revision = if remote_session.is_none() {
-        removal.as_ref().map(|(delta, _)| delta.revision)
-    } else {
-        // The ingress mirror's local revision is not the owner's authoritative
-        // ordering. Omit it rather than publishing a plausible-but-wrong value.
-        None
-    };
-    let should_auto_end = removal.as_ref().map(|(_, ended)| *ended).unwrap_or(false);
+    // Box teardown so `archive_channel` and lifecycle event emission futures
+    // do not inflate the steady-state `recv_loop` connection task size.
+    Box::pin(async {
+        cancel.cancel();
+        let _ = send_task.await;
+        // The writer has sent the Close and released the write half. Nothing
+        // below may hold the socket open, including the Postgres and Redis writes.
+        hand_off_socket(ws_recv, None);
+        #[cfg(test)]
+        crate::nip_fi_test_hooks::before_audio_teardown_cleanup(tenant.community()).await;
+        let _ = heartbeat_task.await;
+        let _ = forward_task.await;
+        // The reader task owns the owner control stream; joining it here guarantees
+        // its clean-close (or teardown) completes before connection cleanup returns.
+        if let Some(reader_task) = reader_task {
+            let _ = reader_task.await;
+        }
+        // The owner teardown watcher is cancelled by `cancel.cancel()` above (or has
+        // already fired); join it so it settles before cleanup.
+        if let Some(owner_teardown_task) = owner_teardown_task {
+            let _ = owner_teardown_task.await;
+        }
+        if let Some(expiry_task) = nip_fi_audio_expiry_task {
+            let _ = expiry_task.await;
+        }
+        // Atomic owner remove + end check: remove_peer_and_check_ended holds the
+        // AdmissionGuard lock across index recycling AND the is_empty + ended=true
+        // check. Ingress mirrors never archive authoritative huddle state; they
+        // remove locally and let the owner decide room lifetime.
+        let removal = if remote_session.is_some() {
+            room.remove_peer(peer_id).map(|delta| (delta, false))
+        } else {
+            room.remove_peer_and_check_ended(peer_id)
+        };
+        let removal_revision = if remote_session.is_none() {
+            removal.as_ref().map(|(delta, _)| delta.revision)
+        } else {
+            // The ingress mirror's local revision is not the owner's authoritative
+            // ordering. Omit it rather than publishing a plausible-but-wrong value.
+            None
+        };
+        let should_auto_end = removal.as_ref().map(|(_, ended)| *ended).unwrap_or(false);
 
-    if remote_session.is_none() {
-        if let Some((delta, _)) = removal {
-            if let Some(left) = delta.left {
-                let left_msg = serde_json::json!({
-                    "type": "left",
-                    "revision": delta.revision,
-                    "pubkey": left.pubkey,
-                    "peer_index": left.peer_index,
-                    "epoch": left.epoch,
-                })
-                .to_string();
-                room.broadcast_control(left_msg);
-            } else {
-                warn!(
-                    channel_id = %channel_id,
-                    revision = delta.revision,
-                    "audio peer removal delta did not include the removed peer"
-                );
+        if remote_session.is_none() {
+            if let Some((delta, _)) = removal {
+                if let Some(left) = delta.left {
+                    let left_msg = serde_json::json!({
+                        "type": "left",
+                        "revision": delta.revision,
+                        "pubkey": left.pubkey,
+                        "peer_index": left.peer_index,
+                        "epoch": left.epoch,
+                    })
+                    .to_string();
+                    room.broadcast_control(left_msg);
+                } else {
+                    warn!(
+                        channel_id = %channel_id,
+                        revision = delta.revision,
+                        "audio peer removal delta did not include the removed peer"
+                    );
+                }
             }
         }
-    }
 
-    emit_participant_event(
-        &state,
-        &tenant,
-        channel_id,
-        parent_id_for_event,
-        ParticipantLifecycle {
-            kind: Kind::Custom(48102),
-            participant_pubkey: &pubkey_hex,
-            roster_revision: removal_revision,
-            admission_id: Some(peer_id),
-            generation: &lifecycle_generation,
-        },
-    )
+        emit_participant_event(
+            &state,
+            &tenant,
+            channel_id,
+            parent_id_for_event,
+            ParticipantLifecycle {
+                kind: Kind::Custom(48102),
+                participant_pubkey: &pubkey_hex,
+                roster_revision: removal_revision,
+                admission_id: Some(peer_id),
+                generation: &lifecycle_generation,
+            },
+        )
+        .await;
+
+        let room_emptied;
+        if should_auto_end {
+            info!(channel_id = %channel_id, "audio room empty — auto-ending huddle");
+
+            match state
+                .db
+                .archive_channel(tenant.community(), channel_id)
+                .await
+            {
+                Err(e) => {
+                    warn!(channel_id = %channel_id, "auto-archive failed, huddle stays alive: {e}");
+                    room.clear_ended();
+                    room_emptied = false;
+                }
+                Ok(()) => {
+                    room_emptied = state
+                        .audio_rooms
+                        .cleanup_if_empty(tenant.community(), channel_id);
+
+                    emit_participant_event(
+                        &state,
+                        &tenant,
+                        channel_id,
+                        parent_id_for_event,
+                        ParticipantLifecycle {
+                            kind: Kind::Custom(48103),
+                            participant_pubkey: &pubkey_hex,
+                            roster_revision: None,
+                            admission_id: None,
+                            generation: &lifecycle_generation,
+                        },
+                    )
+                    .await;
+                }
+            }
+        } else {
+            room_emptied = state
+                .audio_rooms
+                .cleanup_if_empty(tenant.community(), channel_id);
+        }
+
+        // Owner path: release this room's lease when the room empties, so a new
+        // owner can acquire and the renewer stops cleanly (silent, not owner-loss).
+        // Fenced on the generation this connection saw as owner: if the room
+        // emptied and a re-acquire installed a newer epoch in the gap, `release`
+        // is a no-op for the stale generation and leaves the live renewer running.
+        // Only the last leaver empties the room, so exactly one release fires.
+        if room_emptied {
+            if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
+                mesh.owners.release(channel_id, generation);
+            }
+        }
+
+        info!(
+            channel_id = %channel_id,
+            pubkey = %pubkey_hex,
+            "audio peer left"
+        );
+    })
     .await;
-
-    let room_emptied;
-    if should_auto_end {
-        info!(channel_id = %channel_id, "audio room empty — auto-ending huddle");
-
-        match state
-            .db
-            .archive_channel(tenant.community(), channel_id)
-            .await
-        {
-            Err(e) => {
-                warn!(channel_id = %channel_id, "auto-archive failed, huddle stays alive: {e}");
-                room.clear_ended();
-                room_emptied = false;
-            }
-            Ok(()) => {
-                room_emptied = state
-                    .audio_rooms
-                    .cleanup_if_empty(tenant.community(), channel_id);
-
-                emit_participant_event(
-                    &state,
-                    &tenant,
-                    channel_id,
-                    parent_id_for_event,
-                    ParticipantLifecycle {
-                        kind: Kind::Custom(48103),
-                        participant_pubkey: &pubkey_hex,
-                        roster_revision: None,
-                        admission_id: None,
-                        generation: &lifecycle_generation,
-                    },
-                )
-                .await;
-            }
-        }
-    } else {
-        room_emptied = state
-            .audio_rooms
-            .cleanup_if_empty(tenant.community(), channel_id);
-    }
-
-    // Owner path: release this room's lease when the room empties, so a new
-    // owner can acquire and the renewer stops cleanly (silent, not owner-loss).
-    // Fenced on the generation this connection saw as owner: if the room
-    // emptied and a re-acquire installed a newer epoch in the gap, `release`
-    // is a no-op for the stale generation and leaves the live renewer running.
-    // Only the last leaver empties the room, so exactly one release fires.
-    if room_emptied {
-        if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-            mesh.owners.release(channel_id, generation);
-        }
-    }
-
-    info!(
-        channel_id = %channel_id,
-        pubkey = %pubkey_hex,
-        "audio peer left"
-    );
 }
 
 /// React to a non-owner huddle teardown signal read off the owner's control
@@ -2456,6 +2446,7 @@ fn teardown_remote_huddle(
     cause: crate::audio::join::HuddleTeardownCause,
     channel_id: Uuid,
     cancel: &CancellationToken,
+    room: &std::sync::Weak<crate::audio::room::Room>,
     fence: &crate::audio::mesh::GenerationFloor,
 ) {
     info!(
@@ -2464,7 +2455,7 @@ fn teardown_remote_huddle(
         "owner tore down cross-pod huddle session — closing client for rejoin"
     );
     cancel.cancel();
-    fence.forget(channel_id);
+    fence.forget_room(room, channel_id);
 }
 
 /// Map an owner's registration rejection to the client-facing WS error, using

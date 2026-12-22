@@ -1940,6 +1940,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         let mut leader = None;
         let mut emitted_in_memory = HashSet::new();
         let mut fleet_schedule = FleetUsageSchedule::new();
+        let mut storage_sweep = storage_sweep::StorageSweepState::default();
         workers.spawn("usage_metrics", async move {
             // Jitter the first tick by a random fraction of the interval so
             // that a rolling deploy with N pods doesn't hammer the DB
@@ -1962,6 +1963,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     &mut leader,
                     &mut emitted_in_memory,
                     &mut fleet_schedule,
+                    &mut storage_sweep,
                 )
                 .await
                 {
@@ -2870,6 +2872,7 @@ async fn run_usage_metrics_tick(
     leader: &mut Option<buzz_db::SessionLeader>,
     emitted_in_memory: &mut HashSet<InMemoryMetricKey>,
     fleet_schedule: &mut FleetUsageSchedule,
+    storage_sweep: &mut storage_sweep::StorageSweepState,
 ) -> anyhow::Result<()> {
     let host_map: HashMap<Uuid, String> = if emission_scope.includes_per_community() {
         match state.db.usage_community_hosts().await {
@@ -2943,6 +2946,7 @@ async fn run_usage_metrics_tick(
         }
         run_storage_sweep_tick(
             state,
+            storage_sweep,
             emission_scope,
             emission_scope.includes_per_community().then_some(&host_map),
         )
@@ -3170,20 +3174,18 @@ fn emit_fleet_active_user_metrics(snapshot: buzz_db::usage::FleetActiveUsersSnap
 /// Read worker storage snapshots only on the existing leader metrics tick.
 async fn run_storage_sweep_tick(
     state: &AppState,
+    storage_sweep: &mut storage_sweep::StorageSweepState,
     emission_scope: &EmissionScope,
     host_map: Option<&HashMap<Uuid, String>>,
 ) {
     static MODE: std::sync::OnceLock<storage_sweep::StorageMetricsMode> =
         std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(storage_sweep::StorageMetricsMode::from_env);
-    if let Err(error) = storage_sweep::run_storage_metrics_tick(
-        &state.db,
-        &state.storage_sweep,
-        mode,
-        host_map,
-        |id| emission_scope.allows(id),
-    )
-    .await
+    if let Err(error) =
+        storage_sweep::run_storage_metrics_tick(&state.db, storage_sweep, mode, host_map, |id| {
+            emission_scope.allows(id)
+        })
+        .await
     {
         warn!(error = %error, "failed to load stored storage snapshot; retrying next usage tick");
     }

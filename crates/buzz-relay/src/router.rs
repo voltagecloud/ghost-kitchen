@@ -527,7 +527,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                                 .map(|response| with_admin_csp(response.into_response()));
                         }
                         if is_admin_spa_path(path) {
-                            return Ok(with_admin_csp(read_spa_index(&index).await));
+                            return Ok(with_admin_csp(
+                                read_spa_index(&state.admin_spa_index, &index).await,
+                            ));
                         }
                     }
                     return Ok(with_admin_csp(StatusCode::NOT_FOUND.into_response()));
@@ -538,7 +540,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                         return files.oneshot(req).await.map(IntoResponse::into_response);
                     }
                     if should_serve_spa(path, serve_git_web_gui) {
-                        return Ok(read_spa_index(&index).await);
+                        return Ok(read_spa_index(&state.web_spa_index, &index).await);
                     }
                 }
                 Ok(StatusCode::NOT_FOUND.into_response())
@@ -656,10 +658,49 @@ fn is_git_web_gui_path(path: &str) -> bool {
     path == "/" || path == "/repos" || path.starts_with("/repos/")
 }
 
-async fn read_spa_index(index: &std::path::Path) -> axum::response::Response {
-    match tokio::fs::read(index).await {
-        Ok(body) => axum::response::Html(body).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+async fn load_spa_index(
+    cache: &arc_swap::ArcSwapOption<crate::state::CachedSpaIndex>,
+    index: &std::path::Path,
+) -> Option<axum::body::Bytes> {
+    use tokio::io::AsyncReadExt;
+
+    let Ok(meta) = tokio::fs::metadata(index).await else {
+        cache.store(None);
+        return None;
+    };
+    if let Some(cached) = cache.load_full() {
+        if cached.matches(&meta) {
+            return Some(cached.body().clone());
+        }
+    }
+
+    let Ok(mut file) = tokio::fs::File::open(index).await else {
+        cache.store(None);
+        return None;
+    };
+    let Ok(fd_meta) = file.metadata().await else {
+        cache.store(None);
+        return None;
+    };
+    let mut body = Vec::with_capacity(usize::try_from(fd_meta.len()).unwrap_or(0));
+    if file.read_to_end(&mut body).await.is_err() {
+        cache.store(None);
+        return None;
+    }
+    let bytes = axum::body::Bytes::from(body);
+    cache.store(Some(Arc::new(
+        crate::state::CachedSpaIndex::from_metadata_and_body(&fd_meta, bytes.clone()),
+    )));
+    Some(bytes)
+}
+
+async fn read_spa_index(
+    cache: &arc_swap::ArcSwapOption<crate::state::CachedSpaIndex>,
+    index: &std::path::Path,
+) -> axum::response::Response {
+    match load_spa_index(cache, index).await {
+        Some(body) => axum::response::Html(body).into_response(),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -691,7 +732,7 @@ async fn admin_spa_document(state: &AppState, accept: &str) -> axum::response::R
         .filter(|_| accept.contains("text/html"))
         .map(|dir| dir.join("index.html"));
     match index {
-        Some(index) => read_spa_index(&index).await,
+        Some(index) => read_spa_index(&state.admin_spa_index, &index).await,
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -970,7 +1011,7 @@ async fn nip11_or_ws_handler(
                 if let Some(ref dir) = state.config.web_dir {
                     if accept.contains("text/html") {
                         let index = dir.join("index.html");
-                        if let Ok(body) = tokio::fs::read(&index).await {
+                        if let Some(body) = load_spa_index(&state.web_spa_index, &index).await {
                             return axum::response::Html(body).into_response();
                         }
                     }
@@ -4777,5 +4818,34 @@ mod tests {
         .await;
         assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
         assert_eq!(verifier.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn spa_index_cache_reloads_on_replacement_and_clears_on_removal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index = dir.path().join("index.html");
+        let cache = arc_swap::ArcSwapOption::empty();
+
+        // Missing initially returns None.
+        assert!(load_spa_index(&cache, &index).await.is_none());
+
+        // Initial load populates cache and hits on repeat read.
+        std::fs::write(&index, b"<html>v1</html>").expect("write v1");
+        let first = load_spa_index(&cache, &index).await.expect("v1 loaded");
+        assert_eq!(first.as_ref(), b"<html>v1</html>");
+        let second = load_spa_index(&cache, &index).await.expect("v1 hit");
+        assert_eq!(first.as_ptr(), second.as_ptr(), "unchanged file hits cache");
+
+        // Atomic replacement via rename invalidates cache and serves new bytes.
+        let staged = dir.path().join("index.html.new");
+        std::fs::write(&staged, b"<html>v2-new-manifest</html>").expect("write v2");
+        std::fs::rename(&staged, &index).expect("rename v2");
+        let third = load_spa_index(&cache, &index).await.expect("v2 loaded");
+        assert_eq!(third.as_ref(), b"<html>v2-new-manifest</html>");
+
+        // Removal clears the cache and stops serving stale HTML.
+        std::fs::remove_file(&index).expect("remove index");
+        assert!(load_spa_index(&cache, &index).await.is_none());
+        assert!(cache.load().is_none(), "removed file must clear cache");
     }
 }

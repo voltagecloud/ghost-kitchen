@@ -10,10 +10,12 @@
 //! one-byte peer prefix. `try_send` is used throughout: real-time audio
 //! tolerates drops, never queues.
 
+use arc_swap::ArcSwapOption;
 use buzz_core::CommunityId;
 use bytes::Bytes;
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
@@ -261,6 +263,11 @@ pub struct Room {
     /// Ordered authoritative roster mutations. Lag is recoverable from
     /// [`Self::roster_snapshot`], so the owner never blocks admission.
     roster_tx: broadcast::Sender<RosterDelta>,
+    /// Highest mesh huddle generation observed for this room instance.
+    /// Lives on the `Room` itself so ordinary room teardown
+    /// ([`AudioRoomManager::cleanup_if_empty`]) reclaims it automatically
+    /// and a replacement room for the same channel starts with a fresh floor.
+    mesh_generation_floor: ArcSwapOption<AtomicU64>,
 }
 
 impl Room {
@@ -273,7 +280,38 @@ impl Room {
             peers: DashMap::new(),
             guard: std::sync::Mutex::new(AdmissionGuard::new()),
             roster_tx,
+            mesh_generation_floor: ArcSwapOption::empty(),
         }
+    }
+
+    /// Check and monotonically advance this room instance's mesh generation
+    /// floor without touching any process-wide map.
+    pub(crate) fn check_mesh_generation(
+        &self,
+        generation: u64,
+    ) -> crate::audio::mesh::FenceVerdict {
+        loop {
+            let cur = self.mesh_generation_floor.load();
+            if let Some(floor) = cur.as_ref() {
+                return crate::audio::mesh::GenerationFloor::check_atomic(floor, generation);
+            }
+            let fresh = Arc::new(AtomicU64::new(generation));
+            let prev = self
+                .mesh_generation_floor
+                .compare_and_swap(&cur, Some(fresh));
+            if prev.is_none() {
+                return crate::audio::mesh::FenceVerdict::Accept { advanced: false };
+            }
+            if let Some(floor) = prev.as_ref() {
+                return crate::audio::mesh::GenerationFloor::check_atomic(floor, generation);
+            }
+        }
+    }
+
+    /// Clear this room instance's mesh generation floor (e.g. remote owner
+    /// teardown before rejoin).
+    pub(crate) fn forget_mesh_generation(&self) {
+        self.mesh_generation_floor.store(None);
     }
 
     /// Mark the room as ended. After this returns, no new `add_peer` can
@@ -919,6 +957,14 @@ impl AudioRoomManager {
             return None;
         }
         Some(room)
+    }
+
+    /// Clear the mesh generation floor on an unambiguous live room for
+    /// `channel_id` (used when owner loss/drain resets the floor mid-session).
+    pub(crate) fn forget_mesh_generation(&self, channel_id: Uuid) {
+        if let Some(room) = self.get_unambiguous_by_channel(channel_id) {
+            room.forget_mesh_generation();
+        }
     }
 
     /// Remove the room if it has no peers. Returns `true` if the room was removed.
