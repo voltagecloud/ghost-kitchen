@@ -21,7 +21,7 @@ after(() => rm(root, { recursive: true, force: true }));
 const output = join(root, "setup.cjs");
 const hostComponents = ["SettingsAction", "SettingsCard", "SettingsInput", "SettingsRow", "SettingsSection", "SettingsSelect", "SettingsSwitch", "TextInput", "Combobox", "SidebarRow"];
 await build({
-  stdin: { contents: 'export { BuzzSetup } from "./setup"; export { WorkspaceRequestInbox } from "./workspace-requests";',
+  stdin: { contents: 'export { BuzzSetup } from "./setup"; export { WorkspaceRequestInbox } from "./workspace-requests"; export { WorkAccounts } from "./work-accounts"; export { firstChatStep } from "./first-chat";',
     resolveDir: fileURLToPath(new URL("./client/", import.meta.url)) },
   outfile: output, bundle: true, platform: "node", format: "cjs", jsx: "automatic",
   nodePaths: [join(prefix, "node_modules")], logLevel: "error",
@@ -44,7 +44,7 @@ await build({
          export function useSettings() { return globalThis.__hostSettings; }` }));
   } }],
 });
-const { BuzzSetup, WorkspaceRequestInbox } = load(output);
+const { BuzzSetup, WorkspaceRequestInbox, WorkAccounts, firstChatStep } = load(output);
 
 const OWNER = "a1".repeat(32);
 const status = (patch = {}) => ({
@@ -443,10 +443,10 @@ test("personal setup guides first chat, returning users and enrollment recovery"
   const base = { identity: { source: "saved", pubkey: OWNER }, admission: "admitted",
     gatewayState: "ready", gateway: { pubkey: "d".repeat(64), admitted: true } };
   for (const [patch, next, action] of [
-    [{}, /deploy a starter team/, "Manage channels and agents"],
-    [{ channels }, /first chat/, "Manage workspaces"],
-    [{ channels, workspaces }, /Prepare workspace/, "Manage workspaces"],
-    [{ channels, workspaces, readyWorkspace: { ...workspaces[0], shared: false } }, /Resume a chat/, "Manage workspaces"],
+    [{}, /get a channel/, "Manage channels and agents"],
+    [{ channels }, /prepare a workspace on a channel/, "Manage workspaces"],
+    [{ channels, workspaces }, /prepare a workspace to check access/, "Manage workspaces"],
+    [{ channels, workspaces, readyWorkspace: { ...workspaces[0], shared: false } }, /start a chat with an agent/, "Manage workspaces"],
     [{ gatewayState: "pending", gateway: { ...base.gateway, admitted: false } }, /renew enrollment/, "Open maintenance"],
     [{ gatewayState: "unavailable", gateway: null }, /Refresh Ghost Kitchen access/, "Refresh Ghost Kitchen access and channels"],
   ]) {
@@ -458,7 +458,7 @@ test("personal setup guides first chat, returning users and enrollment recovery"
       else assert.match(view.text(), /Step 5 of 5/);
       assert.ok(view.action(action));
       if (patch.channels) {
-        assert.ok(view.nodes().some(node => node.props.label?.includes("import your first agent")));
+        if (!patch.readyWorkspace) assert.ok(view.nodes().some(node => node.props.hint?.includes("add or import an agent")));
         await act(() => view.action("Manage channels and agents").props.onPress());
         const labels = view.nodes().map(node => node.props.label);
         const disclosure = labels.findIndex(label => label?.includes("Channel members can read"));
@@ -811,7 +811,7 @@ test("Day-1 enrollment hides premature Day-2 tools; enrolled personal host promo
     assert.equal(view.action("Run setup"), undefined);
     assert.ok(view.action("Edit API keys & model credentials"));
     await act(() => view.action("Edit API keys & model credentials").props.onPress());
-    assert.ok(view.nodes().some(n => /Developer profile fallback.*Automatic routing.*Accounts above/.test(n.props.label ?? "")));
+    assert.ok(view.nodes().some(n => /Developer profile fallback.*Automatic routing.*Accounts section on this page/.test(n.props.label ?? "")));
     assert.ok(view.action("Review permissions"));
     // Revoking an account automatically refreshes Automatic routing.
     const readsBeforeRevoke = routingReads;
@@ -822,4 +822,62 @@ test("Day-1 enrollment hides premature Day-2 tools; enrolled personal host promo
     assert.ok(routingReads > readsBeforeRevoke, "Automatic routing refreshed after account revoke");
     assert.ok(view.nodes().some(n => /Scout: developer profile/.test(n.props.label ?? "")));
   } finally { await view.unmount(); }
+});
+
+test("the first-chat step reads confirmed state only and never infers readiness from enrollment", () => {
+  const base = { approved: true, enrolled: true, gatewayState: "ready", gatewayAdmitted: true, catalogError: false,
+    channelCount: 1, agentCount: 1, hasWorkspaceOnVisibleChannel: false, workspaceReady: false };
+  assert.equal(firstChatStep({ ...base, approved: false }), null);
+  assert.equal(firstChatStep({ ...base, enrolled: false }), null);
+  assert.equal(firstChatStep({ ...base, gatewayState: "pending" }), null);
+  const unknown = firstChatStep({ ...base, gatewayState: "unavailable" });
+  assert.match(unknown.label, /unavailable/);
+  assert.doesNotMatch(unknown.label, /no channel|get a channel/i);
+  assert.equal(firstChatStep({ ...base, catalogError: true }).action.open, "access");
+  assert.equal(firstChatStep({ ...base, channelCount: 0 }).action.open, "people");
+  assert.equal(firstChatStep({ ...base }).action.open, "workspaces");
+  assert.match(firstChatStep({ ...base, agentCount: 0 }).hint, /add or import an agent/);
+  const ready = firstChatStep({ ...base, workspaceReady: true });
+  assert.match(ready.label, /open your workspace/i);
+  assert.equal(ready.action, undefined);
+});
+
+test("the enrolled host offers one actionable first-chat step that opens the existing tool", async () => {
+  const channel = "11111111-1111-4111-8111-111111111111";
+  const channels = [{ channel_id: channel, name: "example" }];
+  const view = await mount(name => name === "setup.status" ? status({ identity: { source: "saved", pubkey: OWNER },
+    admission: "admitted", gatewayState: "ready", gateway: { pubkey: "d".repeat(64), admitted: true }, channels }) : {});
+  try {
+    assert.equal(view.nodes().some(node => node.type === "SettingsSection" && node.props.title === "Prepare a workspace"), false);
+    await act(() => view.action("Prepare a workspace").props.onPress());
+    assert.ok(view.nodes().some(node => node.type === "SettingsSection" && node.props.title === "Prepare a workspace"));
+    assert.ok(view.action("Hide workspace tools"));
+  } finally { await view.unmount(); }
+});
+
+test("an unavailable gateway read is called unknown with a refresh path, not an empty setup", async () => {
+  const view = await mount(name => name === "setup.status" ? status({ identity: { source: "saved", pubkey: OWNER },
+    admission: "admitted", gatewayState: "unavailable", gateway: null }) : {});
+  try {
+    assert.doesNotMatch(view.text(), /Manage workspaces to prepare|get a channel/);
+    assert.ok(view.action("Refresh Ghost Kitchen access and channels"));
+    assert.equal(view.action("Prepare a workspace"), undefined);
+  } finally { await view.unmount(); }
+});
+
+test("hosted Work accounts points to the Accounts section instead of rendering nothing", async () => {
+  const hosted = await mount(name => name === "work-accounts.list" ? { local: false, routes: [] } : {}, {}, WorkAccounts);
+  try {
+    const labels = hosted.nodes().map(node => [node.props.label, node.props.hint].filter(Boolean).join(" ")).join("\n");
+    assert.match(labels, /hosted daemon/);
+    assert.match(labels, /Accounts section/);
+    assert.equal(hosted.action("Prepare sign-in"), undefined);
+  } finally { await hosted.unmount(); }
+  const failed = await mount(name => { if (name === "work-accounts.list") throw new Error("rpc 500 secret-detail"); return {}; }, {}, WorkAccounts);
+  try {
+    const labels = failed.nodes().map(node => [node.props.label, node.props.hint, node.props.error].filter(Boolean).join(" ")).join("\n");
+    assert.match(labels, /unknown, not empty/);
+    assert.doesNotMatch(labels, /secret-detail|rpc 500/);
+    assert.ok(failed.action("Retry"));
+  } finally { await failed.unmount(); }
 });

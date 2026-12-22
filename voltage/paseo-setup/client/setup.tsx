@@ -5,6 +5,7 @@ import { BundleLocation, ConnectionForm, SetupProgress } from "./first-run";
 import { BundleUpdates } from "./bundle-updates";
 import { WorkspaceRequestInbox } from "./workspace-requests";
 import { RegisteredSettingsEditor } from "./registered-settings";
+import { firstChatStep } from "./first-chat";
 import { HostedAgentAccounts, HostedWorkAccounts, type AccountLiveMark } from "./hosted-accounts";
 import { HostedCredentials } from "./hosted-credentials";
 import { AutomaticRouting } from "./automatic-routing";
@@ -487,6 +488,12 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
   const readyAgent = ready?.agent;
   const prefix = handle.safeParse(namePrefix);
 
+  const chatStep = firstChatStep({
+    approved, enrolled, gatewayState: current.gatewayState, gatewayAdmitted: !!gateway?.admitted,
+    catalogError: !!current.catalogError, channelCount: current.channels.length, agentCount: current.agents.length,
+    hasWorkspaceOnVisibleChannel: current.workspaces.some(item => current.channels.some(channel => channel.channel_id === item.channel)),
+    workspaceReady: !!ready,
+  });
   const needsRefresh = approved && (current.gatewayState === "unavailable" || !!current.catalogError);
   const progress = !approved ? 3 : needsRefresh || current.gatewayState !== "ready" ? 4 : ready ? null : 5;
   const nextStep = !approved
@@ -497,10 +504,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
     : current.gatewayState === "pending" ? "Edit enrollment and credentials below to check gateway admission or renew enrollment."
     : current.gatewayState !== "ready" && enrolled ? "Review your hosted daemon enrollment and credentials below."
     : current.gatewayState !== "ready" ? "Enter your agent credentials and choose Run setup."
-    : ready ? "Open your workspace on the hosted daemon. Resume a chat or start a new session with an agent."
-    : current.workspaces.some(item => current.channels.some(channel => channel.channel_id === item.channel)) ? "Choose Manage workspaces, then Prepare workspace to check access for this hosted daemon."
-    : current.channels.length ? "Choose Manage workspaces to prepare a channel for your first chat."
-    : "Choose Manage channels and agents to deploy a starter team, or ask to join a channel.";
+    : chatStep?.label ?? "Choose Manage workspaces to prepare a channel for your first chat.";
 
   const accessControls = (
       <SettingsSection title="Ghost Kitchen access">
@@ -551,7 +555,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
           {(enrolled || enrollmentUnknown) && <SettingsCard>
             <SettingsAction
               label={day2Ready ? "Rotate GitHub, 1Password, daemon read-only, or Developer profile API keys" : "Enrollment, renewal, and write-only credentials"}
-              hint={day2Ready ? "Multi-account Claude, Codex, and Gemini subscriptions live in Accounts above." : undefined}
+              hint={day2Ready ? "Multi-account Claude, Codex, and Gemini subscriptions live in the Accounts section on this page." : undefined}
               actionLabel={credentialsOpen ? "Hide enrollment and credentials" : "Edit enrollment and credentials"}
               disabled={disabled || current.loginRunning || current.loginReady}
               onPress={() => setCredentialsOpen(value => !value)} />
@@ -601,11 +605,11 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
             {!showModels ? <SettingsAction
               label={day2Ready ? "Developer profile API keys & fallback models" : "Optional model credentials"}
               hint={day2Ready
-                ? "Fallback keys for Developer profile routing (OpenRouter, Anthropic, OpenAI). Multi-account subscriptions live in Accounts above."
+                ? "Fallback keys for Developer profile routing (OpenRouter, Anthropic, OpenAI). Multi-account subscriptions live in the Accounts section on this page."
                 : "Connect a subscription or API key now or add one later."}
               actionLabel={day2Ready ? "Edit API keys & model credentials" : "Add model credentials"} disabled={disabled} onPress={() => setModelOptions(true)} /> : <>
             <Text accessibilityRole="header" style={textStyle}>Optional model credentials</Text>
-            {enrolled && <SettingsRow label="Developer profile fallback: agents only use these API keys or tokens when Automatic routing is set to Developer profile. Use Accounts above for multi-account Claude, Codex, or Gemini subscriptions." />}
+            {enrolled && <SettingsRow label="Developer profile fallback: agents only use these API keys or tokens when Automatic routing is set to Developer profile. Use the Accounts section on this page for multi-account Claude, Codex, or Gemini subscriptions." />}
             <SettingsRow label="You can finish setup without model credentials and add them later. Choose a Claude subscription token or an Anthropic API key. For OpenAI, choose a Codex workspace access token, an OpenAI Platform API key, or ChatGPT device sign-in. Switching replaces the previous credential for that provider." />
             <SettingsRow label="Get a Claude subscription token through Claude Code’s setup-token action on a trusted host. For browser-only setup, use an Anthropic API key." />
             {[
@@ -700,9 +704,11 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       {progress && <SetupProgress theme={theme} step={progress} />}
       <SettingsSection title="Ghost Kitchen status">
         <SettingsCard>
-          <SettingsRow label={nextStep} hint={ready ? visibility : current.gatewayState === "ready" ? "Enrolled · gateway ready" : "Personal host"} />
-          {approved && !needsRefresh && gateway?.admitted && !current.agents.length && current.channels.length > 0 &&
-            <SettingsRow label="Use an existing channel provider if it can post there. Otherwise, choose Manage channels and agents to deploy a starter team or import your first agent." />}
+          <SettingsRow label={nextStep} hint={chatStep?.hint ?? (ready ? visibility : current.gatewayState === "ready" ? "Enrolled · gateway ready" : "Personal host")} />
+          {chatStep?.action && !needsRefresh && chatStep.action.open !== "access" &&
+            <SettingsAction label={chatStep.label} actionLabel={chatStep.action.label} disabled={disabled}
+              onPress={() => chatStep.action!.open === "workspaces" ? setWorkspaceTools(true) : setPeopleTools(true)} />}
+          {ready && <SettingsRow label={visibility} />}
           {signingKey && <SettingsAction label="Add this public key to GitHub as a signing key"
             actionLabel="Copy GitHub signing key" disabled={disabled}
             onPress={() => copy(signingKey, "GitHub signing key copied.")} />}
