@@ -230,6 +230,8 @@ Order Up gates: [.agents/skills/order-up-review/SKILL.md](.agents/skills/order-u
 
 ## Key patterns
 
+**Wrapped enums and consuming typestates.** Prefer strong algebraic types over raw `serde_json::Value` probing, stringly-typed discriminants, option bags, or multi-boolean state flags. Model domain variants, commands, protocol messages, and runtime states as wrapped-struct enums (`Variant(VariantStruct)` or `Box<VariantStruct>`): each inner struct owns its variant-specific fields, invariants, and `impl` methods, while the outer enum owns shared logic, wire framing, and exhaustive `match` dispatch. For critical multi-step control flow, authorization proofs, outbox/queue retirement, and destructive lifecycle actions, use linear consuming typestates (`self -> NextState` with `compile_fail` doctests and validator-bound proofs) so illegal states and transitions cannot compile. Parse untrusted JSON and SQL rows once at the boundary while preserving wire compatibility and isolating malformed display fields from safety-critical decisions.
+
 **Prefer Nostr events over new HTTP endpoints.** The relay's primary API is
 NIP-29 over WebSocket. Model a new operation as an event kind (add it to
 `crates/buzz-core/src/kind.rs` first, then handle it in `buzz-relay`). You get
