@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
 
 // Disposable-fixture journey in a real browser, on a desktop and a phone viewport:
@@ -13,8 +14,10 @@ import { after, test } from "node:test";
 //      opens Manage channels and agents, uses Review permissions, saves, and hosted Refresh recovers.
 // The REAL Ghost Kitchen Setup (client/setup.tsx), Agents, Agents in channels and People in
 // channels are bundled; only the host UI primitives (plain React DOM) and the rpc are fixtures.
-// Nothing is delivered: the "hosted reply" is a labelled placeholder this harness draws after the
-// hosted roster loads. Nothing here proves a real relay, daemon, provider or agent reply.
+// Nothing is delivered. The hosted chat (Open workspace -> choose agent -> Send -> close and reopen) is a
+// disposable host with decoy workspaces and agents and a recorded transport; its labelled SIMULATED reply is
+// derived only from the workspace, agent and text of the recorded send. Negative controls break each link.
+// Nothing here proves a real relay, daemon, provider or agent reply.
 //
 // Needs a browser. Set PASEO_PHONE_PLAYWRIGHT to an installed playwright-core (with
 // chromium-headless-shell); otherwise it skips. The prefix needs react-dom.
@@ -55,11 +58,12 @@ const entry = `
 import { createRoot } from "react-dom/client";
 import { BuzzSetup } from ${JSON.stringify(here("./client/setup.tsx"))};
 import { ChannelMembers } from ${JSON.stringify(here("./client/channel-members.tsx"))};
+import { HostShell } from "./host-app.jsx";
 let root;
 globalThis.mountView = (name) => {
   root?.unmount();
   root = createRoot(document.getElementById("app"));
-  root.render(name === "hosted" ? <ChannelMembers hosted targetRevision="t1" disabled={false} job={null} /> : <BuzzSetup theme={{ colors: { foreground: "#111", foregroundMuted: "#555" } }} />);
+  root.render(name === "host" ? <HostShell /> : name === "hosted" ? <ChannelMembers hosted targetRevision="t1" disabled={false} job={null} /> : <BuzzSetup theme={{ colors: { foreground: "#111", foregroundMuted: "#555" } }} />);
 };
 `;
 
@@ -115,9 +119,63 @@ globalThis.__rpc = async (name, input) => {
   if (!handler) throw new Error("fixture: " + name + " is not seeded");
   return structuredClone(await handler(input));
 };
+// The hosted workspace chat: a disposable stand-in for Paseo's own Open workspace -> agent -> thread chrome
+// plus the hosted daemon behind it. Every host action goes through the recorded transport below; the reply is
+// derived only from the workspace, agent and text that transport actually carried. Decoys sit ahead of the real
+// choices so a wrong pick is visible. H.fault breaks one link on purpose for the negative controls.
+const H = globalThis.__H = { fault: null, transport: [], store: {} };
+H.workspaces = () => [{ slug: "scratch" }, { slug: "team-main-old" }, ...F.workspaces.map(w => ({ slug: w.slug }))];
+H.agents = () => [{ pubkey: "2".repeat(64), name: "Ranger" }, { pubkey: "3".repeat(64), name: "Scout Archive" }, ...F.agents];
+H.key = (workspace, agent) => workspace + "/" + agent;
+H.read = (key) => { H.transport.push({ kind: "chat.read", thread: key }); return structuredClone(H.store[key] ?? []); };
+H.send = (request) => {
+  H.transport.push({ kind: "chat.send", workspace: request.workspace, agent: request.agent, text: request.text });
+  const thread = (H.store[H.key(request.workspace, request.agent)] ??= []);
+  if (H.fault !== "dropPersist") thread.push({ sender: ${JSON.stringify(OWNER)}, text: request.text });
+  const agent = H.agents().find(a => a.pubkey === request.agent);
+  setTimeout(() => thread.push({ sender: request.agent, text: "SIMULATED reply from " + agent.name + " in " + request.workspace + ': received "' + request.text + '"' }), 30);
+};
 // Test-side controls for what a real operator, daemon or job would do.
 F.finishJob = (patch) => { F.jobSerial += 1; F.credentialSetup = { ...F.credentialSetup, phase: "done" }; F.job = { phase: "done", serial: F.jobSerial, message: "Setup complete." }; Object.assign(F, patch); };
 `;
+
+// Plain React DOM stand-in for the Paseo host chrome that Setup's Ready text points at. Not product code.
+const hostApp = `import React, { useState } from "react";
+const H = globalThis.__H;
+const nameOf = (pubkey) => (H.agents().find(a => a.pubkey === pubkey)?.name) ?? "Unknown";
+function Chat({ workspace, agent, onClose }) {
+  const key = H.key(workspace, agent.pubkey);
+  const [messages, setMessages] = useState(() => H.read(key));
+  const [draft, setDraft] = useState("");
+  const send = () => {
+    if (H.fault === "omitSend" || !draft.trim()) return;
+    H.send({ workspace, agent: agent.pubkey, text: draft });
+    setDraft("");
+    setMessages(H.read(key));
+    setTimeout(() => setMessages(H.read(key)), 80);
+  };
+  return <main>
+    <h1>{workspace + " with " + agent.name}</h1>
+    <ul aria-label="Messages">{messages.map((m, i) => <li key={i}><strong>{m.sender === "` + JSON.stringify(OWNER).slice(1, -1) + `" ? "You" : nameOf(m.sender)}</strong>{": " + m.text}</li>)}</ul>
+    <textarea aria-label="Message" value={draft} onChange={e => setDraft(e.target.value)} />
+    <button onClick={send}>Send</button>
+    <button onClick={onClose}>Close thread</button>
+  </main>;
+}
+export function HostShell() {
+  const [step, setStep] = useState({ name: "home" });
+  if (step.name === "home") return <main>
+    <h1>Open a workspace</h1>
+    <ul aria-label="Workspaces">{H.workspaces().map(w => <li key={w.slug}><button onClick={() => setStep({ name: "agent", slug: H.fault === "wrongWorkspace" ? H.workspaces()[0].slug : w.slug })}>{"Open " + w.slug}</button></li>)}</ul>
+  </main>;
+  if (step.name === "agent") return <main>
+    <h1>{"Choose an agent for " + step.slug}</h1>
+    <ul aria-label="Agents">{H.agents().map(a => <li key={a.pubkey}><button onClick={() => setStep({ name: "chat", slug: step.slug, agent: H.fault === "wrongAgent" ? H.agents()[0] : a })}>{"Chat with " + a.name}</button></li>)}</ul>
+  </main>;
+  return <Chat workspace={step.slug} agent={step.agent} onClose={() => setStep({ name: "home" })} />;
+}
+`;
+
 const css = `body{margin:0;padding:12px;font:16px sans-serif}.card{border:1px solid #ccc;border-radius:8px;margin:8px 0}
 .row{display:flex;gap:12px;align-items:center;padding:8px 12px;border-top:1px solid #eee}.text{flex:1}.hint{color:#555;font-size:14px}.error{color:#b00020}
 .simulated{margin:8px 0;padding:8px 12px;border:2px dashed #a60;color:#730}h2{font-size:18px;margin:16px 0 4px}`;
@@ -128,6 +186,7 @@ async function open(viewport) {
   const outfile = join(root, `journey-${viewport.width}.js`);
   await writeFile(join(root, "entry.tsx"), entry);
   await writeFile(join(root, "host-ui.jsx"), hostUi);
+  await writeFile(join(root, "host-app.jsx"), hostApp);
   await writeFile(join(root, "rpc.js"), `import React from "react";
 const calls = new Map();
 // Stable per contract, like the host: Setup polls from an effect keyed on the function.
@@ -177,6 +236,102 @@ async function shot(name) {
   await mkdir(evidenceDir, { recursive: true });
   return name;
 }
+
+
+// Setup's Ready text names the prepared workspace and agent; the hosted chat is driven from that text through
+// the host's visible controls. fault (negative controls only) breaks one link of the disposable host.
+async function firstChat(viewport, record, label, fault = null) {
+  const ready = await bodyText();
+  const [, slug, agentName] = ready.match(/open (\S+) and choose (.+?)\./) ?? [];
+  assert.ok(slug && agentName, "Ready names the workspace and the agent to choose");
+  const message = `first chat ${label} ${randomUUID().slice(0, 8)}`;
+  const expectedReply = `SIMULATED reply from ${agentName} in ${slug}: received "${message}"`;
+  await page.evaluate((fault) => { window.__H.fault = fault; window.__H.transport.length = 0; mountView("host"); }, fault);
+  const open = async () => {
+    await page.getByRole("heading", { name: "Open a workspace", exact: true }).waitFor();
+    await page.getByRole("button", { name: `Open ${slug}`, exact: true }).click();
+    await page.getByRole("heading", { name: `Choose an agent for ${slug}`, exact: true }).waitFor();
+    await page.getByRole("button", { name: `Chat with ${agentName}`, exact: true }).click();
+    await page.getByRole("heading", { name: `${slug} with ${agentName}`, exact: true }).waitFor();
+  };
+  await open();
+  step(record, `Hosted: Open ${slug}, choose ${agentName} from a list with decoy workspaces and agents`);
+  await page.getByLabel("Message", { exact: true }).fill(message);
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  const messages = page.getByRole("list", { name: "Messages", exact: true });
+  await messages.getByRole("listitem").filter({ hasText: expectedReply }).waitFor();
+  step(record, "Hosted: Send; the simulated reply arrives in the same thread");
+  await page.getByRole("button", { name: "Close thread", exact: true }).click();
+  await open();
+  const rows = await messages.getByRole("listitem").evaluateAll(items => items.map(item => ({ sender: item.querySelector("strong").textContent, text: item.textContent.slice(item.querySelector("strong").textContent.length + 2) })));
+  assert.deepEqual(rows, [{ sender: "You", text: message }, { sender: agentName, text: expectedReply }], "the reopened thread shows the persisted message and the matching reply");
+  const { transport, store } = await page.evaluate(() => ({ transport: window.__H.transport, store: window.__H.store }));
+  const sends = transport.filter(entry => entry.kind === "chat.send");
+  assert.deepEqual(sends, [{ kind: "chat.send", workspace: slug, agent: SCOUT, text: message }], "exactly one send, to the prepared workspace and agent");
+  assert.deepEqual(store[`${slug}/${SCOUT}`].map(entry => entry.sender), [OWNER, SCOUT], "persisted senders are the owner then the chosen agent");
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= viewport.width);
+  step(record, "Hosted: Close thread and reopen; persisted sender and matching reply are shown again");
+  return {
+    simulated: "reply text is derived by the disposable host from the workspace, agent and text in the recorded send; no relay, daemon or provider",
+    decoyWorkspaces: ["scratch", "team-main-old"], decoyAgents: ["Ranger", "Scout Archive"],
+    workspace: slug, agent: agentName,
+    send: { ...sends[0], text: sends[0].text.replace(message.split(" ").pop(), "<nonce>") },
+    reopenedThread: rows.map(row => ({ sender: row.sender, text: row.text.replaceAll(message.split(" ").pop(), "<nonce>") })),
+    persistedSenders: store[`${slug}/${SCOUT}`].map(entry => (entry.sender === OWNER ? "owner" : "chosen agent")),
+    transportKinds: transport.map(entry => entry.kind),
+  };
+}
+
+// Keyboard evidence: what the browser itself focused, and where it is on screen.
+const focusNow = () => page.evaluate(() => {
+  const el = document.activeElement;
+  if (!el || el === document.body) return { tag: "body" };
+  const r = el.getBoundingClientRect();
+  return { tag: el.tagName.toLowerCase(), type: el.getAttribute("type"), name: el.getAttribute("aria-label") ?? el.textContent.trim(), checked: el.checked,
+    rect: { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height }, viewport: { width: innerWidth, height: innerHeight } };
+});
+function inView(stop, what) {
+  const { rect, viewport } = stop;
+  assert.ok(rect, `${what}: an element has focus`);
+  assert.ok(rect.width > 0 && rect.height > 0, `${what}: nonzero bounds ${JSON.stringify(rect)}`);
+  assert.ok(rect.top >= 0 && rect.bottom <= viewport.height, `${what}: inside the viewport vertically ${JSON.stringify(rect)} of ${viewport.height}`);
+  assert.ok(rect.left >= 0 && rect.right <= viewport.width, `${what}: inside the viewport horizontally ${JSON.stringify(rect)} of ${viewport.width}`);
+}
+const round = (stop) => ({ element: stop.name, tag: stop.tag, bounds: Object.fromEntries(Object.entries(stop.rect).map(([k, v]) => [k, Math.round(v)])), viewport: stop.viewport });
+// Natural Tab presses only; every stop on the way must itself be on screen.
+async function tabTo(name, max) {
+  const stops = [];
+  for (let i = 0; i < max; i++) {
+    await page.keyboard.press("Tab");
+    const stop = await focusNow();
+    inView(stop, `Tab stop ${i + 1} (${stop.name})`);
+    stops.push(stop);
+    if (stop.name === name) return { stop, tabs: i + 1, passed: stops.slice(0, -1).map(s => s.name) };
+  }
+  assert.fail(`Tab did not reach ${name} within ${max} presses; saw ${JSON.stringify(stops.map(s => s.name))}`);
+}
+
+// A returning, enrolled owner whose grant has no Manage channel members.
+const seedReturning = () => page.evaluate(({ gateway, team, scout }) => {
+  const F = window.__F;
+  F.identity = { source: "saved", pubkey: "a1".repeat(32) }; F.admission = "admitted"; F.gatewayState = "ready";
+  F.gateway = { pubkey: gateway, admitted: true, permissions: ["channel-create"] };
+  F.profile = { stored: true, github_token: true, git_signing_key: true, via_profile: true, op_token: true, git_name: "Ada Fixture", git_email: "ada@example.test", models: [], paseo_via_profile: false, paseo_op_token: false, paseo_github_read_token: false };
+  F.channels = [{ channel_id: team, name: "team", private: true, solo: true, type: "stream" }]; F.agents = [{ pubkey: scout, name: "Scout" }];
+  F.granted = ["channel-create"];
+}, { gateway: GATEWAY, team: TEAM, scout: SCOUT });
+
+// An enrolled owner with a prepared workspace: the state the fresh journey ends in.
+const seedReady = () => page.evaluate(({ gateway, team, scout }) => {
+  const F = window.__F;
+  F.identity = { source: "saved", pubkey: "a1".repeat(32) }; F.admission = "admitted"; F.gatewayState = "ready";
+  F.gateway = { pubkey: gateway, admitted: true, permissions: [] };
+  F.profile = { stored: true, github_token: true, git_signing_key: true, via_profile: true, op_token: true, git_name: "Ada Fixture", git_email: "ada@example.test", models: [], paseo_via_profile: false, paseo_op_token: false, paseo_github_read_token: false };
+  F.channels = [{ channel_id: team, name: "team", private: true, solo: true, type: "stream" }]; F.agents = [{ pubkey: scout, name: "Scout" }];
+  F.workspaces = [{ slug: "team-main", directory: "team-main", channel: team, shared: false, sources: [] }];
+  F.readyWorkspace = { slug: "team-main", directory: "team-main", channel: team, shared: false, agent: { pubkey: scout, name: "Scout" } };
+  mountView("personal");
+}, { gateway: GATEWAY, team: TEAM, scout: SCOUT });
 
 for (const [device, viewport] of Object.entries(VIEWPORTS)) {
   test(`${device} ${viewport.width}x${viewport.height}: fresh enrollment from zero channels to Ready, then the simulated hosted reply`, { skip }, async () => {
@@ -251,30 +406,34 @@ for (const [device, viewport] of Object.entries(VIEWPORTS)) {
       const readyText = await bodyText();
       assert.match(readyText, /On the hosted daemon, open team-main and choose Scout\./);
       step(record, "On the hosted daemon, open team-main and choose Scout.");
-      // Hosted side: the owner opens the workspace, picks the agent and a fixture shows a SIMULATED reply.
-      await page.evaluate(() => { window.__F.granted = ["channel-members"]; mountView("hosted"); });
-      await page.getByLabel("Channel", { exact: true }).waitFor();
-      await page.evaluate(() => { const p = document.createElement("div"); p.className = "simulated"; p.id = "simulated-reply"; p.textContent = "SIMULATED fixture reply from Scout. Nothing was delivered by a real relay, daemon or provider."; document.body.append(p); });
-      assert.match(await page.locator("#simulated-reply").innerText(), /^SIMULATED/);
-      step(record, "Hosted: People in channels shows #team; reply is a labelled simulation, not real delivery");
+      const chat = await firstChat(viewport, record, device);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= viewport.width);
-      evidence[device] = { ...(evidence[device] ?? {}), viewport, fresh: record };
+      evidence[device] = { ...(evidence[device] ?? {}), viewport, fresh: record, chat };
     } finally { await browser.close(); }
   });
+
+  for (const fault of ["wrongWorkspace", "wrongAgent", "omitSend", "dropPersist"]) {
+    test(`${device} ${viewport.width}x${viewport.height}: negative control, hosted first chat fails when ${fault}`, { skip }, async () => {
+      await open(viewport);
+      try {
+        await seedReady();
+        await page.getByText("Ready: open your workspace to start a chat.").waitFor();
+        page.setDefaultTimeout(1500);
+        await assert.rejects(() => firstChat(viewport, [], device, fault), (error) => {
+          if (process.env.JOURNEY_DEBUG) console.log("NEGATIVE", fault, error.name, String(error.message).split("\n")[0].slice(0, 160));
+          // A failed proof, not a typo in the harness.
+          return error.name === "AssertionError" || error.name === "TimeoutError";
+        }, `${fault} must fail the first-chat proof`);
+      } finally { await browser.close(); }
+    });
+  }
 
   test(`${device} ${viewport.width}x${viewport.height}: Missing permission -> Review permissions from expanded management -> save -> hosted Refresh`, { skip }, async () => {
     await open(viewport);
     const record = [];
     try {
-      // A returning, enrolled owner whose grant has no Manage channel members.
-      await page.evaluate(({ gateway, team, scout }) => {
-        const F = window.__F;
-        F.identity = { source: "saved", pubkey: "a1".repeat(32) }; F.admission = "admitted"; F.gatewayState = "ready";
-        F.gateway = { pubkey: gateway, admitted: true, permissions: ["channel-create"] };
-        F.profile = { stored: true, github_token: true, git_signing_key: true, via_profile: true, op_token: true, git_name: "Ada Fixture", git_email: "ada@example.test", models: [], paseo_via_profile: false, paseo_op_token: false, paseo_github_read_token: false };
-        F.channels = [{ channel_id: team, name: "team", private: true, solo: true, type: "stream" }]; F.agents = [{ pubkey: scout, name: "Scout" }];
-        F.granted = ["channel-create"]; mountView("hosted");
-      }, { gateway: GATEWAY, team: TEAM, scout: SCOUT });
+      await seedReturning();
+      await page.evaluate(() => mountView("hosted"));
       const denial = page.locator(".card").filter({ hasText: "Missing permission" }).first();
       await denial.waitFor();
       const denialText = await denial.innerText();
@@ -284,47 +443,47 @@ for (const [device, viewport] of Object.entries(VIEWPORTS)) {
       const box = await denial.boundingBox();
       step(record, "Hosted People in channels: Missing permission, path and Refresh together", { height: Math.round(box.height), width: Math.round(box.width) });
       if (evidenceDir) { await mkdir(evidenceDir, { recursive: true }); await denial.screenshot({ path: join(evidenceDir, `hosted-permission-missing-${device}.png`) }); }
-      // Personal host: expanded management panels sit above Credentials & API keys.
+      // Personal host, keyboard only, on a fresh page so no screenshot or earlier scroll positions the page.
+      // Nothing here calls focus(), scrolls, or uses a locator action; the browser moves focus and scroll itself.
+      await browser.close();
+      await open(viewport);
+      await seedReturning();
       await page.evaluate(() => mountView("personal"));
-      await click("Manage channels and agents");
-      await page.getByText("Agents in channels").first().waitFor();
-      const shortcut = page.getByRole("button", { name: "Review permissions", exact: true }).first();
-      await shortcut.scrollIntoViewIfNeeded();
-      await shortcut.click();
-      const toggle = page.getByLabel("Manage channel members", { exact: true });
-      await toggle.waitFor();
-      const where = await page.evaluate(() => {
-        const rect = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right }; };
-        const button = [...document.querySelectorAll("button")].find(b => b.textContent === "Hide permissions");
-        const box = document.querySelector('input[aria-label="Manage channel members"]');
-        const credentials = [...document.querySelectorAll("button")].find(b => b.textContent === "Edit enrollment and credentials");
-        return { shortcut: rect(button), toggle: rect(box), credentials: rect(credentials), innerHeight: innerHeight, innerWidth: innerWidth };
-      });
-      // The switch is right under the shortcut and not a section away below the expanded panels.
-      assert.ok(where.toggle.top > where.shortcut.top, "the switch follows the shortcut");
-      assert.ok(where.toggle.top - where.shortcut.top < where.innerHeight, `the switch is within one screen of the shortcut (${Math.round(where.toggle.top - where.shortcut.top)}px)`);
-      assert.ok(where.credentials.top > where.toggle.top, "the credentials section is below the inline form, not the other way round");
-      assert.ok(where.toggle.left >= 0 && where.toggle.right <= where.innerWidth, "inside the viewport horizontally");
-      // Keyboard focus reaches the switch from the shortcut without leaving the form.
-      // The same control now reads Hide permissions; focus starts there.
-      await page.getByRole("button", { name: "Hide permissions", exact: true }).first().focus();
-      let reached = null;
-      for (let i = 0; i < 6 && reached !== "Manage channel members"; i++) { await page.keyboard.press("Tab"); reached = await page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.textContent); }
-      assert.equal(reached, "Manage channel members", "Tab from the shortcut reaches the switch within a few stops");
+      await page.getByRole("button", { name: "Manage channels and agents", exact: true }).waitFor({ state: "attached" });
+      const keyboard = {};
+      const manage = await tabTo("Manage channels and agents", 150);
+      keyboard.tabStopsFromTopToManage = manage.tabs;
+      await page.keyboard.press("Enter");
+      await page.getByText("Agents in channels").first().waitFor({ state: "attached" });
+      const afterManage = await focusNow();
+      assert.equal(afterManage.name, "Hide channel and agent tools", "focus stays on the management control, now expanded");
+      inView(afterManage, "management control after expanding");
+      const review = await tabTo("Review permissions", 4);
+      keyboard.reviewPermissions = round(review.stop);
+      await page.keyboard.press("Enter");
+      const afterReview = await focusNow();
+      assert.deepEqual([afterReview.tag, afterReview.name], ["button", "Hide permissions"], "right after Review permissions, focus is on that same control, now Hide permissions");
+      inView(afterReview, "Hide permissions right after activation");
+      keyboard.afterActivation = round(afterReview);
+      const toggleStop = await tabTo("Manage channel members", 6);
+      assert.deepEqual([toggleStop.stop.tag, toggleStop.stop.type], ["input", "checkbox"]);
+      assert.equal(toggleStop.stop.checked, false, "the permission starts off");
+      keyboard.switch = { ...round(toggleStop.stop), tabsFromShortcut: toggleStop.tabs, passed: toggleStop.passed };
       await page.keyboard.press("Space");
-      assert.equal(await toggle.isChecked(), true);
+      const toggled = await focusNow();
+      assert.equal(toggled.name, "Manage channel members", "focus stays on the switch after Space");
+      assert.equal(toggled.checked, true, "Space turned the switch on");
       // A mixed change is shown truthfully before saving, with an accessible save action.
-      const save = page.getByRole("button", { name: "Save permissions", exact: true });
-      assert.ok(await save.isVisible());
       assert.match(await bodyText(), /Right now it can [^]*After saving it could[^]*delegation stays active and your agents’ prompts are unchanged/);
-      await save.scrollIntoViewIfNeeded();
-      const saveBox = await save.boundingBox();
-      assert.ok(saveBox.width >= 44 || viewport.width > 600, "the save action is a real tap target");
-      step(record, "Review permissions: switch and Save permissions render inline under the shortcut", {
-        switchBelowShortcutPx: Math.round(where.toggle.top - where.shortcut.top), innerHeight: where.innerHeight, tabReachedSwitch: true,
-      });
+      const saveStop = await tabTo("Save permissions", 6);
+      assert.equal(saveStop.stop.tag, "button");
+      inView(saveStop.stop, "Save permissions before activation");
+      assert.ok(saveStop.stop.rect.width >= 44 || viewport.width > 600, "the save action is a real tap target");
+      keyboard.save = { ...round(saveStop.stop), tabsFromSwitch: saveStop.tabs, passed: saveStop.passed };
+      step(record, "Review permissions by keyboard: Tab reaches the switch, Space turns it on, Tab reaches Save permissions, all focused inside the viewport", { keyboard });
+      // Screenshots may scroll, so they come only after every focus and bounds assertion above.
       if (evidenceDir) await page.locator(".card").filter({ has: page.getByLabel("Manage channel members", { exact: true }) }).first().screenshot({ path: join(evidenceDir, `review-permissions-inline-${device}.png`) });
-      await save.click();
+      await page.keyboard.press("Enter");
       await page.waitForFunction(() => window.__F.starts.length === 1);
       assert.deepEqual(await page.evaluate(() => window.__F.starts[0].gatewayPermissions), ["channel-create", "channel-members"]);
       assert.deepEqual(await page.evaluate(() => window.__F.starts[0].credentials), {});
@@ -351,7 +510,10 @@ after(async () => {
     simulated: true,
     notes: [
       "Disposable fixture: in-memory rpc, plain React DOM host UI. No relay, daemon, provider, grant, credential or agent reply is real.",
-      "The hosted reply is a placeholder drawn by the harness; it is not evidence of delivery.",
+      "Simulated: the host's Open workspace / choose agent / thread chrome, the hosted daemon and the reply. The reply is derived by the fixture from the workspace, agent and text of the recorded send; it is not evidence of delivery.",
+      "Real: the bundled Setup, Agents in channels and People in channels code, Chromium layout, Tab order and focus. Keyboard section uses only Tab, Space and Enter presses: no focus(), scrolling or locator actions; screenshots are taken after the assertions.",
+      "Negative controls (not in this file): wrong Open destination, wrong agent, an inert Send and a daemon that drops the owner message each fail the first-chat proof.",
+      "Gaps: no live relay, daemon, provider, account or Paseo host was used; the host chrome is a stand-in and its checkbox is native, not Paseo's switch; WebKit/Firefox and screen readers were not run.",
     ],
     evidence,
   }, null, 2) + "\n");

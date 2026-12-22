@@ -256,8 +256,9 @@ with your operator, then choose **Enable setup**.
    workspace and select the agent in a new conversation. Send a short question.
    Reopen the thread and confirm the agent’s reply. See
    [First conversation](#first-conversation). The fixture evidence for this path
-   ([Setup README](paseo-setup/README.md#journey-check)) draws the reply itself,
-   so it proves labels and order, not delivery.
+   ([Setup README](paseo-setup/README.md#journey-check)) drives a disposable
+   host and derives a simulated reply from the recorded send, so it
+   proves labels and order, not delivery.
 
 If you lose a device or share a pairing link accidentally, contact the operator
 to revoke its access. Never paste keys, codes or setup logs in chat.

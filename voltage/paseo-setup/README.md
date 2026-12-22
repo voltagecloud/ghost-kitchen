@@ -142,15 +142,29 @@ channels and People in channels in headless Chromium at a 390x844 phone and a
 host UI. It runs (1) a brand-new owner from **Create identity** through **Run
 setup**, pairing, **Refresh Ghost Kitchen access and channels** for an unknown
 read, **Open channels and agents**, **Deploy starter team**, **Prepare a
-workspace** and **Ready**, then the hosted People in channels view; and (2)
-hosted **Missing permission**, personal-host **Manage channels and agents →
-Review permissions** (the switch is within one screen of the shortcut, reachable
-with Tab, **Save permissions** posts only the grant) and hosted **Refresh**
-recovering. The hosted reply is a placeholder the harness draws and labels
-`SIMULATED`; no relay, daemon, provider or agent is involved, so the check
-proves labels, order, layout and request shape, not delivery. It skips without
-`PASEO_PHONE_PLAYWRIGHT`. Set `PASEO_JOURNEY_EVIDENCE` to a directory to rewrite
-`evidence/` (sanitized `onboarding-journey.json` and focused screenshots).
+workspace** and **Ready**; then, from the workspace and agent that Ready names,
+the hosted chat: **Open** the workspace in a list with decoy workspaces, choose
+the agent among decoy agents, type a unique message, **Send**, **Close thread**,
+reopen and check the persisted sender and the matching reply; and (2) hosted
+**Missing permission**, then on the personal host, with the keyboard only,
+**Manage channels and agents** → **Review permissions** → Tab to **Manage channel
+members** → Space → Tab to **Save permissions** → Enter, and hosted **Refresh**
+recovering. The check never calls `focus()`, scrolls or uses a locator action in
+that section; after every keypress it reads `document.activeElement` and asserts
+the right element with nonzero bounds inside the viewport on both axes, including
+**Save permissions** before it is activated. Screenshots come after the
+assertions.
+
+The hosted chat is simulated: a disposable host and daemon stand in for Paseo's
+own Open workspace chrome, send through a recorded transport, and derive a
+`SIMULATED` reply from the workspace, agent and text of that recorded send.
+Negative controls prove that a wrong Open destination, a wrong agent, an inert
+Send and a daemon that drops the message each fail. No relay, daemon, provider or
+agent is involved, so the check proves labels, order, layout, focus and request
+shape, not delivery. It skips without `PASEO_PHONE_PLAYWRIGHT`. Set
+`PASEO_JOURNEY_EVIDENCE` to a directory to rewrite `evidence/` (sanitized
+`onboarding-journey.json` and focused screenshots). The prefix needs
+`react-dom`, `esbuild`, `zod` and `@getpaseo/plugin`.
 
 ```sh
 PASEO_TEST_PREFIX=<prefix> PASEO_PHONE_PLAYWRIGHT=<playwright-core> \
