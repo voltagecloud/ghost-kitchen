@@ -883,14 +883,20 @@ pub(crate) async fn resolve_binding(
         )
         .await
         .map_err(|_| {
-            tracing::warn!("connector inventory exceeded the route deadline");
-            Refusal::Inventory.reply(None)
-        })?
-        .map_err(|err| err.reply(None))?;
+            crate::connectors::Check::Unverified(
+                required.clone(),
+                crate::connectors::ProbeError::Timeout,
+            )
+            .reply(namespace)
+        })??;
         // A probe may overlap an owner changing the pool or reconnecting.
         let latest = Store::load(client.clone(), namespace, saved.owner).await?;
         if latest.revision != store.revision {
-            return Err(Refusal::Inventory.reply(None));
+            return Err(crate::connectors::Check::Unverified(
+                required.clone(),
+                crate::connectors::ProbeError::RoutingChanged,
+            )
+            .reply(namespace));
         }
         pooling.pool = &filtered;
     }

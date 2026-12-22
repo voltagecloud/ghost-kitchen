@@ -494,13 +494,7 @@ pub(super) async fn drain(
             // concurrent desktop recovery won, and the retry's ordinary
             // deploy reuses its replacement.
             if gives_up(&result, code, pending.attempts) {
-                pending.notice = Some(failure_notice_with_reset(
-                    identity,
-                    &event,
-                    code,
-                    result["error"].as_str(),
-                    result["resets_at"].as_u64(),
-                )?);
+                pending.notice = Some(failure_notice_from_reply(identity, &event, code, &result)?);
             } else {
                 pending.retry_at = Timestamp::now().as_secs() + 5 * u64::from(pending.attempts);
             }
@@ -608,20 +602,23 @@ pub(super) fn failure_notice(
     code: &str,
     reason: Option<&str>,
 ) -> Result<Event, Error> {
-    failure_notice_with_reset(identity, event, code, reason, None)
+    failure_notice_from_reply(identity, event, code, &json!({"error":reason}))
 }
 
 /// [`failure_notice`], adding the earliest reset when every work account is
 /// exhausted.
-fn failure_notice_with_reset(
+fn failure_notice_from_reply(
     identity: &Identity,
     event: &Event,
     code: &str,
-    reason: Option<&str>,
-    resets_at: Option<u64>,
+    reply: &serde_json::Value,
 ) -> Result<Event, Error> {
     let (channel, root) = conversation(identity, event)?;
-    let mut text = notice_text(code, reason);
+    let mut text = match crate::connectors::notice(reply) {
+        Some(message) => format!("I did not start: {message}"),
+        None => notice_text(code, reply["error"].as_str()),
+    };
+    let resets_at = reply["resets_at"].as_u64();
     if let (true, Some(reset)) = (code == "work_accounts_exhausted", resets_at) {
         let now = Timestamp::now().as_secs();
         text.push_str(&format!(

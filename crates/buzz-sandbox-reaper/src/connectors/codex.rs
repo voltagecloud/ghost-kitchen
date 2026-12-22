@@ -19,16 +19,13 @@ use tokio::{
     time::timeout,
 };
 
-use super::{App, Apps, Inventory};
+use super::{App, Catalog, Inventory, Probe, ProbeError, State};
 use crate::{codex_broker_k8s::WorkAccountCodexBroker, codex_login::Tokens, work_accounts::Stored};
 
-// A cold app/list call can take 30s and the catalog can exceed 5,000
-// entries. Bound both one JSON frame and the entire response stream.
+// Bound both individual frames and the stream including notifications.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(48);
 const MAX_FRAME: u64 = 2 * 1024 * 1024;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
-const PAGE_SIZE: u32 = 512;
-const MAX_PAGES: u32 = 32;
 
 pub(super) struct Codex {
     broker: Arc<WorkAccountCodexBroker>,
@@ -45,16 +42,10 @@ impl Codex {
 }
 
 impl Inventory for Codex {
-    fn list<'a>(
-        &'a self,
-        namespace: &'a str,
-        account: &'a Stored,
-    ) -> BoxFuture<'a, Result<Apps, ()>> {
+    fn list<'a>(&'a self, namespace: &'a str, account: &'a Stored) -> BoxFuture<'a, Probe> {
         Box::pin(async move {
-            let _permit = self.slots.acquire().await.map_err(|_| ())?;
-            let grant = account.codex_grant().ok_or_else(|| {
-                tracing::warn!("connector inventory requires a brokered account");
-            })?;
+            let _permit = self.slots.acquire().await.map_err(|_| ProbeError::Server)?;
+            let grant = account.codex_grant().ok_or(ProbeError::Login)?;
             let login = self
                 .broker
                 .inventory_login(
@@ -64,10 +55,8 @@ impl Inventory for Codex {
                     chrono::Utc::now().timestamp(),
                 )
                 .await
-                .map_err(|_| tracing::warn!("connector inventory login unavailable"))?;
-            run(Path::new("/usr/local/bin/codex"), &login)
-                .await
-                .inspect_err(|_| tracing::warn!("connector inventory probe failed"))
+                .map_err(|_| ProbeError::Login)?;
+            run(Path::new("/usr/local/bin/codex"), &login).await
         })
     }
 }
@@ -79,19 +68,19 @@ struct Auth<'a> {
     last_refresh: String,
 }
 
-async fn run(binary: &Path, login: &Tokens) -> Result<Apps, ()> {
+async fn run(binary: &Path, login: &Tokens) -> Probe {
     let home = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .prefix("buzz-apps-")
         .tempdir_in("/dev/shm")
-        .map_err(|_| ())?;
+        .map_err(|_| ProbeError::Server)?;
     {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(home.path().join("auth.json"))
-            .map_err(|_| ())?;
+            .map_err(|_| ProbeError::Server)?;
         serde_json::to_writer(
             &mut file,
             &Auth {
@@ -100,8 +89,8 @@ async fn run(binary: &Path, login: &Tokens) -> Result<Apps, ()> {
                 last_refresh: chrono::Utc::now().to_rfc3339(),
             },
         )
-        .map_err(|_| ())?;
-        file.flush().map_err(|_| ())?;
+        .map_err(|_| ProbeError::Server)?;
+        file.flush().map_err(|_| ProbeError::Server)?;
     }
     let mut child = Command::new(binary)
         .args(["app-server", "--listen", "stdio://"])
@@ -115,97 +104,121 @@ async fn run(binary: &Path, login: &Tokens) -> Result<Apps, ()> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| ())?;
-    let output = child.stdout.take().ok_or(())?;
-    let input = child.stdin.take().ok_or(())?;
+        .map_err(|_| ProbeError::Server)?;
+    let output = child.stdout.take().ok_or(ProbeError::Server)?;
+    let input = child.stdin.take().ok_or(ProbeError::Server)?;
     let result = timeout(PROBE_TIMEOUT, inventory(output, input)).await;
-    child.kill().await.map_err(|_| ())?;
-    home.close().map_err(|_| ())?;
-    result.map_err(|_| tracing::warn!("connector inventory app server timed out"))?
+    child.kill().await.map_err(|_| ProbeError::Server)?;
+    home.close().map_err(|_| ProbeError::Server)?;
+    result.map_err(|_| ProbeError::Timeout)?
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Page {
-    data: Vec<Item>,
-    next_cursor: Option<String>,
+struct Installed {
+    apps: Vec<Item>,
 }
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Item {
-    name: String,
-    is_accessible: bool,
-    is_enabled: bool,
+    id: String,
+    runtime_name: Option<String>,
+    enabled: bool,
+    callable: bool,
 }
 
-async fn inventory(
-    output: impl AsyncRead + Unpin,
-    mut input: impl AsyncWrite + Unpin,
-) -> Result<Apps, ()> {
-    // Both notifications and replies count against the common byte cap.
+impl Item {
+    fn app(&self) -> Option<App> {
+        // The runtime name is optional. These are app_ids from the official
+        // Codex plugin manifests, not plugin slugs or marketplace titles.
+        match self.id.as_str() {
+            "connector_2128aebfecb84f64a069897515042a44" => Some(App::Gmail),
+            "connector_5f3c8c41a1e54ad7a76272c89e2554fa" => Some(App::GoogleDrive),
+            "asdk_app_69a1d78e929881919bba0dbda1f6436d" => Some(App::Slack),
+            "asdk_app_6a025f63da4081918e377c25a7481614" => Some(App::Grain),
+            "asdk_app_69fcc3b7582c81918df4ffae40cb7204" => Some(App::DocuSign),
+            "asdk_app_697acb8e53d88191bf7a79e62012ae14" => Some(App::HubSpot),
+            _ => App::named(self.runtime_name.as_deref()?),
+        }
+    }
+
+    fn state(&self) -> State {
+        if !self.enabled {
+            State::Disabled
+        } else if !self.callable {
+            State::NoCallableTool
+        } else {
+            State::Ready
+        }
+    }
+}
+
+async fn inventory(output: impl AsyncRead + Unpin, mut input: impl AsyncWrite + Unpin) -> Probe {
     let mut reader = BufReader::new(output.take(MAX_BYTES));
     let mut line = Vec::new();
-    let mut apps = Apps::new();
-    let mut cursor = None;
-    for id in 0..=MAX_PAGES {
-        let request = if id == 0 {
-            // Otherwise each page can also emit the ENTIRE directory as a
-            // notification. Only the correlated, paged replies are used.
-            json!({"id":0,"method":"initialize","params":{
-                "clientInfo":{"name":"buzz_inventory","version":env!("CARGO_PKG_VERSION")},
-                "capabilities":{"optOutNotificationMethods":["app/list/updated"]}
-            }})
-        } else {
-            json!({"id":id,"method":"app/list","params":{"cursor":cursor,"limit":PAGE_SIZE,"forceRefetch":id==1}})
-        };
+    let mut rpc = async |id: u32, method: &str, params: Value| {
+        let request = json!({"id":id,"method":method,"params":params});
         input
             .write_all(format!("{request}\n").as_bytes())
             .await
-            .map_err(|_| ())?;
-        let mut message = loop {
+            .map_err(|_| ProbeError::Server)?;
+        loop {
             line.clear();
             (&mut reader)
                 .take(MAX_FRAME)
                 .read_until(b'\n', &mut line)
                 .await
-                .map_err(|_| ())?;
+                .map_err(|_| ProbeError::Server)?;
             if line.last() != Some(&b'\n') {
-                tracing::warn!("connector inventory stream ended or exceeded its byte limit");
-                return Err(());
+                return Err(ProbeError::InvalidReply);
             }
-            let value: Value = serde_json::from_slice(&line).map_err(|_| ())?;
+            let mut value: Value =
+                serde_json::from_slice(&line).map_err(|_| ProbeError::InvalidReply)?;
             if value.get("id").is_none() && value.get("method").is_some() {
                 continue;
             }
-            if value["id"] != id || value.get("error").is_some() || !value["result"].is_object() {
-                tracing::warn!(
-                    "connector inventory app server rejected the request or sent an invalid reply"
-                );
-                return Err(());
+            if value["id"] != id {
+                return Err(ProbeError::InvalidReply);
             }
-            break value;
-        };
-        if id == 0 {
-            input
-                .write_all(b"{\"method\":\"initialized\"}\n")
-                .await
-                .map_err(|_| ())?;
-            continue;
+            if value.get("error").is_some() {
+                return Err(if id == 1 {
+                    ProbeError::Refresh
+                } else {
+                    ProbeError::Server
+                });
+            }
+            if !value["result"].is_object() {
+                return Err(ProbeError::InvalidReply);
+            }
+            if id == 0 {
+                input
+                    .write_all(b"{\"method\":\"initialized\"}\n")
+                    .await
+                    .map_err(|_| ProbeError::Server)?;
+            }
+            return Ok(value["result"].take());
         }
-        let page: Page = serde_json::from_value(message["result"].take()).map_err(|_| ())?;
-        apps.extend(
-            page.data
-                .into_iter()
-                .filter(|item| item.is_accessible && item.is_enabled)
-                .filter_map(|item| App::named(&item.name)),
-        );
-        cursor = page.next_cursor;
-        if cursor.is_none() {
-            return Ok(apps);
+    };
+    rpc(
+        0,
+        "initialize",
+        json!({"clientInfo":{"name":"buzz_inventory","version":env!("CARGO_PKG_VERSION")}}),
+    )
+    .await?;
+    // A directory entry is not evidence of a callable tool. Ask the
+    // worker's pinned CLI to refresh the hosted runtime without a thread.
+    let result = rpc(1, "app/installed", json!({"forceRefresh":true})).await?;
+    let installed: Installed =
+        serde_json::from_value(result).map_err(|_| ProbeError::InvalidReply)?;
+    let mut apps = Catalog::new();
+    for item in installed.apps {
+        if let Some(app) = item.app() {
+            let state = item.state();
+            let prior = apps.entry(app).or_insert(state);
+            *prior = (*prior).max(state);
         }
     }
-    tracing::warn!("connector inventory exceeded its page limit");
-    Err(())
+    Ok(apps)
 }
 
 #[cfg(test)]
@@ -213,15 +226,33 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn lists_accessible_enabled_apps_across_pages_and_sends_no_tool_calls() {
-        let responses = r#"{"id":0,"result":{}}
-{"method":"app/list/updated","params":{}}
-{"id":1,"result":{"data":[{"name":"Slack","isAccessible":false,"isEnabled":true},{"name":"Google Drive","isAccessible":true,"isEnabled":false},{"name":"Gmail","isAccessible":true,"isEnabled":true}],"nextCursor":"next"}}
-{"id":2,"result":{"data":[{"name":"HubSpot","isAccessible":true,"isEnabled":true}],"nextCursor":null}}
-"#;
+    async fn refreshes_only_installed_tools_and_matches_optional_runtime_names() {
+        let items = json!([
+            {"id":"asdk_app_6a025f63da4081918e377c25a7481614","runtimeName":null,"enabled":true,"callable":true},
+            {"id":"asdk_app_69fcc3b7582c81918df4ffae40cb7204","runtimeName":"Docusign eSignature","enabled":true,"callable":true},
+            {"id":"other","runtimeName":"Adzviser HubSpot","enabled":true,"callable":true},
+            {"id":"workspace","runtimeName":"Slack","enabled":true,"callable":false},
+            {"id":"drive","runtimeName":"Google Drive","enabled":false,"callable":false},
+            {"id":"gmail","runtimeName":"Gmail","enabled":true,"callable":true}
+        ]);
+        let responses = format!(
+            r#"{{"id":0,"result":{{}}}}
+{{"method":"notification","params":{{}}}}
+{{"id":1,"result":{{"apps":{items}}}}}
+"#
+        );
         let mut sent = Vec::new();
         let apps = inventory(responses.as_bytes(), &mut sent).await.unwrap();
-        assert_eq!(apps, Apps::from([App::Gmail, App::HubSpot]));
+        assert_eq!(
+            apps,
+            Catalog::from([
+                (App::Grain, State::Ready),
+                (App::DocuSign, State::Ready),
+                (App::Gmail, State::Ready),
+                (App::Slack, State::NoCallableTool),
+                (App::GoogleDrive, State::Disabled),
+            ])
+        );
         let text = String::from_utf8(sent).unwrap();
         let requests: Vec<Value> = text
             .lines()
@@ -232,45 +263,41 @@ mod tests {
                 .iter()
                 .map(|r| r["method"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["initialize", "initialized", "app/list", "app/list"]
+            ["initialize", "initialized", "app/installed"]
         );
-        assert_eq!(requests[2]["params"]["forceRefetch"], true);
-        assert_eq!(
-            requests[0]["params"]["capabilities"]["optOutNotificationMethods"],
-            json!(["app/list/updated"])
-        );
-        assert_eq!(requests[2]["params"]["limit"], PAGE_SIZE);
-        assert_eq!(requests[3]["params"]["cursor"], "next");
+        assert_eq!(requests[2]["params"]["forceRefresh"], true);
     }
 
     #[tokio::test]
-    async fn large_directory_finds_a_last_page_app_and_refuses_truncation() {
-        let mut replies = String::from("{\"id\":0,\"result\":{}}\n");
-        let other = json!({"name":"Other","isEnabled":true,"isAccessible":true,"description":"x".repeat(950)});
-        for id in 1..=10 {
-            let mut page = vec![other.clone(); PAGE_SIZE as usize];
-            if id == 10 {
-                page.last_mut().unwrap()["name"] = json!("DocuSign");
-            }
-            let cursor = (id < 10).then(|| id.to_string());
-            let reply = json!({"id":id,"result":{"data":page,"nextCursor":cursor}});
-            replies.push_str(&reply.to_string());
-            replies.push('\n');
+    async fn invalid_or_failed_refresh_never_returns_a_partial_inventory() {
+        for (response, expected) in [
+            (
+                r#"{"id":1,"error":{"message":"private"}}"#,
+                ProbeError::Refresh,
+            ),
+            (
+                r#"{"id":1,"result":{"apps":[{"id":"a","enabled":true,"runtimeName":"Gmail"}]}}"#,
+                ProbeError::InvalidReply,
+            ),
+            (r#"{"id":5,"result":{"apps":[]}}"#, ProbeError::InvalidReply),
+            (r#"{"id":1,"result":{"apps":["#, ProbeError::InvalidReply),
+        ] {
+            let messages = format!("{{\"id\":0,\"result\":{{}}}}\n{response}\n");
+            assert_eq!(
+                inventory(messages.as_bytes(), Vec::new()).await,
+                Err(expected)
+            );
         }
-        assert!(replies.len() > 4 * 1024 * 1024);
-        assert_eq!(
-            inventory(replies.as_bytes(), Vec::new()).await.unwrap(),
-            Apps::from([App::DocuSign])
-        );
-        let truncated = &replies.as_bytes()[..replies.len() - 1];
-        assert!(inventory(truncated, Vec::new()).await.is_err());
         let oversized = vec![b' '; MAX_FRAME as usize + 1];
-        assert!(inventory(oversized.as_slice(), Vec::new()).await.is_err());
+        assert_eq!(
+            inventory(oversized.as_slice(), Vec::new()).await,
+            Err(ProbeError::InvalidReply)
+        );
     }
 
     #[tokio::test]
-    #[ignore = "uses the operator's signed-in local Codex CLI for a read-only directory check"]
-    async fn local_codex_directory_fits_the_probe_limits() {
+    #[ignore = "uses the operator's signed-in local Codex CLI for a read-only installed tools check"]
+    async fn local_codex_installed_tools_refresh() {
         let scratch = tempfile::tempdir().unwrap();
         let mut child = Command::new("codex")
             .args(["app-server", "--listen", "stdio://"])
@@ -285,19 +312,6 @@ mod tests {
         let input = child.stdin.take().unwrap();
         let result = timeout(PROBE_TIMEOUT, inventory(output, input)).await;
         child.kill().await.unwrap();
-        assert!(matches!(result, Ok(Ok(_))));
-    }
-
-    #[tokio::test]
-    async fn partial_or_malformed_inventories_are_unknown() {
-        for response in [
-            r#"{"id":1,"error":{"message":"private"}}"#,
-            r#"{"id":1,"result":{"data":[{"name":"Gmail"}]}}"#,
-            r#"{"id":1,"result":{"data":[{"name":"Gmail","isAccessible":true,"isEnabled":true}],"nextCursor":"more"}}"#,
-            r#"{"id":5,"result":{"data":[]}}"#,
-        ] {
-            let messages = format!("{{\"id\":0,\"result\":{{}}}}\n{response}\n");
-            assert_eq!(inventory(messages.as_bytes(), Vec::new()).await, Err(()));
-        }
+        assert!(matches!(result, Ok(Ok(_))), "{result:?}");
     }
 }

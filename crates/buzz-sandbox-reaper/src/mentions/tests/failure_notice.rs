@@ -107,12 +107,11 @@ fn missing_reasons_and_other_failures_keep_existing_notices() {
 fn an_exhausted_list_shows_the_earliest_reset() {
     let (identity, event) = fixture();
     let reset = Timestamp::now().as_secs() + 3 * 24 * 60 * 60;
-    let notice = failure_notice_with_reset(
+    let notice = failure_notice_from_reply(
         &identity,
         &event,
         "work_accounts_exhausted",
-        None,
-        Some(reset),
+        &json!({"resets_at": reset}),
     )
     .unwrap();
     let expected = crate::continuation::reset_text(reset, Timestamp::now().as_secs());
@@ -145,4 +144,21 @@ fn duplicate_is_terminal_but_original_pickup_is_unknown() {
         .tags
         .iter()
         .any(|tag| tag.as_slice() == ["buzz-handoff-status", "unknown"]));
+}
+
+#[test]
+fn connector_notice_rebuilds_the_reason_without_echoing_untrusted_text() {
+    use crate::connectors::{App, Check, State};
+    let (identity, event) = fixture();
+    let mut reply = Check::Checked([(App::Grain, State::NoCallableTool)].into()).reply("fixture");
+    let expected = reply["error"].as_str().unwrap().to_owned();
+    reply["error"] = json!("private provider output");
+    let code = "work_account_apps_missing";
+    let signed = failure_notice_from_reply(&identity, &event, code, &reply).unwrap();
+    signed.verify().unwrap();
+    assert_eq!(signed.content, format!("I did not start: {expected}"));
+    assert!(signed.content.contains("Grain"));
+    reply["connector_check"] = json!({"checked":{"grain":"private output"}});
+    let safe = failure_notice_from_reply(&identity, &event, code, &reply).unwrap();
+    assert!(!safe.content.contains("private"));
 }

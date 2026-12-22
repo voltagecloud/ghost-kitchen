@@ -1,14 +1,19 @@
 //! Connector routing through signed launches and the worker scheduler.
 use super::*;
+use crate::connectors::{App, Catalog, Probe, ProbeError, State};
 use std::sync::Arc;
 
-struct ConnectorFixture(Result<crate::connectors::Apps, ()>);
+fn ready<const N: usize>(apps: [App; N]) -> Catalog {
+    apps.into_iter().map(|app| (app, State::Ready)).collect()
+}
+
+struct ConnectorFixture(Probe);
 impl crate::connectors::Inventory for ConnectorFixture {
     fn list<'a>(
         &'a self,
         namespace: &'a str,
         account: &'a Stored,
-    ) -> futures_util::future::BoxFuture<'a, Result<crate::connectors::Apps, ()>> {
+    ) -> futures_util::future::BoxFuture<'a, Probe> {
         assert_eq!(namespace, NAMESPACE);
         assert_eq!(account.id, codex_id());
         Box::pin(async { self.0.clone() })
@@ -25,7 +30,7 @@ fn connector_event(signer: &Keys, text: &str) -> Event {
         .unwrap()
 }
 
-fn enable_connectors(f: &mut Fixture, apps: Result<crate::connectors::Apps, ()>) {
+fn enable_connectors(f: &mut Fixture, apps: Probe) {
     f.manager.config.routing.connectors = crate::connectors::Routing {
         namespaces: [NAMESPACE.to_owned()].into(),
         inventory: Some(std::sync::Arc::new(ConnectorFixture(apps))),
@@ -53,7 +58,7 @@ async fn ask(f: &Fixture, event: &Event, key: &Keys) -> Value {
 #[tokio::test]
 async fn scheduled_gateway_keeps_delegation_without_interactive_discovery() {
     let mut f = fixture(Value::Null).await;
-    enable_connectors(&mut f, Ok([crate::connectors::App::Gmail].into()));
+    enable_connectors(&mut f, Ok(ready([crate::connectors::App::Gmail])));
     let event = scheduled();
     let gateway = delegation(Some(manager_keys().public_key()));
     let response = f.mention(&event, Some(&gateway)).await;
@@ -85,7 +90,7 @@ async fn connector_access_requires_a_live_parent_and_does_not_repin_or_post() {
     )
     .await
     .unwrap();
-    enable_connectors(&mut f, Ok([Gmail, HubSpot].into()));
+    enable_connectors(&mut f, Ok(ready([Gmail, HubSpot])));
     let event = connector_event(&owner(), "Do you have access to HubSpot or DocuSign?");
     let response = f.mention(&event, None).await;
     assert_eq!(response["ok"], true, "{response}");
@@ -109,17 +114,19 @@ async fn connector_access_requires_a_live_parent_and_does_not_repin_or_post() {
     );
     assert!(before == f.state.lock().unwrap().secrets);
     assert_eq!(f.state.lock().unwrap().sandboxes.len(), 1);
-    enable_connectors(&mut f, Ok([DocuSign].into()));
+    enable_connectors(&mut f, Ok(ready([DocuSign])));
     assert_eq!(
         ask(&f, &event, &key).await["verified_groups"],
         json!([["DocuSign"]])
     );
-    enable_connectors(&mut f, Err(()));
-    assert_eq!(
-        ask(&f, &event, &key).await["code"],
-        "connector_access_unverified"
+    enable_connectors(&mut f, Err(ProbeError::Refresh));
+    let failure = ask(&f, &event, &key).await;
+    assert_eq!(failure["code"], "connector_access_unverified");
+    assert!(failure["error"].as_str().unwrap().contains("refresh"));
+    enable_connectors(
+        &mut f,
+        Ok([(Grain, State::NoCallableTool), (DocuSign, State::Disabled)].into()),
     );
-    enable_connectors(&mut f, Ok(Default::default()));
     let empty = ask(&f, &event, &key).await;
     assert_eq!(empty["status"], "complete");
     assert_eq!(empty["verified_groups"], json!([]));
@@ -155,7 +162,7 @@ async fn connector_access_respects_owner_overrides_and_does_not_accept_an_accoun
     )
     .is_err());
     let mut f = fixture(json!([{"provider":"claude","account":claude_id()}])).await;
-    enable_connectors(&mut f, Ok([crate::connectors::App::Slack].into()));
+    enable_connectors(&mut f, Ok(ready([crate::connectors::App::Slack])));
     let event = connector_event(&owner(), "Which plugins do you have?");
     assert_eq!(f.mention(&event, None).await["ok"], true);
     let key = Keys::parse(&f.launch_env(&f.sandbox())["BUZZ_CODER_SECRET"]).unwrap();
@@ -208,7 +215,7 @@ async fn connectors_route_an_owner_or_gateway_mention_to_codex_with_the_same_per
     use crate::connectors::App::*;
     for (signer, delegated) in [(owner(), None), (gateway(), Some(delegation(None)))] {
         let mut f = fixture(Value::Null).await;
-        enable_connectors(&mut f, Ok([Gmail, HubSpot].into()));
+        enable_connectors(&mut f, Ok(ready([Gmail, HubSpot])));
         let event = connector_event(&signer, "@agent check Gmail and update HubSpot");
         let response = f.mention(&event, delegated.as_ref()).await;
         assert_eq!(response["ok"], true, "{response}");
@@ -230,7 +237,7 @@ async fn connectors_route_an_owner_or_gateway_mention_to_codex_with_the_same_per
         assert_eq!(pins[0].apps, [Gmail, HubSpot].into());
         assert_eq!(pins[0].thread_root, event.id.to_hex());
         // A later mention must keep the live pin without probing another account.
-        enable_connectors(&mut f, Err(()));
+        enable_connectors(&mut f, Err(ProbeError::Refresh));
         assert_eq!(f.mention(&event, delegated.as_ref()).await["ok"], true);
     }
 }
@@ -239,10 +246,10 @@ async fn connectors_route_an_owner_or_gateway_mention_to_codex_with_the_same_per
 async fn connectors_missing_or_unverified_do_not_start_a_fallback_or_create_a_pin() {
     for (apps, expected) in [
         (
-            Ok([crate::connectors::App::Gmail].into()),
+            Ok(ready([crate::connectors::App::Gmail])),
             "work_account_apps_missing",
         ),
-        (Err(()), "work_account_apps_unknown"),
+        (Err(ProbeError::Refresh), "work_account_apps_unknown"),
     ] {
         let mut f = fixture(Value::Null).await;
         enable_connectors(&mut f, apps);
@@ -253,6 +260,13 @@ async fn connectors_missing_or_unverified_do_not_start_a_fallback_or_create_a_pi
             )
             .await;
         assert_eq!(response["code"], expected, "{response}");
+        let message = response["error"].as_str().unwrap();
+        assert!(message.contains("HubSpot"), "{message}");
+        if expected == "work_account_apps_missing" {
+            assert!(!message.contains("Gmail"));
+        } else {
+            assert!(message.contains("refresh"), "{message}");
+        }
         assert!(crate::routing::Refusal::notice(expected).is_some());
         f.no_sandbox();
         assert!(crate::routing::list_pins(
@@ -271,13 +285,13 @@ async fn connectors_missing_or_unverified_do_not_start_a_fallback_or_create_a_pi
 #[tokio::test]
 async fn connectors_preserve_custom_account_and_exclude_other_namespaces() {
     let mut f = fixture(json!([{"provider":"claude","account":claude_id()}])).await;
-    enable_connectors(&mut f, Err(()));
+    enable_connectors(&mut f, Err(ProbeError::Refresh));
     let event = connector_event(&owner(), "@agent use Slack");
     let result = f.mention(&event, None).await;
     assert_eq!(result["ok"], true, "{result}");
     assert_runner(&f, &f.sandbox());
     let mut f = fixture(Value::Null).await;
-    enable_connectors(&mut f, Err(()));
+    enable_connectors(&mut f, Err(ProbeError::Refresh));
     f.manager.config.routing.connectors.namespaces.clear();
     let result = f.mention(&event, None).await;
     assert_eq!(result["ok"], true, "{result}");
@@ -289,7 +303,7 @@ async fn connectors_preserve_custom_account_and_exclude_other_namespaces() {
 #[tokio::test]
 async fn quota_never_moves_a_connector_thread_to_a_provider_without_its_apps() {
     let mut f = fixture(Value::Null).await;
-    enable_connectors(&mut f, Ok([crate::connectors::App::Gmail].into()));
+    enable_connectors(&mut f, Ok(ready([crate::connectors::App::Gmail])));
     let event = connector_event(&owner(), "use Gmail");
     assert_eq!(f.mention(&event, None).await["ok"], true);
     f.clear_sandboxes();
@@ -337,10 +351,15 @@ async fn quota_never_moves_a_connector_thread_to_a_provider_without_its_apps() {
 
 #[tokio::test]
 async fn scheduler_uses_the_verified_worker_brief_and_leaves_the_parent_pin_alone() {
+    check_worker_launch(State::Ready).await;
+    check_worker_launch(State::NoCallableTool).await;
+}
+
+async fn check_worker_launch(state: State) {
     use crate::connectors::App::*;
     use buzz_session_control::swarm::{CreateRequest, NotifyMode, Request, WorkerSpec, SWARM_TAG};
     let mut f = fixture(Value::Null).await;
-    enable_connectors(&mut f, Ok([DocuSign].into()));
+    enable_connectors(&mut f, Ok([(DocuSign, state)].into()));
     let parent = mention(&owner());
     assert_eq!(f.mention(&parent, None).await["ok"], true);
     let swarm_id = uuid::Uuid::new_v4().to_string();
@@ -355,7 +374,7 @@ async fn scheduler_uses_the_verified_worker_brief_and_leaves_the_parent_pin_alon
     .unwrap();
     let root = trigger.id.to_hex();
     let request = Request::Create(CreateRequest {
-        swarm_id,
+        swarm_id: swarm_id.clone(),
         relay_url: RELAY.into(),
         channel_id: CHANNEL.into(),
         parent_thread_root: Some(parent.id.to_hex()),
@@ -385,6 +404,27 @@ async fn scheduler_uses_the_verified_worker_brief_and_leaves_the_parent_pin_alon
     )
     .await
     .unwrap();
+    if state != State::Ready {
+        let stored = crate::swarm::store::get(&manager.cluster(), NAMESPACE, &swarm_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let detail = stored.record.to_detail_json();
+        let worker = &detail["workers"][0];
+        assert_eq!(
+            worker["last_error_code"], "work_account_apps_missing",
+            "{detail}"
+        );
+        let reason = worker["summary_excerpt"].as_str().unwrap();
+        assert!(
+            reason.contains("DocuSign") && reason.contains("no callable tool"),
+            "{reason}"
+        );
+        assert!(!reason.contains("Slack"));
+        assert_eq!(pins.len(), 1);
+        assert_eq!(f.state.lock().unwrap().sandboxes.len(), 1);
+        return;
+    }
     assert_eq!(pins.len(), 2);
     assert!(pins
         .iter()
@@ -397,25 +437,25 @@ async fn scheduler_uses_the_verified_worker_brief_and_leaves_the_parent_pin_alon
 
 #[tokio::test]
 async fn a_slow_second_probe_keeps_verified_routes_and_marks_the_report_partial() {
-    use crate::connectors::{App, Apps, Inventory};
+    use crate::connectors::Inventory;
     struct Slow;
     impl Inventory for Slow {
         fn list<'a>(
             &'a self,
             _: &'a str,
             account: &'a Stored,
-        ) -> futures_util::future::BoxFuture<'a, Result<Apps, ()>> {
+        ) -> futures_util::future::BoxFuture<'a, Probe> {
             Box::pin(async move {
                 if account.alias == "slow" {
                     std::future::pending().await
                 } else {
-                    Ok([App::Gmail].into())
+                    Ok(ready([App::Gmail]))
                 }
             })
         }
     }
     let mut f = fixture(Value::Null).await;
-    enable_connectors(&mut f, Err(()));
+    enable_connectors(&mut f, Err(ProbeError::Refresh));
     f.manager.config.routing.connectors.inventory = Some(Arc::new(Slow));
     let client = f.manager.cluster();
     let store = Store::load(client.clone(), NAMESPACE, owner().public_key())
@@ -447,25 +487,29 @@ async fn a_slow_second_probe_keeps_verified_routes_and_marks_the_report_partial(
     let key = Keys::parse(&f.launch_env(&f.sandbox())["BUZZ_CODER_SECRET"]).unwrap();
     let answer = ask(&f, &event, &key).await;
     assert_eq!(answer["status"], "partial", "{answer}");
+    assert!(answer["probe_error"]
+        .as_str()
+        .unwrap()
+        .contains("timed out"));
     assert_eq!(answer["verified_groups"], json!([["Gmail"]]));
 }
 
 #[tokio::test]
 async fn account_tiers_require_all_apps_on_one_login_and_honor_pool_exclusions() {
-    use crate::connectors::{App::*, Apps, Inventory};
+    use crate::connectors::{App::*, Inventory};
     struct Seats;
     impl Inventory for Seats {
         fn list<'a>(
             &'a self,
             _: &'a str,
             account: &'a Stored,
-        ) -> futures_util::future::BoxFuture<'a, Result<Apps, ()>> {
+        ) -> futures_util::future::BoxFuture<'a, Probe> {
             Box::pin(async move {
                 Ok(match account.alias.as_str() {
-                    "email" => [Gmail].into(),
-                    "crm" => [HubSpot].into(),
-                    "both" => [Gmail, HubSpot].into(),
-                    "unverified" => return Err(()),
+                    "email" => ready([Gmail]),
+                    "crm" => ready([HubSpot]),
+                    "both" => ready([Gmail, HubSpot]),
+                    "unverified" => return Err(ProbeError::Refresh),
                     _ => panic!("out of pool or exhausted"),
                 })
             })
@@ -506,6 +550,25 @@ async fn account_tiers_require_all_apps_on_one_login_and_honor_pool_exclusions()
     )
     .await
     .unwrap();
+    let store = Store::load(client.clone(), NAMESPACE, owner().public_key())
+        .await
+        .unwrap();
+    let routing = &f.manager.config.routing.connectors;
+    let required = [Gmail, HubSpot].into();
+    for (tiers, reason) in [
+        (vec![store.pool.tiers[0].clone()], "separately"),
+        (vec![], "No eligible Codex account"),
+    ] {
+        let refusal = routing
+            .eligible(NAMESPACE, &store, &Pool { tiers }, &required, |_| None)
+            .await
+            .unwrap_err();
+        let message = refusal["error"].as_str().unwrap();
+        assert!(
+            message.contains(reason) && message.contains("Gmail") && message.contains("HubSpot"),
+            "{message}"
+        );
+    }
     let event = connector_event(&owner(), "Use Gmail and HubSpot");
     let result = f.mention(&event, None).await;
     assert_eq!(result["ok"], true, "{result}");
@@ -538,5 +601,55 @@ async fn account_tiers_require_all_apps_on_one_login_and_honor_pool_exclusions()
     .unwrap();
     let answer = ask(&f, &event, &key).await;
     assert_eq!(answer["status"], "partial", "{answer}");
+    assert!(answer["probe_error"].as_str().unwrap().contains("refresh"));
     assert_eq!(answer["verified_groups"], json!([["Gmail"], ["HubSpot"]]));
+}
+
+#[tokio::test]
+async fn connector_refusals_only_report_the_requested_services() {
+    let mut f = fixture(Value::Null).await;
+    enable_connectors(
+        &mut f,
+        Ok([
+            (App::DocuSign, State::Disabled),
+            (App::HubSpot, State::Ready),
+        ]
+        .into()),
+    );
+    use std::io::{Read, Seek};
+    use tracing::instrument::WithSubscriber;
+
+    let event = connector_event(&owner(), "Use Grain and DocuSign to check the meeting");
+    let output = tempfile::tempfile().unwrap();
+    let mut reader = output.try_clone().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(std::sync::Mutex::new(output))
+        .finish();
+    let response = f.mention(&event, None).with_subscriber(subscriber).await;
+    reader.rewind().unwrap();
+    let mut captured = String::new();
+    reader.read_to_string(&mut captured).unwrap();
+    let warning = captured
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| entry["fields"]["message"] == "connector routing refused launch")
+        .unwrap();
+    let fields = &warning["fields"];
+    assert_eq!(fields["namespace"], NAMESPACE);
+    assert_eq!(fields["code"], "work_account_apps_missing");
+    assert_eq!(
+        serde_json::from_str::<Value>(fields["check"].as_str().unwrap()).unwrap(),
+        json!({"checked":{"docu_sign":"disabled","grain":"not_reported"}})
+    );
+    assert!(!warning.to_string().contains("meeting"));
+    assert!(!warning.to_string().contains(&codex_id()));
+    assert_eq!(response["code"], "work_account_apps_missing");
+    let message = response["error"].as_str().unwrap();
+    assert!(message.contains("DocuSign as disabled"), "{message}");
+    assert!(message.contains("didn't report Grain"), "{message}");
+    assert!(!response.to_string().contains("HubSpot"));
+    assert!(!response.to_string().contains(&codex_id()));
+    f.no_sandbox();
 }

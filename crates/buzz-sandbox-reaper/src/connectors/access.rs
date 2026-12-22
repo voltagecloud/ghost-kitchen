@@ -6,7 +6,7 @@ use buzz_session_control::work_accounts::Pool;
 use nostr::{PublicKey, Timestamp};
 use serde_json::{json, Value};
 
-use super::{App, Apps};
+use super::{App, Apps, ProbeError, State};
 use crate::{
     auto_routing::{self, Effective},
     manager::{Developer, Manager},
@@ -14,7 +14,7 @@ use crate::{
 };
 
 impl App {
-    fn label(&self) -> &'static str {
+    pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Gmail => "Gmail",
             Self::Slack => "Slack",
@@ -88,22 +88,26 @@ async fn lookup(
     let deadline = tokio::time::Instant::now() + super::PROBE_BUDGET;
     let before = snapshot(manager, dev, agent, relay).await?;
     let mut routes = BTreeSet::<Apps>::new();
-    let mut incomplete = false;
+    let mut failure = None;
     for id in before.pool.tiers.iter().flatten() {
         let probe = inventory.list(&dev.namespace, before.store.get(id)?);
         match tokio::time::timeout_at(deadline, probe).await {
             Ok(Ok(apps)) => {
-                routes.insert(apps);
+                routes.insert(
+                    apps.into_iter()
+                        .filter_map(|(app, state)| (state == State::Ready).then_some(app))
+                        .collect(),
+                );
             }
-            Ok(Err(())) => incomplete = true,
+            Ok(Err(error)) => failure = Some(error),
             Err(_) => {
-                incomplete = true;
+                failure = Some(ProbeError::Timeout);
                 break;
             }
         }
     }
     // The owner could have switched this persona off, changed the pool or
-    // reconnected while Codex was checking the app directory.
+    // reconnected while Codex was refreshing installed tools.
     let after = snapshot(manager, dev, agent, relay).await?;
     if before.registration != after.registration
         || before.store.revision != after.store.revision
@@ -111,11 +115,11 @@ async fn lookup(
     {
         return None;
     }
-    let status = match (incomplete, routes.is_empty()) {
-        (true, true) => return None,
-        (true, false) => "partial",
-        (false, true) => "no_eligible_codex_account",
-        (false, false) => "complete",
+    let status = match (failure, routes.is_empty()) {
+        (Some(error), true) => return Some(unverified(error)),
+        (Some(_), false) => "partial",
+        (None, true) => "no_eligible_codex_account",
+        (None, false) => "complete",
     };
     // Distinct sets preserve which apps can be used together without
     // exposing account IDs, aliases, the number of seats or raw app data.
@@ -130,7 +134,15 @@ async fn lookup(
         "scope": "Eligible Codex routes for this persona. Each group was verified together. Launch and action permissions are checked separately.",
         "supported": ["Gmail","Slack","Google Drive","HubSpot","DocuSign","Grain"],
         "verified_groups": verified,
+        "probe_error": failure.map(ProbeError::reason),
     }))
+}
+
+fn unverified(error: ProbeError) -> Value {
+    json!({
+        "ok": false, "code": "connector_access_unverified",
+        "error": format!("Could not verify routed app access because {}.", error.reason())
+    })
 }
 
 pub(crate) async fn report(
@@ -139,9 +151,27 @@ pub(crate) async fn report(
     agent: PublicKey,
     relay: &str,
 ) -> Value {
-    tokio::time::timeout(super::LOOKUP_TIMEOUT, lookup(manager, dev, agent, relay))
-        .await.ok().flatten().unwrap_or_else(|| json!({
+    let started = tokio::time::Instant::now();
+    let reply = match tokio::time::timeout(
+        super::LOOKUP_TIMEOUT,
+        lookup(manager, dev, agent, relay),
+    )
+    .await
+    {
+        Ok(Some(reply)) => reply,
+        Err(_) => unverified(ProbeError::Timeout),
+        Ok(None) => json!({
             "ok": false, "code": "connector_access_unverified",
             "error": "Could not verify routed app access. Check automatic routing and sign-in in Work accounts."
-        }))
+        }),
+    };
+    // Discovery has no requested app list. Log only the outcome, never the inventory.
+    tracing::info!(
+        namespace = %dev.namespace,
+        status = reply["status"].as_str().or_else(|| reply["code"].as_str()),
+        probe_error = reply["probe_error"].as_str().or_else(|| reply["error"].as_str()),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "connector access check finished"
+    );
+    reply
 }

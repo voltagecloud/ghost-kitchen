@@ -1289,6 +1289,7 @@ pub(super) async fn finalize_worker_launch(
             } else {
                 w.state = WorkerState::Failed;
                 w.last_error_code = Some(code.clone());
+                w.summary_excerpt = crate::connectors::notice(&response);
                 w.finished_at = Some(finish_now);
             }
             rec.refresh_state(finish_now);
