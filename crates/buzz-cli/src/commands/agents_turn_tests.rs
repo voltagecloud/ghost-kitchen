@@ -100,6 +100,7 @@ struct Turn<'a> {
 /// The transcript parts of one turn, as the agent harness publishes them.
 fn transcript(turn: &Turn<'_>, parts: usize) -> Vec<Event> {
     let payload = TranscriptPayload {
+        job_evidence_id: None,
         triggering_event_ids: vec![if turn.id == "turn-answer" { "a" } else { "b" }.repeat(64)],
         v: PAYLOAD_VERSION,
         turn_id: turn.id.to_owned(),

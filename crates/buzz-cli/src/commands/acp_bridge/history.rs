@@ -14,8 +14,15 @@ use discovery::{history_list, listed_channels};
 
 #[path = "replay.rs"]
 mod replay;
+#[path = "trace_turns.rs"]
+mod trace_turns;
 #[path = "transcripts.rs"]
 mod transcripts;
+
+pub(super) enum Read {
+    List(Value),
+    Trace(Value),
+}
 
 pub(super) struct Replay {
     pub events: Vec<Event>,
@@ -151,11 +158,7 @@ fn newest_first(events: &mut [Event]) {
 }
 
 impl<R: BridgeRelay> Bridge<R> {
-    pub(super) async fn on_history_list(
-        &mut self,
-        id: Value,
-        params: &Value,
-    ) -> Result<(), CliError> {
+    pub(super) async fn on_history_read(&mut self, id: Value, read: Read) -> Result<(), CliError> {
         if self.history_ops >= MAX_HISTORY_OPS {
             return self
                 .respond_error(id, wire::INTERNAL_ERROR, "history is busy; retry")
@@ -163,20 +166,28 @@ impl<R: BridgeRelay> Bridge<R> {
         }
         self.history_ops += 1;
         let memberships = Arc::clone(&self.memberships);
-        let (relay, scope, workspaces, params, ops) = (
+        let (relay, scope, workspaces, ops) = (
             Arc::clone(&self.relay),
             self.scope.clone(),
             Arc::clone(&self.workspaces),
-            params.clone(),
             self.ops.clone(),
         );
         tokio::spawn(async move {
-            let result = tokio::time::timeout(
-                HISTORY_TIMEOUT,
-                history_list(relay.as_ref(), &scope, &workspaces, &params, &memberships),
-            )
+            let result = tokio::time::timeout(HISTORY_TIMEOUT, async {
+                match read {
+                    Read::List(params) => {
+                        history_list(relay.as_ref(), &scope, &workspaces, &params, &memberships)
+                            .await
+                    }
+                    Read::Trace(params) => {
+                        trace_turns::lookup(relay.as_ref(), &scope, &workspaces, params)
+                            .await
+                            .map_err(|_| problem("trace unavailable"))
+                    }
+                }
+            })
             .await
-            .unwrap_or_else(|_| Err(problem("session listing timed out; retry")));
+            .unwrap_or_else(|_| Err(problem("history read timed out; retry")));
             let _ = ops.send(Op::HistoryListed { id, result }).await;
         });
         Ok(())

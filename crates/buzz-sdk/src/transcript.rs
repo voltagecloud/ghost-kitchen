@@ -160,6 +160,9 @@ pub struct WorkspaceEntry {
 /// Readers ignore unknown fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptPayload {
+    /// Optional opaque job correlation inside the encrypted part only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_evidence_id: Option<String>,
     /// Prompts answered by this turn, retained across retries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triggering_event_ids: Vec<String>,
@@ -209,6 +212,13 @@ impl TranscriptPayload {
         }
         if !valid_turn_id(&self.turn_id) {
             return invalid("turn_id is malformed");
+        }
+        if self
+            .job_evidence_id
+            .as_ref()
+            .is_some_and(|id| !is_lower_hex(id, 64))
+        {
+            return invalid("job_evidence_id must be 64 lowercase hex characters");
         }
         if !is_lower_hex(&self.thread_root, 64) {
             return invalid("thread_root must be 64 lowercase hex characters");

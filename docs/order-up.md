@@ -49,6 +49,48 @@ flowchart LR
     AGENT -.->|"Only when the start request has no ingest URL"| RELAY
 ```
 
+### Inspect a job turn
+
+Use the owner's single-agent ACP bridge for the worker and the original
+thread. Send this read-only request with the authorized assignment from the
+selected job. Replace the placeholders with the signed thread root and channel.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "_buzz/traceTurns",
+  "params": {
+    "sessionId": "<thread root hex>",
+    "channel": "<channel UUID>",
+    "trace": {"trace_id": "run", "attempt": "1", "role": "implement"}
+  }
+}
+```
+
+The bridge checks channel membership and live delegation on each read.
+It opens only the configured agent's complete, consistent [NIP-AT](nips/NIP-AT.md)
+turns addressed to the signer. A trace lookup emits no session updates.
+A matching result contains `trace_id`, `attempt`, `role` and a `turns` array of
+`{turn_ref, evidence_id}` pairs. Repeated deliveries of one turn give one pair.
+Missing parts, older workers and unmatched assignments yield no reference.
+The bounded replay window can omit older turns. Retry after reconnect.
+An unavailable thread or expired grant returns an error.
+
+For jobs with a validated event scope and manager-assigned
+`BUZZ_JOB_EVENT_USAGE_ROLE`, the harness records the digest even if the
+provider reports no usage. No job message or relay tag changes. Match within
+the authorized project and session using the job scope's run ID as `trace_id`,
+its exact attempt string and the assigned role. The canonical UUID
+`turn_usage.turn_id` is the opaque `turn_ref`. Initial and final accounting
+share that reference. The evidence ID is lowercase hex SHA-256 of the UTF-8
+string `buzz-turn-v1:<trace_id>:<attempt>:<role>:<turn_ref>`.
+
+Open the same thread privately with `session/load` and match the tool update's
+`_meta.buzzEvidenceId` to inspect details. A reference grants no access.
+Only the reference result belongs in controller or fleet data. Keep the thread
+locator, replay updates, tool arguments, outputs and workspace data private.
+
 ### Hosted worker pickup
 
 A single-agent Paseo session can miss the ephemeral `turn_started` frame.

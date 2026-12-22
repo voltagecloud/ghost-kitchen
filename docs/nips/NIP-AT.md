@@ -122,6 +122,7 @@ that part's slice. A reader joins the slices in part order.
 | Field | Rule |
 | --- | --- |
 | `v` | `1`. Readers reject other versions. |
+| `job_evidence_id` | Optional 64 lowercase hex digits inside the ciphertext. See [job trace inspection](../order-up.md#inspect-a-job-turn). |
 | `turn_seq` | Increases within one harness process. Order turns by `started_at`, then `turn_seq`. |
 | `stop_reason` | The ACP stop reason of the turn's last prompt (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`). It is `error` when that prompt got an error or no answer, and `unknown` for a malformed value. 1 to 32 bytes of `a-z` and `_`. |
 | `usage` | Numeric token counts from the last prompt's response. Each field is a non-negative integer, and is omitted when the agent did not report it. Other fields, such as cost, are dropped. |

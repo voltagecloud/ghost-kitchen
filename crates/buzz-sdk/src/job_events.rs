@@ -115,6 +115,43 @@ fn valid_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
+/// The assignment used to join an authorized transcript to job telemetry.
+/// Identifiers use the NIP-JE alphabet, so colons delimit fields unambiguously.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnTrace {
+    /// Controller run ID.
+    pub trace_id: String,
+    /// Attempt within the run.
+    pub attempt: String,
+    /// Controller-assigned job role.
+    pub role: String,
+}
+
+impl TurnTrace {
+    /// Only harness-generated canonical UUIDs can become opaque turn references.
+    /// Initial usage and final usage refer to the same transcript.
+    pub fn evidence_id(&self, turn_id: &str) -> Option<String> {
+        let turn = uuid::Uuid::parse_str(turn_id).ok()?;
+        if turn.get_version_num() != 4
+            || turn.to_string() != turn_id
+            || !valid_id(&self.trace_id)
+            || !valid_id(&self.attempt)
+            || !matches!(
+                self.role.as_str(),
+                "implement" | "review" | "second-review" | "advisor" | "recon"
+            )
+        {
+            return None;
+        }
+        let key = format!(
+            "buzz-turn-v1:{}:{}:{}:{turn}",
+            self.trace_id, self.attempt, self.role
+        );
+        Some(Sha256Hash::hash(key.as_bytes()).to_string())
+    }
+}
+
 /// The scope identifiers a message is about. Identifiers are opaque,
 /// controller-minted strings of `[A-Za-z0-9_.-]`, at most [`MAX_ID_BYTES`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

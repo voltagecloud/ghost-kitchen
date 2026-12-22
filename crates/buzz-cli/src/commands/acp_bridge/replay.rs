@@ -146,6 +146,20 @@ fn append_turn(
         if frames::reserved_update(&update) {
             continue;
         }
+        // Only the signed multipart header can identify a job turn. Never
+        // trust a provider's claim in the tool's own metadata.
+        if let Some(meta) = update.get_mut("_meta").and_then(Value::as_object_mut) {
+            meta.remove("buzzEvidenceId");
+        }
+        if matches!(
+            update["sessionUpdate"].as_str(),
+            Some("tool_call" | "tool_call_update")
+        ) && (update["_meta"].is_null() || update["_meta"].is_object())
+        {
+            if let Some(id) = &turn.payload.job_evidence_id {
+                update["_meta"]["buzzEvidenceId"] = json!(id);
+            }
+        }
         if update["sessionUpdate"] == "agent_message_chunk" && *agent_side {
             output.push(Out::Update(wire::agent_text_chunk("\n\n")));
             *agent_side = false;

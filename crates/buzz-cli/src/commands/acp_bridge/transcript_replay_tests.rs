@@ -22,6 +22,7 @@ fn root(ids: &Ids) -> Event {
 
 fn payload(root: EventId) -> TranscriptPayload {
     TranscriptPayload {
+        job_evidence_id: None,
         triggering_event_ids: vec![],
         v: 1,
         turn_id: "turn-replay".into(),
@@ -353,4 +354,136 @@ async fn replay_drops_forged_thread_links_and_the_next_turn_reports_the_real_one
         ]
     );
     h.bridge.abort();
+}
+
+const EVIDENCE: &str = "8b491da3669fc0d4cbd518a4a590f2a7a344d992391d4c14d73919aab9646a52";
+const TURN: &str = "11000000-0000-4000-8000-000000000001";
+
+fn trace_request(ids: &Ids, root: EventId) -> Value {
+    json!({"sessionId":root.to_hex(),"channel":ids.channel,
+           "trace":{"trace_id":"run","attempt":"1","role":"implement"}})
+}
+
+#[tokio::test]
+async fn trace_turns_reconnect_and_duplicate_parts_only_export_opaque_references() {
+    let ids = Ids::new();
+    let root = root(&ids);
+    let request = trace_request(&ids, root.id);
+    let mut first = payload(root.id);
+    first.turn_id = TURN.into();
+    first.job_evidence_id = Some(EVIDENCE.into());
+    first.updates[1]["_meta"] = json!({"buzzEvidenceId":"forged"});
+    let mut second = first.clone();
+    second.updates = first.updates.split_off(2);
+    let encrypt =
+        |p: &TranscriptPayload, index| part(&ids, &ids.agent, ids.signer.public_key(), p, index, 2);
+    let mut harness = start(&ids, Timing::default());
+    harness.relay_tx.send(RelayInbound::Live).await.unwrap();
+    harness.history.lock().unwrap().0 = vec![root.clone(), encrypt(&second, 1)];
+    let (missing, notes) = harness
+        .client
+        .request(1, "_buzz/traceTurns", request.clone())
+        .await;
+    assert_eq!(missing["result"], json!({"turns":[]}));
+    assert!(notes.is_empty());
+
+    harness.relay_tx.send(RelayInbound::Down).await.unwrap();
+    harness
+        .history
+        .lock()
+        .unwrap()
+        .0
+        .extend([encrypt(&first, 0), encrypt(&first, 0)]);
+    harness.relay_tx.send(RelayInbound::Live).await.unwrap();
+    for id in [2, 3] {
+        let (reply, notes) = harness
+            .client
+            .request(id, "_buzz/traceTurns", request.clone())
+            .await;
+        assert!(notes.is_empty());
+        assert_eq!(
+            reply["result"],
+            json!({"trace_id":"run","attempt":"1","role":"implement",
+                     "turns":[{"turn_ref":TURN,"evidence_id":EVIDENCE}]}),
+            "{reply}"
+        );
+    }
+    for (key, value) in [("trace_id", "other"), ("role", "review"), ("attempt", "2")] {
+        let mut wrong = request.clone();
+        wrong["trace"][key] = json!(value);
+        let (reply, _) = harness.client.request(4, "_buzz/traceTurns", wrong).await;
+        assert_eq!(reply["result"], json!({"turns":[]}));
+    }
+    let mut wrong = request.clone();
+    wrong["channel"] = json!(Uuid::new_v4());
+    let (denied, _) = harness.client.request(5, "_buzz/traceTurns", wrong).await;
+    assert_eq!(denied["error"]["message"], "trace unavailable");
+    let (_, notes) = harness
+        .client
+        .request(6, "session/load", json!({"sessionId":root.id.to_hex()}))
+        .await;
+    let tool = notes
+        .iter()
+        .filter_map(|note| note.pointer("/params/update"))
+        .find(|update| update["sessionUpdate"] == "tool_call")
+        .unwrap();
+    assert_eq!(tool["_meta"]["buzzEvidenceId"], EVIDENCE);
+    assert!(tool.get("rawInput").is_some());
+    second.job_evidence_id = None;
+    harness.history.lock().unwrap().0.push(encrypt(&second, 1));
+    let (conflict, _) = harness.client.request(7, "_buzz/traceTurns", request).await;
+    assert_eq!(conflict["result"], json!({"turns":[]}));
+    harness.bridge.abort();
+}
+
+#[tokio::test]
+async fn trace_turns_deny_expired_gateway_even_with_a_decryptable_copy() {
+    let ids = Ids::new();
+    let owner = Keys::generate();
+    let mut scope = ids.scope();
+    scope.owner = owner.public_key();
+    let root = root(&ids);
+    let now = nostr::Timestamp::now().as_secs();
+    let expired = buzz_sdk::gateway::Delegation::grant(ids.signer.public_key(), now - 1, now - 601)
+        .unwrap()
+        .sign_with_keys(&owner)
+        .unwrap();
+    let mut turn = payload(root.id);
+    turn.turn_id = TURN.into();
+    turn.job_evidence_id = Some(EVIDENCE.into());
+    let mut harness = start_scope(scope, Timing::default());
+    harness.relay_tx.send(RelayInbound::Live).await.unwrap();
+    harness.history.lock().unwrap().0 = vec![
+        root.clone(),
+        expired,
+        part(&ids, &ids.agent, ids.signer.public_key(), &turn, 0, 1),
+    ];
+    let (reply, notes) = harness
+        .client
+        .request(1, "_buzz/traceTurns", trace_request(&ids, root.id))
+        .await;
+    assert_eq!(reply["error"]["message"], "trace unavailable");
+    assert!(notes.is_empty());
+    let load = json!({"sessionId":root.id.to_hex()});
+    let (response, notes) = harness
+        .client
+        .request(3, "session/load", load.clone())
+        .await;
+    assert!(response.get("result").is_some(), "{response}");
+    assert!(!notes
+        .iter()
+        .any(|note| note.pointer("/params/update/sessionUpdate") == Some(&json!("tool_call"))));
+    let renewed =
+        buzz_sdk::gateway::build_gateway_grant(&owner, ids.signer.public_key(), now + 600).unwrap();
+    harness.history.lock().unwrap().0.push(renewed);
+    let (reply, _) = harness
+        .client
+        .request(2, "_buzz/traceTurns", trace_request(&ids, root.id))
+        .await;
+    assert_eq!(reply["result"]["turns"][0]["turn_ref"], TURN, "{reply}");
+    let (_, notes) = harness.client.request(4, "session/load", load).await;
+    assert!(notes
+        .iter()
+        .any(|note| note.pointer("/params/update/_meta/buzzEvidenceId") == Some(&json!(EVIDENCE))));
+    harness.bridge.abort();
 }

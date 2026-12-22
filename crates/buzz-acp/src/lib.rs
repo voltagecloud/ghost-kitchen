@@ -3895,6 +3895,10 @@ async fn run_harness(
     )?;
     prompt_context.gateways = gateway_access.clone();
     prompt_context.coder_parent = coder_parent.clone();
+    #[cfg(unix)]
+    if let (Some(job), Ok(role)) = (&job_events, std::env::var(job_env::USAGE_ROLE)) {
+        prompt_context.turn_trace = Some(job.turn_trace(role));
+    }
     let ctx = Arc::new(prompt_context);
     author_gate_ctx.coder_parent = coder_parent;
     author_gate_ctx.enable_sharing(ctx.sharing.clone());
