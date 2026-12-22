@@ -2,6 +2,7 @@
 """Publish staged changes from an isolated Order Up job. No shared credentials or Git config."""
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,22 @@ SOURCE_DEPTHS = (64, 512, 4096)
 MAX_BOUNDARY = 20000
 MAX_BOUNDARY_BYTES = 1024 * 1024
 SOURCE_TIMEOUT = 240
+# Opt-in Terraform tooling delivery. Fixed inputs only: the provider never
+# accepts a location, checksum or name from the tools side.
+TOOLING_ID = 'terraform-helm'
+TOOLING_COMMIT = 'c2c5e66165991548691c0ad142ffcbfd5d6e4123'
+TOOLING_SCHEME = 'https'
+TOOLING_FILES = (
+    ('terraform-helm.sh',
+     'https://raw.githubusercontent.com/voltagecloud/ghost-kitchen/' + TOOLING_COMMIT
+     + '/voltage/images/buzz-agent/terraform-helm.sh',
+     '268d53e61328c60fe6ec0da6e2750142479c17d27189160375507e5ada0e4193', 64 * 1024),
+    ('helm-v3.17.3-linux-arm64.tar.gz',
+     'https://get.helm.sh/helm-v3.17.3-linux-arm64.tar.gz',
+     '7944e3defd386c76fd92d9e6fec5c2d65a323f6fadc19bfb5e704e3eee10348e', 32 * 1024 * 1024),
+)
+TOOLING_FETCH_SECONDS = 120
+TOOLING_READ_SECONDS = 15
 
 
 class Refused(Exception):
@@ -95,6 +112,10 @@ class Forge:
             self.policy_base = policy['base']
             self.protected = {rule.rstrip('/').encode() for rule in rules}
         self.sources = parse_sources(settings.get('sources'))
+        # Only the launch policy can enable this. Absent means denied.
+        tooling = settings.get('tooling')
+        check(tooling is None or tooling == [TOOLING_ID], 'invalid tooling setting')
+        self.tooling = tooling is not None
         allow_open = settings.get('allow_open_revision', False)
         check(type(allow_open) is bool, 'invalid allow_open_revision setting')
         self.allow_open_revision = allow_open
@@ -330,11 +351,79 @@ class Forge:
             self.live()
             return dict(info, size=pack.tell())
 
+    def tooling_open(self, url, timeout):
+        """Anonymous, redirect-free request. No token, cookie or caller header is ever sent."""
+        request = urllib.request.Request(url, headers={'User-Agent': 'buzz-job-git'})
+        try:
+            return urllib.request.build_opener(NoRedirect).open(request, timeout=timeout)
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
+            raise Refused('tooling input unavailable') from None
+
+    def tooling_fetch(self, url, digest, limit, out, deadline):
+        check(urllib.parse.urlsplit(url).scheme == TOOLING_SCHEME, 'tooling input unavailable')
+
+        def remaining():
+            check(self.expires - time.time() > 0, 'job grant expired')
+            left = deadline - time.monotonic()
+            check(left > 0, 'tooling fetch timed out')
+            return min(left, self.expires - time.time())
+
+        reply = self.tooling_open(url, min(TOOLING_READ_SECONDS, remaining()))
+        with reply:
+            check(getattr(reply, 'status', 200) == 200, 'tooling input unavailable')
+            length = reply.headers.get('Content-Length')
+            check(length is None or (length.isdecimal() and 0 < int(length) <= limit), 'tooling input too large')
+            hasher, size = hashlib.sha256(), 0
+            while True:
+                remaining()
+                try:
+                    # One receive at a time, so the deadline is rechecked even for a slow drip.
+                    block = reply.read1(min(65536, limit + 1 - size))
+                except (OSError, TimeoutError, http.client.HTTPException):
+                    raise Refused('tooling input unavailable') from None
+                if not block:
+                    break
+                size += len(block)
+                check(size <= limit, 'tooling input too large')
+                hasher.update(block)
+                out.write(block)
+            # A short body is a partial transfer when the upstream declared a length.
+            check(size > 0 and (length is None or int(length) == size), 'tooling transfer incomplete')
+        check(hasher.hexdigest() == digest, 'tooling input checksum mismatch')
+        return size
+
+    def tooling_deliver(self, req, pack):
+        """Release the two pinned inputs to this isolated job. The provider only fetches and hashes."""
+        check(set(req) <= {'action', 'id', 'pr'} and req.get('pr') is None and req.get('id') == TOOLING_ID
+              and self.tooling, 'tooling not approved')
+        deadline = time.monotonic() + TOOLING_FETCH_SECONDS
+        files = []
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            for name, url, digest, limit in TOOLING_FILES:
+                path = Path(scratch) / name
+                with path.open('xb') as out:
+                    size = self.tooling_fetch(url, digest, limit, out, deadline)
+                files.append((path, dict(name=name, size=size, sha256=digest)))
+            # Verify again from the stored bytes immediately before release.
+            for path, meta in files:
+                hasher = hashlib.sha256()
+                with path.open('rb') as stored:
+                    for block in iter(lambda: stored.read(262144), b''):
+                        self.live()
+                        hasher.update(block)
+                check(hasher.hexdigest() == meta['sha256'], 'tooling input checksum mismatch')
+                with path.open('rb') as stored:
+                    shutil.copyfileobj(stored, pack)
+        self.live()
+        return dict(id=TOOLING_ID, files=[meta for _, meta in files], size=pack.tell())
+
     def dispatch(self, req, patch, pack):
         self.live()
         action = req['action']
         if action == 'source':
             return self.source(req, pack)
+        if action == 'tooling':
+            return self.tooling_deliver(req, pack)
         check('id' not in req, 'request refused')
         number = req.get('pr')
         branch, parent = self.pull(number) if number is not None else (self.branch, None)
@@ -345,7 +434,9 @@ class Forge:
         if number is not None:
             info.update(pr_url=f'https://github.com/{self.repo}/pull/{number}', head=parent)
         if action == 'status':
-            return dict(info, sources=sorted(self.sources)) if self.sources else info
+            if self.sources:
+                info = dict(info, sources=sorted(self.sources))
+            return dict(info, tooling=[TOOLING_ID]) if self.tooling else info
         check(action in ('checkout', 'publish'))
         source = branch if number is not None else self.base
         head = self.fetch(source)
@@ -513,7 +604,7 @@ def handle(conn, forge):
         except Exception:
             send(stream, {'error': 'invalid job request or unavailable forge'})
             return
-        if req['action'] == 'source':
+        if req['action'] in ('source', 'tooling'):
             return send_source(conn, forge, info, pack)
         send(stream, info)
         if 'size' in info:
@@ -646,6 +737,56 @@ def materialize_source(path, info, stream):
     git('checkout', '--quiet', '--detach', head)
 
 
+def install_tooling(path, info, stream, home=None):
+    """Write the pinned inputs read-only under $HOME/.local, outside Git and checkpoints."""
+    home = Path(home or os.environ.get('HOME') or '/nonexistent').resolve()
+    check(home != Path('/') and '..' not in Path(path).parts, 'unsafe tooling directory')
+    path = Path(os.path.abspath(path))
+    local = home / '.local'
+    check(local.is_dir() and not local.is_symlink() and local in path.parents,
+          'tooling directory must be under $HOME/.local')
+    # Walk from .local without following links so a link cannot redirect the write.
+    current = local
+    for part in path.relative_to(local).parts[:-1]:
+        current = current / part
+        check(not current.is_symlink() and current.is_dir(), 'unsafe tooling directory')
+    inside = subprocess.run(['git', '-C', str(path.parent), 'rev-parse', '--is-inside-work-tree'],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=os.environ)
+    check(inside.returncode != 0, 'do not place tooling inside a Git work tree')
+    pinned = {name: (digest, limit) for name, _, digest, limit in TOOLING_FILES}
+    metas = info.get('files')
+    check(info.get('id') == TOOLING_ID and isinstance(metas, list)
+          and [m.get('name') for m in metas] == [name for name, *_ in TOOLING_FILES]
+          and all(m.get('sha256') == pinned[m['name']][0] and type(m.get('size')) is int
+                  and 0 < m['size'] <= pinned[m['name']][1] for m in metas)
+          and info.get('size') == sum(m['size'] for m in metas), 'invalid tooling response')
+    check(not os.path.lexists(path), 'tooling directory already exists')
+    path.mkdir()
+    try:
+        for meta in metas:
+            fd = os.open(path / meta['name'], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            hasher, left = hashlib.sha256(), meta['size']
+            with os.fdopen(fd, 'wb') as out:
+                while left:
+                    block = stream.read(min(left, 262144))
+                    check(block, 'incomplete tooling transfer')
+                    hasher.update(block)
+                    out.write(block)
+                    left -= len(block)
+            # The pin lives in this client too, so a changed provider cannot widen the inputs.
+            check(hasher.hexdigest() == pinned[meta['name']][0], 'tooling checksum mismatch')
+            os.chmod(path / meta['name'], 0o444)
+        check(stream.read(1) == b'', 'unexpected tooling data')
+        for meta in metas:
+            check(hashlib.sha256((path / meta['name']).read_bytes()).hexdigest() == pinned[meta['name']][0],
+                  'tooling checksum mismatch')
+        os.chmod(path, 0o555)
+    except BaseException:
+        os.chmod(path, 0o755)
+        shutil.rmtree(path)
+        raise
+
+
 def client():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
@@ -660,10 +801,13 @@ def client():
     cmd = actions.add_parser('source', help='read-only snapshot of an operator-approved source ID')
     cmd.add_argument('id')
     cmd.add_argument('directory', type=Path)
+    cmd = actions.add_parser('tooling', help='pinned Terraform Helm inputs, when this run is approved')
+    cmd.add_argument('id', choices=[TOOLING_ID])
+    cmd.add_argument('directory', type=Path)
     args = parser.parse_args()
     req = dict(action=args.action, pr=getattr(args, 'pr', None))
-    if args.action == 'source':
-        req = dict(action='source', id=args.id)
+    if args.action in ('source', 'tooling'):
+        req = dict(action=args.action, id=args.id)
     patch = b''
     if args.action == 'publish':
         def git(*args):
@@ -691,6 +835,8 @@ def client():
                 install(args.directory, info, stream)
             elif args.action == 'source':
                 install_source(args.directory, info, stream)
+            elif args.action == 'tooling':
+                install_tooling(args.directory, info, stream)
             print(json.dumps(info))
 
 

@@ -573,6 +573,77 @@ Nothing is placed on the image `PATH`.
 `test-terraform-helm.py` covers these cases offline. The script is not copied
 into the image by this change.
 
+##### Verified Helm input delivery (opt-in, default denied)
+
+`buzz-job-git tooling terraform-helm DIR` delivers exactly two read-only inputs
+to an isolated job, and nothing else: `terraform-helm.sh` from the public Ghost
+Kitchen commit `c2c5e66165991548691c0ad142ffcbfd5d6e4123`
+(SHA-256 `268d53e61328c60fe6ec0da6e2750142479c17d27189160375507e5ada0e4193`) and
+`helm-v3.17.3-linux-arm64.tar.gz` from `get.helm.sh`
+(SHA-256 `7944e3defd386c76fd92d9e6fec5c2d65a323f6fadc19bfb5e704e3eee10348e`).
+There is no generic fetch service. The two locations, names, size limits and
+checksums are constants in `job-git.py`; the tools side sends only the fixed ID.
+
+Private policy shape. It sits in the root-owned `job-repositories.json`, inside
+the project entry that already pins the developer and signed controller. This
+repository holds no real owner, project or run IDs:
+
+```json
+{"<developer>":{"controller":"<64 lowercase hex>","projects":{"<terraform project>":{
+  "repository":"<org>/<repo>","base":"<branch>",
+  "tooling":{"terraform-helm":{"runs":["<full run UUID>","<full run UUID>"]}}}}}}
+```
+
+The provider enables delivery only when the verified controller, the named
+project and the exact full lowercase run UUID from the signed scope all match.
+A prefix, branch name, project alone, environment variable, tools request or
+source access authorizes nothing. A missing `tooling` key, a missing entry or an
+unlisted run is denied, and `buzz-job-git status` then shows no `tooling` field.
+A malformed entry (short or uppercase ID, wildcard, empty list, extra key,
+unknown name) stops the job's Git provider instead of widening access.
+
+Provider path: it reuses the job's signed grant expiry, rechecked before each
+fetch, on every received block, before release, and on every block sent. It uses
+anonymous HTTPS with no token or cookie, refuses redirects, any non-200 reply,
+oversize bodies (64 KiB for the installer, 32 MiB for the archive, also without
+`Content-Length`), a short body, a 15 second per-read and a 120 second total
+timeout. It checks each SHA-256 once after download and again from the stored
+bytes before sending. It never runs the downloaded files.
+
+Client path: files go only into a new directory under `$HOME/.local` (excluded
+from checkpoints), never inside a Git work tree, through no symlink, with
+`O_EXCL`/`O_NOFOLLOW`, mode 0444 and a 0555 directory. The client checks both
+SHA-256 values against its own pins (not the provider's claims) while writing
+and again after, and removes everything on any failure. Neither file is in the
+image, a Git artifact, or on `PATH`.
+
+Tooling probe, then safe invocation (the installer's own HOME-only, checksum
+first logic from #184 is unchanged and still checks the archive):
+
+```sh
+buzz-job-git status        # lists "tooling": ["terraform-helm"] only when approved
+mkdir -p "$HOME/.local"
+D="$HOME/.local/terraform-helm-inputs"
+buzz-job-git tooling terraform-helm "$D"
+echo "268d53e61328c60fe6ec0da6e2750142479c17d27189160375507e5ada0e4193  $D/terraform-helm.sh" | sha256sum -c -
+sh "$D/terraform-helm.sh" "$D/helm-v3.17.3-linux-arm64.tar.gz" "$HOME/.local/helm-3.17.3"
+"$HOME/.local/helm-3.17.3/helm" version --short
+```
+
+Revocation: remove the run ID (or the `tooling` key) from the private policy and
+start a new job; a running job's grant ends at its signed expiry and a policy
+edit does not affect a job already started. Staging verification: in a job whose
+run is listed, run the commands above; in a job with an unlisted run (including
+one that shares the first eight characters) `status` has no `tooling` field and
+`buzz-job-git tooling terraform-helm /tmp/x` fails with `tooling not approved`.
+Offline coverage is `test-job-git-tooling.py` (provider, real socket client,
+synthetic upstream) and the policy case in `test-tool-isolation.py`.
+
+Terraform integrator: `profile.py` SHA-256 for this change is
+`6007fbfe016e723b9fddc7d5119efddb5416d91a37b213feca24346c023186b9`. Activation is a later private change that adds the `tooling` entry for
+the verified owner and Terraform project with only the exact full run UUIDs
+for the #1344 reissue and #1347 integration run; nothing is enabled here.
+
 ##### Remaining before this is usable
 
 - Operator: add the `sources` entries to the private image's
@@ -581,9 +652,7 @@ into the image by this change.
   this change.
 - Release: build and roll out a new `buzz-agent` image. `job-git.py` is already
   packaged as `buzz-job-git`; no Dockerfile change is needed.
-- Helm: deliver the official 3.17.3 tarball and `terraform-helm.sh` to the
-  Terraform job as inputs (for example a private-image path used only for that
-  project). The pinned checksums were taken from the official release files.
+- Helm: add the private `tooling` entry described above. No image path is needed.
 - Terraform PRs stay untouched; the replacement for #1344 is a separate publish.
 
 ### Depot build cache
