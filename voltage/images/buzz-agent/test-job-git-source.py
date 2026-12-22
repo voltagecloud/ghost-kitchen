@@ -511,6 +511,48 @@ with tempfile.TemporaryDirectory() as tmp:
         refused(install_source, root / 'partial', info, wire)
         assert not (root / 'partial').exists()
 
+    # The same slow and blocked readers through the real request handler, so a
+    # handler that bypasses send_source (ordinary buffered transfer) is caught.
+    for blocked in (False, True):
+        late = make('handled-' + str(blocked), sources=sources)
+        late.expires = time.time() + 5
+        client, served = socket.socketpair()
+        sent = []
+
+        class Proxy:
+            def __getattr__(self, name):
+                return getattr(served, name)
+
+            def setblocking(self, enabled):
+                assert not enabled
+
+            def send(self, data):
+                sent.append(len(data))
+                if len(sent) == 1:
+                    return served.send(data)
+                if blocked:
+                    raise BlockingIOError
+                late.expires = 0
+                return served.send(data[:8])
+
+        def wait(read, write, errors, timeout):
+            late.expires = 0
+            return [], write, []
+
+        request = json.dumps(dict(action='source', id='tf-head')).encode() + b'\n'
+        client.sendall(request)
+        with patch.dict(lib['handle'].__globals__, peer=lambda *a: None), \
+                patch('select.select', side_effect=wait):
+            refused(lib['handle'], Proxy(), late)
+        served.close()
+        with client, client.makefile('rb') as reply:
+            head = lib['receive'](reply)
+            assert 'error' not in head and head['size'] > 8
+            tail = reply.read()
+        assert len(tail) == (0 if blocked else 8) and len(sent) == 2, (blocked, sent)
+        refused(install_source, root / 'handled-partial', head, io.BytesIO(tail))
+        assert not (root / 'handled-partial').exists()
+
     shared = root / 'shared'
     shared.mkdir()
     git(shared, 'init', '-q')
