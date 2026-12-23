@@ -59,20 +59,6 @@ IMAGES = {
         "own": ["voltage/images/buzz-ingest/**", SCCACHE_WRAPPER],
         "packages": ["buzz-ingest"],
     },
-    "relay": {
-        "own": ["Dockerfile", ".dockerignore", "voltage/images/test-relay-image.sh", SCCACHE_WRAPPER],
-        "rust_extra": [
-            # buzz-db embeds the migrations at compile time.
-            "migrations/**",
-            "package.json",
-            "pnpm-lock.yaml",
-            "pnpm-workspace.yaml",
-            "patches/**",
-            "web/**",
-            "admin-web/**",
-        ],
-        "packages": ["buzz-relay", "buzz-admin", "buzz-pair-relay"],
-    },
     # Built from a pinned upstream commit that lives in the workflow.
     "paseo_relay": {"own": ["voltage/images/test-paseo-relay-image.sh"]},
 }
