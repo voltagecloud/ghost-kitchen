@@ -281,6 +281,20 @@ try {
   await registry.reload();
   assert.equal((await lookup())[0].name, "Before");
   console.log("PASS: failed registry apply leaves workspace worker bindings unverified until retry");
+
+  const base = loadPersistedConfig(home);
+  base.agents.providers.claude = { enabled: true };
+  await savePersistedConfigAsync(home, base);
+  const withAssistant = storeForHome();
+  await withAssistant.reload();
+  const personal = toWireDaemonConfig(withAssistant.get()).agentProfiles.find((entry) => entry.name === "Personal Assistant");
+  assert.equal(personal.provider, "claude");
+  assert.deepEqual(loadSupervisorConfig(home).daemon.buzzManagedAgentProfiles.assistants, [{ owner, id: personal.id }]);
+  await withAssistant.patch({ agentProfiles: withAssistant.get().agentProfiles.map((entry) => entry.id === personal.id
+    ? { ...entry, provider: "frigg", model: "buzz", name: "Overridden" } : entry) });
+  const afterRestart = storeForHome();
+  assert.deepEqual(toWireDaemonConfig(afterRestart.get()).agentProfiles.find((entry) => entry.id === personal.id), personal);
+  console.log("PASS: personal assistant survives editor override and restart in the stock store");
 } finally {
   for (const key of envKeys) {
     if (savedEnv[key] === undefined) delete process.env[key];

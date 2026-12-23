@@ -1,7 +1,8 @@
-// Native Paseo launch profiles derived only from the configured owned roster.
+// Native Paseo launch profiles for the owner's assistant and configured workers.
 // Ownership lives outside the profile: stock Paseo's editor replaces a profile
 // with its known fields and deliberately drops profile extension metadata.
 import { createHash, randomUUID } from "node:crypto";
+import { personalAssistantProviders } from "./channels/shared/threads.mjs";
 import { buzzProviders, HEX_PUBKEY, MAX_AGENTS } from "./providers.mjs";
 
 export const LEDGER_KEY = "buzzManagedAgentProfiles";
@@ -12,6 +13,10 @@ export const MAX_NOTE_CHARS = 500;
 const MAX_ABOUTS_BYTES = 256 * 1024;
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const own = (value, key) => Object.hasOwn(value, key);
+
+function assistantId(owner) {
+  return `buzz-assistant-${createHash("sha256").update(owner).digest("hex")}`;
+}
 
 function profileData(config) {
   const daemon = config?.daemon ?? {};
@@ -59,6 +64,18 @@ function profileData(config) {
       }
       managedIds.add(entry.id);
       retiredAgents.add(`${entry.owner}:${entry.agent}`);
+    }
+    const assistants = ledger.assistants === undefined ? [] : ledger.assistants;
+    if (!Array.isArray(assistants)) throw new Error("invalid assistant profiles");
+    const owners = new Set();
+    for (const entry of assistants) {
+      if (!record(entry) || typeof entry.owner !== "string" || !HEX_PUBKEY.test(entry.owner) ||
+          typeof entry.id !== "string" || !new RegExp(`^${assistantId(entry.owner)}(?:-(?:[2-9]|[1-9][0-9]+))?$`).test(entry.id) ||
+          owners.has(entry.owner) || managedIds.has(entry.id)) {
+        throw new Error("invalid assistant profile ownership entry");
+      }
+      owners.add(entry.owner);
+      managedIds.add(entry.id);
     }
   }
   return { profiles, ledger };
@@ -113,6 +130,24 @@ export function nativeProfileId(owner, agent) {
   return `buzz-agent-${createHash("sha256").update(`${owner}:${agent}`).digest("hex")}`;
 }
 
+// Keep an owner's ID reserved through account removal and stale editor saves.
+// A provider change affects new launches only. Do not transfer model options,
+// mode, permissions or creation prompts between harnesses.
+function assistantProfile(config, owner, assistants, used) {
+  if (!owner) return;
+  const [provider] = personalAssistantProviders(config.agents?.providers ?? {});
+  if (!provider) return;
+  let entry = assistants.find((item) => item.owner === owner);
+  if (!entry) {
+    const base = assistantId(owner);
+    let id = base;
+    for (let n = 2; used.has(id); n++) id = `${base}-${n}`;
+    entry = { owner, id };
+    assistants.push(entry);
+  }
+  return { id: entry.id, name: "Personal Assistant", provider };
+}
+
 /**
  * Reconcile a complete validated roster into native profiles without mutating
  * config. Only ledger-owned entries can be changed or removed. User profiles
@@ -145,7 +180,8 @@ export function reconcileNativeProfiles(config, agents, owner, abouts = new Map(
       retired.push({ id: entry.id, owner: ledger.owner, agent: entry.agent });
     }
   }
-  const managedIds = new Set([...active, ...retired].map((entry) => entry.id));
+  const assistants = [...(ledger?.assistants ?? [])];
+  const managedIds = new Set([...active, ...retired, ...assistants].map((entry) => entry.id));
   const previous = new Map((ledger?.owner === owner ? active : []).map((entry) => [entry.agent, entry]));
   const returning = new Map(retired.filter((entry) => entry.owner === owner).map((entry) => [entry.agent, entry]));
   const byId = new Map(profiles.map((profile) => [profile.id, profile]));
@@ -180,6 +216,8 @@ export function reconcileNativeProfiles(config, agents, owner, abouts = new Map(
     nextProfiles.push(profile);
     nextEntries.push({ id, agent: agent.agent, defaultName: agent.label, enrollment: old?.enrollment ?? randomUUID(), ...(notesSeeded === undefined ? {} : { notesSeeded }) });
   }
+  const assistant = assistantProfile(config, owner, assistants, used);
+  if (assistant) nextProfiles.push(assistant);
   const nextIds = new Set(nextEntries.map((entry) => entry.id));
   const nextRetired = retired.filter((entry) => !nextIds.has(entry.id));
   return {
@@ -187,7 +225,11 @@ export function reconcileNativeProfiles(config, agents, owner, abouts = new Map(
     daemon: {
       ...config.daemon,
       agentProfiles: [...kept, ...nextProfiles],
-      [LEDGER_KEY]: { version: 1, owner, profiles: nextEntries, ...(nextRetired.length ? { retired: nextRetired } : {}) },
+      [LEDGER_KEY]: {
+        version: 1, owner, profiles: nextEntries,
+        ...(assistants.length ? { assistants } : {}),
+        ...(nextRetired.length ? { retired: nextRetired } : {}),
+      },
     },
   };
 }

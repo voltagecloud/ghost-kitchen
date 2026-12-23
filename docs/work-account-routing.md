@@ -50,7 +50,8 @@ Terraform mounts the key as `work-accounts.json` in the daemon's credentials dir
 ### Picker
 
 - The daemon adds one provider for each listed account: id `wa-<account key>`, label **Personal assistant (Claude · alias)** or **Personal assistant (ChatGPT · alias)**. Each provider has the same tool, permission, and sandbox restrictions as the profile-token assistant of its provider. It exists also when the developer profile has no token.
-- The owner selects the account when starting a conversation. A conversation keeps its account. To use another account, start a new conversation.
+- The owner can launch **Personal Assistant** or select a specific provider. The [managed profile](../voltage/images/paseo-daemon/README.md#native-agent-profiles) and inbox handoffs prefer enabled profile providers (Claude, then Codex), then the first enabled hosted account in connection order. The profile ID stays with the owner when that choice changes.
+- Each conversation keeps its original provider and account. To use another account, start a new conversation.
 - The agent watcher reloads the providers when an account is added, renamed, or removed. A token change alone needs no reload.
 - The provider's launcher reads the token from the file when the session starts. It sets only `CLAUDE_CODE_OAUTH_TOKEN` or `CODEX_ACCESS_TOKEN` and clears the other model variables. A missing account fails the launch. It never falls back to the developer profile.
 - While the session runs, the launcher checks the file every 15 seconds. When the account is removed or its token changes, the launcher stops the session and every process it started (its process group). The CLI runs in its own process group, so the launcher forwards Paseo's stop signals to that group and empties it whenever the CLI exits. If the launcher itself is killed with SIGKILL, that group is not cleaned up; Node has no parent-death signal.

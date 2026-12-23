@@ -7,7 +7,7 @@ On each restart the daemon rewrites the provider configuration and drops any inh
 Re-enrollment does not enable the hosted assistant. The Gemini sign-in remains available to Ghost Kitchen workers.
 Live Google sign-in, real quota exhaustion, and Gemini Team seat entitlement still need verification.
 It adds the Ghost Kitchen and via CLIs, a pinned 1Password client, a configuration wrapper, read-only Git helpers, a turn recorder, and a gateway profile plugin.
-Each enrolled subscription enables its personal assistant independently. Both providers can remain available together.
+Each enrolled subscription enables a provider. The [Personal Assistant profile](#native-agent-profiles) gives the owner one launch choice across those providers.
 
 | Credential | Paseo provider |
 | --- | --- |
@@ -46,7 +46,7 @@ sessions with a saved handle become eligible after five idle minutes, subject
 to the usual pending work, permission, child agent and provider checks.
 Work-account providers and remote bridges retain the upstream timeout.
 
-To switch subscriptions, start a new conversation and select another personal assistant in the provider picker.
+To choose a specific subscription, start a new conversation and select the account in the provider picker.
 Native conversation histories belong to their respective harnesses. Both assistants use the same owner-scoped relay memory and Ghost Kitchen delegation tools.
 Hosted deployments retain Claude and Codex history in the persistent home; their backup policy covers both harnesses.
 Both hosted assistants can search and open public web pages with their native web tools.
@@ -971,26 +971,32 @@ A developer must still perform the staging acceptance steps in the shared runboo
 
 ## Native Agent Profiles
 
-The stock Agent Profiles screen lists one managed profile for each configured owned Ghost Kitchen agent.
-Each profile uses the existing provider ID and the `buzz` model.
-Personal assistants and `buzz-threads` are excluded.
+The stock Agent Profiles screen shows **Personal Assistant** when the daemon has an enrolled owner and at least one enabled personal provider.
+Its ID derives from the owner's public key. The daemon reserves that ID across restarts, account removal and re-enrollment.
+For new launches, the profile and inbox handoffs use the first enabled provider in this order — Claude, Codex, then hosted work accounts in connection order.
+This choice does not check remaining quota. Individual providers remain available.
+The daemon regenerates the assistant profile without model, mode, prompt or permission overrides, including after a stale editor save.
+Existing conversations, usage records and delegated worker links keep their original IDs. Credentials, tool grants, relay memory, goals and approved schedules retain their existing scopes.
+
+Each configured owned Ghost Kitchen worker has a separate managed profile using its existing provider ID and the `buzz` model.
+The `buzz-threads` bridge has no managed profile.
 Profile selection uses the stock desktop and mobile picker; the selected workspace still determines channel routing.
 
 Startup copies only native profiles and their ownership ledger from the retained home into the new hosted configuration.
 It does not restore old provider overrides or tool policies.
-Stable profile IDs derive from owner and agent public keys.
+Stable worker profile IDs derive from owner and agent public keys.
 An existing user profile with the same ID keeps its ID; the managed profile receives a deterministic suffix.
 
 The native editor discards unknown profile fields.
 A separate `daemon.buzzManagedAgentProfiles` ledger therefore records which profiles this integration owns.
-Names, icons, notes, and other presentation/options edits survive reconciliation.
+For workers, names, icons, notes, and other presentation/options edits survive reconciliation.
 Provider and model remain bound to the configured agent.
 Deleting a managed profile recreates it while that agent remains configured.
 Removing an agent removes its managed profile, including edits, but leaves separately created user profiles unchanged.
 Retired IDs remain recorded so a stale native editor cannot permanently resurrect removed managed profiles.
 Re-enrollment reuses the previous ID. User-profile and retired-ID arrays follow upstream without an added size limit.
 
-Each managed profile's note (the "When to use" column, which the `list_profiles` tool returns) is seeded once from the agent's first known nonempty relay `about`.
+Each managed worker profile's note (the "When to use" column, which the `list_profiles` tool returns) is seeded once from the agent's first known nonempty relay `about`.
 `paseo-agents-watch` reads the kind 0 profiles of the owned roster with one `buzz --format json users get` call, signed with the gateway key.
 It accepts only a profile that the relay returns once for a requested agent key.
 It makes the text one line: whitespace becomes single spaces, control, format and bidi characters are removed, and the length is capped at 500 characters.

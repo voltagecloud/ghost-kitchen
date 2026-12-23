@@ -1,5 +1,6 @@
 import path from "node:path";
 import { readFile, stat } from "node:fs/promises";
+import { personalAssistantProviders } from "../shared/threads.mjs";
 import { run } from "./activity.mjs";
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -41,12 +42,7 @@ export function createInboxActions({ inbox, exec = run, home = process.env.HOME,
         const file = path.join(paseoHome, "config.json");
         if ((await checked(() => stat(file))).size > 1024 * 1024) throw new Error("Paseo configuration is too large");
         const config = JSON.parse(await checked(() => readFile(file, "utf8")));
-        const providers = config.agents?.providers ?? {};
-        // The profile's assistants first, then the first hosted work account
-        // (usage/server/work-accounts.mjs WORK_ACCOUNT_PROVIDER_ID).
-        const enabled = (name) => providers[name] && providers[name].enabled !== false;
-        const provider = ["claude", "codex"].find(enabled) ??
-          Object.keys(providers).find((name) => /^wa-[a-z2-7]{26}$/.test(name) && enabled(name));
+        const [provider] = personalAssistantProviders(config.agents?.providers ?? {});
         if (!provider) throw new Error("No personal assistant provider is enabled");
         const link = `buzz://message?channel=${input.channel}&id=${input.root}`;
         return agentId(await command("paseo", ["agent", "run", "--json", "--no-wait", "--provider", provider,

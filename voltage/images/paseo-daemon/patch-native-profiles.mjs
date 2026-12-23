@@ -55,6 +55,9 @@ function patchPersistedSchema(persisted) {
             profiles: z.array(z.object({
                 id: z.string(), agent: z.string(), defaultName: z.string(), notesSeeded: z.boolean().optional(), enrollment: z.string().optional(),
             }).strict()).max(64),
+            assistants: z.array(z.object({
+                id: z.string(), owner: z.string(),
+            }).strict()).optional(),
             retired: z.array(z.object({
                 id: z.string(), owner: z.string(), agent: z.string(),
             }).strict()).optional(),
