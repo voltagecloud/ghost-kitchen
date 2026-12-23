@@ -622,6 +622,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             .clone()
             .with_filter(tracing_subscriber::filter::LevelFilter::OFF)
     });
+    // Leave the existing subscriber stack unchanged unless BUZZ_TRACE_FILE is set.
+    let (compact_tree_layer, compact_tree_failure) = telemetry::CompactTreeInit::from_env().split();
 
     tracing_subscriber::registry()
         .with(
@@ -636,7 +638,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             ))
         }))
         .with(trace_context_lookup_layer)
+        .with(compact_tree_layer.map(|layer| layer.with_filter(telemetry::compact_tree_filter())))
         .init();
+
+    // Log any compact-tree failure now that the subscriber is installed.
+    if let Some(failure) = compact_tree_failure {
+        warn!("{}", failure.message());
+    }
 
     // Log any exporter-build failure now that the subscriber is installed.
     match &tracer_init {

@@ -5,6 +5,7 @@
 //! │  tracing crate (spans + events from #[instrument] and macros)      │
 //! │          │                                                          │
 //! │          ├── fmt::layer().json() → stdout  (always on)             │
+//! │          ├── CompactTreeLayer (only when BUZZ_TRACE_FILE is set)   │
 //! │          └── OpenTelemetryLayer (only when endpoint env var set)   │
 //! │                    ↓                                               │
 //! │              SdkTracerProvider + OTLP batch exporter               │
@@ -25,12 +26,14 @@
 
 use std::{
     fmt,
+    path::PathBuf,
     sync::{Arc, OnceLock},
 };
 
 use opentelemetry::trace::{SpanId, TraceContextExt as _, TraceId};
 use opentelemetry_otlp::ExporterBuildError;
 use opentelemetry_sdk::{resource::EnvResourceDetector, trace::SdkTracerProvider, Resource};
+use spanshot::{CompactTreeLayer, TraceConfig};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::{
     filter::Targets,
@@ -291,6 +294,91 @@ pub fn try_init_tracer(resource: Resource) -> TracerInit {
         .with_tonic()
         .build();
     classify_exporter_result(result, resource)
+}
+
+/// Environment-variable prefix for the opt-in compact span-tree recorder.
+///
+/// `BUZZ_TRACE_FILE` turns it on; `BUZZ_TRACE_SLOW_MS` and
+/// `BUZZ_TRACE_PLAIN_FIELDS` tune it. See [`CompactTreeInit`].
+pub const COMPACT_TREE_ENV_PREFIX: &str = "BUZZ_TRACE";
+
+/// Capture spans independently of the log and export filters. Only warnings
+/// and errors contribute event marks to the recording.
+pub fn compact_tree_filter<S>() -> impl Filter<S> {
+    tracing_subscriber::filter::filter_fn(|meta| {
+        meta.is_span() || *meta.level() <= tracing::Level::WARN
+    })
+}
+
+/// Why the compact span-tree recorder could not start.
+///
+/// Carries a bounded reason rather than the underlying error: a trace path
+/// comes from the environment, and its error text is not worth widening the
+/// startup log surface for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactTreeFailure {
+    /// A `BUZZ_TRACE_*` value did not parse.
+    Setting,
+    /// The trace file could not be opened for appending.
+    Open,
+}
+
+impl CompactTreeFailure {
+    /// A fixed message safe to log at startup.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Setting => "Invalid BUZZ_TRACE_* setting; compact span-tree recording disabled",
+            Self::Open => "Could not open BUZZ_TRACE_FILE; compact span-tree recording disabled",
+        }
+    }
+}
+
+/// Outcome of building the opt-in compact span-tree layer.
+///
+/// Like [`TracerInit`], this deliberately does not log: the subscriber does
+/// not exist yet when it is built. [`CompactTreeInit::split`] hands the layer
+/// to the subscriber stack and the failure, if any, to the caller to log once
+/// the subscriber is installed.
+pub enum CompactTreeInit {
+    /// `BUZZ_TRACE_FILE` was unset — nothing is recorded and the subscriber
+    /// stack is unchanged.
+    Disabled,
+    /// Recording is on; the layer appends one folded span tree per root span.
+    Enabled(CompactTreeLayer),
+    /// Recording was asked for but could not start. Startup continues.
+    Failed(CompactTreeFailure),
+}
+
+impl CompactTreeInit {
+    /// Read `BUZZ_TRACE_*` from the environment and open the trace file.
+    pub fn from_env() -> Self {
+        Self::classify(TraceConfig::from_env_prefix(COMPACT_TREE_ENV_PREFIX))
+    }
+
+    /// Split into the layer for the subscriber stack and the failure to log
+    /// after the subscriber is installed.
+    pub fn split(self) -> (Option<CompactTreeLayer>, Option<CompactTreeFailure>) {
+        match self {
+            Self::Disabled => (None, None),
+            Self::Enabled(layer) => (Some(layer), None),
+            Self::Failed(failure) => (None, Some(failure)),
+        }
+    }
+
+    /// Classify a parsed configuration. Taking the `Result` keeps every branch
+    /// unit-testable without mutating process environment variables.
+    fn classify(config: anyhow::Result<Option<(PathBuf, TraceConfig)>>) -> Self {
+        let Ok(config) = config else {
+            return Self::Failed(CompactTreeFailure::Setting);
+        };
+        let Some((path, config)) = config else {
+            return Self::Disabled;
+        };
+        match CompactTreeLayer::append_to(&path, config) {
+            Ok(layer) => Self::Enabled(layer),
+            Err(_) => Self::Failed(CompactTreeFailure::Open),
+        }
+    }
 }
 
 /// Map a `Result<SpanExporter, ExporterBuildError>` to a [`TracerInit`] variant.
@@ -653,5 +741,72 @@ mod tests {
             matches!(result, TracerInit::ExporterBuildFailed(_)),
             "expected ExporterBuildFailed when classify_exporter_result receives an Err"
         );
+    }
+
+    #[test]
+    fn compact_tree_is_disabled_until_a_trace_file_is_named() {
+        assert!(matches!(
+            CompactTreeInit::classify(Ok(None)),
+            CompactTreeInit::Disabled
+        ));
+        assert!(matches!(
+            CompactTreeInit::classify(Err(anyhow::anyhow!("bad slow_ms"))),
+            CompactTreeInit::Failed(CompactTreeFailure::Setting)
+        ));
+        assert!(matches!(
+            CompactTreeInit::classify(Ok(Some((
+                PathBuf::from("/does/not/exist/trace.jsonl"),
+                TraceConfig::default(),
+            )))),
+            CompactTreeInit::Failed(CompactTreeFailure::Open)
+        ));
+        let (layer, failure) = CompactTreeInit::Disabled.split();
+        assert!(layer.is_none() && failure.is_none());
+    }
+
+    #[test]
+    fn compact_tree_records_a_folded_span_tree_and_redacts_field_values() {
+        let _tracing = crate::test_support::tracing_dispatch_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trace.jsonl");
+        let init = CompactTreeInit::classify(Ok(Some((
+            path.clone(),
+            TraceConfig::default().with_slow(std::time::Duration::from_secs(3600)),
+        ))));
+        let (layer, failure) = init.split();
+        assert!(failure.is_none());
+
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_filter(tracing_subscriber::filter::LevelFilter::OFF),
+            )
+            .with(layer.map(|layer| layer.with_filter(compact_tree_filter())));
+        tracing::subscriber::with_default(subscriber, || {
+            let _conn = tracing::info_span!("conn", pubkey = "npub1deadbeef").entered();
+            for _ in 0..3 {
+                let _event = tracing::debug_span!("store_event").entered();
+            }
+            let _publish = tracing::info_span!("publish").entered();
+            tracing::error!("rejected");
+        });
+
+        let line = std::fs::read_to_string(&path).expect("trace file");
+        assert!(!line.contains("npub1deadbeef"), "{line}");
+        let records = spanshot::read_traces(&path).expect("parse traces");
+        let [record] = records.as_slice() else {
+            panic!("expected one root trace: {records:?}");
+        };
+        assert_eq!(record.root.name, "conn");
+        assert_eq!(record.root.fields["pubkey"], "str(13)");
+        // Quiet siblings folded into one counted group; the errored span did not.
+        let folded = record
+            .root
+            .children
+            .iter()
+            .find(|child| child.name() == "store_event")
+            .expect("store_event group");
+        assert_eq!(folded.calls(), 3);
+        assert!(record.root.has_error(), "{record:?}");
     }
 }

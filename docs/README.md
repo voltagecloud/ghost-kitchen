@@ -16,6 +16,7 @@ Order Up jobs differ.
 | [data-backfills.md](data-backfills.md) | How to repair existing rows outside migrations |
 | [partition-catalog-monitoring.md](partition-catalog-monitoring.md) | Partition audit metrics and alert rules |
 | [usage-metrics.md](usage-metrics.md) | Relay usage and storage gauges |
+| [trace-diff.md](trace-diff.md) | Record relay spans with `BUZZ_TRACE_FILE` and compare two runs |
 | [storage-accounting.md](storage-accounting.md) | The optional S3 storage snapshot job |
 | [thread-window-deployment.md](thread-window-deployment.md), [artifact-sync-deployment.md](artifact-sync-deployment.md) | Rollout notes for the indexes their migrations add |
 | [profile-search.md](profile-search.md) | `POST /profiles/search` |

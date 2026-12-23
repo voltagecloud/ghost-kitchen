@@ -425,6 +425,31 @@ fn invalid_config_value_has_the_same_bounded_terminal() {
 }
 
 #[test]
+fn compact_trace_settings_preserve_relay_startup_with_otlp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("relay.jsonl");
+    for threshold in ["invalid", "5"] {
+        let output = run_relay(&[
+            ("BUZZ_TRACE_FILE", path.to_str().unwrap()),
+            ("BUZZ_TRACE_SLOW_MS", threshold),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4317"),
+            // Stop after tracing setup without contacting a database.
+            ("BUZZ_BIND_ADDR", "not-a-socket-address"),
+        ]);
+        let events = lifecycle_events(&output);
+        assert_terminal(&events, "tracing_init", "succeeded", None);
+        assert_terminal(&events, "config_load", "failed", Some("config_invalid"));
+        assert_eq!(path.is_file(), threshold == "5");
+        let logs = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            logs.contains("Invalid BUZZ_TRACE_* setting"),
+            threshold == "invalid",
+            "{logs}"
+        );
+    }
+}
+
+#[test]
 fn configured_otlp_terminalizes_tracing_before_a_later_failure() {
     let output = run_relay(&[
         ("RUST_LOG", "off"),
