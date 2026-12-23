@@ -18,7 +18,7 @@ after(() => {
   else process.env.ORDER_UP_HOSTED_CHAT_REPLIES = priorHostedReplies;
   rmSync(dir, { force: true, recursive: true });
 });
-for (const file of ["paseo-plugin.json", "client/run-card.tsx", "client/run-notice-label.ts", "server/paseo-threads.ts", "shared/paseo-threads.ts", "server/order-up-http.ts"]) {
+for (const file of ["paseo-plugin.json", "client/run-card.tsx", "client/feedback.tsx", "client/run-notice-label.ts", "server/paseo-threads.ts", "shared/paseo-threads.ts", "server/order-up-http.ts"]) {
   cpSync(join(process.env.ORDER_UP_PLUGIN_DIR, file), join(dir, file));
 }
 
@@ -78,22 +78,25 @@ for (const platform of ["web", "ios", "android"]) {
     } });
     globalThis.run = {
       run_id: "r", title: "Parser cleanup", stage: "needs_you", attempt: 2, latest_seq: 5,
-      binding: {}, next_actions: [], attempts: [], pending_question: { status: "pending", prompt: "Keep strict mode?" },
+      identifier: "PA-2", next_actions: [], attempts: [], shares: [],
+      binding: { run_id: "r", owner: "owner", paseo_server_id: "home", conversation_agent_id: "chat" },
+      pending_question: { run_id: "r", attempt: 2, question_id: "q-7", status: "pending", prompt: "Keep strict mode?", answer: null },
     };
     let tree;
     await act(async () => {
       tree = create(React.createElement("Thread", null,
-        React.createElement(Card, { item: { data: { runId: "r" } }, theme: { colors: {} } }),
+        React.createElement(Card, { item: { data: { runId: "r" } }, theme: { colors: {} }, host: { id: "home" }, agentId: "chat" }),
         React.createElement("TextInput", { value: "existing chat draft" })));
     });
     const text = () => tree.root.findAllByType("Text").flatMap(node => node.children).join(" ");
     assert.match(text(), /Parser cleanup/);
     assert.match(text(), /Keep strict mode\?/);
-    assert.match(text(), /Answer in chat/);
+    assert.match(text(), /In the original chat, send your answer with this reference/);
+    assert.match(text(), /run_id=r attempt=2 question_id=q-7/);
     assert.doesNotMatch(text(), /\bReply\b/);
     assert.deepEqual(tree.root.findAllByType("TextInput").map(n => n.props.value), ["existing chat draft"]);
     await act(async () => globalThis.updateCard({ snapshot: { ...globalThis.run, latest_seq: 6, stage: "coding", pending_question: null } }));
-    assert.doesNotMatch(text(), /Answer in chat/);
+    assert.doesNotMatch(text(), /send your answer with this reference/);
     const ready = { ...globalThis.run, stage: "pr_open", pending_question: null,
       pr_url: "https://github.com/voltagecloud/ghost-kitchen/pull/123" };
     await act(async () => globalThis.updateCard({ snapshot: { ...ready, latest_seq: 7, pr_is_draft: true } }));
