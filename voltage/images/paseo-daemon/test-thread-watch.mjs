@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createThreads } from "./channels/server/threads.mjs";
 import { FIRST_LIMIT, FIRST_SECS, MAX_LIVE as DEFAULT_MAX_LIVE, createThreadWatch } from "./channels/server/thread-watch.mjs";
-import { THREAD_KEY } from "./channels/shared/handoffs.mjs";
+import { THREAD_KEY, storedThread } from "./channels/shared/handoffs.mjs";
 import { PROVIDER } from "./channels/shared/threads.mjs";
 
 const MAX_LIVE = 40;
@@ -50,7 +50,7 @@ async function fixture({ listing, viewer = owner } = {}) {
       const existing = f.agents.find((agent) => agent.persistence.sessionId === sessionId);
       if (existing) { existing.archivedAt = null; return ok({ agentId: existing.id }); }
       const id = `agent-${f.nextId++}`;
-      f.agents.push({ id, cwd, archivedAt: null, metadata: {}, persistence: { provider: PROVIDER, sessionId } });
+      f.agents.push({ id, cwd, provider: PROVIDER, archivedAt: null, metadata: {}, persistence: { provider: PROVIDER, sessionId } });
       return ok({ agentId: id });
     }
     const line = args.join(" ");
@@ -77,8 +77,18 @@ async function fixture({ listing, viewer = owner } = {}) {
     }
     if (line.startsWith("--format json messages thread")) {
       const id = args[args.indexOf("--event") + 1];
-      const found = Object.values(f.events).flat().find((event) => event.id === id);
-      return ok(found ? [found] : []);
+      const all = Object.values(f.events).flat();
+      const found = all.find((event) => event.id === id);
+      const replies = all.filter((event) => event.id !== id && event.tags.some((tag) => tag[0] === "e" && tag[1] === id));
+      return ok(found ? [found, ...replies] : []);
+    }
+    if (line.startsWith("--format json messages send")) {
+      // The relay accepts the viewer's reply: author is the signing viewer, root comes from `--reply-to`.
+      const channel = args[args.indexOf("--channel") + 1], root = args[args.indexOf("--reply-to") + 1];
+      const id = hex(n++);
+      f.events[channel].push({ id, pubkey: viewer, kind: 9, content: args[args.indexOf("--content") + 1], created_at: Math.floor(f.clock / 1000),
+        tags: [["h", channel], ["e", root, "", "root"], ["e", root, "", "reply"]] });
+      return ok({ id });
     }
     throw new Error(`unexpected ${line}`);
   };
@@ -93,7 +103,7 @@ async function fixture({ listing, viewer = owner } = {}) {
           pageInfo: { hasMore: more, nextCursor: more ? String(start + page.limit) : null },
         };
       },
-      ref: (id) => ({ async setMetadata(patch) { f.onMetadata?.(f.agents.find((agent) => agent.id === id)); Object.assign(f.agents.find((agent) => agent.id === id).metadata, patch); } }),
+      ref: (id) => ({ timeline: { refetch: async () => ({ agent: structuredClone(f.agents.find((agent) => agent.id === id)), entries: [] }) }, async setMetadata(patch) { f.onMetadata?.(f.agents.find((agent) => agent.id === id)); Object.assign(f.agents.find((agent) => agent.id === id).metadata, patch); } }),
     },
   };
   f.threads = createThreads({ owner: viewer, exec: f.exec, home });
@@ -172,7 +182,7 @@ test("a manual open racing the watcher shares one import", async () => {
 test("an archived session is not revived by the watcher", async () => {
   const f = await fixture();
   const id = f.root(owned, NOW - 10);
-  f.agents.push({ id: "gone", cwd: `${home}/workspaces/pay`, archivedAt: "2026-01-01", metadata: {}, persistence: { provider: PROVIDER, sessionId: id } });
+  f.agents.push({ id: "gone", cwd: `${home}/workspaces/pay`, provider: PROVIDER, archivedAt: "2026-01-01", metadata: {}, persistence: { provider: PROVIDER, sessionId: id } });
   const watch = f.watch();
   await settle(watch); await watch.close();
   assert.equal(f.imports.length, 0);
@@ -310,6 +320,69 @@ test("a member sees a teammate's shared-channel thread and opens it; activity pr
   assert.equal(g.agents.length, 1);
   assert.ok(g.agents[0].cwd.endsWith(`/workspaces/@${shared}`));
   assert.ok(g.calls.every((call) => !/activity|owners|private|messages (send|post)/.test(call)));
+});
+
+// A synthetic boundary for the bridge: it answers a prompt on an imported session by
+// posting to the channel and root the session recorded, as the viewer's gateway.
+async function bridgeReply(f, agent, content) {
+  const link = storedThread(agent);
+  assert.ok(link, "the imported session records its thread link");
+  const params = new URL(link).searchParams;
+  const sent = await f.exec("buzz", ["--format", "json", "messages", "send", "--channel", params.get("channel"), "--reply-to", params.get("id"), "--content", content]);
+  assert.equal(sent.code, 0);
+  return JSON.parse(sent.stdout).id;
+}
+
+test("a member opens the session the watcher imported, reuses it, and a reply lands in the owner's thread", async () => {
+  const member = hex(7);
+  const f = await fixture({
+    viewer: member,
+    listing: () => ({
+      workspaces: [],
+      shared: [{ channel: shared, name: "engineering", directory: `@${shared}`, can_post: true }],
+    }),
+  });
+  const theirs = f.root(shared, NOW - 20, owner);
+  const watch = f.watch();
+  await settle(watch); await watch.close();
+  assert.equal(f.agents.length, 1);
+  const listed = f.agents[0];
+  const importsBefore = f.imports.length;
+  const opened = await f.threads.open({ channel: shared, root: theirs, directory: `@${shared}` }, f.paseo);
+  assert.equal(opened.agentId, listed.id, "the open reuses the watcher's session");
+  assert.equal(f.agents.length, 1, "no second session is created");
+  assert.equal(listed.metadata[THREAD_KEY], `buzz://message?channel=${shared}&id=${theirs}`);
+  // Reply from that session; the owner's side reads it in the same thread.
+  const replyId = await bridgeReply(f, f.agents.find((agent) => agent.id === opened.agentId), "member reply");
+  const read = await f.exec("buzz", ["--format", "json", "messages", "thread", "--channel", shared, "--event", theirs, "--limit", "50"]);
+  const thread = JSON.parse(read.stdout);
+  const reply = thread.find((event) => event.id === replyId);
+  assert.ok(reply, "the reply is in the owner's thread");
+  assert.equal(reply.pubkey, member, "authored by the second member");
+  assert.equal(reply.tags.find((tag) => tag[0] === "h")[1], shared);
+  assert.equal(reply.tags.find((tag) => tag[0] === "e")[1], theirs, "rooted at the owner's thread");
+  assert.equal(thread[0].pubkey, owner);
+  assert.ok(f.imports.length >= importsBefore);
+});
+
+test("a private-activity owner workspace does not hide the shared thread, and its progress stays hidden", async () => {
+  const f = await fixture({
+    listing: () => ({
+      workspaces: [{ slug: "pay", directory: "pay", channel: owned, owner: bob, activity: "private" }],
+      shared: [{ channel: shared, name: "engineering", directory: `@${shared}`, can_post: true, activity: "private" }],
+    }),
+  });
+  const mine = f.root(owned, NOW - 10, bob);
+  const theirs = f.root(shared, NOW - 20, bob);
+  const watch = f.watch();
+  await settle(watch); await watch.close();
+  const roots = new Set(f.imports.map((entry) => entry.sessionId));
+  assert.ok(roots.has(theirs), "the shared thread is imported next to a private owned workspace");
+  assert.ok(roots.has(mine));
+  const opened = await f.threads.open({ channel: shared, root: theirs, directory: `@${shared}` }, f.paseo);
+  assert.equal(f.agents.find((agent) => agent.id === opened.agentId).persistence.sessionId, theirs);
+  assert.ok(f.calls.every((call) => !/activity|progress/.test(call)), "no activity or progress is read");
+  assert.ok(f.agents.every((agent) => !Object.keys(agent.metadata).some((key) => /activity|progress/.test(key))), "private progress is not copied into the session");
 });
 
 test("an older CLI without `shared` still lists the owned channels", async () => {
