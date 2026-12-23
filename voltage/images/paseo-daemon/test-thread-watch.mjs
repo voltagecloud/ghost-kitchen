@@ -82,14 +82,6 @@ async function fixture({ listing, viewer = owner } = {}) {
       const replies = all.filter((event) => event.id !== id && event.tags.some((tag) => tag[0] === "e" && tag[1] === id));
       return ok(found ? [found, ...replies] : []);
     }
-    if (line.startsWith("--format json messages send")) {
-      // The relay accepts the viewer's reply: author is the signing viewer, root comes from `--reply-to`.
-      const channel = args[args.indexOf("--channel") + 1], root = args[args.indexOf("--reply-to") + 1];
-      const id = hex(n++);
-      f.events[channel].push({ id, pubkey: viewer, kind: 9, content: args[args.indexOf("--content") + 1], created_at: Math.floor(f.clock / 1000),
-        tags: [["h", channel], ["e", root, "", "root"], ["e", root, "", "reply"]] });
-      return ok({ id });
-    }
     throw new Error(`unexpected ${line}`);
   };
   f.paseo = {
@@ -322,18 +314,7 @@ test("a member sees a teammate's shared-channel thread and opens it; activity pr
   assert.ok(g.calls.every((call) => !/activity|owners|private|messages (send|post)/.test(call)));
 });
 
-// A synthetic boundary for the bridge: it answers a prompt on an imported session by
-// posting to the channel and root the session recorded, as the viewer's gateway.
-async function bridgeReply(f, agent, content) {
-  const link = storedThread(agent);
-  assert.ok(link, "the imported session records its thread link");
-  const params = new URL(link).searchParams;
-  const sent = await f.exec("buzz", ["--format", "json", "messages", "send", "--channel", params.get("channel"), "--reply-to", params.get("id"), "--content", content]);
-  assert.equal(sent.code, 0);
-  return JSON.parse(sent.stdout).id;
-}
-
-test("a member opens the session the watcher imported, reuses it, and a reply lands in the owner's thread", async () => {
+test("a member opens the session the watcher imported, and reuses it", async () => {
   const member = hex(7);
   const f = await fixture({
     viewer: member,
@@ -352,17 +333,11 @@ test("a member opens the session the watcher imported, reuses it, and a reply la
   assert.equal(opened.agentId, listed.id, "the open reuses the watcher's session");
   assert.equal(f.agents.length, 1, "no second session is created");
   assert.equal(listed.metadata[THREAD_KEY], `buzz://message?channel=${shared}&id=${theirs}`);
-  // Reply from that session; the owner's side reads it in the same thread.
-  const replyId = await bridgeReply(f, f.agents.find((agent) => agent.id === opened.agentId), "member reply");
-  const read = await f.exec("buzz", ["--format", "json", "messages", "thread", "--channel", shared, "--event", theirs, "--limit", "50"]);
-  const thread = JSON.parse(read.stdout);
-  const reply = thread.find((event) => event.id === replyId);
-  assert.ok(reply, "the reply is in the owner's thread");
-  assert.equal(reply.pubkey, member, "authored by the second member");
-  assert.equal(reply.tags.find((tag) => tag[0] === "h")[1], shared);
-  assert.equal(reply.tags.find((tag) => tag[0] === "e")[1], theirs, "rooted at the owner's thread");
-  assert.equal(thread[0].pubkey, owner);
-  assert.ok(f.imports.length >= importsBefore);
+  // This daemon holds no reply code: `buzz acp-bridge` (a separate binary) posts replies, so none is claimed here.
+  // The session only carries the thread link the bridge reads; assert it names the owner's channel and root.
+  assert.deepEqual(f.calls.filter((call) => /messages send/.test(call)), [], "the daemon posts nothing");
+  assert.equal(storedThread(listed), `buzz://message?channel=${shared}&id=${theirs}`);
+  assert.equal(f.imports.length, importsBefore);
 });
 
 test("a private-activity owner workspace does not hide the shared thread, and its progress stays hidden", async () => {
