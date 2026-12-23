@@ -87,7 +87,14 @@ try {
   await writeFile(path.join(directory, "next"), "ghs_fixture_two");
   await rename(path.join(directory, "next"), file);
   assert.equal(appCredential().stdout, "username=x-access-token\npassword=ghs_fixture_two\n\n");
-  assert.equal(appCredential("voltagecloud/other.git").stdout, "");
+  assert.equal(appCredential("voltagecloud/other.git").stdout, "username=x-access-token\npassword=ghs_fixture_two\n\n",
+    "the App grant, not the prefetch list, decides which repositories are readable");
+  // Git 2.47 sends repeated array fields before and after the location.
+  const modern = 'capability[]=authtype\ncapability[]=state\nprotocol=https\nhost=github.com\npath=voltagecloud/example.git\nwwwauth[]=Basic realm="GitHub"\nwwwauth[]=Bearer\n\n';
+  assert.equal(run(["order-up-credential", "get"], modern).stdout, "username=x-access-token\npassword=ghs_fixture_two\n\n");
+  assert.equal(run(["credential", "get"], modern).stdout, `username=x-access-token\npassword=${token}\n\n`);
+  assert.equal(run(["credential", "get"], modern.replace("host=", "host[]=")).stdout, "", "array fields never name the host");
+  assert.equal(run(["credential", "get"], modern.replace("host=", "host=evil.test\nhost=")).stdout, "");
   assert.equal(appCredential("voltagecloud/example.git", "store").stdout, "");
   assert.equal(appCredential("voltagecloud/example.git", "get", "other.example").stdout, "");
   assert.equal(run(["credential", "get"], "protocol=https\nhost=github.com\npath=voltagecloud/example.git\n\n").stdout,
@@ -108,7 +115,7 @@ try {
     '["https://github.com/voltagecloud/example"]', JSON.stringify(Array.from({ length: 65 }, (_, index) => `fixture/private${index}`)), " ".repeat(16385) + "[]"]) {
     env.GITHUB_READ_TOKEN_REPOSITORIES = invalid;
     assert.equal(run(["scope"]).status, 1);
-    assert.equal(run(["credential", "get"], "protocol=https\nhost=github.com\npath=voltagecloud/example.git\n\n").stdout, "");
+    assert.match(run(["credential", "get"], "protocol=https\nhost=github.com\npath=voltagecloud/example.git\n\n").stdout, /password=/, "the prefetch list must not gate credentials");
   }
   delete env.GITHUB_READ_TOKEN_REPOSITORIES;
   assert.equal(run(["credential", "get"], "protocol=https\nhost=github.com\npath=voltagecloud/example.git\n\n").stdout, `username=x-access-token\npassword=${token}\n\n`, "a missing prefetch manifest must not gate credentials");

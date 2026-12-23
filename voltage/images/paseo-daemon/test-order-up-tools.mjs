@@ -27,6 +27,7 @@ function waiting(id) {
 let runs = [waiting(runId)];
 let detailStatus = 200;
 let replyStatus = 200;
+let snapshotStatus = 200;
 const pendingRelease = { run: runId, approver: "tee8z", publication: "pending", deployment: "pending",
   verification: "pending", step: "workflow guard", recovery: "Require reviewed expected_sha gate",
   workflows: [], prs: [], private_log: "must not pass through" };
@@ -81,6 +82,15 @@ const mockServer = http.createServer((req, res) => {
     if (req.url === `/api/v1/releases/ghost-kitchen/staging/${runId}`) {
       if (releaseStatus === null) res.writeHead(204);
       res.end(JSON.stringify(releaseStatus));
+      return;
+    }
+    if (req.url === "/api/v1/rpc" && body.action === "snapshot") {
+      res.writeHead(snapshotStatus);
+      res.end(JSON.stringify({ issues: ["private"], runs: ["x".repeat(700 * 1024)], targets: [
+        { id: "demo", repository: "org/demo", branch: "main", deployment: "private" },
+        { id: "ou-7-abc", repository: "org/Found", branch: "master" },
+        { id: "twin-a", repository: "org/twin", branch: "main" }, { id: "twin-b", repository: "org/twin", branch: "main" },
+      ] }));
       return;
     }
     if (req.url === "/api/v1/summary") {
@@ -326,7 +336,8 @@ try {
     assert.ok(!enq.content[0].text.includes(originProof), "ORDER_UP_ORIGIN_PROOF leaked into tool output");
     assert.equal(requests.at(-1).method, "POST");
     assert.equal(requests.at(-1).url, "/api/v1/runs");
-    assert.equal(requests.at(-1).body.target, "demo");
+    assert.equal(requests.at(-1).body.target_id, "demo");
+    assert.equal(requests.at(-1).body.target, undefined, "the controller only reads target_id");
     assert.equal(requests.at(-1).body.submission_id, undefined, "submission_id moved to header");
     assert.equal(requests.at(-1).originContextHeader, originContext);
     assert.equal(requests.at(-1).originProofHeader, originProof);
@@ -339,6 +350,38 @@ try {
     assert.equal(requests.at(-1).originContextHeader, originContext);
     assert.equal(requests.at(-1).originProofHeader, originProof);
     assert.ok(requests.at(-1).submissionIdHeader?.length >= 8);
+
+    const listed = await call("order_up_read", "targets");
+    assert.deepEqual(JSON.parse(listed.content[0].text).targets.slice(0, 2), [
+      { id: "demo", repository: "org/demo", branch: "main" }, { id: "ou-7-abc", repository: "org/Found", branch: "master" },
+    ]);
+    assert.ok(!listed.content[0].text.includes("private"), "targets must not pass other snapshot data through");
+
+    // A full repository name resolves to its target ID before the single dispatch.
+    const task = { title: "Fix it", instructions: "Do the thing" };
+    for (const field of ["target_id", "target"]) {
+      assert.ok(!(await call("order_up_write", "enqueue_run", [], JSON.stringify({ ...task, [field]: "org/found" }))).isError);
+      assert.equal(requests.at(-1).url, "/api/v1/runs");
+      assert.deepEqual(requests.at(-1).body, { ...task, target_id: "ou-7-abc" });
+      assert.equal(requests.at(-1).originProofHeader, originProof);
+    }
+    assert.ok(!(await call("order_up_write", "attach_session", [], JSON.stringify({ target_id: "org/demo", session_id: agentId }))).isError);
+    assert.equal(requests.at(-1).body.target_id, "demo");
+    const dispatched = () => requests.filter((row) => row.url === "/api/v1/runs").length;
+    const queued = dispatched();
+    for (const [repository, reason] of [["org/absent", /no target for org\/absent/], ["org/twin", /several targets/]]) {
+      const refused = await call("order_up_write", "enqueue_run", [], JSON.stringify({ ...task, target_id: repository }));
+      assert.equal(refused.isError, true);
+      assert.match(refused.content[0].text, reason);
+    }
+    snapshotStatus = 503;
+    assert.match((await call("order_up_write", "enqueue_run", [], JSON.stringify({ ...task, target_id: "org/demo" }))).content[0].text, /HTTP 503.*Nothing was queued/);
+    snapshotStatus = 200;
+    const misnamed = await call("order_up_write", "enqueue_run", [], JSON.stringify({ repo: "org/demo", prompt: "Do the thing" }));
+    assert.match(misnamed.content[0].text, /"repo" is not supported for enqueue_run\. Use only target, target_id, title, instructions/);
+    const mistyped = await call("order_up_write", "enqueue_run", [], JSON.stringify({ ...task, target_id: 7 }));
+    assert.match(mistyped.content[0].text, /"target_id" has the wrong type/);
+    assert.equal(dispatched(), queued, "refused jobs must not be dispatched");
 
     const head = "b".repeat(40);
     const release = [runId, head, "buzz-sandbox-reaper", "buzz-agent"];

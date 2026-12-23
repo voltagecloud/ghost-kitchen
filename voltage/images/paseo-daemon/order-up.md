@@ -101,6 +101,10 @@ its `GrantStore` accepts Kubernetes `fsGroup` setgid (`02700`) directories.
 See [Ghost Kitchen with Order Up](../../../docs/order-up.md) for the end-to-end
 flowchart and UID `10001`/`10002` isolation table.
 
+To queue work, the assistant passes `target_id`, `title` and `instructions` to
+`enqueue_run`. `target_id` is a target ID or a full `owner/repository` name.
+`order_up_read targets` lists both for every repository the controller accepts.
+
 ## Opt-in environment variables
 
 On **`paseo-daemon`**:
@@ -114,13 +118,12 @@ On **`order-up` sibling container**:
 - `ORDER_UP_K8S_NAMESPACE=buzz-agent-staging-<developer>`
 - `ORDER_UP_GATE_URL=http://agent-gate.buzz-agent-gate.svc.cluster.local:7070/status` *(optional)*
 - `GITHUB_READ_TOKEN_FILE=/var/run/order-up-github/token` points to the [rotating read-only credential](https://github.com/tee8z/order-up/pull/55). Git and the GitHub API client reopen this file for each credential request.
-- `GITHUB_READ_TOKEN_REPOSITORIES` lists the controller's commissioned repositories. The Git helper accepts only these targets over HTTPS on `github.com`. Match this list to the App grant.
 - `BUZZ_PASEO_AGENTS` or `BUZZ_PASEO_AGENTS_FILE=/etc/paseo-buzz/agents/agents.json` (auto-discovers cross-model Ghost Kitchen ACP providers without duplicating pubkeys)
 
 ### Verify GitHub access before activation
 
 The daemon keeps its personal Git credential and its own startup prefetch list.
-The hosted controller needs neither. Set the file and repository list together.
+The hosted controller needs neither. The App grant decides which repositories the controller can read.
 Mount the Secret directory read-only in the controller container. A `subPath` mount would miss token updates.
 With `GITHUB_READ_TOKEN_FILE` set, the controller discards static GitHub tokens. A missing or invalid file fails the request.
 Deployments without a projected reader retain the legacy `GITHUB_READ_TOKEN` helper.
@@ -202,8 +205,6 @@ Keep `automountServiceAccountToken: false` on the Pod and mount the projected Se
       value: buzz-agent-staging-<developer>
     - name: GITHUB_READ_TOKEN_FILE
       value: /var/run/order-up-github/token
-    - name: GITHUB_READ_TOKEN_REPOSITORIES
-      value: '["voltagecloud/ghost-kitchen"]'
   volumeMounts:
     - name: order-up-github
       mountPath: /var/run/order-up-github
