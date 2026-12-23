@@ -20,7 +20,7 @@ const agentId = "11111111-1111-4111-8111-111111111111";
 function waiting(id) {
   return {
     run_id: id, title: "Task " + id, stage: "needs_you", attempt: 1,
-    binding: { owner: "tee8z", conversation_agent_id: agentId, paseo_server_id: "srv_test", run_id: id },
+    binding: { parent_unavailable: false, owner: "tee8z", conversation_agent_id: agentId, paseo_server_id: "srv_test", run_id: id },
     pending_question: { status: "pending", run_id: id, attempt: 1, question_id: "q-1", prompt: "Use strict mode?" },
   };
 }
@@ -62,6 +62,15 @@ const mockServer = http.createServer((req, res) => {
     }
     if (req.url === `/api/v1/paseo/threads/runs?server_id=srv_test&conversation_agent_id=${agentId}&limit=200`) {
       res.end(JSON.stringify({ runs }));
+      return;
+    }
+    if (req.url === `/api/v1/runs/${runId}/shares`) {
+      runs[0].shares = [{ ...body, conversation_agent_id: agentId, run_id: runId, options: [], created: new Date().toISOString() }];
+      res.end(JSON.stringify(runs[0].shares[0]));
+      return;
+    }
+    if (req.url === `/api/v1/runs/${runId}/reply` && body.item_id) {
+      res.end(JSON.stringify({ ...runs[0].shares[0], answer: body.answer }));
       return;
     }
     if (req.url.startsWith(`/api/v1/paseo/threads/runs/${runId}?`)) {
@@ -414,10 +423,30 @@ try {
     }
     assert.equal(requests.length, callsBefore);
 
+    const previewKey = { attempt: 1, item_id: "width", revision: 2 };
+    const postPreview = () => call("order_up_write", "share_result", [runId], JSON.stringify({
+      ...previewKey, summary: "Layout", question: "Which?", artifact_ref: "buzz-v1:report:4000000000:" + key,
+    }));
+    assert.ok((await postPreview()).isError);
+    runs[0].shares = [];
+    assert.match((await postPreview()).content[0].text, /Which\?\n\[preview .* 1 width 2\]/);
+    assert.equal(requests.at(-1).originProofHeader, originProof);
+    assert.equal(requests.at(-1).originContextHeader, originContext);
+    assert.ok(requests.at(-1).submissionIdHeader);
+    assert.equal(requests.at(-1).body.author_agent_id, agentId);
+    assert.equal(requests.at(-1).body.conversation_agent_id, undefined);
+    const feedback = { ...previewKey, answer: "Wider" };
+    assert.ok(!(await call("order_up_write", "reply_share", [runId], JSON.stringify(feedback))).isError);
+    assert.deepEqual(requests.at(-1).body, { ...feedback, recipient: "tee8z", conversation_agent_id: agentId });
+
+    delete runs[0].shares[0].artifact_ref;
+    assert.ok(!(await call("order_up_write", "reply_share", [runId], JSON.stringify(feedback))).isError);
+    assert.deepEqual(requests.at(-1).body, { ...feedback, recipient: "tee8z", conversation_agent_id: agentId });
+
     const pending = async () => JSON.parse((await call("order_up_read", "pending_questions")).content[0].text);
     const reply = () => call("order_up_write", "reply_question", [runId],
       JSON.stringify({ question_id: "q-1", attempt: 1, answer: "Use strict mode" }));
-    const posts = () => requests.filter(r => r.url.endsWith("/reply")).length;
+    const posts = () => requests.filter(r => r.url.endsWith("/reply") && r.body?.question_id).length;
     runs = [{ ...waiting(runId), stage: "coding", pending_question: null }];
     assert.match((await pending()).guidance, /normal chat/);
     runs = [waiting(runId), waiting(agentId)];

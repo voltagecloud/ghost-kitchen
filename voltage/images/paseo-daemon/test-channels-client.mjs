@@ -17,7 +17,7 @@ const dir = await mkdtemp(join(tmpdir(), "buzz-channels-client-"));
 after(() => rm(dir, { recursive: true, force: true }));
 const output = join(dir, "plugin.cjs");
 const host = {
-  "react-native": 'export const Pressable = "Pressable", Text = "Text", TextInput = "TextInput", View = "View", ScrollView = "ScrollView";'
+  "react-native": 'export const Image = "Image", Pressable = "Pressable", Text = "Text", TextInput = "TextInput", View = "View", ScrollView = "ScrollView";'
     + 'export const StyleSheet = { create: (styles) => styles }, Linking = {};'
     + 'export const Platform = { OS: "web", select: (options) => options.web ?? options.default };',
   "@getpaseo/plugin/client": `export const ${["openExternalUrl"]
@@ -1533,4 +1533,27 @@ test("a draft needs its own channel before first send and rechecks selection", a
   role = "guest";
   await choose();
   assert.equal(edits.length, 1);
+});
+
+test("bound preview uses timeline identity and retains the question on failure", async t => {
+  const app = fixture({ rpc: async (name, input) => {
+    assert.equal(name, "inbox.preview");
+    assert.deepEqual(input, { agentId: id(1), run_id: id(2), item_id: "layout", revision: 3, attempt: 1 });
+    return { kind: "pair", content: ["one", "two"], expires: Date.now() + 5000,
+      author: id(3), caption: "Width", question: "Which?", answered: false };
+  } });
+  t.after(app.cleanup);
+  const { transform } = app.transformers.get("buzz-run-preview");
+  const [item] = transform({ phase: "complete", item: { type: "assistant_message",
+    text: "Export still failing\nWidth\nWhich?\n[preview " + id(2) + " 1 layout 3]" } }).items;
+  const { Component } = app.renderers.get(item.kind);
+  let card;
+  await act(() => { card = create(React.createElement(Component, { item, theme, agentId: id(1) })); });
+  const images = card.root.findAllByType("Image");
+  assert.deepEqual(images.map(image => image.props.source.uri), ["one", "two"]);
+  assert.ok(JSON.stringify(card.toJSON()).includes(id(3)));
+  assert.match(JSON.stringify(card.toJSON()), /Export still failing.*Width.*Which\?/);
+  await act(() => images[0].props.onError());
+  assert.match(JSON.stringify(card.toJSON()), /Export still failing.*Which\?.*Preview unavailable/);
+  await act(() => card.unmount());
 });

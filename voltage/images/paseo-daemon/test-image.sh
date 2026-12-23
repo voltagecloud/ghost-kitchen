@@ -1104,6 +1104,7 @@ if docker run --rm --entrypoint buzz "$IMAGE" paseo inbox --help > "$stubs/inbox
   docker run --rm --entrypoint buzz "$IMAGE" paseo thread-control --help | grep -- '--action' >/dev/null
 fi
 node "$(dirname "$0")/test-inbox.mjs"
+node "$(dirname "$0")/test-previews.mjs"
 node "$(dirname "$0")/test-handoffs.mjs"
 node --test "$(dirname "$0")/test-lific-intake.mjs"
 node --test "$(dirname "$0")/test-memory-tools.mjs"
