@@ -552,8 +552,10 @@ pub async fn cmd_get_thread(
     Ok(())
 }
 
+/// Search readable messages, optionally confined to one channel.
 pub async fn cmd_search(
     client: &BuzzClient,
+    channel: Option<Uuid>,
     query: Option<&str>,
     author: Option<&str>,
     since: Option<i64>,
@@ -572,7 +574,9 @@ pub async fn cmd_search(
         None => None,
     };
 
+    let channel_id = channel.map(|id| id.to_string());
     let filter = RelayQueryFilter {
+        channel_h: channel_id.as_deref().map(|id| vec![id]),
         kinds: Some(vec![9, 40002, 45001, 45003]),
         authors: author_hex.as_deref().map(|pk| vec![pk]),
         search: query,
@@ -582,12 +586,23 @@ pub async fn cmd_search(
     }
     .to_value();
     let resp = client.query(&filter).await?;
-    let mut events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
+    let mut events: Vec<serde_json::Value> = serde_json::from_str(&resp)
+        .map_err(|e| CliError::Other(format!("invalid search response: {e}")))?;
+    if let Some(expected) = channel {
+        for event in &events {
+            if channel_id_from_event("search result", event)? != expected {
+                return Err(CliError::Other(
+                    "search returned a different channel".into(),
+                ));
+            }
+        }
+    }
     // The full-text path returns relevance order; a pure author/time query has
     // no relevance, so present newest-first like `messages get`.
     if query.is_none() {
         events.sort_by_key(|e| std::cmp::Reverse(event_created_at(e)));
     }
+    events.truncate(limit);
     let normalized = normalize_events(&events);
     println!("{}", format_events(&normalized, format));
     Ok(())
@@ -1214,6 +1229,7 @@ pub async fn dispatch(
             .await
         }
         MessagesCmd::Search {
+            channel,
             query,
             author,
             since,
@@ -1221,6 +1237,7 @@ pub async fn dispatch(
         } => {
             cmd_search(
                 client,
+                channel,
                 query.as_deref(),
                 author.as_deref(),
                 since,

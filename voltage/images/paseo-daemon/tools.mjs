@@ -183,7 +183,7 @@ function invocation(name, input) {
     return ["/usr/local/bin/buzz", workerArgs(owner, args[0])];
   }
   if (isMemoryOperation(operation)) {
-    return buildMemoryInvocation(operation, args, text, owner);
+    return buildMemoryInvocation(operation, args, text, owner, process.env.BUZZ_PASEO_RECORD_CHANNEL);
   }
   if (operation.startsWith("code_")) {
     if (args.length < 1 || args.length > 3 || args.some((arg) => arg.startsWith("-"))) throw new Error("provide repository and optional revisions");
@@ -576,7 +576,7 @@ async function boundedText(response, limit) {
 }
 
 const toolDefs = [
-  { name: "buzz_read", description: "Read Buzz channels, threads, workspaces, workspace_workers [exact owner workspace directory slug, optional worker name] for verified owned workers who can post, workflows, routing-layer swarms (swarm_status, swarm_list), owner-scoped memory (memory_list, memory_get, memory_hash), proactivity status (proactivity_status, proactivity_check [--topic <slug>]), shared NIP-SM memory (shared_memory_list [--workspace|--channel <uuid>], shared_memory_get [<slug>, --workspace|--channel <uuid>]), or code. Flags match the corresponding buzz command. Memory get/hash takes [slug]; code operations take [owner/repository, optional revisions].",
+  { name: "buzz_read", description: "Read Buzz channels, threads, recorded assistant history (history_search [search phrase], up to five matches), workspaces, workspace_workers [exact owner workspace directory slug, optional worker name] for verified owned workers who can post, workflows, routing-layer swarms (swarm_status, swarm_list), owner-scoped memory (memory_list, memory_get, memory_hash), proactivity status (proactivity_status, proactivity_check [--topic <slug>]), shared NIP-SM memory (shared_memory_list [--workspace|--channel <uuid>], shared_memory_get [<slug>, --workspace|--channel <uuid>]), or code. Flags match the corresponding buzz command. Memory get/hash takes [slug]; code operations take [owner/repository, optional revisions].",
     annotations: { readOnlyHint: true }, operations: readOperations },
   { name: "buzz_write", description: "Send a message, launch/expand/cancel routing-layer swarms (swarm_create, swarm_add with JSON manifest in text; swarm_cancel), modify a workflow, update proactivity state (proactivity_configure, proactivity_record [--topic <slug>, --summary <text>], proactivity_resolve [--topic <slug>, --status accepted|declined], proactivity_reopen [--topic <slug>]), or write owner-scoped relay memory (memory_set, memory_append, memory_patch, memory_remove). Supply exact message/YAML/JSON/memory text inline. Memory patch arguments are [slug, base_hash]; memory_set/memory_append/memory_remove take [slug] (memory_append rejects core). Text is literal; file input is unsupported.",
     annotations: { readOnlyHint: false }, operations: writeOperations },

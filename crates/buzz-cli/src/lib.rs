@@ -833,6 +833,9 @@ pub enum MessagesCmd {
         after_help = "Examples:\n  ghost-kitchen messages search --query checkout\n  ghost-kitchen messages search --author npub1... --since 1783497600\n  ghost-kitchen messages search --author Aaron --query checkout --limit 20"
     )]
     Search {
+        /// Restrict matches to this channel UUID
+        #[arg(long)]
+        channel: Option<Uuid>,
         /// Search query string (optional when --author is given)
         #[arg(long)]
         query: Option<String>,

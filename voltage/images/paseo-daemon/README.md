@@ -658,8 +658,8 @@ The "New pod behavior" column describes a new, empty home, such as a restore ont
 | --- | --- | --- |
 | Pairing key, server ID, password, gateway key, narrow GitHub token | Per-developer Kubernetes Secret | Regenerate files from the same identity. |
 | Remote-agent conversations | Ghost Kitchen relay | Startup imports each provider's 20 newest conversations from the last 14 days; older ones through **Import session**. |
-| Accepted assistant transcript messages | Ghost Kitchen recording channel | New assistant session reads the latest 20 records for context. |
-| Assistant memory (rules, preferences, lessons) | NIP-AE engrams on the Ghost Kitchen relay, written by the gateway key for the owner | New assistant session reads `core` and follows its `[[mem/…]]` links. |
+| Accepted assistant transcript messages | Ghost Kitchen recording channel | When earlier context is needed, `buzz_read` operation `history_search` takes one search phrase and returns up to five indexed matches from the configured recording channel, including event IDs and timestamps. |
+| Assistant memory (rules, preferences, lessons) | NIP-AE engrams on the Ghost Kitchen relay, written by the gateway key for the owner | New assistant sessions read `core` and follow relevant `[[mem/…]]` links. |
 | Unsent transcript intents and dead letters | Pod-local `$PASEO_HOME/buzz-recording` | Lost on pod replacement. |
 | Codex diagnostics | `/home/paseo/.codex-logs/private` | With the optional memory volume, pod replacement clears these logs. Otherwise the directory uses the daemon home. |
 | Native Claude and Codex sessions | Daemon home | Continue when the hosting environment retains the home; restore supported history from its backup on volume loss. |

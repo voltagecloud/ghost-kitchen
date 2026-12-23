@@ -26,6 +26,7 @@ recordAppliedWorkers("/tmp/records", providers);
 const client = new Client({ name: "buzz-tools-test", version: "1" });
 const transport = new StdioClientTransport({ command: process.execPath, args: ["/usr/local/lib/paseo-buzz/tools.mjs"], env: {
   ...process.env, PATH: `/tmp/mcp-bin:${process.env.PATH}`, BUZZ_PRIVATE_KEY: key, BUZZ_PASEO_OWNER: owner,
+  BUZZ_PASEO_RECORD_CHANNEL: "11111111-2222-4333-8444-555555555555",
   BUZZ_PASEO_AGENTS_FILE: roster, PASEO_HOME: "/tmp/records",
   CODEX_ACCESS_TOKEN: "at-synthetic-must-not-reach-cli", PASEO_PASSWORD: "synthetic-must-not-reach-cli",
 } });
@@ -42,6 +43,8 @@ try {
   assert.ok(!first.environment.includes("CODEX_ACCESS_TOKEN") && !first.environment.includes("PASEO_PASSWORD"));
   const channel = "11111111-2222-4333-8444-555555555555";
   for (const input of [
+    ["buzz_read", "history_search", ["why", "--channel", channel]],
+    ["buzz_write", "history_search", ["why"]],
     ["buzz_read", "memory_set", ["core"], "not allowed"],
     ["buzz_read", "memory_append", ["mem/buffer"], "not allowed"],
     ["buzz_read", "proactivity_record", ["--topic", "weekly-review", "--summary", "check in"]],
@@ -76,6 +79,10 @@ try {
     ["buzz_write", "proactivity_reopen", []],
   ]) assert.equal((await call(...input)).isError, true, `expected rejection for ${JSON.stringify(input)}`);
   assert.equal((await records()).length, 1, "refused calls reached the CLI");
+  const history = await call("buzz_read", "history_search", ["rollout decision"]);
+  assert.ok(!history.isError);
+  assert.deepEqual((await records()).at(-1).args, ["--format", "compact", "messages", "search",
+    "--channel", channel, "--query", "rollout decision", "--limit", "5"]);
   assert.ok(!(await call("buzz_read", "workspaces")).isError);
   assert.deepEqual((await records()).at(-1).args, ["paseo", "workspace", "list", "--owner", owner]);
   const workers = async (...args) => {
