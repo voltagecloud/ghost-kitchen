@@ -1217,6 +1217,22 @@ fn pod_not_created(sandbox: &DynamicObject) -> String {
     }
 }
 
+/// The first write consumes the environment. Retries reuse the same Secret
+/// after the loop verifies that the original Pod still owns this binding.
+enum LaunchCredentials {
+    Pending(BTreeMap<String, String>),
+    Bound(Box<Secret>),
+}
+
+impl LaunchCredentials {
+    fn into_secret(self, build: impl FnOnce(BTreeMap<String, String>) -> Secret) -> Box<Secret> {
+        match self {
+            Self::Pending(env) => Box::new(build(env)),
+            Self::Bound(secret) => secret,
+        }
+    }
+}
+
 /// Bind credentials to the Sandbox's first Pod and wait for it to start.
 ///
 /// Resumable: a session bound to its first Pod whose Secret is missing and
@@ -1241,8 +1257,7 @@ async fn bind(
         .filter(|(key, _)| key.starts_with(JOB_EVENT_PREFIX))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    let mut pending_env = Some(env);
-    let mut cached_secret: Option<Secret> = None;
+    let mut credentials = LaunchCredentials::Pending(env);
     let mut expected_pod: Option<Pod> = None;
     loop {
         let expired = tokio::time::Instant::now() >= deadline;
@@ -1431,18 +1446,13 @@ async fn bind(
                 }
             }
         }
-        let secret = cached_secret.get_or_insert_with(|| {
-            bound_secret(
-                identity,
-                cfg,
-                &sandbox,
-                &generation,
-                name,
-                uid,
-                pending_env.take().expect("secret built once per bind"),
-            )
-        });
-        match session.secrets.create(&PostParams::default(), secret).await {
+        let secret = credentials
+            .into_secret(|env| bound_secret(identity, cfg, &sandbox, &generation, name, uid, env));
+        match session
+            .secrets
+            .create(&PostParams::default(), &secret)
+            .await
+        {
             // Either way, the next pass re-reads and verifies what was stored.
             Ok(_) => {}
             Err(e) if reason_is(&e, "AlreadyExists") => {}
@@ -1456,6 +1466,7 @@ async fn bind(
                 .into());
             }
         }
+        credentials = LaunchCredentials::Bound(secret);
     }
 }
 

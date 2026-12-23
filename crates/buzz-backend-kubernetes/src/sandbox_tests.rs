@@ -1833,3 +1833,14 @@ fn swarm_metadata_preserves_fingerprint_and_propagates_to_bound_secret() {
         assert!(Options::parse(&bad).is_err(), "accepted invalid {bad}");
     }
 }
+
+#[test]
+fn binding_retry_reuses_the_first_secret_without_rebuilding() {
+    let env = BTreeMap::from([("key".to_owned(), "value".to_owned())]);
+    let secret = LaunchCredentials::Pending(env).into_secret(|env| Secret {
+        string_data: Some(env),
+        ..Default::default()
+    });
+    let retry = LaunchCredentials::Bound(secret).into_secret(|_| panic!("rebuilt the binding"));
+    assert_eq!(retry.string_data.unwrap()["key"], "value");
+}
