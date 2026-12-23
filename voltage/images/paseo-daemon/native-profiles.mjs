@@ -2,7 +2,7 @@
 // Ownership lives outside the profile: stock Paseo's editor replaces a profile
 // with its known fields and deliberately drops profile extension metadata.
 import { createHash, randomUUID } from "node:crypto";
-import { personalAssistantProviders } from "./channels/shared/threads.mjs";
+import { ASSISTANT_PROVIDER, personalAssistantProviders } from "./channels/shared/threads.mjs";
 import { buzzProviders, HEX_PUBKEY, MAX_AGENTS } from "./providers.mjs";
 
 export const LEDGER_KEY = "buzzManagedAgentProfiles";
@@ -135,8 +135,7 @@ export function nativeProfileId(owner, agent) {
 // mode, permissions or creation prompts between harnesses.
 function assistantProfile(config, owner, assistants, used) {
   if (!owner) return;
-  const [provider] = personalAssistantProviders(config.agents?.providers ?? {});
-  if (!provider) return;
+  if (!personalAssistantProviders(config.agents?.providers ?? {}).length) return;
   let entry = assistants.find((item) => item.owner === owner);
   if (!entry) {
     const base = assistantId(owner);
@@ -145,7 +144,7 @@ function assistantProfile(config, owner, assistants, used) {
     entry = { owner, id };
     assistants.push(entry);
   }
-  return { id: entry.id, name: "Personal Assistant", provider };
+  return { id: entry.id, name: "Personal Assistant", provider: ASSISTANT_PROVIDER };
 }
 
 /**
@@ -217,7 +216,22 @@ export function reconcileNativeProfiles(config, agents, owner, abouts = new Map(
     nextEntries.push({ id, agent: agent.agent, defaultName: agent.label, enrollment: old?.enrollment ?? randomUUID(), ...(notesSeeded === undefined ? {} : { notesSeeded }) });
   }
   const assistant = assistantProfile(config, owner, assistants, used);
-  if (assistant) nextProfiles.push(assistant);
+  // Publish one creation target with a static model list. The daemon resolves
+  // it before any adapter runs. Even a direct ACP probe cannot start a model.
+  if (assistant || config.agents?.providers?.[ASSISTANT_PROVIDER]) {
+    const providers = { ...config.agents.providers };
+    delete providers[ASSISTANT_PROVIDER];
+    if (assistant) {
+      nextProfiles.push(assistant);
+      providers[ASSISTANT_PROVIDER] = {
+        extends: "acp", enabled: true, label: assistant.name,
+        command: ["/usr/local/bin/node", "--version"],
+        models: [{ id: "auto", label: "Automatic", isDefault: true }],
+        paseoTools: { enabled: false },
+      };
+    }
+    config = { ...config, agents: { ...config.agents, providers } };
+  }
   const nextIds = new Set(nextEntries.map((entry) => entry.id));
   const nextRetired = retired.filter((entry) => !nextIds.has(entry.id));
   return {

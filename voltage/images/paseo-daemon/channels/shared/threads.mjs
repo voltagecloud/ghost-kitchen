@@ -215,6 +215,9 @@ export function channelOf(snapshot, directory) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+// Reserved alongside buzz-threads. This is only a creation target, never a session.
+export const ASSISTANT_PROVIDER = "buzz-assistant";
+
 /**
  * Whether `provider` is a native personal assistant: the profile's Claude or
  * Codex, or a work account provider (usage/server/work-accounts.mjs
@@ -226,7 +229,7 @@ export const isPersonalProvider = (provider) =>
   typeof provider === "string" && /^(claude|codex|wa-[a-z2-7]{26})$/.test(provider);
 
 /**
- * Native launch choices for one hosted assistant, in inbox preference order.
+ * Enabled native candidates for one hosted assistant.
  * Only the daemon's enabled providers participate. Never infer a grant from
  * a display name, profile, session label or historical provider.
  */

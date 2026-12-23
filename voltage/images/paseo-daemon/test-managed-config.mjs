@@ -147,7 +147,7 @@ test("the assistant belongs to one owner and cannot be rebound by a stale native
   assert.equal((await reload(config, "")).daemon?.agentProfiles, undefined);
   const initial = await reload(config);
   const [profile] = initial.daemon.agentProfiles;
-  assert.deepEqual(initial.daemon.agentProfiles, [{ id: profile.id, name: "Personal Assistant", provider: "claude" }]);
+  assert.deepEqual(initial.daemon.agentProfiles, [{ id: profile.id, name: "Personal Assistant", provider: "buzz-assistant" }]);
   for (const [id, provider] of Object.entries(providers)) assert.deepEqual(initial.agents.providers[id], provider);
   assert.deepEqual(await reload(initial), initial);
 
@@ -164,7 +164,7 @@ test("the assistant belongs to one owner and cannot be rebound by a stale native
   assert.deepEqual(disabled.daemon.agentProfiles, []);
   assert.deepEqual(preserveOmittedManagedProfiles(disabled.daemon, stale, disabled).agentProfiles, []);
   const reconnected = await reload({ ...disabled, agents: { providers: { codex: providers.codex } } });
-  assert.deepEqual(reconnected.daemon.agentProfiles, [{ ...profile, provider: "codex" }]);
+  assert.deepEqual(reconnected.daemon.agentProfiles, [profile]);
 
   const user = { ...profile, name: "My existing profile", notes: "Keep this" };
   const collision = await reload({ ...config, daemon: { agentProfiles: [user] } });
@@ -194,14 +194,14 @@ test("reload rebuilds work account providers from the mounted file and never tou
   assert.ok(both.agents.providers.frigg && both.agents.providers[providerId]);
   const [worker, personal] = both.daemon.agentProfiles;
   assert.equal(worker.provider, "frigg");
-  assert.deepEqual(personal, { id: personal.id, name: "Personal Assistant", provider: providerId });
+  assert.deepEqual(personal, { id: personal.id, name: "Personal Assistant", provider: "buzz-assistant" });
   const reload = (config, accounts) => reconcileManagedConfig(config, {
     env: { ...env, ...accountsEnv }, read: files(JSON.stringify({ version: 1, accounts })),
   });
   const rotated = await reload(both, [{ ...account, alias: "New name", token: "at-rotated" }]);
   assert.deepEqual(rotated.daemon.agentProfiles, [worker, personal]);
   const replaced = await reload(rotated, [{ ...account, id: `wa_${"b".repeat(26)}` }]);
-  assert.deepEqual(replaced.daemon.agentProfiles, [worker, { ...personal, provider: `wa-${"b".repeat(26)}` }]);
+  assert.deepEqual(replaced.daemon.agentProfiles, [worker, personal]);
   assert.equal(replaced.agents.providers[providerId], undefined);
   assert.deepEqual((await reload(replaced, [])).daemon.agentProfiles, [worker]);
   // v2 accounts (Codex broker grant + Gemini) reconcile without leaking secrets.

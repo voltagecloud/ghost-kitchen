@@ -2,6 +2,7 @@
 // the manager's agent list. Shared by the entrypoint at startup and by
 // paseo-agents-watch when the list changes, so both validate identically.
 import { WORK_ACCOUNT_PROVIDER_ID } from "./usage/server/work-accounts.mjs";
+import { ASSISTANT_PROVIDER } from "./channels/shared/threads.mjs";
 
 export const HEX_PUBKEY = /^[0-9a-f]{64}$/;
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -99,7 +100,7 @@ export function buzzProviders(agents, owner, taken, plugin = pluginProviders()) 
     const { id, label, agent: pubkey, channel } = agent ?? {};
     if (typeof id !== "string" || (!/^[a-z][a-z0-9-]*$/.test(id) && !HEX_PUBKEY.test(id))) throw new Error(`${where}.id must match ^[a-z][a-z0-9-]*$ or be a full hex pubkey`);
     // Work account providers own the exact `wa-` + 26 base32 pattern.
-    if (taken.includes(id) || id === THREADS_ID || WORK_ACCOUNT_PROVIDER_ID.test(id) || Object.hasOwn(providers, id)) throw new Error(`${where}.id "${id}" is reserved or duplicated`);
+    if (taken.includes(id) || id === THREADS_ID || id === ASSISTANT_PROVIDER || WORK_ACCOUNT_PROVIDER_ID.test(id) || Object.hasOwn(providers, id)) throw new Error(`${where}.id "${id}" is reserved or duplicated`);
     if (typeof label !== "string" || label.trim() === "") throw new Error(`${where}.label must be a non-empty string`);
     if (typeof pubkey !== "string" || !HEX_PUBKEY.test(pubkey)) throw new Error(`${where}.agent must be a 64-character hex pubkey`);
     if (channel !== undefined && (typeof channel !== "string" || !UUID.test(channel))) throw new Error(`${where}.channel must be a UUID`);
