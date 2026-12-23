@@ -7,8 +7,9 @@ use tracing::{debug, error, info, warn};
 
 use buzz_core::event::StoredEvent;
 use buzz_core::kind::{
-    event_kind_u32, is_ephemeral, is_unshared_gated_event, KIND_AGENT_OBSERVER_FRAME,
-    KIND_AGENT_PRESENCE, KIND_GIFT_WRAP, KIND_PRESENCE_UPDATE, KIND_TYPING_INDICATOR,
+    event_kind_u32, is_ephemeral, is_unshared_gated_event, metric_label, MetricLabel,
+    KIND_AGENT_OBSERVER_FRAME, KIND_AGENT_PRESENCE, KIND_GIFT_WRAP, KIND_PRESENCE_UPDATE,
+    KIND_TYPING_INDICATOR, OTHER_KIND_LABEL,
 };
 use buzz_core::observer::{
     content_looks_like_nip44, OBSERVER_AGENT_TAG, OBSERVER_FRAME_CONTROL, OBSERVER_FRAME_TAG,
@@ -32,23 +33,14 @@ fn reject(reason: &'static str) {
 }
 
 /// Bound the `kind` label to prevent cardinality explosion from arbitrary Nostr kinds.
+///
+/// The registry decides which kinds carry their own number; everything else
+/// folds into [`OTHER_KIND_LABEL`]. Both label forms are published metric
+/// output, so `bounded_kind_label_pins_metric_labels` pins them.
 pub(crate) fn bounded_kind_label(kind: u32) -> String {
-    match kind {
-        0..=9 | 1059 | 1063 => kind.to_string(),
-        8000..=8003 | 9000..=9022 | 9030..=9036 => kind.to_string(),
-        13534..=13535 => kind.to_string(),
-        20000..=29999 => kind.to_string(),
-        30023 | 30315 | 39000..=39003 => kind.to_string(),
-        40002..=40100 => kind.to_string(),
-        41001 | 41010..=41012 => kind.to_string(),
-        43001..=43006 => kind.to_string(),
-        44100..=44101 => kind.to_string(),
-        44200..=44201 => kind.to_string(),
-        45001..=45003 => kind.to_string(),
-        46001..=46012 | 46020 | 46030..=46031 => kind.to_string(),
-        48001 | 48100..=48104 | 48106 => kind.to_string(),
-        49001 => kind.to_string(),
-        _ => "other".to_string(),
+    match metric_label(kind) {
+        MetricLabel::Numeric => kind.to_string(),
+        MetricLabel::Other => OTHER_KIND_LABEL.to_string(),
     }
 }
 
@@ -1820,6 +1812,94 @@ mod tests {
             ),
             "fan-out frame sharing must not escape a single cycle"
         );
+    }
+
+    #[test]
+    fn bounded_kind_label_pins_metric_labels() {
+        use buzz_core::kind as k;
+
+        let cases: &[(u32, &str)] = &[
+            (k::KIND_PROFILE, "0"),
+            (k::KIND_TEXT_NOTE, "1"),
+            (k::KIND_DELETION, "5"),
+            (k::KIND_REACTION, "7"),
+            (k::KIND_STREAM_MESSAGE, "9"),
+            (k::KIND_GIFT_WRAP, "1059"),
+            (k::KIND_FILE_METADATA, "1063"),
+            (k::KIND_NIP43_MEMBER_ADDED, "8000"),
+            (k::KIND_NIP29_PUT_USER, "9000"),
+            (k::RELAY_ADMIN_ADD_MEMBER, "9030"),
+            (k::KIND_NIP43_MEMBERSHIP_LIST, "13534"),
+            (k::KIND_PRESENCE_UPDATE, "20001"),
+            (25000, "25000"),
+            (29999, "29999"),
+            (k::KIND_LONG_FORM, "30023"),
+            (k::KIND_USER_STATUS, "30315"),
+            (k::KIND_NIP29_GROUP_METADATA, "39000"),
+            (k::KIND_STREAM_MESSAGE_V2, "40002"),
+            (k::KIND_CANVAS, "40100"),
+            (k::KIND_DM_CREATED, "41001"),
+            (k::KIND_DM_OPEN, "41010"),
+            (k::KIND_JOB_REQUEST, "43001"),
+            (k::KIND_MEMBER_ADDED_NOTIFICATION, "44100"),
+            (k::KIND_AGENT_TURN_METRIC, "44200"),
+            (k::KIND_FORUM_POST, "45001"),
+            (k::KIND_WORKFLOW_TRIGGERED, "46001"),
+            (k::KIND_WORKFLOW_APPROVAL_DENIED, "46012"),
+            (k::KIND_WORKFLOW_TRIGGER, "46020"),
+            (k::KIND_AUDIT_ENTRY, "48001"),
+            (k::KIND_HUDDLE_STARTED, "48100"),
+            (k::KIND_MEDIA_UPLOAD, "49001"),
+            // Registered kinds outside every numeric band share the bucket.
+            (k::KIND_PERSONA, "other"),
+            (k::KIND_TEAM, "other"),
+            (k::KIND_CHANNEL_METADATA, "other"),
+            // Unregistered kinds inside a band still keep their number.
+            (2, "2"),
+            (46008, "46008"),
+            // Unregistered kinds outside every band.
+            (12345, "other"),
+            (50000, "other"),
+            (65535, "other"),
+            (99999, "other"),
+        ];
+        for &(kind, expected) in cases {
+            let actual = super::bounded_kind_label(kind);
+            assert_eq!(actual, expected, "kind {kind}");
+        }
+    }
+
+    /// `bounded_kind_label` is published metric output: this replays the
+    /// pre-registry range table over every kind it could ever see, so a
+    /// registry edit that would move a kind between label forms fails here.
+    #[test]
+    fn bounded_kind_label_matches_legacy_ranges() {
+        fn legacy(kind: u32) -> String {
+            match kind {
+                0..=9 | 1059 | 1063 => kind.to_string(),
+                8000..=8003 | 9000..=9022 | 9030..=9036 => kind.to_string(),
+                13534..=13535 => kind.to_string(),
+                20000..=29999 => kind.to_string(),
+                30023 | 30315 | 39000..=39003 => kind.to_string(),
+                40002..=40100 => kind.to_string(),
+                41001 | 41010..=41012 => kind.to_string(),
+                43001..=43006 => kind.to_string(),
+                44100..=44101 => kind.to_string(),
+                44200..=44201 => kind.to_string(),
+                45001..=45003 => kind.to_string(),
+                46001..=46012 | 46020 | 46030..=46031 => kind.to_string(),
+                48001 | 48100..=48104 | 48106 => kind.to_string(),
+                49001 => kind.to_string(),
+                _ => "other".to_string(),
+            }
+        }
+
+        for kind in 0u32..=70_000 {
+            assert_eq!(super::bounded_kind_label(kind), legacy(kind), "kind {kind}");
+        }
+        for kind in [100_000u32, 1_000_000, u32::MAX] {
+            assert_eq!(super::bounded_kind_label(kind), legacy(kind), "kind {kind}");
+        }
     }
 
     #[test]
