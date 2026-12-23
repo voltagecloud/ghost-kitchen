@@ -6,7 +6,7 @@
 # / upload-pack — see crates/buzz-relay/src/api/git).
 #
 # Multi-arch is handled by running this same Dockerfile on native amd64 and
-# native arm64 runners (see .github/workflows/docker.yml). The Dockerfile
+# native arm64 runners (see .github/workflows/relay-image.yml). The Dockerfile
 # itself is platform-agnostic; do not add --platform pins.
 
 ARG RUST_VERSION=1.98

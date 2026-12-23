@@ -1,4 +1,4 @@
-// Hosted Paseo 0.21.6. Browsing conversations must not resume one interactive
+// Hosted Paseo 0.22.4. Browsing conversations must not resume one interactive
 // provider (and its MCP children) per composer just to populate slash commands.
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

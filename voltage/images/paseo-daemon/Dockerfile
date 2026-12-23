@@ -122,12 +122,12 @@ RUN apt-get update \
 RUN --mount=type=bind,source=voltage/images/buzz-agent/install-agy.sh,target=/tmp/install-agy.sh \
     sh /tmp/install-agy.sh /out/agy
 
-# ghcr.io/getpaseo/paseo:0.21.6 (linux/amd64 and linux/arm64)
-FROM ghcr.io/getpaseo/paseo@sha256:a2cf4bfc3613555839dba824d095ad8d2268145c61ddd4607e8948383763bb79
+# ghcr.io/getpaseo/paseo:0.22.4 (linux/amd64 and linux/arm64)
+FROM ghcr.io/getpaseo/paseo@sha256:08484d62f217e968f5e473b2cf0ba79f98ae95b0e3df036714e2dc813f1a81b6
 LABEL maintainer="Voltage <hello@voltage.cloud>"
 USER root
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-# Paseo 0.21.6 installs its workspace packages under /opt/paseo/packages and
+# Paseo 0.22.4 installs its workspace packages under /opt/paseo/packages and
 # shared dependencies under /opt/paseo/node_modules; keep /usr/local/lib/node_modules/@getpaseo
 # symlinks so existing scripts, tests, and createRequire() calls resolve cleanly.
 RUN mkdir -p /usr/local/lib/node_modules/@getpaseo \
@@ -154,9 +154,6 @@ RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-uploaded-files.mj
 # Keep browsing a saved chat from pinning another provider process.
 RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-hosted-runtime.mjs,target=/tmp/patch-hosted-runtime.mjs \
     node /tmp/patch-hosted-runtime.mjs
-# Agents that follow each other must not notify each other forever.
-RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-finish-cycles.mjs,target=/tmp/patch-finish-cycles.mjs \
-    node /tmp/patch-finish-cycles.mjs
 # Grant the image-bundled buzz-hosted-usage plugin launch visibility for hosted Claude/Codex accounts.
 RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-hosted-usage-launch.mjs,target=/tmp/patch-hosted-usage-launch.mjs \
     node /tmp/patch-hosted-usage-launch.mjs
@@ -174,7 +171,7 @@ COPY --chmod=0644 voltage/images/paseo-daemon/codex-config.toml /etc/codex/confi
 COPY --chmod=0644 voltage/images/paseo-daemon/claude-managed-settings.json /etc/claude-code/managed-settings.json
 RUN ln -s /opt/paseo-buzz/codex/bin/codex /usr/local/bin/codex \
     && ln -s /opt/paseo-buzz/codex/codex-resources/bwrap /usr/local/bin/bwrap \
-    && HOME=/tmp claude --version | grep -qx '2.1.325 (Claude Code)' \
+    && HOME=/tmp claude --version | grep -qx '2.1.357 (Claude Code)' \
     && HOME=/tmp codex --version | grep -qx 'codex-cli 0.177.4'
 # Install analysis tools from Debian before removing package managers.
 # Debian's yq is the Python jq wrapper, not mikefarah/yq. Python is for

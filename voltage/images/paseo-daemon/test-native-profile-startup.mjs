@@ -179,7 +179,7 @@ return {publicKey:createPublicKey(key).export({format:"der",type:"spki"}).subarr
     assistantProfile, { id: personal.id, name: "Personal Assistant", provider: "buzz-assistant" },
   ]);
   assert.deepEqual(Object.entries(assistantOnly.agents.providers).filter(([, provider]) => provider.enabled !== false).map(([id]) => id), ["claude", "buzz-threads", "buzz-assistant"]);
-  assert.match(assistantOnly.daemon.appendSystemPrompt, /notifyOnFinish: true.*end the turn/);
+  assert.match(assistantOnly.daemon.appendSystemPrompt, /`create_agent` subscribes you.*`subscribe_agent` before `send_agent_prompt`.*end the turn/);
   assert.match(assistantOnly.daemon.appendSystemPrompt, /list_profiles.*list_providers/);
   assert.match(assistantOnly.daemon.appendSystemPrompt, /workspace_workers.*ownership and posting membership/);
   assert.match(assistantOnly.daemon.appendSystemPrompt, /Membership alone does not override an explicit restriction/);

@@ -26,7 +26,7 @@ if (process.env.BUZZ_USAGE_FIXTURE !== 'synthetic') {
 }
 const { createPaseoDaemon, loadConfig, createRootLogger } = await load('exports.js');
 const { DaemonClient } = await import(pathToFileURL(require.resolve('@getpaseo/client/internal/daemon-client')));
-assert.equal(JSON.parse(await readFile(path.join(root, 'package.json'))).version, '0.21.6');
+assert.equal(JSON.parse(await readFile(path.join(root, 'package.json'))).version, '0.22.4');
 const scenario = process.env.BUZZ_USAGE_SCENARIO || 'profile';
 const dir = await mkdtemp('/tmp/hosted-usage-daemon-');
 let daemon, client;
@@ -81,7 +81,7 @@ try {
       ...loadConfig(paseoHome),
       paseoHome,
       listen: '127.0.0.1:0',
-      daemonVersion: '0.21.6',
+      daemonVersion: '0.22.4',
       relay: { enabled: false },
       agentClients: {
         claude: fakeClient('claude', { command: 'claude', args: [], env: { HOME: process.env.HOME, CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN } }),
@@ -92,7 +92,7 @@ try {
     daemon = await createPaseoDaemon(config, logger, { lazyTerminalWorker: true });
     await daemon.start();
     const target = daemon.getListenTarget();
-    client = new DaemonClient({url:`ws://127.0.0.1:${target.port}/ws`,clientId:'test-usage-daemon',appVersion:'0.21.6'});
+    client = new DaemonClient({url:`ws://127.0.0.1:${target.port}/ws`,clientId:'test-usage-daemon',appVersion:'0.22.4'});
     await client.connect();
     const reports = await client.listUsageReports();
     assert.equal(reports.reports.find(r => r.sourceId === "buzz-hosted-tokens")?.report?.details?.[0].value, "123");
@@ -104,7 +104,7 @@ try {
     await assert.rejects(client.listUsageReports(), /Usage is off/);
     await client.patchDaemonConfig({usage:{enabled:true}});
     assert.equal((await client.listUsageReports()).reports.some(r=>r.sourceId==='buzz-hosted-codex'), true);
-    console.log('PASS full Paseo0.21.6 daemon/plugin/official-client usage flow with synthetic provider quota');
+    console.log('PASS full Paseo0.22.4 daemon/plugin/official-client usage flow with synthetic provider quota');
   } else {
     // Shared ChatGPT login + Claude/Codex work accounts (base Claude disabled).
     const codexWorkId = `wa_${'a'.repeat(26)}`;
@@ -152,7 +152,7 @@ try {
       ...loadConfig(paseoHome),
       paseoHome,
       listen: '127.0.0.1:0',
-      daemonVersion: '0.21.6',
+      daemonVersion: '0.22.4',
       relay: { enabled: false },
       agentClients: {
         codex: fakeClient('codex', { command: NODE, args: [SHARED_LAUNCHER], env: { HOME: process.env.HOME, CODEX_ACCESS_TOKEN: '' } }),
@@ -164,7 +164,7 @@ try {
     daemon = await createPaseoDaemon(config, logger, { lazyTerminalWorker: true });
     await daemon.start();
     const target = daemon.getListenTarget();
-    client = new DaemonClient({url:`ws://127.0.0.1:${target.port}/ws`,clientId:'test-usage-daemon-shared',appVersion:'0.21.6'});
+    client = new DaemonClient({url:`ws://127.0.0.1:${target.port}/ws`,clientId:'test-usage-daemon-shared',appVersion:'0.22.4'});
     await client.connect();
     const reports = await client.listUsageReports();
     const codexReports = reports.reports.filter(r => r.sourceId === 'buzz-hosted-codex');
@@ -181,7 +181,7 @@ try {
     assert.equal(workClaudeReport?.report?.windows?.[0]?.usedPct, 22);
     assert.equal(workClaudeReport?.account?.label, 'Claude · Work · Work Claude · bbbbbb');
     assert.notEqual(workClaudeReport?.defaultEnabled, false, 'work Claude account stays enabled even when base claude provider is disabled');
-    console.log('PASS full Paseo0.21.6 daemon/plugin/official-client shared ChatGPT + global work-accounts usage flow');
+    console.log('PASS full Paseo0.22.4 daemon/plugin/official-client shared ChatGPT + global work-accounts usage flow');
   }
 } finally {
  await client?.close(); await daemon?.stop(); await rm(dir,{recursive:true,force:true});

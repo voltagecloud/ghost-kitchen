@@ -20,7 +20,7 @@ const replacement = `                const ownsProviderLaunch = source.provider 
                     (pluginRegistersProvider || this.builtinPluginIds.has(pluginId) || pluginId === "buzz-hosted-usage");`;
 writeFileSync(target, source.replace(marker, replacement));
 
-// Paseo 0.21.6. Capture raw provider counts before projection drops the
+// Paseo 0.22.4. Capture raw provider counts before projection drops the
 // cumulative total and cache writes. Never record timeline replay or the
 // bridge's copy of a worker transcript.
 const server = new URL("../", pathToFileURL(target));

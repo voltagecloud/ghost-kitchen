@@ -50,7 +50,7 @@ if (args[0] === "acp-bridge" || process.argv[1].endsWith("fake-acp")) {
     }
     if (method === "initialize") return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
     if (method === "session/new") return send({ id, result: { sessionId: crypto.randomUUID() } });
-    if (method === "session/load") return send({ id, result: {} });
+    if (method === "session/load" || method === "session/set_model") return send({ id, result: {} });
     if (method !== "session/prompt") return send({ id, error: { code: -32601, message: "unsupported" } });
     const text = params.prompt.filter((i) => i.type === "text").map((i) => i.text).join("\\n");
     fs.appendFileSync(fixtures + "/" + role + "-prompts.jsonl", JSON.stringify({ text }) + "\\n");

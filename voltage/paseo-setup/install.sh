@@ -31,7 +31,7 @@ set -euo pipefail
 main() {
 PLUGIN_ID=buzz-setup
 # The plugin manifest enforces this range; failed installation rolls back.
-printf 'Ghost Kitchen Setup: this release requires Paseo 0.19.x, 0.20.x, or 0.21.x on the host and app.\n' >&2
+printf 'Ghost Kitchen Setup: this release requires Paseo 0.19.x through 0.22.x on the host and app.\n' >&2
 SETTINGS_ID=buzz-host
 REPO="${BUZZ_SETUP_REPO:-voltagecloud/ghost-kitchen-releases}"
 PASEO_HOME="${PASEO_HOME:-$HOME/.paseo}"

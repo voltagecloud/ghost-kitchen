@@ -1,0 +1,163 @@
+name: Relay image
+
+# Builds the relay from the root Dockerfile (target runtime) on native
+# linux/arm64 and smoke-tests it. Pull requests get no cloud credentials.
+#
+# Publishing is strictly opt-in: manual workflow_dispatch on refs/heads/main
+# with inputs.publish=true and repository variable
+# GHOST_KITCHEN_RELAY_PUBLISH=true. The relay registry has its own role, so the
+# staging image role in images.yml cannot write to it. Operators supply the
+# role, region, and repository name through repository secrets.
+# Publishing writes immutable gk-<commit> tags only and deploys nothing.
+#
+# This workflow uses no shared compiler or layer cache. Unmerged branches can
+# write to those, and the published relay must contain only code from main.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/relay-image.yml
+      - .dockerignore
+      - Dockerfile
+      - scripts/with-sccache.sh
+      - voltage/images/test-relay-image.sh
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the relay image from main to private ECR (requires GHOST_KITCHEN_RELAY_PUBLISH=true)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: relay-image-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+  IMAGE: gk-relay:ci
+
+jobs:
+  # Every run that does not publish: build and smoke test only.
+  build:
+    name: Build relay
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.ref != 'refs/heads/main' ||
+      !inputs.publish ||
+      vars.GHOST_KITCHEN_RELAY_PUBLISH != 'true'
+    runs-on: ${{ vars.GHOST_KITCHEN_IMAGE_RUNNER || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 120
+    steps:
+      - &checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - &buildx
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        with:
+          # Rust builds exhaust runner memory at BuildKit's default parallelism.
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 2
+      - &arm64
+        name: Verify native arm64 runner
+        run: test "$(uname -m)" = "aarch64"
+      - &build_image
+        name: Build
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: .
+          file: Dockerfile
+          target: runtime
+          platforms: linux/arm64
+          # The relay and buzz-admin compile their artifact identity in.
+          build-args: |
+            BUZZ_SOURCE_SHA=${{ github.sha }}
+            BUZZ_BUILD_ID=github-actions:${{ github.run_id }}:${{ github.run_attempt }}
+            BUZZ_BUILD_URL=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}
+      - &smoke_test
+        name: Relay smoke test
+        run: |
+          set -euo pipefail
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/arm64"
+          bash voltage/images/test-relay-image.sh "$IMAGE" "$GITHUB_SHA"
+
+  publish:
+    name: Publish relay
+    if: >-
+      github.repository == 'voltagecloud/ghost-kitchen' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish &&
+      vars.GHOST_KITCHEN_RELAY_PUBLISH == 'true'
+    runs-on: ${{ vars.GHOST_KITCHEN_IMAGE_RUNNER || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: gk-${{ github.sha }}
+    steps:
+      - name: Require publish settings
+        env:
+          ROLE: ${{ secrets.GHOST_KITCHEN_RELAY_PUBLISH_ROLE }}
+          REGION: ${{ secrets.GHOST_KITCHEN_AWS_REGION }}
+          REPOSITORY: ${{ secrets.GHOST_KITCHEN_RELAY_REPO }}
+        run: |
+          for name in ROLE REGION REPOSITORY; do
+            [ -n "${!name}" ] || { echo "::error::The $name publish secret is not set"; exit 1; }
+          done
+      - *checkout
+      - *buildx
+      - *arm64
+      # Build and smoke-test before assuming cloud credentials.
+      - *build_image
+      - *smoke_test
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.GHOST_KITCHEN_RELAY_PUBLISH_ROLE }}
+          aws-region: ${{ secrets.GHOST_KITCHEN_AWS_REGION }}
+          mask-aws-account-id: true
+      - uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+        id: login
+      - name: Publish tested image under immutable commit tag
+        env:
+          REGISTRY: ${{ steps.login.outputs.registry }}
+          REPOSITORY: ${{ secrets.GHOST_KITCHEN_RELAY_REPO }}
+        run: |
+          set -euo pipefail
+          repo="$REPOSITORY"
+          describe() {
+            aws ecr describe-images --repository-name "$repo" --image-ids imageTag="$TAG" \
+              --query 'imageDetails[0].imageDigest' --output text
+          }
+          if digest=$(describe 2>"$RUNNER_TEMP/describe-error"); then
+            echo "::warning::Tag $TAG already exists ($digest); not replaced"
+            result="Tag already existed; kept the existing image"
+          elif grep -q ImageNotFoundException "$RUNNER_TEMP/describe-error"; then
+            target="$REGISTRY/$repo:$TAG"
+            docker tag "$IMAGE" "$target"
+            docker push "$target"
+            digest=$(describe)
+            result="Published"
+          else
+            cat "$RUNNER_TEMP/describe-error" >&2
+            exit 1
+          fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          {
+            echo "### Relay"
+            echo "$result."
+            echo '```'
+            echo "Commit $GITHUB_SHA"
+            echo "Tag $TAG"
+            echo "Digest $digest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

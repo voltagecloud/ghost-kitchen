@@ -46,7 +46,7 @@ if (args[0] === "acp-bridge" || process.argv[1].endsWith("fake-acp")) {
     if (id === undefined) return;
     if (method === "initialize") return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
     if (method === "session/new") return send({ id, result: { sessionId: crypto.randomUUID() } });
-    if (method === "session/load") return send({ id, result: {} });
+    if (method === "session/load" || method === "session/set_model") return send({ id, result: {} });
     if (method !== "session/prompt") return send({ id, error: { code: -32601, message: "unsupported" } });
     const text = params.prompt.filter((i) => i.type === "text").map((i) => i.text).join("\\n");
     send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Answer to: " + text.split("\\n").at(-1) } } } });
