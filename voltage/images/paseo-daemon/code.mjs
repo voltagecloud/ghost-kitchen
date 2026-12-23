@@ -44,10 +44,9 @@ async function orderUpToken() {
   }
 }
 try {
-  const scopedRepositories = tokenRepositories();
   if (action === "scope") {
     if (repository || args.length) throw new Error("scope accepts no arguments");
-    process.stdout.write(JSON.stringify(scopedRepositories));
+    process.stdout.write(JSON.stringify(tokenRepositories()));
   } else if (action === "credential" || action === "order-up-credential") {
     // Git invokes this through credential.helper. Never put the token in a URL,
     // process argument, repository config, assistant prompt, or normal output.
@@ -60,17 +59,17 @@ try {
     for (const line of input.split("\n")) {
       if (line === "") continue;
       const at = line.indexOf("=");
+      // Git 2.46 and later repeat array fields such as capability[].
+      if (at > 2 && line.slice(at - 2, at) === "[]") continue;
       if (at < 1 || Object.hasOwn(fields, line.slice(0, at))) throw new Error("invalid credential request");
       fields[line.slice(0, at)] = line.slice(at + 1);
     }
     let requested;
     try { requested = canonicalRepository(fields.path?.replace(/\.git$/i, "")); } catch { /* Unrecognized paths never receive credentials. */ }
-    // The daemon's startup list only controls prefetch. The controller
-    // receives its exact commissioned targets and a matching App grant.
+    // The token's own grant decides which repositories it can read. The
+    // startup list only controls prefetch.
     if (repository === "get" && fields.protocol === "https" && fields.host === "github.com" && requested) {
-      const controller = action === "order-up-credential";
-      if (controller && !scopedRepositories.includes(requested)) throw new Error("unconfigured OrderUp repository");
-      const token = controller ? await orderUpToken() : process.env.GITHUB_READ_TOKEN;
+      const token = action === "order-up-credential" ? await orderUpToken() : process.env.GITHUB_READ_TOKEN;
       if (token) process.stdout.write(`username=x-access-token\npassword=${token}\n\n`);
     }
   } else {
