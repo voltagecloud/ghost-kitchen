@@ -27,6 +27,7 @@ test("read and write memory operation lists are disjoint and complete", () => {
     assert.equal(writeSet.has(op), true, `text-bearing operation ${op} must be a write op`);
   }
   assert.deepEqual(MEMORY_READ_OPS, [
+    "history_search",
     "memory_list",
     "memory_get",
     "memory_hash",
@@ -301,4 +302,19 @@ test("Dockerfile, dockerignore, tools.mjs, and PA prompts wire persistent memory
   ]) {
     assert.ok(referenceMd.includes(marker), `assistant-reference.md missing marker: ${marker}`);
   }
+});
+
+test("history_search pins the recording channel and caps the result count", () => {
+  const search = (args, channel) => buildMemoryInvocation("history_search", args, undefined, OWNER, channel);
+  assert.deepEqual(search(["  rollout decision  "], CHANNEL), ["/usr/local/bin/buzz",
+    ["--format", "compact", "messages", "search", "--channel", CHANNEL, "--query", "rollout decision", "--limit", "5"], undefined]);
+  for (const channel of [undefined, "", "general", "--channel"]) {
+    assert.throws(() => search(["decision"], channel), /recording channel unavailable/);
+  }
+  for (const args of [[], ["  "], ["--help"], ["a\nb"], ["x".repeat(513)], ["x", "--limit", "20"], ["x", "--channel", CHANNEL]]) {
+    assert.throws(() => search(args, CHANNEL), /requires one search phrase/);
+  }
+  const config = readFileSync(new URL("./codex-config.toml", import.meta.url), "utf8");
+  const env = config.match(/\[mcp_servers\.buzz\][\s\S]*?^env_vars\s*=\s*(\[[^\]]*\])/m);
+  assert.ok(JSON.parse(env[1]).includes("BUZZ_PASEO_RECORD_CHANNEL"));
 });

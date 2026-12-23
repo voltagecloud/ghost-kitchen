@@ -12,6 +12,7 @@ const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 const PROACTIVITY_STATUSES = new Set(["accepted", "declined"]);
 
 export const MEMORY_READ_OPS = [
+  "history_search",
   "memory_list",
   "memory_get",
   "memory_hash",
@@ -129,7 +130,7 @@ function validateDays(raw) {
  * (NIP-SM), and proactivity operations exposed via `buzz_read` / `buzz_write`.
  * Throws fail-closed on any invalid operation, scope, slug, flag, or value.
  */
-export function buildMemoryInvocation(operation, args = [], text, owner) {
+export function buildMemoryInvocation(operation, args = [], text, owner, recordChannel) {
   if (!Array.isArray(args) || args.some((a) => typeof a !== "string" || a.includes("\0"))) {
     throw new Error("unsupported operation arguments");
   }
@@ -137,6 +138,16 @@ export function buildMemoryInvocation(operation, args = [], text, owner) {
   const expectsText = MEMORY_NEEDS_TEXT.includes(operation);
   if (expectsText !== (text !== undefined)) {
     throw new Error("provide inline text only for memory_set, memory_append, or memory_patch");
+  }
+
+  if (operation === "history_search") {
+    if (!UUID.test(recordChannel ?? "")) throw new Error("assistant recording channel unavailable");
+    const query = args[0]?.trim();
+    if (args.length !== 1 || !query || query.startsWith("-") || query.length > 512 || CONTROL_CHARS.test(query)) {
+      throw new Error("history_search requires one search phrase of up to 512 characters");
+    }
+    return ["/usr/local/bin/buzz", ["--format", "compact", "messages", "search",
+      "--channel", recordChannel, "--query", query, "--limit", "5"], undefined];
   }
 
   if (operation === "shared_memory_list") {

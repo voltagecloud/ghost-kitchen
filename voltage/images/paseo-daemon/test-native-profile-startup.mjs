@@ -179,7 +179,7 @@ return {publicKey:createPublicKey(key).export({format:"der",type:"spki"}).subarr
   assert.match(assistantOnly.daemon.appendSystemPrompt, /list_profiles.*list_providers/);
   assert.match(assistantOnly.daemon.appendSystemPrompt, /workspace_workers.*ownership and posting membership/);
   assert.match(assistantOnly.daemon.appendSystemPrompt, /Membership alone does not override an explicit restriction/);
-  assert.doesNotMatch(assistantOnly.daemon.appendSystemPrompt, /BUZZ_AGENTS_BEGIN|BUZZ_WORKSPACES_BEGIN|recent recorded turns/);
+  assert.doesNotMatch(assistantOnly.daemon.appendSystemPrompt, /BUZZ_AGENTS_BEGIN|BUZZ_WORKSPACES_BEGIN|history_search/);
   await rm(configPath);
 
   success([brokkr, tyr]);
@@ -215,9 +215,11 @@ return {publicKey:createPublicKey(key).export({format:"der",type:"spki"}).subarr
   assert.equal(fresh.agents.providers["buzz-threads"].command.includes("--threads"), true);
   assert.equal(fresh.daemon.agentProfiles.some((p) => ["buzz-threads", "claude", "codex"].includes(p.provider)), false);
   assert.equal(fresh.daemon.appendSystemPrompt, assistantOnly.daemon.appendSystemPrompt, "roster changes do not change startup instructions");
-  const recording = boot([brokkr, tyr], { BUZZ_PASEO_RECORD_CHANNEL: "11111111-2222-4333-8444-555555555555" });
-  assert.equal(recording.status, 0);
-  assert.match((await readConfig()).daemon.appendSystemPrompt, /For a task that needs earlier recorded turns, read up to five/);
+  for (const credentials of [{ CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-synthetic" }, { CODEX_ACCESS_TOKEN: "at-synthetic" }]) {
+    const recording = boot([brokkr, tyr], { ...credentials, BUZZ_PASEO_RECORD_CHANNEL: "11111111-2222-4333-8444-555555555555" });
+    assert.equal(recording.status, 0);
+    assert.match((await readConfig()).daemon.appendSystemPrompt, /For a task that needs earlier recorded turns, use buzz_read operation history_search/);
+  }
   success([brokkr, tyr]);
 
   const user = { id: "user-custom", name: "My profile", provider: "codex", model: "mine", notes: "keep my notes", options: { effort: "high" } };

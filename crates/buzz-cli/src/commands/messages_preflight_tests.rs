@@ -1,4 +1,4 @@
-//! Exercise the production send preflight against actual HTTP responses.
+//! Exercise the production message commands against actual HTTP responses.
 use std::sync::Arc;
 
 use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
@@ -112,4 +112,86 @@ async fn member_profile_errors_preserve_the_relay_failure() {
     let error = prepare_message(&f.client, &p).await.unwrap_err();
     assert!(error.to_string().contains("profile access denied"));
     assert!(!crate::error::is_retryable_error(&error));
+}
+
+#[derive(clap::Parser)]
+struct MessageArgs {
+    #[command(subcommand)]
+    command: crate::MessagesCmd,
+}
+
+#[tokio::test]
+async fn search_scopes_matches_on_the_relay_and_preserves_unscoped_search() {
+    use clap::Parser;
+    const CHANNEL: &str = "11111111-2222-4333-8444-555555555555";
+    for scoped in [true, false] {
+        let f = fixture(move |filters| {
+            let mut expected = json!([{
+                "kinds": [9, 40002, 45001, 45003], "search": "rollout decision", "limit": 5
+            }]);
+            if scoped {
+                expected[0]["#h"] = json!([CHANNEL]);
+            }
+            if filters != expected {
+                return (StatusCode::BAD_REQUEST, "wrong search scope".into());
+            }
+            (
+                StatusCode::OK,
+                json!([{
+                    "id": "a".repeat(64), "created_at": 123, "content": "old rollout decision",
+                    "tags": [["h", CHANNEL]]
+                }])
+                .to_string(),
+            )
+        })
+        .await;
+        let mut args = vec![
+            "messages",
+            "search",
+            "--query",
+            "rollout decision",
+            "--limit",
+            "5",
+        ];
+        if scoped {
+            args.extend(["--channel", CHANNEL]);
+        }
+        let cmd = MessageArgs::try_parse_from(args).unwrap().command;
+        super::dispatch(cmd, &f.client, &crate::OutputFormat::Compact)
+            .await
+            .unwrap();
+    }
+    assert!(MessageArgs::try_parse_from([
+        "messages",
+        "search",
+        "--channel",
+        "invalid",
+        "--query",
+        "x"
+    ])
+    .is_err());
+}
+
+#[tokio::test]
+async fn search_rejects_invalid_or_out_of_scope_results() {
+    let expected = uuid::Uuid::from_u128(1);
+    for body in [
+        "invalid".to_owned(),
+        json!([{"tags":[]}]).to_string(),
+        json!([{"tags":[["h", expected]]}, {"tags":[["h", uuid::Uuid::nil()]]}]).to_string(),
+    ] {
+        let f = fixture(move |_| (StatusCode::OK, body.clone())).await;
+        let err = super::cmd_search(
+            &f.client,
+            Some(expected),
+            Some("decision"),
+            None,
+            None,
+            Some(5),
+            &crate::OutputFormat::Compact,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CliError::Other(_)));
+    }
 }

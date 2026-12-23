@@ -98,6 +98,9 @@ docker run --rm --init "${HARDENED[@]}" \
   -v "$(cd "$(dirname "$0")" && pwd)/test-tools-cli.mjs:/tmp/mcp-bin/git:ro" \
   -v "$(cd "$(dirname "$0")" && pwd)/test-tools.mjs:/tmp/test-tools.mjs:ro" \
   --entrypoint node "$IMAGE" /tmp/test-tools.mjs
+docker run --rm --init "${HARDENED[@]}" \
+  -v "$(cd "$(dirname "$0")" && pwd)/test-history-search.mjs:/tmp/test-history-search.mjs:ro" \
+  --entrypoint node "$IMAGE" /tmp/test-history-search.mjs
 for uid in 1000 65532; do
   docker run --rm --init "${HARDENED[@]}" --user "$uid:$uid" \
     -v "$(cd "$(dirname "$0")" && pwd)/test-hosted-intake.mjs:/tmp/test-hosted-intake.mjs:ro" \

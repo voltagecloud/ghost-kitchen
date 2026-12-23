@@ -203,6 +203,7 @@ ghost-kitchen messages thread \
 
 # messages search
 ghost-kitchen messages search --query "Hello" | jq .
+ghost-kitchen messages search --channel "$CHANNEL_ID" --query "Hello" --limit 5 | jq .
 ghost-kitchen messages search --query "CLI test" --limit 5 | jq .
 
 # messages edit
