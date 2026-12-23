@@ -150,15 +150,14 @@ fi
 if ((${#libraries[@]})); then
   run_nextest --lib "${libraries[@]/#/--package=}"
   case " ${libraries[*]} " in
-    *" buzz-auth "*)
-      run_nextest -p buzz-auth --test mesh_jwks_proxy
-      cargo test --locked -p buzz-auth --doc ;;
+    *" buzz-auth "*) run_nextest -p buzz-auth --test mesh_jwks_proxy ;;
   esac
 fi
 if ((${#packages[@]})); then
   run_nextest "${packages[@]/#/--package=}"
 fi
 if ! "$full"; then
+  bash scripts/ci/doctests.sh "${requested[@]}"
   if ((${#empty_ok[@]})); then
     run_nextest --no-tests=pass "${empty_ok[@]/#/--package=}"
   fi
@@ -166,7 +165,7 @@ if ! "$full"; then
 fi
 
 run_nextest -p buzz-db --test observability_source
-cargo test --locked -p buzz-db --doc
+bash scripts/ci/doctests.sh full
 run_nextest -p buzz-pubsub --lib -E 'test(/^conn_control::tests::/)'
 run_nextest -p buzz-media --lib -E 'test(=bucket_index::tests::bucket_snapshot_json_round_trip_preserves_community_keys)'
 run_nextest -p buzz-admin -E 'test(storage_snapshot) + test(/^communities::tests::/) + test(/^tests::communities_/) + test(=tests::partition_audit_outcomes_keep_their_json_names_and_exit_codes) + test(/^nip_fi::tests::/) + test(/^user_deletions::tests::/)'
