@@ -462,6 +462,16 @@ async fn an_owner_reply_in_an_ended_deny_only_thread_recovers_deny_only() {
         state.pods.clear();
         key
     };
+    // A result from another agent restores this thread with the same profile.
+    let full = deny::thread_ran_full(
+        &f.manager.kube(),
+        developer,
+        agent().public_key(),
+        CHANNEL,
+        &root,
+    )
+    .await;
+    assert_eq!(full, Ok(false));
     let reply = EventBuilder::new(Kind::Custom(9), "@agent follow up")
         .tags([
             Tag::parse(["h", CHANNEL]).unwrap(),

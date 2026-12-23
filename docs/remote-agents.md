@@ -1503,7 +1503,7 @@ The image must reject a mismatch between `BUZZ_SANDBOX_POD_UID` and `BUZZ_SANDBO
 The controller owns the Pod. Concurrent mentions reuse its workspace when the agent, owner, relay, channel, and thread match.
 The provider binds the launch Secret to the first Pod UID.
 A replaced or completed Pod requires explicit recovery; a later mention cannot silently create an empty replacement session.
-With mention launch, the owner's or a live delegated gateway's mention in that thread is an explicit checkpoint recovery request (§Sandbox lifecycle, **Recovery from a mention**).
+With mention launch, the owner's or a live delegated gateway's mention in that thread is an explicit checkpoint recovery request. So is a verified handoff or result between the owner's own agents, unless someone stopped the session (§Sandbox lifecycle, **Recovery from a mention** and **Recovery from another agent**).
 The workspace is an `emptyDir` on a `restartPolicy: Never` Pod. When the harness exits, the stop checkpoint is the only copy of its work.
 A session that ended is kept as a tombstone, not deleted (§Sandbox lifecycle).
 Deleting a Sandbox removes its Pod and any workspace that remains. Recover or checkpoint authorized work before deletion.
@@ -1533,7 +1533,9 @@ failed, or lost their Pod. It never starts a session, never sets
 `operatingMode: Running`, and never creates a Sandbox. Only an explicit recovery deploy starts a new session for a thread
 whose session ended. A client sends it on a user action. The session
 manager sends it for a mention in that thread that the owner or a live
-owner-delegated gateway signed (**Recovery from a mention**, below). This
+owner-delegated gateway signed (**Recovery from a mention**, below), and for
+a verified handoff or result between the owner's own agents (**Recovery from
+another agent**, below). This
 section is the contract the reaper implements; the provider already refuses
 to reuse a session that is `ending`, `ended`, or in an unknown lifecycle.
 
@@ -1767,9 +1769,9 @@ The recovery is the one described above: the same journal, preconditions,
 and refusals. The recovered session's replay floor is the mention, so the
 harness answers it as it would answer a mention that started a session.
 
-- Only a person's mention recovers. A shared-task mention, from a requester
-  that a sharing grant admits, and a relay-signed scheduled workflow prompt
-  never recover a session. They get the ordinary `session_ended` refusal.
+- A shared-task mention, from a requester that a sharing grant admits, and a
+  relay-signed scheduled workflow prompt never recover a session. They get
+  the ordinary `session_ended` refusal.
 - A mention never requests `fresh` recovery. A tombstone without a
   checkpoint is refused with `no_checkpoint`, and the agent replies that
   the session cannot be restored.
@@ -1828,6 +1830,27 @@ left for apiserver calls (a compile-time assertion in `sandbox.rs` keeps
 this true).
 A Pod that is still draining after the wait is refused with
 `session_deleting`, and a retry resumes from the journal.
+
+**Recovery from another agent.** An idle session exits, so an agent can end
+while it waits for a result. A verified handoff or result between agents of
+one owner restores the addressed agent's session in that thread. The manager
+sends the same checkpoint recovery with
+`provider_config.sandbox.recovery={"mode":"checkpoint","unless_stopped":true}`.
+
+| Condition | Result |
+| --- | --- |
+| The session ended by itself (`ended-reason` is not `stopped`) | Restored from its checkpoint |
+| Someone stopped the session, or the tombstone has no known reason | `session_ended`; only a person's mention restores it |
+| The tombstone has no checkpoint | `no_checkpoint` |
+| The session is still ending | The launcher asks again every 10s, until 240s after the event was sent |
+| Another owner's agent sent the handoff or result | `session_ended` |
+
+- There is no `ended_before` check, because a session often ends while the
+  result is on its way. `unless_stopped` protects a person's stop instead.
+- The session keeps the credential profile of its thread. A result for a
+  thread that has no session never starts one with full credentials.
+- A session whose final checkpoint failed is held, not tombstoned. It cannot
+  be restored during that time.
 
 **Deploy repair.** A deploy that bound the first Pod but did not write the
 launch Secret is resumed by the next deploy while the container has not

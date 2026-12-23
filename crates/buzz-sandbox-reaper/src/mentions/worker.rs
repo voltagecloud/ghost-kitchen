@@ -37,6 +37,11 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(180);
 const _: () = assert!(TURN_TIMEOUT.as_secs() < provider::RECOVERY_BUDGET_SECS);
 const RECYCLE_AFTER: Duration = Duration::from_secs(60);
 const MAX_ATTEMPTS: u8 = 3;
+/// How long after it was sent an agent's handoff or result waits for the
+/// thread's session to finish ending, so that it can restore it. A handoff's
+/// session proof expires after 300s, and the start needs some of that.
+const RESTORE_WAIT_SECS: u64 = 240;
+const RESTORE_RETRY_SECS: u64 = 10;
 const MAX_EVENT_BYTES: usize = 60_000;
 
 enum LaunchPermission {
@@ -506,6 +511,14 @@ pub(super) async fn drain(
             tokio::time::timeout(IO_TIMEOUT, journal.complete())
                 .await
                 .map_err(|_| Error::Deadline)??;
+        } else if awaits_end(&result, event.created_at, Timestamp::now()) {
+            // Nothing failed yet, so this does not use up an attempt.
+            let pending = journal.state.pending.as_mut().ok_or(Error::Storage)?;
+            pending.attempts = pending.attempts.saturating_sub(1);
+            pending.retry_at = Timestamp::now().as_secs() + RESTORE_RETRY_SECS;
+            tokio::time::timeout(IO_TIMEOUT, journal.save())
+                .await
+                .map_err(|_| Error::Deadline)??;
         } else {
             let pending = journal.state.pending.as_mut().ok_or(Error::Storage)?;
             let code = pending.record_failure(
@@ -583,6 +596,12 @@ async fn flush_notices(identity: &Identity, journal: &mut Journal) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// Whether to ask again without using an attempt: the thread's session is still
+/// ending, and this agent handoff or result can restore it afterwards.
+fn awaits_end(result: &serde_json::Value, sent: Timestamp, now: Timestamp) -> bool {
+    result["restoring"] == true && now.as_secs() < sent.as_secs().saturating_add(RESTORE_WAIT_SECS)
 }
 
 /// Whether a failed launch is final: its notice is posted now and the
@@ -861,5 +880,17 @@ mod refusal_tests {
             let expected = serde_json::to_vec(&sample).unwrap().len();
             assert_eq!(super::serialized_len(&sample), Some(expected));
         }
+    }
+
+    #[test]
+    fn only_a_restorable_session_is_waited_for_and_not_forever() {
+        use super::{awaits_end, RESTORE_WAIT_SECS};
+        let at = nostr::Timestamp::from;
+        let ending = serde_json::json!({"ok": false, "code": "pod_ended", "restoring": true});
+        assert!(awaits_end(&ending, at(1000), at(1000)));
+        assert!(awaits_end(&ending, at(1000), at(999 + RESTORE_WAIT_SECS)));
+        assert!(!awaits_end(&ending, at(1000), at(1000 + RESTORE_WAIT_SECS)));
+        let person = serde_json::json!({"ok": false, "code": "session_ending"});
+        assert!(!awaits_end(&person, at(1000), at(1000)));
     }
 }

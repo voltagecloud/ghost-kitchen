@@ -367,6 +367,7 @@ async fn live_controller_reuses_scopes_and_refuses_lost_workspaces() {
         recovery: Some(Recovery {
             mode: RecoveryMode::Fresh,
             ended_before: None,
+            unless_stopped: false,
         }),
         channel_id: second_scope.channel_id().to_owned(),
         thread_root: second_scope.scope_key().into_owned(),
@@ -428,6 +429,7 @@ async fn live_controller_reuses_scopes_and_refuses_lost_workspaces() {
         recovery: Some(Recovery {
             mode: RecoveryMode::Checkpoint,
             ended_before: None,
+            unless_stopped: false,
         }),
         channel_id: second_scope.channel_id().to_owned(),
         thread_root: second_scope.scope_key().into_owned(),
@@ -501,6 +503,7 @@ fn fake_scope_with(recovery: Option<RecoveryMode>) -> Options {
         recovery: recovery.map(|mode| Recovery {
             mode,
             ended_before: None,
+            unless_stopped: false,
         }),
         swarm: None,
     }
@@ -987,6 +990,49 @@ async fn recovery_is_refused_on_a_live_session_and_without_a_tombstone_checkpoin
         LIFECYCLE_ENDED,
         "a refused recovery must leave the tombstone in place"
     );
+}
+
+/// An agent's recovery (`unless_stopped`) leaves a session alone when someone
+/// stopped it or its end has no known reason.
+#[tokio::test(start_paused = true)]
+async fn an_agent_never_recovers_a_session_someone_stopped() {
+    for (reason, recovers) in [
+        (Some("completed"), true),
+        (Some("lost"), true),
+        (Some("stopped"), false),
+        (Some("unheard-of"), false),
+        (None, false),
+    ] {
+        let ended = Ended::new().await;
+        {
+            let mut state = ended.state.lock().unwrap();
+            let annotations = state.sandboxes.get_mut(&ended.name).unwrap()["metadata"]
+                ["annotations"]
+                .as_object_mut()
+                .unwrap();
+            annotations.remove(ENDED_REASON);
+            if let Some(reason) = reason {
+                annotations.insert(ENDED_REASON.into(), json!(reason));
+            }
+        }
+        let mut scope = fake_scope_with(Some(RecoveryMode::Checkpoint));
+        if let Options::Thread {
+            recovery: Some(recovery),
+            ..
+        } = &mut scope
+        {
+            recovery.unless_stopped = true;
+        }
+        let tombstone = ended.sandbox();
+        let result = deploy_to(&ended.state, &ended.identity, &ended.cfg, &scope).await;
+        if recovers {
+            result.unwrap_or_else(|error| panic!("{reason:?}: {error}"));
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, Some(ErrorCode::SessionEnded), "{reason:?}");
+            assert_eq!(ended.sandbox(), tombstone, "{reason:?}");
+        }
+    }
 }
 
 /// A mention's recovery (`ended_before`) restores only a tombstone that ended

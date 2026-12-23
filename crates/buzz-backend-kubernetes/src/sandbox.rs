@@ -90,8 +90,9 @@ pub const RECOVERY_BUDGET_SECS: u64 =
     RECOVERY_DELETE_WAIT_SECS + 2 * DEPLOY_DEADLINE_SECS + DEADLINE_MARGIN_SECS;
 const _: () = assert!(RECOVERY_BUDGET_SECS <= crate::gc::OPERATION_DEADLINE_SECS as u64);
 
-/// How an ended session is resumed. Sent only on explicit user action: a
-/// desktop recovery, or an owner or delegated-gateway mention in the thread.
+/// How an ended session is resumed. Sent on explicit user action (a desktop
+/// recovery, or an owner or delegated-gateway mention in the thread), or for a
+/// verified handoff or result between the owner's own agents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RecoveryMode {
@@ -111,6 +112,11 @@ pub struct Recovery {
     /// recovered, is refused as `session_ended`.
     #[serde(default)]
     pub ended_before: Option<i64>,
+    /// Set by the session manager when an agent, not a person, asks. A session
+    /// that someone stopped, or that ended for an unknown reason, is refused as
+    /// `session_ended`.
+    #[serde(default)]
+    pub unless_stopped: bool,
 }
 
 /// Optional swarm lineage attached to a thread-scoped Sandbox.
@@ -962,6 +968,16 @@ async fn recover(
                 "this session ended after the mention that requested its recovery; send a new mention to recover it",
             );
         }
+    }
+    if recovery.unless_stopped
+        && annotation(&tombstone, ENDED_REASON)
+            .and_then(EndedReason::parse)
+            .is_none_or(|reason| reason == EndedReason::Stopped)
+    {
+        return refused(
+            ErrorCode::SessionEnded,
+            "this session was stopped; only its owner can recover it",
+        );
     }
     // A tombstone and its persisted recovery copy both pin the original
     // volume. Never accept a new PVC UID for the same attempt, even if the
