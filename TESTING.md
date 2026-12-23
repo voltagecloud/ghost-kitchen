@@ -54,6 +54,10 @@ without a known unit selection also runs the full suite. Review changes to
 [the relay filter](scripts/ci/relay-unit.filter) alongside the Cargo fallback
 in [run-tests.sh](scripts/run-tests.sh).
 
+Clippy rejects production `unwrap`, `expect` and `panic!` in the ACP thread
+view, Kubernetes sandbox binding and agent LLM modules. Test fixtures can
+still use them.
+
 Order Up builds an archive with `bash scripts/ci/build-archive.sh full`.
 Run `bash scripts/ci/postgres.sh --archive buzz-db`, repeat with `other`,
 then run `bash scripts/ci/integration-full.sh --archive`. The integration

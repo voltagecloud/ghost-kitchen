@@ -9,6 +9,11 @@
 //! thread signed by the owner or a live owner-delegated gateway, limited to a
 //! tombstone that ended before that mention by [`Recovery::ended_before`].
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
