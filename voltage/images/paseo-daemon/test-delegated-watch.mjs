@@ -40,7 +40,7 @@ const transcriptOf = (started, ended, stopReason = "end_turn") => ({ status: "co
   turn: { started_at: new Date(started * 1000).toISOString(), ended_at: new Date(ended * 1000).toISOString(), stop_reason: stopReason } });
 const userMessage = (text) => ({ type: "user_message", text });
 const assistant = (text) => ({ type: "assistant_message", text });
-/** Paseo's notifyOnFinish callback about `child` in the parent's timeline, quoting the turn's last message. */
+/** Paseo's completion callback about `child` in the parent's timeline, quoting the turn's last message. */
 /** Timeline items of the `start` turn (`T0` to `T0 + 10`): inside it, and just after its end. */
 const inTurn = (item) => ({ ...item, at: (T0 + 5) * 1000 });
 const afterTurn = (item) => ({ ...item, at: (T0 + 10) * 1000 + 100 });

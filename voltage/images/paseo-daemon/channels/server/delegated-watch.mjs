@@ -2,7 +2,7 @@
 // answer or stops answering, when no Paseo completion callback will.
 //
 // The assistant delegates through `create_agent` with a Buzz bridge provider
-// and `notifyOnFinish`. Paseo calls the parent back only when a prompted turn
+// and follows that worker. Paseo calls the parent back only when a prompted turn
 // of that child ends. Two things escape that callback, and a failed turn
 // reaches it only as an error, with no follow-up:
 //
@@ -345,7 +345,7 @@ export function paseoCli(exec = run) {
   };
 }
 
-/** Paseo's completion callbacks (`notifyOnFinish`) as tools in the parent's timeline. */
+/** Paseo's completion callbacks (agent subscriptions) as tools in the parent's timeline. */
 const CALLBACKS = new Set(["agent_finished", "agent_errored", "agent_closed", "agent_needs_permission"]);
 
 /** The child's last message that a callback body quotes (Paseo's `formatFinishNotificationBody`). */

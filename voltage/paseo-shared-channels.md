@@ -77,8 +77,8 @@ The client half never holds a Buzz key.
 
 ### Daemon compatibility
 
-The daemon image pins Paseo 0.21.6.
-The `buzz-channels`, `buzz-profile`, and `buzz-recorder` manifests declare a daemon range of `>=0.16.2 <0.22.0` (`requirements.paseo`).
+The daemon image pins Paseo 0.22.4.
+The `buzz-channels`, `buzz-profile`, and `buzz-recorder` manifests declare a daemon range of `>=0.16.2 <0.23.0` (`requirements.paseo`).
 A Paseo app checks a plugin's range against its own version before it runs the plugin's client bundle.
 It uses `requirements.app` when the manifest sets it, and `requirements.paseo` otherwise.
 `buzz-channels` sets `requirements.app` to `>=0.16.2` and `buzz-setup` sets it to `>=0.19.0`.

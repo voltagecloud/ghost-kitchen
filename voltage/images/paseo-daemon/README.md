@@ -1,7 +1,7 @@
 # Paseo personal daemon
 
 One developer's headless Paseo daemon stays available while their laptop is closed.
-The image uses Paseo 0.21.6 with Claude Code 2.1.325 and Codex CLI 0.177.4 from the shared runtime lockfile.
+The image uses Paseo 0.22.4 with Claude Code 2.1.357 and Codex CLI 0.177.4 from the shared runtime lockfile.
 It also installs the Antigravity CLI (`agy` 1.5.29) through the agent image's `install-agy.sh`. Hosted Paseo keeps its `antigravity` provider disabled until it can enforce approval for agy file writes and shell commands.
 On each restart the daemon rewrites the provider configuration and drops any inherited Gemini enrollment variable before launching helpers.
 Re-enrollment does not enable the hosted assistant. The Gemini sign-in remains available to Ghost Kitchen workers.
@@ -450,7 +450,7 @@ Multiple matches need clarification. A failed lookup leaves membership unverifie
 
 Hosted Codex defaults to automatic compaction at 131,072 tokens. For a separate objective the assistant starts a fresh worker thread. Both native providers can pass an exact title, project display name, or directory slug as `name` to `list_workspaces`. Multiple matches still require disambiguation.
 
-The assistant requests `notifyOnFinish` for delegated turns and returns the thread location. Paseo delivers completion, error, and permission notifications. A direct Ghost Kitchen message has no Paseo completion callback.
+`create_agent` subscribes the assistant to each worker it starts. Before it prompts another worker, the assistant calls `subscribe_agent`. It then returns the thread location. Paseo delivers completion, error, and permission notifications. A direct Ghost Kitchen message has no Paseo completion callback.
 
 #### Delegated worker watch
 
@@ -715,8 +715,8 @@ Invalid blocks show a warning. Excess file counts, oversized messages and unfini
 fences stay as ordinary chat text. Messages with signed speaker markers keep the
 existing speaker renderer.
 
-The channels plugin requires a daemon from 0.16.2 through 0.19.x and an app
-from 0.16.2 through 0.21.x. Downloads require the timeline renderer and
+The channels plugin requires a daemon from 0.16.2 through 0.22.x and an app
+from 0.16.2. Downloads require the timeline renderer and
 transformer APIs and a web or Electron client with Blob downloads. Older
 hosts display the original message. Native clients without downloads direct
 the reader to web or desktop. Deploy the daemon image and reload the client
@@ -1200,7 +1200,7 @@ daemon log says so.
 
 ### Synthetic walkthrough and rollout
 
-Run the fixtures below against the patched 0.21.6 server. In the current
+Run the fixtures below against the patched 0.22.4 server. In the current
 and compatibility responses the example reads 900 tokens (500 ChatGPT,
 400 Claude) plus a separate 100 for workers. Profile and Studio each show 11% and the same reset.
 Team shows 0%. All three remain separate. The Claude profile shows 429 and
@@ -1228,7 +1228,7 @@ For the remote protocol fixture, install the supported published server in an
 isolated temporary directory, then pass its package directory:
 
 ```sh
-npm install --prefix /tmp/paseo-usage-fixture --ignore-scripts --no-audit --no-fund @getpaseo/server@0.21.6
+npm install --prefix /tmp/paseo-usage-fixture --ignore-scripts --no-audit --no-fund @getpaseo/server@0.22.4
 node voltage/images/paseo-daemon/patch-hosted-usage-launch.mjs \
   /tmp/paseo-usage-fixture/node_modules/@getpaseo/server/dist/server/server/plugins/index.js \
   "$PWD/voltage/images/paseo-daemon/usage/server/ledger.mjs"

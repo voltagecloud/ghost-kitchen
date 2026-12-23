@@ -677,7 +677,7 @@ A persona declares an optional `level`. The owner's policy maps each provider (`
 - A persona's registration body gets an optional `"level"` (`set_level`). Without it, the persona uses `default_level` (`standard`).
 - Resolution, first match wins: the list entry's or selector's `model` and `effort`; the owner's policy for the selected provider and the persona's level; the provider default. A model of one provider never reaches another, as in #93.
 - The manager sets `BUZZ_ACP_MODEL` and `BUZZ_ACP_EFFORT_LEVEL`. `buzz-acp` applies the effort through the adapter's `thought_level` config option (`extract_thought_level_config_id` in `crates/buzz-acp/src/acp.rs`): `effort` on `claude-agent-acp` and `reasoning_effort` on `codex-acp`. An effort that the adapter does not offer is skipped and logged.
-- Allowed values and pinned image runtimes: Claude Code `2.1.325` (`low`, `medium`, `high`, `xhigh`, `max`), Codex `0.177.4` with `@agentclientprotocol/codex-acp` `2.1.1` (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`), and Antigravity CLI `agy` `1.5.29`.
+- Allowed values and pinned image runtimes: Claude Code `2.1.357` (`low`, `medium`, `high`, `xhigh`, `max`), Codex `0.177.4` with `@agentclientprotocol/codex-acp` `2.1.1` (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`), and Antigravity CLI `agy` `1.5.29`.
 
 ### Ghost Kitchen Setup on the hosted daemon
 

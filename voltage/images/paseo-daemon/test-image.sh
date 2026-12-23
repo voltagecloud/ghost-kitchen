@@ -419,7 +419,7 @@ chmod 0644 "$stubs/claude-probe.mjs"
 cat >"$stubs/claude" <<'STUB'
 #!/bin/sh
 case "$*" in
-  *--version*) echo "2.1.325 (Claude Code)"; exit 0 ;;
+  *--version*) echo "2.1.357 (Claude Code)"; exit 0 ;;
   *"auth status"*) echo '{"loggedIn":true}'; exit 0 ;;
 esac
 # Metadata generation also invokes Claude. Keep only the real assistant launch.
@@ -488,6 +488,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } } } });
   else if (method === "session/list") send({ id, result: { sessions: [{ sessionId: "f".repeat(64), cwd: "/", title: "Restored", updatedAt: new Date().toISOString() }] } });
   else if (method === "session/load") send({ id, result: {} });
+  // As the real bridge: accept the placeholder model and nothing else.
+  else if (method === "session/set_model" && params.modelId === "buzz") send({ id, result: {} });
   else if (method === "session/new") {
     // The stub execs this server, so its pid names the stub's capture directory.
     writeFileSync(`/tmp/buzz-spawns/${process.pid}/session-new.json`, JSON.stringify(params ?? null));
@@ -563,7 +565,7 @@ status=$(wait_running "$NAME")
 jq -e '.relay | .enabled and .useTls and .publicUseTls and .endpoint == "relay.invalid:443"' <<<"$status" >/dev/null ||
   fail "relay settings: $status"
 # Check the real executable, bypassing the launch stub.
-docker exec -e PATH=/usr/local/bin:/usr/bin:/bin "$NAME" claude --version | grep -qx '2.1.325 (Claude Code)' ||
+docker exec -e PATH=/usr/local/bin:/usr/bin:/bin "$NAME" claude --version | grep -qx '2.1.357 (Claude Code)' ||
   fail "the image claude is not Claude Code"
 docker exec "$NAME" codex --version | grep -qx 'codex-cli 0.177.4' || fail "Codex version"
 # Exercise the pinned binary directly. Hosted provider discovery stays disabled.
@@ -585,7 +587,7 @@ import assert from "node:assert/strict";
 import { CodexAppServerAgentSession } from "/usr/local/lib/node_modules/@getpaseo/server/dist/server/server/agent/providers/codex-app-server-agent.js";
 
 const servers = {
-  paseo: { type: "http", url: "http://127.0.0.1:6767/mcp/agents?callerAgentId=fixture" },
+  paseo: { type: "http", url: "http://127.0.0.1:6767/_internal/mcp/agents?callerAgentId=fixture" },
   stdio: { type: "stdio", command: "fixture", args: ["serve"] },
   "fixture.sse": { type: "sse", url: "http://127.0.0.1:6767/fixture" },
 };
@@ -605,7 +607,7 @@ NODE
 docker exec -i "$NAME" node --input-type=module <<'NODE' || fail "Paseo MCP activity approval"
 import assert from "node:assert/strict";
 
-const response = await fetch("http://127.0.0.1:6767/mcp/agents", {
+const response = await fetch("http://127.0.0.1:6767/_internal/mcp/agents", {
   method: "POST",
   headers: {
     "Authorization": `Bearer ${process.env.PASEO_PASSWORD}`,
@@ -874,7 +876,7 @@ for tool in Read Glob Grep WebFetch WebSearch; do
   ! tr ',' '\n' <<<"$disallowed" | grep -qx "$tool" || fail "read-only tool is disabled: $tool"
 done
 init=$(docker exec "$NAME" cat /tmp/claude.stdin)
-grep -qF "notifyOnFinish: true" <<<"$init" || fail "the PA delegation instructions are missing"
+grep -qF "Call \`subscribe_agent\` before \`send_agent_prompt\`" <<<"$init" || fail "the PA delegation instructions are missing"
 grep -qF "$MANAGER" <<<"$init" && grep -qF "$CHANNEL" <<<"$init" || fail "the manager is missing from the PA instructions"
 grep -qF 'operation `memory_get`' <<<"$init" || fail "the PA does not load its relay memory"
 mcp_config=$(flag_value --mcp-config | jq -sc '{mcpServers: (map(.mcpServers) | add)}') || fail "the PA has no --mcp-config"

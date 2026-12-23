@@ -136,7 +136,6 @@ voltage/
 !voltage/images/paseo-daemon/read-uploaded-document.py
 !voltage/images/paseo-daemon/patch-uploaded-files.mjs
 !voltage/images/paseo-daemon/patch-hosted-runtime.mjs
-!voltage/images/paseo-daemon/patch-finish-cycles.mjs
 !voltage/images/paseo-daemon/patch-hosted-usage-launch.mjs
 
 !voltage/images/paseo-daemon/native-profiles.mjs
