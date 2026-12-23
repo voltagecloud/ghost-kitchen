@@ -62,7 +62,7 @@ permissions:
 env:
   DOCKER_BUILD_RECORD_UPLOAD: "false"
   PLATFORM: linux/arm64
-  SCCACHE_WEBDAV_RW_MODE: ${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}
+  SCCACHE_WEBDAV_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
   IMAGE_BUILD_ARGS: |
     CARGO_BUILD_JOBS=4
 
@@ -329,6 +329,9 @@ jobs:
       matrix: ${{ fromJSON(needs.changes.outputs.build) }}
     env:
       IMAGE: gk-${{ matrix.image }}:ci
+      # Unmerged branches can write to the shared compiler cache. Compile every
+      # object again, and refresh the cache for pull request builds.
+      SCCACHE_RECACHE: "1"
       TAG: gk-${{ github.sha }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3

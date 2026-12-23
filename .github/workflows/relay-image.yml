@@ -110,7 +110,10 @@ jobs:
           ROLE: ${{ secrets.GHOST_KITCHEN_RELAY_PUBLISH_ROLE }}
           REGION: ${{ secrets.GHOST_KITCHEN_AWS_REGION }}
           REPOSITORY: ${{ secrets.GHOST_KITCHEN_RELAY_REPO }}
-        run: test -n "$ROLE" && test -n "$REGION" && test -n "$REPOSITORY"
+        run: |
+          for name in ROLE REGION REPOSITORY; do
+            [ -n "${!name}" ] || { echo "::error::The $name publish secret is not set"; exit 1; }
+          done
       - *checkout
       - *buildx
       - *arm64
