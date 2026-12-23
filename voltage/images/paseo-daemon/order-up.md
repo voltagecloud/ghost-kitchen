@@ -101,6 +101,10 @@ its `GrantStore` accepts Kubernetes `fsGroup` setgid (`02700`) directories.
 See [Ghost Kitchen with Order Up](../../../docs/order-up.md) for the end-to-end
 flowchart and UID `10001`/`10002` isolation table.
 
+To queue work, the assistant passes `target_id`, `title` and `instructions` to
+`enqueue_run`. `target_id` is a target ID or a full `owner/repository` name.
+`order_up_read targets` lists both for every repository the controller accepts.
+
 ## Opt-in environment variables
 
 On **`paseo-daemon`**:
