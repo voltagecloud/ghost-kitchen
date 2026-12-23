@@ -615,7 +615,9 @@ impl Start {
         start.authority = Authority::Owner;
         Ok(start)
     }
-    /// Only after manager validation of the live same-owner parent and budget.
+    /// Only after manager validation of the live same-owner parent and budget,
+    /// or of a journaled result for a thread that already ran with the full
+    /// profile.
     pub(crate) fn with_parent(mut self, verified: bool) -> Self {
         self.authority = Authority::inherited(verified);
         self
@@ -923,7 +925,7 @@ impl Start {
     /// session that ended after it is never undone: neither one the user
     /// stopped after the mention was delivered, nor one this mention already
     /// recovered. Only the owner's or a live delegated gateway's mention may
-    /// send it.
+    /// send it; see [`Start::agent_recovery`] for the owner's own agents.
     pub async fn recovery(
         &self,
         client: kube::Client,
@@ -933,6 +935,21 @@ impl Start {
         // The replay floor is the mention's `created_at`.
         let ended_before = self.replay_floor.saturating_sub(MAX_CLOCK_LEAD_SECS);
         let recovery = json!({"mode": "checkpoint", "ended_before": ended_before});
+        self.deploy(client, namespace, routing, Some(recovery), None)
+            .await
+    }
+
+    /// A checkpoint recovery for a verified handoff or result between the
+    /// owner's own agents. A result is sent once, so it must also recover a
+    /// session that ended just before or after it. What bounds it instead is
+    /// that it never recovers a session someone stopped.
+    pub(crate) async fn agent_recovery(
+        &self,
+        client: kube::Client,
+        namespace: &str,
+        routing: &crate::routing::Policy,
+    ) -> Result<Launch, Value> {
+        let recovery = json!({"mode": "checkpoint", "unless_stopped": true});
         self.deploy(client, namespace, routing, Some(recovery), None)
             .await
     }

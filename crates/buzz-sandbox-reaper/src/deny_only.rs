@@ -359,6 +359,19 @@ pub(crate) async fn thread_ran_deny_only(
     Ok(profiles.into_iter().any(|deny_only| deny_only))
 }
 
+/// Whether `agent` has a session in `channel`/`root`, live or ended, and none
+/// of them ran deny-only.
+pub(crate) async fn thread_ran_full(
+    client: &kube::Client,
+    developer: &Developer,
+    agent: PublicKey,
+    channel: &str,
+    root: &str,
+) -> Result<bool, ()> {
+    let profiles = thread_profiles(client, developer, agent, (channel, root), true).await?;
+    Ok(!profiles.is_empty() && profiles.iter().all(|deny_only| !deny_only))
+}
+
 /// Whether any live session of `agent` runs deny-only. A failed read counts.
 async fn any_deny_only(client: &kube::Client, developer: &Developer, agent: PublicKey) -> bool {
     let Some(sandbox) = developer.deny_only.as_ref() else {

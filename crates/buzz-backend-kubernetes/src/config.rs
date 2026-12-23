@@ -652,7 +652,9 @@ pub fn config_schema() -> serde_json::Value {
                                 "properties": {
                                     "mode": {"type": "string", "enum": ["checkpoint", "fresh"]},
                                     "ended_before": {"type": "integer", "minimum": 0,
-                                        "description": "Set by the session manager for a mention: recover only a session that ended before this Unix time."}
+                                        "description": "Set by the session manager for a mention: recover only a session that ended before this Unix time."},
+                                    "unless_stopped": {"type": "boolean",
+                                        "description": "Set by the session manager for an agent's handoff or result: never recover a session that someone stopped."}
                                 }
                             }
                         }
@@ -666,7 +668,8 @@ pub fn config_schema() -> serde_json::Value {
                             "recovery": {"type": "object", "additionalProperties": false,
                                 "required": ["mode"],
                                 "properties": {"mode": {"type": "string", "enum": ["checkpoint", "fresh"]},
-                                    "ended_before": {"type": "integer", "minimum": 0}}}
+                                    "ended_before": {"type": "integer", "minimum": 0},
+                                    "unless_stopped": {"type": "boolean"}}}
                         }
                     }
                 ],

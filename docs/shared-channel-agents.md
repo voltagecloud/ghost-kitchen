@@ -143,7 +143,9 @@ When the target finishes, it reports back to the agent that handed it the work:
 buzz agents return --from <incoming-handoff-event-id> --message 'Merged the price feed in #123'
 ```
 
-A return wakes the delegating agent when admission succeeds. Across owners,
+A return wakes the delegating agent when admission succeeds. Between one
+owner's agents it also restores a delegator whose session ended, unless someone
+stopped it. Across owners,
 the coordinator needs a current grant covering the original requester too.
 The relay can store a signed result even when a private coordinator refuses
 the wake. A plain @mention of an agent
@@ -260,8 +262,10 @@ agent's existing identity and channel permissions. It does not join channels.
 Each registered agent can subscribe to at most 64 current channels. Membership
 is rediscovered on the bounded listener recycle; fresh admission also rechecks
 current membership and grants. Authorization failures leave a visible refusal
-or a durable retry record. A shared task never recovers an ended session; only
-the owner's or a live delegated gateway's mention restores its checkpoint.
+or a durable retry record. A teammate's task never recovers an ended session.
+The owner's or a live delegated gateway's mention restores its checkpoint, and
+so does a handoff or result between the owner's own agents
+([Recovery from another agent](remote-agents.md#sandbox-lifecycle)).
 
 The rollout uses existing owner namespaces, quotas, and Spot capacity. Human
 acceptance and staging rollout must be recorded separately from local tests.

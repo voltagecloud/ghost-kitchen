@@ -1336,11 +1336,32 @@ fn op_matches(op: Op, request: &Request) -> bool {
 }
 
 // Only a verified parent may start a new full session. A journaled answer
-// can wake its delegator without granting that launch authority.
+// can wake its delegator, or restore the session the delegator had in this
+// thread, without granting authority to start a new one.
 enum OwnerHandoff {
     Parent,
     Return,
     Neither,
+}
+
+/// Who may restore the thread's ended session with this trigger.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recovers {
+    /// Nobody: a teammate's task or a scheduled prompt.
+    No,
+    /// The owner, in person or through their gateway.
+    Person,
+    /// Another agent of the owner, with a verified handoff or result.
+    Agent,
+}
+
+/// Refusals of a session that is on its way to `session_ended`: its process
+/// exited or its Pod is gone, and the reaper has not recorded that yet.
+fn still_ending(response: &serde_json::Value) -> bool {
+    matches!(
+        response["code"].as_str(),
+        Some("session_ending" | "session_active" | "pod_ended" | "pod_lost" | "pod_replaced")
+    )
 }
 
 impl Manager {
@@ -1476,7 +1497,10 @@ impl Manager {
     /// a live delegated gateway is the explicit recovery request a desktop
     /// recovery action would send: the provider restores the tombstone's
     /// checkpoint if the session ended before the mention, and the recovered
-    /// session replays it. A relay-signed scheduled workflow prompt or a shared
+    /// session replays it. A verified handoff or result between the owner's own
+    /// agents restores it too, unless someone stopped it. While such a session
+    /// is still ending, the refusal carries `"restoring": true`: the caller
+    /// should ask again. A relay-signed scheduled workflow prompt or a shared
     /// requester's mention never recovers a session; it gets the ordinary
     /// refusal.
     #[cfg(test)]
@@ -1515,14 +1539,17 @@ impl Manager {
         let (admitted, recovers) = if event.pubkey == owner {
             (
                 Start::admit_event(agent, relay, event, owner, Timestamp::now().as_secs()),
-                true,
+                Recovers::Person,
             )
         } else if let Some(delegation) = delegation {
             // A scheduled workflow prompt is signed by the relay, not the
             // gateway. It is not a person asking to restore the thread.
             (
                 Start::gateway_event(agent, relay, event, delegation, Timestamp::now().as_secs()),
-                delegation.workflow_relay.is_none(),
+                match delegation.workflow_relay {
+                    None => Recovers::Person,
+                    Some(_) => Recovers::No,
+                },
             )
         } else {
             let request = crate::shared_tasks::Request {
@@ -1530,15 +1557,45 @@ impl Manager {
                 trigger: event.clone(),
                 turn_running: false,
             };
-            let admitted = match self
+            match self
                 .authorize_shared(owner, agent, &developer.namespace, &request)
                 .await
             {
-                Ok((task, _, handoff)) => Start::shared(task, relay, event)
-                    .map(|start| start.with_parent(matches!(handoff, OwnerHandoff::Parent))),
-                Err(error) => Err(error),
-            };
-            (admitted, false)
+                Ok((task, _, handoff)) => {
+                    let (channel, root) =
+                        (task.scope.channel.to_string(), task.scope.root.to_hex());
+                    let full = match handoff {
+                        OwnerHandoff::Parent => true,
+                        // The delegator keeps the profile its thread has. With
+                        // no session to restore, the answer starts nothing full.
+                        OwnerHandoff::Return => {
+                            match crate::deny_only::thread_ran_full(
+                                &self.client,
+                                developer,
+                                agent,
+                                &channel,
+                                &root,
+                            )
+                            .await
+                            {
+                                Ok(full) => full,
+                                Err(()) => {
+                                    return serde_json::json!({"ok":false,"code":"shared_task_retry",
+                                        "error":"could not read the thread's session"})
+                                }
+                            }
+                        }
+                        OwnerHandoff::Neither => false,
+                    };
+                    let recovers = match handoff {
+                        OwnerHandoff::Parent | OwnerHandoff::Return => Recovers::Agent,
+                        OwnerHandoff::Neither => Recovers::No,
+                    };
+                    let start = Start::shared(task, relay, event);
+                    (start.map(|start| start.with_parent(full)), recovers)
+                }
+                Err(error) => (Err(error), Recovers::No),
+            }
         };
         let start = match admitted {
             Ok(start) => start,
@@ -1573,18 +1630,29 @@ impl Manager {
             response["code"].as_str(),
             Some("session_ended" | "recovery_interrupted")
         );
-        if !(recovers && ended) {
-            return response;
+        let wait = |mut response: serde_json::Value| {
+            if recovers == Recovers::Agent && still_ending(&response) {
+                response["restoring"] = true.into();
+            }
+            response
+        };
+        if !ended || recovers == Recovers::No {
+            return wait(response);
         }
-        let recovery = start
-            .recovery(
-                self.client.clone(),
-                &developer.namespace,
-                &self.config.routing,
-            )
-            .await;
-        self.run_observed(developer, owner, agent, recovery, observer)
-            .await
+        let (client, namespace) = (self.client.clone(), &developer.namespace);
+        let recovery = if recovers == Recovers::Agent {
+            start
+                .agent_recovery(client, namespace, &self.config.routing)
+                .await
+        } else {
+            start
+                .recovery(client, namespace, &self.config.routing)
+                .await
+        };
+        wait(
+            self.run_observed(developer, owner, agent, recovery, observer)
+                .await,
+        )
     }
 
     /// Whether a live, running direct-job Sandbox (`job-journal` volume) already
