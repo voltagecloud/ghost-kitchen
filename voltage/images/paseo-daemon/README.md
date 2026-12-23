@@ -742,6 +742,27 @@ It is phase 1 of [Ghost Kitchen shared channels in Paseo](../../paseo-shared-cha
 
 The plugin has no channel list screen or work board. A thread is a session in its workspace, opened from Ghost Kitchen mentions or the workspace row. OrderUp owns the work-status board.
 
+### Share an assistant chat
+
+A personal assistant chat in a workspace shows a **Private** pill above the message box. It is visible only to its owner.
+Choose **Private → Share with <workspace>** to work on it with teammates. No other provider is needed.
+
+| | While the chat is shared |
+| --- | --- |
+| Posted to one thread in the workspace channel | The owner's new messages and the assistant's answers |
+| Kept private | Everything before sharing, the answer being written at that moment, tool calls and reasoning |
+| Withheld | A message that looks like it holds a credential, by the recorder's rules |
+| Replies from people on the allow list | Become prompts in the chat, with their name |
+| Replies from anyone else, and from agents | Stay in the thread. The pill counts them |
+
+**Make private** stops both directions. Posts already in the channel stay there. Sharing again continues the same thread.
+
+`BUZZ_PASEO_CHAT_PEOPLE` is the allow list: `[{"name":"Sam","keys":["<hex>","<hex>"]}]`. Give each person's own key and their Paseo gateway's key, because replies from Paseo are signed by the gateway. When it is unset or invalid, only the owner directs the chat. A person on the list works with the owner's assistant and its access, so list only people you trust with both. The list does not grant approvals.
+
+Shared posts carry a signed `paseo` tag and mention no one, so they wake no agent, and another shared chat never reads them as replies. After 30 teammate replies in an hour without a message from the owner, the chat waits for the owner.
+The plugin reads the channel every 15 seconds. State is in `$PASEO_HOME/buzz-shared-chats.json`. If that file cannot be read, nothing is posted.
+`test-shared-chats-daemon.mjs` runs two real local Paseo daemons against a synthetic relay with `PASEO_TEST_PREFIX`.
+
 ### People panel
 
 The **People** workspace panel lists the roster of the workspace's channel, for owned workspaces and shared ones (`@<uuid>`) alike, with each person's gateways under them. A gateway whose person is gone from the channel, or is a guest while the gateway still posts, is flagged.
