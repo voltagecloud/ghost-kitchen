@@ -81,7 +81,31 @@ export function patchPackageRoots(roots) {
   }
 }
 
+// Resolve before Paseo chooses the provider's mode, model and tool policy.
+// The next native turn revalidates the stored provider, including after restart.
+function patchAssistantRouting(root) {
+  const create = path.join(root, "agent/create-agent/create.js");
+  const manager = path.join(root, "agent/agent-manager.js");
+  const load = 'import { assistantRouter } from "/usr/local/lib/paseo-buzz/assistant-routing.mjs";\n';
+  const nextCreate = replaceOnce(readFileSync(create, "utf8"),
+    "export async function createAgentCommand(dependencies, input) {",
+    `export async function createAgentCommand(dependencies, input) {
+    return assistantRouter.create(input, (native) => createNativeAgentCommand(dependencies, native));
+}
+async function createNativeAgentCommand(dependencies, input) {`);
+  const nextManager = replaceOnce(readFileSync(manager, "utf8"),
+    "            this.trackPendingSubmittedPrompt(options, effectivePrompt);",
+    `            if (agent.labels?.["buzz.assistant"] !== undefined) {
+                await assistantRouter.checkTurn(agent);
+                if (pendingRun.settled) throw new AgentTurnStartCanceledError();
+            }
+            this.trackPendingSubmittedPrompt(options, effectivePrompt);`);
+  writeFileSync(create, load + nextCreate);
+  writeFileSync(manager, load + nextManager);
+}
+
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   const root = process.argv[2] ?? "/usr/local/lib/node_modules/@getpaseo/server/dist/server/server";
   patchPackageRoots([root, path.resolve(root, "../../src/server")]);
+  patchAssistantRouting(root);
 }

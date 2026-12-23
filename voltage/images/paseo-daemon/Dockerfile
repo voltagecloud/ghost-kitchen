@@ -223,7 +223,8 @@ COPY --chmod=0644 voltage/images/paseo-daemon/providers.mjs voltage/images/paseo
 # The work accounts parser lives in the usage plugin, which cannot import
 # outside its directory; the helpers above import this copy. No --chmod, so
 # the new parent directories stay traversable.
-COPY voltage/images/paseo-daemon/usage/server/work-accounts.mjs /usr/local/lib/paseo-buzz/usage/server/work-accounts.mjs
+COPY voltage/images/paseo-daemon/usage/server/work-accounts.mjs voltage/images/paseo-daemon/usage/server/usage.mjs voltage/images/paseo-daemon/usage/server/claude.mjs /usr/local/lib/paseo-buzz/usage/server/
+COPY voltage/images/paseo-daemon/assistant-routing.mjs /usr/local/lib/paseo-buzz/
 # Relay-only and TLS-only. The listener is loopback, for the in-container
 # CLI, the agent MCP server, and the health check. Clients, including the web
 # app at app.paseo.sh, reach the daemon only through the relay. The daemon's

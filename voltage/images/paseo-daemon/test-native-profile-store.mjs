@@ -288,7 +288,7 @@ try {
   const withAssistant = storeForHome();
   await withAssistant.reload();
   const personal = toWireDaemonConfig(withAssistant.get()).agentProfiles.find((entry) => entry.name === "Personal Assistant");
-  assert.equal(personal.provider, "claude");
+  assert.equal(personal.provider, "buzz-assistant");
   assert.deepEqual(loadSupervisorConfig(home).daemon.buzzManagedAgentProfiles.assistants, [{ owner, id: personal.id }]);
   await withAssistant.patch({ agentProfiles: withAssistant.get().agentProfiles.map((entry) => entry.id === personal.id
     ? { ...entry, provider: "frigg", model: "buzz", name: "Overridden" } : entry) });

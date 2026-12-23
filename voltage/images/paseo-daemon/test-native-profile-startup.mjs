@@ -176,9 +176,9 @@ return {publicKey:createPublicKey(key).export({format:"der",type:"spki"}).subarr
   const personal = assistantOnly.daemon.agentProfiles.at(-1);
   assert.match(personal.id, /^buzz-assistant-[0-9a-f]{64}$/);
   assert.deepEqual(assistantOnly.daemon.agentProfiles, [
-    assistantProfile, { id: personal.id, name: "Personal Assistant", provider: "claude" },
+    assistantProfile, { id: personal.id, name: "Personal Assistant", provider: "buzz-assistant" },
   ]);
-  assert.deepEqual(Object.entries(assistantOnly.agents.providers).filter(([, provider]) => provider.enabled !== false).map(([id]) => id), ["claude", "buzz-threads"]);
+  assert.deepEqual(Object.entries(assistantOnly.agents.providers).filter(([, provider]) => provider.enabled !== false).map(([id]) => id), ["claude", "buzz-threads", "buzz-assistant"]);
   assert.match(assistantOnly.daemon.appendSystemPrompt, /notifyOnFinish: true.*end the turn/);
   assert.match(assistantOnly.daemon.appendSystemPrompt, /list_profiles.*list_providers/);
   assert.match(assistantOnly.daemon.appendSystemPrompt, /workspace_workers.*ownership and posting membership/);
@@ -201,13 +201,13 @@ return {publicKey:createPublicKey(key).export({format:"der",type:"spki"}).subarr
   const codexBoot = boot([], { CODEX_ACCESS_TOKEN: "at-synthetic-usage" });
   assert.equal(codexBoot.status, 0);
   const codexConfig = await readConfig();
-  assert.deepEqual(codexConfig.daemon.agentProfiles.at(-1), { ...personal, provider: "codex" });
+  assert.deepEqual(codexConfig.daemon.agentProfiles.at(-1), personal);
   assert.equal(codexConfig.daemon.usage.enabled, true);
   assert.equal(codexConfig.plugins["buzz-hosted-usage"].enabled, true);
   const bothBoot = boot([], { CODEX_ACCESS_TOKEN: "at-synthetic-usage", CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-synthetic-usage" });
   assert.equal(bothBoot.status, 0);
   const bothConfig = await readConfig();
-  assert.deepEqual(bothConfig.daemon.agentProfiles.at(-1), { ...personal, provider: "claude" });
+  assert.deepEqual(bothConfig.daemon.agentProfiles.at(-1), personal);
   assert.equal(bothConfig.daemon.usage.enabled, true);
   assert.equal(bothConfig.plugins["buzz-hosted-usage"].enabled, true);
   assert.equal(bothConfig.agents.providers.claude.enabled, true);
@@ -335,7 +335,7 @@ return {publicKey:createPublicKey(key).export({format:"der",type:"spki"}).subarr
   assert.equal(accountsOnly.status, 0, accountsOnly.stderr);
   assert.equal(accountsOnly.stdout, "", "account providers do not enable the profile assistants");
   const accountConfig = await readConfig();
-  assert.deepEqual(accountConfig.daemon.agentProfiles.at(-1), { ...personal, provider: accountIds.codex });
+  assert.deepEqual(accountConfig.daemon.agentProfiles.at(-1), personal);
   assert.deepEqual(Object.keys(accountConfig.agents.providers).filter((id) => id.startsWith("wa-")), [accountIds.codex, accountIds.claude]);
   assert.deepEqual([accountConfig.agents.providers.claude, accountConfig.agents.providers.codex], [{ enabled: false }, { enabled: false }]);
   assert.equal(accountConfig.agents.providers[accountIds.claude].label, "Personal assistant (Claude · Acme Claude)", "alias control and bidi characters are removed");

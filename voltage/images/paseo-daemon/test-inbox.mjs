@@ -100,16 +100,28 @@ else {
   await writeFile(path.join(fixture, "config.json"), JSON.stringify({ agents: { providers: { codex: { enabled: true } } } }));
   assert.deepEqual(await actions.assist({ channel, root: item.root_id }), { agentId });
   const assisted = (await calls()).find((call) => call.args.includes("run"));
-  assert.equal(assisted.args[assisted.args.indexOf("--provider") + 1], "codex");
+  assert.equal(assisted.args[assisted.args.indexOf("--provider") + 1], "buzz-assistant");
   assert.ok(assisted.args.at(-1).includes(`buzz://message?channel=${channel}&id=${item.root_id}`));
-  // Without an enabled profile assistant, the first hosted work account assists.
+  // Work-account-only launches also go through daemon admission.
   const account = `wa-${"a".repeat(26)}`;
   await writeFile(path.join(fixture, "config.json"), JSON.stringify({ agents: { providers: {
     codex: { enabled: false }, "wa-user": { enabled: true }, [`wa-${"b".repeat(26)}`]: { enabled: false }, [account]: { enabled: true },
   } } }));
   assert.deepEqual(await actions.assist({ channel, root: item.root_id }), { agentId });
   const accountRun = (await calls()).filter((call) => call.args.includes("run")).at(-1);
-  assert.equal(accountRun.args[accountRun.args.indexOf("--provider") + 1], account);
+  assert.equal(accountRun.args[accountRun.args.indexOf("--provider") + 1], "buzz-assistant");
+  const reset = "Personal Assistant quota exhausted. Earliest reset 2030-02-01T12:00:00.000Z";
+  for (const stream of ["stdout", "stderr"]) {
+    let message = reset;
+    const denied = createInboxActions({ inbox: feed, home: fixture, paseoHome: fixture,
+      exec: async () => ({ code: 1, [stream]: JSON.stringify({ error: "private prefix " + message + " private suffix" }) }) });
+    const handoff = () => denied.assist({ channel, root: item.root_id });
+    await assert.rejects(handoff(), { message: reset });
+    for (message of [reset.replace("02-01", "02-31"), "other private error"]) {
+      await assert.rejects(handoff(), { message: "Could not open the Paseo session; try again" });
+    }
+    await denied.close();
+  }
   await writeFile(path.join(fixture, "config.json"), JSON.stringify({ agents: { providers: {
     [account]: { enabled: true, extends: "acp", command: ["buzz", "acp-bridge", "--agent", hex(1)] },
     worker: { enabled: true, label: "Personal Assistant" }, "buzz-threads": { enabled: true },

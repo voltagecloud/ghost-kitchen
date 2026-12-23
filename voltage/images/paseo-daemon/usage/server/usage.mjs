@@ -132,6 +132,7 @@ export function quotaReport(result) {
     const id = top.limitId || "codex";
     const mapped = buckets.get(id);
     buckets.set(id, { ...top, ...mapped,
+      spendControlReached: top.spendControlReached === true || mapped?.spendControlReached === true,
       primary: mapped?.primary ?? top.primary, secondary: mapped?.secondary ?? top.secondary,
       credits: mapped?.credits || top.credits ? {
         balance: mapped?.credits?.balance ?? top.credits?.balance,
@@ -173,10 +174,16 @@ export function quotaReport(result) {
     }
     if (Object.hasOwn(reached, bucket.rateLimitReachedType ?? "")) {
       details.push({ id: `${id}:limit-reached`, label: `${bucket.limitName || id} limit`, value: reached[bucket.rateLimitReachedType] });
+    } else if (bucket.spendControlReached === true) {
+      details.push({ id: `${id}:limit-reached`, label: `${bucket.limitName || id} limit`, value: "Spend limit reached" });
     }
     if (measured) balances.push({
       id: `${id}:credits`, label: `${bucket.limitName || id} credits`, unit: "credits", remaining,
     });
+  }
+  // Ordinary usage can be denied even with unused windows and paid credits.
+  if (result?.ordinaryUsageAllowed === false && !details.some(item => item.id.endsWith(":limit-reached"))) {
+    details.push({ id: "codex:limit-reached", label: "Codex limit", value: "Ordinary usage unavailable" });
   }
   // Usage limit resets are a separate grant from the credit balance: report a count, never credits.
   const resets = result?.rateLimitResetCredits?.availableCount;

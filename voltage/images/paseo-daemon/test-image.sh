@@ -295,7 +295,7 @@ done
 # A Codex-only enrollment enables ChatGPT without requiring a Claude token.
 docker run -d --name "$NAME-optional" "${HARDENED[@]}" "${BASE_ENV[@]}" -e CODEX_ACCESS_TOKEN=at-test-token "$IMAGE" >/dev/null
 optional_status=$(wait_running "$NAME-optional")
-[ "$(jq -c '[.providers[].provider] | sort' <<<"$optional_status")" = '["brokkr","buzz-threads","codex"]' ] || fail "Codex-only providers: $optional_status"
+[ "$(jq -c '[.providers[].provider] | sort' <<<"$optional_status")" = '["brokkr","buzz-assistant","buzz-threads","codex"]' ] || fail "Codex-only providers: $optional_status"
 docker rm -f "$NAME-optional" >/dev/null
 # A mounted work account adds its provider without a profile token. The
 # Secret key never stays in a process environment, config.json or the log.
@@ -308,7 +308,7 @@ chmod 0644 "$stubs/credentials/work-accounts.json"
 docker run -d --name "$NAME-optional" "${HARDENED[@]}" "${BASE_ENV[@]}" -v "$stubs/credentials:/etc/paseo-buzz/credentials:ro" \
   -e PASEO_CREDENTIALS_DIR=/etc/paseo-buzz/credentials -e BUZZ_PASEO_WORK_ACCOUNTS=synthetic-env-copy "$IMAGE" >/dev/null
 optional_status=$(wait_running "$NAME-optional")
-[ "$(jq -c '[.providers[].provider] | sort' <<<"$optional_status")" = '["brokkr","buzz-threads","wa-'"$account_letters"'"]' ] || fail "work account providers: $optional_status"
+[ "$(jq -c '[.providers[].provider] | sort' <<<"$optional_status")" = '["brokkr","buzz-assistant","buzz-threads","wa-'"$account_letters"'"]' ] || fail "work account providers: $optional_status"
 docker exec "$NAME-optional" node -e '
   const environment = require("node:fs").readFileSync("/proc/1/environ", "utf8").split("\0");
   if (environment.some((entry) => entry.startsWith("BUZZ_PASEO_WORK_ACCOUNTS="))) process.exit(1);
@@ -441,6 +441,9 @@ fi
 if [ "$1" = bridge-capacity ]; then exec /usr/local/bin/buzz "$@"; fi
 # The profile plugin reads the owner's and its own profile, then names itself.
 case "$*" in
+  "--format json paseo work-accounts roster")
+    printf '%s\n' '{"enabled":true,"accounts":[],"pool":{"tiers":[]},"model_policy":{"default_level":"standard","levels":{"standard":{"claude":{"model":"sonnet"}}}}}'
+    exit 0 ;;
   "paseo workspace list --owner "*)
     node -e 'console.log(JSON.stringify(["payments-review", "payments-review-other"].map((slug) => ({
       owner: process.env.BUZZ_PASEO_OWNER, slug, name: slug === "payments-review" ? "Payments \u202eReview" : slug, channel: "6f1c1b2e-3d4a-4b5c-8d9e-0f1a2b3c4d5e",
@@ -552,7 +555,7 @@ STUB_PATH=/tmp/stubs:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
 # Startup with the hardened flags.
 docker run -d --name "$NAME" "${HARDENED[@]}" "${ENV[@]}" \
   --tmpfs /home/paseo/.codex-logs:uid=1000,gid=1000,mode=0700,size=256m \
-  --tmpfs /etc/paseo-buzz/credentials:uid=1000,gid=1000,mode=0700 -v "$stubs:/tmp/stubs:ro" -v "$stubs/records:/tmp/records" -e PATH="$STUB_PATH" -e RECORD_TEST_OUTPUT=/tmp/records/turn "$IMAGE" >/dev/null
+  --tmpfs /etc/paseo-buzz/credentials:uid=1000,gid=1000,mode=0700 -v "$stubs:/tmp/stubs:ro" -v "$stubs/records:/tmp/records" -e PATH="$STUB_PATH" -e BUZZ_SANDBOX_MANAGER_PUBKEY="$MANAGER" -e RECORD_TEST_OUTPUT=/tmp/records/turn "$IMAGE" >/dev/null
 status=$(wait_running "$NAME")
 [ "$(docker exec "$NAME" id -u)" = 1000 ] || fail "not uid 1000"
 [ "$(jq -r .serverId <<<"$status")" = srv_paseodaemontest ] || fail "server id: $status"
@@ -625,9 +628,9 @@ console.log("PASS: Paseo advertises agent activity as read-only");
 NODE
 
 # The PA and the Buzz agent are offered; the other bundled providers are not.
-[ "$(jq -c '[.providers[].provider] | sort' <<<"$status")" = '["brokkr","buzz-threads","claude","codex"]' ] || fail "enabled providers: $status"
+[ "$(jq -c '[.providers[].provider] | sort' <<<"$status")" = '["brokkr","buzz-assistant","buzz-threads","claude","codex"]' ] || fail "enabled providers: $status"
 docker exec "$NAME" paseo provider ls --json |
-  jq -e '(map(select(.enabled == "Enabled")) | map(.provider) | sort) == ["brokkr", "buzz-threads", "claude", "codex"]' >/dev/null ||
+  jq -e '(map(select(.enabled == "Enabled")) | map(.provider) | sort) == ["brokkr", "buzz-assistant", "buzz-threads", "claude", "codex"]' >/dev/null ||
   fail "provider list: $(docker exec "$NAME" paseo provider ls --json)"
 
 # Real startup creates separate, empty routing roots even for a shared source.
@@ -915,6 +918,15 @@ done
 ! grep -E '^(create_terminal|send_terminal_keys|start_workspace_script|create_workspace|create_schedule|create_heartbeat|run_schedule_once)$' <<<"$tools" ||
   fail "the PA has a Paseo tool that runs commands: $tools"
 
+# A managed assistant launch must persist the real provider with the policy model.
+docker exec -w /home/paseo/assistant "$NAME" paseo run --no-wait --json --provider buzz-assistant "route" >"$stubs/assistant-run.json" ||
+  fail "could not launch Personal Assistant"
+assistant_id=$(jq -er '.agentId' "$stubs/assistant-run.json")
+docker exec "$NAME" paseo agent ls -g --json | jq -e --arg id "$assistant_id" 'any(.[]; .id == $id and .provider == "claude/sonnet")' >/dev/null ||
+  fail "the assistant did not keep its native provider and owner model"
+docker exec "$NAME" grep -qxF -- '--format json paseo work-accounts roster' /tmp/buzz.invocations ||
+  fail "the assistant did not check the owner roster"
+
 # Terminals are off for clients as well.
 workspace=$(docker exec "$NAME" paseo workspace ls --json | jq -r '.[0].workspaceId // .[0].id // empty')
 [ -n "$workspace" ] || fail "no workspace: $(docker exec "$NAME" paseo workspace ls --json)"
@@ -1117,6 +1129,7 @@ docker run --rm --network none --tmpfs /tmp \
   -v "$(cd "$(dirname "$0")" && pwd):/tmp/profile-tests:ro" --entrypoint node "$IMAGE" \
   /tmp/profile-tests/test-native-profile-store.mjs
 node "$(dirname "$0")/test-managed-config.mjs"
+node --test "$(dirname "$0")/test-assistant-routing.mjs"
 node "$(dirname "$0")/test-work-accounts.mjs"
 docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
   -v "$(cd "$(dirname "$0")" && pwd):/tmp/shared-tests:ro" --entrypoint node "$IMAGE" /tmp/shared-tests/test-shared-login.mjs

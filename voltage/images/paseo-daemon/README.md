@@ -973,8 +973,10 @@ A developer must still perform the staging acceptance steps in the shared runboo
 
 The stock Agent Profiles screen shows **Personal Assistant** when the daemon has an enrolled owner and at least one enabled personal provider.
 Its ID derives from the owner's public key. The daemon reserves that ID across restarts, account removal and re-enrollment.
-For new launches, the profile and inbox handoffs use the first enabled provider in this order — Claude, Codex, then hosted work accounts in connection order.
-This choice does not check remaining quota. Individual providers remain available.
+The profile and inbox handoffs use the reserved `buzz-assistant` creation target. The daemon reads the owner's account roster through the gateway and resolves a native provider before Paseo applies its tool and mode defaults.
+It uses the owner's [pool tiers and model policy](../../../docs/work-account-routing.md#picker), skipping unavailable or exhausted subscriptions. Profile-only installations try Claude then Codex.
+The resulting conversation keeps its native account and session handle. Before a follow-up turn, the daemon checks that the same subscription still qualifies. If it no longer qualifies, start a new Personal Assistant chat. A known quota reset appears in the refusal.
+The individual provider entries remain available for diagnostics and explicit launches.
 The daemon regenerates the assistant profile without model, mode, prompt or permission overrides, including after a stale editor save.
 Existing conversations, usage records and delegated worker links keep their original IDs. Credentials, tool grants, relay memory, goals and approved schedules retain their existing scopes.
 
