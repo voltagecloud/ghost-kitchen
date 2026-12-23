@@ -225,6 +225,20 @@ export function channelOf(snapshot, directory) {
 export const isPersonalProvider = (provider) =>
   typeof provider === "string" && /^(claude|codex|wa-[a-z2-7]{26})$/.test(provider);
 
+/**
+ * Native launch choices for one hosted assistant, in inbox preference order.
+ * Only the daemon's enabled providers participate. Never infer a grant from
+ * a display name, profile, session label or historical provider.
+ */
+export function personalAssistantProviders(providers = {}) {
+  const accounts = Object.keys(providers).filter((id) => id.startsWith("wa-") && isPersonalProvider(id));
+  return ["claude", "codex", ...accounts].filter((id) => {
+    const provider = providers[id];
+    if (!Object.hasOwn(providers, id) || provider?.enabled !== true) return false;
+    return !(provider.command?.[0] === "buzz" && provider.command[1] === "acp-bridge");
+  });
+}
+
 const trimSlashes = (directory) => (directory.length > 1 ? directory.replace(/\/+$/, "") : directory);
 
 /**

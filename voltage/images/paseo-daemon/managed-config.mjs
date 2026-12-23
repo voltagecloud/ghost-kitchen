@@ -71,7 +71,18 @@ export async function reconcileManagedConfig(config, { env = process.env, read =
 /** A stale native whole-list save cannot delete an enrolled managed profile. */
 export function preserveOmittedManagedProfiles(current, patch, persisted) {
   if (!Array.isArray(patch?.agentProfiles)) return patch;
-  const activeIds = new Set((persisted.daemon?.buzzManagedAgentProfiles?.profiles ?? []).map((entry) => entry.id));
+  const ledger = persisted.daemon?.buzzManagedAgentProfiles;
+  const activeIds = new Set((ledger?.profiles ?? []).map((entry) => entry.id));
+  // A whole-list save may predate an account or owner change. Keep only the
+  // current daemon-generated assistant, never an editor-supplied binding.
+  if (ledger?.assistants?.length) {
+    const reserved = new Set(ledger.assistants.map((entry) => entry.id));
+    const others = patch.agentProfiles.filter((entry) => !reserved.has(entry?.id));
+    const active = ledger.assistants.find((entry) => entry.owner === ledger.owner);
+    const assistant = active && current.agentProfiles?.find((entry) => entry.id === active.id);
+    if (assistant) others.push(assistant);
+    patch = { ...patch, agentProfiles: others };
+  }
   const submittedIds = new Set(patch.agentProfiles.map((entry) => entry?.id));
   const omitted = (current.agentProfiles ?? []).filter((entry) => activeIds.has(entry.id) && !submittedIds.has(entry.id));
   return omitted.length ? { ...patch, agentProfiles: [...patch.agentProfiles, ...omitted] } : patch;

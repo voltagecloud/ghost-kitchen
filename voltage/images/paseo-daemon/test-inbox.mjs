@@ -110,6 +110,11 @@ else {
   assert.deepEqual(await actions.assist({ channel, root: item.root_id }), { agentId });
   const accountRun = (await calls()).filter((call) => call.args.includes("run")).at(-1);
   assert.equal(accountRun.args[accountRun.args.indexOf("--provider") + 1], account);
+  await writeFile(path.join(fixture, "config.json"), JSON.stringify({ agents: { providers: {
+    [account]: { enabled: true, extends: "acp", command: ["buzz", "acp-bridge", "--agent", hex(1)] },
+    worker: { enabled: true, label: "Personal Assistant" }, "buzz-threads": { enabled: true },
+  } } }));
+  await assert.rejects(actions.assist({ channel, root: item.root_id }), /No personal assistant provider/);
   await actions.close();
   for (const listed of (await calls()).filter((call) => call.name === "paseo" && call.args.includes("ls"))) {
     assert.equal(listed.args[listed.args.indexOf("--label") + 1], "buzz.inbox=1");
