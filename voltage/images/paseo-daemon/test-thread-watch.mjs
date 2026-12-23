@@ -333,8 +333,8 @@ test("a member opens the session the watcher imported, and reuses it", async () 
   assert.equal(opened.agentId, listed.id, "the open reuses the watcher's session");
   assert.equal(f.agents.length, 1, "no second session is created");
   assert.equal(listed.metadata[THREAD_KEY], `buzz://message?channel=${shared}&id=${theirs}`);
-  // This daemon holds no reply code: `buzz acp-bridge` (a separate binary) posts replies, so none is claimed here.
-  // The session only carries the thread link the bridge reads; assert it names the owner's channel and root.
+  // The daemon stores the shared channel and root. `buzz acp-bridge` handles replies to prompts
+  // on the imported session. This test does not exercise the separate agent `message` tool.
   assert.deepEqual(f.calls.filter((call) => /messages send/.test(call)), [], "the daemon posts nothing");
   assert.equal(storedThread(listed), `buzz://message?channel=${shared}&id=${theirs}`);
   assert.equal(f.imports.length, importsBefore);
