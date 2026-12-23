@@ -22,6 +22,7 @@ fn prompt(id: u64) -> Value {
 
 fn header() -> TranscriptPayload {
     TranscriptPayload {
+        job_evidence_id: None,
         triggering_event_ids: vec![],
         v: PAYLOAD_VERSION,
         turn_id: "turn-1".into(),
@@ -639,6 +640,7 @@ async fn delivery_retries_and_does_not_let_one_recipient_starve_another() {
     for (fail_first, slow) in [(true, None), (false, Some(owner))] {
         let (base_url, stored) = publish_relay(fail_first, slow).await;
         let sink = Sink {
+            job_evidence_id: None,
             keys: agent.clone(),
             owner,
             gateways: None,

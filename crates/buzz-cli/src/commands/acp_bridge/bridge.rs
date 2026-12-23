@@ -904,7 +904,8 @@ impl<R: BridgeRelay> Bridge<R> {
             }
             "authenticate" => self.send(wire::ok(id, json!({}))).await,
             "session/new" => self.on_session_new(id, &params).await,
-            "session/list" => self.on_history_list(id, &params).await,
+            "session/list" => self.on_history_read(id, history::Read::List(params)).await,
+            "_buzz/traceTurns" => self.on_history_read(id, history::Read::Trace(params)).await,
             // A fixed native handle lets Paseo import the one local inbox
             // without creating a relay thread or requiring channel history.
             "session/load"

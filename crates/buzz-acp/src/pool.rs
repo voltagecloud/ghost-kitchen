@@ -1128,6 +1128,7 @@ pub struct PromptContext {
     /// owner and NIP-OA `auth` tag.
     pub(crate) progress: Option<Arc<crate::progress::Reporter>>,
     pub(crate) callback_scope: Option<crate::job_notifications::CallbackScope>,
+    pub(crate) turn_trace: Option<buzz_sdk::job_events::TurnTrace>,
     /// Exact secret values (agent key, credential variables) redacted from
     /// NIP-AT transcripts before they are recorded.
     pub(crate) transcript_secrets: Arc<crate::transcript::Secrets>,
@@ -2739,6 +2740,10 @@ pub(crate) async fn run_prompt_task_shared(
     let _transcript = crate::transcript::TurnTranscript::begin(
         &mut agent.acp,
         ctx.agent_owner_pubkey.map(|owner| crate::transcript::Sink {
+            job_evidence_id: ctx
+                .turn_trace
+                .as_ref()
+                .and_then(|trace| trace.evidence_id(&turn_id)),
             keys: ctx.agent_keys.clone(),
             owner,
             gateways: ctx.gateways.clone(),
@@ -11534,6 +11539,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             coder_parent: None,
             progress: None,
             callback_scope: None,
+            turn_trace: None,
             transcript_secrets: Default::default(),
             transcript_tasks: Default::default(),
             harness_name: "goose".to_string(),

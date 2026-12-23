@@ -75,7 +75,20 @@ pub(super) async fn load_turns<R: BridgeRelay>(
     };
     let parts = fetch_parts(relay, scope, agent, channel, root);
     match tokio::time::timeout(TRANSCRIPT_TIMEOUT, parts).await {
-        Ok(Ok(parts)) => assemble(scope, agent, channel, root, parts),
+        Ok(Ok(parts)) => {
+            let mut turns = assemble(scope, agent, channel, root, parts);
+            // Older gateway copies remain decryptable after revocation.
+            // Require current authority for job tools as well as their index.
+            if turns
+                .iter()
+                .any(|turn| turn.payload.job_evidence_id.is_some())
+                && trace_turns::authorize(relay, scope).await.is_err()
+            {
+                eprintln!("acp-bridge: job turn access unavailable; replaying thread text");
+                turns.retain(|turn| turn.payload.job_evidence_id.is_none());
+            }
+            turns
+        }
         Ok(Err(error)) => {
             eprintln!(
                 "acp-bridge: could not read turn transcripts ({error}); replaying thread text"
@@ -95,7 +108,7 @@ pub(super) async fn load_turns<R: BridgeRelay>(
 /// The agent's transcript parts addressed to the signer in this thread,
 /// newest first, up to [`MAX_PARTS`] and [`MAX_BYTES`]. Turns cut by a bound
 /// are incomplete and replay as text.
-async fn fetch_parts<R: BridgeRelay>(
+pub(super) async fn fetch_parts<R: BridgeRelay>(
     relay: &R,
     scope: &Scope,
     agent: PublicKey,
@@ -154,7 +167,7 @@ struct Parts {
 
 /// Open each part, group the parts by (author, turn id), and keep the turns
 /// whose parts are all present and agree.
-fn assemble(
+pub(super) fn assemble(
     scope: &Scope,
     agent: PublicKey,
     channel: uuid::Uuid,

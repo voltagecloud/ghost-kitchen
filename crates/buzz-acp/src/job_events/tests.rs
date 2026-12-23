@@ -952,3 +952,23 @@ async fn direct_http_ingest_fails_closed_on_invalid_config_or_unsafe_token_file(
     assert!(prod.http_ingest.is_some());
     assert!(prod.grant.is_some());
 }
+
+#[tokio::test]
+async fn trace_turns_use_the_validated_producer_assignment() {
+    let fixture = Fixture::new();
+    let (producer, _listener) = fixture.open(&fixture.grant).unwrap();
+    let job = JobEventsHandle {
+        producer,
+        tasks: JoinSet::new(),
+    };
+    let trace = job.turn_trace("implement".into());
+    assert_eq!(trace.trace_id, fixture.grant.run);
+    assert_eq!(trace.attempt, fixture.grant.attempt);
+    let id = "11000000-0000-4000-8000-000000000001";
+    assert!(trace.evidence_id(id).is_some());
+    assert!(trace.evidence_id("private turn text").is_none());
+    assert!(job
+        .turn_trace("private role".into())
+        .evidence_id(id)
+        .is_none());
+}

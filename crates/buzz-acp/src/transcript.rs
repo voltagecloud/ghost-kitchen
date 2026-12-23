@@ -721,6 +721,7 @@ pub(crate) fn split_into_parts(
 /// Where and as whom a turn's transcript is published.
 #[derive(Clone)]
 pub(crate) struct Sink {
+    pub(crate) job_evidence_id: Option<String>,
     pub(crate) keys: nostr::Keys,
     pub(crate) owner: PublicKey,
     pub(crate) gateways: Option<Arc<GatewayAccess>>,
@@ -820,6 +821,7 @@ impl Drop for TurnTranscript {
 
 async fn publish(sink: Sink, meta: TurnMeta, finished: FinishedTurn) {
     let header = TranscriptPayload {
+        job_evidence_id: sink.job_evidence_id.clone(),
         triggering_event_ids: meta.triggering_event_ids.clone(),
         v: PAYLOAD_VERSION,
         turn_id: meta.turn_id.clone(),

@@ -9,6 +9,7 @@ fn root() -> EventId {
 
 fn payload() -> TranscriptPayload {
     TranscriptPayload {
+        job_evidence_id: None,
         triggering_event_ids: vec![],
         v: PAYLOAD_VERSION,
         turn_id: "turn-1".into(),
@@ -242,5 +243,31 @@ fn envelope_parser_accepts_only_the_canonical_tag_set() {
     assert!(
         parse_envelope(&event(canonical(), "plaintext transcript")).is_err(),
         "plaintext content must be rejected"
+    );
+}
+
+#[test]
+fn trace_turns_keep_evidence_inside_ciphertext_and_read_old_payloads() {
+    let mut turn = payload();
+    let old = serde_json::to_value(&turn).unwrap();
+    assert!(old.get("job_evidence_id").is_none());
+    assert_eq!(
+        serde_json::from_value::<TranscriptPayload>(old).unwrap(),
+        turn
+    );
+    turn.job_evidence_id = Some("private".into());
+    assert!(turn.validate().is_err());
+    let agent = Keys::generate();
+    let recipient = Keys::generate();
+    turn.job_evidence_id = Some("b".repeat(64));
+    let event = sealed(&agent, recipient.public_key(), &turn);
+    assert!(!serde_json::to_string(&event)
+        .unwrap()
+        .contains(&"b".repeat(64)));
+    assert_eq!(
+        open_agent_session_transcript(&recipient, &agent.public_key(), &event)
+            .unwrap()
+            .1,
+        turn
     );
 }

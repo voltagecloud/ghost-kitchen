@@ -59,6 +59,15 @@ pub(super) struct JobEventsHandle {
 }
 
 impl JobEventsHandle {
+    pub(super) fn turn_trace(&self, role: String) -> buzz_sdk::job_events::TurnTrace {
+        let scope = &self.producer.scope;
+        buzz_sdk::job_events::TurnTrace {
+            trace_id: scope.run.clone(),
+            attempt: scope.attempt.clone(),
+            role,
+        }
+    }
+
     /// Give pending outbox observations a bounded window to flush and receive
     /// owner receipts before tearing down the harness.
     pub(super) async fn drain(mut self, budget: Duration) {
