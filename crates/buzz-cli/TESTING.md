@@ -490,7 +490,8 @@ ghost-kitchen notes rm --name does-not-exist   # exits non-zero
 ### 6.13 Gateway Delegation and Paseo Workspaces
 
 These commands need the owner's own key: they refuse a `BUZZ_AUTH_TAG`
-(NIP-OA agent) identity, except `paseo workspace list` and `paseo inbox`.
+(NIP-OA agent) identity, except `paseo workspace list`, `paseo inbox`,
+`paseo replies` and `paseo speakers`.
 `paseo setup`, `paseo pairing`, and `paseo import-team` talk to the staging
 Sandbox manager and cannot run against a local relay; see
 [developer onboarding](../../voltage/onboarding.md).
@@ -518,6 +519,9 @@ ghost-kitchen paseo workspace update --slug cli-test 2>&1; echo "exit: $?"
 # paseo inbox — one JSON line per workspace thread that mentions you or your agents
 ghost-kitchen paseo inbox --owner "$MY_PUBKEY"
 ghost-kitchen paseo inbox --owner "$MY_PUBKEY" read "$EVENT_ID"
+
+# paseo replies — prints "connected", then one line per new reply until interrupted
+ghost-kitchen paseo replies --channel "$CHANNEL_ID" --root "$EVENT_ID"
 
 ghost-kitchen paseo workspace delete --slug cli-test | jq .
 ghost-kitchen gateway revoke "$GATEWAY" | jq .
@@ -665,6 +669,7 @@ ghost-kitchen channels delete --channel "$FORUM_ID" | jq .
 | 63 | `gateway grant` / `list` / `revoke` | ☐ | Separate key, `--expires` ≤ 90d |
 | 64 | `paseo workspace create` / `list` / `update` / `delete` | ☐ | Derived slug, update without change → exit 1 |
 | 65 | `paseo inbox` | ☐ | Snapshot and `read` |
+| 66 | `paseo replies` | ☐ | `connected`, then a line for a reply sent from another terminal |
 
 ## GitHub PR snapshots
 

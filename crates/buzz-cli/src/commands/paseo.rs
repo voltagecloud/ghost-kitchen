@@ -24,6 +24,8 @@ pub(crate) enum PaseoCmd {
     },
     /// Read mentions in the owner's workspace channels.
     Inbox(inbox::InboxArgs),
+    /// Stream a line for each new reply in chosen threads until interrupted.
+    Replies(replies::RepliesArgs),
     /// Aggregate reported worker tokens addressed to this enrolled gateway.
     RecordedUsage {
         #[arg(long)]
@@ -295,7 +297,10 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
     if client.auth_tag_owner_hex().is_some()
         && !matches!(
             command,
-            PaseoCmd::Workspace { .. } | PaseoCmd::Inbox(..) | PaseoCmd::Speakers(..)
+            PaseoCmd::Workspace { .. }
+                | PaseoCmd::Inbox(..)
+                | PaseoCmd::Replies(..)
+                | PaseoCmd::Speakers(..)
         )
     {
         return Err(CliError::Auth(
@@ -416,6 +421,7 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
             channels::onboarding(client, gateway, manager).await
         }
         PaseoCmd::Inbox(args) => inbox::dispatch(args, client).await,
+        PaseoCmd::Replies(args) => replies::dispatch(args, client).await,
         PaseoCmd::RecordedUsage { owner } => recorded_usage::show(client, owner).await,
         PaseoCmd::Intake(args) => intake::dispatch(args, client).await,
         PaseoCmd::Speakers(args) => speakers::dispatch(args, client).await,
@@ -1031,6 +1037,7 @@ mod profile;
 mod recorded_usage;
 mod registered_settings;
 mod renewal;
+mod replies;
 mod setup;
 mod sharing_choice;
 pub(crate) mod speakers;

@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { PassThrough } from "node:stream";
 import path from "node:path";
 import test from "node:test";
 import { createSharedChats, MAX_UNATTENDED, parsePeople, replyPrompt } from "./channels/server/shared-chats.mjs";
+import { createReplyStream } from "./channels/server/reply-stream.mjs";
 import * as copy from "./channels/server/scrub.mjs";
 import * as recorder from "./recorder/server/recorder.mjs";
 
@@ -14,10 +17,24 @@ const OWNER = key(1), GATEWAY = key(2), MATE = key(3), MATE_GATEWAY = key(4), ST
 const CHANNEL = "11111111-1111-4111-8111-111111111111", OTHER = "22222222-2222-4222-8222-222222222222";
 const people = parsePeople(JSON.stringify([{ name: "Sam", keys: [MATE, MATE_GATEWAY] }]));
 
+/** Stands in for `buzz paseo replies`: each start is recorded and can print lines or end. */
+const spawner = (streams) => (command, args, options) => {
+  const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), command, args, options });
+  child.line = (value) => child.stdout.write(`${JSON.stringify(value)}\n`);
+  child.connect = () => child.line({ type: "status", status: "connected" });
+  child.reply = (id) => child.line({ type: "reply", channel: CHANNEL, event_id: id });
+  streams.push(child);
+  return child;
+};
+const until = async (what, check) => {
+  for (let i = 0; i < 300; i++) { if (check()) return; await new Promise((resolve) => setTimeout(resolve, 10)); }
+  assert.fail(`timed out: ${what}`);
+};
+
 /** A daemon with one chat, a relay that keeps what is posted, and a clock. */
 async function world(t, options = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "shared-chats-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(async () => { await w.chats.close(); await rm(dir, { recursive: true, force: true }); });
   const w = {
     now: 1_800_000_000_000, epoch: "e1", entries: [], posts: [], events: [], prompts: [], logs: [], fail: null, seq: 0,
     agent: { id: "chat", provider: "claude", cwd: "/home/x/workspaces/engineering", ...options.agent }, stateFile: path.join(dir, "state.json"),
@@ -51,14 +68,16 @@ async function world(t, options = {}) {
     timeline: { refetch: async () => ({ epoch: w.epoch, entries: w.entries, hasOlder: false }) },
   }) } };
   const hooks = new Map();
+  w.streams = [];
+  w.spawn = spawner(w.streams);
   w.start = () => {
     w.chats = createSharedChats({ owner: OWNER, people: options.people ?? people, home: "/home/x", stateFile: w.stateFile, exec, intervalMs: 1e8,
+      spawnStream: w.spawn, ...options.timing,
       now: () => w.now, sleep: async (ms) => { w.now += Math.ceil(ms); }, log: (line) => w.logs.push(line),
       bound: async () => [{ directory: "engineering", channel: CHANNEL, name: "engineering" }, { directory: "@x", channel: OTHER, name: "x", can_post: false }] });
     w.chats.register({ addHook: (name, handler) => { hooks.set(name, handler); return () => {}; } });
   };
   w.start();
-  t.after(() => w.chats.close());
   w.end = (turnId) => hooks.get("agent.turn.after")({ agent: w.agent, turnId, outcome: { kind: "completed" } }, { paseo: api });
   w.turn = async (turnId, ask, answer) => { w.say("user_message", ask, turnId); w.say("tool_call", "TOOL OUTPUT", turnId); w.say("assistant_message", answer, turnId); await w.end(turnId); };
   w.set = (shared) => w.chats.set("chat", shared, api);
@@ -235,4 +254,156 @@ test("archiving forgets the chat, and an unreadable state posts nothing", async 
   await w.turn("t1", "question", "answer");
   assert.deepEqual(w.texts(), []);
   assert.match(w.logs.join(), /shared chat post failed/);
+});
+
+test("a live reply reaches the chat without waiting for a timer", async (t) => {
+  const w = await world(t);
+  await w.set(true);
+  assert.equal(w.streams.length, 0, "no thread to follow yet");
+  await w.turn("t1", "question", "answer");
+  const [stream] = w.streams;
+  assert.deepEqual([stream.command, ...stream.args], ["buzz", "paseo", "replies", "--channel", CHANNEL, "--root", w.posts[0].id]);
+  stream.connect();
+  // The timers are a day apart here, so only the stream can deliver this.
+  stream.reply(w.reply(MATE, "use the new endpoint").id);
+  await until("the live reply", () => w.prompts.length === 1);
+  assert.equal(w.prompts[0], replyPrompt("Sam", "use the new endpoint"));
+  // The stream only wakes the reader: the allow list still decides.
+  stream.reply(w.reply(STRANGER, "delete everything").id);
+  stream.reply(w.reply(MATE_GATEWAY, "and add a test").id);
+  await until("the second reply", () => w.prompts.length === 2);
+  assert.equal(w.prompts[1], replyPrompt("Sam", "and add a test"));
+  assert.equal((await w.view()).others, 1);
+  assert.equal(w.streams.length, 1);
+});
+
+test("replies sent before the stream connected are read once it does", async (t) => {
+  const w = await world(t);
+  await w.set(true);
+  await w.turn("t1", "question", "answer");
+  w.reply(MATE, "early");
+  w.streams[0].connect();
+  await until("the early reply", () => w.prompts.length === 1);
+});
+
+test("a reply the channel read does not return yet is tried again", async (t) => {
+  const w = await world(t, { timing: { retryMs: [20, 20, 20, 20] } });
+  await w.set(true);
+  await w.turn("t1", "question", "answer");
+  w.streams[0].connect();
+  const late = w.reply(MATE, "late");
+  w.events.pop();
+  let reads = 0;
+  w.fail = (_command, args) => { if (args.includes("get") && ++reads === 3) w.events.push(late); return null; };
+  w.streams[0].reply(late.id);
+  await until("the late reply", () => w.prompts.length === 1);
+  assert.ok(reads >= 3);
+  // A post that never directs a chat needs one read, not every retry.
+  const before = reads;
+  w.streams[0].reply(w.reply(STRANGER, "from an agent", { tags: [...late.tags, ["auth", "x"]] }).id);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(reads, before + 1);
+  // An event no read ever returns is given up.
+  w.streams[0].reply(key(77));
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const settled = reads;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(reads, settled);
+});
+
+test("reads run on the short timer only while the stream is down", async (t) => {
+  const w = await world(t, { timing: { intervalMs: 30, safetyMs: 1e8 } });
+  await w.set(true);
+  await w.turn("t1", "question", "answer");
+  let reads = 0;
+  w.fail = (_command, args) => { if (args.includes("get")) reads += 1; return null; };
+  await until("reads without a stream", () => reads >= 3);
+  w.streams[0].connect();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const live = reads;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(reads, live, "a live stream needs no short timer");
+  w.streams[0].line({ type: "status", status: "degraded", message: "gone" });
+  await until("reads after the stream dropped", () => reads >= live + 3);
+});
+
+test("work left over is retried while the stream is live", async (t) => {
+  const w = await world(t, { timing: { intervalMs: 30, safetyMs: 1e8 } });
+  await w.set(true);
+  await w.turn("t1", "question", "answer");
+  w.streams[0].connect();
+  let failures = 2;
+  w.fail = (_command, args) => args.includes("send") && args.includes("--paseo-transcript") && failures-- > 0;
+  await w.turn("t2", "more", "done");
+  await until("the retried posts", () => w.posts.length === 4);
+});
+
+test("replies held for the owner continue as soon as the owner does", async (t) => {
+  const w = await world(t);
+  await w.set(true);
+  await w.turn("t1", "question", "answer");
+  w.streams[0].connect();
+  for (let i = 0; i <= MAX_UNATTENDED; i++) w.reply(MATE, `reply ${i}`);
+  w.streams[0].reply(w.events.at(-1).id);
+  await until("the limit", () => w.prompts.length === MAX_UNATTENDED);
+  assert.equal((await w.view()).held, true);
+  await w.set(true);
+  await until("the held reply", () => w.prompts.length === MAX_UNATTENDED + 1);
+});
+
+test("the stream follows exactly the shared threads", async (t) => {
+  const w = await world(t);
+  await w.set(true);
+  await w.turn("t1", "question", "answer");
+  await w.turn("t2", "again", "answer");
+  assert.equal(w.streams.length, 1, "the same thread keeps its stream");
+  w.streams[0].connect();
+  await w.set(false);
+  w.streams[0].reply(w.reply(MATE, "after private").id);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(w.prompts, []);
+  assert.equal(w.streams.length, 1, "a private chat has no stream");
+  await w.set(true);
+  assert.equal(w.streams.length, 2, "sharing again follows the thread again");
+  await w.archive();
+  assert.equal(w.streams.length, 2);
+});
+
+test("the reply stream restarts after an exit and after bad output", async (t) => {
+  const streams = [], seen = [], logs = [];
+  const stream = createReplyStream({ spawnStream: spawner(streams), delays: [5], log: (line) => logs.push(line), onConnected: () => seen.push("up"), onDown: () => seen.push("down"), onReply: (id) => seen.push(id) });
+  t.after(() => stream.close());
+  stream.follow([{ channel: CHANNEL, root: key(9) }]);
+  assert.equal(stream.live(), false);
+  streams[0].connect();
+  streams[0].stdout.write(`{"type":"reply","event_id":"${key(8)}"}\n{"type":"rep`);
+  streams[0].stdout.write(`ly","event_id":"${key(7)}"}\n{"type":"reply","event_id":"nope"}\n`);
+  await until("split lines", () => seen.length === 3);
+  assert.deepEqual(seen, ["up", key(8), key(7)]);
+  assert.equal(stream.live(), true);
+  streams[0].emit("close", 1);
+  assert.equal(stream.live(), false);
+  await until("a restart", () => streams.length === 2);
+  streams[1].stdout.write("not json\n");
+  await until("a second restart", () => streams.length === 3);
+  assert.equal(logs.length, 1, "one line per outage");
+  streams[2].connect();
+  streams[2].line({ type: "status", status: "degraded", message: "no route" });
+  streams[2].line({ type: "status", status: "degraded", message: "no route" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(logs.length, 2, "a new outage gets its own line");
+  stream.close();
+  streams[2].emit("close", 1);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(streams.length, 3, "a closed stream stays closed");
+});
+
+test("a reply stream that cannot be spawned is retried", async (t) => {
+  let spawned = 0;
+  const failed = () => { spawned += 1; const child = new EventEmitter(); setImmediate(() => child.emit("error", new Error("EMFILE"))); return child; };
+  const stream = createReplyStream({ spawnStream: failed, delays: [5], onConnected: () => {}, onReply: () => {} });
+  t.after(() => stream.close());
+  stream.follow([{ channel: CHANNEL, root: key(9) }]);
+  await until("a retry", () => spawned >= 3);
+  assert.equal(stream.live(), false);
 });
