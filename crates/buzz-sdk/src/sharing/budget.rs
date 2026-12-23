@@ -5,6 +5,10 @@
 //! result of delegated work, waking the delegator. Each handoff allows one
 //! return and a return cannot be returned, so returns never exceed handoffs;
 //! they do not count against the handoff or per-agent limits.
+//!
+//! Those limits protect one owner's agents from work another person or their
+//! agents started. A handoff that stays among the agents of the owner who made
+//! the request is not limited.
 
 use super::{policy::Task, task::Scope};
 use nostr::{EventId, PublicKey};
@@ -12,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum lifetime of one human request's handoff budget.
 pub const LIFETIME_SECONDS: u64 = 7 * 24 * 60 * 60;
+/// Applies once a handoff involves a second owner. See [`within_one_owner`].
 pub(crate) const MAX_HANDOFFS: usize = 4;
 const MAX_AGENT_TASKS: usize = 2;
 
@@ -55,6 +60,23 @@ impl Receipt {
     fn budgeted(&self) -> bool {
         self.returns.is_none()
     }
+}
+
+/// A handoff that was answered, with its result, each as (event, addressed agent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settled {
+    /// The delegated work.
+    pub handoff: (EventId, PublicKey),
+    /// The one return that answered it.
+    pub result: (EventId, PublicKey),
+}
+
+/// Whether the requesting human owns the initial agent, the sender and the
+/// target, all verified. Such a handoff spends nobody else's resources.
+fn within_one_owner(task: &Task) -> bool {
+    task.human == task.origin_owner
+        && task.owner == task.origin_owner
+        && task.requester_owner == Some(task.origin_owner)
 }
 
 /// The durable admission record for one initial human-to-agent task.
@@ -118,8 +140,15 @@ impl Budget {
             || self.owner != task.origin_owner
             || self.requested_at != task.requested_at
             || self.receipts.is_empty()
-            || self.receipts.iter().filter(|r| r.budgeted()).count() > MAX_HANDOFFS + 1
-            || self.receipts.len() > 2 * MAX_HANDOFFS + 1
+        {
+            return Err(Error::Journal);
+        }
+        // An owner's own request may hold any number of handoffs among their
+        // agents, so only a request from someone else has a maximum size.
+        let bounded = self.human != self.owner;
+        if bounded
+            && (self.receipts.iter().filter(|r| r.budgeted()).count() > MAX_HANDOFFS + 1
+                || self.receipts.len() > 2 * MAX_HANDOFFS + 1)
         {
             return Err(Error::Journal);
         }
@@ -137,12 +166,13 @@ impl Budget {
                 || self.receipts[..index]
                     .iter()
                     .any(|r| r.event == receipt.event && r.agent == receipt.agent)
-                || self
-                    .receipts
-                    .iter()
-                    .filter(|r| r.agent == receipt.agent && r.budgeted())
-                    .count()
-                    > MAX_AGENT_TASKS
+                || (bounded
+                    && self
+                        .receipts
+                        .iter()
+                        .filter(|r| r.agent == receipt.agent && r.budgeted())
+                        .count()
+                        > MAX_AGENT_TASKS)
             {
                 return Err(Error::Journal);
             }
@@ -170,6 +200,26 @@ impl Budget {
         self.receipts
             .iter()
             .any(|r| r.event == task.trigger && r.agent == task.agent && r.returns.is_some())
+    }
+
+    /// Finished handoffs, oldest result first.
+    pub fn settled(&self) -> impl Iterator<Item = Settled> + '_ {
+        self.receipts.iter().filter_map(|result| {
+            let handoff = result.returns?;
+            Some(Settled {
+                handoff: (handoff, result.requester),
+                result: (result.event, result.agent),
+            })
+        })
+    }
+
+    /// Drop a finished handoff and its result. Neither can be cited as a
+    /// parent afterwards, so the caller must refuse a replay of the handoff.
+    pub fn forget(&mut self, settled: &Settled) {
+        self.receipts.retain(|r| {
+            let id = (r.event, r.agent);
+            !r.handoff || (id != settled.handoff && id != settled.result)
+        });
     }
 
     /// Reserve a task in memory; caller must persist the resulting record with
@@ -210,17 +260,19 @@ impl Budget {
             });
             return Ok(true);
         }
-        if self.receipts.iter().filter(|r| r.budgeted()).count() > MAX_HANDOFFS {
-            return Err(Error::Handoffs);
-        }
-        if self
-            .receipts
-            .iter()
-            .filter(|r| r.agent == task.agent && r.budgeted())
-            .count()
-            >= MAX_AGENT_TASKS
-        {
-            return Err(Error::RepeatedAgent);
+        if !within_one_owner(task) {
+            if self.receipts.iter().filter(|r| r.budgeted()).count() > MAX_HANDOFFS {
+                return Err(Error::Handoffs);
+            }
+            if self
+                .receipts
+                .iter()
+                .filter(|r| r.agent == task.agent && r.budgeted())
+                .count()
+                >= MAX_AGENT_TASKS
+            {
+                return Err(Error::RepeatedAgent);
+            }
         }
         self.receipts.push(Receipt {
             event: task.trigger,

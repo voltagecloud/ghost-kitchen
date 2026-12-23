@@ -681,6 +681,7 @@ fn handoff_task(requester: PublicKey) -> buzz_sdk::sharing::policy::Task {
         trigger: id,
         handoff: true,
         requester_owner: Some(owner().public_key()),
+        created_at: 1,
         requested_at: 1,
     }
 }

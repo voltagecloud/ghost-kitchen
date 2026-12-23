@@ -4,7 +4,7 @@
 
 use buzz_sdk::sharing::{
     attribution::{delivery_key, Attribution, Kind},
-    budget::Budget,
+    budget::{Budget, Settled},
     policy::Task,
 };
 use k8s_openapi::api::core::v1::Secret;
@@ -21,6 +21,9 @@ const DATA: &str = "admissions.json";
 const DELIVERIES: &str = "deliveries.json";
 // A separate key keeps both strict v1 readers compatible on rollback.
 const HANDOFFS: &str = "handoffs.json";
+/// What clearing finished handoffs needs. An older manager drops it, which
+/// only restarts the retention time of the results it still finds.
+const FINISHED: &str = "finished.json";
 const MAX_TASKS: usize = 4096;
 /// Pending or delivered attributions kept per journal. Each is bounded by
 /// its budget's lifetime, like the budgets themselves.
@@ -32,6 +35,18 @@ const MAX_DELIVERIES: usize = 8192;
 /// charges nothing.
 const VERSION: u32 = 1;
 const MAX_BYTES: usize = 900 * 1024;
+/// Kubernetes' limit on one Secret's data.
+const MAX_TOTAL_BYTES: usize = 1024 * 1024;
+/// Above this size each admission clears the oldest finished handoffs.
+const KEEP_BYTES: usize = 512 * 1024;
+/// A finished handoff stays at least this long, so an agent can still cite its
+/// result and a redelivered event still finds its receipt.
+const KEEP_FINISHED_SECONDS: u64 = 60 * 60;
+/// New handoffs stop here, which takes more work within
+/// [`KEEP_FINISHED_SECONDS`] than clearing can keep up with. The rest stays
+/// free so a runaway loop cannot block the owner's new requests, which share
+/// this Secret, or the results still due.
+const MAX_HANDOFF_BYTES: usize = 768 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -45,6 +60,8 @@ pub(crate) enum Error {
     Capacity,
     #[error("task admission journal is invalid; operator repair is required")]
     Journal,
+    #[error("this handoff is older than finished work already cleared from its task; check the thread, then hand off again if the work is not done")]
+    Stale,
     /// Admission was conditional on a return and the journal says otherwise.
     #[error(
         "this task is no longer a return to a handoff; ask a human to mention the agent again"
@@ -77,6 +94,92 @@ struct Journal {
     handoffs: BTreeMap<String, String>,
     /// Keyed by [`delivery_key`]: (trigger event, target agent).
     deliveries: BTreeMap<String, Delivery>,
+    finished: Finished,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Finished {
+    /// Result delivery key to when this journal first held that result.
+    results: BTreeMap<String, u64>,
+    /// Budget key to the time through which its finished handoffs may be gone.
+    /// An unrecorded handoff signed before then may be a replay of one.
+    cleared: BTreeMap<String, u64>,
+}
+
+fn id((event, agent): (nostr::EventId, nostr::PublicKey)) -> String {
+    format!("{event}:{agent}")
+}
+
+impl Journal {
+    fn encode(&self) -> Result<[(&'static str, String); 4], Error> {
+        #[derive(Serialize)]
+        struct Deliveries<'a> {
+            deliveries: &'a BTreeMap<String, Delivery>,
+        }
+        let deliveries = Deliveries {
+            deliveries: &self.deliveries,
+        };
+        [
+            (DATA, serde_json::to_string(&self.budgets)),
+            (DELIVERIES, serde_json::to_string(&deliveries)),
+            (HANDOFFS, serde_json::to_string(&self.handoffs)),
+            (FINISHED, serde_json::to_string(&self.finished)),
+        ]
+        .map(|(key, text)| text.map(|text| (key, text)))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| Error::Journal)?
+        .try_into()
+        .map_err(|_| Error::Journal)
+    }
+
+    /// Track the results this journal holds, and forget those it no longer does.
+    fn note_finished(&mut self, now: u64) {
+        let mut seen = std::mem::take(&mut self.finished.results);
+        for budget in self.budgets.tasks.values() {
+            for settled in budget.settled() {
+                let key = id(settled.result);
+                let at = seen.remove(&key).unwrap_or(now);
+                self.finished.results.insert(key, at);
+            }
+        }
+        let tasks = &self.budgets.tasks;
+        self.finished
+            .cleared
+            .retain(|key, _| tasks.contains_key(key));
+    }
+
+    /// Clear up to `count` of the oldest finished handoffs that may go. Each
+    /// task keeps its newest result, which its agent may still be working on.
+    fn clear_finished(&mut self, count: usize, now: u64) -> usize {
+        let mut old: Vec<(u64, String, Settled)> = Vec::new();
+        for (key, budget) in &self.budgets.tasks {
+            let mut settled: Vec<_> = budget.settled().collect();
+            settled.pop();
+            old.extend(settled.into_iter().filter_map(|settled| {
+                let at = *self.finished.results.get(&id(settled.result))?;
+                (at.saturating_add(KEEP_FINISHED_SECONDS) <= now)
+                    .then(|| (at, key.clone(), settled))
+            }));
+        }
+        old.sort_by_key(|(at, ..)| *at);
+        old.truncate(count);
+        for (at, key, settled) in &old {
+            if let Some(budget) = self.budgets.tasks.get_mut(key) {
+                budget.forget(settled);
+            }
+            for part in [settled.handoff, settled.result] {
+                self.deliveries.remove(&id(part));
+            }
+            self.finished.results.remove(&id(settled.result));
+            // A signer's clock may be a minute ahead (`task::scope`).
+            let through = self.finished.cleared.entry(key.clone()).or_default();
+            *through = (*through).max(at.saturating_add(60));
+        }
+        self.handoffs
+            .retain(|_, delivery| self.deliveries.contains_key(delivery));
+        old.len()
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -103,6 +206,7 @@ fn load(prior: Option<&Secret>, relay: &str) -> Result<Journal, Error> {
             },
             deliveries: BTreeMap::new(),
             handoffs: BTreeMap::new(),
+            finished: Finished::default(),
         });
     };
     if secret
@@ -141,6 +245,11 @@ fn load(prior: Option<&Secret>, relay: &str) -> Result<Journal, Error> {
             Some(raw) => serde_json::from_slice(&raw.0).map_err(|_| Error::Journal)?,
             None => BTreeMap::new(),
         };
+    let finished = match secret.data.as_ref().and_then(|d| d.get(FINISHED)) {
+        Some(raw) if raw.0.len() > MAX_BYTES => return Err(Error::Capacity),
+        Some(raw) => serde_json::from_slice(&raw.0).map_err(|_| Error::Journal)?,
+        None => Finished::default(),
+    };
     if handoffs.len() > deliveries.len() || handoffs.values().any(|id| !deliveries.contains_key(id))
     {
         return Err(Error::Journal);
@@ -156,6 +265,7 @@ fn load(prior: Option<&Secret>, relay: &str) -> Result<Journal, Error> {
         budgets,
         handoffs,
         deliveries,
+        finished,
     })
 }
 
@@ -248,7 +358,12 @@ pub(crate) async fn admit(
                 .insert(key.clone(), Budget::new(task, now)?);
         }
         let budget = journal.budgets.tasks.get_mut(&key).ok_or(Error::Journal)?;
-        budget.admit(task, now)?;
+        let new = budget.admit(task, now)?;
+        let new_handoff = new && task.handoff && !budget.is_return(task);
+        let cleared = journal.finished.cleared.get(&key);
+        if new_handoff && cleared.is_some_and(|through| task.created_at <= *through) {
+            return Err(Error::Stale);
+        }
         if require_return && !budget.is_return(task) {
             return Err(Error::NotReturn);
         }
@@ -284,26 +399,23 @@ pub(crate) async fn admit(
                 attribution
             }
         };
-        let body = serde_json::to_string(&journal.budgets).map_err(|_| Error::Journal)?;
-        let deliveries = serde_json::to_string(&Deliveries {
-            deliveries: journal.deliveries,
-        })
-        .map_err(|_| Error::Journal)?;
-        let handoffs = serde_json::to_string(&journal.handoffs).map_err(|_| Error::Journal)?;
-        if body.len() > MAX_BYTES
-            || deliveries.len() > MAX_BYTES
-            || handoffs.len() > MAX_BYTES
-            || body.len() + deliveries.len() + handoffs.len() > 1024 * 1024
+        journal.note_finished(now);
+        let size =
+            |parts: &[(&str, String)]| parts.iter().map(|(_, text)| text.len()).sum::<usize>();
+        let mut parts = journal.encode()?;
+        while size(&parts) > KEEP_BYTES && journal.clear_finished(16, now) > 0 {
+            parts = journal.encode()?;
+        }
+        let total = size(&parts);
+        if parts.iter().any(|(_, text)| text.len() > MAX_BYTES)
+            || total > MAX_TOTAL_BYTES
+            || (new_handoff && total > MAX_HANDOFF_BYTES)
         {
             return Err(Error::Capacity);
         }
         let mut secret = Secret {
             type_: Some("Opaque".into()),
-            string_data: Some(BTreeMap::from([
-                (DATA.into(), body),
-                (HANDOFFS.into(), handoffs),
-                (DELIVERIES.into(), deliveries),
-            ])),
+            string_data: Some(parts.map(|(key, text)| (key.into(), text)).into()),
             ..Default::default()
         };
         secret.metadata.name = Some(name.clone());

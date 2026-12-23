@@ -53,6 +53,8 @@ pub struct Task {
     pub handoff: bool,
     /// The verified NIP-OA owner of an agent requester; `None` for a human.
     pub requester_owner: Option<PublicKey>,
+    /// Signed creation time of the incoming task event.
+    pub created_at: u64,
     /// Signed creation time of the original human task. Expiry cannot reset.
     pub requested_at: u64,
 }
@@ -281,13 +283,16 @@ where
         trigger: event.id,
         handoff: automated,
         requester_owner,
+        created_at: event.created_at.as_secs(),
         requested_at: root.created_at.as_secs(),
     })
 }
 
 // Verify the signed relationship as well as the later manager's durable
-// receipt. Each handoff and its one return is a link, so the budget bounds
-// both work and relay queries; a cycle never grows.
+// receipt. Each handoff and its one return is a link. This reads the nearest
+// links only, which bounds relay queries on a long chain. Admission then
+// requires the parent's receipt, and a receipt exists only for an event that
+// passed this same check, so the links beyond these were already verified.
 async fn ancestry<F, Fut>(
     query: &mut F,
     event: &Event,
@@ -341,7 +346,7 @@ where
         }
         child = parent;
     }
-    Err(Error::Denied("handoff ancestry exceeds the work budget"))
+    Ok(())
 }
 
 /// Refusal for a requester without a profile, including an unmanaged gateway

@@ -489,6 +489,7 @@ fn shared_task(human: PublicKey, event: &Event) -> buzz_sdk::sharing::policy::Ta
         trigger: event.id,
         handoff: false,
         requester_owner: None,
+        created_at: event.created_at.as_secs(),
         requested_at: event.created_at.as_secs(),
     }
 }

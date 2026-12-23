@@ -26,6 +26,7 @@ pub fn task() -> Task {
         trigger: id,
         handoff: false,
         requester_owner: None,
+        created_at: 100,
         requested_at: 100,
     }
 }
@@ -224,4 +225,119 @@ fn only_the_journal_classifies_a_return() {
     let onward = next(&base, worker, other, handoff.trigger, 4);
     assert!(budget.admit(&onward, 104).unwrap());
     assert!(!budget.is_return(&onward));
+}
+
+/// `next` between verified agents of the owner who made the request.
+fn own(base: &Task, source: PublicKey, target: PublicKey, parent: EventId, id: u16) -> Task {
+    let mut bytes = [0xee; 32];
+    bytes[..2].copy_from_slice(&id.to_be_bytes());
+    Task {
+        trigger: EventId::from_byte_array(bytes),
+        requester_owner: Some(base.human),
+        ..next(base, source, target, parent, 0)
+    }
+}
+
+#[test]
+fn an_owners_own_agents_hand_off_without_a_count_limit() {
+    let base = task();
+    let (coordinator, worker) = (base.agent, Keys::generate().public_key());
+    let mut budget = Budget::new(&base, 101).unwrap();
+    // Each round answers the previous result, so the chain deepens too.
+    let mut parent = base.trigger;
+    for round in 0..50 {
+        let work = own(&base, coordinator, worker, parent, 2 * round);
+        assert_eq!(budget.admit(&work, 102), Ok(true), "handoff {round}");
+        let result = own(&base, worker, coordinator, work.trigger, 2 * round + 1);
+        assert_eq!(budget.admit(&result, 102), Ok(true), "return {round}");
+        assert!(budget.is_return(&result));
+        let again = own(&base, worker, coordinator, work.trigger, 1000 + round);
+        assert_eq!(budget.admit(&again, 102), Err(Error::Returned));
+        parent = result.trigger;
+    }
+    // Reopening the journal keeps it valid and an exact retry free.
+    let mut budget: Budget =
+        serde_json::from_str(&serde_json::to_string(&budget).unwrap()).unwrap();
+    let retry = own(&base, coordinator, worker, base.trigger, 0);
+    assert_eq!(budget.admit(&retry, 103), Ok(false));
+    let unknown = own(
+        &base,
+        coordinator,
+        worker,
+        EventId::from_byte_array([9; 32]),
+        2000,
+    );
+    assert_eq!(budget.admit(&unknown, 103), Err(Error::Parent));
+}
+
+#[test]
+fn a_second_owner_keeps_both_limits() {
+    let base = task();
+    let stranger = Keys::generate().public_key();
+    // The sender, the target, or the human behind the request is someone else's.
+    let foreign_sender = |t: Task| Task {
+        requester_owner: Some(stranger),
+        ..t
+    };
+    let foreign_target = |t: Task| Task {
+        owner: stranger,
+        ..t
+    };
+    for foreign in [&foreign_sender as &dyn Fn(Task) -> Task, &foreign_target] {
+        let mut budget = Budget::new(&base, 101).unwrap();
+        for id in 0..4 {
+            let work = own(
+                &base,
+                base.agent,
+                Keys::generate().public_key(),
+                base.trigger,
+                id,
+            );
+            assert_eq!(budget.admit(&foreign(work), 102), Ok(true));
+        }
+        let fifth = own(
+            &base,
+            base.agent,
+            Keys::generate().public_key(),
+            base.trigger,
+            5,
+        );
+        assert_eq!(budget.admit(&foreign(fifth), 102), Err(Error::Handoffs));
+        // The owner's own agents continue under the same request.
+        assert_eq!(budget.admit(&fifth, 102), Ok(true));
+
+        let mut budget = Budget::new(&base, 101).unwrap();
+        let worker = Keys::generate().public_key();
+        for id in 0..2 {
+            let work = own(&base, base.agent, worker, base.trigger, id);
+            assert_eq!(budget.admit(&foreign(work), 102), Ok(true));
+        }
+        let third = own(&base, base.agent, worker, base.trigger, 3);
+        assert_eq!(
+            budget.admit(&foreign(third), 102),
+            Err(Error::RepeatedAgent)
+        );
+    }
+
+    let teammate = Task {
+        human: stranger,
+        requester: stranger,
+        origin_requester: stranger,
+        ..base
+    };
+    let mut budget = Budget::new(&teammate, 101).unwrap();
+    let handoff = |id| Task {
+        requester_owner: Some(teammate.owner),
+        ..own(
+            &teammate,
+            teammate.agent,
+            Keys::generate().public_key(),
+            teammate.trigger,
+            id,
+        )
+    };
+    for id in 0..4 {
+        assert_eq!(budget.admit(&handoff(id), 102), Ok(true));
+    }
+    assert_eq!(budget.admit(&handoff(5), 102), Err(Error::Handoffs));
 }
