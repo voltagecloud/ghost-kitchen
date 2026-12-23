@@ -53,8 +53,14 @@ impl<K: std::hash::Hash + Eq + Clone, V> Bounded<K, V> {
         self.map.get(key)
     }
 
-    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        self.map.get_mut(key)
+    /// Updating a live key must not renew its FIFO position.
+    fn get_or_insert_with(&mut self, key: K, init: impl FnOnce() -> V) -> Result<&mut V, CliError> {
+        if !self.map.contains_key(&key) {
+            self.insert(key.clone(), init());
+        }
+        self.map
+            .get_mut(&key)
+            .ok_or_else(|| CliError::Other("tool snapshot cache has no capacity".into()))
     }
 }
 
@@ -251,14 +257,7 @@ impl<R: BridgeRelay> Bridge<R> {
                         .unwrap_or_else(|| names::fallback(agent));
                     for session in sessions {
                         let key = (session.clone(), agent, call.clone());
-                        if self.view.tools.get(&key).is_none() {
-                            self.view.tools.insert(key.clone(), json!({}));
-                        }
-                        let snapshot = self
-                            .view
-                            .tools
-                            .get_mut(&key)
-                            .expect("tool snapshot just inserted");
+                        let snapshot = self.view.tools.get_or_insert_with(key, || json!({}))?;
                         thread_items::merge_tool(snapshot, &update);
                         let burst = self.view.last.get(&session) != Some(&Some(agent));
                         let item = thread_items::tool_item(
@@ -371,5 +370,37 @@ impl<R: BridgeRelay> Bridge<R> {
                 .await;
         });
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_updates_preserve_fields_and_fifo_order() {
+        let mut tools = Bounded::new(2);
+        let mut update = |key, fields: Value| {
+            let snapshot = tools.get_or_insert_with(key, || json!({})).unwrap();
+            thread_items::merge_tool(snapshot, &fields);
+            snapshot.clone()
+        };
+        update("first", json!({"title":"Read"}));
+        update("second", json!({"title":"Write"}));
+        assert_eq!(
+            update("first", json!({"status":"done"})),
+            json!({"title":"Read","status":"done"})
+        );
+        update("third", json!({"title":"List"}));
+        assert!(tools.get(&"first").is_none());
+        assert!(tools.get(&"second").is_some());
+        assert!(tools.get(&"third").is_some());
+    }
+
+    #[test]
+    fn zero_capacity_returns_an_error_instead_of_panicking() {
+        let mut tools = Bounded::new(0);
+        assert!(tools.get_or_insert_with("call", || json!({})).is_err());
+        assert!(tools.get(&"call").is_none());
     }
 }
