@@ -18,8 +18,8 @@ after(() => {
   else process.env.ORDER_UP_HOSTED_CHAT_REPLIES = priorHostedReplies;
   rmSync(dir, { force: true, recursive: true });
 });
-for (const file of ["paseo-plugin.json", "client/run-card.tsx", "client/feedback.tsx", "client/run-notice-label.ts", "server/paseo-threads.ts", "shared/paseo-threads.ts", "server/order-up-http.ts"]) {
-  cpSync(join(process.env.ORDER_UP_PLUGIN_DIR, file), join(dir, file));
+for (const path of ["paseo-plugin.json", "client", "server", "shared"]) {
+  cpSync(join(process.env.ORDER_UP_PLUGIN_DIR, path), join(dir, path), { recursive: true });
 }
 
 test("entrypoint exports ORDER_UP_HOSTED_CHAT_REPLIES=1 for native hosted mode", () => {
@@ -78,7 +78,7 @@ for (const platform of ["web", "ios", "android"]) {
     } });
     globalThis.run = {
       run_id: "r", title: "Parser cleanup", stage: "needs_you", attempt: 2, latest_seq: 5,
-      identifier: "PA-2", next_actions: [], attempts: [], shares: [],
+      identifier: "PA-2", next_actions: [], attempts: [], events: [], shares: [],
       binding: { run_id: "r", owner: "owner", paseo_server_id: "home", conversation_agent_id: "chat" },
       pending_question: { run_id: "r", attempt: 2, question_id: "q-7", status: "pending", prompt: "Keep strict mode?", answer: null },
     };
