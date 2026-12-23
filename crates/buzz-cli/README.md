@@ -106,6 +106,10 @@ ghost-kitchen paseo inbox --owner <owner-pubkey>
 ghost-kitchen paseo inbox --owner <owner-pubkey> --watch       # stream updates until interrupted
 ghost-kitchen paseo inbox --owner <owner-pubkey> read <thread-root-id>
 
+# Paseo replies: one JSON line as each new reply arrives in the given threads.
+# Read the threads once after each "connected" line: older replies get no line.
+ghost-kitchen paseo replies --channel <uuid> --root <thread-root-id> --root <thread-root-id>
+
 # Speaker labels: verified author, NIP-OA agent attestation and thread root of each message
 ghost-kitchen paseo speakers --channel <uuid> --owner <owner-pubkey> --event <event-id> --event <event-id>
 

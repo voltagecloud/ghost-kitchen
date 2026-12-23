@@ -13,10 +13,16 @@ import { open, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import { run, threadRoot } from "./activity.mjs";
 import { isTagged } from "../shared/progress.mjs";
+import { createReplyStream } from "./reply-stream.mjs";
 import { isNativeAssistant, scrub, utf8Prefix } from "./scrub.mjs";
 
 const VERSION = 1;
+/** How often to read while the reply stream is down or work is left over. */
 export const INTERVAL_MS = 15_000;
+/** How often to read while the stream is live, in case it missed something. */
+export const SAFETY_MS = 5 * 60_000;
+/** A reply can reach the stream before channel reads return it. */
+export const RETRY_MS = [500, 1000, 2000, 4000, 8000];
 /** Reads start this long before the last one, for late or skewed events. */
 export const OVERLAP_SECS = 120;
 /** Teammate prompts in a row, per hour, before the chat waits for its owner. */
@@ -87,11 +93,13 @@ export function parseState(text) {
 export function createSharedChats({
   owner, people = new Map(), bound, home = process.env.HOME,
   stateFile = path.join(process.env.PASEO_HOME ?? ".", "buzz-shared-chats.json"),
-  exec = run, now = Date.now, intervalMs = INTERVAL_MS, log = () => {},
+  exec = run, now = Date.now, intervalMs = INTERVAL_MS, safetyMs = SAFETY_MS, retryMs = RETRY_MS, spawnStream = undefined, log = () => {},
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }) {
   const stop = new AbortController();
-  let paseo = null, state = null, loading = null, timer = null, running = null, closed = false;
+  let paseo = null, state = null, loading = null, timer = null, running = null, again = false, unfinished = false, closed = false;
+  // Announced replies that no read has settled yet, with the tries so far.
+  const announced = new Map();
   let queue = Promise.resolve();
   const secs = () => Math.floor(now() / 1000);
   // One operation at a time: a post, a delivery and a switch never interleave.
@@ -206,7 +214,9 @@ export function createSharedChats({
     chat.epoch = read.epoch;
     if (turnId === chat.privateTurn) delete chat.privateTurn;
     await save();
-    await flush(agentId, chat);
+    // The first post creates the thread to follow. A failed post, or replies
+    // that waited for the owner, continue now instead of at the next read.
+    try { await flush(agentId, chat); } finally { follow(); resume(chat); }
   };
 
   /** Put accepted replies into the chat, oldest first. */
@@ -266,6 +276,9 @@ export function createSharedChats({
       const chat = byRoot.get(threadRoot(event));
       return chat && !(event.id in chat.seen) && event.created_at >= chat.since ? [{ event, chat }] : [];
     }).sort((a, b) => a.event.created_at - b.event.created_at || a.event.id.localeCompare(b.event.id));
+    // The rest was handled before, or never directs a chat.
+    const open = new Set(candidates.map(({ event }) => event.id));
+    for (const id of ids) if (!open.has(id)) announced.delete(id);
     for (let index = 0; index < candidates.length; index += SPEAKER_BATCH) {
       const batch = candidates.slice(index, index + SPEAKER_BATCH);
       // The CLI checks each signature and the current channel access.
@@ -276,6 +289,7 @@ export function createSharedChats({
         // Not readable yet: the overlap reads it again.
         if (!row) continue;
         chat.seen[event.id] = event.created_at;
+        announced.delete(event.id);
         if (row.root !== chat.root || typeof row.content !== "string" || !row.content.trim()) continue;
         const name = row.author === owner ? "The owner" : people.get(row.author);
         // This daemon's own gateway also posts for the assistant, so it never directs it.
@@ -292,25 +306,55 @@ export function createSharedChats({
     await save();
   };
 
+  const stream = createReplyStream({
+    log, ...(spawnStream ? { spawnStream } : {}),
+    onConnected: () => { void tick(); },
+    onDown: () => { void tick(); },
+    onReply: (id) => { if (announced.size < MAX_SEEN) announced.set(id, 0); void tick(); },
+  });
+  const resume = (chat) => { if (chat.outbox.length > 0 || chat.inbox.length > 0) void tick(); };
+  const follow = () => { if (!closed && paseo && state) stream.follow(Object.values(state.chats).filter((chat) => chat.shared && chat.root)); };
+
   const pass = () => serialize(async () => {
+    unfinished = false;
     if (closed || !paseo) return;
+    unfinished = true;
     await ensure();
+    follow();
     const active = Object.entries(state.chats).filter(([, chat]) => chat.shared);
     const channels = new Map();
     for (const [, chat] of active) if (chat.root) channels.set(chat.channel, [...(channels.get(chat.channel) ?? []), chat]);
-    const attempt = async (what, work) => { try { await work(); } catch (error) { if (!closed) log(`${what}: ${error?.message ?? error}`); } };
+    let failed = false;
+    const attempt = async (what, work) => { try { await work(); } catch (error) { failed = true; if (!closed) log(`${what}: ${error?.message ?? error}`); } };
+    const asked = [...announced.keys()];
     for (const [channel, chats] of channels) await attempt("shared chat read failed", () => receive(channel, chats));
     for (const [agentId, chat] of active) {
       await attempt("shared chat post failed", () => flush(agentId, chat));
       await attempt("shared chat reply failed", () => deliver(agentId, chat));
     }
+    follow();
+    for (const id of asked) {
+      if (!announced.has(id)) continue;
+      const tries = announced.get(id) + 1;
+      if (tries > retryMs.length) announced.delete(id);
+      else announced.set(id, tries);
+    }
+    unfinished = failed || active.some(([, chat]) => chat.shared && (chat.outbox.length > 0 || (chat.inbox.length > 0 && !chat.held)));
   });
+  const wait = () => {
+    if (again) return 0;
+    const usual = stream.live() && !unfinished ? safetyMs : intervalMs;
+    return Math.min(usual, ...[...announced.values()].map((tries) => (tries > 0 ? retryMs[tries - 1] : 0)));
+  };
   const tick = () => {
     if (closed) return Promise.resolve();
-    running ??= pass().catch((error) => log(`shared chats paused: ${error?.message ?? error}`)).finally(() => {
+    // News during a pass may be too late for its reads: run once more after it.
+    if (running) { again = true; return running; }
+    clearTimeout(timer);
+    again = false;
+    running = pass().catch((error) => log(`shared chats paused: ${error?.message ?? error}`)).finally(() => {
       running = null;
-      clearTimeout(timer);
-      if (!closed) { timer = setTimeout(tick, intervalMs); timer.unref?.(); }
+      if (!closed) { timer = setTimeout(tick, wait()); timer.unref?.(); }
     });
     return running;
   };
@@ -335,11 +379,11 @@ export function createSharedChats({
       await ensure();
       const existing = state.chats[agentId];
       if (!shared) {
-        if (existing) { Object.assign(existing, { shared: false, outbox: [], inbox: [], held: false }); await save(); }
+        if (existing) { Object.assign(existing, { shared: false, outbox: [], inbox: [], held: false }); await save(); follow(); }
         return describe(agentId);
       }
       if (existing?.shared) {
-        if (existing.held) { existing.held = false; existing.turns = []; await save(); }
+        if (existing.held) { existing.held = false; existing.turns = []; await save(); resume(existing); }
         return describe(agentId);
       }
       const { agent } = await paseo.agents.ref(agentId).refresh() ?? {};
@@ -361,6 +405,7 @@ export function createSharedChats({
         turns: [], outbox: [], inbox: [], ...(agent.activeTurn?.turnId ? { privateTurn: agent.activeTurn.turnId } : {}),
       };
       await save();
+      follow();
       return describe(agentId);
     }); },
     register(server) {
@@ -373,13 +418,13 @@ export function createSharedChats({
         }),
         server.addHook("agent.archive.after", ({ agent }) => serialize(async () => {
           await ensure();
-          if (state.chats[agent.id]) { delete state.chats[agent.id]; await save(); }
+          if (state.chats[agent.id]) { delete state.chats[agent.id]; await save(); follow(); }
         }).catch(() => log("shared chat archive not saved"))),
         // A restarted daemon has no API until a session opens.
         server.addHook("agent.open.before", ({ request }, context) => { attach(context.paseo); return request; }),
       ];
       return () => { for (const end of stops) end(); };
     },
-    async close() { closed = true; clearTimeout(timer); stop.abort(); await Promise.race([queue, sleep(2000)]); },
+    async close() { closed = true; clearTimeout(timer); stream.close(); stop.abort(); await Promise.race([queue, sleep(2000)]); },
   };
 }

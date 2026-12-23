@@ -760,7 +760,7 @@ Choose **Private → Share with <workspace>** to work on it with teammates. No o
 `BUZZ_PASEO_CHAT_PEOPLE` is the allow list: `[{"name":"Sam","keys":["<hex>","<hex>"]}]`. Give each person's own key and their Paseo gateway's key, because replies from Paseo are signed by the gateway. When it is unset or invalid, only the owner directs the chat. A person on the list works with the owner's assistant and its access, so list only people you trust with both. The list does not grant approvals.
 
 Shared posts carry a signed `paseo` tag and mention no one, so they wake no agent, and another shared chat never reads them as replies. After 30 teammate replies in an hour without a message from the owner, the chat waits for the owner.
-The plugin reads the channel every 15 seconds. State is in `$PASEO_HOME/buzz-shared-chats.json`. If that file cannot be read, nothing is posted.
+While a chat is shared, `buzz paseo replies` streams its thread from the relay, so a reply wakes the assistant at once. The stream only announces a reply. The plugin then reads it and checks its signature, author and channel access. While the stream is down, the plugin reads the channel every 15 seconds; while it is live, it reads every 5 minutes in case a line was missed. State is in `$PASEO_HOME/buzz-shared-chats.json`. If that file cannot be read, nothing is posted.
 `test-shared-chats-daemon.mjs` runs two real local Paseo daemons against a synthetic relay with `PASEO_TEST_PREFIX`.
 
 ### People panel
