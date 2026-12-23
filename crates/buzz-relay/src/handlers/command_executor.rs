@@ -17,6 +17,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use buzz_core::kind::*;
+use buzz_core::tag::{GkTags, TagName};
 use buzz_core::tenant::TenantContext;
 use buzz_datastore_tracing::datastore_span;
 use buzz_db::workflow::RunStatus;
@@ -129,7 +130,9 @@ async fn persist_command_event(
         let kind = event.kind.as_u16() as i32;
         let (expected_revision, revision_error) = match parse_expected_workflow_revision(
             kind,
-            extract_tag(event, "expected-revision").as_deref(),
+            event
+                .tags
+                .gk_first_value(TagName::Other("expected-revision")),
         ) {
             Ok(expected_revision) => (expected_revision, None),
             Err(error) => (None, Some(error)),
@@ -213,65 +216,6 @@ fn parse_expected_workflow_revision(
         .transpose()
 }
 
-/// Extract all `p` tag values (hex pubkeys) from an event.
-fn extract_p_tags(event: &Event) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .filter_map(|t| {
-            if t.kind().to_string() == "p" {
-                t.content().map(|s| s.to_string())
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// Extract the first `h` tag value (channel UUID) from an event.
-fn extract_h_tag(event: &Event) -> Option<String> {
-    event.tags.iter().find_map(|t| {
-        if t.kind().to_string() == "h" {
-            t.content().map(|s| s.to_string())
-        } else {
-            None
-        }
-    })
-}
-
-/// Extract the first `d` tag value from an event.
-fn extract_d_tag(event: &Event) -> Option<String> {
-    event.tags.iter().find_map(|t| {
-        if t.kind().to_string() == "d" {
-            t.content().map(|s| s.to_string())
-        } else {
-            None
-        }
-    })
-}
-
-/// Extract the first `e` tag value from an event.
-fn extract_e_tag(event: &Event) -> Option<String> {
-    event.tags.iter().find_map(|t| {
-        if t.kind().to_string() == "e" {
-            t.content().map(|s| s.to_string())
-        } else {
-            None
-        }
-    })
-}
-
-/// Extract a tag value by name.
-fn extract_tag(event: &Event, tag_name: &str) -> Option<String> {
-    event.tags.iter().find_map(|t| {
-        if t.kind().to_string() == tag_name {
-            t.content().map(|s| s.to_string())
-        } else {
-            None
-        }
-    })
-}
-
 /// Decode a hex pubkey string to 32 bytes.
 fn decode_pubkey(hex_str: &str) -> Result<Vec<u8>, IngestError> {
     let bytes = hex::decode(hex_str)
@@ -299,7 +243,7 @@ async fn handle_dm_open(
     let self_hex = hex::encode(&self_bytes);
 
     // 1. Extract participant pubkeys from `p` tags
-    let p_tags = extract_p_tags(event);
+    let p_tags: Vec<&str> = event.tags.gk_values(TagName::P).collect();
 
     // 2. Validate: at least 1 other participant, max 8 others (9 total)
     if p_tags.is_empty() {
@@ -432,12 +376,14 @@ async fn handle_dm_add_member(
     let self_bytes = auth.pubkey().to_bytes().to_vec();
 
     // 1. Extract target channel from `h` tag, new member pubkeys from `p` tags
-    let channel_id_str = extract_h_tag(event)
+    let channel_id_str = event
+        .tags
+        .gk_first_value(TagName::H)
         .ok_or_else(|| IngestError::Rejected("invalid: missing h tag (channel_id)".into()))?;
-    let channel_id = Uuid::parse_str(&channel_id_str)
+    let channel_id = Uuid::parse_str(channel_id_str)
         .map_err(|_| IngestError::Rejected("invalid: bad channel_id format".into()))?;
 
-    let p_tags = extract_p_tags(event);
+    let p_tags: Vec<&str> = event.tags.gk_values(TagName::P).collect();
     if p_tags.is_empty() {
         return Err(IngestError::Rejected(
             "invalid: must specify at least 1 new participant in p tags".into(),
@@ -569,9 +515,11 @@ async fn handle_dm_hide(
     let self_bytes = auth.pubkey().to_bytes().to_vec();
 
     // 1. Extract channel from `h` tag
-    let channel_id_str = extract_h_tag(event)
+    let channel_id_str = event
+        .tags
+        .gk_first_value(TagName::H)
         .ok_or_else(|| IngestError::Rejected("invalid: missing h tag (channel_id)".into()))?;
-    let channel_id = Uuid::parse_str(&channel_id_str)
+    let channel_id = Uuid::parse_str(channel_id_str)
         .map_err(|_| IngestError::Rejected("invalid: bad channel_id format".into()))?;
 
     // 2. Validate caller is member of the DM
@@ -642,14 +590,18 @@ async fn handle_workflow_def(
     let self_bytes = auth.pubkey().to_bytes().to_vec();
 
     // 1. Extract channel and the canonical workflow UUID from the NIP-33 d-tag.
-    let channel_id_str = extract_h_tag(event)
+    let channel_id_str = event
+        .tags
+        .gk_first_value(TagName::H)
         .ok_or_else(|| IngestError::Rejected("invalid: missing h tag (channel_id)".into()))?;
-    let channel_id = Uuid::parse_str(&channel_id_str)
+    let channel_id = Uuid::parse_str(channel_id_str)
         .map_err(|_| IngestError::Rejected("invalid: bad channel_id format".into()))?;
 
-    let workflow_id_str = extract_d_tag(event)
+    let workflow_id_str = event
+        .tags
+        .gk_first_value(TagName::D)
         .ok_or_else(|| IngestError::Rejected("invalid: missing d tag (workflow_id)".into()))?;
-    let workflow_id = Uuid::parse_str(&workflow_id_str)
+    let workflow_id = Uuid::parse_str(workflow_id_str)
         .map_err(|_| IngestError::Rejected("invalid: bad workflow_id format".into()))?;
 
     // 2. Validate caller has channel access (minimum: is a member)
@@ -681,7 +633,10 @@ async fn handle_workflow_def(
     // 3. Parse YAML from event.content
     let (def, definition_json_str) = buzz_workflow::WorkflowEngine::parse_yaml(&event.content)
         .map_err(|e| IngestError::Rejected(format!("invalid: workflow YAML parse error: {e}")))?;
-    let workflow_name = extract_tag(event, "name").unwrap_or_else(|| def.name.clone());
+    let workflow_name = event
+        .tags
+        .gk_first_value(TagName::Other("name"))
+        .map_or_else(|| def.name.clone(), str::to_string);
 
     // SEC-006: definitions with exfiltration-capable actions (call_webhook)
     // require elevated channel authority to save — plain membership is not
@@ -834,12 +789,14 @@ async fn handle_workflow_trigger(
     let self_bytes = auth.pubkey().to_bytes().to_vec();
 
     // 1. Extract workflow reference from `d` tag or `e` tag
-    let workflow_id_str = extract_d_tag(event)
-        .or_else(|| extract_e_tag(event))
+    let workflow_id_str = event
+        .tags
+        .gk_first_value(TagName::D)
+        .or_else(|| event.tags.gk_first_value(TagName::E))
         .ok_or_else(|| {
             IngestError::Rejected("invalid: missing workflow reference (d or e tag)".into())
         })?;
-    let workflow_id = Uuid::parse_str(&workflow_id_str)
+    let workflow_id = Uuid::parse_str(workflow_id_str)
         .map_err(|_| IngestError::Rejected("invalid: bad workflow_id format".into()))?;
 
     // 2. Validate workflow exists — scoped to the caller's community. The same
@@ -1056,8 +1013,10 @@ async fn handle_approval_decision(
     auth: &IngestAuth,
     granted: bool,
 ) -> Result<IngestResult, IngestError> {
-    let reference = extract_d_tag(event)
-        .or_else(|| extract_e_tag(event))
+    let reference = event
+        .tags
+        .gk_first_value(TagName::D)
+        .or_else(|| event.tags.gk_first_value(TagName::E))
         .ok_or_else(|| IngestError::Rejected("invalid: missing approval reference".into()))?;
     let hash = hex::decode(reference)
         .map_err(|_| IngestError::Rejected("invalid: bad approval reference".into()))?;

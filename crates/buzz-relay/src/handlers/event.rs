@@ -15,6 +15,7 @@ use buzz_core::observer::{
     content_looks_like_nip44, OBSERVER_AGENT_TAG, OBSERVER_FRAME_CONTROL, OBSERVER_FRAME_TAG,
     OBSERVER_FRAME_TELEMETRY,
 };
+use buzz_core::tag::{GkTags, TagName};
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
 use buzz_core::CommunityId;
@@ -598,8 +599,7 @@ async fn dispatch_persistent_event_inner(
         && stored_event
             .event
             .tags
-            .iter()
-            .any(|t| t.as_slice().first().map(|s| s.as_str()) == Some("buzz:workflow"));
+            .gk_has(TagName::Other("buzz:workflow"));
 
     if !buzz_core::kind::is_workflow_execution_kind(kind_u32)
         && !buzz_core::kind::is_command_kind(kind_u32)
@@ -1210,14 +1210,9 @@ fn agent_presence_request(event: &Event) -> Result<(&str, Vec<PublicKey>), Inges
         ));
     }
     let mut agents = Vec::new();
-    for tag in event.tags.iter() {
-        let values = tag.as_slice();
-        if values.first().map(String::as_str) != Some("p") {
-            continue;
-        }
-        let agent = values
-            .get(1)
-            .and_then(|hex| PublicKey::from_hex(hex).ok())
+    for tag in event.tags.gk_all(TagName::P) {
+        let agent = tag
+            .public_key()
             .ok_or_else(|| IngestError::Rejected("invalid: agent presence p tag".into()))?;
         if !agents.contains(&agent) {
             agents.push(agent);
@@ -1740,12 +1735,8 @@ fn parse_single_pubkey_tag(event: &Event, tag_name: &str) -> Result<PublicKey, S
         .map_err(|_| format!("invalid: observer {tag_name} tag must be a hex pubkey"))
 }
 
-fn single_tag_content<'a>(event: &'a Event, tag_name: &str) -> Result<&'a str, String> {
-    let mut values = event
-        .tags
-        .iter()
-        .filter(|tag| tag.as_slice().first().map(String::as_str) == Some(tag_name))
-        .filter_map(|tag| tag.content());
+fn single_tag_content<'a>(event: &'a Event, tag_name: &'a str) -> Result<&'a str, String> {
+    let mut values = event.tags.gk_values(TagName::Other(tag_name));
     let Some(value) = values.next() else {
         return Err(format!("invalid: observer frame missing {tag_name} tag"));
     };

@@ -46,6 +46,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use buzz_core::kind::{event_kind_u32, is_workflow_execution_kind, KIND_REACTION};
+use buzz_core::tag::GkTags;
 use buzz_core::tenant::CommunityId;
 use buzz_db::workflow::RunStatus;
 use buzz_db::Db;
@@ -1385,25 +1386,8 @@ pub fn build_trigger_context(event: &buzz_core::StoredEvent) -> executor::Trigge
         event
             .event
             .tags
-            .iter()
-            .rev()
-            .find_map(|tag| {
-                let key = tag.kind().to_string();
-                if key == "e" {
-                    tag.content().and_then(|v| {
-                        // Distinguish hex event IDs (64 chars) from UUID channel refs.
-                        if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
-                            Some(v.to_string())
-                        } else {
-                            None
-                        }
-                    })
-                } else {
-                    None
-                }
-            })
-            // Fallback to the reaction event's own ID if no valid `e` tag found.
-            .unwrap_or_else(|| event.event.id.to_hex())
+            .gk_last_event_id()
+            .map_or_else(|| event.event.id.to_hex(), str::to_owned)
     } else {
         event.event.id.to_hex()
     };
