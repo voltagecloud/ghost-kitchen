@@ -26,7 +26,9 @@
 
 use std::{
     fmt,
-    path::PathBuf,
+    fs::{File, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
@@ -34,14 +36,15 @@ use opentelemetry::trace::{SpanId, TraceContextExt as _, TraceId};
 use opentelemetry_otlp::ExporterBuildError;
 use opentelemetry_sdk::{resource::EnvResourceDetector, trace::SdkTracerProvider, Resource};
 use spanshot::{CompactTreeLayer, TraceConfig};
+use tokio::sync::oneshot;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::{
     filter::Targets,
     fmt::{
         format::{Format, FormatEvent, FormatFields, Json, Writer},
-        FmtContext,
+        FmtContext, MakeWriter,
     },
-    layer::Filter,
+    layer::{Filter, SubscriberExt as _},
     registry::LookupSpan,
     EnvFilter, Layer,
 };
@@ -184,6 +187,50 @@ where
     }
 }
 
+/// Build the relay's tracing subscriber.
+///
+/// Each output keeps its own filter, so `rust_log`, `otel_directives` and the
+/// compact span-tree recorder never narrow one another.
+pub fn relay_subscriber<W>(
+    tracer_provider: Option<&SdkTracerProvider>,
+    rust_log: Option<&str>,
+    otel_directives: Option<&str>,
+    compact_tree: Option<CompactTreeLayer>,
+    log_writer: W,
+) -> impl Subscriber + Send + Sync
+where
+    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+{
+    use opentelemetry::trace::TracerProvider as _;
+
+    let lookup = TraceContextLookup::default();
+    let lookup_layer = tracer_provider.map(|_| {
+        lookup
+            .clone()
+            .with_filter(tracing_subscriber::filter::LevelFilter::OFF)
+    });
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .event_format(lookup.json_formatter(tracer_provider.is_some()))
+                .with_writer(log_writer)
+                .with_filter(log_filter(rust_log)),
+        )
+        .with(tracer_provider.map(|provider| {
+            tracing_opentelemetry::layer()
+                .with_tracer(provider.tracer("buzz-relay"))
+                .with_filter(otel_filter(otel_directives))
+        }))
+        .with(lookup_layer)
+        .with(compact_tree.map(|layer| layer.with_filter(compact_tree_filter())))
+}
+
+/// The stdout log filter: `RUST_LOG`, or the relay's own `info` events.
+pub fn log_filter<S>(rust_log: Option<&str>) -> DirectiveFilter<S> {
+    directive_filter(rust_log.unwrap_or("buzz_relay=info"))
+}
+
 /// Build the filter for spans exported through OpenTelemetry.
 ///
 /// This is intentionally independent from `RUST_LOG`: changing stdout log
@@ -304,13 +351,19 @@ pub const COMPACT_TREE_ENV_PREFIX: &str = "BUZZ_TRACE";
 
 /// Capture spans independently of the log and export filters. Only warnings
 /// and errors contribute event marks to the recording.
-pub fn compact_tree_filter<S>() -> impl Filter<S> {
+fn compact_tree_filter<S>() -> impl Filter<S> {
     tracing_subscriber::filter::filter_fn(|meta| {
         meta.is_span() || *meta.level() <= tracing::Level::WARN
     })
 }
 
-/// Why the compact span-tree recorder could not start.
+/// Size at which the recorder stops, counting what the file already held.
+///
+/// Folding bounds one tree, not the number of requests, so a recording left
+/// on would otherwise fill the relay's volume.
+const COMPACT_TREE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Why the compact span-tree recorder did not start, or stopped early.
 ///
 /// Carries a bounded reason rather than the underlying error: a trace path
 /// comes from the environment, and its error text is not worth widening the
@@ -321,30 +374,120 @@ pub enum CompactTreeFailure {
     Setting,
     /// The trace file could not be opened for appending.
     Open,
+    /// The next trace would take the file past [`COMPACT_TREE_MAX_BYTES`].
+    Full,
+    /// Writing a trace failed, for example because the volume is full.
+    Write,
 }
 
 impl CompactTreeFailure {
-    /// A fixed message safe to log at startup.
+    /// A fixed message safe to log.
     pub fn message(self) -> &'static str {
         match self {
             Self::Setting => "Invalid BUZZ_TRACE_* setting; compact span-tree recording disabled",
             Self::Open => "Could not open BUZZ_TRACE_FILE; compact span-tree recording disabled",
+            Self::Full => {
+                "BUZZ_TRACE_FILE reached its size limit; compact span-tree recording stopped and the capture is incomplete"
+            }
+            Self::Write => {
+                "Could not write BUZZ_TRACE_FILE; compact span-tree recording stopped and the capture is incomplete"
+            }
         }
     }
+}
+
+/// A trace file that can drop a partly written record.
+trait TraceSink: Write {
+    fn truncate(&mut self, len: u64) -> io::Result<()>;
+}
+
+impl TraceSink for File {
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        self.set_len(len)
+    }
+}
+
+/// Appends whole records up to a size limit, then stops for good.
+///
+/// [`CompactTreeLayer`] passes each record, newline included, to one `write`
+/// call and discards the result. This writer therefore reports the first
+/// failure through `stopped`, so the relay can log it outside the subscriber
+/// callback.
+struct BoundedTraceWriter<W> {
+    sink: W,
+    len: u64,
+    max_bytes: u64,
+    /// Taken when recording stops; `None` rejects every later record.
+    stopped: Option<oneshot::Sender<CompactTreeFailure>>,
+}
+
+impl<W: TraceSink> BoundedTraceWriter<W> {
+    fn new(sink: W, len: u64, max_bytes: u64) -> (Self, oneshot::Receiver<CompactTreeFailure>) {
+        let (stopped, stop_reason) = oneshot::channel();
+        let writer = Self {
+            sink,
+            len,
+            max_bytes,
+            stopped: Some(stopped),
+        };
+        (writer, stop_reason)
+    }
+
+    fn stop(&mut self, reason: CompactTreeFailure) {
+        if let Some(stopped) = self.stopped.take() {
+            let _ = stopped.send(reason);
+        }
+    }
+}
+
+impl<W: TraceSink> Write for BoundedTraceWriter<W> {
+    fn write(&mut self, record: &[u8]) -> io::Result<usize> {
+        if self.stopped.is_none() {
+            return Err(io::Error::other("trace recording stopped"));
+        }
+        let end = self.len.saturating_add(record.len() as u64);
+        if end > self.max_bytes {
+            self.stop(CompactTreeFailure::Full);
+            return Err(io::Error::other("trace file is full"));
+        }
+        if let Err(error) = self.sink.write_all(record) {
+            // A torn last line would make the whole file unreadable.
+            let _ = self.sink.truncate(self.len);
+            self.stop(CompactTreeFailure::Write);
+            return Err(error);
+        }
+        self.len = end;
+        Ok(record.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sink.flush()
+    }
+}
+
+/// Open `path` for appending, creating it owner-only (`0600` on Unix).
+fn open_trace_file(path: &Path) -> io::Result<(File, u64)> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    let len = file.metadata()?.len();
+    Ok((file, len))
 }
 
 /// Outcome of building the opt-in compact span-tree layer.
 ///
 /// Like [`TracerInit`], this deliberately does not log: the subscriber does
-/// not exist yet when it is built. [`CompactTreeInit::split`] hands the layer
-/// to the subscriber stack and the failure, if any, to the caller to log once
-/// the subscriber is installed.
+/// not exist yet when it is built. The caller hands the layer to
+/// [`relay_subscriber`] and logs any failure once that is installed.
 pub enum CompactTreeInit {
     /// `BUZZ_TRACE_FILE` was unset — nothing is recorded and the subscriber
     /// stack is unchanged.
     Disabled,
     /// Recording is on; the layer appends one folded span tree per root span.
-    Enabled(CompactTreeLayer),
+    /// The receiver yields the reason if recording later stops early.
+    Enabled(CompactTreeLayer, oneshot::Receiver<CompactTreeFailure>),
     /// Recording was asked for but could not start. Startup continues.
     Failed(CompactTreeFailure),
 }
@@ -353,16 +496,6 @@ impl CompactTreeInit {
     /// Read `BUZZ_TRACE_*` from the environment and open the trace file.
     pub fn from_env() -> Self {
         Self::classify(TraceConfig::from_env_prefix(COMPACT_TREE_ENV_PREFIX))
-    }
-
-    /// Split into the layer for the subscriber stack and the failure to log
-    /// after the subscriber is installed.
-    pub fn split(self) -> (Option<CompactTreeLayer>, Option<CompactTreeFailure>) {
-        match self {
-            Self::Disabled => (None, None),
-            Self::Enabled(layer) => (Some(layer), None),
-            Self::Failed(failure) => (None, Some(failure)),
-        }
     }
 
     /// Classify a parsed configuration. Taking the `Result` keeps every branch
@@ -374,10 +507,11 @@ impl CompactTreeInit {
         let Some((path, config)) = config else {
             return Self::Disabled;
         };
-        match CompactTreeLayer::append_to(&path, config) {
-            Ok(layer) => Self::Enabled(layer),
-            Err(_) => Self::Failed(CompactTreeFailure::Open),
-        }
+        let Ok((file, len)) = open_trace_file(&path) else {
+            return Self::Failed(CompactTreeFailure::Open);
+        };
+        let (writer, stop_reason) = BoundedTraceWriter::new(file, len, COMPACT_TREE_MAX_BYTES);
+        Self::Enabled(CompactTreeLayer::new(writer, config), stop_reason)
     }
 }
 
@@ -411,7 +545,6 @@ mod tests {
         io,
         sync::{Arc, Mutex},
     };
-    use tracing_subscriber::prelude::*;
 
     #[test]
     fn only_plain_target_level_directives_use_targets() {
@@ -760,29 +893,38 @@ mod tests {
             )))),
             CompactTreeInit::Failed(CompactTreeFailure::Open)
         ));
-        let (layer, failure) = CompactTreeInit::Disabled.split();
-        assert!(layer.is_none() && failure.is_none());
+    }
+
+    fn never_slow() -> TraceConfig {
+        TraceConfig::default().with_slow(std::time::Duration::from_secs(3600))
+    }
+
+    /// Record `body` through the subscriber the relay installs, with stdout
+    /// logging off.
+    fn record(layer: CompactTreeLayer, body: impl FnOnce()) {
+        let _tracing = crate::test_support::tracing_dispatch_lock();
+        let subscriber = relay_subscriber(None, Some("off"), None, Some(layer), io::sink);
+        tracing::subscriber::with_default(subscriber, body);
+    }
+
+    fn record_root(layer: CompactTreeLayer, roots: usize) {
+        record(layer, || {
+            for _ in 0..roots {
+                tracing::info_span!("root").in_scope(|| {});
+            }
+        });
     }
 
     #[test]
     fn compact_tree_records_a_folded_span_tree_and_redacts_field_values() {
-        let _tracing = crate::test_support::tracing_dispatch_lock();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("trace.jsonl");
-        let init = CompactTreeInit::classify(Ok(Some((
-            path.clone(),
-            TraceConfig::default().with_slow(std::time::Duration::from_secs(3600)),
-        ))));
-        let (layer, failure) = init.split();
-        assert!(failure.is_none());
-
-        let subscriber = tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .with_filter(tracing_subscriber::filter::LevelFilter::OFF),
-            )
-            .with(layer.map(|layer| layer.with_filter(compact_tree_filter())));
-        tracing::subscriber::with_default(subscriber, || {
+        let CompactTreeInit::Enabled(layer, mut stop_reason) =
+            CompactTreeInit::classify(Ok(Some((path.clone(), never_slow()))))
+        else {
+            panic!("recording must start");
+        };
+        record(layer, || {
             let _conn = tracing::info_span!("conn", pubkey = "npub1deadbeef").entered();
             for _ in 0..3 {
                 let _event = tracing::debug_span!("store_event").entered();
@@ -790,7 +932,14 @@ mod tests {
             let _publish = tracing::info_span!("publish").entered();
             tracing::error!("rejected");
         });
+        assert!(stop_reason.try_recv().is_err());
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("metadata").permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+        }
         let line = std::fs::read_to_string(&path).expect("trace file");
         assert!(!line.contains("npub1deadbeef"), "{line}");
         let records = spanshot::read_traces(&path).expect("parse traces");
@@ -808,5 +957,92 @@ mod tests {
             .expect("store_event group");
         assert_eq!(folded.calls(), 3);
         assert!(record.root.has_error(), "{record:?}");
+    }
+
+    #[test]
+    fn compact_tree_stops_before_the_record_that_would_pass_the_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trace.jsonl");
+        // An earlier recording: its bytes count toward the limit.
+        let (file, len) = open_trace_file(&path).expect("open");
+        assert_eq!(len, 0);
+        let (writer, _) = BoundedTraceWriter::new(file, len, u64::MAX);
+        record_root(CompactTreeLayer::new(writer, never_slow()), 1);
+
+        let (file, existing) = open_trace_file(&path).expect("reopen");
+        assert!(existing > 0);
+        // Room for one more record of up to twice this size, never for three.
+        let max_bytes = existing * 3;
+        let (writer, mut stop_reason) = BoundedTraceWriter::new(file, existing, max_bytes);
+        record_root(CompactTreeLayer::new(writer, never_slow()), 20);
+
+        assert_eq!(stop_reason.try_recv(), Ok(CompactTreeFailure::Full));
+        assert!(std::fs::metadata(&path).expect("metadata").len() <= max_bytes);
+        let kept = spanshot::read_traces(&path).expect("every kept line parses");
+        assert!((2..=4).contains(&kept.len()), "{}", kept.len());
+    }
+
+    #[test]
+    fn bounded_trace_writer_accepts_an_exact_fit_and_nothing_after_it_stops() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trace.jsonl");
+        std::fs::write(&path, "old\n").expect("seed");
+        let (file, len) = open_trace_file(&path).expect("open");
+        let (mut writer, mut stop_reason) = BoundedTraceWriter::new(file, len, 8);
+        writer.write_all(b"new\n").expect("exact fit");
+        assert!(stop_reason.try_recv().is_err());
+        writer.write_all(b"past\n").expect_err("over the limit");
+        assert_eq!(stop_reason.try_recv(), Ok(CompactTreeFailure::Full));
+        writer.write_all(b"x").expect_err("stays stopped");
+        assert_eq!(std::fs::read(&path).expect("read"), b"old\nnew\n");
+    }
+
+    /// A volume that runs out of space partway through a record.
+    struct FillingVolume {
+        file: File,
+        free: usize,
+    }
+
+    impl Write for FillingVolume {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.free == 0 {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            let written = self.file.write(&bytes[..bytes.len().min(self.free)])?;
+            self.free -= written;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    impl TraceSink for FillingVolume {
+        fn truncate(&mut self, len: u64) -> io::Result<()> {
+            // Space comes back, but recording must not resume with a gap.
+            self.free = usize::MAX;
+            self.file.truncate(len)
+        }
+    }
+
+    #[test]
+    fn compact_tree_write_failure_stops_recording_and_leaves_whole_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trace.jsonl");
+        let (file, len) = open_trace_file(&path).expect("open");
+        let (writer, _) = BoundedTraceWriter::new(file, len, u64::MAX);
+        record_root(CompactTreeLayer::new(writer, never_slow()), 1);
+
+        let (file, len) = open_trace_file(&path).expect("reopen");
+        // One record fits; a later one is torn.
+        let free = usize::try_from(len).expect("small file") * 5 / 2;
+        let (writer, mut stop_reason) =
+            BoundedTraceWriter::new(FillingVolume { file, free }, len, u64::MAX);
+        record_root(CompactTreeLayer::new(writer, never_slow()), 20);
+
+        assert_eq!(stop_reason.try_recv(), Ok(CompactTreeFailure::Write));
+        let kept = spanshot::read_traces(&path).expect("no torn line remains");
+        assert!((2..=5).contains(&kept.len()), "{}", kept.len());
     }
 }

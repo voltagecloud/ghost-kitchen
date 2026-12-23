@@ -2,11 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tracing::{error, info, warn};
-use tracing_subscriber::{fmt, prelude::*};
-
-fn log_filter<S>(rust_log: Option<&str>) -> telemetry::DirectiveFilter<S> {
-    telemetry::directive_filter(rust_log.unwrap_or("buzz_relay=info"))
-}
+use tracing_subscriber::util::SubscriberInitExt as _;
 use uuid::Uuid;
 
 use buzz_audit::AuditService;
@@ -608,42 +604,40 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let tracing_init = boot.start(StartupPhase::TracingInit);
     let resource = telemetry::service_resource();
     let tracer_init = telemetry::try_init_tracer(resource.clone());
-    let otel_enabled = matches!(&tracer_init, telemetry::TracerInit::Enabled(_));
-    let otel_layer = match &tracer_init {
-        telemetry::TracerInit::Enabled(p) => {
-            use opentelemetry::trace::TracerProvider as _;
-            Some(tracing_opentelemetry::layer().with_tracer(p.tracer("buzz-relay")))
-        }
+    let tracer_provider = match &tracer_init {
+        telemetry::TracerInit::Enabled(provider) => Some(provider),
         _ => None,
     };
-    let trace_context_lookup = telemetry::TraceContextLookup::default();
-    let trace_context_lookup_layer = otel_enabled.then(|| {
-        trace_context_lookup
-            .clone()
-            .with_filter(tracing_subscriber::filter::LevelFilter::OFF)
-    });
-    // Leave the existing subscriber stack unchanged unless BUZZ_TRACE_FILE is set.
-    let (compact_tree_layer, compact_tree_failure) = telemetry::CompactTreeInit::from_env().split();
+    // Records nothing unless BUZZ_TRACE_FILE is set.
+    let (compact_tree, compact_tree_stopped, compact_tree_failure) =
+        match telemetry::CompactTreeInit::from_env() {
+            telemetry::CompactTreeInit::Disabled => (None, None, None),
+            telemetry::CompactTreeInit::Enabled(layer, stopped) => {
+                (Some(layer), Some(stopped), None)
+            }
+            telemetry::CompactTreeInit::Failed(failure) => (None, None, Some(failure)),
+        };
 
-    tracing_subscriber::registry()
-        .with(
-            fmt::layer()
-                .json()
-                .event_format(trace_context_lookup.json_formatter(otel_enabled))
-                .with_filter(log_filter(std::env::var("RUST_LOG").ok().as_deref())),
-        )
-        .with(otel_layer.map(|layer| {
-            layer.with_filter(telemetry::otel_filter(
-                std::env::var("BUZZ_OTEL_FILTER").ok().as_deref(),
-            ))
-        }))
-        .with(trace_context_lookup_layer)
-        .with(compact_tree_layer.map(|layer| layer.with_filter(telemetry::compact_tree_filter())))
-        .init();
+    telemetry::relay_subscriber(
+        tracer_provider,
+        std::env::var("RUST_LOG").ok().as_deref(),
+        std::env::var("BUZZ_OTEL_FILTER").ok().as_deref(),
+        compact_tree,
+        std::io::stdout,
+    )
+    .init();
 
     // Log any compact-tree failure now that the subscriber is installed.
     if let Some(failure) = compact_tree_failure {
         warn!("{}", failure.message());
+    }
+    // Recording can also stop later. Say so, because the capture is incomplete.
+    if let Some(stopped) = compact_tree_stopped {
+        tokio::spawn(async move {
+            if let Ok(failure) = stopped.await {
+                warn!("{}", failure.message());
+            }
+        });
     }
 
     // Log any exporter-build failure now that the subscriber is installed.
@@ -2114,8 +2108,7 @@ async fn run_jwks_refresh_supervisor<F, Fut>(
 
 #[cfg(test)]
 mod env_filter_tests {
-    use super::log_filter;
-    use buzz_relay::telemetry::{otel_filter, DirectiveFilter};
+    use buzz_relay::telemetry::{log_filter, otel_filter, DirectiveFilter};
     use std::io;
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::{fmt, prelude::*, Registry};

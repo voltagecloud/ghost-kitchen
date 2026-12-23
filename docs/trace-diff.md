@@ -29,6 +29,11 @@ BUZZ_TRACE_FILE=after.jsonl cargo run -p buzz-relay
 If the relay cannot parse the slow threshold or open the file, it logs a warning
 and continues without recording.
 
+The file can hold 64 MiB, including anything it held at startup.
+If the next trace would exceed that, or a write fails, the relay logs one warning,
+stops recording and keeps serving. The lines already in the file stay readable,
+but the capture is incomplete. Restart the relay with a fresh path to record again.
+
 ## Reading and comparing
 
 Install the CLI with the same version as the recorder.
