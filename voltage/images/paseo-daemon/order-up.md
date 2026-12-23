@@ -484,3 +484,30 @@ When `ORDER_UP_SERVER_API` is configured on `paseo-daemon` and `order-up-server`
 - `fleet_land_queue` (`[--repo owner/repo] [--active-only true|false]`)
 
 Every call stays over pod-local loopback (`127.0.0.1:8741`), redacts secrets, validates arguments strictly before issuing HTTP requests, and inherits the developer's fail-closed `allowed_repos` ACL from `order-up-fleet`.
+
+### Optional previews in hosted chat
+
+The signed lead can use `order_up_write share_result` with one bound run UUID
+and JSON text containing `attempt`, `item_id`, `revision`, `summary`, `question`
+and `artifact_ref`. The controller verifies the origin and any optional
+`author_agent_id` credit for a current visual or implementation worker.
+Reuse the same input on retry. Increase the revision to replace a result.
+
+Use existing authorized Buzz media hashes from the attachment workflow.
+No upload, local file path, port or external viewer is needed. The reference is
+`buzz-v1:pair:EXPIRY:BEFORE:AFTER` for two PNGs (each up to 256 KiB and
+2048 pixels per side) or `buzz-v1:report:EXPIRY:REPORT` for a plain UTF-8
+report up to 32 KiB. EXPIRY is a ten-digit Unix timestamp in seconds.
+Each media field is a lowercase SHA-256 digest of the stored bytes.
+
+Include the returned caption, question and final marker verbatim in the
+normal response. Channels uses the conversation ID and current run snapshot
+to resolve that revision. A newer share without the reference withdraws
+the preview. Already displayed copies expire from the card within one minute.
+If the controller lacks shares or evidence is unavailable, keep the question
+in chat. Use the existing composer for feedback. Forward only an explicit
+answer using `reply_share` with the run UUID and JSON text containing the
+original `attempt`, `item_id`, `revision` and `answer`. Ask for clarification
+when ambiguous. The same reply works for optional text-only questions
+without an artifact reference. Unavailable conversations, superseded runs
+and expired or unsupported evidence reject feedback. This never resolves a blocking question or grants approval.

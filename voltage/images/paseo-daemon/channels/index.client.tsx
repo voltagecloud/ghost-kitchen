@@ -1,3 +1,4 @@
+import { contributePreviews } from "./client/previews";
 import { WorkspaceScreen } from "./client/discovery";
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
@@ -81,6 +82,7 @@ export function registerClient(client: PluginClientContext, useRead?: Parameters
     contributeHandoffs(client, useGoals),
     contributeSpeakers(client),
     contributeDownloads(client),
+    contributePreviews(client),
     contributeThreadView(client, useActivity, {}, useInbox, useGoals),
     contributePeople(client, useActivity, useInbox),
     contributeLificIntake(client, useActivity),

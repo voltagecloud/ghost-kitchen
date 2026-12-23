@@ -1,3 +1,5 @@
+import { readPreview } from "./server/previews.mjs";
+import { preview } from "./shared/contracts";
 import { registerWorkspaceRoster } from "./server/workspace-roster.mjs";
 import { discover, viewerRole } from "./server/discovery.mjs";
 import { discoverWorkspaces, workspaceViewerRole } from "./shared/contracts";
@@ -106,6 +108,7 @@ export default function contribute(server: PluginServerContext) {
   delegated.start();
   swarms.start();
   const feed = createActivity({ owner, log });
+  server.handle(preview, input => readPreview(input));
   const inbox = createInbox({ owner, log, notifications: server.notifications });
   server.handle(inboxItems, (_input, context) => {
     watch.attach(context.paseo);

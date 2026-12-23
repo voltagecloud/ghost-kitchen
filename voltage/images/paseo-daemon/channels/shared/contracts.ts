@@ -437,3 +437,15 @@ export const workerChat = z.object({
   title: z.string().trim().min(1).max(120).regex(/^(?!.*(?:buzz:\/\/|[a-f0-9]{64}|[a-f0-9-]{36})).+$/i),
 });
 export const WORKER_CHAT = "buzz-worker-chat";
+
+export const preview = defineRpc({
+  name: "inbox.preview",
+  input: z.object({
+    agentId: uuid, run_id: uuid, attempt: z.number().int().positive(),
+    item_id: z.string().regex(/^[A-Za-z0-9_-]{1,96}$/), revision: z.number().int().positive(),
+  }),
+  output: z.object({
+    author: uuid, caption: z.string(), question: z.string(), answered: z.boolean(),
+    expires: z.number(), kind: z.enum(["pair", "report"]), content: z.array(z.string()).min(1).max(2),
+  }),
+});
