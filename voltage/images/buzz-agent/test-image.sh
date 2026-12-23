@@ -76,7 +76,7 @@ PY
   buzz-subagent review --help >/dev/null
   buzz-subagent job status --help >/dev/null
   test "$(codex --version)" = "codex-cli 0.177.4"
-  test "$(claude --version)" = "2.1.325 (Claude Code)"
+  test "$(claude --version)" = "2.1.357 (Claude Code)"
   test "$("$CLAUDE_CODE_EXECUTABLE" --version)" = "$(claude --version)"
   kubectl version --client
   # Build jobs isolate checkouts with Bubblewrap, which must not be setuid.

@@ -131,7 +131,7 @@ if (!gitToken && parse("GITHUB_READ_TOKEN_REPOSITORIES").length > 0) {
 // Only the supported personal assistants and Buzz remote providers are enabled.
 // Base antigravity stays disabled so only explicit wa-* Gemini work accounts
 // run under approval-gated ACP mode.
-const reserved = ["acp", "claude", "codex", "copilot", "cursor", "opencode", "pi", "omp", "antigravity", "hoplite", "muse"];
+const reserved = ["acp", "claude", "codex", "copilot", "cursor", "opencode", "pi", "omp", "antigravity", "hoplite", "muse", "mistral-vibe"];
 const providers = Object.fromEntries(reserved.map((id) => [id, { enabled: false }]));
 
 // The same builder, shared with paseo-agents-watch, validates the manager's

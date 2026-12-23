@@ -1778,6 +1778,27 @@ async fn new_session(h: &mut Harness, id: u64) -> Value {
         .0
 }
 
+/// Paseo selects the provider's configured model right after `session/new`,
+/// and since 0.22 a refusal fails the agent.
+#[tokio::test]
+async fn only_the_placeholder_model_can_be_selected() {
+    let ids = Ids::new();
+    let mut h = start(&ids, Timing::default());
+    let session = new_session(&mut h, 1).await["result"]["sessionId"].clone();
+    let select = |model: &str| json!({"sessionId": session, "modelId": model});
+
+    let (accepted, _) = h
+        .client
+        .request(2, "session/set_model", select("buzz"))
+        .await;
+    assert_eq!(accepted["result"], json!({}), "{accepted}");
+    let (refused, _) = h
+        .client
+        .request(3, "session/set_model", select("other"))
+        .await;
+    assert_eq!(refused["error"]["code"], json!(-32602), "{refused}");
+}
+
 /// At the session cap, `session/new` evicts the least recently used idle
 /// session, and refuses only when every session has a running prompt.
 #[tokio::test]

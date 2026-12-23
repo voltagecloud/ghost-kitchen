@@ -2,7 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 // Keep in sync with paseo-plugin.json. The release-check test binds both.
-export const supportedPaseo = ">=0.19.0 <0.22.0";
+export const supportedPaseo = ">=0.19.0 <0.23.0";
 export const releaseTag = z.string().regex(/^buzz-cli-[0-9a-f]{12}$/);
 export const releaseRevision = z.string().regex(/^[0-9a-f]{40}$/);
 export const revisionPinnedInstaller = "# Supports revision-pinned updates with --revision.";

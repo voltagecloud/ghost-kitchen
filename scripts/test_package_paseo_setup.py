@@ -152,7 +152,7 @@ class PackageTest(unittest.TestCase):
             plugin = json.loads(read('paseo-plugin.json'))
             self.assertEqual((plugin['id'], plugin['name']), ('buzz-setup', 'Ghost Kitchen Setup'))
             self.assertEqual(plugin['requirements']['app'], '>=0.19.0')
-            self.assertEqual(plugin['requirements']['paseo'], '>=0.19.0 <0.22.0')
+            self.assertEqual(plugin['requirements']['paseo'], '>=0.19.0 <0.23.0')
             self.assertIn('buzz-setup/index.client.tsx', archive.getnames())
             self.assertIn(b'REPO="${BUZZ_SETUP_REPO:-voltagecloud/ghost-kitchen-releases}"', read('install.sh').splitlines())
             self.assertIn('buzz-setup/index.server.ts', archive.getnames())

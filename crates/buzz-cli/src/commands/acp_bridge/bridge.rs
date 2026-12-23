@@ -37,6 +37,8 @@ mod thread_view;
 
 /// ACP protocol version the bridge speaks.
 const PROTOCOL_VERSION: u64 = 1;
+/// The one model every Paseo provider entry for the bridge preselects.
+const BRIDGE_MODEL: &str = "buzz";
 /// Most ACP sessions (one Buzz thread each) a bridge process keeps. At the
 /// cap, `session/new` evicts the least recently used session without a
 /// running prompt.
@@ -904,6 +906,21 @@ impl<R: BridgeRelay> Bridge<R> {
             }
             "authenticate" => self.send(wire::ok(id, json!({}))).await,
             "session/new" => self.on_session_new(id, &params).await,
+            // Paseo selects its configured model on each new session. Since
+            // 0.22 a refusal fails the agent, so accept the one placeholder.
+            "session/set_model"
+                if params.get("modelId").and_then(Value::as_str) == Some(BRIDGE_MODEL) =>
+            {
+                self.send(wire::ok(id, json!({}))).await
+            }
+            "session/set_model" => {
+                self.respond_error(
+                    id,
+                    wire::INVALID_PARAMS,
+                    &format!("buzz acp-bridge offers only the model {BRIDGE_MODEL}"),
+                )
+                .await
+            }
             "session/list" => self.on_history_list(id, &params).await,
             // A fixed native handle lets Paseo import the one local inbox
             // without creating a relay thread or requiring channel history.

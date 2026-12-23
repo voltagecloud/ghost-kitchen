@@ -39,9 +39,9 @@ permissions:
   contents: read
 
 env:
-  # paseo-plugin.json accepts Paseo >=0.19.0 <0.22.0. Test the hosted image's
-  # 0.19.1, plus 0.20.3 and 0.21.3. Update this list by hand.
-  BUZZ_SETUP_PASEO_VERSIONS: 0.19.1 0.20.3 0.21.3
+  # paseo-plugin.json accepts Paseo >=0.19.0 <0.23.0. Test one release of each
+  # minor, including the hosted image's 0.22.4. Update this list by hand.
+  BUZZ_SETUP_PASEO_VERSIONS: 0.19.1 0.20.3 0.21.3 0.22.4
 
 concurrency:
   group: setup-release-${{ github.repository }}-${{ github.ref }}

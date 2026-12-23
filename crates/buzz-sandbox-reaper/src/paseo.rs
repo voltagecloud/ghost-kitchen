@@ -154,6 +154,7 @@ const RESERVED_IDS: &[&str] = &[
     "copilot",
     "cursor",
     "hoplite",
+    "mistral-vibe",
     "muse",
     "omp",
     "opencode",

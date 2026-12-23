@@ -124,8 +124,8 @@ test("the Paseo app under test accepts this plugin's client bundle", async () =>
   // Before it runs a client bundle, an app checks requirements.app, or requirements.paseo without it.
   assertPluginCompatibility({ ...manifest, version, runtime: "app" });
   assert.equal(manifest.requirements.app, ">=0.16.2");
-  assertPluginCompatibility({ ...manifest, version: "0.22.0", runtime: "app" });
-  assert.throws(() => assertPluginCompatibility({ ...manifest, version: "0.22.0", runtime: "daemon" }));
+  assertPluginCompatibility({ ...manifest, version: "0.23.0", runtime: "app" });
+  assert.throws(() => assertPluginCompatibility({ ...manifest, version: "0.23.0", runtime: "daemon" }));
 });
 
 const sidebarRows = (view) => view.root.findAllByType("SidebarRow").map(({ props }) => props);

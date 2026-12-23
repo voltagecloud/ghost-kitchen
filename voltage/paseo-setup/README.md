@@ -9,7 +9,7 @@ For Voltage, use the private installer on your personal host. It selects
 the reviewed release, checks the bundle checksum and source revision, and
 preserves your existing connection settings.
 
-1. Start Paseo 0.19.x through 0.21.x on an Apple Silicon Mac or Linux
+1. Start Paseo 0.19.x through 0.22.x on an Apple Silicon Mac or Linux
    (x86_64 or ARM64). Install Bash, `jq` and the GitHub CLI (`gh`).
 2. Sign in to GitHub in your browser and with `gh auth login`. Both need
    read access to the private releases repository. If GitHub shows a 404,

@@ -164,7 +164,7 @@ function assistantProfile(config, owner, assistants, used) {
  */
 export function reconcileNativeProfiles(config, agents, owner, abouts = new Map()) {
   // Keep the provider and native-profile acceptance boundaries identical.
-  buzzProviders(agents, owner, ["claude", "codex", "copilot", "cursor", "opencode", "pi", "omp", "antigravity", "hoplite", "muse"]);
+  buzzProviders(agents, owner, ["claude", "codex", "copilot", "cursor", "opencode", "pi", "omp", "antigravity", "hoplite", "muse", "mistral-vibe"]);
   const candidates = new Map();
   for (const agent of agents) {
     if (!candidates.has(agent.agent)) candidates.set(agent.agent, []);
