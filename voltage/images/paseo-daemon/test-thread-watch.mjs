@@ -281,6 +281,37 @@ test("shared channels are watched; a channel outside the list is never read", as
   assert.ok(!f.reads.includes(private_));
 });
 
+test("a member sees a teammate's shared-channel thread and opens it; activity privacy gates nothing", async () => {
+  // Every current workspace reports activity as private. The watcher and the
+  // open path read only the roster and the channel's messages, never activity.
+  const f = await fixture({
+    listing: () => ({
+      workspaces: [],
+      shared: [{ channel: shared, name: "engineering", directory: `@${shared}`, can_post: true }],
+    }),
+  });
+  const theirs = f.root(shared, NOW - 20, bob);
+  const watch = f.watch();
+  await settle(watch); await watch.close();
+  const imported = f.agents.find((agent) => agent.persistence.sessionId === theirs);
+  assert.ok(imported, "the teammate's thread is imported for the second member");
+  assert.ok(imported.cwd.endsWith(`/workspaces/@${shared}`));
+  assert.ok(f.calls.every((call) => !/activity|owners|private/.test(call)), "no privacy lookup gates the import");
+  // The app's open of the same shared thread, on a daemon the watcher has not reached, imports it once.
+  const g = await fixture({
+    listing: () => ({
+      workspaces: [],
+      shared: [{ channel: shared, name: "engineering", directory: `@${shared}`, can_post: true }],
+    }),
+  });
+  const mine = g.root(shared, NOW - 20, bob);
+  const opened = await g.threads.open({ channel: shared, root: mine, directory: `@${shared}` }, g.paseo);
+  assert.ok(opened.agentId);
+  assert.equal(g.agents.length, 1);
+  assert.ok(g.agents[0].cwd.endsWith(`/workspaces/@${shared}`));
+  assert.ok(g.calls.every((call) => !/activity|owners|private|messages (send|post)/.test(call)));
+});
+
 test("an older CLI without `shared` still lists the owned channels", async () => {
   const f = await fixture();
   f.root(owned, NOW - 10);
