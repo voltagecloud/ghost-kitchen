@@ -1,4 +1,5 @@
 //! Signed control commands. Bodies never enter the general event index.
+use crate::coordinate::{CheckCoordinate, DispatchCoordinate, DispatchVerb};
 use crate::kind::KIND_DISPATCH_CONTROL;
 use nostr::{EventBuilder, EventId, Kind, PublicKey, Tag};
 use serde::{Deserialize, Serialize};
@@ -127,13 +128,13 @@ impl DispatchRequest {
     pub fn coordinate(&self) -> String {
         use DispatchAction::*;
         let verb = match self.action {
-            Reserve { .. } => "approve",
-            RevokeDispatch => "stop",
-            RevokeRead => "hide",
-            Take => "take",
-            _ => return format!("check:{}", self.nonce),
+            Reserve { .. } => DispatchVerb::Approve,
+            RevokeDispatch => DispatchVerb::Stop,
+            RevokeRead => DispatchVerb::Hide,
+            Take => DispatchVerb::Take,
+            _ => return CheckCoordinate::new(self.nonce).render(),
         };
-        format!("{verb}:{}", self.handoff_id)
+        DispatchCoordinate::request(verb, &self.handoff_id).render()
     }
 
     /// Keep approval bytes deterministic for comparison with its stored ID.
@@ -287,6 +288,26 @@ mod tests {
         assert!(!request.accepts(&receipt));
         request.delivery_id = Some(id);
         assert!(request.accepts(&receipt));
+    }
+
+    #[test]
+    fn dispatch_builder_preserves_coordinate_wire_values() {
+        use DispatchAction::*;
+
+        let (key, mut request) = reservation();
+        let handoff = "02".repeat(32);
+        for (action, coordinate) in [
+            (request.action, format!("approve:{handoff}")),
+            (RevokeDispatch, format!("stop:{handoff}")),
+            (RevokeRead, format!("hide:{handoff}")),
+            (Take, format!("take:{handoff}")),
+            (Channel, "check:00000000-0000-0000-0000-000000000000".into()),
+        ] {
+            request.action = action;
+            let event = request.builder().unwrap().sign_with_keys(&key).unwrap();
+            let expected = Tag::identifier(coordinate);
+            assert!(event.tags.iter().any(|tag| tag == &expected));
+        }
     }
 
     #[test]

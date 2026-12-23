@@ -4243,7 +4243,8 @@ async fn ingest_event_inner_operation(
     // parameterized replacement), so each must carry a readable one.
     if kind_u32 == buzz_core::kind::KIND_INTEGRATION_RECORD
         && buzz_db::event::extract_d_tag(&event)
-            .is_some_and(|d| buzz_core::integration::is_route_coordinate(&d))
+            .value()
+            .is_some_and(buzz_core::integration::is_route_coordinate)
     {
         buzz_core::integration::route(&event.tags)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
@@ -4971,7 +4972,10 @@ async fn ingest_event_inner_operation(
         .await?
     } else if is_parameterized_replaceable(kind_u32) {
         // NIP-33 parameterized replaceable — keyed by (kind, pubkey, d_tag).
-        let d_tag = buzz_db::event::extract_d_tag(&event).unwrap_or_default();
+        let d_tag = match buzz_db::event::extract_d_tag(&event) {
+            buzz_core::coordinate::DTagSlot::Present(value) => value,
+            _ => String::new(),
+        };
         if d_tag.len() > buzz_db::event::D_TAG_MAX_LEN {
             return Err(IngestError::Rejected(format!(
                 "invalid: d tag too long ({} bytes, max {})",

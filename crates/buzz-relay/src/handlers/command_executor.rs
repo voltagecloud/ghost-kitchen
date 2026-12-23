@@ -117,8 +117,7 @@ async fn persist_command_event(
             error => IngestError::Internal(format!("error: begin transaction: {error}")),
         })?;
 
-    let d_tag = buzz_db::event::extract_d_tag(event);
-    if let Some(d_tag) = d_tag.as_deref() {
+    if let Some(d_tag) = buzz_db::event::extract_d_tag(event).value() {
         if d_tag.len() > buzz_db::event::D_TAG_MAX_LEN {
             return Err(IngestError::Rejected(format!(
                 "invalid: d tag too long ({} bytes, max {})",

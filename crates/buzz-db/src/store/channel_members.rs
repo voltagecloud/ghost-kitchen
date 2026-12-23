@@ -456,8 +456,9 @@ impl LockedMemberSnapshot {
     ) -> Result<(buzz_core::StoredEvent, bool)> {
         let community_id = self.tx.community();
         let channel_id = self.channel_id;
+        let d_tag = crate::event::extract_d_tag(event);
         if event.pubkey.to_bytes().as_slice() != self.relay_pubkey.as_slice()
-            || crate::event::extract_d_tag(event) != Some(channel_id.to_string())
+            || d_tag.value() != Some(channel_id.to_string().as_str())
         {
             return Err(DbError::InvalidData(
                 "member snapshot replacement does not match its locked coordinate".into(),
@@ -510,7 +511,9 @@ impl LockedMemberSnapshot {
             .bind(community_id.as_uuid()).bind(event.id.as_bytes().as_slice())
             .bind(pubkey.as_slice()).bind(created_at).bind(kind).bind(sqlx::types::Json(&event.tags))
             .bind(&event.content).bind(sig.as_slice()).bind(received_at).bind(channel_id)
-            .bind(crate::event::extract_d_tag(event)).execute(self.tx.conn()).await?;
+            .bind(d_tag.to_column())
+            .execute(self.tx.conn())
+            .await?;
         if inserted.rows_affected() == 0 {
             return Err(DbError::InvalidData(
                 "member snapshot event id already exists".into(),
