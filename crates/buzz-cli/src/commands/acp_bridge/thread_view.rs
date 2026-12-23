@@ -2,6 +2,12 @@
 //! The bridge state that turns relay events into `_buzz/thread_item`
 //! notifications: routes of seen thread events, the owner's own agents and
 //! their turns, and the merged tool calls those turns stream.
+
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 use super::*;
 use crate::commands::acp_bridge::thread_items::{self, Facts, Speakers, ThreadRoute};
 
