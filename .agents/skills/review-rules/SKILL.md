@@ -88,6 +88,16 @@ Check: if the assumed state is wrong, where does the user click next?
 One owner per actionable label; keep doc comments on the function they
 describe.
 
+## 8. Every input modality is a first-class path
+Keyboard, pointer and hotkey paths must not diverge. After Space/Enter,
+assert the active element and that it is still in the viewport.
+
+## Area skills
+- Paseo Setup UI, onboarding guide, journey tests:
+  [paseo-setup-ui](../paseo-setup-ui/SKILL.md)
+- buzz-agent job-git and tooling scripts:
+  [buzz-agent-job-git](../buzz-agent-job-git/SKILL.md)
+
 ## Scope and base (all PRs)
 - Draft PRs must target the approved base SHA. A PR on an old base that drops
   newer pins, headers, or assertions is a blocker.

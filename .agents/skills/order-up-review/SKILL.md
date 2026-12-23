@@ -13,9 +13,16 @@ description: Procedure and pre-review gates for Order Up candidates, structured 
    (390x844) and recovery evidence exist before review. Use disposable
    fixtures, grant permission, refresh successfully, and exercise hosted and
    personal hosts.
-3. Do not touch protected policy paths (`scripts/`, `.github/`, verifier
-   config); a candidate that does stops at needs_you.
+3. Do not edit paths the task or verifier lists as protected (it names them;
+   for example the setup release workflow and packaging script); a candidate
+   that does stops at needs_you. Read the actual list rather than assuming.
 4. Do not remove a test or add a skip; the gate rejects it.
+5. Do not request another revision review on an unchanged head; require a
+   new candidate SHA after a code-fix retry.
+6. Say when a PR is a partial delivery; check every requested file change
+   exists before asking for acceptance review.
+7. Area procedures: [paseo-setup-ui](../paseo-setup-ui/SKILL.md),
+   [buzz-agent-job-git](../buzz-agent-job-git/SKILL.md).
 
 ## Structured review output
 Use only the fields of the Order Up review schema: `verdict`,
