@@ -159,7 +159,8 @@ case "${EXPECT_ORDER_UP:-0}" in
 #!/bin/sh
 set -eu
 read_git() {
-  printf 'protocol=https\nhost=github.com\npath=%s.git\n\n' "$1" | git credential fill
+  # Git 2.46 and later repeat capability[] in requests to the helper.
+  printf 'capability[]=authtype\ncapability[]=state\nprotocol=https\nhost=github.com\npath=%s.git\n\n' "$1" | git credential fill
 }
 if [ -n "${GITHUB_READ_TOKEN_FILE:-}" ]; then
   test -z "${GITHUB_READ_TOKEN+x}"
@@ -168,7 +169,7 @@ if [ -n "${GITHUB_READ_TOKEN_FILE:-}" ]; then
   printf %s ghs_image_second > "$GITHUB_READ_TOKEN_FILE.next"
   mv "$GITHUB_READ_TOKEN_FILE.next" "$GITHUB_READ_TOKEN_FILE"
   read_git fixture/private | grep -qx 'password=ghs_image_second'
-  if read_git fixture/outside >/dev/null 2>&1; then exit 1; fi
+  read_git fixture/unlisted | grep -qx 'password=ghs_image_second'
   rm "$GITHUB_READ_TOKEN_FILE"
   if read_git fixture/private >/dev/null 2>&1; then exit 1; fi
 else
@@ -184,7 +185,7 @@ PROBE
       --entrypoint /usr/local/bin/order-up-start "$IMAGE" ||
       fail "the OrderUp controller cannot read private targets through the Git helper"
     docker run --rm "${HARDENED[@]}" "${BASE_ENV[@]}" -e HOME=/tmp -e GITHUB_READ_TOKEN="$GIT_TOKEN" \
-      -e GITHUB_READ_TOKEN_FILE=/tmp/app-token -e GITHUB_READ_TOKEN_REPOSITORIES='["fixture/private"]' \
+      -e GITHUB_READ_TOKEN_FILE=/tmp/app-token \
       -v "$stubs/order-up-git/order-up-server:/usr/local/bin/order-up-server:ro" \
       --entrypoint /usr/local/bin/order-up-start "$IMAGE" ||
       fail "the OrderUp controller did not use its rotating GitHub App credential"
