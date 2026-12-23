@@ -51,3 +51,26 @@ job runs the full contract and packaged-tool test suite before assuming cloud
 credentials, writes immutable `gk-<sha>` tags, and deploys nothing. Keep
 `buzz_sandbox_reaper` off until shared-task attestation (`BUZZ_AUTH_TAG`),
 gateway adoption, and rollback are verified.
+
+### Relay image
+
+[`.github/workflows/relay-image.yml`](../../.github/workflows/relay-image.yml)
+builds the root Dockerfile's `runtime` target on `linux/arm64` and runs
+[`test-relay-image.sh`](test-relay-image.sh). Pull requests run it when they
+change the Dockerfile or the image build scripts. To build other changes, start
+a manual run with `publish` off.
+
+Publishing requires a manual run on `main` with `publish=true` and the
+repository variable `GHOST_KITCHEN_RELAY_PUBLISH=true`. Set the repository
+secrets `GHOST_KITCHEN_RELAY_PUBLISH_ROLE` and `GHOST_KITCHEN_RELAY_REPO`. The
+workflow also uses `GHOST_KITCHEN_AWS_REGION`. Use a role that can push only to
+the relay repository, not the role in `GHOST_KITCHEN_PUBLISH_ROLE`. Without the
+variable, or on another branch, the run only builds and tests the image.
+
+This workflow uses no shared compiler or layer cache, because unmerged branches
+can write to those caches.
+
+The job writes an immutable `gk-<sha>` tag, prints the digest in the run
+summary, and deploys nothing. The smoke test does not start the relay, because
+the relay needs PostgreSQL, Redis and object storage. Test the digest against
+those services before you deploy it.
