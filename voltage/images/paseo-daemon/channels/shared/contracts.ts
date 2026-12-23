@@ -223,6 +223,34 @@ export const threadSpeaker = defineRpc({
   }),
 });
 
+/**
+ * Whether a personal assistant chat is shared with its workspace channel.
+ * `available` is false where there is no channel to share with. `people` can
+ * direct the assistant from the thread; `others` counts replies that did not.
+ */
+export const chatShareState = defineRpc({
+  name: "chat.share-state",
+  input: z.object({ agentId: z.string().min(1).max(128) }),
+  output: z.object({
+    available: z.boolean(),
+    workspace: z.string().nullable(),
+    shared: z.boolean(),
+    channel: z.string().nullable(),
+    root: z.string().nullable(),
+    waiting: z.number().int().nonnegative(),
+    others: z.number().int().nonnegative(),
+    held: z.boolean(),
+    people: z.array(z.string()),
+  }),
+});
+
+/** Share a chat from now on, continue a waiting one, or make it private again. */
+export const chatShare = defineRpc({
+  name: "chat.share",
+  input: chatShareState.input.extend({ shared: z.boolean() }),
+  output: chatShareState.output,
+});
+
 /** Pause all agents or Resume in a thread: a gateway-signed thread control. */
 export const threadControl = defineRpc({
   name: "thread.control",

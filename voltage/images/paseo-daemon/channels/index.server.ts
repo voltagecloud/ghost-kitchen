@@ -28,6 +28,8 @@ import { lificAccess, lificDraft, lificFixture, lificIntake } from "./shared/con
 import { createLificIntake, intakeConfig } from "./server/lific-intake.mjs";
 import { createDelegatedWatch } from "./server/delegated-watch.mjs";
 import { createSwarmWatch } from "./server/swarm-watch.mjs";
+import { chatShare, chatShareState } from "./shared/contracts";
+import { createSharedChats, parsePeople } from "./server/shared-chats.mjs";
 
 const log = (message = "") => console.error(`buzz-channels: ${message}`);
 
@@ -107,6 +109,13 @@ export default function contribute(server: PluginServerContext) {
   const stopSwarms = swarms.register(server);
   delegated.start();
   swarms.start();
+  let chatPeople = new Map<string, string>();
+  try { chatPeople = parsePeople(process.env.BUZZ_PASEO_CHAT_PEOPLE); }
+  catch (error) { log(`${error instanceof Error ? error.message : error}; only the owner can direct a shared chat`); }
+  const chats = createSharedChats({ owner, people: chatPeople, bound: () => threads.bound(), log });
+  const stopChats = chats.register(server);
+  server.handle(chatShareState, ({ agentId }, context) => chats.state(agentId, context.paseo));
+  server.handle(chatShare, ({ agentId, shared }, context) => chats.set(agentId, shared, context.paseo));
   const feed = createActivity({ owner, log });
   server.handle(preview, input => readPreview(input));
   const inbox = createInbox({ owner, log, notifications: server.notifications });
@@ -125,6 +134,7 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(inboxAssist, (input) => actions.assist(input));
   server.handle(activity, (_input, context) => {
+    chats.attach(context.paseo);
     watch.attach(context.paseo);
     delegated.attach(context.paseo);
     const stop = feed.subscribe((snapshot: unknown) => {
@@ -163,11 +173,12 @@ export default function contribute(server: PluginServerContext) {
     stopWorkerChat();
     stopDelegated();
     stopSwarms();
+    stopChats();
     // The watcher stops first, so the helpers threads.close() stops count as no failed import.
     const watching = watch.close();
     threads.close();
     speakers.close();
     controls.close();
-    await Promise.all([watching, feed.close(), inbox.close(), actions.close(), delegated.close(), swarms.close()]);
+    await Promise.all([watching, feed.close(), inbox.close(), actions.close(), delegated.close(), swarms.close(), chats.close()]);
   };
 }

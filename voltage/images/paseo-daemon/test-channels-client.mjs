@@ -1557,3 +1557,41 @@ test("bound preview uses timeline identity and retains the question on failure",
   assert.match(JSON.stringify(card.toJSON()), /Export still failing.*Which\?.*Preview unavailable/);
   await act(() => card.unmount());
 });
+
+test("an assistant chat shows Private, explains sharing, and switches both ways", async (t) => {
+  const pills = new Map(), calls = [];
+  let state = { available: true, workspace: "engineering", shared: false, channel: null, root: null, waiting: 0, others: 0, held: false, people: ["Alex", "Sam"] };
+  const app = fixture({ pills, rpc: async (name, input) => {
+    if (name === "chat.share") { calls.push(input.shared); state = { ...state, shared: input.shared, channel: id(1), root: input.shared ? hex(1) : null }; }
+    return state;
+  } });
+  t.after(app.cleanup);
+  let Popover, pill, popover;
+  const { Component } = pills.get("buzz-share-chat");
+  await act(async () => { pill = create(React.createElement(Component, { agentId: "chat", theme, openPopover: (Content) => { Popover = Content; } })); });
+  t.after(() => act(() => pill.unmount()));
+  const shown = () => pill.root.findByType("ComposerPill").props;
+  assert.equal(shown().label, "Private");
+  act(() => shown().onPress());
+  await act(async () => { popover = create(React.createElement(Popover, { agentId: "chat", theme, close() {} })); });
+  t.after(() => act(() => popover.unmount()));
+  assert.match(textOf(popover.root), /Only you can see this chat.*Alex and Sam can answer and correct.*Earlier messages and tool activity stay private/);
+  const press = (label) => act(async () => popover.root.findByProps({ accessibilityLabel: label }).props.onPress());
+  await press("Share with engineering");
+  assert.equal(shown().label, "Shared with engineering");
+  await press("Open thread");
+  assert.ok(app.opened.some((entry) => entry.screen?.screenId === "inbox"));
+  await press("Make private");
+  assert.equal(shown().label, "Private");
+  assert.deepEqual(calls, [true, false]);
+});
+
+test("a chat with no channel to share with shows no pill", async (t) => {
+  const pills = new Map();
+  const app = fixture({ pills, rpc: async () => ({ available: false, workspace: null, shared: false, channel: null, root: null, waiting: 0, others: 0, held: false, people: [] }) });
+  t.after(app.cleanup);
+  let pill;
+  await act(async () => { pill = create(React.createElement(pills.get("buzz-share-chat").Component, { agentId: "worker", theme, openPopover() {} })); });
+  t.after(() => act(() => pill.unmount()));
+  assert.equal(pill.toJSON(), null);
+});

@@ -22,6 +22,7 @@ import { contributeLificIntake } from "./client/lific-intake";
 import { requestThread } from "./client/open-thread";
 import { plainText } from "./shared/status.mjs";
 import { contributePeople } from "./client/people";
+import { contributeShareChat } from "./client/share-chat";
 
 // One subscription per host feeds every surface of this plugin.
 let snapshot: ActivitySnapshot | null = null;
@@ -86,6 +87,7 @@ export function registerClient(client: PluginClientContext, useRead?: Parameters
     contributeThreadView(client, useActivity, {}, useInbox, useGoals),
     contributePeople(client, useActivity, useInbox),
     contributeLificIntake(client, useActivity),
+    contributeShareChat(client),
   ];
   return () => {
     handle();
