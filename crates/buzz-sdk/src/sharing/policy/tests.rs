@@ -671,6 +671,68 @@ fn private_siblings_round_trip_without_grants() {
 }
 
 #[test]
+fn a_long_exchange_between_an_owners_agents_stays_authorized() {
+    let mut f = Fixture::new();
+    let owner = f.owner.public_key();
+    let (first, second) = (f.agent.clone(), f.peer.clone());
+    f.events.retain(|e| e.pubkey != second.public_key());
+    let auth = crate::nip_oa::compute_auth_tag(&f.owner, &second.public_key(), "").unwrap();
+    f.events.push(
+        EventBuilder::new(Kind::Metadata, "{}")
+            .tag(crate::nip_oa::parse_auth_tag(&auth).unwrap())
+            .custom_created_at(Timestamp::from(100))
+            .sign_with_keys(&second)
+            .unwrap(),
+    );
+    let request = signed(
+        &f.owner,
+        9,
+        vec![
+            vec!["h".into(), f.channel.to_string()],
+            vec!["p".into(), first.public_key().to_hex()],
+        ],
+        "plan",
+        101,
+    );
+    f.events.push(request.clone());
+    let start = f.check(&request, owner, first.public_key()).unwrap();
+    let mut budget = crate::sharing::budget::Budget::new(&start, 103).unwrap();
+    let mut last = request;
+    for round in 0..12 {
+        let work = task::handoff(
+            &last,
+            first.public_key(),
+            second.public_key(),
+            &format!("round {round}"),
+            103,
+        )
+        .unwrap()
+        .custom_created_at(Timestamp::from(102))
+        .sign_with_keys(&first)
+        .unwrap();
+        f.events.push(work.clone());
+        let admitted = f.check(&work, owner, second.public_key()).unwrap();
+        assert_eq!(budget.admit(&admitted, 103), Ok(true), "handoff {round}");
+        let result = task::complete(
+            &work,
+            second.public_key(),
+            &format!("done {round}"),
+            task::Completion::Reported,
+            false,
+            103,
+        )
+        .unwrap()
+        .custom_created_at(Timestamp::from(103))
+        .sign_with_keys(&second)
+        .unwrap();
+        f.events.push(result.clone());
+        let admitted = f.check(&result, owner, first.public_key()).unwrap();
+        assert_eq!(budget.admit(&admitted, 103), Ok(true), "return {round}");
+        last = result;
+    }
+}
+
+#[test]
 fn a_teammate_reply_in_a_running_thread_is_admitted_and_rechecked_for_role_grant_and_membership() {
     let mut f = Fixture::new();
     let reply = signed(

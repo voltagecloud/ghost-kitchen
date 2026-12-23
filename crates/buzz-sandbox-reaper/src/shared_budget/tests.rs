@@ -27,6 +27,7 @@ fn task() -> Task {
         trigger: id,
         handoff: false,
         requester_owner: None,
+        created_at: 100,
         requested_at: 100,
     }
 }
@@ -336,6 +337,7 @@ fn reply(root: &Task, n: u8, agent: PublicKey) -> Task {
             parent: id,
         },
         origin_requester: root.human,
+        created_at: 100,
         requested_at: 100,
         ..*root
     }
@@ -658,4 +660,243 @@ async fn concurrent_fresh_ids_reserve_one_delivery_and_leave_room_for_distinct_w
             .len(),
         3
     );
+}
+
+/// Grow the stored deliveries to `bytes` with other tasks' unexpired ones.
+fn pad(state: &sandbox_fake::Shared, bytes: usize) {
+    let mut state = state.lock().unwrap();
+    let stored = state.secrets.values_mut().next().unwrap();
+    let mut secret: Secret = serde_json::from_value(stored.clone()).unwrap();
+    let data = secret.data.as_mut().unwrap();
+    let mut saved: Deliveries = serde_json::from_slice(&data[DELIVERIES].0).unwrap();
+    let entry = saved.deliveries.values().next().unwrap().clone();
+    for n in 0.. {
+        saved.deliveries.insert(format!("{n:0>129}"), entry.clone());
+        if n % 100 == 0 && serde_json::to_vec(&saved).unwrap().len() > bytes {
+            break;
+        }
+    }
+    data.get_mut(DELIVERIES).unwrap().0 = serde_json::to_vec(&saved).unwrap();
+    *stored = serde_json::to_value(&secret).unwrap();
+}
+
+/// An owner's own handoffs have no count limit, so storage is what a runaway
+/// loop reaches. It must not take the owner's requests or due results with it.
+#[tokio::test]
+async fn a_nearly_full_journal_refuses_only_new_handoffs() {
+    let state = sandbox_fake::Shared::default();
+    let client = sandbox_fake::client(&state);
+    let admit = |task: Task| {
+        let client = client.clone();
+        async move {
+            let relay = "ws://relay.test";
+            super::admit(client, "agents", relay, (&task, "work"), 102, false, false).await
+        }
+    };
+    let base = task();
+    let worker = Keys::generate().public_key();
+    let handoff = |id: u8, agent| Task {
+        handoff: true,
+        requester_owner: Some(base.human),
+        requester: base.agent,
+        agent,
+        trigger: EventId::from_byte_array([id; 32]),
+        ..base
+    };
+    let first = handoff(2, worker);
+    admit(base).await.unwrap();
+    admit(first).await.unwrap();
+
+    pad(&state, MAX_HANDOFF_BYTES);
+
+    let refused = admit(handoff(3, Keys::generate().public_key())).await;
+    assert!(matches!(refused, Err(Error::Capacity)), "{refused:?}");
+    admit(first).await.expect("a replay charges nothing");
+    let result = Task {
+        requester: worker,
+        agent: base.agent,
+        trigger: EventId::from_byte_array([4; 32]),
+        origin: Origin {
+            parent: first.trigger,
+            ..base.origin
+        },
+        ..first
+    };
+    admit(result).await.expect("a due result");
+    let id = EventId::from_byte_array([5; 32]);
+    let request = Task {
+        trigger: id,
+        origin: Origin {
+            request: id,
+            parent: id,
+            ..base.origin
+        },
+        ..base
+    };
+    admit(request).await.expect("a new human request");
+}
+
+/// The journal of an owner whose agents keep handing off: finished work drops
+/// off the old end, so the size levels out and nothing is refused.
+#[tokio::test]
+async fn finished_handoffs_are_cleared_as_new_ones_arrive() {
+    const STEP: u64 = 180;
+    let state = sandbox_fake::Shared::default();
+    let client = sandbox_fake::client(&state);
+    let relay = "ws://relay.test";
+    let base = task();
+    let worker = Keys::generate().public_key();
+    let event = |n: u64| {
+        let mut bytes = [0xab; 32];
+        bytes[..8].copy_from_slice(&n.to_be_bytes());
+        EventId::from_byte_array(bytes)
+    };
+    let start = base.requested_at;
+    let work = |n: u64, parent| Task {
+        handoff: true,
+        requester_owner: Some(base.human),
+        requester: base.agent,
+        agent: worker,
+        trigger: event(2 * n),
+        created_at: start + n * STEP,
+        origin: Origin {
+            parent,
+            ..base.origin
+        },
+        ..base
+    };
+    let answer = |n: u64| Task {
+        requester: worker,
+        agent: base.agent,
+        trigger: event(2 * n + 1),
+        ..work(n, event(2 * n))
+    };
+    let send = |task: Task, now: u64| {
+        let client = client.clone();
+        async move {
+            let text = task.trigger.to_hex();
+            super::admit(client, "agents", relay, (&task, &text), now, false, false).await
+        }
+    };
+    let journal = || {
+        let state = state.lock().unwrap();
+        let secret = state.secrets.values().next().unwrap().clone();
+        let secret: Secret = serde_json::from_value(secret).unwrap();
+        let bytes: usize = secret
+            .data
+            .as_ref()
+            .unwrap()
+            .values()
+            .map(|v| v.0.len())
+            .sum();
+        (
+            bytes,
+            load(Some(&secret), "ws://relay.test/")
+                .or_else(|_| load(Some(&secret), relay))
+                .unwrap(),
+        )
+    };
+    send(base, start).await.unwrap();
+    // Never answered, so it must outlive everything that finishes after it.
+    let open = Task {
+        agent: Keys::generate().public_key(),
+        trigger: event(9_000_000),
+        ..work(1, base.trigger)
+    };
+    send(open, start + STEP).await.unwrap();
+
+    // A chain, each round citing the previous result. Without clearing, it
+    // needs about twice the space left.
+    const ROUNDS: u64 = 100;
+    pad(&state, KEEP_BYTES - 64 * 1024);
+    let mut parent = base.trigger;
+    for n in 1..=ROUNDS {
+        let now = start + n * STEP;
+        send(work(n, parent), now)
+            .await
+            .unwrap_or_else(|e| panic!("handoff {n}: {e}"));
+        send(answer(n), now)
+            .await
+            .unwrap_or_else(|e| panic!("result {n}: {e}"));
+        parent = answer(n).trigger;
+    }
+    let now = start + ROUNDS * STEP;
+    let (bytes, saved) = journal();
+    assert!(bytes <= KEEP_BYTES, "{bytes}");
+    let has = |task: &Task| saved.deliveries.contains_key(&delivery_key(task));
+    assert!(
+        !has(&work(1, base.trigger)) && !has(&answer(1)),
+        "the oldest are gone"
+    );
+    assert!(has(&open), "unfinished work stays");
+    for n in ROUNDS - KEEP_FINISHED_SECONDS / STEP + 1..=ROUNDS {
+        assert!(has(&answer(n)), "a result from the last hour stays: {n}");
+    }
+    assert!(
+        saved.handoffs.len() < ROUNDS as usize && saved.finished.results.len() < ROUNDS as usize
+    );
+
+    // The first handoff cites the request itself, so only the marker knows it
+    // already ran. A later replay cites a result that is gone.
+    let replay = send(work(1, base.trigger), now).await;
+    assert!(matches!(replay, Err(Error::Stale)), "{replay:?}");
+    let replay = send(work(2, answer(1).trigger), now).await;
+    assert!(matches!(replay, Err(Error::Refused(_))), "{replay:?}");
+    let replay = send(answer(1), now).await;
+    assert!(matches!(replay, Err(Error::Refused(_))), "{replay:?}");
+    // The open handoff can still be answered, and new work still starts.
+    let late = Task {
+        requester: open.agent,
+        agent: base.agent,
+        trigger: event(9_000_001),
+        origin: Origin {
+            parent: open.trigger,
+            ..base.origin
+        },
+        ..open
+    };
+    send(late, now).await.expect("the open handoff's result");
+    send(work(ROUNDS + 1, base.trigger), now)
+        .await
+        .expect("new work from the request");
+}
+
+/// The result an agent is working on stays citable however long that takes.
+#[tokio::test]
+async fn clearing_keeps_each_tasks_newest_result_and_recent_ones() {
+    let base = task();
+    let worker = Keys::generate().public_key();
+    let mut budget = Budget::new(&base, 100).unwrap();
+    for n in 0..3u8 {
+        let handoff = Task {
+            handoff: true,
+            requester_owner: Some(base.human),
+            requester: base.agent,
+            agent: worker,
+            trigger: EventId::from_byte_array([10 + n; 32]),
+            ..base
+        };
+        let result = Task {
+            requester: worker,
+            agent: base.agent,
+            trigger: EventId::from_byte_array([20 + n; 32]),
+            origin: Origin {
+                parent: handoff.trigger,
+                ..base.origin
+            },
+            ..handoff
+        };
+        assert!(budget.admit(&handoff, 100).unwrap() && budget.admit(&result, 100).unwrap());
+    }
+    let mut journal = load(None, "ws://relay.test").unwrap();
+    journal.budgets.tasks.insert(Budget::key(&base), budget);
+    journal.note_finished(100);
+    assert_eq!(journal.clear_finished(16, 99 + KEEP_FINISHED_SECONDS), 0);
+    assert_eq!(journal.clear_finished(16, 100 + KEEP_FINISHED_SECONDS), 2);
+    assert_eq!(journal.clear_finished(16, u64::MAX), 0);
+    let left: Vec<_> = journal.budgets.tasks[&Budget::key(&base)]
+        .settled()
+        .collect();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].result.0, EventId::from_byte_array([22; 32]));
 }

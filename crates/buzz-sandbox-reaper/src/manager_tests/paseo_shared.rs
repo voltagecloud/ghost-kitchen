@@ -1063,6 +1063,7 @@ async fn a_listed_agents_return_passes_only_when_the_journal_confirms_it() {
         trigger: handoff.id,
         handoff: true,
         requester_owner: Some(owner().public_key()),
+        created_at: handoff.created_at.as_secs(),
         requested_at: request.created_at.as_secs(),
     };
     crate::shared_budget::admit(

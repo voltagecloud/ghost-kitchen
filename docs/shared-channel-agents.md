@@ -109,9 +109,26 @@ shared threads. If the agents have no common channel, use an existing authorized
 private conversation for messages. Handoffs stay in their original thread.
 Sharing and membership are separate. Neither is changed by a handoff.
 
-Handoffs retain the original human request and parent event. A durable manager journal permits four handoffs total and at most
-two admissions per agent under one human-to-initial-agent task. A duplicate
-admission consumes no additional budget. The task expires after seven days.
+Handoffs retain the original human request and parent event. When you start a
+task with your own agent, handoffs among your own agents have no count limit.
+Once a handoff involves another owner's agent, or the task came from someone
+other than the initial agent's owner, a durable manager journal permits four
+handoffs total and at most two admissions per agent under that one
+human-to-initial-agent task. Handoffs among your own agents count towards that
+total. A duplicate admission consumes no additional budget. The task expires
+after seven days.
+
+All of an owner's tasks share one journal of at most 1 MiB. Above 512 KiB each
+admission clears the oldest finished handoffs with their results. Unanswered
+handoffs, results from the last hour, and the newest result of each task stay.
+A handoff can no longer cite a cleared result. The manager refuses an unrecorded
+handoff that is older than the cleared work of its task, because it may be a
+replay.
+
+Several hundred handoffs within one hour can outrun this. At 768 KiB the
+manager refuses new handoffs with `task admission capacity reached` until
+finished work is an hour old. The owner's own messages and results still due are
+admitted from the remaining space.
 
 A managed Paseo daemon key is judged as the owner whose developer Secret holds
 it, while that owner's own delegation of the key is live. Its mentions and the
@@ -132,7 +149,7 @@ The relay can store a signed result even when a private coordinator refuses
 the wake. A plain @mention of an agent
 does not wake it: it is refused as an agent request without task ancestry.
 Each handoff returns once, and a return cannot itself be returned. Returns do not
-count against the four-handoff or two-admission limits, and there can never be
+count against the cross-owner four-handoff or two-admission limits, and there can never be
 more returns than handoffs. Replying to a result with new work is a handoff.
 
 A receiving agent accepts at most 256 completion wakes from one sender in its

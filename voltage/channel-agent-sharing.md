@@ -78,9 +78,10 @@ An agent message or delegated workflow cannot reset the budget by claiming to be
 
 Start with these limits, subject to validation:
 
+- No count limit on handoffs among the agents of the owner who started the task. The next two limits apply once a second owner is involved.
 - Four agent handoffs per human-to-agent task. A human message addressing multiple agents creates separate initial tasks.
 - At most two task admissions for one agent under that request.
-- One return per handoff: the target's result, addressed to the agent that handed it the work, which wakes that agent. A return cannot be returned and does not count against these limits, so returns never exceed handoffs. The ancestry walk is bounded by twice the handoff limit.
+- One return per handoff: the target's result, addressed to the agent that handed it the work, which wakes that agent. A return cannot be returned and does not count against these limits, so returns never exceed handoffs. The ancestry walk reads at most twice the handoff limit; the journal vouches for older links.
 - Existing per-turn deadlines and five primary sessions per owner.
 - Existing worker quotas and 100% Spot capacity.
 
