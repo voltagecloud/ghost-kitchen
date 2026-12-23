@@ -476,6 +476,8 @@ Check that the manager accepts the new configuration before rolling out workers.
 
 ## Usage-aware selection
 
+See the [offline reserve replay](../perf/ACCOUNT_RESERVE.md) for the hosted Codex baseline and synthetic burst results.
+
 A worker continues when one subscription reaches its usage limit. The manager selects the account for each thread from the worker's ordered list. The owner does not tell the worker to change provider.
 
 ### Account list
