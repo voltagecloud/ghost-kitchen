@@ -24,7 +24,11 @@ Before you plan or review a non-trivial change:
 4. For remote agents, the Sandbox manager, or Paseo, read
    [voltage/remote-agents.md](voltage/remote-agents.md) and the spec in
    [docs/remote-agents.md](docs/remote-agents.md).
-5. Check that the design advances VISION.md, or at least does not contradict
+5. For Paseo Setup UI or `voltage/onboarding.md`, read
+   [.agents/skills/paseo-setup-ui/SKILL.md](.agents/skills/paseo-setup-ui/SKILL.md);
+   user-visible changes need desktop and phone walkthroughs through first
+   reply, not only component fixtures.
+6. Check that the design advances VISION.md, or at least does not contradict
    it. Call out any intentional tension.
 
 The code describes the product today; VISION.md describes where it is going.
@@ -205,6 +209,10 @@ Also:
 Reviewers check these first. Patterns and examples:
 [.agents/skills/review-rules/SKILL.md](.agents/skills/review-rules/SKILL.md).
 Order Up gates: [.agents/skills/order-up-review/SKILL.md](.agents/skills/order-up-review/SKILL.md).
+Area procedures: [Paseo Setup UI](.agents/skills/paseo-setup-ui/SKILL.md)
+(walkthrough evidence, journey tests, copy) and
+[buzz-agent job-git](.agents/skills/buzz-agent-job-git/SKILL.md) (deadlines,
+size limits, tooling scripts).
 
 1. **Every caught failure leaves a durable retry record or propagates.** Never
    catch, log, and return success; never turn a failure into success or an
