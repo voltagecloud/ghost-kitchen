@@ -1703,6 +1703,7 @@ dependencies = [
  "serde_urlencoded",
  "serde_yaml",
  "sha2 0.11.0",
+ "spanshot",
  "sqlx",
  "subtle",
  "tempfile",
@@ -7119,6 +7120,19 @@ name = "sorted-index-buffer"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea06cc588e43c632923a55450401b8f25e628131571d4e1baea1bdfdb2b5ed06"
+
+[[package]]
+name = "spanshot"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49b8740ceccfbb9188e9647154cbd337631b449c271b1e47a905e3971d04bca5"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "spez"

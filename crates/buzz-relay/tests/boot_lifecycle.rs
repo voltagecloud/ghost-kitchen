@@ -425,6 +425,31 @@ fn invalid_config_value_has_the_same_bounded_terminal() {
 }
 
 #[test]
+fn compact_trace_settings_preserve_relay_startup_with_otlp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("relay.jsonl");
+    for threshold in ["invalid", "5"] {
+        let output = run_relay(&[
+            ("BUZZ_TRACE_FILE", path.to_str().unwrap()),
+            ("BUZZ_TRACE_SLOW_MS", threshold),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4317"),
+            // Stop after tracing setup without contacting a database.
+            ("BUZZ_BIND_ADDR", "not-a-socket-address"),
+        ]);
+        let events = lifecycle_events(&output);
+        assert_terminal(&events, "tracing_init", "succeeded", None);
+        assert_terminal(&events, "config_load", "failed", Some("config_invalid"));
+        assert_eq!(path.is_file(), threshold == "5");
+        let logs = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            logs.contains("Invalid BUZZ_TRACE_* setting"),
+            threshold == "invalid",
+            "{logs}"
+        );
+    }
+}
+
+#[test]
 fn configured_otlp_terminalizes_tracing_before_a_later_failure() {
     let output = run_relay(&[
         ("RUST_LOG", "off"),
@@ -893,6 +918,97 @@ mod postgres_tests {
             logs.contains("Health probe listener started"),
             "the sampler must be owned by a relay that finished booting: {logs}"
         );
+    }
+
+    /// Boots the real relay with recording on and stdout logging as given,
+    /// requests `/` until `done` accepts the trace file or the deadline
+    /// passes, then returns the relay's output.
+    fn record_requests(
+        path: &std::path::Path,
+        rust_log: &str,
+        mut done: impl FnMut(&std::path::Path) -> bool,
+    ) -> String {
+        let database_url = std::env::var("DATABASE_URL")
+            .expect("postgres lane provides DATABASE_URL for each test process");
+        let redis_url = std::env::var("REDIS_URL")
+            .expect("the postgres lane runs alongside Redis and exports REDIS_URL");
+        let metrics_port = reserve_closed_port().to_string();
+        let health_port = reserve_closed_port().to_string();
+        let bind_addr = format!("127.0.0.1:{}", reserve_closed_port());
+        let mut process = RelayProcess::spawn(&[
+            ("RUST_LOG", rust_log),
+            ("BUZZ_TRACE_FILE", path.to_str().expect("UTF-8 path")),
+            ("BUZZ_RELAY_PRIVATE_KEY", VALID_RELAY_PRIVATE_KEY),
+            ("BUZZ_METRICS_PORT", &metrics_port),
+            ("BUZZ_HEALTH_PORT", &health_port),
+            ("BUZZ_BIND_ADDR", &bind_addr),
+            ("DATABASE_URL", &database_url),
+            ("REDIS_URL", &redis_url),
+            ("BUZZ_GIT_CONFORMANCE_PROBE", "false"),
+        ]);
+        let deadline = Instant::now() + METRICS_SCRAPE_DEADLINE;
+        let mut served = false;
+        while Instant::now() < deadline && process.try_wait().is_none() {
+            if let Ok(mut stream) = TcpStream::connect(&bind_addr) {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.write_all(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+                let mut response = Vec::new();
+                let _ = stream.read_to_end(&mut response);
+                served |= response.starts_with(b"HTTP/1.");
+            }
+            if served && done(path) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        // Let a stop reason reach the log before the process is killed.
+        thread::sleep(Duration::from_millis(200));
+        let output = process.terminate();
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(served, "the relay must answer a request: {logs}");
+        logs
+    }
+
+    /// `main` must attach the recorder to the subscriber it installs. With
+    /// stdout logging off, a served request still has to reach the file.
+    #[test]
+    #[ignore = "requires PostgreSQL"]
+    fn compact_trace_file_records_a_served_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.jsonl");
+        let has_request = |path: &std::path::Path| {
+            std::fs::read_to_string(path).is_ok_and(|text| {
+                text.lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .any(|record| record["root"]["name"] == "http.request")
+            })
+        };
+        let logs = record_requests(&path, "off", has_request);
+        assert!(has_request(&path), "no http.request trace: {logs}");
+    }
+
+    /// A recording that hits its size limit is incomplete, so `main` must say
+    /// so while the relay keeps serving.
+    #[test]
+    #[ignore = "requires PostgreSQL"]
+    fn full_compact_trace_file_is_reported_and_left_unchanged() {
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.jsonl");
+        // Sparse, so an already full recording costs no disk space.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(LIMIT).unwrap();
+
+        let logs = record_requests(&path, "buzz_relay=warn", |_| true);
+        let stops = logs
+            .matches("BUZZ_TRACE_FILE reached its size limit")
+            .count();
+        assert_eq!(stops, 1, "{logs}");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), LIMIT);
     }
 
     /// A read replica that is down at boot must not block startup: the main
