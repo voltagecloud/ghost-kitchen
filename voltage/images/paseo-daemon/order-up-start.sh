@@ -10,6 +10,22 @@ export GIT_CONFIG_KEY_1='credential.https://github.com.helper' GIT_CONFIG_VALUE_
 if [ "${GITHUB_READ_TOKEN_FILE+x}" = x ]; then
   unset GITHUB_READ_TOKEN GH_TOKEN GITHUB_TOKEN
   export GIT_CONFIG_VALUE_1='!/usr/local/bin/paseo-code order-up-credential'
+else
+  # This controller accepts one bearer credential for all requests.
+  case "${GITHUB_READ_TOKEN:-}" in
+    '{'*)
+      unset GH_TOKEN GITHUB_TOKEN
+      GITHUB_READ_TOKEN=$(node -e '
+        try {
+          const token = JSON.parse(process.env.GITHUB_READ_TOKEN)[""];
+          if (token !== undefined) {
+            if (typeof token !== "string" || !/^github_pat_[A-Za-z0-9_]+$/.test(token)) process.exit(64);
+            process.stdout.write(token);
+          }
+        } catch { process.exit(64); }
+      ')
+      if [ -z "$GITHUB_READ_TOKEN" ]; then unset GITHUB_READ_TOKEN; fi ;;
+  esac
 fi
 export GIT_CONFIG_KEY_2='credential.https://github.com.useHttpPath' GIT_CONFIG_VALUE_2='true'
 export GIT_CONFIG_KEY_3='core.hooksPath' GIT_CONFIG_VALUE_3='/opt/paseo-buzz/no-hooks'
