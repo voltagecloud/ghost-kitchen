@@ -44,6 +44,8 @@ def initialize():
             run('git', 'config', '--global', option, os.environ[key])
         # Every commit and tag is signed with the developer's agent-only SSH key file.
         for option, value in {'commit.gpgsign': 'true', 'tag.gpgsign': 'true', 'gpg.format': 'ssh',
+                              'credential.https://github.com.useHttpPath': 'true',
+                              'http.https://github.com.followRedirects': 'false',
                               'credential.https://github.com.helper': '!gh auth git-credential'}.items():
             run('git', 'config', '--global', option, value)
         os.chmod(config, 0o600, follow_symlinks=False)

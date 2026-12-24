@@ -101,7 +101,9 @@ const orderUpBaseUrl = (() => {
     return "";
   }
 })();
-const secrets = [environment.BUZZ_PRIVATE_KEY, environment.GITHUB_READ_TOKEN, orderUpToken, orderUpOriginProof].filter(Boolean);
+const githubSecrets = environment.GITHUB_READ_TOKEN?.startsWith("{")
+  ? Object.values(JSON.parse(environment.GITHUB_READ_TOKEN)) : [];
+const secrets = [environment.BUZZ_PRIVATE_KEY, environment.GITHUB_READ_TOKEN, ...githubSecrets, orderUpToken, orderUpOriginProof].filter(Boolean);
 const redact = (value) => secrets.reduce((text, secret) => text.split(secret).join("[redacted]"), value);
 const owner = environment.BUZZ_PASEO_OWNER;
 const repoSlug = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;

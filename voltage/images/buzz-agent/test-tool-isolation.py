@@ -438,6 +438,7 @@ with open('calls', 'a') as log:
     def test_profile_only_restores_authorization_for_the_harness(self):
         profile = load('agent_profile', 'profile.py')
         jobs = Mock()
+        jobs.TRUSTED_REPOSITORY = 'https://github.com/example-org/project'
         jobs.record.return_value = None
         jobs.Job.return_value.remaining.return_value = 60
         denied = {'BUZZ_DENY_ONLY': '1'}

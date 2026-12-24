@@ -374,3 +374,27 @@ fn enrollment_cannot_set_lific_access_and_keeps_the_stored_one() {
     assert_eq!(merged["lific"], lific());
     validate(&merged).unwrap();
 }
+
+#[test]
+fn owner_edits_keep_the_default_and_report_only_owners() {
+    let mut stored = profile();
+    let original = stored["github"]["token"].clone();
+    for change in [json!("first-fixture"), json!("second-fixture"), Value::Null] {
+        let patch = json!({"version":1,"github":{"tokens":{"example-org":change}}});
+        check_partial(&patch).unwrap();
+        stored = merge(Some(stored), patch);
+        validate(&stored).unwrap();
+        assert!(stored["github"]["token"] == original);
+        assert!(stored["github"]["tokens"]["example-org"] == change);
+        let status = summary(&stored, "version", None);
+        assert!(!status.to_string().contains("-fixture"));
+        assert_eq!(
+            status["github"]["owners"],
+            if change.is_null() {
+                json!([])
+            } else {
+                json!(["example-org"])
+            }
+        );
+    }
+}

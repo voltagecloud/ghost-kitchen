@@ -63,6 +63,7 @@ pub const OP_TOKEN_KEY: &str = "op_token";
 /// Separately encrypted daemon credentials. Never part of the worker profile.
 pub struct DaemonCredentials {
     pub(crate) git: Option<GitReadToken>,
+    github_owner: String,
     via: Option<Option<(Zeroizing<String>, Zeroizing<String>)>>,
 }
 
@@ -75,7 +76,13 @@ impl DaemonCredentials {
             .filter(|object| {
                 !object.is_empty()
                     && object.keys().all(|key| {
-                        [GIT_READ_TOKEN_KEY, VIA_PROFILE_KEY, OP_TOKEN_KEY].contains(&key.as_str())
+                        [
+                            "github_owner",
+                            GIT_READ_TOKEN_KEY,
+                            VIA_PROFILE_KEY,
+                            OP_TOKEN_KEY,
+                        ]
+                        .contains(&key.as_str())
                     })
             })
             .ok_or(Failed("invalid_daemon_credentials"))?;
@@ -96,7 +103,20 @@ impl DaemonCredentials {
             }
             _ => return Err(Failed("invalid_daemon_via_pair")),
         };
-        Ok(Some(Self { git, via }))
+        let github_owner = match object.get("github_owner") {
+            None => String::new(),
+            Some(Value::String(owner))
+                if git.is_some() && crate::profile::is_github_login(owner) =>
+            {
+                owner.to_ascii_lowercase()
+            }
+            _ => return Err(Failed("invalid_daemon_credentials")),
+        };
+        Ok(Some(Self {
+            git,
+            via,
+            github_owner,
+        }))
     }
 }
 
@@ -129,6 +149,73 @@ impl GitReadToken {
             .ok_or(Failed("invalid_git_read_token"))?;
         Ok(Self::Set(Zeroizing::new(token.to_owned())))
     }
+}
+
+// The existing Secret projection carries a single PAT until an owner is
+// added. The empty key is reserved for the optional legacy default.
+fn read_tokens(env: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, Failed> {
+    let Some(raw) = env.get(GIT_READ_TOKEN_KEY).filter(|s| !s.is_empty()) else {
+        return Ok(BTreeMap::new());
+    };
+    if valid_git_read_token(raw) {
+        return Ok(BTreeMap::from([(String::new(), raw.clone())]));
+    }
+    let tokens: BTreeMap<String, String> =
+        serde_json::from_str(raw).map_err(|_| Failed("invalid_git_read_token"))?;
+    if raw.len() > 16384
+        || tokens.is_empty()
+        || tokens.iter().any(|(owner, token)| {
+            (!owner.is_empty()
+                && (!crate::profile::is_github_login(owner)
+                    || owner != &owner.to_ascii_lowercase()))
+                || !valid_git_read_token(token)
+        })
+    {
+        return Err(Failed("invalid_git_read_token"));
+    }
+    Ok(tokens)
+}
+
+fn update_git(
+    env: &mut BTreeMap<String, String>,
+    credentials: &DaemonCredentials,
+) -> Result<(), Failed> {
+    let Some(change) = &credentials.git else {
+        return Ok(());
+    };
+    let mut tokens = read_tokens(env)?;
+    match change {
+        GitReadToken::Set(token) if valid_git_read_token(token) => {
+            tokens.insert(credentials.github_owner.clone(), token.to_string());
+        }
+        GitReadToken::Set(_) => return Err(Failed("invalid_git_read_token")),
+        GitReadToken::Remove => {
+            tokens.remove(&credentials.github_owner);
+        }
+    }
+    if tokens.is_empty() {
+        env.remove(GIT_READ_TOKEN_KEY);
+    } else {
+        let raw = if tokens.len() == 1 && tokens.contains_key("") {
+            tokens[""].clone()
+        } else {
+            json!(tokens).to_string()
+        };
+        if raw.len() > 16384 {
+            return Err(Failed("invalid_git_read_token"));
+        }
+        env.insert(GIT_READ_TOKEN_KEY.into(), raw);
+    }
+    Ok(())
+}
+
+fn add_owners(presence: &mut Value, env: &BTreeMap<String, String>) -> Result<(), Failed> {
+    let mut tokens = read_tokens(env)?;
+    presence["github_read_token"] = json!(tokens.remove("").is_some());
+    if !tokens.is_empty() {
+        presence["github_owners"] = json!(tokens.keys().collect::<Vec<_>>());
+    }
+    Ok(())
 }
 
 fn valid_git_read_token(token: &str) -> bool {
@@ -967,15 +1054,8 @@ impl DaemonSecrets {
                 let grant = profile.get("codex_login").ok_or(Failed("missing_login"))?;
                 env.insert("codex_login".into(), grant.to_string());
             }
-            match credentials.and_then(|credentials| credentials.git.as_ref()) {
-                Some(GitReadToken::Set(token)) if valid_git_read_token(token) => {
-                    env.insert(GIT_READ_TOKEN_KEY.to_owned(), token.to_string());
-                }
-                Some(GitReadToken::Set(_)) => return Err(Failed("invalid_git_read_token")),
-                Some(GitReadToken::Remove) => {
-                    env.remove(GIT_READ_TOKEN_KEY);
-                }
-                None => {}
+            if let Some(credentials) = credentials {
+                update_git(&mut env, credentials)?;
             }
             if let Some(via) = credentials.and_then(|credentials| credentials.via.as_ref()) {
                 match via {
@@ -1092,16 +1172,7 @@ impl DaemonSecrets {
             let mut env = read_env(&prior)?;
             // Never write through an incomplete or corrupt daemon identity.
             pairing(&env, &self.relay_endpoint)?;
-            match credentials.git.as_ref() {
-                Some(GitReadToken::Set(token)) if valid_git_read_token(token) => {
-                    env.insert(GIT_READ_TOKEN_KEY.to_owned(), token.to_string());
-                }
-                Some(GitReadToken::Set(_)) => return Err(Failed("invalid_git_read_token")),
-                Some(GitReadToken::Remove) => {
-                    env.remove(GIT_READ_TOKEN_KEY);
-                }
-                None => {}
-            }
+            update_git(&mut env, credentials)?;
             if let Some(via) = credentials.via.as_ref() {
                 match via {
                     Some((profile, token)) => {
@@ -1114,11 +1185,12 @@ impl DaemonSecrets {
                     }
                 }
             }
-            let presence = json!({
+            let mut presence = json!({
                 "github_read_token": env.get(GIT_READ_TOKEN_KEY).is_some_and(|v| !v.is_empty()),
                 "via_profile": env.get(VIA_PROFILE_KEY).is_some_and(|v| !v.is_empty()),
                 "op_token": env.get(OP_TOKEN_KEY).is_some_and(|v| !v.is_empty()),
             });
+            add_owners(&mut presence, &env)?;
             let secret = Secret {
                 metadata: kube::core::ObjectMeta {
                     annotations: Some(BTreeMap::from([(

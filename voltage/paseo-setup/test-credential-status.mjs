@@ -54,3 +54,11 @@ test("each label reads only its own credential", () => {
   assert.equal(storedCredentialStatus(profile({ git_signing_key: true, codex_login: null }), "codex_login"), "absent");
   assert.equal(storedCredentialStatus(profile({ git_signing_key: null, codex_login: true }), "git_signing_key"), "unavailable");
 });
+
+test("owner status accepts names only and drops credential values", () => {
+  const status = profile({ github_owners: ["example-org"], paseo_github_owners: ["example-user"], tokens: { "example-user": "fixture" } });
+  assert.deepEqual(status.github_owners, ["example-org"]);
+  assert.deepEqual(status.paseo_github_owners, ["example-user"]);
+  assert.ok(!("tokens" in status));
+  assert.throws(() => profile({ github_owners: ["github_pat_fixture"] }));
+});

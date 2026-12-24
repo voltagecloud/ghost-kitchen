@@ -73,7 +73,7 @@ fn is_developer_id(value: &str) -> bool {
         && bytes.last().is_some_and(alnum)
 }
 
-fn is_github_login(value: &str) -> bool {
+pub(crate) fn is_github_login(value: &str) -> bool {
     let bytes = value.as_bytes();
     (1..=39).contains(&bytes.len())
         && bytes[0].is_ascii_alphanumeric()
@@ -158,12 +158,29 @@ pub fn validate(profile: &Value) -> Result<(), Invalid> {
             .is_some_and(is_ssh_signing_key),
         "Invalid SSH signing key",
     )?;
-    let github = fields(&top["github"], &["login", "token"])?;
+    let github = if top["github"].get("tokens").is_some() {
+        fields(&top["github"], &["login", "token", "tokens"])?
+    } else {
+        fields(&top["github"], &["login", "token"])?
+    };
     require(
         github["login"].as_str().is_some_and(is_github_login),
         "Invalid GitHub login",
     )?;
-    token(&github["token"])?;
+    if let Some(tokens) = github.get("tokens") {
+        let entries = tokens.as_object().ok_or(Invalid("Invalid GitHub owners"))?;
+        require(entries.len() <= 32, "Too many GitHub owners")?;
+        for (owner, value) in entries {
+            require(
+                is_github_login(owner) && owner == &owner.to_ascii_lowercase(),
+                "Invalid GitHub owner",
+            )?;
+            token(value)?;
+        }
+    }
+    if !github["token"].is_null() || github.get("tokens").is_none() {
+        token(&github["token"])?;
+    }
     let via = fields(&top["via"], &["profile", "op_token"])?;
     token(&via["op_token"])?;
     let via_profile = via["profile"]
@@ -388,7 +405,7 @@ fn python_string_len(value: &str) -> usize {
 /// The sections of a profile and the keys each holds.
 const SECTIONS: &[(&str, &[&str])] = &[
     ("git", &["name", "email", "ssh_signing_key"]),
-    ("github", &["login", "token"]),
+    ("github", &["login", "token", "tokens"]),
     ("via", &["profile", "op_token"]),
 ];
 
@@ -433,7 +450,10 @@ pub fn check_partial(profile: &Value) -> Result<(), Invalid> {
     // A new token is checked against its login, so the two travel together.
     if let Some(github) = top.get("github") {
         require(
-            github.get("login").is_some() && github.get("token").is_some(),
+            (github.get("login").is_some() && github.get("token").is_some())
+                || (github.get("tokens").is_some_and(Value::is_object)
+                    && github.get("login").is_none()
+                    && github.get("token").is_none()),
             "A GitHub token needs its login",
         )?;
     }
@@ -476,7 +496,20 @@ pub fn merge(stored: Option<Value>, partial: Value) -> Value {
             continue;
         };
         for (key, value) in values {
-            if field != "models" {
+            if field == "github" && key == "tokens" {
+                let entries = target.entry(key).or_insert_with(|| serde_json::json!({}));
+                if let (Some(entries), Value::Object(changes)) = (entries.as_object_mut(), &value) {
+                    for (owner, change) in changes {
+                        if change.is_null() {
+                            entries.remove(owner);
+                        } else {
+                            entries.insert(owner.clone(), change.clone());
+                        }
+                    }
+                } else {
+                    *entries = value;
+                }
+            } else if field != "models" {
                 target.insert(key, value);
             } else if value.is_null() {
                 target.remove(&key);
@@ -526,6 +559,9 @@ pub fn summary(profile: &Value, version_id: &str, updated_at: Option<String>) ->
         "via": {"profile": present("/via/profile"), "op_token": present("/via/op_token")},
         "models": models,
     });
+    if let Some(tokens) = profile["github"]["tokens"].as_object() {
+        summary["github"]["owners"] = serde_json::json!(tokens.keys().collect::<Vec<_>>());
+    }
     if profile.get("codex_login").is_some_and(Value::is_object) {
         summary["codex_login"] = Value::Bool(true);
     }

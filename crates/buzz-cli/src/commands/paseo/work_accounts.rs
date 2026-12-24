@@ -245,11 +245,18 @@ fn credentials_request(input: &str) -> Result<Value, CliError> {
                 && object.keys().all(|key| {
                     matches!(
                         key.as_str(),
-                        "github_read_token" | "via_profile" | "op_token"
+                        "github_owner" | "github_read_token" | "via_profile" | "op_token"
                     )
                 })
         })
         .ok_or_else(invalid_input)?;
+    if let Some(owner) = object.get("github_owner") {
+        if !object.contains_key("github_read_token")
+            || !owner.as_str().is_some_and(super::profile::valid_owner)
+        {
+            return Err(invalid_input());
+        }
+    }
     if let Some(token) = object.get("github_read_token") {
         let ok = token.is_null()
             || token.as_str().is_some_and(|t| {
@@ -285,6 +292,14 @@ fn credentials_presence(response: &Value) -> Result<Value, CliError> {
         credential_presence: CredentialPresence,
     }
     let parsed: Reply = serde_json::from_value(response.clone()).map_err(|_| unavailable())?;
+    if !parsed
+        .credential_presence
+        .github_owners
+        .iter()
+        .all(|owner| super::profile::valid_owner(owner))
+    {
+        return Err(unavailable());
+    }
     serde_json::to_value(parsed).map_err(|_| unavailable())
 }
 

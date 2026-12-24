@@ -69,7 +69,16 @@ try {
     // The token's own grant decides which repositories it can read. The
     // startup list only controls prefetch.
     if (repository === "get" && fields.protocol === "https" && fields.host === "github.com" && requested) {
-      const token = action === "order-up-credential" ? await orderUpToken() : process.env.GITHUB_READ_TOKEN;
+      let token = action === "order-up-credential" ? await orderUpToken() : process.env.GITHUB_READ_TOKEN;
+      if (token?.startsWith("{")) {
+        let tokens;
+        try { tokens = JSON.parse(token); } catch { throw new Error("invalid GitHub credentials"); }
+        const owner = requested.split("/")[0];
+        token = Object.hasOwn(tokens, owner) ? tokens[owner] : tokens[""];
+        if (token !== undefined && (typeof token !== "string" || !/^github_pat_[A-Za-z0-9_]+$/.test(token))) {
+          throw new Error("invalid GitHub credential");
+        }
+      }
       if (token) process.stdout.write(`username=x-access-token\npassword=${token}\n\n`);
     }
   } else {

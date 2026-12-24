@@ -108,11 +108,22 @@ impl Secrets {
         keys: Option<&nostr::Keys>,
         env: impl IntoIterator<Item = (String, String)>,
     ) -> Self {
-        let mut values: Vec<String> = env
-            .into_iter()
-            .filter(|(name, _)| is_secret_name(name))
-            .map(|(_, value)| value.trim().to_owned())
-            .collect();
+        let mut values = Vec::new();
+        for (name, value) in env {
+            if is_secret_name(&name) {
+                if matches!(
+                    name.as_str(),
+                    "GITHUB_READ_TOKEN" | "GITHUB_TOKEN" | "GH_TOKEN"
+                ) {
+                    if let Ok(tokens) =
+                        serde_json::from_str::<std::collections::BTreeMap<String, String>>(&value)
+                    {
+                        values.extend(tokens.into_values());
+                    }
+                }
+                values.push(value.trim().to_owned());
+            }
+        }
         if let Some(keys) = keys {
             values.push(keys.secret_key().to_secret_hex());
             // Bech32 encoding of a valid secret key cannot fail.
@@ -176,6 +187,18 @@ impl Secrets {
 
 #[cfg(test)]
 mod oauth_tests {
+    #[test]
+    fn redact_each_owner_and_default() {
+        let raw = r#"{"":"default-fixture","example-org":"organization-fixture","example-user":"personal-fixture"}"#;
+        let secrets = Secrets::collect(None, [("GITHUB_READ_TOKEN".into(), raw.into())]);
+        assert_eq!(
+            secrets
+                .redact_str("default-fixture organization-fixture personal-fixture")
+                .as_deref(),
+            Some("[redacted] [redacted] [redacted]")
+        );
+    }
+
     use super::*;
 
     const ACCESS: &str = "sk-ant-oat01-AbCdEf0123456789_abcdefghijklmnopqrstuvwxyz-ABCDEFG";

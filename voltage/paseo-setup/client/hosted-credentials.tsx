@@ -32,6 +32,7 @@ export function HostedCredentials({ targetRevision, disabled, theme }: {
   const saveCredentials = useRpc(hostedSetCredentials);
   const [state, setState] = useState<HostedCredentialsState | null>(null);
   const [editing, setEditing] = useState(false);
+  const [owner, setOwner] = useState("");
   const [gitToken, setGitToken] = useState("");
   const [viaProfile, setViaProfile] = useState("");
   const [opToken, setOpToken] = useState("");
@@ -52,11 +53,12 @@ export function HostedCredentials({ targetRevision, disabled, theme }: {
   const delegation = state?.delegation ?? null;
   const textStyle = { color: theme?.colors.foreground };
 
-  const applyPresence = (presence: { github_read_token: boolean; via_profile: boolean; op_token: boolean }) => {
+  const applyPresence = (presence: { github_owners?: string[]; github_read_token: boolean; via_profile: boolean; op_token: boolean }) => {
     setState(current => current ? {
       ...current,
       profile: current.profile ? {
         ...current.profile,
+        paseo_github_owners: presence.github_owners ?? [],
         paseo_github_read_token: presence.github_read_token,
         paseo_via_profile: presence.via_profile,
         paseo_op_token: presence.op_token,
@@ -64,8 +66,10 @@ export function HostedCredentials({ targetRevision, disabled, theme }: {
     } : current);
   };
 
+  const scope = owner.trim() ? { github_owner: owner.trim().toLowerCase() } : {};
+  const invalidOwner = !!owner.trim() && !/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/.test(owner.trim());
   const trimmedGit = gitToken.trim();
-  const gitValid = /^github_pat_[A-Za-z0-9_]{1,4085}$/.test(trimmedGit);
+  const gitValid = !invalidOwner && /^github_pat_[A-Za-z0-9_]{1,4085}$/.test(trimmedGit);
   const trimmedVia = viaProfile.trim();
   const trimmedOp = opToken.trim();
   const viaReady = !!trimmedVia && !!trimmedOp;
@@ -87,6 +91,7 @@ export function HostedCredentials({ targetRevision, disabled, theme }: {
       <SettingsRow label={delegationLabel} hint={delegationHint} />
       {profile?.github_login && <SettingsRow label={`Enrolled GitHub account: ${profile.github_login}`}
         hint="Daemon GitHub read tokens must belong to this GitHub account." />}
+      <SettingsRow label={`Daemon GitHub owners: ${profile?.paseo_github_owners?.join(", ") || (profile?.paseo_github_owners ? "none" : "unavailable")}`} />
       <SettingsRow label={`Daemon GitHub read token: ${presenceLabel(profile?.paseo_github_read_token)}`}
         hint="Write-only. Updates only your hosted Paseo daemon; your worker profile stays on your personal host." />
       <SettingsRow label={`Daemon Via credentials: ${presenceLabel(
@@ -101,6 +106,9 @@ export function HostedCredentials({ targetRevision, disabled, theme }: {
         disabled={locked} onPress={() => setEditing(v => !v)} />
     </SettingsCard>
     {editing && <SettingsCard>
+      <SettingsInput label="Daemon GitHub owner" initialValue={owner} disabled={locked}
+        hint="Enter an organization or user to save or clear just that owner. Blank targets the default for unmatched repositories."
+        error={invalidOwner ? "Enter a GitHub owner name." : undefined} onChangeText={setOwner} />
       <SettingsInput key={`git-${gitKey}`} label="Daemon GitHub read token" initialValue="" secureTextEntry disabled={locked}
         hint="Fine-grained read-only token (github_pat_...) belonging to your enrolled GitHub login."
         error={trimmedGit && !gitValid ? "Enter a fine-grained GitHub token starting with github_pat_." : undefined}
@@ -112,17 +120,17 @@ export function HostedCredentials({ targetRevision, disabled, theme }: {
           const token = trimmedGit;
           setGitToken(""); setGitKey(v => v + 1);
           void perform(async () => {
-            const result = await saveCredentials({ targetRevision, github_read_token: token });
+            const result = await saveCredentials({ targetRevision, ...scope, github_read_token: token });
             if (!active.current) return;
             applyPresence(result.credential_presence);
             setNotice({ message: "Daemon GitHub read token saved.", error: false });
           }, error => setNotice({ message: message(error, "Could not save the daemon GitHub read token."), error: true }));
         }} />
       <SettingsAction label="Clear the hosted daemon's GitHub read token." actionLabel="Clear GitHub read token"
-        disabled={locked}
+        disabled={locked || invalidOwner}
         onPress={() => void perform(async () => {
           setGitToken(""); setGitKey(v => v + 1);
-          const result = await saveCredentials({ targetRevision, github_read_token: null });
+          const result = await saveCredentials({ targetRevision, ...scope, github_read_token: null });
           if (!active.current) return;
           applyPresence(result.credential_presence);
           setNotice({ message: "Daemon GitHub read token cleared.", error: false });

@@ -80,6 +80,9 @@ Paseo GitHub read token (optional): lets your Paseo daemon read code.
 
 /// Terminal input. A trait so tests can script a session.
 pub(super) trait Prompt {
+    fn github_owner(&mut self, _field: &str) -> Result<String, CliError> {
+        Ok(String::new())
+    }
     /// Optional Sandbox via file selected by a trusted structured-input caller.
     fn via_profile_text(&mut self) -> Option<String> {
         None
@@ -123,6 +126,9 @@ pub(super) trait Prompt {
 pub(super) struct Terminal;
 
 impl Prompt for Terminal {
+    fn github_owner(&mut self, field: &str) -> Result<String, CliError> {
+        self.line(field, "GitHub resource owner (blank for default)", None)
+    }
     fn note(&mut self, text: &str) {
         eprintln!("\n{text}");
     }
@@ -191,6 +197,8 @@ impl Inputs {
             if !matches!(
                 field.as_str(),
                 "github_token"
+                    | "github_owner"
+                    | "paseo_github_owner"
                     | "git_name"
                     | "git_email"
                     | "op_token"
@@ -254,6 +262,9 @@ impl Drop for Inputs {
 }
 
 impl Prompt for Inputs {
+    fn github_owner(&mut self, field: &str) -> Result<String, CliError> {
+        Ok(self.take(field).unwrap_or_default())
+    }
     fn chatgpt_login(
         &mut self,
         owner: &str,
@@ -350,6 +361,32 @@ pub(super) fn validate_via(value: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+pub(super) fn valid_owner(owner: &str) -> bool {
+    (1..=39).contains(&owner.len())
+        && owner.as_bytes()[0].is_ascii_alphanumeric()
+        && owner
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+pub(super) fn resource_owner(prompt: &mut dyn Prompt, field: &str) -> Result<String, CliError> {
+    let owner = prompt.github_owner(field)?.to_ascii_lowercase();
+    if !owner.is_empty() && !valid_owner(&owner) {
+        return Err(CliError::Usage("Invalid GitHub resource owner".into()));
+    }
+    Ok(owner)
+}
+
+fn owners(value: Option<&Value>) -> Vec<&str> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| valid_owner(s))
+        .collect()
+}
+
 /// Extract only known presence metadata; the manager response also holds pairing secrets.
 pub(super) fn presence(response: &Value) -> Result<Value, CliError> {
     let stored = response
@@ -365,6 +402,8 @@ pub(super) fn presence(response: &Value) -> Result<Value, CliError> {
     let daemon_present = |key: &str| daemon_presence.and_then(|p| p[key].as_bool());
     Ok(json!({
         "stored": stored.is_object(),
+        "github_owners": owners(stored.pointer("/github/owners")),
+        "paseo_github_owners": owners(daemon_presence.and_then(|p| p.get("github_owners"))),
         "codex_login_pending": response["codex_login_pending"] == true,
         "paseo_github_read_token": daemon_present("github_read_token"),
         "paseo_via_profile": daemon_present("via_profile"),
@@ -598,9 +637,14 @@ pub(super) async fn new_profile(
         "git".into(),
         json!({"name": name, "email": email, "ssh_signing_key": key.private}),
     );
+    let owner = resource_owner(prompt, "github_owner")?;
     profile.insert(
         "github".into(),
-        json!({"login": user.login, "token": token}),
+        if owner.is_empty() {
+            json!({"login": user.login, "token": token})
+        } else {
+            json!({"login": user.login, "token": null, "tokens":{(owner):token}})
+        },
     );
     profile.insert(
         "via".into(),
@@ -645,7 +689,19 @@ pub(super) async fn updated_profile(
         }
     }
     prompt.note(GITHUB_HELP);
-    if let Some(token) = prompt.secret("github_token", "New GitHub token")? {
+    let owner = resource_owner(prompt, "github_owner")?;
+    let replacement = prompt.secret("github_token", "New GitHub token")?;
+    if !owner.is_empty() {
+        let token = replacement.ok_or_else(|| {
+            CliError::Usage("Enter a GitHub token or CLEAR for this owner".into())
+        })?;
+        let change = if token == "CLEAR" {
+            Value::Null
+        } else {
+            json!(token)
+        };
+        profile.insert("github".into(), json!({"tokens":{(owner):change}}));
+    } else if let Some(token) = replacement {
         let user = github_user(github_api, &token).await?;
         profile.insert(
             "github".into(),

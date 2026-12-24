@@ -208,8 +208,10 @@ pub(super) async fn run_with_profile(
         None
     };
     let has_daemon = described.get("paseo").is_some_and(Value::is_object);
+    let mut git_owner = String::new();
     let git_token = if !has_daemon || options.update {
         prompt.note(profile::PASEO_GIT_HELP);
+        git_owner = profile::resource_owner(prompt, "paseo_github_owner")?;
         let token = prompt.secret(
             "paseo_github_read_token",
             "Paseo GitHub read token (Enter to skip)",
@@ -220,6 +222,11 @@ pub(super) async fn run_with_profile(
         {
             return Err(CliError::Usage(
                 "the Paseo GitHub read token must be a fine-grained token (github_pat_...)".into(),
+            ));
+        }
+        if token.is_none() && !git_owner.is_empty() {
+            return Err(CliError::Usage(
+                "Enter a daemon token or CLEAR for this owner".into(),
             ));
         }
         token
@@ -268,6 +275,9 @@ pub(super) async fn run_with_profile(
         }
         if let Some(token) = git_token {
             payload["paseo"] = json!({ "github_read_token": if token == "CLEAR" { Value::Null } else { json!(token) } });
+            if !git_owner.is_empty() {
+                payload["paseo"]["github_owner"] = json!(git_owner);
+            }
         }
         if let Some((profile, token)) = daemon_via {
             if payload.get("paseo").is_none() {

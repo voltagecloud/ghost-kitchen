@@ -120,8 +120,12 @@ if (
 const claudeToken = credential("CLAUDE_CODE_OAUTH_TOKEN");
 const codexToken = credential("CODEX_ACCESS_TOKEN");
 if (codexToken && !codexToken.startsWith("at-")) fail("CODEX_ACCESS_TOKEN must be a Codex access token (at-...)");
-const gitToken = credential("GITHUB_READ_TOKEN");
-if (gitToken && !/^github_pat_[A-Za-z0-9_]+$/.test(gitToken)) fail("GITHUB_READ_TOKEN must be a fine-grained GitHub token (github_pat_...)");
+const gitToken = env.GITHUB_READ_TOKEN || "";
+const gitTokens = gitToken.startsWith("{") ? parse("GITHUB_READ_TOKEN") : { "": gitToken };
+if (gitToken && (gitToken.length > 16384 || !Object.keys(gitTokens).length ||
+    Object.entries(gitTokens).some(([owner, token]) =>
+      (owner && !/^[a-z0-9][a-z0-9-]{0,38}$/.test(owner)) ||
+      typeof token !== "string" || !/^github_pat_[A-Za-z0-9_]+$/.test(token)))) fail("GITHUB_READ_TOKEN must be a fine-grained GitHub token (github_pat_...)");
 // A non-empty prefetch manifest needs a token; otherwise private clones fail later as anonymous Git requests.
 if (!gitToken && parse("GITHUB_READ_TOKEN_REPOSITORIES").length > 0) {
   fail("GITHUB_READ_TOKEN_REPOSITORIES lists repositories but GITHUB_READ_TOKEN is absent; private reads would silently fall back to anonymous access");
@@ -277,7 +281,7 @@ write(path.join(env.PASEO_HOME, "server-id"), `${env.PASEO_SERVER_ID}\n`);
 write(path.join(env.PASEO_HOME, "config.json"), `${JSON.stringify(config, null, 2)}\n`);
 write(path.join(env.HOME, ".gitconfig"), [
   '[credential "https://github.com"]', '    helper =', '    helper = !/usr/local/bin/paseo-code credential',
-  '    useHttpPath = true', '[core]', '    hooksPath = /opt/paseo-buzz/no-hooks',
+  '    useHttpPath = true', '[http "https://github.com"]', '    followRedirects = false', '[core]', '    hooksPath = /opt/paseo-buzz/no-hooks',
   '[protocol]', '    allow = never', '[protocol "https"]', '    allow = always',
   '[fetch]', '    recurseSubmodules = false', '[gc]', '    auto = 0', '[maintenance]', '    auto = false', '',
 ].join("\n"));
@@ -298,11 +302,13 @@ case ",$assistant," in *,codex,*) ;; *) unset CODEX_ACCESS_TOKEN ;; esac
 [ ! -e "/etc/paseo-buzz/credentials/codex-login.json" ] || unset CODEX_ACCESS_TOKEN
 unset github_read_token
 # Paseo repository discovery uses the same read-only credential as Git.
-if [ -n "${GITHUB_READ_TOKEN:-}" ]; then
-  export GH_TOKEN="$GITHUB_READ_TOKEN"
-else
-  unset GH_TOKEN
-fi
+unset GH_TOKEN GITHUB_TOKEN
+case "${GITHUB_READ_TOKEN:-}" in
+  github_pat_*) export GH_TOKEN="$GITHUB_READ_TOKEN" ;;
+  '{'*) # Discovery has no owner. Only the explicit default may be used.
+    GH_TOKEN=$(node -e 'process.stdout.write(JSON.parse(process.env.GITHUB_READ_TOKEN)[""] || "")')
+    if [ -n "$GH_TOKEN" ]; then export GH_TOKEN; else unset GH_TOKEN; fi ;;
+esac
 # Block upstream terminal workers, including paired-client terminal requests.
 rm -rf "$PASEO_HOME/terminal-worker"
 ln -s /opt/paseo-buzz/no-terminal-worker "$PASEO_HOME/terminal-worker"

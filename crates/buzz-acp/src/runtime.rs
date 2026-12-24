@@ -97,9 +97,16 @@ fn make_prompt_context(
     // Every environment the agent or its tools receive: the inherited harness
     // environment and persona variables, which hold the values sealed into the
     // MCP env file, and the MCP tool environment's inline values.
+    // The worker Git helper reads the private account file on demand.
+    // Include it in redaction without exporting credentials to child processes.
+    let github = std::env::var_os("BUZZ_GIT_SIGNING_KEY")
+        .map(std::path::PathBuf::from)
+        .and_then(|key| std::fs::read_to_string(key.with_file_name("github-token")).ok())
+        .map(|raw| ("GITHUB_TOKEN".to_owned(), raw));
     let transcript_secrets = crate::transcript::Secrets::collect(
         Some(&config.keys),
         std::env::vars()
+            .chain(github)
             .chain(config.persona_env_vars.iter().cloned())
             .chain(
                 mcp_servers

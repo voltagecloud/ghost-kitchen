@@ -495,3 +495,32 @@ fn pairing_reports_credential_presence_without_values() {
         absent["credential_presence"]
     );
 }
+
+#[test]
+fn daemon_owner_edits_preserve_legacy_default() {
+    let mut env = BTreeMap::from([(
+        GIT_READ_TOKEN_KEY.to_owned(),
+        "github_pat_default".to_owned(),
+    )]);
+    let prior = env.clone();
+    for value in [
+        json!("github_pat_first"),
+        json!("github_pat_second"),
+        Value::Null,
+    ] {
+        let change = DaemonCredentials::parse(Some(
+            &json!({"github_owner":"Example-Org","github_read_token":value}),
+        ))
+        .unwrap()
+        .unwrap();
+        update_git(&mut env, &change).unwrap();
+        assert!(
+            read_tokens(&env)
+                .unwrap()
+                .get("example-org")
+                .map(String::as_str)
+                == value.as_str()
+        );
+    }
+    assert!(env == prior);
+}

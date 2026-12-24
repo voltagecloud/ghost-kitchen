@@ -33,8 +33,10 @@ export const profileFields = [
   ["paseo_op_token", "Paseo read-only vault token", true],
 ] as const;
 
+export const githubOwner = z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/);
+
 const credentials = z.partialRecord(
-  z.enum(profileFields.map(([key]) => key)),
+  z.enum([...profileFields.map(([key]) => key), "github_owner", "paseo_github_owner"] as const),
   z.string().trim().max(16_384),
 ).refine(values => Object.entries(values).every(([key, value]) => key === "via_profile" || key === "paseo_via_profile" || value.length <= 2048), "Credential fields must be 2048 characters or smaller.");
 
@@ -182,6 +184,8 @@ export const accountProfile = z.object({
   paseo_via_profile: z.boolean().nullable().default(null),
   paseo_op_token: z.boolean().nullable().default(null),
   github_login: z.string().nullable(),
+  github_owners: z.array(githubOwner).optional(),
+  paseo_github_owners: z.array(githubOwner).optional(),
   git_name: z.string().nullable(),
   git_email: z.string().nullable(),
   github_token: z.boolean().nullable(),
