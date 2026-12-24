@@ -34,7 +34,8 @@ cat > "$tmp/config.json" <<'JSON'
 }
 JSON
 printf 'fixture-mirror-push-secret\n' > "$tmp/mirror-token"
-chmod 0444 "$tmp/projects.toml" "$tmp/config.json" "$tmp/mirror-token"
+printf 'fixture-repository-secret\n' > "$tmp/repository-token"
+chmod 0444 "$tmp/projects.toml" "$tmp/config.json" "$tmp/mirror-token" "$tmp/repository-token"
 
 flags=(--read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --memory 512m --cpus 1)
 
@@ -53,7 +54,29 @@ other=$(printf 'protocol=https\nhost=github.com\n\n' | /tmp/git-mirror-credentia
 test -z "$other"
 SH
 
-# 2. Boot order-up-server on loopback and verify /api/v1/health responds 200.
+# 2. Git receives a repository's write token for that repository only.
+docker run --rm --network none "${flags[@]}" \
+  --tmpfs '/tmp:rw,exec,nosuid,nodev,uid=10001,gid=10001,mode=0700,size=32m' \
+  -v "$tmp/repository-token:/var/run/repository-token:ro" \
+  -e GITHUB_REPOSITORY_WRITE_TOKEN_FILES=example/other=/missing,example/demo=/var/run/repository-token \
+  --entrypoint /bin/bash "$image" -euo pipefail -c '
+# Run git with the environment that the entrypoint gives the server.
+mkdir /tmp/bin
+printf "#!/bin/sh\nexec env\n" > /tmp/bin/server
+chmod +x /tmp/bin/server
+sed "s#^exec /usr/local/bin/order-up-server#exec /tmp/bin/server#" /usr/local/bin/ci-controller-entrypoint > /tmp/entrypoint
+while IFS= read -r line; do
+  [[ $line == GIT_CONFIG_* || $line == GIT_TERMINAL_PROMPT=* ]] && export "$line"
+done < <(bash /tmp/entrypoint)
+fill() { printf "protocol=https\nhost=%s\npath=%s\n\n" "$1" "$2" | git credential fill 2>/dev/null || true; }
+fill github.com Example/demo.git | grep -qx password=fixture-repository-secret
+for repo in example/demo2.git example/demo/extra evil/demo.git; do
+  test -z "$(fill github.com "$repo" | grep ^password=)"
+done
+test -z "$(fill example.com example/demo.git | grep ^password=)"
+'
+
+# 3. Boot order-up-server on loopback and verify /api/v1/health responds 200.
 id=$(docker run -d --network none "${flags[@]}" \
   --tmpfs '/tmp:rw,exec,nosuid,nodev,uid=10001,gid=10001,mode=0700,size=128m' \
   -v "$tmp/config.json:/etc/order-up/config.json:ro" \

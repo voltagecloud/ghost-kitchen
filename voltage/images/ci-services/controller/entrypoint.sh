@@ -4,6 +4,13 @@ set -euo pipefail
 listen="${ORDER_UP_LISTEN:-127.0.0.1:8741}"
 metrics_listen="${ORDER_UP_METRICS_LISTEN:-127.0.0.1:9090}"
 
+git_configs=0
+git_config() {
+  export "GIT_CONFIG_KEY_$git_configs=$1" "GIT_CONFIG_VALUE_$git_configs=$2"
+  git_configs=$((git_configs + 1))
+  export GIT_CONFIG_COUNT=$git_configs GIT_TERMINAL_PROMPT=0
+}
+
 # Configure a host-scoped git credential helper for MIRROR_PUSH_TOKEN_FILE so
 # internal verify-ref pushes authenticate only to MIRROR_PUSH_HOST and never
 # send the mirror push token to github.com or any other HTTPS host.
@@ -32,12 +39,39 @@ fi
 EOF
   chmod 0700 "$helper"
   export MIRROR_PUSH_HOST="$mirror_host"
-  export GIT_CONFIG_COUNT=2
-  export GIT_CONFIG_KEY_0="credential.https://${mirror_host}:8443.helper"
-  export GIT_CONFIG_VALUE_0="$helper"
-  export GIT_CONFIG_KEY_1="credential.https://${mirror_host}.helper"
-  export GIT_CONFIG_VALUE_1="$helper"
-  export GIT_TERMINAL_PROMPT=0
+  git_config "credential.https://${mirror_host}:8443.helper" "$helper"
+  git_config "credential.https://${mirror_host}.helper" "$helper"
+fi
+
+# Push a rebased branch only to repositories with their own write token. Entries
+# use the same owner/name=/absolute/path format as order-up-server.
+if [[ -n "${GITHUB_REPOSITORY_WRITE_TOKEN_FILES:-}" ]]; then
+  helper="/tmp/github-credential-helper.sh"
+  cat > "$helper" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+[[ ${1:-} == get ]] || exit 0
+proto='' host='' path=''
+while IFS='=' read -r k v; do
+  [[ -n $k ]] || break
+  case $k in
+    protocol) proto=$v ;;
+    host) host=$v ;;
+    path) path=${v%.git} ;;
+  esac
+done
+[[ $proto == https && $host == github.com && -n $path ]] || exit 0
+IFS=, read -ra entries <<< "$GITHUB_REPOSITORY_WRITE_TOKEN_FILES"
+for entry in "${entries[@]}"; do
+  if [[ ${entry%%=*} == "${path,,}" ]]; then
+    printf 'username=x-access-token\npassword=%s\n' "$(tr -d '\r\n' < "${entry#*=}")"
+    exit 0
+  fi
+done
+EOF
+  chmod 0700 "$helper"
+  git_config credential.https://github.com.useHttpPath true
+  git_config credential.https://github.com.helper "$helper"
 fi
 
 # Note: GITHUB_TOKEN_FILE is read directly by order-up-server's HttpGitHubClient
