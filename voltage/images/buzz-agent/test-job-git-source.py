@@ -1,4 +1,7 @@
 """Offline client/provider test for read-only source snapshots. Synthetic repositories only."""
+import email.message
+import urllib.request
+import urllib.response
 import hashlib
 import json
 import os
@@ -166,6 +169,49 @@ with tempfile.TemporaryDirectory() as tmp:
         info.update(override)
         install_source(target, info, pack)
         return info
+
+    # Use real source and target fetches, checking the environment at the process boundary.
+    Local.remotes['example-user/source'] = tf_bare
+    grants = {'example-org': 'target-fixture', 'example-user': 'source-fixture'}
+    mixed = make('mixed', repository='example-org/project', tokens=grants,
+                 sources={'cross': dict(repository='example-user/source', commit=pr_head)})
+    fetched = set()
+
+    def checked_execute(args, env, cwd, *rest, **kwargs):
+        if 'GH_TOKEN' in env:
+            owner = 'example-user' if tf_bare.as_uri() in args else 'example-org'
+            assert env['GH_TOKEN'] == grants[owner]
+            assert 'credential.useHttpPath=true' in args
+            assert sha(cwd, 'config', '--get', 'http.followRedirects') == 'false'
+            fetched.add(owner)
+        return lib['execute'](args, env, cwd, *rest, **kwargs)
+
+    with patch.dict(Forge.git.__globals__, execute=checked_execute):
+        fetch_source(mixed, 'cross', root / 'mixed-out')
+        mixed.fetch('main')
+    assert fetched == set(grants)
+
+    # Simulate HTTPS below urllib's redirect handler. Even same-host redirects
+    # must not replay the Authorization header against another repository.
+    requests = []
+
+    def respond(handler, request):
+        owner = request.full_url.split('/')[4]
+        requests.append(owner)
+        assert request.get_header('Authorization') == 'Bearer ' + grants[owner]
+        headers = email.message.Message()
+        redirect = owner == 'example-org'
+        if redirect:
+            headers['Location'] = 'https://api.github.com/repos/example-user/source'
+        response = urllib.response.addinfourl(io.BytesIO(b'{}'), headers, request.full_url,
+                                              302 if redirect else 200)
+        response.msg = 'Found' if redirect else 'OK'
+        return response
+
+    with patch.object(urllib.request.HTTPSHandler, 'https_open', respond):
+        refused(Forge.api, mixed, 'repos/example-org/project')
+        assert Forge.api(mixed, 'repos/example-user/source') == {}
+    assert requests == ['example-org', 'example-user']
 
     forge = make('main', sources=sources)
     status = forge.dispatch({'action': 'status'}, b'', tempfile.TemporaryFile())
