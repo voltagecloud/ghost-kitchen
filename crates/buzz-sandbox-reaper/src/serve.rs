@@ -18,7 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use buzz_backend_kubernetes::provider;
 use buzz_backend_kubernetes::wire::Response;
-use buzz_session_control::{build_reply, Op, Reply, KIND};
+use buzz_session_control::{build_reply, ManagerError, Op, Reply, ReplyStatus, KIND};
 use buzz_ws_client::{NostrWsConnection, RelayMessage, WsClientError};
 use clap::Args;
 use futures_util::FutureExt;
@@ -504,8 +504,15 @@ impl Session<'_> {
                 op,
                 response,
             } => {
-                tracing::info!(event_id = %to.event, op = op.map(Op::as_str),
-                    code = response["code"].as_str(), "answered a request");
+                let code = ManagerError::from_reply_value(&response)
+                    .and_then(ManagerError::into_code)
+                    .map(|code| code.metric_label());
+                tracing::info!(
+                    event_id = %to.event,
+                    op = op.map(Op::as_str),
+                    code,
+                    "answered a request"
+                );
                 reply(self.manager, to, &Reply::done(request_id, response))
             }
             Admission::Joined { to, request_id, op } => {
@@ -549,8 +556,19 @@ async fn execute(
                 "the session manager failed while running the request",
             ))
         });
-    tracing::info!(event_id = %first.event, op = op.as_str(), ok = response["ok"].as_bool(),
-        code = response["code"].as_str(), "finished a request");
+    let status = ReplyStatus::from_value(&response);
+    let ok = status.as_ref().map(|s| matches!(s, ReplyStatus::Ok));
+    let code = match status {
+        Some(ReplyStatus::Refused(error)) => error.into_code().map(|code| code.metric_label()),
+        _ => None,
+    };
+    tracing::info!(
+        event_id = %first.event,
+        op = op.as_str(),
+        ok,
+        code,
+        "finished a request"
+    );
     let response = Arc::new(response);
     for waiter in manager.complete(&key, Arc::clone(&response), Timestamp::now()) {
         let done = Reply::done(request_id.clone(), (*response).clone());

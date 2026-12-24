@@ -54,6 +54,8 @@ pub mod private_managed_agent;
 pub mod proactivity;
 /// Canonical relay runtime identities.
 pub mod relay;
+/// Typed NIP-01 relay refusal reasons shared by relay producers and clients.
+pub mod relay_refusal;
 /// NIP-SM Shared Agent Memory — slug grammar, ACL scope validation, explicitness
 /// precedence, cascading withdrawal, and repeat-correction primitives.
 pub mod shared_memory;
@@ -78,6 +80,10 @@ pub use error::VerificationError;
 pub use event::StoredEvent;
 pub use nostr::{Event, EventId, Filter, Keys, Kind, PublicKey};
 pub use presence::PresenceStatus;
+pub use relay_refusal::{
+    AuthRequiredRefusal, OtherRelayRefusal, RateLimitReason, RateLimitedRefusal, RelayRefusal,
+    RestrictedReason, RestrictedRefusal,
+};
 pub use tenant::{normalize_host, CommunityId, TenantContext};
 pub use verification::verify_event;
 pub use write_ack::{DuplicateAck, RelayWriteAck, WriteAckMessage, WriteAckResponse};

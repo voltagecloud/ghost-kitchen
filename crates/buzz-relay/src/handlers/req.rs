@@ -77,9 +77,9 @@ pub(crate) async fn handle_req_consistent(
         match conn.auth_state_snapshot() {
             AuthState::Authenticated(ctx) => {
                 if !ctx.scopes.is_empty() && !ctx.scopes.contains(&Scope::MessagesRead) {
-                    conn.send(RelayMessage::notice("restricted: insufficient scope"));
-                    super::close::refuse(&sub_id, "restricted: insufficient scope", &conn, &state)
-                        .await;
+                    let reason = buzz_core::RelayRefusal::insufficient_scope().to_wire();
+                    conn.send(RelayMessage::notice(&reason));
+                    super::close::refuse(&sub_id, &reason, &conn, &state).await;
                     access.deny("insufficient_scope");
                     return;
                 }
@@ -106,8 +106,8 @@ pub(crate) async fn handle_req_consistent(
                 conn.send(RelayMessage::notice(
                     "auth-required: authenticate before subscribing",
                 ));
-                super::close::refuse(&sub_id, "auth-required: not authenticated", &conn, &state)
-                    .await;
+                let reason = buzz_core::RelayRefusal::not_authenticated().to_wire();
+                super::close::refuse(&sub_id, &reason, &conn, &state).await;
                 access.deny("auth_required");
                 return;
             }
@@ -257,7 +257,8 @@ pub(crate) async fn handle_req_consistent(
         .as_ref()
         .is_some_and(|authorized| authorized.is_empty())
     {
-        super::close::refuse(&sub_id, "restricted: not a channel member", &conn, &state).await;
+        let reason = buzz_core::RelayRefusal::not_channel_member().to_wire();
+        super::close::refuse(&sub_id, &reason, &conn, &state).await;
         access.deny("not_channel_member");
         return;
     }

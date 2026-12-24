@@ -13,7 +13,7 @@ use buzz_backend_kubernetes::lifecycle::{
 use buzz_backend_kubernetes::provider::{
     stop_named_generation, BindObserver, DeployedSandbox, SandboxOptions, StopState, SwarmMeta,
 };
-use buzz_session_control::swarm::NotifyMode;
+use buzz_session_control::{swarm::NotifyMode, ManagerError, RefusalCode};
 use buzz_ws_client::NostrWsConnection;
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::{api::ListParams, core::DynamicObject, Api, ResourceExt};
@@ -1197,19 +1197,27 @@ pub(super) async fn finalize_worker_launch(
         .map(|d| d.generation.clone())
         .or(observed_generation)
         .or_else(|| response["generation"].as_str().map(str::to_owned));
-    let code = response["code"]
-        .as_str()
-        .unwrap_or("launch_failed")
-        .to_owned();
-    let retryable = is_retryable_launch_failure(&response, &code) && attempts < MAX_LAUNCH_ATTEMPTS;
+    let parsed_error = ManagerError::from_reply_value(&response);
+    let refusal_code = parsed_error
+        .as_ref()
+        .and_then(ManagerError::code)
+        .unwrap_or(&RefusalCode::LaunchFailed);
+    let retryable = parsed_error
+        .as_ref()
+        .is_some_and(is_retryable_launch_failure)
+        && attempts < MAX_LAUNCH_ATTEMPTS;
+    let code = refusal_code.as_str().to_owned();
     if !ok {
         tracing::warn!(
             swarm_id = %swarm.swarm_id,
             worker = %worker.roster_name,
-            code = %code,
+            code = refusal_code.metric_label(),
             retryable,
             attempts,
-            error = response["error"].as_str().unwrap_or(""),
+            error = parsed_error
+                .as_ref()
+                .and_then(ManagerError::error_message)
+                .unwrap_or(""),
             "swarm worker launch failed"
         );
     }
@@ -1372,21 +1380,22 @@ pub(super) async fn finalize_worker_launch(
     }
 }
 
-pub(crate) fn is_retryable_launch_failure(response: &Value, code: &str) -> bool {
-    if response["retryable"] == false {
+pub(crate) fn is_retryable_launch_failure(error: &ManagerError) -> bool {
+    let ManagerError::Refused(refusal) = error else {
+        // An indeterminate write may already have launched the worker.
         return false;
-    }
-    matches!(
-        code,
-        "work_account_busy"
-            | "work_account_store_failed"
-            | "launch_store_failed"
-            | "manager_busy"
-            | "sandbox_not_ready"
-            | "pod_not_created"
-            | "launch_timeout"
-            | "quota_exceeded"
-    ) || response["retryable"] == true
+    };
+    refusal.retryable.unwrap_or(matches!(
+        refusal.code,
+        RefusalCode::WorkAccountBusy
+            | RefusalCode::WorkAccountStoreFailed
+            | RefusalCode::LaunchStoreFailed
+            | RefusalCode::ManagerBusy
+            | RefusalCode::SandboxNotReady
+            | RefusalCode::PodNotCreated
+            | RefusalCode::LaunchTimeout
+            | RefusalCode::QuotaExceeded
+    ))
 }
 
 async fn load_persona_identity(

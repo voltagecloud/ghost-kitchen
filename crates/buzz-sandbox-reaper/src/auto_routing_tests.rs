@@ -529,7 +529,7 @@ async fn an_exhausted_automatic_list_refuses_with_the_reset() {
         owner().public_key(),
         &id('a'),
         crate::marks::Mark {
-            limit: "usage_limit".into(),
+            limit: crate::marks::LimitKind::UsageLimit,
             until: now + 3600,
         },
         None,

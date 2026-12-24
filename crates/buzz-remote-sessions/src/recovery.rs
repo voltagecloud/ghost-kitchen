@@ -3,6 +3,7 @@
 //! `remoteAgentSession.ts` and `remoteSessionRecoveryPrompts.ts`.
 
 use std::collections::VecDeque;
+use std::fmt;
 
 use crate::{SessionError, SessionScope};
 
@@ -17,26 +18,116 @@ pub enum RecoveryKind {
     Ending,
 }
 
+/// Typed provider refusal code parsed once from [`SessionError::code`].
+/// Unknown codes from newer providers map to [`Self::Unknown`] rather than
+/// falling back to English phrase matching.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryCode {
+    /// A live session already exists for this thread (`session_active`).
+    SessionActive,
+    /// The live session was launched with different settings (`config_differs`).
+    ConfigDiffers,
+    /// The session is still draining (`session_ending`).
+    SessionEnding,
+    /// The session ended (`session_ended`).
+    SessionEnded,
+    /// The bound Pod exited (`pod_ended`).
+    PodEnded,
+    /// The bound Pod was replaced (`pod_replaced`).
+    PodReplaced,
+    /// The session is not running (`session_not_running`).
+    SessionNotRunning,
+    /// Initial credential binding expired (`binding_expired`).
+    BindingExpired,
+    /// A prior recovery was interrupted (`recovery_interrupted`).
+    RecoveryInterrupted,
+    /// No verified checkpoint is available (`no_checkpoint`).
+    NoCheckpoint,
+    /// No ended session exists to recover (`no_ended_session`).
+    NoEndedSession,
+    /// Any other non-empty refusal code from a newer provider.
+    Unknown(String),
+}
+
+impl RecoveryCode {
+    /// Parse a non-empty provider refusal code string. Returns `None` for an
+    /// empty string so there is no empty-string sentinel.
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.is_empty() {
+            return None;
+        }
+        Some(match raw {
+            "session_active" => Self::SessionActive,
+            "config_differs" => Self::ConfigDiffers,
+            "session_ending" => Self::SessionEnding,
+            "session_ended" => Self::SessionEnded,
+            "pod_ended" => Self::PodEnded,
+            "pod_replaced" => Self::PodReplaced,
+            "session_not_running" => Self::SessionNotRunning,
+            "binding_expired" => Self::BindingExpired,
+            "recovery_interrupted" => Self::RecoveryInterrupted,
+            "no_checkpoint" => Self::NoCheckpoint,
+            "no_ended_session" => Self::NoEndedSession,
+            other => Self::Unknown(other.to_owned()),
+        })
+    }
+
+    /// Exact wire code spelling, preserving the provider's string for
+    /// [`Self::Unknown`].
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::SessionActive => "session_active",
+            Self::ConfigDiffers => "config_differs",
+            Self::SessionEnding => "session_ending",
+            Self::SessionEnded => "session_ended",
+            Self::PodEnded => "pod_ended",
+            Self::PodReplaced => "pod_replaced",
+            Self::SessionNotRunning => "session_not_running",
+            Self::BindingExpired => "binding_expired",
+            Self::RecoveryInterrupted => "recovery_interrupted",
+            Self::NoCheckpoint => "no_checkpoint",
+            Self::NoEndedSession => "no_ended_session",
+            Self::Unknown(raw) => raw.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for RecoveryCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The action `error` asks for, if any. The provider's refusal code decides;
-/// phrase matching applies only when there is no code, for providers that
-/// predate codes.
+/// [`legacy_recovery_kind_from_message`] applies only when there is no code,
+/// for providers that predate refusal codes.
 pub fn recovery_kind(error: &SessionError) -> Option<RecoveryKind> {
-    if let Some(code) = &error.code {
-        return match code.as_str() {
-            "session_active" | "config_differs" => Some(RecoveryKind::EndFirst),
-            "session_ending" => Some(RecoveryKind::Ending),
-            "session_ended"
-            | "pod_ended"
-            | "pod_replaced"
-            | "session_not_running"
-            | "binding_expired"
-            | "recovery_interrupted"
-            | "no_checkpoint"
-            | "no_ended_session" => Some(RecoveryKind::Recover),
-            _ => None,
+    if let Some(raw_code) = &error.code {
+        return match RecoveryCode::parse(raw_code) {
+            Some(RecoveryCode::SessionActive | RecoveryCode::ConfigDiffers) => {
+                Some(RecoveryKind::EndFirst)
+            }
+            Some(RecoveryCode::SessionEnding) => Some(RecoveryKind::Ending),
+            Some(
+                RecoveryCode::SessionEnded
+                | RecoveryCode::PodEnded
+                | RecoveryCode::PodReplaced
+                | RecoveryCode::SessionNotRunning
+                | RecoveryCode::BindingExpired
+                | RecoveryCode::RecoveryInterrupted
+                | RecoveryCode::NoCheckpoint
+                | RecoveryCode::NoEndedSession,
+            ) => Some(RecoveryKind::Recover),
+            Some(RecoveryCode::Unknown(_)) | None => None,
         };
     }
-    let message = error.message.to_lowercase();
+    legacy_recovery_kind_from_message(&error.message)
+}
+
+/// Legacy English-phrase decoder used only when a pre-code provider omitted
+/// `error.code`.
+fn legacy_recovery_kind_from_message(message: &str) -> Option<RecoveryKind> {
+    let message = message.to_lowercase();
     if message.contains("end it first") || message.contains("end the session") {
         return Some(RecoveryKind::EndFirst);
     }
@@ -57,10 +148,19 @@ pub fn recovery_kind(error: &SessionError) -> Option<RecoveryKind> {
 /// Whether recovery may offer the checkpoint: not when the provider said
 /// there is no verified checkpoint or no ended session to restore.
 pub fn offers_checkpoint(error: &SessionError) -> bool {
-    if let Some(code) = &error.code {
-        return code != "no_checkpoint" && code != "no_ended_session";
+    if let Some(raw_code) = &error.code {
+        return !matches!(
+            RecoveryCode::parse(raw_code),
+            Some(RecoveryCode::NoCheckpoint | RecoveryCode::NoEndedSession)
+        );
     }
-    let message = error.message.to_lowercase();
+    legacy_offers_checkpoint_from_message(&error.message)
+}
+
+/// Legacy English-phrase decoder for checkpoint availability on pre-code
+/// providers.
+fn legacy_offers_checkpoint_from_message(message: &str) -> bool {
+    let message = message.to_lowercase();
     !(message.contains("no verified checkpoint") || message.contains("no ended session exists"))
 }
 

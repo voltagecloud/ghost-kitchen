@@ -637,14 +637,29 @@ async fn rejects_foreign_trigger_signer_and_unregistered_persona() {
 
 #[test]
 fn retryable_classification_and_limits_validation() {
-    assert!(is_retryable_launch_failure(
-        &json!({"ok": false, "code": "work_account_busy"}),
-        "work_account_busy"
-    ));
-    assert!(!is_retryable_launch_failure(
-        &json!({"ok": false, "code": "work_account_revoked", "retryable": false}),
-        "work_account_revoked"
-    ));
+    for (wire, expected) in [
+        (json!({"ok": false, "code": "work_account_busy"}), true),
+        (
+            json!({"ok": false, "code": "work_account_revoked", "retryable": false}),
+            false,
+        ),
+        (
+            json!({"ok": false, "code": "work_account_busy", "retryable": false}),
+            false,
+        ),
+        (
+            json!({"ok": false, "code": "future_code", "retryable": true}),
+            true,
+        ),
+        (json!({"ok": false, "code": "future_code"}), false),
+        (
+            json!({"ok": false, "code": "manager_busy", "write_indeterminate": true}),
+            false,
+        ),
+    ] {
+        let error = buzz_session_control::ManagerError::from_reply_value(&wire).unwrap();
+        assert_eq!(is_retryable_launch_failure(&error), expected, "{wire}");
+    }
     let defaults = SwarmLimits::default();
     assert!(defaults.is_valid());
     let summary = format_fan_in_summary(&store::SwarmRecord {

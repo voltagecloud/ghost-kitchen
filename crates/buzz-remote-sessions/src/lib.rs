@@ -33,8 +33,8 @@ pub use provider::{
     ProviderInfo, StopState, PROTOCOL_VERSION,
 };
 pub use recovery::{
-    offers_checkpoint, recovery_kind, RecoveryKind, RecoveryPrompt, RecoveryPromptKey,
-    RecoveryPrompts, MAX_RECOVERY_PROMPTS,
+    offers_checkpoint, recovery_kind, RecoveryCode, RecoveryKind, RecoveryPrompt,
+    RecoveryPromptKey, RecoveryPrompts, MAX_RECOVERY_PROMPTS,
 };
 pub use scope::{assert_expected_relay_scope, assert_expected_signer, relay_http_base_url};
 pub use session::{

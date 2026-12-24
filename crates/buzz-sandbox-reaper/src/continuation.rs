@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_backend_kubernetes::lifecycle::{self, Lifecycle};
+use buzz_session_control::{ManagerError, RefusalCode, ReplyStatus};
 use futures_util::future::BoxFuture;
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::{api::ListParams, core::DynamicObject, Api};
@@ -36,7 +37,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::manager::{Developer, Manager};
-use crate::marks::{self, Mark};
+use crate::marks::{self, LimitKind, Mark};
 use crate::mobile_launch::{relay_endpoint, Registration, Start};
 use crate::routing::{Provider, Refusal};
 use crate::work_accounts::Store;
@@ -80,7 +81,7 @@ pub(crate) struct Stopped {
     pub(crate) agent: PublicKey,
     pub(crate) channel: String,
     pub(crate) root: String,
-    pub(crate) limit: String,
+    pub(crate) limit: LimitKind,
     pub(crate) resets_at: Option<i64>,
     pub(crate) floor: u64,
     /// The stopped Pod's ServiceAccount: whether it ran deny-only.
@@ -130,8 +131,8 @@ impl Stopped {
             .message
             .as_deref()?;
         let record = lifecycle::account_limit_record(message)?;
-        let limit = record["limit"].as_str()?;
-        if !matches!(limit, "usage_limit" | "out_of_credits") {
+        let limit = LimitKind::parse(record["limit"].as_str()?)?;
+        if !matches!(limit, LimitKind::UsageLimit | LimitKind::OutOfCredits) {
             return None;
         }
         let annotations = pod.metadata.annotations.as_ref()?;
@@ -146,7 +147,7 @@ impl Stopped {
             agent: PublicKey::from_hex(annotations.get(lifecycle::ANNOTATION_PUBKEY_FULL)?).ok()?,
             channel: annotations.get(lifecycle::CHANNEL)?.clone(),
             root: annotations.get(lifecycle::THREAD)?.clone(),
-            limit: limit.to_owned(),
+            limit,
             resets_at: record["resets_at"].as_i64(),
             floor: record["floor"].as_u64()?,
             service_account: pod
@@ -407,9 +408,9 @@ pub(crate) async fn continue_thread(
     };
     // Out of credits without a reported reset has no end to name: the mark
     // is a backoff, not a reset.
-    let what = match (stopped.limit.as_str(), reported) {
-        (marks::OUT_OF_CREDITS, None) => "is out of credits".to_owned(),
-        (marks::OUT_OF_CREDITS, Some(_)) => {
+    let what = match (&stopped.limit, reported) {
+        (LimitKind::OutOfCredits, None) => "is out of credits".to_owned(),
+        (LimitKind::OutOfCredits, Some(_)) => {
             format!("is out of credits until {}", reset_text(until, now))
         }
         _ => format!("is at its usage limit until {}", reset_text(until, now)),
@@ -511,27 +512,42 @@ pub(crate) async fn continue_thread(
         let reply = manager
             .run_launch(developer, owner, stopped.agent, launch)
             .await;
-        if reply["ok"] == true {
+        let status = ReplyStatus::from_value(&reply);
+        if matches!(status, Some(ReplyStatus::Ok)) {
             return Outcome::Continued;
         }
-        let code = reply["code"].as_str().unwrap_or_default();
-        if code == "no_checkpoint" && mode == "checkpoint" {
+        let error = match status {
+            Some(ReplyStatus::Refused(error)) => Some(error),
+            _ => None,
+        };
+        let code = error.as_ref().and_then(ManagerError::code);
+        if code == Some(&RefusalCode::NoCheckpoint) && mode == "checkpoint" {
             mode = "fresh";
             continue;
         }
         // The stopped session had ended, so a live, ending or later-ended
         // session is one another path started.
-        if matches!(code, "session_active" | "session_ending" | "session_ended") {
+        if matches!(
+            code,
+            Some(
+                RefusalCode::SessionActive | RefusalCode::SessionEnding | RefusalCode::SessionEnded
+            )
+        ) {
             tracing::info!(
-                code,
+                code = code.map(RefusalCode::metric_label).unwrap_or_default(),
                 "usage-limit continuation: the thread was restarted elsewhere"
             );
             return Outcome::Elsewhere;
         }
-        if !(code == "session_deleting" || retryable(&reply))
-            || started.elapsed() >= pacing.deadline
-        {
-            tracing::warn!(code, "usage-limit continuation did not start");
+        let deleting = code == Some(&RefusalCode::SessionDeleting);
+        let can_retry = error
+            .as_ref()
+            .is_some_and(|e| e.is_retryable() == Some(true));
+        if !(deleting || can_retry) || started.elapsed() >= pacing.deadline {
+            tracing::warn!(
+                code = code.map(RefusalCode::metric_label).unwrap_or_default(),
+                "usage-limit continuation did not start"
+            );
             return failed().await;
         }
         tokio::time::sleep(pacing.retry).await;
@@ -578,16 +594,17 @@ const RETRY_TEXT: &str =
     "I could not continue this thread on another account. Mention me again to retry.";
 
 fn retryable(reply: &Value) -> bool {
-    reply["retryable"] == true
+    ManagerError::from_reply_value(reply).is_some_and(|e| e.is_retryable() == Some(true))
 }
 
 /// The notice for a resolution that found no account. A final routing
 /// refusal shows its fixed text; every account exhausted shows the
 /// earliest reset.
 fn refusal_text(reply: &Value, now: u64) -> String {
-    let code = reply["code"].as_str().unwrap_or_default();
-    if code == "work_accounts_exhausted" {
-        return match reply["resets_at"].as_u64() {
+    let error = ManagerError::from_reply_value(reply);
+    let code = error.as_ref().and_then(ManagerError::code);
+    if code == Some(&RefusalCode::WorkAccountsExhausted) {
+        return match error.as_ref().and_then(ManagerError::resets_at) {
             Some(reset) => format!(
                 "Every work account in this worker's list is at its usage limit. The earliest reset is {}. Mention me again after that.",
                 reset_text(reset, now)
@@ -598,7 +615,7 @@ fn refusal_text(reply: &Value, now: u64) -> String {
     if let Some(message) = crate::connectors::notice(reply) {
         return format!("I could not continue: {message}");
     }
-    match Refusal::notice(code) {
+    match code.and_then(Refusal::notice) {
         Some(text) => format!("I could not continue: {text}"),
         None => RETRY_TEXT.into(),
     }

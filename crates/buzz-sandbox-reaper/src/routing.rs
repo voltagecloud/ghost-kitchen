@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use buzz_backend_kubernetes::{lifecycle, provider::Target, wire};
 use buzz_session_control::work_accounts::{Entry, Fallback, Pool, Route, Selector, Status};
+use buzz_session_control::{ManagerError, RefusalCode};
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::{
     api::{ListParams, PostParams},
@@ -329,13 +330,17 @@ impl Refusal {
 
     /// The fixed, sanitized reason a final refusal `code` shows in a thread.
     /// `None` for a code that is not a final routing refusal.
-    pub(crate) fn notice(code: &str) -> Option<&'static str> {
+    pub(crate) fn notice(code: &RefusalCode) -> Option<&'static str> {
         Self::ALL
             .iter()
             .filter(|refusal| !refusal.retryable())
             .map(Self::parts)
-            .find(|(known, _)| *known == code)
+            .find(|(known, _)| known == code)
             .map(|(_, text)| text)
+    }
+
+    pub(crate) fn code(&self) -> RefusalCode {
+        self.parts().0
     }
 
     fn retryable(&self) -> bool {
@@ -356,45 +361,45 @@ impl Refusal {
         reply
     }
 
-    pub(crate) fn parts(&self) -> (&'static str, &'static str) {
+    pub(crate) fn parts(&self) -> (RefusalCode, &'static str) {
         match self {
-            Self::Disabled => ("work_account_routing_disabled",
+            Self::Disabled => (RefusalCode::WorkAccountRoutingDisabled,
                 "This worker uses work accounts, and routing is not enabled on this Sandbox manager. Ask the operator to turn it on, or set this worker to its developer profile in Ghost Kitchen Setup."),
-            Self::NeedsThread => ("work_account_needs_thread",
+            Self::NeedsThread => (RefusalCode::WorkAccountNeedsThread,
                 "A worker that uses work accounts starts only in a Buzz thread."),
-            Self::Unknown => ("work_account_unavailable",
+            Self::Unknown => (RefusalCode::WorkAccountUnavailable,
                 "A work account in this worker's list no longer exists. Update the list in Ghost Kitchen Setup."),
-            Self::ProviderMismatch => ("work_account_provider_mismatch",
+            Self::ProviderMismatch => (RefusalCode::WorkAccountProviderMismatch,
                 "A work account in this worker's list belongs to another provider. Update the list in Ghost Kitchen Setup."),
-            Self::Revoked => ("work_account_revoked",
+            Self::Revoked => (RefusalCode::WorkAccountRevoked,
                 "A work account in this worker's list was revoked. Update the list in Ghost Kitchen Setup."),
-            Self::OnHold => ("work_account_on_hold",
+            Self::OnHold => (RefusalCode::WorkAccountOnHold,
                 "The provider put a work account in this worker's list on hold. Reconnect it in Ghost Kitchen Setup."),
-            Self::NotEnrolled => ("work_account_not_enrolled",
+            Self::NotEnrolled => (RefusalCode::WorkAccountNotEnrolled,
                 "A work account in this worker's list has no enrolled sign-in. Finish connecting it in Ghost Kitchen Setup."),
-            Self::Exhausted(_) => ("work_accounts_exhausted",
+            Self::Exhausted(_) => (RefusalCode::WorkAccountsExhausted,
                 "Every work account in this worker's list is at its usage limit."),
-            Self::Undeliverable => ("work_account_unsupported",
+            Self::Undeliverable => (RefusalCode::WorkAccountUnsupported,
                 "This Sandbox manager cannot start this provider's work account yet."),
-            Self::RelayMismatch => ("work_account_relay_mismatch",
+            Self::RelayMismatch => (RefusalCode::WorkAccountRelayMismatch,
                 "This worker uses work accounts on another relay address. Deploy it with its registered relay address."),
-            Self::PoolUnavailable => ("work_accounts_pool_unavailable",
+            Self::PoolUnavailable => (RefusalCode::WorkAccountsPoolUnavailable,
                 "This worker selects from your work account pool, and no ready account in the pool matches. Add or reconnect an account, or change the pool, in Ghost Kitchen Setup."),
-            Self::OwnerOnly => ("work_account_owner_only",
+            Self::OwnerOnly => (RefusalCode::WorkAccountOwnerOnly,
                 "This worker's subscription serves only its owner's own requests, and no other work account in its list can take this one."),
-            Self::ClaudeDisabled => ("work_account_claude_disabled",
+            Self::ClaudeDisabled => (RefusalCode::WorkAccountClaudeDisabled,
                 "This worker uses a Claude subscription, and Claude subscription routing is not enabled on this Sandbox manager."),
-            Self::Busy => ("work_account_busy",
+            Self::Busy => (RefusalCode::WorkAccountBusy,
                 "Another thread has reserved this worker's Claude subscription. Wait for it to finish or choose another available worker."),
-            Self::ContinuationChanged => ("work_account_continuation_changed",
+            Self::ContinuationChanged => (RefusalCode::WorkAccountContinuationChanged,
                 "Work account routing changed while the thread was waiting. Mention the worker again to start it."),
-            Self::Inventory => ("work_account_apps_unknown",
+            Self::Inventory => (RefusalCode::WorkAccountAppsUnknown,
                 "I couldn't verify connector access on your available Codex accounts. Retry or check the account connection in Ghost Kitchen Setup."),
-            Self::MissingApps => ("work_account_apps_missing",
+            Self::MissingApps => (RefusalCode::WorkAccountAppsMissing,
                 "No available Codex account in your routing pool has all the requested apps enabled and accessible. Check the connections in Codex or split the request by app."),
-            Self::AutoUnavailable => ("work_accounts_auto_unavailable",
+            Self::AutoUnavailable => (RefusalCode::WorkAccountsAutoUnavailable,
                 "This worker uses your work accounts automatically, and none of them is ready. Connect or reconnect an account in Ghost Kitchen Setup, or set this worker to its developer profile there."),
-            Self::Store => ("work_account_store_failed",
+            Self::Store => (RefusalCode::WorkAccountStoreFailed,
                 "Work account routing could not be read or updated; retry."),
         }
     }
@@ -1004,8 +1009,11 @@ pub(crate) async fn resolve_binding_with_apps(
                 pool
             }
             Err(reply) => {
+                let code = ManagerError::reply_code(&reply).map(|code| code.metric_label());
                 tracing::warn!(
-                    namespace, elapsed_ms, code = reply["code"].as_str(),
+                    namespace,
+                    elapsed_ms,
+                    code,
                     check = %reply["connector_check"],
                     "connector routing refused launch"
                 );
@@ -1282,7 +1290,7 @@ async fn repin(
     pin.provider = route.provider;
     pin.account = route.account;
     pin.model = route.model;
-    pin.reason = "usage_limit".into();
+    pin.reason = crate::marks::LimitKind::UsageLimit.as_str().into();
     pin.pinned_at = now;
     let mut next = Secret {
         metadata: secret.metadata.clone(),

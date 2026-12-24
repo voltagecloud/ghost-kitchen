@@ -939,7 +939,7 @@ impl ChannelWrite {
     }
 }
 
-const NOT_A_CHANNEL_MEMBER: &str = "restricted: not a channel member";
+const NOT_A_CHANNEL_MEMBER: &str = buzz_core::RelayRefusal::NOT_CHANNEL_MEMBER_WIRE;
 const MEMBERS_ONLY_POSTING: &str = "restricted: only members can post in this channel";
 const GATEWAY_OWNER_READ_ONLY: &str =
     "restricted: read-only in this channel: the gateway's owner cannot post here";

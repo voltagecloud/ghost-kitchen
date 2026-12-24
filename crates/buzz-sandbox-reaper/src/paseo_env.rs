@@ -17,7 +17,7 @@ pub(super) fn read_env(secret: &Secret) -> Result<BTreeMap<String, String>, Fail
                 .map(|(key, value)| {
                     String::from_utf8(value.0.clone())
                         .map(|value| (key.clone(), value))
-                        .map_err(|_| Failed("invalid_secret"))
+                        .map_err(|_| Failed(RefusalCode::InvalidSecret))
                 })
                 .collect()
         },
@@ -47,7 +47,7 @@ pub(super) fn daemon_env(
             && key != VIA_PROFILE_KEY
             && key != OP_TOKEN_KEY
     }) {
-        return Err(Failed("unsupported_secret_key"));
+        return Err(Failed(RefusalCode::UnsupportedSecretKey));
     }
     if existing {
         // A partial Secret cannot identify which generated identity the owner
@@ -57,7 +57,7 @@ pub(super) fn daemon_env(
             .any(|(_, key)| !env.contains_key(*key))
             || !env.contains_key(GATEWAY_KEY)
         {
-            return Err(Failed("invalid_pairing"));
+            return Err(Failed(RefusalCode::InvalidPairing));
         }
     } else {
         let generated = generate()?;
@@ -75,7 +75,7 @@ pub(super) fn daemon_env(
     match (env.get(VIA_PROFILE_KEY), env.get(OP_TOKEN_KEY)) {
         (None, None) => {}
         (Some(profile), Some(token)) if valid_via_pair(profile, token) => {}
-        _ => return Err(Failed("invalid_daemon_via_pair")),
+        _ => return Err(Failed(RefusalCode::InvalidDaemonViaPair)),
     }
     // Validate the saved values, including public/secret key consistency.
     pairing(&env, RELAY_ENDPOINT)?;
@@ -107,7 +107,7 @@ pub(super) fn pairing(env: &BTreeMap<String, String>, endpoint: &str) -> Result<
     let text = |key: &str| {
         env.get(key)
             .map(String::as_str)
-            .ok_or(Failed("invalid_pairing"))
+            .ok_or(Failed(RefusalCode::InvalidPairing))
     };
     let password = text("PASEO_PASSWORD")?;
     let server_id = text("PASEO_SERVER_ID")?;
@@ -118,17 +118,17 @@ pub(super) fn pairing(env: &BTreeMap<String, String>, endpoint: &str) -> Result<
             .strip_prefix("srv_")
             .is_none_or(|id| !URL_SAFE_NO_PAD.decode(id).is_ok_and(|raw| raw.len() == 9))
     {
-        return Err(Failed("invalid_pairing"));
+        return Err(Failed(RefusalCode::InvalidPairing));
     }
     let pair: Value = serde_json::from_str(text("PASEO_DAEMON_KEYPAIR")?)
-        .map_err(|_| Failed("invalid_pairing"))?;
+        .map_err(|_| Failed(RefusalCode::InvalidPairing))?;
     let secret: [u8; 32] = pair["secretKeyB64"]
         .as_str()
         .and_then(|secret| STANDARD.decode(secret).ok())
         .and_then(|raw| raw.try_into().ok())
-        .ok_or(Failed("invalid_pairing"))?;
+        .ok_or(Failed(RefusalCode::InvalidPairing))?;
     if pair != keypair(&secret) {
-        return Err(Failed("invalid_pairing"));
+        return Err(Failed(RefusalCode::InvalidPairing));
     }
     let key = super::identity::parse_gateway(text(GATEWAY_KEY)?)?;
     let mut reply = json!({

@@ -134,12 +134,12 @@ async fn send_admission_result(
     let (reason, label, logged) = match result {
         Ok(()) => return Ok(()),
         Err(AdmissionError::Exceeded { reset_in_secs }) => (
-            format!("rate-limited: quota exceeded; retry in {reset_in_secs}s"),
+            buzz_core::RelayRefusal::quota_exceeded(reset_in_secs).to_wire(),
             "quota",
             "quota_exceeded",
         ),
         Err(AdmissionError::Unavailable) => (
-            "rate-limited: shared admission unavailable".to_owned(),
+            buzz_core::RelayRefusal::shared_admission_unavailable().to_wire(),
             "unavailable",
             "admission_unavailable",
         ),

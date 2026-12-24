@@ -29,6 +29,7 @@ use buzz_session_control::work_accounts::{
     authorize_url_for, is_alias, is_attempt, is_signin_code_for, is_subscription_token,
     is_user_code, Status,
 };
+use buzz_session_control::{ManagerError, RefusalCode};
 use hmac::{Hmac, KeyInit, Mac};
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, PersistentVolumeClaim,
@@ -40,7 +41,7 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::api::{DeleteParams, ListParams, PostParams, Preconditions};
 use kube::Api;
 use nostr::PublicKey;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
@@ -108,11 +109,103 @@ fn control_token(control: &[u8; 32], pod: &str, nonce: &str) -> String {
     hex(&keyed(control, format!("{pod}\n{nonce}").as_bytes()))
 }
 
+/// Lifecycle state reported by a sign-in runner or emitted in a sign-in reply.
+///
+/// Serializes as a snake_case string; unknown non-empty states from newer
+/// runners deserialize into [`SigninState::Unknown`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SigninState {
+    Starting,
+    Waiting,
+    WaitingForBrowser,
+    WaitingForCode,
+    Verifying,
+    ReadyToClaim,
+    Ready,
+    NeedsSignIn,
+    Failed,
+    Expired,
+    Cancelled,
+    Unknown(String),
+}
+
+impl SigninState {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        if raw.is_empty() {
+            return None;
+        }
+        Some(match raw {
+            "starting" => Self::Starting,
+            "waiting" => Self::Waiting,
+            "waiting_for_browser" => Self::WaitingForBrowser,
+            "waiting_for_code" => Self::WaitingForCode,
+            "verifying" => Self::Verifying,
+            "ready_to_claim" => Self::ReadyToClaim,
+            "ready" => Self::Ready,
+            "needs_signin" => Self::NeedsSignIn,
+            "failed" => Self::Failed,
+            "expired" => Self::Expired,
+            "cancelled" => Self::Cancelled,
+            other => Self::Unknown(other.to_owned()),
+        })
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Starting => "starting",
+            Self::Waiting => "waiting",
+            Self::WaitingForBrowser => "waiting_for_browser",
+            Self::WaitingForCode => "waiting_for_code",
+            Self::Verifying => "verifying",
+            Self::ReadyToClaim => "ready_to_claim",
+            Self::Ready => "ready",
+            Self::NeedsSignIn => "needs_signin",
+            Self::Failed => "failed",
+            Self::Expired => "expired",
+            Self::Cancelled => "cancelled",
+            Self::Unknown(raw) => raw.as_str(),
+        }
+    }
+
+    /// Whether the browser sign-in flow is paused waiting for the owner to
+    /// authorize in a browser or paste a code.
+    pub(crate) fn is_waiting_for_user(&self) -> bool {
+        matches!(self, Self::WaitingForBrowser | Self::WaitingForCode)
+    }
+}
+
+impl Serialize for SigninState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SigninState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = SigninState;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a non-empty sign-in state string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                SigninState::parse(value)
+                    .ok_or_else(|| E::custom("sign-in state must not be empty"))
+            }
+        }
+
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
 /// What a browser-flow runner reports on its control port.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Progress {
-    pub(crate) state: String,
+    pub(crate) state: SigninState,
     pub(crate) url: Option<String>,
     pub(crate) needs_code: bool,
     /// Short device-auth code for Codex (`ABCD-12345`). Absent on older runners.
@@ -357,38 +450,38 @@ pub(crate) fn claim(key: &str) -> String {
     format!("{CLAUDE_ACCOUNT_CLAIM_PREFIX}{key}")
 }
 
-fn failed(code: &str) -> Value {
+fn failed(code: RefusalCode) -> Value {
     let error = match code {
-        "work_account_claude_disabled" => {
+        RefusalCode::WorkAccountClaudeDisabled => {
             "Claude subscription routing is not enabled on this Sandbox manager."
         }
-        "work_account_codex_disabled" => {
+        RefusalCode::WorkAccountCodexDisabled => {
             "ChatGPT subscription sign-in is not enabled on this Sandbox manager."
         }
-        "work_account_busy" => {
+        RefusalCode::WorkAccountBusy => {
             "This Claude account's runner is in use. Sign in again when its thread ends."
         }
-        "work_account_signin_running" => {
+        RefusalCode::WorkAccountSigninRunning => {
             "A sign-in for this account is already open. Finish or cancel it first."
         }
-        "work_account_signin_quota" => {
+        RefusalCode::WorkAccountSigninQuota => {
             "Every session slot is in use. End a session, then sign in again."
         }
-        "work_account_signin_closed" => "This sign-in has ended. Start it again.",
-        "work_account_signin_browser" => {
+        RefusalCode::WorkAccountSigninClosed => "This sign-in has ended. Start it again.",
+        RefusalCode::WorkAccountSigninBrowser => {
             "A browser sign-in is open for this account. Cancel it from the browser sign-in."
         }
-        "work_account_signin_no_code" => {
+        RefusalCode::WorkAccountSigninNoCode => {
             "This sign-in is not waiting for a code. Check its status, or start it again."
         }
-        "invalid_work_accounts" => "The work account request is invalid.",
+        RefusalCode::InvalidWorkAccounts => "The work account request is invalid.",
         _ => "The account sign-in runner could not be read or updated. Retry.",
     };
-    json!({"ok": false, "code": code, "error": error})
+    ManagerError::new(code, error).to_value()
 }
 
 fn unavailable() -> Value {
-    failed("work_account_runner_failed")
+    failed(RefusalCode::WorkAccountRunnerFailed)
 }
 
 /// What the manager needs to start a sign-in runner.
@@ -430,9 +523,9 @@ async fn account_key(
                     Provider::parse(&stored.provider) == Some(Provider::Claude)
                 }
         })
-        .ok_or_else(|| failed("invalid_work_accounts"))?;
+        .ok_or_else(|| failed(RefusalCode::InvalidWorkAccounts))?;
     let key = claude_key(&stored.id)
-        .ok_or_else(|| failed("invalid_work_accounts"))?
+        .ok_or_else(|| failed(RefusalCode::InvalidWorkAccounts))?
         .to_owned();
     let provider = stored.provider.clone();
     Ok((key, provider, store))
@@ -449,13 +542,13 @@ pub(crate) async fn start(
 ) -> Result<Value, Value> {
     let runner = context
         .runner
-        .ok_or_else(|| failed("work_account_claude_disabled"))?;
+        .ok_or_else(|| failed(RefusalCode::WorkAccountClaudeDisabled))?;
     let (key, provider, _) = account_key(context, account, flow == Flow::Browser).await?;
     if flow == Flow::Browser
         && Provider::parse(&provider) == Some(Provider::Codex)
         && context.codex_broker.is_none()
     {
-        return Err(failed("work_account_codex_disabled"));
+        return Err(failed(RefusalCode::WorkAccountCodexDisabled));
     }
     let pods: Api<Pod> = Api::namespaced(context.client.clone(), context.namespace);
     if pods
@@ -464,14 +557,14 @@ pub(crate) async fn start(
         .map_err(|_| unavailable())?
         .is_some()
     {
-        return Err(failed("work_account_signin_running"));
+        return Err(failed(RefusalCode::WorkAccountSigninRunning));
     }
     if flow == Flow::Terminal {
         if crate::routing::runner_busy(&context.client, context.namespace, &key, None)
             .await
             .map_err(|_| unavailable())?
         {
-            return Err(failed("work_account_busy"));
+            return Err(failed(RefusalCode::WorkAccountBusy));
         }
         ensure_claim(context, runner, &key).await?;
     }
@@ -494,20 +587,20 @@ pub(crate) async fn start(
     let created = match pods.create(&PostParams::default(), &pod).await {
         Ok(created) => created,
         Err(kube::Error::Api(error)) if error.code == 409 => {
-            return Err(failed("work_account_signin_running"))
+            return Err(failed(RefusalCode::WorkAccountSigninRunning))
         }
         // The sign-in runner takes a session slot under the namespace quota.
         Err(kube::Error::Api(error))
             if error.code == 403 && error.message.contains("exceeded quota") =>
         {
-            return Err(failed("work_account_signin_quota"))
+            return Err(failed(RefusalCode::WorkAccountSigninQuota))
         }
         Err(_) => return Err(unavailable()),
     };
     Ok(match flow {
-        Flow::Terminal => json!({"ok": true, "account": account, "state": "starting",
+        Flow::Terminal => json!({"ok": true, "account": account, "state": SigninState::Starting,
             "token": token, "port": SIGNIN_PORT}),
-        Flow::Browser => json!({"ok": true, "account": account, "state": "starting",
+        Flow::Browser => json!({"ok": true, "account": account, "state": SigninState::Starting,
             "attempt": attempt_of(&created).ok_or_else(unavailable)?,
             "needs_code": false}),
     })
@@ -819,28 +912,28 @@ pub(crate) fn progress_reply_for(
                 .map(str::to_owned)
         })
         .flatten();
-    let state = match (is_codex, progress.state.as_str(), &url, &user_code) {
-        (true, "waiting_for_browser", Some(_), Some(_)) => "waiting_for_browser",
-        (true, "verifying" | "ready_to_claim", _, _) => "verifying",
-        (true, _, _, _) => "starting",
-        (false, "waiting_for_browser", Some(_), _) => "waiting_for_browser",
-        (false, "waiting_for_code", Some(_), _) => "waiting_for_code",
-        (false, "verifying" | "ready_to_claim", _, _) => "verifying",
-        _ => "starting",
+    let state = match (is_codex, &progress.state, &url, &user_code) {
+        (true, SigninState::WaitingForBrowser, Some(_), Some(_)) => SigninState::WaitingForBrowser,
+        (true, SigninState::Verifying | SigninState::ReadyToClaim, _, _) => SigninState::Verifying,
+        (true, _, _, _) => SigninState::Starting,
+        (false, SigninState::WaitingForBrowser, Some(_), _) => SigninState::WaitingForBrowser,
+        (false, SigninState::WaitingForCode, Some(_), _) => SigninState::WaitingForCode,
+        (false, SigninState::Verifying | SigninState::ReadyToClaim, _, _) => SigninState::Verifying,
+        _ => SigninState::Starting,
     };
     let mut reply = json!({"ok": true, "account": account, "attempt": attempt, "state": state,
-        "needs_code": !is_codex && state == "waiting_for_code" && progress.needs_code});
-    if let (Some(url), true) = (url, state.starts_with("waiting_for_")) {
+        "needs_code": !is_codex && state == SigninState::WaitingForCode && progress.needs_code});
+    if let (Some(url), true) = (url, state.is_waiting_for_user()) {
         reply["url"] = url.into();
     }
-    if let (Some(user_code), "waiting_for_browser") = (user_code, state) {
+    if let (Some(user_code), SigninState::WaitingForBrowser) = (user_code, state) {
         reply["user_code"] = user_code.into();
     }
     reply
 }
 
 fn browser_starting(account: &str, attempt: &str) -> Value {
-    json!({"ok": true, "account": account, "attempt": attempt, "state": "starting",
+    json!({"ok": true, "account": account, "attempt": attempt, "state": SigninState::Starting,
         "needs_code": false})
 }
 
@@ -881,9 +974,9 @@ async fn claim_and_persist(
                 .get(account)
                 .is_some_and(|stored| stored.status == Status::Ready)
             {
-                "ready"
+                SigninState::Ready
             } else {
-                "verifying"
+                SigninState::Verifying
             };
             return Ok(
                 json!({"ok": true, "account": account, "attempt": attempt, "state": state,
@@ -892,7 +985,7 @@ async fn claim_and_persist(
         }
         Err(LinkError::Unavailable | LinkError::Unsupported) => {
             return Ok(json!({"ok": true, "account": account, "attempt": attempt,
-                "state": "verifying", "needs_code": false}));
+                "state": SigninState::Verifying, "needs_code": false}));
         }
     };
     let persisted = match (Provider::parse(provider), &claimed) {
@@ -921,7 +1014,7 @@ async fn claim_and_persist(
         (Some(Provider::Codex), ClaimedCredential::Codex { tokens, email }) => {
             let broker = context
                 .codex_broker
-                .ok_or_else(|| failed("work_account_codex_disabled"))?;
+                .ok_or_else(|| failed(RefusalCode::WorkAccountCodexDisabled))?;
             if tokens.validate().is_err() {
                 false
             } else {
@@ -974,7 +1067,11 @@ async fn claim_and_persist(
         Err(kube::Error::Api(error)) if error.code == 404 || error.code == 409 => {}
         Err(_) => {}
     }
-    let state = if persisted { "ready" } else { "failed" };
+    let state = if persisted {
+        SigninState::Ready
+    } else {
+        SigninState::Failed
+    };
     Ok(
         json!({"ok": true, "account": account, "attempt": attempt, "state": state,
         "needs_code": false}),
@@ -1004,7 +1101,7 @@ async fn update_account(
         let store = Store::load(context.client.clone(), context.namespace, context.owner).await?;
         let mut accounts = store.accounts.clone();
         let Some(entry) = accounts.iter_mut().find(|a| a.id == account) else {
-            return Err(failed("invalid_work_accounts"));
+            return Err(failed(RefusalCode::InvalidWorkAccounts));
         };
         if entry.status == Status::Revoked {
             return Ok(false);
@@ -1029,7 +1126,11 @@ async fn update_account(
         .await
         {
             Ok(_) => return Ok(true),
-            Err(error) if error["code"] == "work_accounts_conflict" => continue,
+            Err(error)
+                if ManagerError::reply_code(&error) == Some(RefusalCode::WorkAccountsConflict) =>
+            {
+                continue
+            }
             Err(error) => return Err(error),
         }
     }
@@ -1105,9 +1206,9 @@ pub(crate) async fn status(context: &Context<'_>, account: &str) -> Result<Value
     };
     let Some(pod) = pods.get_opt(&name).await.map_err(|_| unavailable())? else {
         let state = if stored_ready(&store) {
-            "ready"
+            SigninState::Ready
         } else {
-            "needs_signin"
+            SigninState::NeedsSignIn
         };
         return Ok(json!({"ok": true, "account": account, "state": state}));
     };
@@ -1122,7 +1223,7 @@ pub(crate) async fn status(context: &Context<'_>, account: &str) -> Result<Value
             };
             // An unreachable runner is still starting, or finishing.
             return match context.link.status(address, token).await {
-                Ok(progress) if progress.state == "ready_to_claim" => {
+                Ok(progress) if progress.state == SigninState::ReadyToClaim => {
                     claim_and_persist(context, account, &key, &provider, &attempt, address, token)
                         .await
                 }
@@ -1141,12 +1242,17 @@ pub(crate) async fn status(context: &Context<'_>, account: &str) -> Result<Value
         ("Running", None) => {
             let address = status.and_then(|s| s.pod_ip.clone());
             return Ok(match address {
-                Some(address) => json!({"ok": true, "account": account, "state": "waiting",
-                    "address": address, "port": SIGNIN_PORT}),
-                None => json!({"ok": true, "account": account, "state": "starting"}),
+                Some(address) => json!({
+                    "ok": true,
+                    "account": account,
+                    "state": SigninState::Waiting,
+                    "address": address,
+                    "port": SIGNIN_PORT
+                }),
+                None => json!({"ok": true, "account": account, "state": SigninState::Starting}),
             });
         }
-        _ => return Ok(json!({"ok": true, "account": account, "state": "starting"})),
+        _ => return Ok(json!({"ok": true, "account": account, "state": SigninState::Starting})),
     }
     let message = status
         .and_then(|s| s.container_statuses.as_ref())
@@ -1168,9 +1274,9 @@ pub(crate) async fn status(context: &Context<'_>, account: &str) -> Result<Value
     if current.as_ref().and_then(attempt_of).as_deref() != Some(attempt.as_str()) {
         let (_, _, store) = account_key(context, account, true).await?;
         let state = if stored_ready(&store) {
-            "ready"
+            SigninState::Ready
         } else {
-            "needs_signin"
+            SigninState::NeedsSignIn
         };
         return Ok(json!({"ok": true, "account": account, "state": state}));
     }
@@ -1203,16 +1309,16 @@ pub(crate) async fn status(context: &Context<'_>, account: &str) -> Result<Value
         Err(_) => return Err(unavailable()),
     }
     let state = match (browser.is_some(), &unified, &outcome) {
-        (true, Some(term), _) if term.claimed && stored_ready(&store) => "ready",
-        (true, Some(term), _) if term.failed || term.claimed => "failed",
-        (true, Some(_), _) => "expired",
-        (false, _, Some(outcome)) if subscribed(outcome) => "ready",
-        (false, _, Some(_)) => "needs_signin",
-        (false, _, None) if stored_ready(&store) => "ready",
-        (false, _, None) => "needs_signin",
-        (true, None, Some(_)) if verified.is_some() => "ready",
-        (true, None, Some(_)) => "failed",
-        (true, None, None) => "expired",
+        (true, Some(term), _) if term.claimed && stored_ready(&store) => SigninState::Ready,
+        (true, Some(term), _) if term.failed || term.claimed => SigninState::Failed,
+        (true, Some(_), _) => SigninState::Expired,
+        (false, _, Some(outcome)) if subscribed(outcome) => SigninState::Ready,
+        (false, _, Some(_)) => SigninState::NeedsSignIn,
+        (false, _, None) if stored_ready(&store) => SigninState::Ready,
+        (false, _, None) => SigninState::NeedsSignIn,
+        (true, None, Some(_)) if verified.is_some() => SigninState::Ready,
+        (true, None, Some(_)) => SigninState::Failed,
+        (true, None, None) => SigninState::Expired,
     };
     let mut reply = json!({"ok": true, "account": account, "state": state});
     if browser.is_some() {
@@ -1240,11 +1346,11 @@ pub(crate) async fn code(
     code: &str,
 ) -> Result<Value, Value> {
     if !is_attempt(attempt) {
-        return Err(failed("invalid_work_accounts"));
+        return Err(failed(RefusalCode::InvalidWorkAccounts));
     }
     let (key, provider, _) = account_key(context, account, true).await?;
     if !is_signin_code_for(&provider, code) {
-        return Err(failed("invalid_work_accounts"));
+        return Err(failed(RefusalCode::InvalidWorkAccounts));
     }
     let pods: Api<Pod> = Api::namespaced(context.client.clone(), context.namespace);
     let Some(pod) = pods
@@ -1252,21 +1358,21 @@ pub(crate) async fn code(
         .await
         .map_err(|_| unavailable())?
     else {
-        return Err(failed("work_account_signin_closed"));
+        return Err(failed(RefusalCode::WorkAccountSigninClosed));
     };
     let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
     if attempt_of(&pod).as_deref() != Some(attempt)
         || pod.metadata.deletion_timestamp.is_some()
         || phase != Some("Running")
     {
-        return Err(failed("work_account_signin_closed"));
+        return Err(failed(RefusalCode::WorkAccountSigninClosed));
     }
     let (Some(token), Some(address)) = (browser_token(context, &pod), control_address(&pod)) else {
-        return Err(failed("work_account_signin_no_code"));
+        return Err(failed(RefusalCode::WorkAccountSigninNoCode));
     };
     match context.link.code(address, &token, code).await {
         Ok(progress) => Ok(progress_reply_for(&provider, account, attempt, progress)),
-        Err(LinkError::NotWaiting) => Err(failed("work_account_signin_no_code")),
+        Err(LinkError::NotWaiting) => Err(failed(RefusalCode::WorkAccountSigninNoCode)),
         Err(LinkError::Unavailable | LinkError::Unsupported) => Err(unavailable()),
     }
 }
@@ -1285,7 +1391,7 @@ async fn mark(
         let store = Store::load(context.client.clone(), context.namespace, context.owner).await?;
         let mut accounts = store.accounts.clone();
         let Some(entry) = accounts.iter_mut().find(|a| a.id == account) else {
-            return Err(failed("invalid_work_accounts"));
+            return Err(failed(RefusalCode::InvalidWorkAccounts));
         };
         let status = if ready {
             Status::Ready
@@ -1316,7 +1422,11 @@ async fn mark(
         .await
         {
             Ok(_) => return Ok(()),
-            Err(error) if error["code"] == "work_accounts_conflict" => continue,
+            Err(error)
+                if ManagerError::reply_code(&error) == Some(RefusalCode::WorkAccountsConflict) =>
+            {
+                continue
+            }
             Err(error) => return Err(error),
         }
     }
@@ -1341,7 +1451,7 @@ pub(crate) async fn cancel(
     attempt: Option<&str>,
 ) -> Result<Value, Value> {
     if attempt.is_some_and(|attempt| !is_attempt(attempt)) {
-        return Err(failed("invalid_work_accounts"));
+        return Err(failed(RefusalCode::InvalidWorkAccounts));
     }
     let (key, _, _) = account_key(context, account, true).await?;
     let pods: Api<Pod> = Api::namespaced(context.client.clone(), context.namespace);
@@ -1353,10 +1463,12 @@ pub(crate) async fn cancel(
                 .await
                 .map_err(|_| unavailable())?
             else {
-                return Ok(json!({"ok": true, "account": account, "state": "cancelled"}));
+                return Ok(
+                    json!({"ok": true, "account": account, "state": SigninState::Cancelled}),
+                );
             };
             if browser_token(context, &pod).is_some() {
-                return Err(failed("work_account_signin_browser"));
+                return Err(failed(RefusalCode::WorkAccountSigninBrowser));
             }
             attempt_of(&pod).ok_or_else(unavailable)?
         }
@@ -1374,7 +1486,11 @@ pub(crate) async fn cancel(
         let ready = store
             .get(account)
             .is_some_and(|stored| stored.status == Status::Ready);
-        let state = if ready { "ready" } else { "needs_signin" };
+        let state = if ready {
+            SigninState::Ready
+        } else {
+            SigninState::NeedsSignIn
+        };
         return Ok(json!({"ok": true, "account": account, "state": state}));
     };
     {
@@ -1411,7 +1527,7 @@ pub(crate) async fn cancel(
         Err(kube::Error::Api(error)) if error.code == 404 || error.code == 409 => {}
         Err(_) => return Err(unavailable()),
     }
-    Ok(json!({"ok": true, "account": account, "state": "cancelled"}))
+    Ok(json!({"ok": true, "account": account, "state": SigninState::Cancelled}))
 }
 
 /// Best-effort deletion of any open sign-in Pod for `key` (for example on

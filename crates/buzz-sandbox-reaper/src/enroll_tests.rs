@@ -829,9 +829,9 @@ async fn daemon_git_token_rotates_only_in_the_narrow_secret_and_partial_identity
         assert_eq!(
             daemon_secrets(&cluster).refresh_agents(&developer()).await,
             Err(paseo::Failed(if key == "BUZZ_PRIVATE_KEY" {
-                "invalid_gateway_key"
+                RefusalCode::InvalidGatewayKey
             } else {
-                "invalid_pairing"
+                RefusalCode::InvalidPairing
             }))
         );
         let mut state = cluster.lock().unwrap();

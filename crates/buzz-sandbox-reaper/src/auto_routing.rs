@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use buzz_session_control::work_accounts::{Entry, Pool, PoolEntry, Status};
+use buzz_session_control::{ManagerError, RefusalCode};
 use k8s_openapi::api::core::v1::Secret;
 use kube::{
     api::{ListParams, PostParams},
@@ -877,10 +878,10 @@ async fn execute(
             }
     );
     if !policy.enabled && !recovery {
-        return Err(failed("work_accounts_disabled"));
+        return Err(failed(RefusalCode::WorkAccountsDisabled));
     }
-    let invalid = || failed("invalid_work_accounts");
-    let unavailable = || failed("work_accounts_unavailable");
+    let invalid = || failed(RefusalCode::InvalidWorkAccounts);
+    let unavailable = || failed(RefusalCode::WorkAccountsUnavailable);
     let mut defaults = Defaults::new(owner);
     match request {
         Request::Routing { relay } => {
@@ -920,8 +921,8 @@ async fn execute(
             } else {
                 OwnerDefault::write(client, namespace, owner, &revision, default)
                     .await
-                    .map_err(|error| match error["code"].as_str() {
-                        Some("work_accounts_conflict") => error,
+                    .map_err(|error| match ManagerError::reply_code(&error) {
+                        Some(RefusalCode::WorkAccountsConflict) => error,
                         _ => unavailable(),
                     })?
             };

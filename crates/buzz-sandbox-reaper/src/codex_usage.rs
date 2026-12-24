@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::codex_broker_k8s::WorkAccountCodexBroker;
 use crate::codex_login::Error as BrokerError;
-use crate::marks::OUT_OF_CREDITS;
+use crate::marks::LimitKind;
 use crate::routing::Provider;
 use crate::usage::{Report, Reported, Source, Target};
 
@@ -156,14 +156,14 @@ fn classify(usage: &WhamUsage, now: u64) -> Option<(Reported, Option<u64>)> {
             {
                 return Some((
                     Reported::Exhausted {
-                        limit: OUT_OF_CREDITS.into(),
+                        limit: LimitKind::OutOfCredits,
                     },
                     exhausted_reset,
                 ));
             }
             return Some((
                 Reported::Exhausted {
-                    limit: "usage_limit".into(),
+                    limit: LimitKind::UsageLimit,
                 },
                 exhausted_reset,
             ));
@@ -175,7 +175,7 @@ fn classify(usage: &WhamUsage, now: u64) -> Option<(Reported, Option<u64>)> {
             }
             return Some((
                 Reported::Exhausted {
-                    limit: "usage_limit".into(),
+                    limit: LimitKind::UsageLimit,
                 },
                 exhausted_reset,
             ));
@@ -197,7 +197,7 @@ fn classify(usage: &WhamUsage, now: u64) -> Option<(Reported, Option<u64>)> {
         if credits.explicitly_empty() {
             return Some((
                 Reported::Exhausted {
-                    limit: OUT_OF_CREDITS.into(),
+                    limit: LimitKind::OutOfCredits,
                 },
                 None,
             ));
@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(
             report.status,
             Reported::Exhausted {
-                limit: "usage_limit".into()
+                limit: LimitKind::UsageLimit
             }
         );
         assert_eq!(report.resets_at, Some(reset));
@@ -492,7 +492,7 @@ mod tests {
         assert_eq!(
             report.status,
             Reported::Exhausted {
-                limit: OUT_OF_CREDITS.into()
+                limit: LimitKind::OutOfCredits
             }
         );
 

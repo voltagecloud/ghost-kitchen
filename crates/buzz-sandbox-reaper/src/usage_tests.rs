@@ -35,7 +35,7 @@ impl Source for Mixed {
                     account: "wa_ok".into(),
                     provider: target.provider.clone(),
                     status: Reported::Exhausted {
-                        limit: "usage_limit".into(),
+                        limit: crate::marks::LimitKind::UsageLimit,
                     },
                     resets_at: None,
                 }),

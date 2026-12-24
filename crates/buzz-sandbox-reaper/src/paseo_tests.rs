@@ -145,7 +145,7 @@ fn daemon_environment_preserves_identity_and_refuses_malformed_saved_fields() {
         missing.remove(key);
         assert_eq!(
             daemon_env(&profile, &agents, None, Some(missing), &gateway),
-            Err(Failed("invalid_pairing")),
+            Err(Failed(RefusalCode::InvalidPairing)),
             "{key}"
         );
     }
@@ -153,7 +153,7 @@ fn daemon_environment_preserves_identity_and_refuses_malformed_saved_fields() {
     unexpected.insert("GITHUB_TOKEN".into(), "sensitive".into());
     assert_eq!(
         daemon_env(&profile, &agents, None, Some(unexpected), &gateway),
-        Err(Failed("unsupported_secret_key"))
+        Err(Failed(RefusalCode::UnsupportedSecretKey))
     );
 }
 
@@ -246,13 +246,13 @@ fn existing_partial_pairing_never_generates_a_replacement_identity() {
         }
         assert_eq!(
             daemon_env(&profile, &agents, None, Some(partial), &gateway),
-            Err(Failed("invalid_pairing")),
+            Err(Failed(RefusalCode::InvalidPairing)),
             "partial mask {mask}"
         );
     }
     assert_eq!(
         daemon_env(&profile, &agents, None, Some(BTreeMap::new()), &gateway),
-        Err(Failed("invalid_pairing"))
+        Err(Failed(RefusalCode::InvalidPairing))
     );
 }
 
@@ -288,7 +288,7 @@ fn narrow_git_read_token_is_preserved_without_copying_the_sandbox_token() {
         bad.insert(GIT_READ_TOKEN_KEY.into(), invalid.into());
         assert_eq!(
             daemon_env(&profile, &agents, None, Some(bad), &gateway),
-            Err(Failed("invalid_git_read_token"))
+            Err(Failed(RefusalCode::InvalidGitReadToken))
         );
     }
     let public = pairing(&renewed, RELAY_ENDPOINT).unwrap().to_string();
@@ -494,6 +494,28 @@ fn pairing_reports_credential_presence_without_values() {
         pairing(&env, RELAY_ENDPOINT).unwrap()["credential_presence"],
         absent["credential_presence"]
     );
+}
+
+#[test]
+fn owner_credential_failures_keep_their_wire_codes_and_preserve_saved_tokens() {
+    let invalid_owner = json!({"github_owner":"bad/owner", "github_read_token":null});
+    let Err(failure) = DaemonCredentials::parse(Some(&invalid_owner)) else {
+        panic!("invalid owner was accepted");
+    };
+    assert_eq!(failure, Failed(RefusalCode::InvalidDaemonCredentials));
+    assert_eq!(failure.to_string(), "invalid_daemon_credentials");
+
+    let mut env = BTreeMap::from([(
+        GIT_READ_TOKEN_KEY.to_owned(),
+        json!({"MixedCase":"github_pat_fixture"}).to_string(),
+    )]);
+    let prior = env.clone();
+    let remove = json!({"github_owner":"example-org", "github_read_token":null});
+    let change = DaemonCredentials::parse(Some(&remove)).unwrap().unwrap();
+    let failure = update_git(&mut env, &change).unwrap_err();
+    assert_eq!(failure, Failed(RefusalCode::InvalidGitReadToken));
+    assert_eq!(failure.to_string(), "invalid_git_read_token");
+    assert!(env == prior);
 }
 
 #[test]

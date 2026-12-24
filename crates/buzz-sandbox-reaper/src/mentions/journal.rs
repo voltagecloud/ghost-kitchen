@@ -29,11 +29,15 @@ pub(super) struct Pending {
 
 impl Pending {
     /// A busy retry cannot rule out a launch on an earlier attempt.
-    pub fn record_failure<'a>(&mut self, code: &'a str, has_receipt: bool) -> &'a str {
-        if code == crate::routing::Refusal::Busy.parts().0 {
+    pub fn record_failure(
+        &mut self,
+        code: buzz_session_control::RefusalCode,
+        has_receipt: bool,
+    ) -> buzz_session_control::RefusalCode {
+        if code == crate::routing::Refusal::Busy.code() {
             self.busy_attempts += 1;
             if has_receipt || self.busy_attempts != self.attempts {
-                return "delivery_unconfirmed";
+                return buzz_session_control::RefusalCode::DeliveryUnconfirmed;
             }
         }
         code

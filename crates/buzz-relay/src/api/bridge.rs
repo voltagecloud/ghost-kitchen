@@ -257,17 +257,13 @@ pub(crate) async fn enforce_http_admission(
         Ok(()) => Ok(()),
         Err(crate::admission::AdmissionError::Exceeded { reset_in_secs }) => {
             metrics::counter!("buzz_admission_rejections_total", "transport" => "http", "reason" => "quota", "bucket" => "api_calls").increment(1);
-            Err(api_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                &format!("rate-limited: quota exceeded; retry in {reset_in_secs}s"),
-            ))
+            let reason = buzz_core::RelayRefusal::quota_exceeded(reset_in_secs).to_wire();
+            Err(api_error(StatusCode::TOO_MANY_REQUESTS, &reason))
         }
         Err(crate::admission::AdmissionError::Unavailable) => {
             metrics::counter!("buzz_admission_rejections_total", "transport" => "http", "reason" => "unavailable", "bucket" => "api_calls").increment(1);
-            Err(api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "rate-limited: shared admission unavailable",
-            ))
+            let reason = buzz_core::RelayRefusal::shared_admission_unavailable().to_wire();
+            Err(api_error(StatusCode::SERVICE_UNAVAILABLE, &reason))
         }
     }
 }

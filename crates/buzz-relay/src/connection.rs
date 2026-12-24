@@ -1340,9 +1340,10 @@ async fn handle_text_message(
                 Err(_) => {
                     // Correlate to the event id: a bare NOTICE here strands the
                     // client's pending publish exactly as an over-quota one did.
+                    let reason = buzz_core::RelayRefusal::too_many_concurrent_requests().to_wire();
                     conn.send(request_rejection_message(
                         RejectionTarget::Event(event.id),
-                        "rate-limited: too many concurrent requests",
+                        &reason,
                     ));
                     return;
                 }
@@ -1379,13 +1380,8 @@ async fn handle_text_message(
                 Ok(p) => p,
                 Err(_) => {
                     // Retires whatever held the ID before `CLOSED`.
-                    handlers::close::refuse(
-                        &sub_id,
-                        "rate-limited: too many concurrent requests",
-                        &conn,
-                        &state,
-                    )
-                    .await;
+                    let reason = buzz_core::RelayRefusal::too_many_concurrent_requests().to_wire();
+                    handlers::close::refuse(&sub_id, &reason, &conn, &state).await;
                     crate::access::ReadLog::refused_read(
                         "req",
                         &conn,
@@ -1420,13 +1416,8 @@ async fn handle_text_message(
                 Ok(p) => p,
                 Err(_) => {
                     // Retires whatever held the ID before `CLOSED`.
-                    handlers::close::refuse(
-                        &sub_id,
-                        "rate-limited: too many concurrent requests",
-                        &conn,
-                        &state,
-                    )
-                    .await;
+                    let reason = buzz_core::RelayRefusal::too_many_concurrent_requests().to_wire();
+                    handlers::close::refuse(&sub_id, &reason, &conn, &state).await;
                     crate::access::ReadLog::refused_sync(
                         &conn,
                         &sub_id,
@@ -1451,9 +1442,10 @@ async fn handle_text_message(
             let permit = match state.handler_semaphore.clone().try_acquire_owned() {
                 Ok(p) => p,
                 Err(_) => {
+                    let reason = buzz_core::RelayRefusal::too_many_concurrent_requests().to_wire();
                     conn.send(request_rejection_message(
                         RejectionTarget::Subscription(&sub_id),
-                        "rate-limited: too many concurrent requests",
+                        &reason,
                     ));
                     crate::access::ReadLog::refused_read(
                         "count",

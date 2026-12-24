@@ -43,7 +43,7 @@ fn a_stopped_runner_is_read_from_its_termination_message() {
             agent: agent().public_key(),
             channel: "0b6c1f0e-2a7d-4c1e-9f3a-5d2b8e4c7a10".into(),
             root: "ab".repeat(32),
-            limit: "usage_limit".into(),
+            limit: crate::marks::LimitKind::UsageLimit,
             resets_at: Some(1_800_000_000),
             floor: 1_799_999_000,
             service_account: None,

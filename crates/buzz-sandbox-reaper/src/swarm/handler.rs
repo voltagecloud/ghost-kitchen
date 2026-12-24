@@ -12,7 +12,7 @@ use buzz_session_control::swarm::{
     ValidationError, WorkerSpec, DEFAULT_LIST_LIMIT, MAX_DETAIL_RESPONSE_BYTES, MAX_LIST_LIMIT,
     MAX_LIST_RESPONSE_BYTES,
 };
-use buzz_session_control::ManagerError;
+use buzz_session_control::{ManagerError, RefusalCode};
 use k8s_openapi::api::core::v1::Secret;
 use kube::{core::DynamicObject, Api};
 use nostr::{PublicKey, Timestamp};
@@ -31,40 +31,44 @@ use crate::mobile_launch::{relay_endpoint, Registration};
 pub(crate) struct SwarmError(pub(crate) ManagerError);
 
 impl SwarmError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    fn new(code: RefusalCode, message: impl Into<String>) -> Self {
         Self(ManagerError::new(code, message))
     }
 
     fn from_refusal_value(value: Value) -> Self {
         serde_json::from_value::<ManagerError>(value)
             .map(Self)
-            .unwrap_or_else(|_| Self::new("swarm_invalid", "invalid swarm request"))
+            .unwrap_or_else(|_| Self::new(RefusalCode::SwarmInvalid, "invalid swarm request"))
     }
 }
 
 impl From<ValidationError> for SwarmError {
     fn from(error: ValidationError) -> Self {
-        Self::new("swarm_invalid", error.to_string())
+        Self::new(RefusalCode::SwarmInvalid, error.to_string())
     }
 }
 
 impl From<StoreError> for SwarmError {
     fn from(error: StoreError) -> Self {
         match error {
-            StoreError::NotFound => Self::new("swarm_not_found", "swarm was not found"),
-            StoreError::Conflict => {
-                Self::new("swarm_conflict", "swarm changed concurrently; retry")
-            }
+            StoreError::NotFound => Self::new(RefusalCode::SwarmNotFound, "swarm was not found"),
+            StoreError::Conflict => Self::new(
+                RefusalCode::SwarmConflict,
+                "swarm changed concurrently; retry",
+            ),
             StoreError::CapacityExceeded => Self::new(
-                "swarm_capacity_exceeded",
+                RefusalCode::SwarmCapacityExceeded,
                 "too many active swarms for this owner; wait for one to finish or cancel it",
             ),
-            StoreError::TooLarge => {
-                Self::new("swarm_too_large", "swarm state exceeds storage limit")
+            StoreError::TooLarge => Self::new(
+                RefusalCode::SwarmTooLarge,
+                "swarm state exceeds storage limit",
+            ),
+            StoreError::AlreadyExists => {
+                Self::new(RefusalCode::SwarmExists, "swarm_id already exists")
             }
-            StoreError::AlreadyExists => Self::new("swarm_exists", "swarm_id already exists"),
             StoreError::Corrupt | StoreError::Api => Self::new(
-                "swarm_store_failed",
+                RefusalCode::SwarmStoreFailed,
                 "swarm store could not be read or updated; retry",
             ),
         }
@@ -107,7 +111,7 @@ pub(super) async fn dispatch(
     request.validate_shape()?;
     match request {
         SwarmRequest::ConnectorAccess {} => Err(SwarmError::new(
-            "delegation_denied",
+            RefusalCode::DelegationDenied,
             "requires a live parent",
         )),
         SwarmRequest::Create(create) => {
@@ -184,13 +188,13 @@ async fn verify_workers<W: WorkerKeys + Sync>(
         let agent_pubkey = worker.agent_pubkey();
         if trigger_pubkey != owner && trigger_pubkey != requester {
             return Err(SwarmError::new(
-                "swarm_signer_mismatch",
+                RefusalCode::SwarmSignerMismatch,
                 "worker trigger must be signed by the owner or the calling delegated gateway",
             ));
         }
         if manager.private_worker(agent_pubkey).is_some() {
             return Err(SwarmError::new(
-                "private_worker_denied",
+                RefusalCode::PrivateWorkerDenied,
                 "pilot private workers cannot participate in swarms",
             ));
         }
@@ -202,17 +206,20 @@ async fn verify_workers<W: WorkerKeys + Sync>(
             .get_opt(&reg_name)
             .await
             .map_err(|_| {
-                SwarmError::new("swarm_store_failed", "could not read persona registration")
+                SwarmError::new(
+                    RefusalCode::SwarmStoreFailed,
+                    "could not read persona registration",
+                )
             })?
             .ok_or_else(|| {
                 SwarmError::new(
-                    "launch_not_registered",
+                    RefusalCode::LaunchNotRegistered,
                     "register each persona once before using it in a swarm",
                 )
             })?;
         Identity::read(secret, namespace, owner, relay).map_err(|_| {
             SwarmError::new(
-                "launch_not_registered",
+                RefusalCode::LaunchNotRegistered,
                 "persona registration is invalid or bound to a different relay",
             )
         })?;
@@ -321,7 +328,7 @@ async fn handle_create(
     let limits = manager.swarm_limits();
     if create.workers.len() > limits.max_workers_per_swarm {
         return Err(SwarmError::new(
-            "swarm_worker_limit",
+            RefusalCode::SwarmWorkerLimit,
             "worker count exceeds manager max_workers_per_swarm",
         ));
     }
@@ -339,7 +346,7 @@ async fn handle_create(
                 || !matches_existing_create(&existing.record, &expected_spec)
             {
                 return Err(SwarmError::new(
-                    "swarm_exists",
+                    RefusalCode::SwarmExists,
                     "swarm_id already exists with a different specification",
                 ));
             }
@@ -374,13 +381,13 @@ async fn handle_create(
                 return Ok(SwarmResponse::detail(promoted.to_detail()));
             }
             return Err(SwarmError::new(
-                "swarm_conflict",
+                RefusalCode::SwarmConflict,
                 "swarm admission in progress; retry",
             ));
         }
         Some(_) => {
             return Err(SwarmError::new(
-                "unauthorized_owner",
+                RefusalCode::UnauthorizedOwner,
                 "swarm belongs to a different owner",
             ));
         }
@@ -424,7 +431,7 @@ async fn handle_create(
     };
     if !detail_response_fits(&record) {
         return Err(SwarmError::new(
-            "swarm_too_large",
+            RefusalCode::SwarmTooLarge,
             "swarm detail response exceeds session-control size limit",
         ));
     }
@@ -492,7 +499,7 @@ async fn handle_create(
                         || !matches_existing_create(&existing.record, &expected_spec)
                     {
                         return Err(SwarmError::new(
-                            "swarm_exists",
+                            RefusalCode::SwarmExists,
                             "swarm_id already exists with a different specification",
                         ));
                     }
@@ -525,17 +532,17 @@ async fn handle_create(
                         Ok(SwarmResponse::detail(promoted.to_detail()))
                     } else {
                         Err(SwarmError::new(
-                            "swarm_conflict",
+                            RefusalCode::SwarmConflict,
                             "swarm admission in progress; retry",
                         ))
                     }
                 }
                 Some(_) => Err(SwarmError::new(
-                    "unauthorized_owner",
+                    RefusalCode::UnauthorizedOwner,
                     "swarm belongs to a different owner",
                 )),
                 None => Err(SwarmError::new(
-                    "swarm_conflict",
+                    RefusalCode::SwarmConflict,
                     "swarm changed concurrently; retry",
                 )),
             }
@@ -584,16 +591,16 @@ async fn handle_add_workers(
 ) -> SwarmOutcome {
     let existing = store::get(&manager.cluster(), &developer.namespace, &add.swarm_id)
         .await?
-        .ok_or_else(|| SwarmError::new("swarm_not_found", "swarm was not found"))?;
+        .ok_or_else(|| SwarmError::new(RefusalCode::SwarmNotFound, "swarm was not found"))?;
     if existing.record.owner != owner {
         return Err(SwarmError::new(
-            "unauthorized_owner",
+            RefusalCode::UnauthorizedOwner,
             "swarm belongs to a different owner",
         ));
     }
     if coder.is_some() && existing.record.coder != coder {
         return Err(SwarmError::new(
-            "delegation_denied",
+            RefusalCode::DelegationDenied,
             "a live parent and its own worker scope are required",
         ));
     }
@@ -608,7 +615,7 @@ async fn handle_add_workers(
 
     if existing.record.state.is_terminal() || existing.record.cancel_requested {
         return Err(SwarmError::new(
-            "swarm_already_finished",
+            RefusalCode::SwarmAlreadyFinished,
             "cannot add workers to a finished swarm; start a new swarm instead",
         ));
     }
@@ -632,14 +639,14 @@ async fn handle_add_workers(
             reject_reason = None;
             if rec.owner != owner {
                 reject_reason = Some(SwarmError::new(
-                    "unauthorized_owner",
+                    RefusalCode::UnauthorizedOwner,
                     "swarm belongs to a different owner",
                 ));
                 return Ok(false);
             }
             if coder.is_some() && rec.coder != coder {
                 reject_reason = Some(SwarmError::new(
-                    "delegation_denied",
+                    RefusalCode::DelegationDenied,
                     "a live parent and its own worker scope are required",
                 ));
                 return Ok(false);
@@ -649,7 +656,7 @@ async fn handle_add_workers(
             }
             if rec.state.is_terminal() || rec.cancel_requested {
                 reject_reason = Some(SwarmError::new(
-                    "swarm_already_finished",
+                    RefusalCode::SwarmAlreadyFinished,
                     "cannot add workers to a finished swarm; start a new swarm instead",
                 ));
                 return Ok(false);
@@ -670,7 +677,7 @@ async fn handle_add_workers(
                         continue;
                     }
                     reject_reason = Some(SwarmError::new(
-                        "swarm_duplicate_roster",
+                        RefusalCode::SwarmDuplicateRoster,
                         "worker roster_name already exists in this swarm",
                     ));
                     return Ok(false);
@@ -681,7 +688,7 @@ async fn handle_add_workers(
                     .any(|w| w.thread_root == candidate.thread_root)
                 {
                     reject_reason = Some(SwarmError::new(
-                        "swarm_duplicate_trigger",
+                        RefusalCode::SwarmDuplicateTrigger,
                         "worker trigger event ID already exists in this swarm",
                     ));
                     return Ok(false);
@@ -693,7 +700,7 @@ async fn handle_add_workers(
                     })
                 {
                     reject_reason = Some(SwarmError::new(
-                        "swarm_overlapping_paths",
+                        RefusalCode::SwarmOverlappingPaths,
                         "builder workers in the same swarm cannot claim overlapping owned_paths",
                     ));
                     return Ok(false);
@@ -702,7 +709,7 @@ async fn handle_add_workers(
             }
             if rec.workers.len() + to_append_indices.len() > limits.max_workers_per_swarm {
                 reject_reason = Some(SwarmError::new(
-                    "swarm_worker_limit",
+                    RefusalCode::SwarmWorkerLimit,
                     "adding these workers exceeds manager max_workers_per_swarm",
                 ));
                 return Ok(false);
@@ -719,7 +726,7 @@ async fn handle_add_workers(
             if !detail_response_fits(rec) {
                 rec.workers.truncate(prev_len);
                 reject_reason = Some(SwarmError::new(
-                    "swarm_too_large",
+                    RefusalCode::SwarmTooLarge,
                     "swarm detail response would exceed session-control size limit",
                 ));
                 return Ok(false);
@@ -749,10 +756,13 @@ async fn handle_status(
             Ok(SwarmResponse::detail(stored.record.to_detail()))
         }
         Some(_) => Err(SwarmError::new(
-            "unauthorized_owner",
+            RefusalCode::UnauthorizedOwner,
             "swarm belongs to a different owner",
         )),
-        None => Err(SwarmError::new("swarm_not_found", "swarm was not found")),
+        None => Err(SwarmError::new(
+            RefusalCode::SwarmNotFound,
+            "swarm was not found",
+        )),
     }
 }
 
@@ -772,7 +782,7 @@ async fn handle_list(
             Some((ts, id)) => Some((ts, id.to_owned())),
             None => {
                 return Err(SwarmError::new(
-                    "swarm_invalid",
+                    RefusalCode::SwarmInvalid,
                     "cursor must have the form <unix_seconds>:<canonical_swarm_uuid>",
                 ));
             }
@@ -864,7 +874,7 @@ async fn handle_cancel(
         reject = None;
         if rec.owner != owner {
             reject = Some(SwarmError::new(
-                "unauthorized_owner",
+                RefusalCode::UnauthorizedOwner,
                 "swarm belongs to a different owner",
             ));
             return Ok(false);
@@ -872,7 +882,7 @@ async fn handle_cancel(
         if let Some(target_roster) = worker_filter {
             if !rec.workers.iter().any(|w| w.roster_name == target_roster) {
                 reject = Some(SwarmError::new(
-                    "swarm_worker_not_found",
+                    RefusalCode::SwarmWorkerNotFound,
                     "worker roster_name not found in swarm",
                 ));
                 return Ok(false);
