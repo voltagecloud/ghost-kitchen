@@ -38,7 +38,6 @@ with tempfile.TemporaryDirectory() as home:
         with patch.dict(os.environ, env, clear=True), patch('os.execv'):
             wrapper['main'](['api', '-X', 'GET', endpoint])
             assert os.environ['GH_TOKEN'] == expected
-assert wrapper['api_owner'](['https://other.invalid/repos/example-org/project']) is None
 assert wrapper['git_owner'](io.StringIO('protocol=https\nhost=github.com\n\n')) is None
 
 
@@ -95,10 +94,35 @@ with tempfile.TemporaryDirectory() as home:
                 invoke(args, 'personal-fixture')
             invoke(['pr', 'create'], 'personal-fixture', GH_REPO='Example-User/p')
             invoke(['api', 'repos/{owner}/{repo}/pulls'], 'personal-fixture', GH_REPO='Example-User/p')
+            for args in [
+                ['repo', 'list', 'example-user'], ['repo', 'ls', '--limit', '2', 'Example-User'],
+                ['search', 'prs', '--repo', 'example-user/p'],
+                ['search', 'repos', '--owner=Example-User'],
+                ['search', 'issues', 'open repo:example-user/p'],
+                ['search', 'code', '-Rexample-user/p', '--repo=example-user/q'],
+                ['api', 'orgs/example-user/repos'],
+            ]:
+                invoke(args, 'personal-fixture', GH_REPO='example-org/p')
+            for args in [
+                ['search', 'prs', '--repo', 'example-user/p', '--owner', 'example-org'],
+                ['search', 'prs', '--repo=example-user/p,example-org/q'],
+                ['search', 'prs', 'repo:example-org/p', '-Rexample-user/p'],
+                ['search', 'prs', '--repo', 'invalid'], ['search', 'prs', 'unscoped'],
+                ['repo', 'list', 'example-user', 'example-org'], ['repo', 'list', 'invalid/owner'],
+                ['api', 'https://other.invalid/repos/example-org/project'],
+                ['api', '--hostname=other.invalid', 'repos/example-org/project'],
+                ['auth', 'token'], ['auth', 'status', '-t'], ['auth', 'status', '--show-token=true'],
+                ['auth', 'status', '--show-token'],
+            ]:
+                invoke(args, refuse=True)
+            invoke(['auth', 'status'], GH_TOKEN='ambient', GITHUB_TOKEN='ambient')
             invoke(['--version'], GH_TOKEN='ambient', GITHUB_TOKEN='ambient')
             invoke(['pr', '--help'])
             invoke(['pr', 'list', '-R', 'unknown/p'], default.get(''), refuse=not default)
-        git('remote', 'set-url', 'origin', 'git@github.com:Example-User/p.git')
+        git('remote', 'remove', 'origin')
+        invoke(['pr', 'create'], refuse=True)
+        invoke(['api', 'repos/{owner}/{repo}/pulls'], refuse=True)
+        git('remote', 'add', 'origin', 'git@github.com:Example-User/p.git')
         invoke(['stack'], 'personal-fixture')
         git('remote', 'add', 'upstream', 'https://github.com/example-org/p.git')
         invoke(['pr', 'create'], refuse=True)

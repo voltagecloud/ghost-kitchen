@@ -59,6 +59,54 @@ def context_repo():
     return remotes[0] if remotes else None
 
 
+def checked_owner(value):
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9-]{0,38}', value):
+        sys.exit('Invalid GitHub owner')
+    return value.lower()
+
+
+def single_owner(owners):
+    if len(owners) != 1:
+        sys.exit('Select a single GitHub resource owner')
+    return owners.pop()
+
+
+def list_owner(args):
+    owners = set()
+    it = iter(args)
+    for arg in it:
+        if arg in ('-L', '--limit', '-l', '--language', '--topic', '--visibility',
+                   '-q', '--jq', '--json', '-t', '--template'):
+            next(it, None)
+        elif not arg.startswith('-'):
+            owners.add(checked_owner(arg))
+    # With no positional owner this lists the authenticated account.
+    return single_owner(owners) if owners else None
+
+
+def search_owner(args):
+    owners = set()
+
+    def add(kind, value):
+        for item in value.split(','):
+            if kind == 'repo':
+                item = repository(item).split('/')[0]
+            owners.add(checked_owner(item))
+
+    it = iter(args)
+    for arg in it:
+        if arg in ('--repo', '-R', '--owner'):
+            add('owner' if arg == '--owner' else 'repo', next(it, ''))
+        elif arg.startswith(('--repo=', '--owner=')):
+            add(arg[2:].split('=')[0], arg.partition('=')[2])
+        elif arg.startswith('-R'):
+            add('repo', arg[2:].removeprefix('='))
+        else:
+            for kind, value in re.findall(r'(?i)(?:^|\s)(repo|org|user):(\S+)', arg):
+                add(kind.lower(), value.strip('"'))
+    return single_owner(owners)
+
+
 def api_owner(args):
     # Parse the endpoint independently of form values and headers. A short
     # option taking a value ends a cluster, e.g. -iX GET or -iXGET.
@@ -69,9 +117,9 @@ def api_owner(args):
                    '--input', '--jq', '--template', '--cache', '--preview'):
             value = next(it, None)
             if arg == '--hostname' and value != 'github.com':
-                return None
+                raise ValueError
         elif arg.startswith('--hostname=') and arg != '--hostname=github.com':
-            return None
+            raise ValueError
         elif re.fullmatch(r'-[is]*[XHFfqtp]', arg):
             next(it, None)
         elif not arg.startswith('-'):
@@ -79,19 +127,23 @@ def api_owner(args):
                 raise ValueError
             endpoint = arg
     if not endpoint:
-        return None
+        raise ValueError
     url = urlsplit(endpoint)
     if (url.scheme or url.netloc) and (url.scheme, url.netloc) != ('https', 'api.github.com'):
-        return None
+        raise ValueError
     parts = url.path.removeprefix('/').split('/')
-    if len(parts) < 3 or parts[0] != 'repos':
-        return None
     if '..' in parts or '\\' in url.path:
         raise ValueError
+    if parts[0] in ('orgs', 'users') and len(parts) > 1:
+        return checked_owner(parts[1])
+    if parts[0] != 'repos':
+        return None
+    if len(parts) < 3:
+        sys.exit('Missing GitHub repository')
     if parts[1] in ('{owner}', ':owner') or parts[2] in ('{repo}', ':repo'):
         repo = context_repo()
         if not repo:
-            raise ValueError
+            sys.exit('Cannot resolve GitHub repository placeholders')
         owner, name = repo.split('/')
         if parts[1] in ('{owner}', ':owner'):
             parts[1] = owner
@@ -103,6 +155,10 @@ def api_owner(args):
 def command_owner(args):
     if args[:1] == ['api']:
         return api_owner(args[1:])
+    if args[:1] == ['search']:
+        return search_owner(args[1:])
+    if args[:1] == ['repo'] and args[1:2] in (['list'], ['ls']):
+        return list_owner(args[2:])
     owners = set()
     command = None
     it = iter(args)
@@ -121,7 +177,7 @@ def command_owner(args):
             command = arg
             if command not in ('pr', 'issue', 'release', 'run', 'workflow', 'repo', 'stack',
                                'browse', 'label', 'ruleset', 'secret', 'variable', 'cache'):
-                return None
+                sys.exit('Cannot resolve the GitHub command target')
             continue
         elif arg.lower().startswith(('https://github.com/', 'http://github.com/')):
             parts = urlsplit(arg).path.removeprefix('/').split('/')
@@ -131,12 +187,12 @@ def command_owner(args):
         else:
             continue
         owners.add(repository(repo).split('/')[0].lower())
-    if len(owners) > 1:
-        sys.exit('Conflicting GitHub repository owners')
     if owners:
-        return owners.pop()
+        return single_owner(owners)
     repo = context_repo()
-    return repo.split('/')[0].lower() if repo else None
+    if not repo:
+        sys.exit('Select a GitHub repository explicitly')
+    return repo.split('/')[0].lower()
 
 
 def main(args):
@@ -152,12 +208,20 @@ def main(args):
                 if token:
                     sys.stdout.write(f'username=x-access-token\npassword={token}\n\n')
             return
-        if args[:2] == ['auth', 'token'] or '--show-token' in args:
-            sys.exit('Enrolled GitHub credentials are write-only')
         os.environ.pop('GH_TOKEN', None)
         os.environ.pop('GITHUB_TOKEN', None)
-        if args and args[0] not in ('version', '--version', 'help', 'completion') and not {'-h', '--help'}.intersection(args):
-            owner = command_owner(args)
+        # No auth subcommand receives an enrolled credential, including
+        # status flags and future display modes unknown to this wrapper.
+        if args[:1] == ['auth']:
+            if args[1:2] == ['token'] or any(
+                arg == '-t' or arg.partition('=')[0] == '--show-token' for arg in args
+            ):
+                sys.exit('Enrolled GitHub credentials are write-only')
+        elif args and args[0] not in ('version', '--version', 'help', 'completion', 'extension', 'config', 'alias') and not {'-h', '--help'}.intersection(args):
+            try:
+                owner = command_owner(args)
+            except ValueError:
+                sys.exit('Invalid GitHub repository target')
             token = tokens.get(owner, tokens.get(''))
             if not token and owner:
                 sys.exit('No GitHub credential for this request')
