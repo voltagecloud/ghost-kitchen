@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 REPO = re.compile(r'([a-zA-Z0-9][a-zA-Z0-9-]{0,38})/[a-zA-Z0-9_.-]+')
 
 
-def git_owner(stream):
+def git_owner(stream, *, default_only=False):
     fields = {}
     for line in stream:
         if line == '\n':
@@ -23,6 +23,8 @@ def git_owner(stream):
             fields[key] = value
     if fields.get('protocol') != 'https' or fields.get('host') != 'github.com':
         return None
+    if default_only:
+        return ''
     path = fields.get('path', '')
     match = REPO.fullmatch(path)
     return match[1].lower() if match and '..' not in path else None
@@ -46,47 +48,85 @@ GUIDANCE = ('Unsupported or malformed GitHub arguments. Remove unknown options a
             'separate flags with values, for example gh pr list --draft --repo OWNER/REPO.')
 
 
-def remote_urls(selected=None):
-    # Read expanded URLs directly. The human-readable listing can include
-    # filter annotations on partial clones. Check every fetch and push URL.
-    def remote(*args):
-        return subprocess.run(['git', 'remote', *args], capture_output=True, text=True,
-                              timeout=5, env=dict(os.environ, LC_ALL='C'))
+def git(*args):
+    return subprocess.run(['git', *args], capture_output=True, text=True,
+                          timeout=5, env=dict(os.environ, LC_ALL='C'))
 
-    names = remote()
+
+def remote_names():
+    names = git('remote')
     if names.returncode:
         if 'not a git repository' in names.stderr:
-            return
+            return []
         raise ValueError
-    remotes = names.stdout.splitlines()
-    if selected is not None:
-        if selected not in remotes:
-            sys.exit('Use --remote with a configured Git remote name from git remote.')
-        remotes = [selected]
-    for name in remotes:
-        for flags in ((), ('--push',)):
-            result = remote('get-url', '--all', *flags, '--', name)
-            if result.returncode or not result.stdout.strip():
-                raise ValueError
-            yield from result.stdout.splitlines()
+    return names.stdout.splitlines()
 
 
-def context_owner(remote=None):
-    if remote is None and os.environ.get('GH_REPO'):
+def remote_owners(name, *, fetch_only=False):
+    # Avoid filter annotations from "remote -v" on partial clones.
+    owners = set()
+    directions = ((),) if fetch_only else ((), ('--push',))
+    for flags in directions:
+        urls = git('remote', 'get-url', '--all', *flags, '--', name)
+        if urls.returncode or not urls.stdout.strip():
+            raise ValueError
+        for url in urls.stdout.splitlines():
+            if url.lower().startswith(('https://github.com/', 'git@github.com:', 'ssh://git@github.com/')):
+                owners.add(repository(url).split('/')[0].lower())
+            elif 'github.com' in url.lower():
+                sys.exit('Use a GitHub HTTPS or SSH remote without embedded credentials.')
+    return owners
+
+
+def resolved_owner(names):
+    # gh repo set-default stores either "base" on the selected remote
+    # or a separate base repository. Never change GH_REPO to emulate it:
+    # pr create needs the original checkout for branch discovery.
+    selected = []
+    for name in names:
+        result = git('config', '--get-all', f'remote.{name}.gh-resolved')
+        if result.returncode == 1:
+            continue
+        if result.returncode:
+            raise ValueError
+        selected.extend((name, value) for value in result.stdout.splitlines())
+    if not selected:
+        return None
+    if len(selected) == 1:
+        name, value = selected[0]
+        owners = remote_owners(name, fetch_only=True)
+        if len(owners) == 1:
+            if value == 'base':
+                return owners.pop()
+            target = value.removeprefix('github.com/')
+            if REPO.fullmatch(target) and '..' not in target:
+                return target.split('/')[0].lower()
+    sys.exit('Ambiguous GitHub default. Keep only one remote.<name>.gh-resolved set to base or OWNER/REPO.')
+
+
+def context_owner(remote=None, *, checkout_only=False, use_default=True):
+    if remote is None and not checkout_only and os.environ.get('GH_REPO'):
         try:
             return repository(os.environ['GH_REPO']).split('/')[0].lower()
         except ValueError:
             sys.exit('Invalid GH_REPO. Set GH_REPO=OWNER/REPO or unset it.')
+    names = remote_names()
+    if remote is not None:
+        if remote not in names:
+            sys.exit('Use --remote with a configured Git remote name from git remote.')
+        names = [remote]
+    elif use_default:
+        owner = resolved_owner(names)
+        if owner:
+            return owner
     owners = set()
-    for url in remote_urls(remote):
-        if url.lower().startswith(('https://github.com/', 'git@github.com:', 'ssh://git@github.com/')):
-            owners.add(repository(url).split('/')[0].lower())
-        elif 'github.com' in url.lower():
-            # Do not silently ignore an unfamiliar GitHub transport or userinfo.
-            sys.exit('Use a GitHub HTTPS or SSH remote without embedded credentials.')
+    for name in names:
+        owners.update(remote_owners(name))
     if len(owners) != 1:
         if remote is not None:
             sys.exit('Choose a --remote with one GitHub owner for both fetch and push.')
+        if checkout_only:
+            sys.exit('Choose the repository explicitly with gh repo view OWNER/REPO.')
         sys.exit('Cannot select one checkout owner. Set GH_REPO=OWNER/REPO for this command.')
     return owners.pop()
 
@@ -97,73 +137,81 @@ def checked_owner(value):
     return value.lower()
 
 
-# Only these command paths and option shapes can receive scoped credentials.
-# Never infer the arity of a new flag or skip an unknown subcommand.
-COMMANDS = {
-    'pr': 'checks checkout close comment create diff edit list merge ready reopen review status view',
-    'issue': 'close comment create delete edit list lock pin reopen status unlock unpin view',
-    'repo': 'clone list ls view',
-    'run': 'cancel delete download list rerun view watch',
-    'workflow': 'disable enable list run view',
-    'release': 'create delete download edit list upload view',
-    'label': 'create delete edit list',
-    'secret': 'delete list set',
-    'variable': 'delete get list set',
-    'cache': 'delete list',
-    'ruleset': 'check list view',
-    'search': 'code commits issues prs repos',
+# Subset of the installed gh help, grouped by command. Each pair lists
+# switches first, then options that consume a value. Even long flags such
+# as --comment, --comments and --json change arity across commands.
+COMMAND_FLAGS = {
+    'pr checks': ('--required --watch -w --web', '--interval -R --repo'),
+    'pr checkout': ('-f', '-b --branch -R --repo'),
+    'pr close': ('-d --delete-branch', '-c --comment -R --repo'),
+    'pr comment': ('-e -w --web', '-b --body -F --body-file -R --repo'),
+    'pr create': ('-d --draft -f --fill --fill-first --fill-verbose -w --web', '-a --assignee -B --base -b --body -F --body-file -H --head -l --label --milestone -p --project -r --reviewer --template -t --title -R --repo'),
+    'pr diff': ('--name-only --patch -w --web', '-R --repo'),
+    'pr edit': ('', '--add-assignee --add-label --add-reviewer -B --base -b --body -F --body-file --milestone --remove-assignee --remove-label --remove-reviewer -t --title -R --repo'),
+    'pr list': ('-d --draft -w --web', '--app -a --assignee --author -B --base -H --head -q --jq --json -l --label -L --limit -S --search -s --state -t --template -R --repo'),
+    'pr merge': ('--admin --auto -d --delete-branch --merge -r --rebase -s --squash', '-b --body -F --body-file --match-head-commit -t -R --repo'),
+    'pr ready': ('', '-R --repo'),
+    'pr reopen': ('', '-c --comment -R --repo'),
+    'pr review': ('-a --approve -c --comment -r --request-changes', '-b --body -F --body-file -R --repo'),
+    'pr status': ('-c', '-q --jq --json -t --template -R --repo'),
+    'pr view': ('-c --comments -w --web', '-q --jq --json -t --template -R --repo'),
+    'issue close': ('', '-c --comment -r -R --repo'),
+    'issue comment': ('-e -w --web', '-b --body -F --body-file -R --repo'),
+    'issue create': ('-w --web', '-a --assignee -b --body -F --body-file -l --label --milestone -p --project --template -t --title -R --repo'),
+    'issue delete': ('', '-R --repo'),
+    'issue edit': ('', '--add-assignee --add-label -b --body -F --body-file --milestone --remove-assignee --remove-label -t --title -R --repo'),
+    'issue list': ('-w --web', '--app -a --assignee --author -q --jq --json -l --label -L --limit --milestone -S --search -s --state -t --template -R --repo'),
+    'issue lock': ('', '-r -R --repo'),
+    'issue pin': ('', '-R --repo'),
+    'issue reopen': ('', '-c --comment -R --repo'),
+    'issue status': ('', '-q --jq --json -t --template -R --repo'),
+    'issue unlock': ('', '-R --repo'),
+    'issue unpin': ('', '-R --repo'),
+    'issue view': ('-c --comments -w --web', '-q --jq --json -t --template -R --repo'),
+    'repo clone': ('', ''),
+    'repo list': ('--archived --fork --no-archived --source', '-q --jq --json -l --language -L --limit -t --template --topic --visibility'),
+    'repo ls': ('--archived --fork --no-archived --source', '-q --jq --json -l --language -L --limit -t --template --topic --visibility'),
+    'repo view': ('-w --web', '-b --branch -q --jq --json -t --template'),
+    'run cancel': ('', '-R --repo'),
+    'run delete': ('', '-R --repo'),
+    'run download': ('', '-n -p --pattern -R --repo'),
+    'run list': ('', '-b --branch -c -e -q --jq --json -L --limit -s -t --template -w --workflow -R --repo'),
+    'run rerun': ('-d --failed', '-j --job -R --repo'),
+    'run view': ('--exit-status --log --log-failed --verbose -w --web', '-a -j --job -q --jq --json -t --template -R --repo'),
+    'run watch': ('--exit-status', '--interval -R --repo'),
+    'workflow disable': ('', '-R --repo'),
+    'workflow enable': ('', '-R --repo'),
+    'workflow list': ('-a', '-q --jq --json -L --limit -t --template -R --repo'),
+    'workflow run': ('--json', '-F -f --raw-field -r --ref -R --repo'),
+    'workflow view': ('-w --web', '-r --ref -R --repo'),
+    'release create': ('-d --draft --generate-notes -p', '-n --notes -F --notes-file --target -t --title -R --repo'),
+    'release delete': ('--yes', '-R --repo'),
+    'release download': ('', '-p --pattern -R --repo'),
+    'release edit': ('--draft', '-n --notes -F --notes-file --target -t --title -R --repo'),
+    'release list': ('', '-q --jq --json -L --limit --order -t --template -R --repo'),
+    'release upload': ('', '-R --repo'),
+    'release view': ('-w --web', '-q --jq --json -t --template -R --repo'),
+    'label create': ('-f', '-c -d -R --repo'),
+    'label delete': ('', '-R --repo'),
+    'label edit': ('', '-c -d -n -R --repo'),
+    'label list': ('-w --web', '-q --jq --json -L --limit --order -S --search --sort -t --template -R --repo'),
+    'secret delete': ('', '-a --app -e --env -o --org -R --repo'),
+    'secret list': ('', '-a --app -e --env -q --jq --json -o --org -t --template -R --repo'),
+    'secret set': ('', '-a --app -b --body -e --env -f -o --org -r --visibility -R --repo'),
+    'variable delete': ('', '-e --env -o --org -R --repo'),
+    'variable list': ('', '-e --env -q --jq --json -o --org -t --template -R --repo'),
+    'variable set': ('', '-b --body -e --env -f -o --org -r --visibility -R --repo'),
+    'cache delete': ('-a', '-R --repo'),
+    'cache list': ('', '-q --jq --json -L --limit --order -r --ref -S --sort -t --template -R --repo'),
+    'ruleset check': ('-w --web', '-R --repo'),
+    'ruleset list': ('-p -w --web', '-L --limit -o --org -R --repo'),
+    'ruleset view': ('-p -w --web', '-o --org -R --repo'),
+    'search code': ('-w --web', '-q --jq --json --language -L --limit --owner -R --repo -t --template'),
+    'search commits': ('--merge -w --web', '--author -q --jq --json -L --limit --order --owner -R --repo --sort -t --template --visibility'),
+    'search issues': ('--archived -w --web', '--app --assignee --author --comments -q --jq --json --label --language -L --limit --milestone --order --owner --project -R --repo --sort --state -t --template --visibility'),
+    'search prs': ('--archived --draft -w --web', '--app --assignee --author -B --base --comments -H --head -q --jq --json --label --language -L --limit --milestone --order --owner --project -R --repo --sort --state -t --template --visibility'),
+    'search repos': ('--archived -w --web', '-q --jq --json --language -L --limit --order --owner --sort -t --template --topic --visibility'),
 }
-SWITCHES = frozenset((
-    '--draft -d --fill --fill-first --fill-verbose --web -w --watch --comments '
-    '--approve --request-changes --comment --merge --squash --rebase --auto '
-    '--delete-branch --admin --yes --patch --name-only --exit-status --log '
-    '--log-failed --verbose --archived --no-archived --fork --source --public --private'
-).split())
-VALUES = frozenset((
-    '--json --jq --template --limit --title --body --body-file '
-    '--base --head --search --state --label --author --assignee '
-    '--reviewer --milestone --project --branch --workflow --language --topic '
-    '--visibility --env --app --sort --order --interval --match-head-commit'
-).split())
-
-
-# Only consume short option values where the command syntax is known.
-# For example, -s takes a state in pr list but is a switch in pr merge.
-SHORT_VALUES = {
-    '-q': ('--jq', 'list ls view checks prs issues repos code commits'),
-    '-L': ('--limit', 'list ls prs issues repos code commits'),
-    '-t': ('--title', 'create edit'),
-    '-b': ('--body', 'create edit comment review merge'),
-    '-F': ('--body-file', 'create edit comment review merge'),
-    '-B': ('--base', 'create edit list'),
-    '-H': ('--head', 'create list'),
-    '-S': ('--search', 'list'),
-    '-s': ('--state', 'list'),
-    '-l': ('--label', 'list create'),
-    '-e': ('--env', 'list set delete get'),
-}
-
-
-# These aliases have other meanings elsewhere (e.g. pr create -f is a switch).
-COMMAND_VALUES = {
-    '-f': ('workflow', 'run'),
-    '--raw-field': ('workflow', 'run'),
-    '-p': ('release', 'download'),
-    '--pattern': ('release', 'download'),
-    '--ref': ('workflow', 'run'),
-    '-r': ('workflow', 'run'),
-    '--job': ('run', 'view'),
-    '-j': ('run', 'view'),
-    '--notes': ('release', 'create'),
-    '-n': ('release', 'create'),
-    '--notes-file': ('release', 'create'),
-    '--target': ('release', 'create'),
-    '--add-reviewer': ('pr', 'edit'),
-    '--remove-reviewer': ('pr', 'edit'),
-}
-
-
-EDIT_VALUES = {'--add-label', '--remove-label', '--add-assignee', '--remove-assignee'}
 
 
 def options(args, switches, values, attached):
@@ -301,44 +349,49 @@ def command_owner(args):
     def add_repo(value):
         owners.add(repository(value).split('/')[0].lower())
 
-    selectors = {'-R', '--repo', '--org', '-o', '--owner'}
-    group = action = None
+    # A leading repository flag can precede the group or the action.
+    # Resolve the command path before interpreting any local options.
+    path = []
+    index = 0
+    while len(path) < 2 and index < len(args):
+        arg = args[index]
+        index += 1
+        if arg in ('-R', '--repo'):
+            if index >= len(args):
+                raise ValueError
+            add_repo(args[index])
+            index += 1
+        elif arg.startswith(('-R', '--repo=')):
+            add_repo(arg[2:].removeprefix('=') if arg.startswith('-R') else arg.partition('=')[2])
+        elif arg.startswith('-'):
+            raise ValueError
+        else:
+            path.append(arg)
+    command = ' '.join(path)
+    if len(path) != 2 or command not in COMMAND_FLAGS:
+        sys.exit('Unsupported GitHub command. Use a supported subcommand or gh api repos/OWNER/REPO.')
+    group, action = path
+    switches, values = COMMAND_FLAGS[command]
+    if owners and '--repo' not in values.split():
+        sys.exit('This command does not accept --repo. Use its repository argument instead.')
+    arguments = args[index:]
+    if command == 'repo clone' and '--' in arguments:
+        arguments = arguments[:arguments.index('--')]
     positionals = []
-    values = VALUES | selectors | SHORT_VALUES.keys() | COMMAND_VALUES.keys() | EDIT_VALUES
-    for flag, value in options(args, SWITCHES | {'--generate-notes'}, values, {'-R', '-o'}):
-        if flag == '--generate-notes' and (group, action) != ('release', 'create'):
-            raise ValueError
-        if flag in EDIT_VALUES and (group not in ('issue', 'pr') or action != 'edit'):
-            raise ValueError
-        if flag in COMMAND_VALUES:
-            if (group, action) != COMMAND_VALUES[flag]:
-                raise ValueError
-            continue
-        if flag in SHORT_VALUES:
-            flag, allowed = SHORT_VALUES[flag]
-            if action not in allowed.split():
-                raise ValueError
+    attached = {'-R', '-o'}.intersection(values.split())
+    for flag, value in options(arguments, switches.split(), values.split(), attached):
         if flag in ('-R', '--repo'):
             for item in value.split(','):
                 add_repo(item)
         elif flag in ('--org', '-o', '--owner'):
-            if not (group in ('secret', 'variable') and flag in ('--org', '-o')
-                    or group == 'search' and flag == '--owner'):
-                raise ValueError
             for item in value.split(','):
                 owners.add(checked_owner(item))
-        elif flag:
-            # In particular --head other:branch identifies the source only.
-            continue
-        elif group is None:
-            group = value
-        elif action is None:
-            action = value
-        else:
+        elif not flag:
             positionals.append(value)
-
-    if action not in COMMANDS.get(group, '').split():
-        sys.exit('Unsupported GitHub command. Use a supported subcommand or gh api repos/OWNER/REPO.')
+    if command == 'repo clone':
+        if len(positionals) not in (1, 2):
+            sys.exit('Use gh repo clone OWNER/REPO [DIRECTORY] [-- GIT_FLAGS].')
+        positionals = positionals[:1]
     listing = group == 'repo' and action in ('list', 'ls')
     for value in positionals:
         if listing:
@@ -361,7 +414,11 @@ def command_owner(args):
 
     if len(owners) > 1:
         sys.exit('Remove conflicting GitHub targets. Use one owner across flags, URLs and positionals.')
-    return owners.pop() if owners else context_owner()
+    if owners:
+        return owners.pop()
+    # Bare repo view ignores GH_REPO. Secrets and variables operate on
+    # the current remote rather than gh's resolved pull request base.
+    return context_owner(checkout_only=command == 'repo view', use_default=group not in ('secret', 'variable'))
 
 
 def main(args):
@@ -370,29 +427,39 @@ def main(args):
     if file.is_file():
         raw = file.read_text().strip()
         tokens = json.loads(raw) if raw.startswith('{') else {'': raw}
+        default_only = not any(tokens)
         if args[:2] == ['auth', 'git-credential']:
             if args[2:] == ['get']:
-                owner = git_owner(sys.stdin)
-                token = tokens.get(owner, tokens.get('')) if owner else None
+                owner = git_owner(sys.stdin, default_only=default_only)
+                token = tokens.get(owner, tokens.get('')) if owner is not None else None
                 if token:
+                    if default_only:
+                        sys.stdout.write('protocol=https\nhost=github.com\n')
                     sys.stdout.write(f'username=x-access-token\npassword={token}\n\n')
             return
         os.environ.pop('GH_TOKEN', None)
         os.environ.pop('GITHUB_TOKEN', None)
-        # No auth subcommand receives an enrolled credential, including
-        # status flags and future display modes unknown to this wrapper.
+        # Never give display-capable auth modes a credential. Only the
+        # exact, non-displaying status invocation gets a legacy default.
         if args[:1] == ['auth']:
             if args[1:2] == ['token'] or any(
-                arg == '-t' or arg.partition('=')[0] == '--show-token' for arg in args
+                arg.partition('=')[0] == '--show-token' or
+                (arg.startswith('-') and not arg.startswith('--') and 't' in arg.split('=')[0])
+                for arg in args[1:]
             ):
                 sys.exit('Enrolled GitHub credentials are write-only')
+            if args == ['auth', 'status'] and default_only and tokens.get(''):
+                os.environ['GH_TOKEN'] = tokens['']
+        elif default_only and args[:1] in (['extension'], ['alias'], ['config']):
+            if tokens.get(''):
+                os.environ['GH_TOKEN'] = tokens['']
         elif args[:1] == ['stack'] and args[1:2] in (['--version'], ['-v'], ['alias'], ['feedback']):
             pass  # Local utilities and feedback do not need a repository credential.
         elif args and args[0] not in ('version', '--version', 'help', 'completion', 'extension', 'config', 'alias') and not {'-h', '--help'}.intersection(args):
             try:
                 # Preserve legacy default-only command coverage. A named
                 # grant always requires an unambiguous, supported invocation.
-                if any(tokens):
+                if not default_only:
                     owner = command_owner(args)
                 else:
                     if args[0] == 'api':

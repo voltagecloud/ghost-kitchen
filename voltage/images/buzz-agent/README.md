@@ -322,13 +322,21 @@ With named GitHub credentials, the worker selects the owner in this order.
    `gh repo view example-org/project` and `gh api repos/example-org/project`.
    For `gh pr create --head example-user:branch`, the base repository selects
    the credential. The head identifies the source branch.
-2. Without an explicit target, the worker uses `GH_REPO=OWNER/REPO` if set.
-3. Otherwise the checkout's GitHub fetch and push URLs must agree on one
-   owner. In a fork checkout, set `GH_REPO=example-org/project` to choose the
-   target for `gh pr create --fill`, `gh stack merge 42 --squash --yes`,
-   `gh api 'repos/{owner}/{repo}/pulls'` or `gh api graphql`. GraphQL uses
-   this context because the endpoint has no owner. Set it for the intended
-   repository before sending a query.
+2. Without an explicit target, most commands use `GH_REPO=OWNER/REPO`
+   when set. Bare `gh repo view` ignores it. Pass `gh repo view OWNER/REPO`
+   to override the checkout for that command.
+3. For commands that resolve a base repository, the worker reads the
+   checkout's `remote.<name>.gh-resolved` setting written by
+   `gh repo set-default`. A value of `base` selects that remote's fetch URL.
+   An `OWNER/REPO` value selects that repository. Multiple or invalid
+   defaults stop dispatch. The worker leaves branch discovery to GitHub CLI.
+   In the packaged CLI, `secret` and `variable` use the current remote
+   directly when no explicit target or `GH_REPO` is set.
+4. Otherwise the GitHub fetch and push URLs must agree on one owner.
+   For a fork, set `GH_REPO=example-org/project` to choose the target for
+   `gh pr create --fill`, `gh stack merge 42 --squash --yes`,
+   `gh api 'repos/{owner}/{repo}/pulls'` or `gh api graphql`. The wrapper
+   selects by context for GraphQL and does not inspect query bodies.
 
 The worker refuses conflicting targets in one command, unsupported commands,
 unknown flags and ambiguous short options. Split `-dR` into
@@ -336,7 +344,12 @@ unknown flags and ambiguous short options. Split `-dR` into
 must agree with the selected repository owner. Stack checkout and link use
 the repository in an explicit PR URL.
 
-Git fetch and push select independently by each remote's HTTPS path.
+With named credentials, Git sends each remote's HTTPS path to the helper
+and the worker disables GitHub redirects. A default-only profile keeps
+Git's usual redirect behavior and accepts pathless HTTPS credentials for
+`github.com`. Plain `gh auth status` uses the default in that profile.
+The worker refuses `gh auth token` and token display options in all profiles
+with enrolled credentials.
 
 `models` accepts these optional credentials:
 

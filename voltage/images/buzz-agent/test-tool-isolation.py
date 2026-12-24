@@ -19,6 +19,31 @@ def load(name, file):
     return module
 
 
+class GitHubAccount(unittest.TestCase):
+    def test_only_named_grants_require_path_and_disable_redirects(self):
+        account = load('account', 'account.py')
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            file = home / '.config/buzz-agent/github-token'
+            file.parent.mkdir(parents=True)
+            env = dict(HOME=directory, PATH='/usr/bin:/bin', GIT_CONFIG_NOSYSTEM='1',
+                       BUZZ_GIT_IDENTITY='user', BUZZ_GIT_NAME='Fixture',
+                       BUZZ_GIT_EMAIL='fixture@example.invalid', BUZZ_GIT_SIGNING_KEY='fixture')
+            with patch.dict(os.environ, env, clear=True), patch.object(account.buzz_env, 'provider_home', return_value=home):
+                for raw, named in [(None, False), ('default-fixture', False),
+                                   (json.dumps({'example-org': 'named-fixture'}), True),
+                                   (json.dumps({'': 'default-fixture'}), False)]:
+                    if raw:
+                        file.write_text(raw)
+                    account.initialize()
+                    for key, value in [('http.https://github.com.followRedirects', 'false'),
+                                       ('credential.https://github.com.useHttpPath', 'true')]:
+                        result = subprocess.run(['git', 'config', '--global', '--get', key],
+                                                capture_output=True, text=True, check=False)
+                        self.assertEqual(result.returncode, 0 if named else 1)
+                        self.assertEqual(result.stdout.strip(), value if named else '')
+
+
 class ToolIsolation(unittest.TestCase):
     def setUp(self):
         self.mod = load('tool_isolation', 'tool-isolation.py')

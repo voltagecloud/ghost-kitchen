@@ -24,6 +24,29 @@ def run(*command, **kwargs):
     return result.stdout.strip()
 
 
+def configure_github(home):
+    file = home / '.config/buzz-agent/github-token'
+    raw = file.read_text().strip() if file.is_file() else ''
+    named = raw.startswith('{') and any(json.loads(raw))
+    # One provider home can be initialized again after the last named
+    # grant is removed. Only unwind settings managed by this bootstrap.
+    marker = 'buzz.githubOwnerCredentials'
+    settings = {'credential.https://github.com.useHttpPath': 'true',
+                'http.https://github.com.followRedirects': 'false'}
+    if named:
+        run('git', 'config', '--global', marker, 'true')
+        for key, value in settings.items():
+            run('git', 'config', '--global', key, value)
+    else:
+        managed = subprocess.run(['git', 'config', '--global', '--get', marker], capture_output=True, timeout=60)
+        if managed.stdout.strip() == b'true':
+            for key, value in {**settings, marker: 'true'}.items():
+                result = subprocess.run(['git', 'config', '--global', '--unset-all', key, '^' + value + '$'],
+                                        capture_output=True, timeout=60)
+                if result.returncode not in (0, 5):  # 5 means the value is already absent.
+                    raise ValueError('could not reset managed GitHub settings')
+
+
 def initialize():
     if os.environ.get('BUZZ_GIT_IDENTITY') != 'user':
         return
@@ -44,10 +67,9 @@ def initialize():
             run('git', 'config', '--global', option, os.environ[key])
         # Every commit and tag is signed with the developer's agent-only SSH key file.
         for option, value in {'commit.gpgsign': 'true', 'tag.gpgsign': 'true', 'gpg.format': 'ssh',
-                              'credential.https://github.com.useHttpPath': 'true',
-                              'http.https://github.com.followRedirects': 'false',
                               'credential.https://github.com.helper': '!gh auth git-credential'}.items():
             run('git', 'config', '--global', option, value)
+        configure_github(home)
         os.chmod(config, 0o600, follow_symlinks=False)
 
 

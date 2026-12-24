@@ -106,6 +106,9 @@ with tempfile.TemporaryDirectory() as home:
             ['repo', 'view', target], ['repo', 'list', 'example-user'],
             ['repo', 'ls', '--limit', '2', 'Example-User'],
             ['pr', 'view', pr_url], ['issue', 'view', issue_url],
+            ['pr', 'merge', '-s', pr_url], ['pr', 'review', '-a', pr_url],
+            ['repo', 'clone', target, 'work/p'], ['repo', 'clone', target, '--', '--filter=blob:none'],
+            ['repo', 'clone', target, 'work/p', '--', '--depth', '1'],
             ['issue', 'view', issue_url, '-R', 'Example-User/p'],
             ['pr', 'create', '--head', 'example-fork:branch', '-R', target],
             ['api', '-iX', 'GET', 'repos/example-user/p'], ['api', 'orgs/example-user/repos'],
@@ -113,7 +116,12 @@ with tempfile.TemporaryDirectory() as home:
             ['stack', 'checkout', pr_url],
         ]
         actions = [
-            ['run', 'view', '--job', '123', '--log'],
+            ['run', 'view', '--job', '123', '--log'], ['run', 'rerun', '1', '--failed'],
+            ['pr', 'merge', '1', '-s'], ['pr', 'review', '1', '-a'], ['pr', 'checks', '1', '--required'],
+            ['pr', 'review', '1', '--comment', '-b', 'demo'],
+            ['pr', 'close', '1', '--comment', pr_url], ['issue', 'reopen', '1', '-c', issue_url],
+            ['workflow', 'run', 'build.yml', '--json'], ['run', 'list', '-w', 'build.yml'],
+            ['label', 'edit', 'demo', '-d', pr_url],
             ['release', 'create', 'v1', '--notes', 'example', '--target', 'main', '--generate-notes'],
             ['release', 'create', 'v1', '--notes-file', 'notes.md', '--target=main'],
             ['workflow', 'run', 'build.yml', '--ref', 'main', '-f', 'target=test'],
@@ -135,7 +143,6 @@ with tempfile.TemporaryDirectory() as home:
         conflicts = [
             ['pr', 'view', pr_url, '-R', 'example-org/p'],
             ['issue', 'view', '--repo=example-org/p', issue_url],
-            ['repo', 'view', target, '-Rexample-org/p'],
             ['pr', 'list', '-R', 'example-org/p', '--repo', target],
             ['secret', 'list', '--org', 'example-org', '--repo', target],
             ['search', 'prs', '--repo', target, '--owner', 'example-org'],
@@ -155,6 +162,13 @@ with tempfile.TemporaryDirectory() as home:
             invoke(['stack', 'alias'])
             invoke(['stack', 'feedback'])
             invoke(['stack', '--version'])
+            git('config', 'remote.origin.gh-resolved', target)
+            invoke(['repo', 'view'], 'personal-fixture', GH_REPO='example-org/current')
+            invoke(['pr', 'list'], 'personal-fixture')
+            invoke(['pr', 'create', '--fill'], 'personal-fixture')
+            git('config', 'remote.origin.gh-resolved', 'base')
+            invoke(['repo', 'view'], 'team-fixture', GH_REPO=target)
+            git('config', '--unset', 'remote.origin.gh-resolved')
             for args in implicit:
                 invoke(args, 'team-fixture')
                 invoke(args, 'personal-fixture', GH_REPO=target)
@@ -173,7 +187,7 @@ with tempfile.TemporaryDirectory() as home:
                 invoke(args, refuse=True, guidance='conflicting', GH_REPO=target)
             for args in [
                 ['pr', 'list', '-dR', target], ['pr', 'list', '-dRexample-org/r'],
-                ['pr', 'merge', '-s', pr_url], ['pr', 'list', '--unsupported', 'example-org'],
+                ['repo', 'view', target, '-Rexample-org/p'], ['pr', 'list', '--unsupported', 'example-org'],
                 ['secret', 'list', '-ao', 'example-org'], ['secret', 'list', '--organization=example-org'],
                 ['pr', 'list', '--owner', 'example-org'], ['pr', 'unknown', '--repo', 'example-org/p'],
                 ['unknown', 'view', '-R', 'example-org/p'], ['api', '--owner', 'example-org', 'repos/example-org/p'],
@@ -183,9 +197,13 @@ with tempfile.TemporaryDirectory() as home:
                 ['auth', 'token'], ['auth', 'status', '-t'], ['auth', 'status', '--show-token=true'],
                 ['auth', 'status', '--show-token'], ['issue', 'edit', '1', '--add-reviewer', 'example-user'],
                 ['run', 'list', '--job', '1'], ['workflow', 'run', '--ref', '--repo', target],
+                ['repo', 'fork', target], ['repo', 'clone', target, 'dir', 'extra'],
+                ['pr', 'close', '1', '--comment'], ['issue', 'reopen', '1', '-c'],
                 ['stack', 'merge', '1', '--unknown'], ['stack', 'unknown'], ['pr', 'list', '--generate-notes'],
             ]:
                 invoke(args, refuse=True, GH_REPO=target)
+            for group in ['extension', 'alias', 'config']:
+                invoke([group, 'list'])
             invoke(['auth', 'status'], GH_TOKEN='ambient', GITHUB_TOKEN='ambient')
             invoke(['--version'], GH_TOKEN='ambient', GITHUB_TOKEN='ambient')
             invoke(['pr', '--help'])
