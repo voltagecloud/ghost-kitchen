@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from urllib.parse import urlsplit
 
@@ -27,22 +28,55 @@ def git_owner(stream):
     return match[1].lower() if match and '..' not in path else None
 
 
+def repository(value):
+    if value.startswith('git@github.com:'):
+        value = value.split(':', 1)[1]
+    elif '://' in value:
+        url = urlsplit(value)
+        if (url.scheme, url.netloc.lower()) not in (('https', 'github.com'), ('ssh', 'git@github.com')):
+            raise ValueError
+        value = url.path.removeprefix('/')
+    value = value.removeprefix('github.com/').removesuffix('/').removesuffix('.git')
+    if not REPO.fullmatch(value) or '..' in value or value.endswith('/.'):
+        raise ValueError
+    return value
+
+
+def context_repo():
+    if os.environ.get('GH_REPO'):
+        return repository(os.environ['GH_REPO'])
+    # Read Git's expanded URLs locally. A fork and an upstream can have
+    # different credentials, so require an explicit selection in that case.
+    result = subprocess.run(['git', 'remote', '-v'], capture_output=True, text=True, timeout=5)
+    remotes = []
+    for line in result.stdout.splitlines():
+        remote = line.partition('\t')[2]
+        url = remote.rsplit(' ', 1)[0]
+        if url.startswith(('https://github.com/', 'git@github.com:', 'ssh://git@github.com/')):
+            remotes.append(repository(url))
+    if len({repo.split('/')[0].lower() for repo in remotes}) > 1:
+        sys.exit('Ambiguous GitHub remotes. Select a repository explicitly.')
+    return remotes[0] if remotes else None
+
+
 def api_owner(args):
-    # Parse only unambiguous repository endpoints. Never infer an owner from
-    # a form value, header, query parameter or another host.
+    # Parse the endpoint independently of form values and headers. A short
+    # option taking a value ends a cluster, e.g. -iX GET or -iXGET.
     endpoint = None
     it = iter(args)
     for arg in it:
-        if arg in ('--hostname', '--method', '-X', '--header', '-H', '--field', '-F',
-                   '--raw-field', '-f', '--input', '--jq', '-q', '--template', '-t', '--cache', '--preview', '-p'):
+        if arg in ('--hostname', '--method', '--header', '--field', '--raw-field',
+                   '--input', '--jq', '--template', '--cache', '--preview'):
             value = next(it, None)
             if arg == '--hostname' and value != 'github.com':
                 return None
         elif arg.startswith('--hostname=') and arg != '--hostname=github.com':
             return None
+        elif re.fullmatch(r'-[is]*[XHFfqtp]', arg):
+            next(it, None)
         elif not arg.startswith('-'):
             if endpoint is not None:
-                return None
+                raise ValueError
             endpoint = arg
     if not endpoint:
         return None
@@ -50,10 +84,59 @@ def api_owner(args):
     if (url.scheme or url.netloc) and (url.scheme, url.netloc) != ('https', 'api.github.com'):
         return None
     parts = url.path.removeprefix('/').split('/')
-    if len(parts) < 3 or parts[0] != 'repos' or '..' in parts or '%' in url.path or '\\' in url.path:
+    if len(parts) < 3 or parts[0] != 'repos':
         return None
-    match = REPO.fullmatch('/'.join(parts[1:3]))
-    return match[1].lower() if match else None
+    if '..' in parts or '\\' in url.path:
+        raise ValueError
+    if parts[1] in ('{owner}', ':owner') or parts[2] in ('{repo}', ':repo'):
+        repo = context_repo()
+        if not repo:
+            raise ValueError
+        owner, name = repo.split('/')
+        if parts[1] in ('{owner}', ':owner'):
+            parts[1] = owner
+        if parts[2] in ('{repo}', ':repo'):
+            parts[2] = name
+    return repository('/'.join(parts[1:3])).split('/')[0].lower()
+
+
+def command_owner(args):
+    if args[:1] == ['api']:
+        return api_owner(args[1:])
+    owners = set()
+    command = None
+    it = iter(args)
+    for arg in it:
+        if arg in ('-R', '--repo'):
+            repo = next(it, '')
+        elif arg.startswith('--repo='):
+            repo = arg.partition('=')[2]
+        elif arg.startswith('-R'):
+            repo = arg[2:].removeprefix('=')
+        elif arg in ('--title', '-t', '--body', '-b', '--body-file', '-F', '--base', '-B',
+                     '--head', '-H', '--search', '-S', '--jq', '-q', '--template', '--json'):
+            next(it, None)
+            continue
+        elif command is None and not arg.startswith('-'):
+            command = arg
+            if command not in ('pr', 'issue', 'release', 'run', 'workflow', 'repo', 'stack',
+                               'browse', 'label', 'ruleset', 'secret', 'variable', 'cache'):
+                return None
+            continue
+        elif arg.lower().startswith(('https://github.com/', 'http://github.com/')):
+            parts = urlsplit(arg).path.removeprefix('/').split('/')
+            repo = '/'.join(parts[:2])
+        elif command == 'repo' and not arg.startswith('-') and '/' in arg:
+            repo = arg
+        else:
+            continue
+        owners.add(repository(repo).split('/')[0].lower())
+    if len(owners) > 1:
+        sys.exit('Conflicting GitHub repository owners')
+    if owners:
+        return owners.pop()
+    repo = context_repo()
+    return repo.split('/')[0].lower() if repo else None
 
 
 def main(args):
@@ -71,18 +154,15 @@ def main(args):
             return
         if args[:2] == ['auth', 'token'] or '--show-token' in args:
             sys.exit('Enrolled GitHub credentials are write-only')
-        owner = None
-        if args[:1] == ['api']:
-            owner = api_owner(args[1:])
-        elif args[:1] and args[0] in ('pr', 'issue', 'release', 'run', 'workflow', 'repo'):
-            # A repository flag selects the context for these commands.
-            repos = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg in ('-R', '--repo')]
-            if len(repos) == 1 and REPO.fullmatch(repos[0]):
-                owner = repos[0].split('/')[0].lower()
-        token = tokens.get(owner, tokens.get(''))
-        if not token:
-            sys.exit('No GitHub credential for this request')
-        os.environ.update(GH_TOKEN=token, GH_HOST='github.com')
+        os.environ.pop('GH_TOKEN', None)
+        os.environ.pop('GITHUB_TOKEN', None)
+        if args and args[0] not in ('version', '--version', 'help', 'completion') and not {'-h', '--help'}.intersection(args):
+            owner = command_owner(args)
+            token = tokens.get(owner, tokens.get(''))
+            if not token and owner:
+                sys.exit('No GitHub credential for this request')
+            if token:
+                os.environ.update(GH_TOKEN=token, GH_HOST='github.com')
     if args[:1] not in (['api'], ['auth']):
         extensions = Path(os.environ.get('XDG_DATA_HOME') or home / '.local/share') / 'gh/extensions'
         target = Path('/opt/gh-extensions/gh-stack')
@@ -98,5 +178,5 @@ def main(args):
 if __name__ == '__main__':
     try:
         main(sys.argv[1:])
-    except (ValueError, OSError, TypeError, AttributeError):
+    except (ValueError, OSError, TypeError, AttributeError, subprocess.TimeoutExpired):
         sys.exit('GitHub credential unavailable')
