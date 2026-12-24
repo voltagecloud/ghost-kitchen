@@ -1196,6 +1196,10 @@ async fn a_relay_operator_may_only_rename_a_channel() {
             &operator,
             &[&["name", "by-operator"][..], &["about", "changed"][..]][..],
         ),
+        (
+            &operator,
+            &[&["name", "by-operator"][..], &["topic", "changed"][..]][..],
+        ),
     ] {
         match ingest_event(&state, &tenant, edit(keys, tags), http_auth(keys)).await {
             Err(IngestError::Rejected(message)) => {

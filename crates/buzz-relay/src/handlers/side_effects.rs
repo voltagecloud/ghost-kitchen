@@ -14,6 +14,7 @@ use buzz_core::kind::{
     KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS, KIND_NIP29_GROUP_METADATA,
     KIND_NIP43_MEMBERSHIP_LIST, KIND_REACTION, KIND_THREAD_SUMMARY, KIND_VERIFIED_PROFILE,
 };
+use buzz_core::tag::{GkTag, GkTags, TagName};
 use buzz_core::StoredEvent;
 use buzz_db::channel::{MemberRecord, MemberRole};
 
@@ -505,9 +506,8 @@ pub async fn validate_standard_deletion_event(
         // a-tag deletion: verify author owns the addressable event
         let a_tag = event
             .tags
-            .iter()
-            .find(|t| t.kind().to_string() == "a")
-            .and_then(|t| t.content().map(|s| s.to_string()))
+            .gk_first(TagName::A)
+            .and_then(GkTag::value)
             .ok_or_else(|| anyhow::anyhow!("missing e or a tag for target"))?;
         let parts: Vec<&str> = a_tag.splitn(3, ':').collect();
         if parts.len() < 2 {
@@ -717,7 +717,8 @@ pub async fn validate_admin_event(
             let has_recognized = event
                 .tags
                 .iter()
-                .any(|t| is_metadata_tag(&t.kind().to_string()));
+                .map(GkTag::parse)
+                .any(|tag| is_metadata_tag(tag.tag_name()));
             if !has_recognized {
                 return Err(anyhow::anyhow!(
                     "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, auto_join)"
@@ -726,10 +727,9 @@ pub async fn validate_admin_event(
 
             // Validate archived and unlisted values before storage. Both are
             // partial updates, so turning one off must be explicit.
-            for t in event.tags.iter() {
-                let name = t.kind().to_string();
-                if name == "archived" || name == "unlisted" {
-                    match t.content() {
+            for tag in event.tags.iter().map(GkTag::parse) {
+                if let TagName::Other(name @ ("archived" | "unlisted")) = tag.tag_name() {
+                    match tag.value() {
                         Some("true") | Some("false") => {}
                         Some(v) => {
                             return Err(anyhow::anyhow!(
@@ -747,31 +747,27 @@ pub async fn validate_admin_event(
             // display-prefix hashes becomes empty after canonicalization, and
             // a name the column cannot hold would fail only after the command
             // is stored, skipping the rest of the update (join_role included).
-            for t in event.tags.iter() {
-                if t.kind().to_string() == "name" {
-                    let error = match t.content() {
-                        Some(v) => buzz_core::channel::channel_name_error(v),
-                        None => Some("channel name is required"),
-                    };
-                    if let Some(error) = error {
-                        return Err(anyhow::anyhow!(error));
-                    }
+            for tag in event.tags.gk_all(TagName::Other("name")) {
+                let error = match tag.value() {
+                    Some(v) => buzz_core::channel::channel_name_error(v),
+                    None => Some("channel name is required"),
+                };
+                if let Some(error) = error {
+                    return Err(anyhow::anyhow!(error));
                 }
             }
 
             // Validate visibility values before storage.
-            for t in event.tags.iter() {
-                if t.kind().to_string() == "visibility" {
-                    match t.content() {
-                        Some("open") | Some("private") => {}
-                        Some(v) => {
-                            return Err(anyhow::anyhow!(
-                                "invalid visibility value: {v} (must be \"open\" or \"private\")"
-                            ));
-                        }
-                        None => {
-                            return Err(anyhow::anyhow!("visibility tag must have a value"));
-                        }
+            for tag in event.tags.gk_all(TagName::Other("visibility")) {
+                match tag.value() {
+                    Some("open") | Some("private") => {}
+                    Some(v) => {
+                        return Err(anyhow::anyhow!(
+                            "invalid visibility value: {v} (must be \"open\" or \"private\")"
+                        ));
+                    }
+                    None => {
+                        return Err(anyhow::anyhow!("visibility tag must have a value"));
                     }
                 }
             }
@@ -779,18 +775,16 @@ pub async fn validate_admin_event(
             // Validate join_role values before storage. NIP-29 9002 is a full
             // replace, but Buzz's is a partial update: an absent tag leaves the
             // setting unchanged, so going back to `member` must be explicit.
-            for t in event.tags.iter() {
-                if t.kind().to_string() == "join_role" {
-                    match t.content() {
-                        Some(v) if v.parse::<buzz_db::channel::ChannelJoinRole>().is_ok() => {}
-                        Some(v) => {
-                            return Err(anyhow::anyhow!(
-                                "invalid join_role value: {v} (must be \"member\" or \"guest\")"
-                            ));
-                        }
-                        None => {
-                            return Err(anyhow::anyhow!("join_role tag must have a value"));
-                        }
+            for tag in event.tags.gk_all(TagName::Other("join_role")) {
+                match tag.value() {
+                    Some(v) if v.parse::<buzz_db::channel::ChannelJoinRole>().is_ok() => {}
+                    Some(v) => {
+                        return Err(anyhow::anyhow!(
+                            "invalid join_role value: {v} (must be \"member\" or \"guest\")"
+                        ));
+                    }
+                    None => {
+                        return Err(anyhow::anyhow!("join_role tag must have a value"));
                     }
                 }
             }
@@ -804,18 +798,16 @@ pub async fn validate_admin_event(
             // the write, under the channel row lock, on the state the event
             // leaves behind.
             let mut sets_auto_join = false;
-            for t in event.tags.iter() {
-                if t.kind().to_string() == "auto_join" {
-                    match t.content() {
-                        Some("true") | Some("false") => sets_auto_join = true,
-                        Some(v) => {
-                            return Err(anyhow::anyhow!(
-                                "invalid auto_join value: {v} (must be \"true\" or \"false\")"
-                            ));
-                        }
-                        None => {
-                            return Err(anyhow::anyhow!("auto_join tag must have a value"));
-                        }
+            for tag in event.tags.gk_all(TagName::Other("auto_join")) {
+                match tag.value() {
+                    Some("true") | Some("false") => sets_auto_join = true,
+                    Some(v) => {
+                        return Err(anyhow::anyhow!(
+                            "invalid auto_join value: {v} (must be \"true\" or \"false\")"
+                        ));
+                    }
+                    None => {
+                        return Err(anyhow::anyhow!("auto_join tag must have a value"));
                     }
                 }
             }
@@ -841,23 +833,21 @@ pub async fn validate_admin_event(
             // (channel becomes permanent); any other value must parse as a
             // positive integer number of seconds. A bare tag with no value is
             // rejected so clearing is always explicit (`["ttl", ""]`).
-            for t in event.tags.iter() {
-                if t.kind().to_string() == "ttl" {
-                    match t.content() {
-                        Some("") => {}
-                        Some(v) => match v.parse::<i32>() {
-                            Ok(n) if n > 0 => {}
-                            _ => {
-                                return Err(anyhow::anyhow!(
-                                    "invalid ttl value: {v} (must be a positive integer of seconds, or empty to clear)"
-                                ));
-                            }
-                        },
-                        None => {
+            for tag in event.tags.gk_all(TagName::Other("ttl")) {
+                match tag.value() {
+                    Some("") => {}
+                    Some(v) => match v.parse::<i32>() {
+                        Ok(n) if n > 0 => {}
+                        _ => {
                             return Err(anyhow::anyhow!(
-                                "ttl tag must have a value (seconds, or empty string to clear)"
+                                "invalid ttl value: {v} (must be a positive integer of seconds, or empty to clear)"
                             ));
                         }
+                    },
+                    None => {
+                        return Err(anyhow::anyhow!(
+                            "ttl tag must have a value (seconds, or empty string to clear)"
+                        ));
                     }
                 }
             }
@@ -871,14 +861,12 @@ pub async fn validate_admin_event(
             // require owner/admin; topic/purpose allow any member who may
             // post; auto_join was decided above by relay role, so an event
             // carrying only that tag needs neither.
-            let has_member_tag = event
-                .tags
+            let has_member_tag = MEMBER_METADATA_TAGS
                 .iter()
-                .any(|t| MEMBER_METADATA_TAGS.contains(&t.kind().to_string().as_str()));
-            let has_privileged_tag = event
-                .tags
+                .any(|name| event.tags.gk_has(*name));
+            let has_privileged_tag = PRIVILEGED_METADATA_TAGS
                 .iter()
-                .any(|t| PRIVILEGED_METADATA_TAGS.contains(&t.kind().to_string().as_str()));
+                .any(|name| event.tags.gk_has(*name));
             if has_privileged_tag {
                 if actor_has_channel_authority(state, tenant.community(), channel_id, &actor_bytes)
                     .await?
@@ -945,14 +933,8 @@ pub async fn validate_admin_event(
             // Extract target event from e tag to check authorship.
             let target_id = event
                 .tags
-                .iter()
-                .find_map(|tag| {
-                    if tag.kind().to_string() == "e" {
-                        tag.content().and_then(|v| hex::decode(v).ok())
-                    } else {
-                        None
-                    }
-                })
+                .gk_values(TagName::E)
+                .find_map(|value| hex::decode(value).ok())
                 .ok_or_else(|| anyhow::anyhow!("missing e tag for target event"))?;
 
             // Decide authority before any error that depends on the target:
@@ -1451,26 +1433,27 @@ async fn emit_typed_membership_notification(
 }
 
 /// kind:9002 tags that only a channel owner or admin may change.
-const PRIVILEGED_METADATA_TAGS: &[&str] = &[
-    "name",
-    "about",
-    "archived",
-    "visibility",
-    "ttl",
-    "t",
-    "join_role",
-    "unlisted",
+const PRIVILEGED_METADATA_TAGS: &[TagName<'static>] = &[
+    TagName::Other("name"),
+    TagName::Other("about"),
+    TagName::Other("archived"),
+    TagName::Other("visibility"),
+    TagName::Other("ttl"),
+    TagName::Other("t"),
+    TagName::Other("join_role"),
+    TagName::Other("unlisted"),
 ];
 
 /// kind:9002 tags that any member who may post may change.
-const MEMBER_METADATA_TAGS: &[&str] = &["topic", "purpose"];
+const MEMBER_METADATA_TAGS: &[TagName<'static>] =
+    &[TagName::Other("topic"), TagName::Other("purpose")];
 
 /// kind:9002 tags that a relay owner or admin may change, whatever their
 /// channel role.
-const RELAY_ROLE_METADATA_TAGS: &[&str] = &["auto_join"];
+const RELAY_ROLE_METADATA_TAGS: &[TagName<'static>] = &[TagName::Other("auto_join")];
 
 /// True when `kind` is a kind:9002 tag that changes channel metadata.
-fn is_metadata_tag(kind: &str) -> bool {
+fn is_metadata_tag(kind: TagName<'_>) -> bool {
     PRIVILEGED_METADATA_TAGS.contains(&kind)
         || MEMBER_METADATA_TAGS.contains(&kind)
         || RELAY_ROLE_METADATA_TAGS.contains(&kind)
@@ -1502,9 +1485,10 @@ fn is_rename_only(event: &Event) -> bool {
     let mut changes = event
         .tags
         .iter()
-        .map(|t| t.kind().to_string())
-        .filter(|kind| is_metadata_tag(kind));
-    changes.all(|kind| kind == "name") && event.tags.iter().any(|t| t.kind().to_string() == "name")
+        .map(|tag| GkTag::parse(tag).tag_name())
+        .filter(|name| is_metadata_tag(*name));
+    let name = TagName::Other("name");
+    changes.all(|change| change == name) && event.tags.gk_has(name)
 }
 
 /// True when `pubkey` holds the relay operator role. A roster lookup failure
@@ -1890,14 +1874,10 @@ fn put_user_targets(event: &Event) -> anyhow::Result<Vec<PutUserTarget>> {
         .map(|value| parse_role(&value))
         .transpose()?;
     let mut targets: Vec<PutUserTarget> = Vec::new();
-    for tag in event
-        .tags
-        .iter()
-        .filter(|tag| tag.kind().to_string() == "p")
-    {
-        let values = tag.as_slice();
-        let pubkey = values
-            .get(1)
+    for tag in event.tags.gk_all(TagName::P) {
+        let values = tag.parts();
+        let pubkey = tag
+            .value()
             .and_then(|value| hex::decode(value).ok())
             .filter(|bytes| bytes.len() == 32)
             .ok_or_else(|| anyhow::anyhow!("p tag must be a 32-byte hex pubkey"))?;
@@ -2345,22 +2325,22 @@ pub(crate) async fn persist_edit_metadata(
     // kind:9002 is a partial update: a missing tag means "no change". If a
     // tag repeats, its last value wins.
     let mut edit = buzz_db::channel::ChannelMetadataEdit::default();
-    for tag in event.tags.iter() {
-        let Some(val) = tag.content() else { continue };
-        match tag.kind().to_string().as_str() {
-            "name" => edit.columns.name = Some(val.to_string()),
-            "about" => edit.columns.description = Some(val.to_string()),
-            "topic" => edit.topic = Some(val.to_string()),
-            "purpose" => edit.purpose = Some(val.to_string()),
-            "visibility" => edit.columns.visibility = Some(val.to_string()),
-            "join_role" => {
+    for tag in event.tags.iter().map(GkTag::parse) {
+        let Some(val) = tag.value() else { continue };
+        match tag.tag_name() {
+            TagName::Other("name") => edit.columns.name = Some(val.to_string()),
+            TagName::Other("about") => edit.columns.description = Some(val.to_string()),
+            TagName::Other("topic") => edit.topic = Some(val.to_string()),
+            TagName::Other("purpose") => edit.purpose = Some(val.to_string()),
+            TagName::Other("visibility") => edit.columns.visibility = Some(val.to_string()),
+            TagName::Other("join_role") => {
                 // Validated during authorization; parse again so a bad
                 // value can never reach the column.
                 let join_role: buzz_db::channel::ChannelJoinRole =
                     val.parse().map_err(|e: String| anyhow::anyhow!(e))?;
                 edit.columns.join_role = Some(join_role.as_str().to_string());
             }
-            "auto_join" => {
+            TagName::Other("auto_join") => {
                 // Validated during authorization; fail closed on a resend
                 // that somehow carries another value.
                 edit.columns.auto_join = Some(match val {
@@ -2369,7 +2349,7 @@ pub(crate) async fn persist_edit_metadata(
                     _ => return Err(anyhow::anyhow!("invalid auto_join value: {val}")),
                 });
             }
-            "ttl" => {
+            TagName::Other("ttl") => {
                 // Empty string clears the TTL (permanent); otherwise it is a
                 // positive integer of seconds, validated during authorization.
                 // Fail closed: a parse failure must reject, never silently
@@ -2382,12 +2362,12 @@ pub(crate) async fn persist_edit_metadata(
                     })?)
                 });
             }
-            "archived" => match val {
+            TagName::Other("archived") => match val {
                 "true" => edit.archived = Some(true),
                 "false" => edit.archived = Some(false),
                 _ => {} // refused during authorization
             },
-            "unlisted" => {
+            TagName::Other("unlisted") => {
                 // Validated during authorization; fail closed so a bad value
                 // can never reach the column.
                 edit.columns.unlisted = Some(match val {
@@ -2578,15 +2558,13 @@ pub(crate) fn channel_labels_from_tags(
     event: &Event,
 ) -> Option<Result<Vec<String>, buzz_core::channel::ChannelLabelError>> {
     let mut values = Vec::new();
-    for tag in event.tags.iter() {
-        if tag.kind() == nostr::TagKind::t() {
-            match tag.content() {
-                Some(value) => values.push(value),
-                None => {
-                    return Some(Err(buzz_core::channel::ChannelLabelError::Invalid(
-                        String::new(),
-                    )))
-                }
+    for tag in event.tags.gk_all(TagName::Other("t")) {
+        match tag.value() {
+            Some(value) => values.push(value),
+            None => {
+                return Some(Err(buzz_core::channel::ChannelLabelError::Invalid(
+                    String::new(),
+                )))
             }
         }
     }
@@ -2603,12 +2581,8 @@ pub(crate) fn channel_labels_from_tags(
 /// wins, as in kind:9002.
 pub(crate) fn create_unlisted_from_tags(event: &Event) -> anyhow::Result<bool> {
     let mut unlisted = false;
-    for tag in event
-        .tags
-        .iter()
-        .filter(|tag| tag.kind().to_string() == "unlisted")
-    {
-        unlisted = match tag.content() {
+    for tag in event.tags.gk_all(TagName::Other("unlisted")) {
+        unlisted = match tag.value() {
             Some("true") => true,
             Some("false") => false,
             Some(v) => anyhow::bail!("invalid unlisted value: {v} (must be \"true\" or \"false\")"),
@@ -2632,21 +2606,8 @@ async fn plan_group_deletion_target(
     // Extract target event ID from e tag
     let target_id = event
         .tags
-        .iter()
-        .find_map(|tag| {
-            if tag.kind().to_string() == "e" {
-                tag.content().and_then(|v| {
-                    let bytes = hex::decode(v).ok()?;
-                    if bytes.len() == 32 {
-                        Some(bytes)
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            }
-        })
+        .gk_first_event_id()
+        .and_then(|value| hex::decode(value).ok())
         .ok_or_else(|| anyhow::anyhow!("missing e tag for target event"))?;
 
     // Verify the target event belongs to the same channel as the h-tag.
@@ -3302,9 +3263,8 @@ pub(crate) fn is_workflow_deletion(event: &Event) -> bool {
         && !has_e_tag(event)
         && event
             .tags
-            .iter()
-            .find(|tag| tag.kind().to_string() == "a")
-            .and_then(|tag| tag.content())
+            .gk_first(TagName::A)
+            .and_then(GkTag::value)
             .is_some_and(|value| {
                 value
                     .split(':')
@@ -3322,9 +3282,8 @@ pub(crate) async fn persist_workflow_deletion(
 ) -> anyhow::Result<(buzz_core::StoredEvent, bool)> {
     let coordinate = event
         .tags
-        .iter()
-        .find(|tag| tag.kind().to_string() == "a")
-        .and_then(|tag| tag.content())
+        .gk_first(TagName::A)
+        .and_then(GkTag::value)
         .ok_or_else(|| anyhow::anyhow!("missing workflow coordinate"))?;
     let mut parts = coordinate.splitn(3, ':');
     let _kind = parts.next();
@@ -3358,9 +3317,8 @@ async fn handle_a_tag_deletion(
 ) -> anyhow::Result<()> {
     let a_value = event
         .tags
-        .iter()
-        .find(|t| t.kind().to_string() == "a")
-        .and_then(|t| t.content().map(|s| s.to_string()))
+        .gk_first(TagName::A)
+        .and_then(GkTag::value)
         .ok_or_else(|| anyhow::anyhow!("missing a tag for addressable deletion"))?;
 
     let parts: Vec<&str> = a_value.splitn(3, ':').collect();
@@ -3621,22 +3579,10 @@ async fn remove_deleted_reaction(
     } else {
         &target_event.event.content
     };
-    let Some(react_target_hex) = target_event.event.tags.iter().rev().find_map(|t| {
-        if t.kind().to_string() == "e" {
-            t.content().and_then(|v| {
-                if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
-                    Some(v.to_string())
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        }
-    }) else {
+    let Some(react_target_hex) = target_event.event.tags.gk_last_event_id() else {
         return;
     };
-    let Ok(react_target_id) = hex::decode(&react_target_hex) else {
+    let Ok(react_target_id) = hex::decode(react_target_hex) else {
         return;
     };
     if let Ok(Some(react_target_event)) = state
@@ -3677,13 +3623,9 @@ pub(crate) const MAX_INITIAL_MEMBERS: usize = 32;
 pub(crate) fn initial_members(event: &Event) -> anyhow::Result<Vec<Vec<u8>>> {
     let creator = event.pubkey.to_bytes();
     let mut members: Vec<Vec<u8>> = Vec::new();
-    for tag in event
-        .tags
-        .iter()
-        .filter(|tag| tag.kind().to_string() == "p")
-    {
+    for tag in event.tags.gk_all(TagName::P) {
         let member = tag
-            .content()
+            .value()
             .and_then(|value| hex::decode(value).ok())
             .filter(|bytes| bytes.len() == 32)
             .ok_or_else(|| anyhow::anyhow!("p tag must be a 32-byte hex pubkey"))?;
@@ -3702,18 +3644,10 @@ pub(crate) fn initial_members(event: &Event) -> anyhow::Result<Vec<Vec<u8>>> {
 
 /// Extract channel UUID from `h` tag (NIP-29 group ID).
 fn extract_h_tag_channel(event: &Event) -> Option<Uuid> {
-    for tag in event.tags.iter() {
-        if tag.kind().to_string() == "h" {
-            if let Some(val) = tag.content() {
-                if let Ok(id) = val.parse::<Uuid>() {
-                    if val == id.to_string() {
-                        return Some(id);
-                    }
-                }
-            }
-        }
-    }
-    None
+    event.tags.gk_all(TagName::H).find_map(|tag| match tag {
+        GkTag::H(tag) => tag.canonical_channel_id(),
+        _ => None,
+    })
 }
 
 /// Extract target pubkey from first `p` tag.
@@ -3729,18 +3663,11 @@ pub(crate) fn is_self_departure(event: &Event) -> bool {
 }
 
 fn extract_p_tag(event: &Event) -> Option<Vec<u8>> {
-    for tag in event.tags.iter() {
-        if tag.kind().to_string() == "p" {
-            if let Some(val) = tag.content() {
-                if let Ok(bytes) = hex::decode(val) {
-                    if bytes.len() == 32 {
-                        return Some(bytes);
-                    }
-                }
-            }
-        }
-    }
-    None
+    event
+        .tags
+        .gk_values(TagName::P)
+        .filter_map(|value| hex::decode(value).ok())
+        .find(|bytes| bytes.len() == 32)
 }
 
 /// Extract the effective message author from a stored event.
@@ -3757,16 +3684,8 @@ fn effective_message_author(event: &Event, relay_pubkey: &nostr::PublicKey) -> V
                 }
             }
         }
-        for tag in event.tags.iter() {
-            if tag.kind().to_string() == "p" {
-                if let Some(hex) = tag.content() {
-                    if let Ok(bytes) = hex::decode(hex) {
-                        if bytes.len() == 32 {
-                            return bytes;
-                        }
-                    }
-                }
-            }
+        if let Some(pubkey) = extract_p_tag(event) {
+            return pubkey;
         }
     }
     event.pubkey.to_bytes().to_vec()
@@ -3778,37 +3697,25 @@ fn effective_message_author(event: &Event, relay_pubkey: &nostr::PublicKey) -> V
 /// Routing keys on this rather than on decoded-target count so a malformed `e`
 /// alongside an `a` never silently soft-deletes a coordinate.
 fn has_e_tag(event: &Event) -> bool {
-    event.tags.iter().any(|t| t.kind().to_string() == "e")
+    event.tags.gk_has(TagName::E)
 }
 
 pub(crate) fn extract_target_event_ids(event: &Event) -> Vec<Vec<u8>> {
     event
         .tags
-        .iter()
-        .filter_map(|tag| {
-            if tag.kind().to_string() != "e" {
-                return None;
-            }
-
-            tag.content().and_then(|value| {
-                if value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit()) {
-                    hex::decode(value).ok().filter(|bytes| bytes.len() == 32)
-                } else {
-                    None
-                }
-            })
-        })
+        .gk_all(TagName::E)
+        .filter_map(GkTag::event_id_hex)
+        .filter_map(|value| hex::decode(value).ok())
         .collect()
 }
 
 /// Extract value of a named tag.
 fn extract_tag_value(event: &Event, tag_name: &str) -> Option<String> {
-    for tag in event.tags.iter() {
-        if tag.kind().to_string() == tag_name {
-            return tag.content().map(|s| s.to_string());
-        }
-    }
-    None
+    event
+        .tags
+        .gk_first(TagName::from(tag_name))
+        .and_then(GkTag::value)
+        .map(str::to_owned)
 }
 
 fn copy_optional_string_field(event: &Event, object: &mut serde_json::Value, tag_name: &str) {
@@ -4979,6 +4886,11 @@ mod tests {
             ),
             (
                 Kind::EventDeletion,
+                vec![vec!["a"], vec!["a", workflow.as_str()]],
+                false,
+            ),
+            (
+                Kind::EventDeletion,
                 vec![vec!["a", workflow.as_str()], vec!["a", other.as_str()]],
                 true,
             ),
@@ -5000,6 +4912,59 @@ mod tests {
                 .sign_with_keys(&keys)
                 .expect("sign");
             assert_eq!(is_workflow_deletion(&event), expected, "{:?}", event.tags);
+        }
+    }
+
+    #[test]
+    fn deletion_targets_preserve_case_arity_and_wire_order() {
+        let keys = nostr::Keys::generate();
+        let first = "AB".repeat(32);
+        let second = "cd".repeat(32);
+        let event = create_with(
+            &keys,
+            vec![
+                tag("E", &second),
+                vec!["e".to_string()],
+                tag("e", "abcd"),
+                vec!["e".to_string(), first, String::new(), "reply".to_string()],
+                tag("e", &second),
+            ],
+        );
+        assert_eq!(
+            extract_target_event_ids(&event),
+            [vec![0xab; 32], vec![0xcd; 32]]
+        );
+    }
+
+    #[test]
+    fn operator_rename_only_ignores_extensions_but_counts_all_other_metadata() {
+        let keys = nostr::Keys::generate();
+        let rename = vec![
+            tag("name", "first"),
+            tag("name", "last"),
+            tag("Topic", "ignored"),
+        ];
+        assert!(is_rename_only(&create_with(&keys, rename.clone())));
+        assert!(!is_rename_only(&create_with(
+            &keys,
+            vec![tag("Name", "ignored")]
+        )));
+
+        for name in [
+            "about",
+            "archived",
+            "visibility",
+            "ttl",
+            "t",
+            "join_role",
+            "unlisted",
+            "topic",
+            "purpose",
+            "auto_join",
+        ] {
+            let mut tags = rename.clone();
+            tags.push(vec![name.to_string()]);
+            assert!(!is_rename_only(&create_with(&keys, tags)), "{name}");
         }
     }
 
