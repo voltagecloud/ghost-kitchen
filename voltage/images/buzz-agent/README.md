@@ -77,6 +77,7 @@ Excluded paths (private runtime files, `.env*`, and the credential names in `PRI
 A repository without a usable origin is saved whole. One whose HEAD has no commit (a new `git init`, an orphan checkout) keeps its other branches, its latest stash, and every file, unstaged.
 Restoring a repository without a usable origin clears the origin URL but keeps its remote-tracking refs.
 If restore refuses a quarantined repository's saved history (for example a replace ref or a commit that fails `git fsck`), it restores that repository's files on its branch with no commits and keeps the history at `.git/quarantined-history.bundle`. The other repositories restore normally, and `restore-once` reports the count as `history_refused`.
+A quarantine leaves out what it cannot store and keeps the rest: a special or unreadable file, an external symlink, a file or history beyond the budgets, or a repository Git cannot read. Restore lists them, one JSON string per line, in each repository's `.git/quarantine-not-saved` (`.git` means its history), and `restore-once` reports `files_not_saved` and `repositories_not_saved`. The quarantine fails only when it could store no repository.
 The harness still exits non-zero, writes no termination receipt, and reports `checkpoint_quarantined` or `checkpoint_quarantine_failed` in activity.
 The Pod's `emptyDir` lives only as long as its node: spot interruptions and autoscaler scale-down remove it within minutes. The quarantine archive is the copy that survives.
 A checkpoint holds at most 256 MiB of source and 50,000 files.

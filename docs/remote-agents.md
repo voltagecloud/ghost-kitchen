@@ -1642,9 +1642,13 @@ quarantine does not validate a whole-history bundle at stop time, so restore
 does: if it refuses one (a replace ref, a commit that fails `git fsck`), that
 repository comes back as its files on its branch with no commits, the bundle
 kept at `.git/quarantined-history.bundle`, and the rest of the archive restores.
-It still
-fails on a special file, an external symlink, or the size and file budgets;
-the session then holds as before. Excluded paths
+A quarantine leaves out what it cannot store and keeps the rest: a special or
+unreadable file, an external symlink, a file or history beyond the budgets, or
+a repository Git cannot read. The archive names them as `not_saved`, and
+restore lists them in each repository's `.git/quarantine-not-saved`. A
+repository without its history returns as its files, with no commits. The
+quarantine fails, and the session holds as before, only when it could store no
+repository. Excluded paths
 (private runtime files, `.env*`, and named credential files) stay out; a
 credential the agent wrote into other files does not. The harness still exits
 non-zero and writes no receipt. Quarantine keys contain one more `/` than
