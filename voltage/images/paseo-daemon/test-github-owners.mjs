@@ -1,3 +1,4 @@
+import { childEnvironment } from "./github-child.mjs";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -27,7 +28,7 @@ check(scoped, "example-org/../other/project");
 
 // Exercise the launch environment without requiring the controller image.
 const startup = readFileSync(new URL("./order-up-start.sh", import.meta.url), "utf8")
-  .replace("node /usr/local/lib/paseo-buzz/check-order-up-agents.mjs", ":")
+  .replace("node /usr/local/lib/paseo-buzz/check-order-up-agents.mjs", 'test -z "${GITHUB_READ_TOKEN+x}${GH_TOKEN+x}${GITHUB_TOKEN+x}${GITHUB_READ_TOKEN_FILE+x}"')
   .replace('exec /usr/local/bin/order-up-server "$@"', `
     test "\${GITHUB_READ_TOKEN-unset}" = "$EXPECTED"
     test -z "\${GH_TOKEN+x}\${GITHUB_TOKEN+x}"
@@ -47,3 +48,29 @@ controller(JSON.stringify({ ...scoped, "": legacy }), legacy);
 controller(JSON.stringify(scoped), "unset");
 controller(JSON.stringify({ ...scoped, "": legacy }), "unset", true);
 controller("{invalid", "unset", false, false);
+
+const raw = JSON.stringify({ ...scoped, "": legacy });
+const parent = { GH_TOKEN: legacy, GITHUB_TOKEN: legacy, GITHUB_READ_TOKEN: raw, BUZZ_PRIVATE_KEY: "fixture" };
+for (const command of ["buzz", "/usr/local/bin/buzz", "paseo", "paseo-code"]) {
+  const child = childEnvironment(command, ["scope"], parent, raw);
+  assert.ok(!("GH_TOKEN" in child || "GITHUB_TOKEN" in child || "GITHUB_READ_TOKEN" in child));
+}
+for (const command of ["paseo-code", "/usr/local/bin/paseo-code"]) {
+  const child = childEnvironment(command, ["clone", "Example-Org/project"], parent, raw);
+  assert.ok(!("BUZZ_PRIVATE_KEY" in child || "GH_TOKEN" in child || "GITHUB_TOKEN" in child));
+  assert.ok(child.GITHUB_READ_TOKEN === JSON.stringify({ "example-org": scoped["example-org"] }));
+  check(child.GITHUB_READ_TOKEN, "example-org/project", scoped["example-org"]);
+  check(child.GITHUB_READ_TOKEN, "example-user/project");
+  const fallback = childEnvironment(command, ["fetch", "other/project"], parent, raw);
+  check(fallback.GITHUB_READ_TOKEN, "other/project", legacy);
+  check(fallback.GITHUB_READ_TOKEN, "example-user/project");
+}
+
+// Execute the real watcher launch line with an environment-only stand-in.
+const boot = readFileSync(new URL("./entrypoint.sh", import.meta.url), "utf8");
+const watcher = boot.split("\n").find(line => line.includes("/agents-watch.mjs"));
+const probe = watcher.replace("node /usr/local/lib/paseo-buzz/agents-watch.mjs",
+  'sh -c \'test -z "${GITHUB_READ_TOKEN+x}${GH_TOKEN+x}"\'');
+assert.equal(spawnSync("sh", ["-c", probe + "\nwait $!"], {
+  env: { PATH: process.env.PATH, GH_TOKEN: legacy, GITHUB_READ_TOKEN: raw },
+}).status, 0);

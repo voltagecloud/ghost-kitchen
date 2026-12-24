@@ -2,6 +2,7 @@
 // The model gets structured Buzz operations, never the gateway or Git token.
 import { writePreview } from "./channels/server/previews.mjs";
 import { draftRequest, stagingRequest, stagingStatus } from "./order-up.mjs";
+import { childEnvironment } from "./github-child.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFile } from "node:fs/promises";
@@ -226,7 +227,7 @@ process.stdin.once("end", () => { for (const child of children) killGroup(child)
 
 function execute([command, args, input], signal) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { env: environment, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(command, args, { env: childEnvironment(command, args, environment), detached: true, stdio: ["pipe", "pipe", "pipe"] });
     children.add(child);
     let output = "", error = "", bytes = 0, failure;
     const stop = (reason) => {

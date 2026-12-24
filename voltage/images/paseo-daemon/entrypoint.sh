@@ -39,11 +39,12 @@ unset ANTIGRAVITY_OAUTH_TOKEN
 # Work account tokens are read only from the mounted file, by the account
 # launcher. Never pass the Secret key to a child as an environment variable.
 unset BUZZ_PASEO_WORK_ACCOUNTS codex_login CODEX_REFRESH_TOKEN_URL_OVERRIDE CODEX_CA_CERTIFICATE
-mkdir -p "$PASEO_HOME" "$HOME/assistant" "$HOME/.claude" "$HOME/.codex" "$HOME/code" "$HOME/buzz"
+unset GH_TOKEN GITHUB_TOKEN github_read_token
+(unset GITHUB_READ_TOKEN; mkdir -p "$PASEO_HOME" "$HOME/assistant" "$HOME/.claude" "$HOME/.codex" "$HOME/code" "$HOME/buzz")
 
 # Validate and normalize the startup prefetch manifest with the helper parser.
 # GitHub token permissions determine which repositories can be read on demand.
-GITHUB_READ_TOKEN_REPOSITORIES=$(/usr/local/bin/paseo-code scope) || fail "invalid GITHUB_READ_TOKEN_REPOSITORIES"
+GITHUB_READ_TOKEN_REPOSITORIES=$(unset GITHUB_READ_TOKEN; /usr/local/bin/paseo-code scope) || fail "invalid GITHUB_READ_TOKEN_REPOSITORIES"
 export GITHUB_READ_TOKEN_REPOSITORIES
 
 # Validation runs before any file is written: the daemon silently replaces an
@@ -300,15 +301,15 @@ EOF
 case ",$assistant," in *,claude,*) ;; *) unset CLAUDE_CODE_OAUTH_TOKEN ;; esac
 case ",$assistant," in *,codex,*) ;; *) unset CODEX_ACCESS_TOKEN ;; esac
 [ ! -e "/etc/paseo-buzz/credentials/codex-login.json" ] || unset CODEX_ACCESS_TOKEN
-unset github_read_token
 # Paseo repository discovery uses the same read-only credential as Git.
-unset GH_TOKEN GITHUB_TOKEN
 case "${GITHUB_READ_TOKEN:-}" in
   github_pat_*) export GH_TOKEN="$GITHUB_READ_TOKEN" ;;
   '{'*) # Discovery has no owner. Only the explicit default may be used.
     GH_TOKEN=$(node -e 'process.stdout.write(JSON.parse(process.env.GITHUB_READ_TOKEN)[""] || "")')
     if [ -n "$GH_TOKEN" ]; then export GH_TOKEN; else unset GH_TOKEN; fi ;;
 esac
+(
+unset GH_TOKEN GITHUB_READ_TOKEN
 # Block upstream terminal workers, including paired-client terminal requests.
 rm -rf "$PASEO_HOME/terminal-worker"
 ln -s /opt/paseo-buzz/no-terminal-worker "$PASEO_HOME/terminal-worker"
@@ -319,6 +320,7 @@ ln -s /opt/paseo-buzz/no-terminal-worker "$PASEO_HOME/terminal-worker"
 # every restart. Deployments must give each home to only one container at a
 # time (one replica, Recreate strategy).
 rm -f "$PASEO_HOME/paseo.pid"
+)
 
 # The daemon reads the keypair file; keep the secret key out of every child
 # process environment.
@@ -333,11 +335,11 @@ cd "$HOME/assistant"
 # It also imports each Buzz provider's recent conversations from the relay as
 # soon as the daemon answers with ~/buzz registered, without waiting for the
 # clones, so History survives pod replacement. Failures retry with backoff.
-node /usr/local/lib/paseo-buzz/agents-watch.mjs </dev/null >/dev/null &
+(unset GITHUB_READ_TOKEN GH_TOKEN; exec node /usr/local/lib/paseo-buzz/agents-watch.mjs) </dev/null >/dev/null &
 # Voltage PA uses scoped MCP tools in tools.mjs (`order_up_read`/`order_up_write`)
 # rather than duplicate plugin-injected agent tools; the OrderUp plugin still
 # injects trusted origin proofs and renders live run cards in-thread.
 export ORDER_UP_PASEO_AGENT_TOOLS=0
 export ORDER_UP_HOSTED_CHAT_REPLIES=1
-export BUZZ_USAGE_EPOCH="$(node -p 'crypto.randomUUID()')"
+export BUZZ_USAGE_EPOCH="$(unset GITHUB_READ_TOKEN GH_TOKEN; node -p 'crypto.randomUUID()')"
 exec /usr/bin/tini -- /usr/local/bin/paseo-docker-entrypoint

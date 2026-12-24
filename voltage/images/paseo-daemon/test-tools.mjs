@@ -25,7 +25,7 @@ await writeFile("/tmp/records/config.json", JSON.stringify({ agents: { providers
 recordAppliedWorkers("/tmp/records", providers);
 const client = new Client({ name: "buzz-tools-test", version: "1" });
 const transport = new StdioClientTransport({ command: process.execPath, args: ["/usr/local/lib/paseo-buzz/tools.mjs"], env: {
-  ...process.env, PATH: `/tmp/mcp-bin:${process.env.PATH}`, BUZZ_PRIVATE_KEY: key, BUZZ_PASEO_OWNER: owner,
+  ...process.env, GITHUB_READ_TOKEN: JSON.stringify({ "example-org": "github_pat_fixture" }), PATH: `/tmp/mcp-bin:${process.env.PATH}`, BUZZ_PRIVATE_KEY: key, BUZZ_PASEO_OWNER: owner,
   BUZZ_PASEO_RECORD_CHANNEL: "11111111-2222-4333-8444-555555555555",
   BUZZ_PASEO_AGENTS_FILE: roster, PASEO_HOME: "/tmp/records",
   CODEX_ACCESS_TOKEN: "at-synthetic-must-not-reach-cli", PASEO_PASSWORD: "synthetic-must-not-reach-cli",
@@ -40,6 +40,7 @@ try {
   assert.ok(!read.isError && !JSON.stringify(read).includes(key));
   const first = (await records())[0];
   assert.deepEqual(first.args, ["mem", "get", "core", "--owner", owner]);
+  assert.ok(!first.environment.includes("GITHUB_READ_TOKEN") && !first.environment.includes("GH_TOKEN"));
   assert.ok(!first.environment.includes("CODEX_ACCESS_TOKEN") && !first.environment.includes("PASEO_PASSWORD"));
   const channel = "11111111-2222-4333-8444-555555555555";
   for (const input of [

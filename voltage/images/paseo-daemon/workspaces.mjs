@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Register empty routing roots for the Rust CLI's owner workspaces. Never interpret relay
 // events here: the CLI owns signatures, channel policy, ordering, caps and names.
+import { childEnvironment } from "./github-child.mjs";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, readFile, readdir, realpath, rename, rmdir, writeFile } from "node:fs/promises";
@@ -17,7 +18,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** Capture bounded output and kill the entire helper process group at exit. */
 export function run(command, args, timeoutMs = RUN_TIMEOUT_MS) {
   return new Promise((resolve) => {
-    const child = spawn(command, args, { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { env: childEnvironment(command, args, process.env), detached: true, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", bytes = 0, failed = false;
     const kill = () => { try { process.kill(-child.pid, "SIGKILL"); } catch { /* Already gone. */ } };
     child.stdout.setEncoding("utf8");

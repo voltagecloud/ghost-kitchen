@@ -1,7 +1,7 @@
 #!/bin/sh
 # Only the controller depends on agent enrollment. Keep daemon startup independent.
 set -eu
-node /usr/local/lib/paseo-buzz/check-order-up-agents.mjs
+(unset GITHUB_READ_TOKEN GH_TOKEN GITHUB_TOKEN github_read_token GITHUB_READ_TOKEN_FILE; node /usr/local/lib/paseo-buzz/check-order-up-agents.mjs)
 # The hosted controller uses its rotating App grant for both Git and the API.
 # Preserve the original helper for deployments without a projected reader.
 export GIT_CONFIG_COUNT=8
