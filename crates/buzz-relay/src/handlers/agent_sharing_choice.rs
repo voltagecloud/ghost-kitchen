@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use buzz_core::paseo::{AgentSharingChoicePayload, SHARING_CHOICE_VERSION};
+use buzz_core::tag::{GkTags, TagName};
 use buzz_db::EventQuery;
 use buzz_sdk::sharing::{profile_owner, Grant};
 use nostr::{Event, PublicKey, Timestamp};
@@ -22,16 +23,6 @@ pub(super) struct ParsedChoice {
     pub(super) agent: PublicKey,
     pub(super) channel: Uuid,
     pub(super) owner: PublicKey,
-}
-
-fn exactly_one(event: &Event, name: &str, value: &str) -> bool {
-    let mut tags = event
-        .tags
-        .iter()
-        .map(|tag| tag.as_slice())
-        .filter(|tag| tag.first().map(String::as_str) == Some(name));
-    let first = tags.next();
-    tags.next().is_none() && first.is_some_and(|tag| tag.len() == 2 && tag[1] == value)
 }
 
 /// Parse a kind 30183 event without touching the database.
@@ -50,11 +41,11 @@ pub(super) fn parse(event: &Event) -> Result<ParsedChoice, &'static str> {
         return Err("malformed signed choice");
     }
     for (name, value) in [
-        ("d", Grant::coordinate(choice.agent, choice.channel)),
-        ("h", choice.channel.to_string()),
-        ("p", choice.owner.to_hex()),
+        (TagName::D, Grant::coordinate(choice.agent, choice.channel)),
+        (TagName::H, choice.channel.to_string()),
+        (TagName::P, choice.owner.to_hex()),
     ] {
-        if !exactly_one(event, name, &value) {
+        if event.tags.gk_singleton(name) != Some(value.as_str()) {
             return Err("malformed signed choice");
         }
     }

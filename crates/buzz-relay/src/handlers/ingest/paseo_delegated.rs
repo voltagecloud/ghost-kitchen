@@ -15,6 +15,7 @@ use buzz_core::paseo::{
     DelegatedChannelAction, DelegatedChannelActionRequest, DelegatedChannelCreate,
     DelegatedMemberActionPayload, DelegatedMemberChangeKind, DELEGATED_OWNER_TAG,
 };
+use buzz_core::tag::{GkTags, TagName};
 use buzz_core::tenant::TenantContext;
 use buzz_db::channel::{
     ChannelType, ChannelVisibility, DelegatedMemberAction, DelegatedMemberChange,
@@ -25,7 +26,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{
-    invalid, map_db_error, private_channel, publish_workspace, singleton, validate_signed_record,
+    invalid, map_db_error, private_channel, publish_workspace, validate_signed_record,
     workspace_project,
 };
 use crate::handlers::event::dispatch_persistent_event;
@@ -55,13 +56,6 @@ fn to_db_change(change: DelegatedMemberChangeKind) -> DelegatedMemberChange {
     }
 }
 
-fn has_tag(event: &Event, name: &str) -> bool {
-    event
-        .tags
-        .iter()
-        .any(|tag| tag.as_slice().first().is_some_and(|first| first == name))
-}
-
 /// Handle one request; `Ok(true)` when it repeated a committed one.
 pub(crate) async fn handle(
     tenant: &TenantContext,
@@ -88,7 +82,7 @@ pub(crate) async fn handle(
     .await
     .map_err(|_| IngestError::Internal("error: delegated request verification failed".into()))??;
     let owner = request.owner;
-    if owner == gateway || has_tag(command, "auth") {
+    if owner == gateway || command.tags.gk_has(TagName::Other("auth")) {
         return Err(invalid(
             "a delegated request needs a separate owner and a gateway that is not an agent",
         ));
@@ -133,8 +127,15 @@ pub(crate) async fn handle(
             // The stored request is scoped to its channel like any channel
             // event. The nonce makes each intended change a distinct event,
             // so a later identical change is never mistaken for a replay.
-            if singleton(command, "h").and_then(|id| id.parse::<Uuid>().ok()) != Some(channel)
-                || singleton(command, "nonce").is_none_or(str::is_empty)
+            if command
+                .tags
+                .gk_singleton(TagName::H)
+                .and_then(|id| id.parse::<Uuid>().ok())
+                != Some(channel)
+                || command
+                    .tags
+                    .gk_singleton(TagName::Other("nonce"))
+                    .is_none_or(str::is_empty)
                 || command.tags.len() != 2
             {
                 return Err(invalid(
@@ -156,7 +157,7 @@ pub(crate) async fn handle(
 }
 
 fn owner_tagged(event: &Event, owner: PublicKey) -> bool {
-    singleton(event, OWNER_TAG) == Some(owner.to_hex().as_str())
+    event.tags.gk_singleton(TagName::Other(OWNER_TAG)) == Some(owner.to_hex().as_str())
 }
 
 async fn create(
@@ -172,7 +173,7 @@ async fn create(
     let (name, description) = private_channel(channel_create, channel, &[OWNER_TAG])?;
     if !owner_tagged(project, owner)
         || !owner_tagged(channel_create, owner)
-        || has_tag(channel_create, "p")
+        || channel_create.tags.gk_has(TagName::P)
     {
         return Err(invalid(
             "delegated records name their owner once and add no other members",

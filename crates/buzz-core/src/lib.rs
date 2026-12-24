@@ -62,6 +62,7 @@ pub mod shared_memory;
 /// repeat-correction rewrite/relocation, nightly consolidation, and scheduled
 /// workflow YAML builders.
 pub mod shared_memory_learner;
+pub mod tag;
 /// Owner-published, channel-scoped coarse team status contract.
 pub mod team_status;
 /// Tenant identity — the server-resolved community key carried on scoped paths.
