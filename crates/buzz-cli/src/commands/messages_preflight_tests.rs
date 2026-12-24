@@ -195,3 +195,289 @@ async fn search_rejects_invalid_or_out_of_scope_results() {
         assert!(matches!(err, CliError::Other(_)));
     }
 }
+
+mod persona_history {
+    use axum::http::StatusCode;
+    use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+    use serde_json::{json, Value};
+
+    use super::{fixture, Fixture};
+    use crate::commands::messages::PersonaHistory;
+
+    fn request(owner: &Keys) -> PersonaHistory {
+        PersonaHistory {
+            owner: owner.public_key(),
+            channel: uuid::Uuid::new_v4(),
+            start: "2026-07-01".parse().unwrap(),
+            end: "2026-10-01".parse().unwrap(),
+            persona: Some("tyr".into()),
+        }
+    }
+
+    fn signed(keys: &Keys, at: u64, kind: u16, tag: [&str; 2], content: &str) -> Value {
+        let event = EventBuilder::new(Kind::Custom(kind), content)
+            .tags([Tag::parse(tag).unwrap()])
+            .custom_created_at(Timestamp::from(at))
+            .sign_with_keys(keys)
+            .unwrap();
+        json!(event)
+    }
+
+    fn assignment(owner: &Keys, agent: &Keys, time: u64) -> Value {
+        signed(
+            owner,
+            time,
+            30177,
+            ["d", &agent.public_key().to_hex()],
+            r#"{"persona_id":"tyr"}"#,
+        )
+    }
+
+    async fn relay(request: &PersonaHistory, links: Vec<Value>, messages: Vec<Value>) -> Fixture {
+        let owner = request.owner.to_hex();
+        let channel = request.channel.to_string();
+        fixture(move |filters| {
+            let filter = &filters[0];
+            assert_eq!(filter["consistency"], "strong");
+            if filter["kinds"] == json!([5, 40003]) || filter["kinds"] == json!([5]) {
+                if filter["kinds"] == json!([5, 40003]) {
+                    assert_eq!(filter["#h"], json!([channel]));
+                } else {
+                    assert!(filter.get("#h").is_none());
+                }
+                assert!(!filter["#e"].as_array().unwrap().is_empty());
+                assert!(filter.get("until").is_none());
+                return (StatusCode::OK, "[]".into());
+            }
+            if filter["kinds"] == json!([44201]) {
+                assert_eq!(filter["#h"], json!([channel]));
+                assert_eq!(filter["#p"].as_array().unwrap().len(), 1);
+                return (StatusCode::OK, "[]".into());
+            }
+            let rows = if filter["kinds"] == json!([30177]) {
+                assert_eq!(filter["authors"], json!([owner]));
+                &links
+            } else {
+                assert!(!links.is_empty());
+                assert_eq!(filter["#h"], json!([channel]));
+                assert_eq!(filter["since"], 1782864000);
+                assert_eq!(filter["until"], 1790812799);
+                assert_eq!(filter["authors"].as_array().unwrap().len(), links.len());
+                &messages
+            };
+            (StatusCode::OK, json!(rows).to_string())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn combines_instances_once_within_the_quarter_and_current_assignment() {
+        let (owner, first, second) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let req = request(&owner);
+        let channel = req.channel.to_string();
+        let message = |agent, time, text: &str| signed(agent, time, 9, ["h", &channel], text);
+        let start = 1782864000;
+        let end = 1790812800;
+        let initial = message(&first, start, "initial");
+        let last = message(&second, end - 1, "last");
+        let server = relay(
+            &req,
+            vec![
+                assignment(&owner, &first, start - 10),
+                assignment(&owner, &second, start + 5),
+            ],
+            vec![
+                last.clone(),
+                message(&first, end, "future"),
+                message(&first, start - 1, "past"),
+                message(&second, start + 4, "old role"),
+                message(&second, start + 5, "ambiguous"),
+                initial.clone(),
+                initial.clone(),
+            ],
+        )
+        .await;
+        let report = req.read(&server.client).await.unwrap();
+        let rows = report["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["event_id"], initial["id"]);
+        assert_eq!(rows[1]["event_id"], last["id"]);
+        assert_eq!(rows[1]["persona"], "tyr");
+    }
+
+    #[tokio::test]
+    async fn named_channel_owner_edit_after_the_quarter_removes_lesson_and_excerpt() {
+        let (owner, agent) = (Keys::generate(), Keys::generate());
+        let req = request(&owner);
+        let channel = req.channel.to_string();
+        let link = assignment(&owner, &agent, 1);
+        let original = signed(
+            &agent,
+            1782864000,
+            9,
+            ["h", &channel],
+            "Always test the rollback before deploying a migration.",
+        );
+        let edit = EventBuilder::new(Kind::Custom(40003), "withdrawn")
+            .tags([
+                Tag::parse(["h", &channel]).unwrap(),
+                Tag::parse(["e", original["id"].as_str().unwrap()]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from(1790812801u64))
+            .sign_with_keys(&owner)
+            .unwrap();
+        let before = relay(&req, vec![link.clone()], vec![original.clone()]).await;
+        let report = req.read(&before.client).await.unwrap();
+        assert_eq!(report["proposed_lessons"].as_array().unwrap().len(), 1);
+        let after = fixture(move |filters| {
+            let filter = &filters[0];
+            let named = filter["#h"] == json!([channel]);
+            let rows = match filter["kinds"][0].as_u64().unwrap() {
+                30177 => json!([link]),
+                9 => json!([original]),
+                5 if named
+                    && filter["kinds"] == json!([5, 40003])
+                    && filter.get("until").is_none() =>
+                {
+                    json!([edit])
+                }
+                _ => json!([]),
+            };
+            (StatusCode::OK, rows.to_string())
+        })
+        .await;
+        let report = req.read(&after.client).await.unwrap();
+        assert_eq!(report["messages"], json!([]));
+        assert_eq!(report["proposed_lessons"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn rejects_wrong_channel_author_owner_and_modified_content() {
+        let (owner, agent, other) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let req = request(&owner);
+        let channel = req.channel.to_string();
+        let mut forged = signed(&agent, 1782864000, 9, ["h", &channel], "real");
+        forged["content"] = json!("fake");
+        for row in [
+            forged,
+            signed(
+                &agent,
+                1782864000,
+                9,
+                ["h", &uuid::Uuid::new_v4().to_string()],
+                "elsewhere",
+            ),
+            signed(&other, 1782864000, 9, ["h", &channel], "unrelated"),
+        ] {
+            let server = relay(&req, vec![assignment(&owner, &agent, 1)], vec![row]).await;
+            assert!(req.read(&server.client).await.is_err());
+        }
+        let server = relay(&req, vec![assignment(&other, &agent, 1)], vec![]).await;
+        assert!(req.read(&server.client).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn no_matching_persona_never_queries_all_authors() {
+        let owner = Keys::generate();
+        let mut req = request(&owner);
+        req.persona = Some("other".into());
+        let server = relay(&req, vec![assignment(&owner, &Keys::generate(), 1)], vec![]).await;
+        assert_eq!(
+            req.read(&server.client).await.unwrap()["messages"],
+            json!([])
+        );
+    }
+
+    #[tokio::test]
+    async fn retired_instance_keeps_one_outcome_without_private_updates() {
+        use buzz_sdk::transcript::{
+            build_agent_session_transcript, encrypt_part, TranscriptEnvelope, TranscriptPayload,
+            TurnPersona,
+        };
+        use nostr::EventId;
+        let (owner, agent) = (Keys::generate(), Keys::generate());
+        let foreign = Keys::generate();
+        let profile = |keys: &Keys, owner: &Keys| {
+            use buzz_sdk::nip_oa::{compute_auth_tag, parse_auth_tag};
+            let auth = compute_auth_tag(owner, &keys.public_key(), "").unwrap();
+            EventBuilder::new(Kind::Metadata, "{}")
+                .tag(parse_auth_tag(&auth).unwrap())
+                .sign_with_keys(keys)
+                .unwrap()
+        };
+        let profiles = json!([
+            profile(&agent, &owner),
+            profile(&foreign, &Keys::generate())
+        ]);
+        let expected = agent.public_key();
+        let req = request(&owner);
+        let channel = req.channel;
+        let server = fixture(move |filters| {
+            let filter = &filters[0];
+            if filter["kinds"] == json!([30177]) {
+                return (StatusCode::OK, "[]".into());
+            }
+            if filter["kinds"] == json!([0]) {
+                assert_eq!(filter["authors"].as_array().unwrap().len(), 2);
+                assert_eq!(filter["consistency"], "strong");
+                return (StatusCode::OK, profiles.to_string());
+            }
+            assert_eq!(filter["kinds"], json!([44201]));
+            let recipient = nostr::PublicKey::from_hex(filter["#p"][0].as_str().unwrap()).unwrap();
+            let thread_root = EventId::from_hex(&"ab".repeat(32)).unwrap();
+            let payload = TranscriptPayload {
+                persona: Some(TurnPersona {
+                    owner: owner.public_key(),
+                    persona_id: "tyr".into(),
+                    assignment_event: EventId::from_hex(&"cd".repeat(32)).unwrap(),
+                    definition_event: None,
+                }),
+                triggering_event_ids: vec![],
+                v: 1,
+                turn_id: "turn-1".into(),
+                turn_seq: 1,
+                thread_root: thread_root.to_hex(),
+                started_at: "2026-08-01T00:00:00Z".into(),
+                ended_at: "2026-08-01T00:01:00Z".into(),
+                stop_reason: "error".into(),
+                usage: None,
+                context: None,
+                workspace: vec![],
+                omitted: 0,
+                updates: vec![
+                    json!({"sessionUpdate":"tool_call","title":"private-text","toolCallId":"a"}),
+                ],
+            };
+            // Both signers claim the same owner in their encrypted payloads.
+            let parts: Vec<_> = [&agent, &foreign]
+                .into_iter()
+                .flat_map(|signer| (0..2).map(move |index| (signer, index)))
+                .map(|(signer, part_index)| {
+                    let envelope = TranscriptEnvelope {
+                        recipient,
+                        thread_root,
+                        channel,
+                        turn_id: payload.turn_id.clone(),
+                        part_index,
+                        part_count: 2,
+                    };
+                    let content = encrypt_part(signer, &recipient, &payload).unwrap();
+                    build_agent_session_transcript(&envelope, &content)
+                        .unwrap()
+                        .custom_created_at(Timestamp::from(1785542460u64))
+                        .sign_with_keys(signer)
+                        .unwrap()
+                })
+                .collect();
+            (StatusCode::OK, json!(parts).to_string())
+        })
+        .await;
+        let report = req.read(&server.client).await.unwrap();
+        assert_eq!(report["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(report["excluded_transcript_parts"], 2);
+        assert_eq!(report["turns"][0]["author"], expected.to_hex());
+        assert_eq!(report["turns"][0]["stop_reason"], "error");
+        assert_eq!(report["turns"][0]["persona"], "tyr");
+        assert!(!report.to_string().contains("private-text"));
+    }
+}

@@ -46,6 +46,8 @@ try {
   for (const input of [
     ["buzz_read", "history_search", ["why", "--channel", channel]],
     ["buzz_write", "history_search", ["why"]],
+    ["buzz_read", "persona_history", [channel, "2026-07-01", "2026-10-01", "--owner", key]],
+    ["buzz_write", "persona_history", [channel, "2026-07-01", "2026-10-01"]],
     ["buzz_read", "memory_set", ["core"], "not allowed"],
     ["buzz_read", "memory_append", ["mem/buffer"], "not allowed"],
     ["buzz_read", "proactivity_record", ["--topic", "weekly-review", "--summary", "check in"]],
@@ -80,6 +82,12 @@ try {
     ["buzz_write", "proactivity_reopen", []],
   ]) assert.equal((await call(...input)).isError, true, `expected rejection for ${JSON.stringify(input)}`);
   assert.equal((await records()).length, 1, "refused calls reached the CLI");
+  const period = [channel, "2026-07-01", "2026-10-01"];
+  const review = await call("buzz_read", "persona_history", [...period, "builtin:tyr"]);
+  assert.ok(!review.isError);
+  assert.deepEqual((await records()).at(-1).args, ["messages", "persona-history",
+    "--owner", owner, "--channel", channel, "--start", period[1], "--end", period[2],
+    "--persona", "builtin:tyr"]);
   const history = await call("buzz_read", "history_search", ["rollout decision"]);
   assert.ok(!history.isError);
   assert.deepEqual((await records()).at(-1).args, ["--format", "compact", "messages", "search",

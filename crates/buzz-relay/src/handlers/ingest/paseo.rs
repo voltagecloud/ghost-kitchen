@@ -16,18 +16,6 @@ fn invalid(reason: &str) -> IngestError {
     IngestError::Rejected(format!("invalid: {reason}"))
 }
 
-fn singleton<'a>(event: &'a Event, name: &str) -> Option<&'a str> {
-    let mut values = event
-        .tags
-        .iter()
-        .filter(|tag| tag.as_slice().first().is_some_and(|key| key == name));
-    let value = values.next()?.as_slice();
-    match value {
-        [_, value] if values.next().is_none() => Some(value),
-        _ => None,
-    }
-}
-
 #[path = "paseo_delegated.rs"]
 pub(super) mod delegated;
 
@@ -41,10 +29,7 @@ fn validate_signed_record(event: &Event, signer: PublicKey, kind: u32) -> Result
     if event.pubkey != signer
         || event_kind_u32(event) != kind
         || event.created_at.as_secs() > Timestamp::now().as_secs().saturating_add(60)
-        || event
-            .tags
-            .iter()
-            .any(|tag| tag.as_slice().first().is_some_and(|name| name == "auth"))
+        || event.tags.gk_has(TagName::Other("auth"))
     {
         return Err(invalid(
             "hosted records must be signed directly by the requesting owner or gateway",
@@ -81,10 +66,7 @@ pub(super) async fn approve(
     } = approval;
     if owner == gateway
         || teammate.is_some_and(|person| person == owner || person == gateway)
-        || command
-            .tags
-            .iter()
-            .any(|tag| tag.as_slice().first().is_some_and(|name| name == "auth"))
+        || command.tags.gk_has(TagName::Other("auth"))
     {
         return Err(invalid(
             "approval requires a direct owner and a separate gateway and optional teammate",
@@ -192,8 +174,8 @@ fn workspace_project<'a>(
         || !slug.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
         })
-        || singleton(project, "buzz-paseo") != Some("workspace")
-        || singleton(project, "buzz-visibility") != Some("unlisted")
+        || project.tags.gk_singleton(TagName::Other("buzz-paseo")) != Some("workspace")
+        || project.tags.gk_singleton(TagName::Other("buzz-visibility")) != Some("unlisted")
         || !project.content.is_empty()
         || project.tags.iter().any(|tag| {
             let name = tag
@@ -209,7 +191,9 @@ fn workspace_project<'a>(
     {
         return Err(invalid("expected an unlisted Paseo workspace project"));
     }
-    let channel = singleton(project, "buzz-channel")
+    let channel = project
+        .tags
+        .gk_singleton(TagName::Other("buzz-channel"))
         .and_then(|id| id.parse::<Uuid>().ok())
         .filter(|id| !id.is_nil())
         .ok_or_else(|| invalid("invalid workspace channel ID"))?;
@@ -223,12 +207,18 @@ fn private_channel<'a>(
     channel: Uuid,
     extra: &[&str],
 ) -> Result<(&'a str, Option<&'a str>), IngestError> {
-    let name = singleton(event, "name")
+    let name = event
+        .tags
+        .gk_singleton(TagName::Other("name"))
         .filter(|name| buzz_core::channel::channel_name_error(name).is_none())
         .ok_or_else(|| invalid("invalid private channel name"))?;
-    if singleton(event, "visibility") != Some("private")
-        || singleton(event, "channel_type") != Some("stream")
-        || singleton(event, "h").and_then(|id| id.parse::<Uuid>().ok()) != Some(channel)
+    if event.tags.gk_singleton(TagName::Other("visibility")) != Some("private")
+        || event.tags.gk_singleton(TagName::Other("channel_type")) != Some("stream")
+        || event
+            .tags
+            .gk_singleton(TagName::H)
+            .and_then(|id| id.parse::<Uuid>().ok())
+            != Some(channel)
         || !event.content.is_empty()
         || event.tags.iter().any(|tag| {
             let name = tag
@@ -244,7 +234,7 @@ fn private_channel<'a>(
     {
         return Err(invalid("invalid initial private channel settings"));
     }
-    Ok((name, singleton(event, "about")))
+    Ok((name, event.tags.gk_singleton(TagName::Other("about"))))
 }
 
 /// Make a committed workspace visible: membership caches, the stored

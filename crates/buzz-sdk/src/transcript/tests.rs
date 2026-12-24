@@ -9,6 +9,7 @@ fn root() -> EventId {
 
 fn payload() -> TranscriptPayload {
     TranscriptPayload {
+        persona: None,
         triggering_event_ids: vec![],
         v: PAYLOAD_VERSION,
         turn_id: "turn-1".into(),
@@ -243,4 +244,30 @@ fn envelope_parser_accepts_only_the_canonical_tag_set() {
         parse_envelope(&event(canonical(), "plaintext transcript")).is_err(),
         "plaintext content must be rejected"
     );
+}
+
+#[test]
+fn persona_snapshot_is_optional_and_encrypted() {
+    let (agent, owner) = (Keys::generate(), Keys::generate());
+    let mut turn = payload();
+    let legacy = serde_json::to_value(&turn).unwrap();
+    assert!(legacy.get("persona").is_none());
+    assert_eq!(
+        serde_json::from_value::<TranscriptPayload>(legacy).unwrap(),
+        turn
+    );
+    turn.persona = Some(TurnPersona {
+        owner: owner.public_key(),
+        persona_id: "builtin:tyr".into(),
+        assignment_event: root(),
+        definition_event: None,
+    });
+    let event = sealed(&agent, owner.public_key(), &turn);
+    assert!(!serde_json::to_string(&event)
+        .unwrap()
+        .contains("builtin:tyr"));
+    let (_, opened) = open_agent_session_transcript(&owner, &agent.public_key(), &event).unwrap();
+    assert_eq!(opened, turn);
+    turn.persona.as_mut().unwrap().persona_id = "invalid\nlabel".into();
+    assert!(turn.validate().is_err());
 }

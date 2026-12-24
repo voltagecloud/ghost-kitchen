@@ -22,6 +22,7 @@ fn prompt(id: u64) -> Value {
 
 fn header() -> TranscriptPayload {
     TranscriptPayload {
+        persona: None,
         triggering_event_ids: vec![],
         v: PAYLOAD_VERSION,
         turn_id: "turn-1".into(),

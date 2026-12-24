@@ -2736,7 +2736,7 @@ pub(crate) async fn run_prompt_task_shared(
 
     // NIP-AT: record this thread turn's ACP traffic and publish it, encrypted
     // to the owner and each live gateway, when the task ends on any path.
-    let _transcript = crate::transcript::TurnTranscript::begin(
+    let mut transcript = crate::transcript::TurnTranscript::begin(
         &mut agent.acp,
         ctx.agent_owner_pubkey.map(|owner| crate::transcript::Sink {
             keys: ctx.agent_keys.clone(),
@@ -2931,6 +2931,9 @@ pub(crate) async fn run_prompt_task_shared(
     } else {
         Vec::new()
     };
+    if let Some(recording) = &mut transcript {
+        recording.record_persona();
+    }
     // Whether this turn's prompt renders the channel as a DM. `format_prompt`
     // derives the same value from `resolved_channel_info`, which is fixed
     // from here on, so the main loop's native-steer guard can rely on it now
@@ -3649,6 +3652,16 @@ pub(crate) async fn run_prompt_task_shared(
                 standing_context_sent,
             },
         );
+        if let Some(history) = crate::persona_review::section(
+            &ctx,
+            b,
+            &verified_requesters,
+            is_new_session && channel_confirmed_non_dm,
+        )
+        .await
+        {
+            sections.push(history);
+        }
         // Name the requester of an admitted shared turn.
         if let Some(section) = ctx
             .sharing

@@ -3,7 +3,8 @@
 use crate::{config::Config, normalize::Occurrence, relay::Relay};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use buzz_core::{integration, kind::KIND_INTEGRATION_RECORD};
+use buzz_core::tag::{GkTag, GkTags, TagName};
+use buzz_core::{coordinate::RouteCoordinate, integration, kind::KIND_INTEGRATION_RECORD};
 use nostr::{Event, EventBuilder, Kind, Tag, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,16 +22,8 @@ struct Plan {
     event: Event,
 }
 
-fn tag(name: &str, value: &str) -> Result<Tag> {
-    Tag::parse([name, value]).context("invalid integration tag")
-}
-fn value<'a>(event: &'a Event, name: &str) -> Option<&'a str> {
-    event.tags.iter().find_map(|tag| {
-        let p = tag.as_slice();
-        (p.first().map(String::as_str) == Some(name))
-            .then(|| p.get(1).map(String::as_str))
-            .flatten()
-    })
+fn tag(name: TagName<'_>, value: &str) -> Result<Tag> {
+    Tag::parse([name.as_str(), value]).context("invalid integration tag")
 }
 
 struct CountingWriter(usize);
@@ -51,7 +44,7 @@ fn validate_fields(relay: &Relay, channel: Uuid, plan: &Plan) -> Result<()> {
         || plan.event.verify().is_err()
         || plan.event.pubkey != relay.keys.public_key()
         || plan.event.kind.as_u16() != 9
-        || value(&plan.event, "h") != Some(channel.to_string().as_str())
+        || plan.event.tags.gk_first_value(TagName::H) != Some(channel.to_string().as_str())
     {
         bail!("invalid saved integration plan");
     }
@@ -92,8 +85,8 @@ fn decode(relay: &Relay, channel: Uuid, coordinate: &str, record: &Event) -> Res
     if record.verify().is_err()
         || record.pubkey != relay.keys.public_key()
         || record.kind.as_u16() != KIND_INTEGRATION_RECORD as u16
-        || value(record, "d") != Some(coordinate)
-        || value(record, "h") != Some(channel.to_string().as_str())
+        || record.tags.gk_first_value(TagName::D) != Some(coordinate)
+        || record.tags.gk_first_value(TagName::H) != Some(channel.to_string().as_str())
         || record.content.len() > MAX_PLAN * 2
     {
         bail!("invalid integration record");
@@ -106,7 +99,8 @@ fn decode(relay: &Relay, channel: Uuid, coordinate: &str, record: &Event) -> Res
     }
     let plan: Plan = serde_json::from_slice(&bytes).context("invalid saved plan")?;
     validate_decoded(relay, channel, &plan)?;
-    if value(record, "message") != Some(plan.event.id.to_hex().as_str()) {
+    let message = record.tags.gk_first_value(TagName::Other("message"));
+    if message != Some(plan.event.id.to_hex().as_str()) {
         bail!("integration record points to a different event");
     }
     Ok(plan)
@@ -125,7 +119,7 @@ async fn head(relay: &Relay, coordinate: &str) -> Result<Option<Event>> {
     if record.verify().is_err()
         || record.pubkey != relay.keys.public_key()
         || record.kind.as_u16() != KIND_INTEGRATION_RECORD as u16
-        || value(&record, "d") != Some(coordinate)
+        || record.tags.gk_first_value(TagName::D) != Some(coordinate)
     {
         bail!("invalid integration record");
     }
@@ -190,9 +184,9 @@ fn record(
     created_at: Timestamp,
 ) -> Result<Event> {
     let mut tags = vec![
-        tag("d", coordinate)?,
-        tag("h", &channel.to_string())?,
-        tag("message", &plan.event.id.to_hex())?,
+        tag(TagName::D, coordinate)?,
+        tag(TagName::H, &channel.to_string())?,
+        tag(TagName::Other("message"), &plan.event.id.to_hex())?,
     ];
     tags.extend(
         plan.event
@@ -224,7 +218,7 @@ async fn exists(relay: &Relay, channel: Uuid, event: &Event) -> Result<bool> {
             if found.id == event.id
                 && found.verify().is_ok()
                 && found.pubkey == event.pubkey
-                && value(found, "h") == Some(channel.to_string().as_str()) =>
+                && found.tags.gk_first_value(TagName::H) == Some(channel.to_string().as_str()) =>
         {
             Ok(true)
         }
@@ -284,9 +278,9 @@ pub(crate) async fn publish(relay: &Relay, item: &Occurrence, body_hash: &str) -
                 format!("{}: {}\n{}", item.source, item.reference, item.thread_url),
             )
             .tags([
-                tag("h", &item.channel.to_string())?,
-                tag("ext-thread", &item.thread)?,
-                tag("ext-source", item.source)?,
+                tag(TagName::H, &item.channel.to_string())?,
+                tag(TagName::Other("ext-thread"), &item.thread)?,
+                tag(TagName::Other("ext-source"), item.source)?,
             ])
             .sign_with_keys(&relay.keys)?,
         },
@@ -313,14 +307,14 @@ pub(crate) async fn publish(relay: &Relay, item: &Occurrence, body_hash: &str) -
         (Some(plan), _) | (_, Some(plan)) => plan,
         (None, None) => {
             let mut tags = vec![
-                tag("h", &item.channel.to_string())?,
+                tag(TagName::H, &item.channel.to_string())?,
                 Tag::parse(["e", &root.event.id.to_hex(), "", "root"])?,
                 Tag::parse(["e", &root.event.id.to_hex(), "", "reply"])?,
             ];
             for (key, val) in &item.fields {
-                tags.push(tag(&format!("ext-{key}"), val)?);
+                tags.push(tag(TagName::Other(&format!("ext-{key}")), val)?);
             }
-            tags.push(tag("ext-key", &fingerprint)?);
+            tags.push(tag(TagName::Other("ext-key"), &fingerprint)?);
             Plan {
                 version: 1,
                 payload_sha256: Some(body_hash.to_owned()),
@@ -332,13 +326,14 @@ pub(crate) async fn publish(relay: &Relay, item: &Occurrence, body_hash: &str) -
     };
     let accepted = exists(relay, item.channel, &plan.event).await?;
     let anchor = root.event.id.to_hex();
-    if !accepted && (stale(&plan) || value(&plan.event, "e") != Some(anchor.as_str())) {
+    let reply = plan.event.tags.gk_first_value(TagName::E);
+    if !accepted && (stale(&plan) || reply != Some(anchor.as_str())) {
         // Only an authoritative successful empty lookup permits changing IDs.
         if stale(&plan) {
             freshen(relay, &mut plan)?;
         }
         let mut tags = plan.event.tags.clone().to_vec();
-        tags.retain(|tag| tag.as_slice().first().map(String::as_str) != Some("e"));
+        tags.retain(|tag| !matches!(GkTag::parse(tag), GkTag::E(_)));
         tags.push(Tag::parse(["e", &root.event.id.to_hex(), "", "root"])?);
         tags.push(Tag::parse(["e", &root.event.id.to_hex(), "", "reply"])?);
         plan.event = EventBuilder::new(Kind::Custom(9), plan.event.content.clone())
@@ -368,7 +363,7 @@ pub(crate) enum LinearRoute {
 pub(crate) use buzz_core::integration::Route;
 
 fn route_coordinate(issue: &str) -> String {
-    format!("route:linear:{}", hex::encode(Sha256::digest(issue)))
+    RouteCoordinate::render_parts("linear", &hex::encode(Sha256::digest(issue)))
 }
 
 fn linear_channels(config: &Config) -> impl Iterator<Item = Uuid> + '_ {
@@ -398,7 +393,7 @@ async fn route_head(relay: &Relay, routes: Uuid, issue: &str) -> Result<(Option<
         {
             bail!("invalid integration record");
         }
-        match value(record, "d") {
+        match record.tags.gk_first_value(TagName::D) {
             Some(d) if d == coordinate && route.is_none() => {
                 route = Some(integration::route(&record.tags).map_err(anyhow::Error::msg)?);
             }
@@ -420,7 +415,10 @@ async fn known_route(relay: &Relay, routes: Uuid, issue: &str) -> Result<Option<
             (None, false) if attempt == 0 => {
                 // The relay stores this only from a writer of the channel.
                 let marker = EventBuilder::new(Kind::Custom(KIND_INTEGRATION_RECORD as u16), "")
-                    .tags([tag("d", ROUTE_MARKER)?, tag("h", &routes.to_string())?])
+                    .tags([
+                        tag(TagName::D, ROUTE_MARKER)?,
+                        tag(TagName::H, &routes.to_string())?,
+                    ])
                     .sign_with_keys(&relay.keys)?;
                 relay.submit(&marker).await?;
             }
@@ -457,12 +455,18 @@ pub(crate) async fn route_linear_issue(
         return Ok(());
     }
     let mut tags = vec![
-        tag("d", &route_coordinate(issue))?,
-        tag("h", &routes.to_string())?,
-        tag(integration::TAG_ROUTE_VERSION, &next.version.to_string())?,
+        tag(TagName::D, &route_coordinate(issue))?,
+        tag(TagName::H, &routes.to_string())?,
+        tag(
+            TagName::Other(integration::TAG_ROUTE_VERSION),
+            &next.version.to_string(),
+        )?,
     ];
     if let Some(channel) = next.channel {
-        tags.push(tag(integration::TAG_ROUTE, &channel.to_string())?);
+        tags.push(tag(
+            TagName::Other(integration::TAG_ROUTE),
+            &channel.to_string(),
+        )?);
     }
     let record = EventBuilder::new(Kind::Custom(KIND_INTEGRATION_RECORD as u16), "")
         .tags(tags)
@@ -490,11 +494,17 @@ async fn released_route(relay: &Relay, issue: &str) -> Result<Option<Option<Uuid
     let Some(record) = head(relay, &coordinate).await? else {
         return Ok(None);
     };
-    let channel = value(&record, "h")
+    let channel = record
+        .tags
+        .gk_first_value(TagName::H)
         .and_then(|id| Uuid::parse_str(id).ok())
         .context("invalid released issue route channel")?;
     let plan = decode(relay, channel, &coordinate, &record)?;
-    let retired = value(&plan.event, "ext-route-state") == Some("unmapped");
+    let retired = plan
+        .event
+        .tags
+        .gk_first_value(TagName::Other("ext-route-state"))
+        == Some("unmapped");
     Ok(Some((!retired).then_some(channel)))
 }
 

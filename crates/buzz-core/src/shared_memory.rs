@@ -15,6 +15,7 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::coordinate::{is_lower_hex, ChannelCoordinate, WorkspaceCoordinate};
 use crate::kind::KIND_SHARED_MEMORY;
 
 /// Current wire schema version for [`SharedMemoryBody`].
@@ -47,8 +48,6 @@ pub const MAX_SOURCES_PER_ENTRY: usize = 32;
 const SKILL_PREFIX: &str = "skill/";
 const PERSON_SKILL_PREFIX: &str = "person-skill/";
 const PROFILE_PREFIX: &str = "profile/";
-const D_TAG_WS_PREFIX: &str = "ws:";
-const D_TAG_CH_PREFIX: &str = "ch:";
 
 /// Errors from NIP-SM shared memory operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -219,9 +218,7 @@ const fn is_lower_alnum(b: u8) -> bool {
 
 /// Returns `true` if `s` is exactly 64 lowercase ASCII hexadecimal characters.
 pub fn is_lower_hex_64(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    is_lower_hex(s, 64)
 }
 
 /// ACL visibility scope of a shared memory document.
@@ -263,8 +260,8 @@ impl MemoryScope {
     /// supersede one another.
     pub fn d_tag(&self, slug: &SharedMemorySlug) -> String {
         match self {
-            Self::Workspace => format!("{D_TAG_WS_PREFIX}{slug}"),
-            Self::Channel { channel_id } => format!("{D_TAG_CH_PREFIX}{channel_id}:{slug}"),
+            Self::Workspace => WorkspaceCoordinate::render_slug(slug),
+            Self::Channel { channel_id } => ChannelCoordinate::render_parts(*channel_id, slug),
         }
     }
 }
@@ -272,32 +269,12 @@ impl MemoryScope {
 /// Parse a scope-bound NIP-SM `d` tag (`ws:<slug>` or `ch:<channel-uuid>:<slug>`)
 /// into its [`MemoryScope`] and [`SharedMemorySlug`].
 pub fn parse_d_tag(d: &str) -> Result<(MemoryScope, SharedMemorySlug), SharedMemoryError> {
-    if let Some(slug_raw) = d.strip_prefix(D_TAG_WS_PREFIX) {
-        let slug = SharedMemorySlug::parse(slug_raw)?;
-        return Ok((MemoryScope::Workspace, slug));
+    if d.starts_with(WorkspaceCoordinate::PREFIX) {
+        let workspace = WorkspaceCoordinate::parse_checked(d)?;
+        return Ok((MemoryScope::Workspace, workspace.slug));
     }
-    if let Some(rest) = d.strip_prefix(D_TAG_CH_PREFIX) {
-        let Some((ch_str, slug_raw)) = rest.split_once(':') else {
-            return Err(SharedMemoryError::InvalidEnvelope(
-                "channel-scoped `d` tag must be `ch:<channel-uuid>:<slug>`".into(),
-            ));
-        };
-        let channel_id = ch_str.parse::<Uuid>().map_err(|_| {
-            SharedMemoryError::InvalidEnvelope(
-                "channel-scoped `d` tag has invalid channel UUID".into(),
-            )
-        })?;
-        if ch_str != channel_id.to_string() {
-            return Err(SharedMemoryError::InvalidEnvelope(
-                "channel-scoped `d` tag UUID must be canonical lowercase hyphenated".into(),
-            ));
-        }
-        let slug = SharedMemorySlug::parse(slug_raw)?;
-        return Ok((MemoryScope::Channel { channel_id }, slug));
-    }
-    Err(SharedMemoryError::InvalidEnvelope(
-        "`d` tag must start with `ws:` or `ch:<channel-uuid>:`".into(),
-    ))
+    let ChannelCoordinate { channel_id, slug } = ChannelCoordinate::parse_checked(d)?;
+    Ok((MemoryScope::Channel { channel_id }, slug))
 }
 
 /// How directly a memory entry was established.

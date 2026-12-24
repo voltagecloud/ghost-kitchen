@@ -828,6 +828,8 @@ pub enum MessagesCmd {
         #[arg(long)]
         depth_limit: Option<u32>,
     },
+    /// Review signed messages from currently linked persona instances in one channel (JSON)
+    PersonaHistory(commands::messages::PersonaHistory),
     /// Full-text search across messages
     #[command(
         after_help = "Examples:\n  ghost-kitchen messages search --query checkout\n  ghost-kitchen messages search --author npub1... --since 1783497600\n  ghost-kitchen messages search --author Aaron --query checkout --limit 20"
@@ -2916,6 +2918,31 @@ mod tests {
     }
 
     #[test]
+    fn persona_history_accepts_assistant_arguments() {
+        let owner = nostr::Keys::generate().public_key().to_hex();
+        let channel = "11111111-2222-4333-8444-555555555555";
+        let cli = Cli::try_parse_from([
+            "buzz",
+            "messages",
+            "persona-history",
+            "--owner",
+            &owner,
+            "--channel",
+            channel,
+            "--start",
+            "2026-07-01",
+            "--end",
+            "2026-10-01",
+            "--persona",
+            "builtin:tyr",
+        ])
+        .unwrap();
+        let Cmd::Messages(MessagesCmd::PersonaHistory(_)) = cli.command else {
+            panic!("assistant command did not dispatch to persona history");
+        };
+    }
+
+    #[test]
     fn subcommand_names_are_stable() {
         fn names(cmd: &clap::Command, group: &str) -> Vec<String> {
             let group_cmd = cmd
@@ -2956,6 +2983,7 @@ mod tests {
                 "delete",
                 "edit",
                 "get",
+                "persona-history",
                 "search",
                 "send",
                 "send-diff",
@@ -3169,7 +3197,7 @@ mod tests {
             ("issues", 6),
             ("media", 1),
             ("mem", 10),
-            ("messages", 8),
+            ("messages", 9),
             ("pack", 2),
             ("paseo", 26),
             ("patches", 4),

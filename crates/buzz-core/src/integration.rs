@@ -26,6 +26,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::coordinate::DTagCoordinate;
+
 /// Prefix shared by every integration metadata tag.
 pub const EXT_TAG_PREFIX: &str = "ext-";
 /// Provider name, for example `github`, `linear`, or `slack`.
@@ -101,18 +103,7 @@ pub struct Route {
 /// Other coordinates keep ordinary addressable replacement. These include
 /// the `route:linear:issue:<id>` plans of earlier releases.
 pub fn is_route_coordinate(d: &str) -> bool {
-    let Some((source, key)) = d
-        .strip_prefix("route:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
-        return false;
-    };
-    (1..=32).contains(&source.len())
-        && source
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        && key.len() == 64
-        && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    matches!(DTagCoordinate::parse(d), DTagCoordinate::Route(_))
 }
 
 /// Read the route of a route record from its tags. A valid record has exactly

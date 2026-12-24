@@ -142,7 +142,9 @@ mod postgres_tests {
             .unwrap()
             .id;
         let key = Keys::generate();
-        let slot = format!("read-state:{}", uuid::Uuid::new_v4().simple());
+        let slot = buzz_core::coordinate::ReadStateCoordinate::render_slot(
+            &uuid::Uuid::new_v4().simple().to_string(),
+        );
         let make = |ts, content| {
             EventBuilder::new(Kind::Custom(30078), content)
                 .tags([Tag::identifier(&slot), Tag::hashtag("read-state")])

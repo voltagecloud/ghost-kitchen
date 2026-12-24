@@ -153,6 +153,32 @@ pub struct WorkspaceEntry {
     pub pushed: bool,
 }
 
+/// Agent-reported snapshot of the owner projections visible at turn start.
+/// Kept inside the ciphertext. This is evidence, never an authorization grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnPersona {
+    /// Owner of both projections.
+    pub owner: PublicKey,
+    /// Stable persona ID in the managed agent projection.
+    pub persona_id: String,
+    /// Owner-signed kind 30177 head that linked this agent to the persona.
+    pub assignment_event: EventId,
+    /// Visible kind 30175 head, if available. The launch prompt may differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_event: Option<EventId>,
+}
+
+impl TurnPersona {
+    /// Accept flat slugs and namespaced legacy IDs such as builtin:tyr.
+    pub fn valid_id(id: &str) -> bool {
+        id.len() <= 128
+            && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+    }
+}
+
 /// The v1 plaintext of one transcript part.
 ///
 /// Every part of a turn carries the same header fields; `updates` holds this
@@ -160,6 +186,9 @@ pub struct WorkspaceEntry {
 /// Readers ignore unknown fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptPayload {
+    /// Assignment observed at turn start, absent on legacy and unlinked turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<TurnPersona>,
     /// Prompts answered by this turn, retained across retries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triggering_event_ids: Vec<String>,
@@ -206,6 +235,13 @@ impl TranscriptPayload {
         let invalid = |reason: &str| Err(TranscriptError::Payload(reason.to_owned()));
         if self.v != PAYLOAD_VERSION {
             return invalid("unsupported version");
+        }
+        if self
+            .persona
+            .as_ref()
+            .is_some_and(|p| !TurnPersona::valid_id(&p.persona_id))
+        {
+            return invalid("invalid turn persona");
         }
         if !valid_turn_id(&self.turn_id) {
             return invalid("turn_id is malformed");

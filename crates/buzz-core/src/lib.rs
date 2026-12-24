@@ -9,6 +9,8 @@
 pub mod agent_turn_metric;
 /// Channel and membership enums shared across crates.
 pub mod channel;
+/// Typed NIP-33 `d` tag coordinates: one parser and renderer per shape.
+pub mod coordinate;
 /// Private event-based dispatch permissions.
 pub mod dispatch;
 /// Personal NIP-AE memory dreaming scheduled workflow YAML builder.
@@ -60,6 +62,7 @@ pub mod shared_memory;
 /// repeat-correction rewrite/relocation, nightly consolidation, and scheduled
 /// workflow YAML builders.
 pub mod shared_memory_learner;
+pub mod tag;
 /// Owner-published, channel-scoped coarse team status contract.
 pub mod team_status;
 /// Tenant identity — the server-resolved community key carried on scoped paths.

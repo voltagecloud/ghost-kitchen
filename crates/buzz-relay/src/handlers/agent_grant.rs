@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::ingest::IngestError;
 use crate::state::AppState;
+use buzz_core::tag::{GkTag, GkTags, TagName};
 use buzz_core::tenant::TenantContext;
 
 /// Most keys a version 2 grant may list.
@@ -48,16 +49,6 @@ fn canonical_key(value: &str) -> Option<PublicKey> {
     .flatten()
 }
 
-fn single_tag<'a>(event: &'a Event, name: &str) -> Option<&'a [String]> {
-    let mut tags = event
-        .tags
-        .iter()
-        .map(|tag| tag.as_slice())
-        .filter(|tag| tag.first().map(String::as_str) == Some(name));
-    let tag = tags.next()?;
-    tags.next().is_none().then_some(tag)
-}
-
 /// Parse and verify a kind 30180 event, version 1 or 2, without touching the
 /// database.
 pub(super) fn parse(event: &Event) -> Result<ValidGrant, &'static str> {
@@ -73,19 +64,18 @@ pub(super) fn parse(event: &Event) -> Result<ValidGrant, &'static str> {
     }
     let coordinate = Grant::coordinate(grant.agent, grant.channel);
     for (name, value) in [
-        ("d", coordinate.clone()),
-        ("h", grant.channel.to_string()),
-        ("p", grant.agent.to_hex()),
+        (TagName::D, coordinate.clone()),
+        (TagName::H, grant.channel.to_string()),
+        (TagName::P, grant.agent.to_hex()),
     ] {
-        if single_tag(event, name) != Some(&[name.to_string(), value][..]) {
+        if event.tags.gk_singleton(name) != Some(value.as_str()) {
             return Err("malformed signed grant");
         }
     }
     let create_only = match event
         .tags
-        .iter()
-        .map(|tag| tag.as_slice())
-        .filter(|tag| tag.first().map(String::as_str) == Some("precondition"))
+        .gk_all(TagName::Other("precondition"))
+        .map(GkTag::parts)
         .collect::<Vec<_>>()
         .as_slice()
     {

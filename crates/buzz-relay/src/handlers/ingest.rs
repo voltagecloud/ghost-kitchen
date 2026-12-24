@@ -38,6 +38,7 @@ use buzz_core::kind::{
     KIND_WORKFLOW_DEF, KIND_WORKFLOW_TRIGGER, RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE,
     RELAY_ADMIN_REMOVE_MEMBER, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
+use buzz_core::tag::{GkTag, GkTags, TagName};
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
 use buzz_core::CommunityId;
@@ -653,12 +654,8 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         KIND_NIP29_EDIT_METADATA => {
             // kind:9002 scope split: archived or auto_join tag → AdminChannels,
             // else ChannelsWrite
-            let has_admin_tag = event.tags.iter().any(|t| {
-                matches!(
-                    t.as_slice().first().map(String::as_str),
-                    Some("archived" | "auto_join")
-                )
-            });
+            let has_admin_tag = event.tags.gk_has(TagName::Other("archived"))
+                || event.tags.gk_has(TagName::Other("auto_join"));
             if has_admin_tag {
                 Ok(Scope::AdminChannels)
             } else {
@@ -712,11 +709,8 @@ pub(crate) fn extract_channel_id(event: &Event) -> Option<Uuid> {
 /// fan-out and bypassing `check_channel_membership`.
 pub(crate) fn extract_channel_id_strict(event: &Event) -> Result<Option<Uuid>, &'static str> {
     let mut found: Option<Uuid> = None;
-    for tag in event.tags.iter() {
-        if tag.as_slice().first().map(String::as_str) != Some("h") {
-            continue;
-        }
-        let Some(val) = tag.content() else {
+    for tag in event.tags.gk_all(TagName::H) {
+        let Some(val) = tag.value() else {
             return Err("invalid: h tag must carry a canonical lowercase UUID");
         };
         let Ok(id) = val.parse::<Uuid>() else {
@@ -761,24 +755,12 @@ pub(crate) async fn derive_reaction_channel(
     event: &Event,
     reader: &[u8],
 ) -> ReactionChannelResult {
-    let target_hex = match event.tags.iter().rev().find_map(|tag| {
-        if tag.as_slice().first().map(String::as_str) == Some("e") {
-            tag.content().and_then(|v| {
-                if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
-                    Some(v.to_string())
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        }
-    }) {
+    let target_hex = match event.tags.gk_last_event_id() {
         Some(h) => h,
         None => return ReactionChannelResult::NoTarget,
     };
 
-    let id_bytes = match hex::decode(&target_hex) {
+    let id_bytes = match hex::decode(target_hex) {
         Ok(b) if b.len() == 32 => b,
         _ => return ReactionChannelResult::NoTarget,
     };
@@ -1549,11 +1531,7 @@ pub(crate) async fn resolve_relay_reply_thread_meta(
 
 /// Count all `e` tags regardless of content validity.
 fn count_e_tags(event: &Event) -> usize {
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().map(String::as_str) == Some("e"))
-        .count()
+    event.tags.gk_count(TagName::E)
 }
 
 /// Extract the effective author of a stored event (handles workflow-generated and
@@ -1562,27 +1540,17 @@ pub(crate) fn effective_message_author(event: &Event, relay_pubkey: &nostr::Publ
     if event.pubkey == *relay_pubkey {
         // Workflow-generated or legacy relay-signed attributed event — real author
         // in "actor" or "p" tag.
-        if let Some(hex) = event.tags.iter().find_map(|t| {
-            if t.as_slice().first().map(String::as_str) == Some("actor") {
-                t.content().map(|s| s.to_string())
-            } else {
-                None
-            }
-        }) {
-            if let Ok(bytes) = hex::decode(&hex) {
+        if let Some(hex) = event.tags.gk_first_value(TagName::Actor) {
+            if let Ok(bytes) = hex::decode(hex) {
                 if bytes.len() == 32 {
                     return bytes;
                 }
             }
         }
-        for tag in event.tags.iter() {
-            if tag.as_slice().first().map(String::as_str) == Some("p") {
-                if let Some(hex) = tag.content() {
-                    if let Ok(bytes) = hex::decode(hex) {
-                        if bytes.len() == 32 {
-                            return bytes;
-                        }
-                    }
+        for hex in event.tags.gk_values(TagName::P) {
+            if let Ok(bytes) = hex::decode(hex) {
+                if bytes.len() == 32 {
+                    return bytes;
                 }
             }
         }
@@ -1603,24 +1571,11 @@ async fn validate_edit_ownership(
 ) -> Result<(), String> {
     let target_hex = event
         .tags
-        .iter()
-        .find_map(|t| {
-            if t.as_slice().first().map(String::as_str) == Some("e") {
-                t.content().and_then(|v| {
-                    if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
-                        Some(v.to_string())
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            }
-        })
+        .gk_first_event_id()
         .ok_or_else(|| "missing e tag for edit target".to_string())?;
 
     let target_bytes =
-        hex::decode(&target_hex).map_err(|_| "invalid target event ID".to_string())?;
+        hex::decode(target_hex).map_err(|_| "invalid target event ID".to_string())?;
     // Kind 40003 skips the generic membership gate, so this validator is the
     // only authority: a target outside the edit's `h` channel, unreadable, or
     // not the actor's to edit is denied exactly like a missing one.
@@ -1675,27 +1630,14 @@ async fn validate_forum_vote_target(
 ) -> Result<(), String> {
     let target_hex = event
         .tags
-        .iter()
-        .find_map(|t| {
-            if t.as_slice().first().map(String::as_str) == Some("e") {
-                t.content().and_then(|v| {
-                    if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
-                        Some(v.to_string())
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            }
-        })
+        .gk_first_event_id()
         .ok_or_else(|| "missing e tag for vote target".to_string())?;
     let vote_channel_id =
         extract_channel_id(event).ok_or_else(|| "missing h tag for vote".to_string())?;
     let reader = effective_message_author(event, &state.relay_keypair.public_key());
 
     let target_bytes =
-        hex::decode(&target_hex).map_err(|_| "invalid target event ID".to_string())?;
+        hex::decode(target_hex).map_err(|_| "invalid target event ID".to_string())?;
     let target_event = state
         .db
         .get_event_by_id_for_event_write(community_id, &target_bytes)
@@ -1896,11 +1838,7 @@ fn parse_shared_memory_a_tag(event: &Event) -> Option<SharedMemoryATagTarget> {
     if count_e_tags(event) > 0 {
         return None;
     }
-    let a_val = event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(String::as_str) == Some("a"))
-        .and_then(|t| t.content())?;
+    let a_val = event.tags.gk_first(TagName::A).and_then(GkTag::value)?;
     let mut parts = a_val.splitn(3, ':');
     let kind_str = parts.next()?;
     let Ok(kind_num) = kind_str.parse::<u32>() else {
@@ -2110,12 +2048,11 @@ async fn resolve_shared_memory_effective_actor(
         }
     }
 
-    if let Some(auth_tag_json) = event.tags.iter().find_map(|t| {
-        let s = t.as_slice();
-        (s.first().map(String::as_str) == Some("auth"))
-            .then(|| serde_json::to_string(s).ok())
-            .flatten()
-    }) {
+    if let Some(auth_tag_json) = event
+        .tags
+        .gk_all(TagName::Other("auth"))
+        .find_map(|tag| serde_json::to_string(tag.parts()).ok())
+    {
         if let Some(owner) = crate::api::relay_members::extract_nip_oa_owner(
             &author_bytes,
             Some(&auth_tag_json),
@@ -2355,22 +2292,17 @@ fn validate_shared_tag(event: &Event, label: &str) -> Result<(), String> {
 ///
 /// `label` names the kind in error messages (e.g. `"persona event"`).
 fn single_bounded_d_tag<'a>(event: &'a Event, label: &str) -> Result<&'a str, String> {
-    let d_tags: Vec<Option<&str>> = event
-        .tags
-        .iter()
-        .filter_map(|tag| {
-            let parts = tag.as_slice();
-            (parts.first().map(|name| name.as_str()) == Some("d"))
-                .then(|| parts.get(1).map(|value| value.as_str()))
-        })
-        .collect();
-    if d_tags.len() != 1 {
+    let d_tag_count = event.tags.gk_count(TagName::D);
+    if d_tag_count != 1 {
         return Err(format!(
-            "{label} must have exactly one `d` tag (got {})",
-            d_tags.len()
+            "{label} must have exactly one `d` tag (got {d_tag_count})"
         ));
     }
-    let d = d_tags[0].unwrap_or_default();
+    let d = event
+        .tags
+        .gk_first(TagName::D)
+        .and_then(GkTag::value)
+        .unwrap_or_default();
     if d.is_empty() {
         return Err(format!("{label} `d` tag must not be empty"));
     }
@@ -2588,14 +2520,13 @@ fn validate_project_envelope(event: &Event) -> Result<(), ProjectRejection> {
     // NIP-01's `a` tag grammar. A one-element tag names no coordinate; a fourth
     // element has no defined meaning, and accepting it would let a writer park
     // unbounded unvalidated data in a position no consumer reads.
-    for tag in event.tags.iter() {
-        let parts = tag.as_slice();
-        if parts.first().map(|s| s.as_str()) == Some("a") && !(2..=3).contains(&parts.len()) {
+    for tag in event.tags.gk_all(TagName::A) {
+        if !matches!(tag, GkTag::A(member) if member.has_coordinate_arity()) {
             return Err(ProjectRejection::new(
                 "member-tag-arity",
                 format!(
                     "project event member `a` tag must have exactly 2 or 3 elements (got {})",
-                    parts.len()
+                    tag.parts().len()
                 ),
             ));
         }
@@ -3582,11 +3513,7 @@ async fn ingest_event_inner_operation(
     // Checked before any target lookup so every target faces the gates below.
     if kind_u32 == KIND_NIP29_DELETE_EVENT || kind_u32 == KIND_DELETION {
         let e_count = count_e_tags(&event);
-        let a_count = event
-            .tags
-            .iter()
-            .filter(|t| t.as_slice().first().map(String::as_str) == Some("a"))
-            .count();
+        let a_count = event.tags.gk_count(TagName::A);
         if (e_count + a_count) != 1 {
             return Err(IngestError::Rejected(format!(
                 "invalid: deletion events must reference exactly one target via e or a tag (got e={e_count}, a={a_count})"
@@ -4243,7 +4170,8 @@ async fn ingest_event_inner_operation(
     // parameterized replacement), so each must carry a readable one.
     if kind_u32 == buzz_core::kind::KIND_INTEGRATION_RECORD
         && buzz_db::event::extract_d_tag(&event)
-            .is_some_and(|d| buzz_core::integration::is_route_coordinate(&d))
+            .value()
+            .is_some_and(buzz_core::integration::is_route_coordinate)
     {
         buzz_core::integration::route(&event.tags)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
@@ -4521,30 +4449,13 @@ async fn ingest_event_inner_operation(
     if kind_u32 == KIND_REACTION {
         return Box::pin(async {
             // Extract target event hex from last e-tag (NIP-25).
-            let target_hex = event
-                .tags
-                .iter()
-                .rev()
-                .find_map(|tag| {
-                    if tag.as_slice().first().map(String::as_str) == Some("e") {
-                        tag.content().and_then(|v| {
-                            if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
-                                Some(v.to_string())
-                            } else {
-                                None
-                            }
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .ok_or_else(|| {
-                    IngestError::Rejected(
-                        "invalid: reaction must reference a target event via e tag".into(),
-                    )
-                })?;
+            let target_hex = event.tags.gk_last_event_id().ok_or_else(|| {
+                IngestError::Rejected(
+                    "invalid: reaction must reference a target event via e tag".into(),
+                )
+            })?;
 
-            let target_id = hex::decode(&target_hex).map_err(|_| {
+            let target_id = hex::decode(target_hex).map_err(|_| {
                 IngestError::Rejected("invalid: malformed reaction target id".into())
             })?;
 
@@ -4971,7 +4882,10 @@ async fn ingest_event_inner_operation(
         .await?
     } else if is_parameterized_replaceable(kind_u32) {
         // NIP-33 parameterized replaceable — keyed by (kind, pubkey, d_tag).
-        let d_tag = buzz_db::event::extract_d_tag(&event).unwrap_or_default();
+        let d_tag = match buzz_db::event::extract_d_tag(&event) {
+            buzz_core::coordinate::DTagSlot::Present(value) => value,
+            _ => String::new(),
+        };
         if d_tag.len() > buzz_db::event::D_TAG_MAX_LEN {
             return Err(IngestError::Rejected(format!(
                 "invalid: d tag too long ({} bytes, max {})",
@@ -7907,6 +7821,21 @@ mod postgres_tests {
         assert!(
             err.to_string().contains("exactly 2 or 3 elements"),
             "got: {err}"
+        );
+    }
+
+    #[test]
+    fn project_envelope_rejects_member_fields_after_relay_hint() {
+        let coord = member_coord(OWNER_A, "buzz");
+        let ev = make_project(&[
+            &["d", "platform"],
+            &["a", &coord, "wss://relay.example", "extra"],
+        ]);
+        let err = validate_project_envelope(&ev).unwrap_err();
+        assert_eq!(err.rule, "member-tag-arity");
+        assert_eq!(
+            err.message,
+            "project event member `a` tag must have exactly 2 or 3 elements (got 4)"
         );
     }
 
