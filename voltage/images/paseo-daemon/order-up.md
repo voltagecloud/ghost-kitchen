@@ -105,6 +105,11 @@ To queue work, the assistant passes `target_id`, `title` and `instructions` to
 `enqueue_run`. `target_id` is a target ID or a full `owner/repository` name.
 `order_up_read targets` lists both for every repository the controller accepts.
 
+To adopt an already-started session, it passes `target_id`, `title`,
+`instructions`, `agent_id` (the Paseo agent UUID) and `provider` to
+`attach_session`. `identifier`, `kind`, `model`, `branch`, `pr_url`, `base` and
+`submission_id` are optional.
+
 ## Opt-in environment variables
 
 On **`paseo-daemon`**:

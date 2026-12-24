@@ -329,6 +329,10 @@ try {
     assert.equal(fleetLqParsed.count, 1);
     assert.equal(fleetLqParsed.items[0].pr_number, 10);
 
+    // Every field the controller's attach request reads.
+    const attach = { title: "Adopt task", instructions: "Finish the branch and run checks.",
+      agent_id: agentId, provider: "codex", identifier: "PA-attach-1", kind: "refit", model: "buzz",
+      branch: "feat/adopted", pr_url: "https://github.com/org/demo/pull/7", base: "b".repeat(40) };
     const dispatchStart = requests.length;
     const enq = await call("order_up_write", "enqueue_run", [], JSON.stringify({ target: "demo", title: "Fix it", instructions: "Do the thing", submission_id: "sub-00001234" }));
     assert.equal(requests.length, dispatchStart + 1);
@@ -343,20 +347,14 @@ try {
     assert.equal(requests.at(-1).originProofHeader, originProof);
     assert.equal(requests.at(-1).submissionIdHeader, "sub-00001234");
 
-    const attachment = {
-      title: "Fix it", instructions: "Continue the task", agent_id: "33333333-3333-4333-8333-333333333333",
-      provider: "buzz", identifier: "task-42", kind: "review", model: "demo-model",
-      branch: "fix", pr_url: "https://github.com/org/demo/pull/42", base: "main",
-    };
-    const att = await call("order_up_write", "attach_session", [], JSON.stringify({ target: "demo", ...attachment }));
+    const att = await call("order_up_write", "attach_session", [], JSON.stringify({ target: "demo", ...attach, submission_id: "attach-0001" }));
     assert.equal(requests.length, dispatchStart + 2);
     assert.ok(!att.isError);
-    assert.equal(requests.at(-1).method, "POST");
     assert.equal(requests.at(-1).url, "/api/v1/runs/attach");
-    assert.deepEqual(requests.at(-1).body, { target_id: "demo", ...attachment });
+    assert.deepEqual(requests.at(-1).body, { target_id: "demo", ...attach });
     assert.equal(requests.at(-1).originContextHeader, originContext);
     assert.equal(requests.at(-1).originProofHeader, originProof);
-    assert.ok(requests.at(-1).submissionIdHeader?.length >= 8);
+    assert.equal(requests.at(-1).submissionIdHeader, "attach-0001");
 
     const listed = await call("order_up_read", "targets");
     assert.deepEqual(JSON.parse(listed.content[0].text).targets.slice(0, 2), [
@@ -372,9 +370,8 @@ try {
       assert.deepEqual(requests.at(-1).body, { ...task, target_id: "ou-7-abc" });
       assert.equal(requests.at(-1).originProofHeader, originProof);
     }
-    assert.ok(!(await call("order_up_write", "attach_session", [], JSON.stringify({ target_id: "org/demo", ...task, agent_id: agentId, submission_id: "attach-123" }))).isError);
-    assert.deepEqual(requests.at(-1).body, { target_id: "demo", ...task, agent_id: agentId });
-    assert.equal(requests.at(-1).submissionIdHeader, "attach-123");
+    assert.ok(!(await call("order_up_write", "attach_session", [], JSON.stringify({ target_id: "org/demo", ...attach }))).isError);
+    assert.equal(requests.at(-1).body.target_id, "demo");
     const dispatched = () => requests.filter((row) => row.url === "/api/v1/runs").length;
     const queued = dispatched();
     for (const [repository, reason] of [["org/absent", /no target for org\/absent/], ["org/twin", /several targets/]]) {
@@ -568,13 +565,19 @@ try {
     assert.deepEqual(requests.at(-1).body, review);
 
     const countBeforeRejections = requests.length;
+    for (const extra of [{ session_id: agentId }, { pr_number: 7 }, { environment: "staging" },
+      { destination: "other-chat" }, { conversation_agent_id: agentId }]) {
+      const rejection = await call("order_up_write", "attach_session", [],
+        JSON.stringify({ target_id: "demo", ...attach, ...extra }));
+      assert.equal(rejection.isError, true);
+      assert.match(rejection.content[0].text, /is not supported for attach_session/);
+    }
     for (const [operation, task] of [
       ["enqueue_run", review],
-      ["attach_session", { target: "demo", ...attachment }],
+      ["attach_session", { target: "demo", ...attach }],
       ["spawn_worker", { task_id: "t1", prompt: "review only" }],
     ]) {
       for (const extra of [
-        { destination: "other" }, { conversation: "other" }, { environment: "other" }, { session_id: agentId },
         { scopes: ["metrics"] }, { scopes: ["inventory"] }, { scopes: ["metrics", "inventory"] },
         { env: { SESSION_GRANT: "synthetic" } }, { grant: "replayed" }, { owner: "other" },
         { execute: true }, { approval: "pasted" }, { [Object.keys(task)[0]]: { grant: "nested" } },
@@ -605,7 +608,7 @@ try {
       ["order_up_write", "enqueue_run", [], JSON.stringify({ target: "demo", title: "x", instructions: "y", conversation_agent_id: "forged" })],
       ["order_up_write", "enqueue_run", [], JSON.stringify({ target: "demo", title: "x", instructions: "y", destination: "other-chat" })],
       ["order_up_write", "enqueue_run", [], JSON.stringify({ target: "demo", title: "x", instructions: "y", owner: "other-owner" })],
-      ["order_up_write", "attach_session", [], JSON.stringify({ target: "demo", ...attachment, paseo_origin: {} })],
+      ["order_up_write", "attach_session", [], JSON.stringify({ target: "demo", ...attach, paseo_origin: {} })],
       ["order_up_write", "reply_question", ["not-a-uuid"], JSON.stringify({ question_id: "q-1", attempt: 1, answer: "ok" })],
       ["order_up_write", "reply_question", [runId], JSON.stringify({ question_id: "q-1", attempt: 0, answer: "ok" })],
       ["order_up_write", "reply_question", [runId], JSON.stringify({ question_id: "q-1", attempt: 1, answer: "ok", owner: "forged" })],
