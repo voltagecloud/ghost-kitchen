@@ -9,6 +9,8 @@
 pub mod agent_turn_metric;
 /// Channel and membership enums shared across crates.
 pub mod channel;
+/// Typed NIP-33 `d` tag coordinates: one parser and renderer per shape.
+pub mod coordinate;
 /// Private event-based dispatch permissions.
 pub mod dispatch;
 /// Personal NIP-AE memory dreaming scheduled workflow YAML builder.

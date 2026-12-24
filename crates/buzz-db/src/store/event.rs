@@ -10,9 +10,10 @@ use nostr::Event;
 use sqlx::{PgPool, QueryBuilder, Row};
 use uuid::Uuid;
 
+use buzz_core::coordinate::DTagSlot;
 use buzz_core::kind::{
-    event_kind_i32, is_ephemeral, is_parameterized_replaceable, AUTHOR_ONLY_KINDS, KIND_AUTH,
-    KIND_CANVAS, KIND_DELETION, KIND_EVENT_REMINDER, KIND_HUDDLE_STARTED, SHARED_GATED_KINDS,
+    event_kind_i32, is_ephemeral, AUTHOR_ONLY_KINDS, KIND_AUTH, KIND_CANVAS, KIND_DELETION,
+    KIND_EVENT_REMINDER, KIND_HUDDLE_STARTED, SHARED_GATED_KINDS,
 };
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
@@ -189,29 +190,9 @@ const HUDDLE_LINK_CONTENT_MAX_BYTES: i64 = 512;
 /// kind, and UUID substring.
 const HUDDLE_LINK_CANDIDATE_LIMIT: i64 = 32;
 
-/// Extract the `d_tag` value for storage.
-///
-/// For NIP-33 parameterized replaceable events (kind 30000–39999): returns the first
-/// `d` tag's value, or `""` if no `d` tag is present (per NIP-33 spec).
-/// For all other events: returns `None` (column stays NULL).
-pub fn extract_d_tag(event: &Event) -> Option<String> {
-    let kind_u32 = event.kind.as_u16() as u32;
-    if !is_parameterized_replaceable(kind_u32) {
-        return None;
-    }
-    let val = event
-        .tags
-        .iter()
-        .find_map(|tag| {
-            let parts = tag.as_slice();
-            if parts.len() >= 2 && parts[0] == "d" {
-                Some(parts[1].to_string())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default(); // Missing d tag → empty string per NIP-33
-    Some(val)
+/// Extract the NIP-33 slot, preserving the distinction between missing and empty tags.
+pub fn extract_d_tag(event: &Event) -> DTagSlot {
+    DTagSlot::from_event(event)
 }
 
 /// Extract the `not_before` timestamp for materialization in the `events` table.
@@ -521,7 +502,7 @@ async fn insert_event_on(
     .bind(sig_bytes.as_slice())
     .bind(received_at)
     .bind(channel_id)
-    .bind(d_tag.as_deref())
+    .bind(d_tag.to_column())
     .bind(not_before)
     .execute(tx.conn())
     .await?;
@@ -2191,7 +2172,7 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     .bind(sig_bytes.as_slice())
     .bind(received_at)
     .bind(channel_id)
-    .bind(d_tag.as_deref())
+    .bind(d_tag.to_column())
     .bind(not_before)
     .execute(tx.conn())
     .await?;
@@ -4662,7 +4643,14 @@ mod postgres_tests {
             30023,
             vec![Tag::parse(["d", "my-article-slug"]).unwrap()],
         );
-        assert_eq!(extract_d_tag(&event), Some("my-article-slug".to_string()));
+        assert_eq!(
+            extract_d_tag(&event),
+            DTagSlot::Present("my-article-slug".to_owned())
+        );
+        assert_eq!(
+            extract_d_tag(&event).to_column(),
+            Some("my-article-slug".to_string())
+        );
     }
 
     #[test]
@@ -4674,7 +4662,8 @@ mod postgres_tests {
                 Tag::parse(["d", "second"]).unwrap(),
             ],
         );
-        assert_eq!(extract_d_tag(&event), Some("first".to_string()));
+        assert_eq!(extract_d_tag(&event), DTagSlot::Present("first".to_owned()));
+        assert_eq!(extract_d_tag(&event).to_column(), Some("first".to_string()));
     }
 
     #[test]
@@ -4682,13 +4671,31 @@ mod postgres_tests {
         // NIP-33: "if there is no d tag, the d tag is considered to be ''"
         let event =
             make_event_with_kind_and_tags(30023, vec![Tag::parse(["p", "abc123"]).unwrap()]);
-        assert_eq!(extract_d_tag(&event), Some(String::new()));
+        assert_eq!(extract_d_tag(&event).to_column(), Some(String::new()));
+    }
+
+    #[test]
+    fn extract_d_tag_missing_differs_from_explicit_empty() {
+        // NIP-33: "if there is no d tag, the d tag is considered to be ''"
+        let event =
+            make_event_with_kind_and_tags(30023, vec![Tag::parse(["p", "abc123"]).unwrap()]);
+        let empty = make_event_with_kind_and_tags(30023, vec![Tag::parse(["d", ""]).unwrap()]);
+        assert_eq!(extract_d_tag(&event), DTagSlot::Missing);
+        assert_eq!(extract_d_tag(&empty), DTagSlot::Present(String::new()));
+        assert_ne!(extract_d_tag(&event), extract_d_tag(&empty));
+    }
+
+    #[test]
+    fn extract_d_tag_missing_binds_empty_string() {
+        let event = make_event_with_kind_and_tags(30023, Vec::new());
+        assert_eq!(extract_d_tag(&event).to_column(), Some(String::new()));
     }
 
     #[test]
     fn extract_d_tag_empty_value_preserved() {
         let event = make_event_with_kind_and_tags(30023, vec![Tag::parse(["d", ""]).unwrap()]);
-        assert_eq!(extract_d_tag(&event), Some(String::new()));
+        assert_eq!(extract_d_tag(&event), DTagSlot::Present(String::new()));
+        assert_eq!(extract_d_tag(&event).to_column(), Some(String::new()));
     }
 
     #[test]
@@ -4696,7 +4703,8 @@ mod postgres_tests {
         // kind:1 (text note) — not parameterized replaceable
         let event =
             make_event_with_kind_and_tags(1, vec![Tag::parse(["d", "should-be-ignored"]).unwrap()]);
-        assert_eq!(extract_d_tag(&event), None);
+        assert_eq!(extract_d_tag(&event), DTagSlot::NotParameterized);
+        assert_eq!(extract_d_tag(&event).to_column(), None);
     }
 
     #[test]
@@ -4704,26 +4712,37 @@ mod postgres_tests {
         // kind:39000 is in the 30000–39999 range — d_tag should be extracted
         let event =
             make_event_with_kind_and_tags(39000, vec![Tag::parse(["d", "group-id"]).unwrap()]);
-        assert_eq!(extract_d_tag(&event), Some("group-id".to_string()));
+        assert_eq!(
+            extract_d_tag(&event),
+            DTagSlot::Present("group-id".to_owned())
+        );
+        assert_eq!(
+            extract_d_tag(&event).to_column(),
+            Some("group-id".to_string())
+        );
     }
 
     #[test]
     fn extract_d_tag_boundary_kinds() {
         // kind:29999 — just below range
         let below = make_event_with_kind_and_tags(29999, vec![Tag::parse(["d", "val"]).unwrap()]);
-        assert_eq!(extract_d_tag(&below), None);
+        assert_eq!(extract_d_tag(&below), DTagSlot::NotParameterized);
+        assert_eq!(extract_d_tag(&below).to_column(), None);
 
         // kind:30000 — lower bound
         let lower = make_event_with_kind_and_tags(30000, vec![Tag::parse(["d", "val"]).unwrap()]);
-        assert_eq!(extract_d_tag(&lower), Some("val".to_string()));
+        assert_eq!(extract_d_tag(&lower), DTagSlot::Present("val".to_owned()));
+        assert_eq!(extract_d_tag(&lower).to_column(), Some("val".to_string()));
 
         // kind:39999 — upper bound
         let upper = make_event_with_kind_and_tags(39999, vec![Tag::parse(["d", "val"]).unwrap()]);
-        assert_eq!(extract_d_tag(&upper), Some("val".to_string()));
+        assert_eq!(extract_d_tag(&upper), DTagSlot::Present("val".to_owned()));
+        assert_eq!(extract_d_tag(&upper).to_column(), Some("val".to_string()));
 
         // kind:40000 — just above range
         let above = make_event_with_kind_and_tags(40000, vec![Tag::parse(["d", "val"]).unwrap()]);
-        assert_eq!(extract_d_tag(&above), None);
+        assert_eq!(extract_d_tag(&above), DTagSlot::NotParameterized);
+        assert_eq!(extract_d_tag(&above).to_column(), None);
     }
 
     #[test]
@@ -4731,7 +4750,8 @@ mod postgres_tests {
         // A d tag with only one element (no value) should not match — parts.len() < 2
         let event = make_event_with_kind_and_tags(30023, vec![Tag::parse(["d"]).unwrap()]);
         // No d tag with a value → empty string per NIP-33
-        assert_eq!(extract_d_tag(&event), Some(String::new()));
+        assert_eq!(extract_d_tag(&event), DTagSlot::Missing);
+        assert_eq!(extract_d_tag(&event).to_column(), Some(String::new()));
     }
 
     #[test]
@@ -4740,9 +4760,11 @@ mod postgres_tests {
         let long_val = "x".repeat(2048);
         let event =
             make_event_with_kind_and_tags(30023, vec![Tag::parse(["d", &long_val]).unwrap()]);
-        let result = extract_d_tag(&event).unwrap();
+        let slot = extract_d_tag(&event);
+        let result = slot.to_column().unwrap();
         assert_eq!(result.len(), 2048);
         assert_eq!(result, long_val);
+        assert_eq!(slot, DTagSlot::Present(long_val));
     }
 
     #[test]

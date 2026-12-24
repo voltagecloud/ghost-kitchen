@@ -1237,7 +1237,7 @@ pub(crate) async fn write_nip43_membership_snapshot(
     .bind(event.sig.serialize().as_slice())
     .bind(received_at)
     .bind::<Option<Uuid>>(None)
-    .bind(d_tag.as_deref())
+    .bind(d_tag.to_column())
     .execute(tx.conn())
     .await?;
     crate::store::event_follow_up::after_admitted_insert(

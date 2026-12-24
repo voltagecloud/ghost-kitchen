@@ -3,7 +3,7 @@
 use crate::{config::Config, normalize::Occurrence, relay::Relay};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use buzz_core::{integration, kind::KIND_INTEGRATION_RECORD};
+use buzz_core::{coordinate::RouteCoordinate, integration, kind::KIND_INTEGRATION_RECORD};
 use nostr::{Event, EventBuilder, Kind, Tag, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -368,7 +368,7 @@ pub(crate) enum LinearRoute {
 pub(crate) use buzz_core::integration::Route;
 
 fn route_coordinate(issue: &str) -> String {
-    format!("route:linear:{}", hex::encode(Sha256::digest(issue)))
+    RouteCoordinate::render_parts("linear", &hex::encode(Sha256::digest(issue)))
 }
 
 fn linear_channels(config: &Config) -> impl Iterator<Item = Uuid> + '_ {

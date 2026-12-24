@@ -127,8 +127,11 @@ async fn fetch_shared_skills(
 fn requester_query_filters(channel_id: Uuid, requester_pubkey: &PublicKey) -> Vec<Filter> {
     let kind = Kind::Custom(KIND_SHARED_MEMORY as u16);
     let requester_hex = requester_pubkey.to_hex();
-    let profile_d_ws = format!("ws:profile/{requester_hex}");
-    let profile_d_ch = format!("ch:{channel_id}:profile/{requester_hex}");
+    let profile = SharedMemorySlug::Profile {
+        pubkey: requester_hex.clone(),
+    };
+    let profile_d_ws = MemoryScope::Workspace.d_tag(&profile);
+    let profile_d_ch = MemoryScope::Channel { channel_id }.d_tag(&profile);
 
     // Explicit `#d` lookup guarantees `profile/<pubkey>` cannot be starved by
     // high-volume channel `kind:30182` traffic hitting the `#p` limit.

@@ -1,5 +1,6 @@
 //! Replaceable-event persistence and coordinate locking.
 
+use buzz_core::coordinate::DTagCoordinate;
 use buzz_core::kind::KIND_AGENT_GATEWAY_DELEGATION;
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
@@ -205,18 +206,14 @@ async fn replace_parameterized_event_in_transaction_impl(
             parts.len() == 2 && parts[0] == "t" && parts[1] == "read-state"
         })
         .count();
+    let coordinate = DTagCoordinate::parse(d_tag);
     let is_nip_rs = kind_i32 == buzz_core::kind::KIND_READ_STATE as i32
+        && matches!(coordinate, DTagCoordinate::ReadState(_))
         && d_tag_count == 1
         && has_exact_d_tag
-        && d_tag.strip_prefix("read-state:").is_some_and(|slot| {
-            slot.len() == 32
-                && slot
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        })
         && read_state_t_tag_count == 1;
     let is_buzz_mesh_status = kind_i32 == buzz_core::kind::KIND_BOOKMARK_SET as i32
-        && d_tag.starts_with("buzz-mesh-member-status:")
+        && matches!(coordinate, DTagCoordinate::MeshMemberStatus(_))
         && event.tags.iter().any(|tag| {
             let parts = tag.as_slice();
             parts.len() == 2 && parts[0] == "k" && parts[1] == "buzz-mesh-status"
@@ -404,7 +401,7 @@ async fn replace_parameterized_event_in_transaction_impl(
     // a publisher restart, therefore cannot replace it. An unreadable route
     // compares lowest, and an equal route keeps the current head.
     let route_ordered = kind_i32 == buzz_core::kind::KIND_INTEGRATION_RECORD as i32
-        && buzz_core::integration::is_route_coordinate(d_tag);
+        && matches!(coordinate, DTagCoordinate::Route(_));
     let dominated = if route_ordered && existing.is_some() {
         let tags: Option<serde_json::Value> = sqlx::query_scalar(
             "SELECT tags FROM events \
@@ -758,7 +755,7 @@ impl Db {
                 .bind(sig_bytes.as_slice())
                 .bind(received_at)
                 .bind(channel_id)
-                .bind(d_tag.as_deref())
+                .bind(d_tag.to_column())
                 .execute(tx.conn())
                 .await?;
 

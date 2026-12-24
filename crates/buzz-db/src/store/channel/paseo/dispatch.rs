@@ -8,6 +8,7 @@ use crate::{
 };
 use buzz_core::{
     channel::{ChannelType, MemberRole},
+    coordinate::{DispatchCoordinate, DispatchVerb},
     dispatch::{
         lific_reference, DispatchAction::*, DispatchRequest, DispatchResult, DispatchTask,
         TaskOperation,
@@ -148,10 +149,13 @@ async fn pending(
         }
 
         for (id, at, digest, root, content) in rows {
-            cursor = (at, format!("approve:{id}:{root}"));
             let mut candidate = req.clone();
             candidate.handoff_id = EventId::from_hex(&id).map_err(|_| unavailable())?;
             candidate.root = EventId::from_hex(&root).map_err(|_| unavailable())?;
+            cursor = (
+                at,
+                DispatchCoordinate::approval_from_parts(id, root).render(),
+            );
             if approved(&candidate, grant, at, &digest).is_some() {
                 let Ok(task) = serde_json::from_str::<DispatchTask>(&content) else {
                     continue;
@@ -259,19 +263,20 @@ impl Db {
         {
             return Err(unavailable());
         }
-        let id = req.handoff_id.to_hex();
         let mut tx = self.begin_event_write_transaction(community).await?;
         let scope = withdrawal_scope(req)?;
-        let approval = format!("approve:{id}:{}", req.root);
+        let approval = DispatchCoordinate::approval(&req.handoff_id, &req.root).render();
         lock_parameterized_coordinate(&mut tx, KIND, &s.owner_key.to_bytes(), &approval).await?;
         // Withdrawal is terminal, even if it wins a race with approval.
-        if matches!(req.action, RevokeDispatch | RevokeRead) {
-            mark(
-                &mut tx,
-                event,
-                &format!("{scope}:{}:{}", req.coordinate(), req.root),
-            )
-            .await?;
+        let withdrawal = match req.action {
+            RevokeDispatch => Some(DispatchVerb::Stop),
+            RevokeRead => Some(DispatchVerb::Hide),
+            _ => None,
+        };
+        if let Some(verb) = withdrawal {
+            let coordinate =
+                DispatchCoordinate::withdrawal(&scope, verb, &req.handoff_id, &req.root).render();
+            mark(&mut tx, event, &coordinate).await?;
             tx.commit().await?;
             return Ok(DispatchResult::Empty);
         }
@@ -361,24 +366,16 @@ impl Db {
         let readable = approved(req, grant, at, &digest).ok_or_else(unavailable)?;
         let receipt = Uuid::from_slice(digest.get(..16).ok_or_else(unavailable)?)
             .map_err(|_| unavailable())?;
-        let dispatch = head(
-            &mut tx,
-            s.owner_key,
-            &format!("{scope}:stop:{id}:{}", req.root),
-        )
-        .await?
-        .is_none();
-        let read = readable
-            && head(
-                &mut tx,
-                s.owner_key,
-                &format!("{scope}:hide:{id}:{}", req.root),
-            )
-            .await?
-            .is_none();
-        let taken = head(&mut tx, s.gateway, &format!("take:{id}"))
-            .await?
-            .is_some();
+        let stop =
+            DispatchCoordinate::withdrawal(&scope, DispatchVerb::Stop, &req.handoff_id, &req.root)
+                .render();
+        let dispatch = head(&mut tx, s.owner_key, &stop).await?.is_none();
+        let hide =
+            DispatchCoordinate::withdrawal(&scope, DispatchVerb::Hide, &req.handoff_id, &req.root)
+                .render();
+        let read = readable && head(&mut tx, s.owner_key, &hide).await?.is_none();
+        let take = DispatchCoordinate::request(DispatchVerb::Take, &req.handoff_id).render();
+        let taken = head(&mut tx, s.gateway, &take).await?.is_some();
         let allowed = match req.action {
             Reserve { .. } => event.id.as_bytes().as_slice() == digest && dispatch,
             Take => {
