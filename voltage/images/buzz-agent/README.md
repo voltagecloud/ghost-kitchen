@@ -314,6 +314,17 @@ under `/home/agent-provider/.config/buzz-agent` when `BUZZ_TOOLS_SOCKET` is set
 Missing profiles, owner mismatches, and unsafe paths refuse startup. A new enrollment takes effect for new sessions; running sessions keep their credentials, so revoke upstream tokens when required.
 Credential files are excluded from checkpoints, including quarantines. The image test uses a Secrets Manager emulator.
 
+With named GitHub credentials, the worker checks the owner across command
+arguments, `GH_REPO`, and all GitHub fetch and push remotes. Use separate
+flags such as `gh pr list --draft --repo example-org/project`,
+`gh secret list --org example-org`, or `gh search repos --owner example-org`.
+Unknown commands, ambiguous options, and conflicting owners stop before
+the worker supplies a token. To target another owner, run outside the
+checkout with `GH_REPO` unset and specify the repository or organization.
+In a single-owner checkout, `gh pr create --fill` and
+`gh api 'repos/{owner}/{repo}/pulls'` use the checkout owner.
+Git fetch and push select independently by each remote's HTTPS path.
+
 `models` accepts these optional credentials:
 
 | Field | Account | Runtime |
