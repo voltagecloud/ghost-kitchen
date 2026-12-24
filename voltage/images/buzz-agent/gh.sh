@@ -47,17 +47,31 @@ GUIDANCE = ('Cannot verify a single GitHub owner. Use separate flags such as '
             'Check GH_REPO and all checkout remotes for conflicts.')
 
 
+def remote_urls():
+    # Read expanded URLs directly. The human-readable listing can include
+    # filter annotations on partial clones. Check every fetch and push URL.
+    def remote(*args):
+        return subprocess.run(['git', 'remote', *args], capture_output=True, text=True,
+                              timeout=5, env=dict(os.environ, LC_ALL='C'))
+
+    names = remote()
+    if names.returncode:
+        if 'not a git repository' in names.stderr:
+            return
+        raise ValueError
+    for name in names.stdout.splitlines():
+        for flags in ((), ('--push',)):
+            result = remote('get-url', '--all', *flags, '--', name)
+            if result.returncode or not result.stdout.strip():
+                raise ValueError
+            yield from result.stdout.splitlines()
+
+
 def context_repositories():
     repos = []
     if os.environ.get('GH_REPO'):
         repos.append(repository(os.environ['GH_REPO']))
-    # Ask Git for expanded fetch and push URLs, including fork upstreams.
-    result = subprocess.run(['git', 'remote', '-v'], capture_output=True, text=True,
-                            timeout=5, env=dict(os.environ, LC_ALL='C'))
-    if result.returncode and 'not a git repository' not in result.stderr:
-        raise ValueError
-    for line in result.stdout.splitlines():
-        url = line.partition('\t')[2].rsplit(' ', 1)[0]
+    for url in remote_urls():
         if url.lower().startswith(('https://github.com/', 'git@github.com:', 'ssh://git@github.com/')):
             repos.append(repository(url))
         elif 'github.com' in url.lower():
@@ -116,6 +130,15 @@ SHORT_VALUES = {
     '-s': ('--state', 'list'),
     '-l': ('--label', 'list create'),
     '-e': ('--env', 'list set delete get'),
+}
+
+
+# These aliases have other meanings elsewhere (e.g. pr create -f is a switch).
+COMMAND_VALUES = {
+    '-f': ('workflow', 'run'),
+    '--raw-field': ('workflow', 'run'),
+    '-p': ('release', 'download'),
+    '--pattern': ('release', 'download'),
 }
 
 
@@ -199,7 +222,12 @@ def command_owner(args):
         selectors = {'-R', '--repo', '--org', '-o', '--owner'}
         group = action = None
         positionals = []
-        for flag, value in options(args, SWITCHES, VALUES | selectors | SHORT_VALUES.keys(), {'-R', '-o'}):
+        values = VALUES | selectors | SHORT_VALUES.keys() | COMMAND_VALUES.keys()
+        for flag, value in options(args, SWITCHES, values, {'-R', '-o'}):
+            if flag in COMMAND_VALUES:
+                if (group, action) != COMMAND_VALUES[flag]:
+                    raise ValueError
+                continue
             if flag in SHORT_VALUES:
                 flag, allowed = SHORT_VALUES[flag]
                 if action not in allowed.split():

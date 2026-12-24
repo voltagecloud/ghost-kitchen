@@ -62,9 +62,29 @@ with tempfile.TemporaryDirectory() as home:
     os.chdir(home)
     try:
         def git(*args):
-            subprocess.run(['git', *args], env=env, capture_output=True, check=True, timeout=5)
+            return subprocess.run(['git', *args], env=env, capture_output=True, check=True, timeout=5).stdout
 
         git('init', '-q')
+        # A partial clone annotates the fetch line in Git's human-readable
+        # remote listing. Keep the actual filter and replace only the URL.
+        Path('sample').write_text('fixture')
+        git('add', 'sample')
+        git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+            'commit', '-qm', 'fixture')
+        git('config', 'uploadpack.allowFilter', 'true')
+        git('clone', '--filter=blob:none', '--no-checkout', Path(home).as_uri(), 'filtered')
+        os.chdir('filtered')
+        assert git('config', '--get', 'remote.origin.partialclonefilter').strip() == b'blob:none'
+        git('remote', 'set-url', 'origin', 'https://github.com/Example-Org/project.git')
+        file.write_text(json.dumps(tokens))
+        invoke(['pr', 'create', '--fill'], 'team-fixture')
+        invoke(['api', 'repos/{owner}/{repo}/pulls'], 'team-fixture')
+        git('remote', 'set-url', '--add', '--push', 'origin', 'git@github.com:example-org/project.git')
+        git('remote', 'set-url', '--add', '--push', 'origin', 'git@github.com:example-user/project.git')
+        invoke(['pr', 'create', '--fill'], refuse=True)
+        invoke(['api', 'repos/{owner}/{repo}/pulls'], refuse=True)
+        os.chdir(home)
+
         file.write_text('legacy-fixture')
         invoke(['pr', 'create'], 'legacy-fixture')
         invoke(['auth', 'status', '-t'], refuse=True)
@@ -115,6 +135,19 @@ with tempfile.TemporaryDirectory() as home:
             ]:
                 invoke(args, 'team-fixture')
             git('remote', 'remove', 'origin')
+            for command, option, value in [
+                (['workflow', 'run'], '-f', 'target=test'),
+                (['workflow', 'run'], '--raw-field', 'target=test'),
+                (['release', 'download'], '-p', '*.zip'),
+                (['release', 'download'], '--pattern', '*.zip'),
+            ]:
+                args = command + ['-R', 'example-user/r', option, value]
+                invoke(args, 'personal-fixture')
+                invoke(args[:-2] + [option + '=' + value], 'personal-fixture')
+                invoke(args, refuse=True, GH_REPO='example-org/p')
+                invoke(args + ['-R', 'example-org/p'], refuse=True)
+                invoke(args[:-1] + ['--repo', 'example-org/p'], refuse=True)
+                invoke(['pr', 'list', *args[2:]], refuse=True)
             for args in [
                 ['secret', 'list', '--org', 'Example-User'],
                 ['secret', 'list', '-o', 'example-user'],
