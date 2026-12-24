@@ -468,3 +468,20 @@ fn pairing_json_carries_the_link_and_its_qr_modules() {
     // Only the link and the modules: no password field of its own.
     assert_eq!(value.as_object().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn scoped_updates_normalize_owner_and_clear_one_entry() {
+    for value in ["fixture-credential", "CLEAR"] {
+        let input = json!({"github_owner":"Example-Org","github_token":value});
+        let mut prompt = Inputs::parse(&input.to_string()).unwrap();
+        let change = updated_profile(&mut prompt, base(), "", &local(), None)
+            .await
+            .unwrap();
+        let expected = if value == "CLEAR" {
+            Value::Null
+        } else {
+            json!(value)
+        };
+        assert!(change.profile["github"] == json!({"tokens":{"example-org":expected}}));
+    }
+}

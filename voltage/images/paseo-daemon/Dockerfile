@@ -212,6 +212,8 @@ COPY --chmod=0644 voltage/images/paseo-daemon/assistant.md /etc/paseo-buzz/assis
 COPY --chmod=0644 voltage/images/paseo-daemon/assistant-reference.md /opt/paseo-buzz/assistant-reference.md
 COPY --chmod=0755 voltage/images/paseo-daemon/entrypoint.sh /usr/local/bin/paseo-buzz-entrypoint
 COPY --chmod=0755 voltage/images/paseo-daemon/code.mjs /usr/local/bin/paseo-code
+COPY --chmod=0644 voltage/images/paseo-daemon/github-child.mjs /usr/local/bin/
+COPY --chmod=0644 voltage/images/paseo-daemon/github-child.mjs /usr/local/lib/paseo-buzz/
 COPY --chmod=0755 voltage/images/paseo-daemon/workspaces.mjs /usr/local/bin/paseo-workspaces
 COPY --chmod=0644 voltage/images/paseo-daemon/native-profiles.mjs voltage/images/paseo-daemon/managed-config.mjs /usr/local/lib/paseo-buzz/
 RUN --mount=type=bind,source=voltage/images/paseo-daemon/patch-native-profiles.mjs,target=/tmp/patch-native-profiles.mjs \

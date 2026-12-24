@@ -162,7 +162,11 @@ It must cover the same repository set the Ghost Kitchen agents can read.
 Provision a separate token; never reuse the agents' existing write-capable token.
 Secret data `github_read_token` maps explicitly to `GITHUB_READ_TOKEN` through Terraform's `secretKeyRef`.
 The manager preserves this field; it never copies the sandbox profile's broader GitHub credential.
-The entrypoint also exports this read token as `GH_TOKEN` for Paseo repository discovery.
+A single token remains the default. When explicit owners are configured,
+the same projection carries a compact JSON object keyed by lowercase owner.
+The optional empty key holds the default. Git selects by repository path.
+Only the default is exported as `GH_TOKEN` for ownerless discovery.
+The controller's separate projected App credential retains precedence.
 Repository search still requires the upstream GitHub CLI; the managed image does not install it.
 Paseo uses `gh repo list` and `gh search repos` for repository discovery.
 The Git credential helper still requires a repository path.

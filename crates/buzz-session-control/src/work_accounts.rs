@@ -648,10 +648,13 @@ pub enum WorkerRoutingSetting {
 }
 
 /// Presence flags for daemon-only credentials (never values).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialPresence {
     /// Whether a Paseo GitHub read token is stored.
     pub github_read_token: bool,
+    /// Canonical resource owners with separate read tokens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub github_owners: Vec<String>,
     /// Whether a Paseo via profile is stored.
     pub via_profile: bool,
     /// Whether a Paseo 1Password service account token is stored.

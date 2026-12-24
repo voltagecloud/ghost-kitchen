@@ -4,6 +4,10 @@
 set -euo pipefail
 IMAGE="${1:-buzz-agent:local}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+python3 -I "$HERE/test-github-owners.py"
+docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-gh-targets.py"
+docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-gh-default.py"
+docker run --rm -i --network none --entrypoint python3 "$IMAGE" -I - < "$HERE/test-gh-flags.py"
 python3 "$HERE/test-silverbullet.py"
 python3 -I "$HERE/test-claude-signin.py"
 python3 -I "$HERE/test-tool-isolation.py"

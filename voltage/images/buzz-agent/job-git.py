@@ -153,7 +153,8 @@ class Forge:
         self.repo = settings['repository']
         self.base = settings['base']
         self.branch = settings['branch']
-        self.token = settings['token']
+        self.default_token = settings['token']
+        self.tokens = settings.get('tokens', {})
         self.policy_base = None
         self.repair = None
         if 'publish_policy' in settings:
@@ -208,18 +209,24 @@ class Forge:
     def live(self):
         check(time.time() < self.expires, 'job grant expired')
 
+    def credential(self, repo):
+        token = self.tokens.get(repo.split('/')[0].lower(), self.default_token)
+        check(token, 'missing GitHub credential')
+        return token
+
     def git(self, *args, data=b'', output=subprocess.PIPE, remote=False, timeout=180, cwd=None, limit=None):
         self.live()
         env = self.env
         if remote:
-            env = dict(env, GH_TOKEN=self.token, GH_PROMPT_DISABLED='1')
-            args = ('-c', 'credential.helper=!/usr/bin/gh auth git-credential', *args)
+            env = dict(env, GH_TOKEN=self.credential(self.repo if remote is True else remote), GH_PROMPT_DISABLED='1')
+            args = ('-c', 'credential.useHttpPath=true', '-c', 'credential.helper=!/usr/bin/gh auth git-credential', *args)
         return execute(['git', *args], env, cwd or self.root, data, output, timeout=timeout, limit=limit)
 
     def api(self, path, body=None):
         self.live()
         url = 'https://api.github.com/' + path
-        headers = {'Authorization': 'Bearer ' + self.token, 'Accept': 'application/vnd.github+json',
+        repo = path.split('/')[1] if path.startswith('repos/') else self.repo
+        headers = {'Authorization': 'Bearer ' + self.credential(repo), 'Accept': 'application/vnd.github+json',
                    'Content-Type': 'application/json', 'User-Agent': 'buzz-job-git'}
         req = urllib.request.Request(url, json.dumps(body).encode() if body else None, headers)
         try:
@@ -313,7 +320,7 @@ class Forge:
 
             def fetch(*refs, depth):
                 g('fetch', '--quiet', f'--depth={depth}', '--no-tags', '--no-recurse-submodules', url, *refs,
-                  remote=True, timeout=SOURCE_TIMEOUT)
+                  remote=repo, timeout=SOURCE_TIMEOUT)
 
             g('init', '--bare', '--quiet')
             for name, value in [('core.hooksPath', '/dev/null'), ('http.followRedirects', 'false'),

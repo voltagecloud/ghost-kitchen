@@ -668,7 +668,12 @@ impl Enrollment {
                     "no profile is on file yet; send the complete profile",
                 ));
             }
-            let new_token = stored.is_none() || partial.get("github").is_some();
+            let github_change = partial["github"].clone();
+            let login_changed = stored.is_none()
+                || stored.as_ref().is_some_and(|old| {
+                    github_change.get("login").is_some()
+                        && old["github"]["login"] != github_change["login"]
+                });
             let connects_codex = matches!(login, Some(Change::Connect(_)));
             let disconnects_codex = matches!(login, Some(Change::Disconnect));
             let replaces_codex = partial
@@ -704,10 +709,30 @@ impl Enrollment {
             if let Err(profile::Invalid(message)) = profile::validate(&profile) {
                 return Err(refusal(ErrorCode::InvalidProfile, message));
             }
-            if new_token {
-                // Both are strings: the merged profile passed validation.
-                let github = &profile["github"];
-                let token = github["token"].as_str().unwrap_or_default();
+            let github = &profile["github"];
+            if login_changed
+                && github["token"].is_null()
+                && github["tokens"]
+                    .as_object()
+                    .is_none_or(|tokens| tokens.is_empty())
+            {
+                return Err(refusal(
+                    ErrorCode::InvalidProfile,
+                    "A new GitHub login requires a token",
+                ));
+            }
+            let changed = if login_changed {
+                github
+            } else {
+                &github_change
+            };
+            for token in changed["token"].as_str().into_iter().chain(
+                changed["tokens"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|map| map.values())
+                    .filter_map(Value::as_str),
+            ) {
                 let login = github["login"].as_str().unwrap_or_default();
                 match self.github.login(token).await {
                     Ok(actual) if actual.eq_ignore_ascii_case(login) => {}

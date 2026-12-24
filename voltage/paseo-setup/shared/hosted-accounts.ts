@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { accountProfile, gatewayPermission, publicKey } from "./contracts";
+import { githubOwner, accountProfile, gatewayPermission, publicKey } from "./contracts";
 
 /**
  * Hosted work accounts, routing policy, and worker account lists, as the
@@ -288,6 +288,7 @@ export const hostedSetMode = defineRpc({ name: "setup.work-accounts.set-mode",
 export const daemonCredentialPresence = z.object({
   credential_presence: z.object({
     github_read_token: z.boolean(),
+    github_owners: z.array(githubOwner).optional(),
     via_profile: z.boolean(),
     op_token: z.boolean(),
   }).strict(),
@@ -316,6 +317,7 @@ export const hostedCredentialsStatus = defineRpc({
 export const hostedSetCredentials = defineRpc({
   name: "setup.credentials.set",
   input: target.extend({
+    github_owner: githubOwner.optional(),
     github_read_token: gitReadToken.nullable().optional(),
     via_profile: z.string().max(65_536).nullable().optional(),
     op_token: z.string().trim().max(8192).nullable().optional(),

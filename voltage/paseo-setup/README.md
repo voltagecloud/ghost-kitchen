@@ -176,3 +176,32 @@ PASEO_TEST_PREFIX=<prefix> PASEO_PHONE_PLAYWRIGHT=<playwright-core> \
   PASEO_JOURNEY_EVIDENCE=$PWD/voltage/paseo-setup/evidence \
   node --test voltage/paseo-setup/test-onboarding-journey.mjs
 ```
+
+## GitHub resource owners
+
+In **Edit enrollment and credentials**, enter the GitHub organization or
+personal account that owns the repository, for example `example-org`.
+Enter a fine-grained token and save. Repeat for `example-user`. Use the
+same owner to replace a token, or enter a listed owner and choose **Remove**
+to delete its token. Owner matching ignores case. The listed owners describe
+stored credentials, not a guarantee of access to every repository.
+
+The worker and the daemon have separate lists. Under **Show read-only
+credentials**, use a separate read-only token. Hosted Setup can change
+only the daemon list. Start a new worker session or restart the daemon
+to load saved changes.
+
+A blank owner selects the default. Existing single tokens stay defaults
+without migration. Git and repository REST requests prefer an exact owner
+match. A known repository owner without a named token uses the default
+if present. Removing an owner restores that fallback. With named tokens,
+the worker refuses repository requests whose owner is missing or ambiguous,
+even when a default exists. Set `GH_REPO=OWNER/REPO` for commands that
+use repository context, including `gh api graphql`. Remove the default for
+strict isolation. A rejected owner token is never retried with another token.
+
+For structured CLI setup input, pair `github_owner` with `github_token`
+or `paseo_github_owner` with `paseo_github_read_token`. Send one edit per
+list through the existing private stdin channel. On update, `CLEAR` removes
+the selected entry. Omission preserves other entries. Upgrade readers
+before saving owner entries. Older readers only understand single tokens.

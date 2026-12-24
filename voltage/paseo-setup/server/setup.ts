@@ -1090,8 +1090,9 @@ export default function contribute(server: PluginServerContext) {
     finally { clearTimeout(timer); }
   });
 
-  server.handle(hostedSetCredentials, ({ targetRevision, github_read_token, via_profile, op_token }) => {
+  server.handle(hostedSetCredentials, ({ targetRevision, github_owner, github_read_token, via_profile, op_token }) => {
     const body: Record<string, string | null> = {};
+    if (github_owner !== undefined) body.github_owner = github_owner;
     if (github_read_token !== undefined) body.github_read_token = github_read_token;
     if (via_profile !== undefined) body.via_profile = via_profile;
     if (op_token !== undefined) body.op_token = op_token;

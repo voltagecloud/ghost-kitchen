@@ -71,12 +71,7 @@ pub(super) fn daemon_env(
         }
         env.insert(GATEWAY_KEY.to_owned(), gateway.to_secret_hex());
     }
-    if env
-        .get(GIT_READ_TOKEN_KEY)
-        .is_some_and(|token| !valid_git_read_token(token))
-    {
-        return Err(Failed("invalid_git_read_token"));
-    }
+    read_tokens(&env)?;
     match (env.get(VIA_PROFILE_KEY), env.get(OP_TOKEN_KEY)) {
         (None, None) => {}
         (Some(profile), Some(token)) if valid_via_pair(profile, token) => {}
@@ -136,7 +131,7 @@ pub(super) fn pairing(env: &BTreeMap<String, String>, endpoint: &str) -> Result<
         return Err(Failed("invalid_pairing"));
     }
     let key = super::identity::parse_gateway(text(GATEWAY_KEY)?)?;
-    Ok(json!({
+    let mut reply = json!({
         "password": password,
         "server_id": server_id,
         "offer_url": offer_url(server_id, pair["publicKeyB64"].as_str().unwrap_or_default(), endpoint),
@@ -146,5 +141,7 @@ pub(super) fn pairing(env: &BTreeMap<String, String>, endpoint: &str) -> Result<
             "via_profile": present(env, VIA_PROFILE_KEY),
             "op_token": present(env, OP_TOKEN_KEY),
         },
-    }))
+    });
+    add_owners(&mut reply["credential_presence"], env)?;
+    Ok(reply)
 }

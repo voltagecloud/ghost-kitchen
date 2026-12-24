@@ -117,10 +117,17 @@ def validate(profile, denied=False):
 def validate_credentials(profile):
     require(isinstance(profile['git']['ssh_signing_key'], str)
             and SSH_SIGNING_KEY.fullmatch(profile['git']['ssh_signing_key']), 'Invalid SSH signing key')
-    fields(profile['github'], {'login', 'token'})
+    github = profile['github']
+    fields(github, {'login', 'token', 'tokens'} if 'tokens' in github else {'login', 'token'})
+    owners = github.get('tokens', {})
+    require(isinstance(owners, dict) and len(owners) <= 32, 'Invalid GitHub owners')
+    for owner, value in owners.items():
+        require(re.fullmatch('[a-z0-9][a-z0-9-]{0,38}', owner), 'Invalid GitHub owner')
+        token(value)
     require(isinstance(profile['github']['login'], str)
             and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9-]{0,38}', profile['github']['login']), 'Invalid GitHub login')
-    token(profile['github']['token'])
+    if github['token'] is not None or 'tokens' not in github:
+        token(github['token'])
     fields(profile['via'], {'profile', 'op_token'})
     token(profile['via']['op_token'])
     require(isinstance(profile['via']['profile'], str), 'Invalid via profile')
@@ -560,6 +567,8 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
     settings = dict(repository=target['repository'], base=target['base'], expires=int(fields[len(expected):]),
                     branch=f'order-up/pa-{short}-{short}', identity=profile['git'], token=profile['github']['token'],
                     allow_open_revision=(allow_open == '1' or bool(target.get('allow_open_revision'))))
+    if profile['github'].get('tokens'):
+        settings['tokens'] = profile['github']['tokens']
     # Only launch settings can add pre-signing restrictions, never a tools request.
     if 'ORDER_UP_PUBLISH_POLICY' in os.environ:
         settings['publish_policy'] = json.loads(os.environ['ORDER_UP_PUBLISH_POLICY'])
@@ -639,7 +648,11 @@ def bootstrap(*, gemini, job_events=None, claude_token=None, codex_grant=None):
                BUZZ_GIT_EMAIL=profile['git']['email'], BUZZ_GIT_SIGNING_KEY=str(signing_key),
                GIT_AUTHOR_NAME=profile['git']['name'], GIT_AUTHOR_EMAIL=profile['git']['email'],
                GIT_COMMITTER_NAME=profile['git']['name'], GIT_COMMITTER_EMAIL=profile['git']['email'])
-    files = {'github-token': profile['github']['token'], 'op-token': profile['via']['op_token'],
+    github = profile['github']
+    tokens = dict(github.get('tokens', {}))
+    if github['token']:
+        tokens[''] = github['token']
+    files = {'github-token': json.dumps(tokens) if 'tokens' in github else github['token'], 'op-token': profile['via']['op_token'],
              'via.toml': profile['via']['profile'],
              'ssh-signing-key': profile['git']['ssh_signing_key'].rstrip('\n') + '\n',
              'profile.json': json.dumps({'developer': developer, 'version_id': version})}
@@ -893,9 +906,14 @@ def start_build_job(worker_events):
     try:
         profile, _ = verified_profile(timeout=min(60, job.remaining()))
         git_env = {name: os.environ[name] for name in ('PATH', 'LANG', 'HOME') if name in os.environ}
-        auth = base64.b64encode(('x-access-token:' + profile['github']['token']).encode()).decode()
+        owner = job.repo.split('/')[3].lower()
+        github = profile['github']
+        selected = github.get('tokens', {}).get(owner, github['token'])
+        require(selected, 'Missing repository credential')
+        auth = base64.b64encode(('x-access-token:' + selected).encode()).decode()
         git_env.update({
-            'GIT_CONFIG_COUNT': '1',
+            'GIT_CONFIG_COUNT': '2',
+            'GIT_CONFIG_KEY_1': 'http.followRedirects', 'GIT_CONFIG_VALUE_1': 'false',
             'GIT_CONFIG_KEY_0': 'http.https://github.com/.extraheader',
             'GIT_CONFIG_VALUE_0': 'Authorization: Basic ' + auth,
             'GIT_TERMINAL_PROMPT': '0',

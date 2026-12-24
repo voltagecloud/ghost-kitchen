@@ -24,6 +24,49 @@ def run(*command, **kwargs):
     return result.stdout.strip()
 
 
+def global_values(key):
+    result = subprocess.run(['git', 'config', '--global', '--null', '--get-all', key],
+                            capture_output=True, timeout=60)
+    if result.returncode == 1:
+        return []
+    if result.returncode:
+        raise ValueError('could not read GitHub settings')
+    return result.stdout.decode().split('\0')[:-1]
+
+
+def configure_github(home):
+    file = home / '.config/buzz-agent/github-token'
+    raw = file.read_text().strip() if file.is_file() else ''
+    named = raw.startswith('{') and any(json.loads(raw))
+    settings = {'credential.https://github.com.useHttpPath': 'true',
+                'http.https://github.com.followRedirects': 'false'}
+    # Save once per named-mode session, including duplicate values in order.
+    # Store only these two Git options. Never persist the credentials here.
+    marker = 'buzz.githubOwnerCredentials'
+    saved = global_values(marker)
+    if named:
+        if not saved:
+            original = {key: global_values(key) for key in settings}
+            run('git', 'config', '--global', marker, json.dumps(original))
+        for key, value in settings.items():
+            run('git', 'config', '--global', '--replace-all', key, value)
+    elif saved:
+        # The old boolean marker recorded no previous values.
+        original = {} if saved == ['true'] else json.loads(saved[-1])
+        if not isinstance(original, dict):
+            raise ValueError('invalid saved GitHub settings')
+        for key, value in settings.items():
+            previous = original.get(key, [])
+            if not isinstance(previous, list) or not all(isinstance(v, str) for v in previous):
+                raise ValueError('invalid saved GitHub settings')
+            if global_values(key) != [value]:
+                continue  # Leave subsequent user edits alone.
+            run('git', 'config', '--global', '--unset-all', key)
+            for item in previous:
+                run('git', 'config', '--global', '--add', key, item)
+        run('git', 'config', '--global', '--unset-all', marker)
+
+
 def initialize():
     if os.environ.get('BUZZ_GIT_IDENTITY') != 'user':
         return
@@ -46,6 +89,7 @@ def initialize():
         for option, value in {'commit.gpgsign': 'true', 'tag.gpgsign': 'true', 'gpg.format': 'ssh',
                               'credential.https://github.com.helper': '!gh auth git-credential'}.items():
             run('git', 'config', '--global', option, value)
+        configure_github(home)
         os.chmod(config, 0o600, follow_symlinks=False)
 
 

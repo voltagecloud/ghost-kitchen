@@ -1406,3 +1406,37 @@ test("a changed snapshot and failed refresh lock model and tier drafts until ret
   assert.deepEqual(fixture.last("pool").input.tiers, [[id("b")]]);
   await view.unmount();
 });
+
+test("Hosted GitHub edits target one read-only owner and refresh the owner list", async () => {
+  const fixture = rpc();
+  const view = await mount(HostedCredentials, { targetRevision: "t", disabled: false });
+  await fixture.answer("setup.credentials.status", {
+    profile: { stored: true, github_login: "example-user", git_name: null, git_email: null, github_token: true, git_signing_key: true, via_profile: true, op_token: true, codex_login: false, models: [], paseo_github_owners: [], paseo_github_read_token: false }, delegation: null,
+  });
+  await act(() => view.action("Update daemon credentials").props.onPress());
+  await act(() => view.field("Daemon GitHub owner").props.onChangeText("Example-Org"));
+  const tokenField = () => view.field("Daemon GitHub read token");
+  const save = () => view.action("Save GitHub read token");
+  const namedInput = tokenField();
+  await act(() => namedInput.props.onChangeText("github_pat_scoped"));
+  assert.equal(save().props.disabled, false);
+  await act(() => view.field("Daemon GitHub owner").props.onChangeText(""));
+  assert.ok(tokenField() !== namedInput);
+  assert.equal(save().props.disabled, true);
+  await act(() => save().props.onPress());
+  assert.equal(fixture.last("setup.credentials.set"), undefined);
+  await act(() => view.field("Daemon GitHub owner").props.onChangeText("Example-Org"));
+  for (const value of ["github_pat_first", "github_pat_next", null]) {
+    if (value) await act(() => view.field("Daemon GitHub read token").props.onChangeText(value));
+    await act(() => view.action(value ? "Save GitHub read token" : "Clear GitHub read token").props.onPress());
+    const input = fixture.last("setup.credentials.set").input;
+    assert.equal(input.github_owner, "example-org");
+    assert.ok(input.github_read_token === value);
+    await fixture.answer("setup.credentials.set", {
+      credential_presence: { github_read_token: false, github_owners: value ? ["example-org"] : [], via_profile: false, op_token: false },
+    });
+    assert.ok(view.text().includes(value ? "Daemon GitHub owners: example-org" : "Daemon GitHub owners: none"));
+    assert.doesNotMatch(view.text(), /github_pat_(first|next)/);
+  }
+  await view.unmount();
+});

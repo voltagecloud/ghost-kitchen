@@ -314,6 +314,52 @@ under `/home/agent-provider/.config/buzz-agent` when `BUZZ_TOOLS_SOCKET` is set
 Missing profiles, owner mismatches, and unsafe paths refuse startup. A new enrollment takes effect for new sessions; running sessions keep their credentials, so revoke upstream tokens when required.
 Credential files are excluded from checkpoints, including quarantines. The image test uses a Secrets Manager emulator.
 
+With named GitHub credentials, the worker selects the owner in this order.
+
+1. An explicit target wins, even in another owner's checkout. Examples include
+   `gh pr list --repo example-org/project`, `gh secret list --org example-org`,
+   `gh search repos --owner example-org`, a GitHub PR or issue URL,
+   `gh repo view example-org/project` and `gh api repos/example-org/project`.
+   For `gh pr create --head example-user:branch`, the base repository selects
+   the credential. The head identifies the source branch.
+2. Without an explicit target, most commands use `GH_REPO=OWNER/REPO`
+   when set. Bare `gh repo view` ignores it. Pass `gh repo view OWNER/REPO`
+   to override the checkout for that command.
+3. For commands that resolve a base repository, the worker reads the
+   checkout's `remote.<name>.gh-resolved` setting written by
+   `gh repo set-default`. A value of `base` selects that remote's fetch URL.
+   An `OWNER/REPO` value selects that repository. Multiple or invalid
+   defaults stop dispatch. The worker leaves branch discovery to GitHub CLI.
+   In the packaged CLI, `secret` and `variable` use the current remote
+   directly when no explicit target or `GH_REPO` is set.
+4. Otherwise the GitHub fetch and push URLs must agree on one owner.
+   For a fork, set `GH_REPO=example-org/project` to choose the target for
+   `gh pr create --fill`, `gh stack merge 42 --squash --yes`,
+   `gh api 'repos/{owner}/{repo}/pulls'` or `gh api graphql`. The wrapper
+   selects by context for GraphQL and does not inspect query bodies.
+
+The named-credential wrapper does not support `gh repo fork`,
+`gh repo set-default` or `gh auth setup-git`. It reads existing repository
+defaults. Git authentication is configured by the worker at startup.
+
+The worker refuses conflicting targets in one command, unsupported commands,
+unknown flags and ambiguous short options. Split `-dR` into
+`--draft -R example-org/project`. For stack operations, a named `--remote`
+must agree with the selected repository owner. Stack checkout and link use
+the repository in an explicit PR URL.
+
+With named credentials, Git sends each remote's HTTPS path to the helper
+and the worker disables GitHub redirects. When the last named grant is
+removed, initialization restores earlier Git settings, including repeated
+values. The API wrapper accepts HTTPS release asset uploads on
+`uploads.github.com` and selects by the owner in the repository path.
+A default-only profile keeps
+Git's usual redirect behavior and accepts pathless HTTPS credentials for
+`github.com`. Both `gh auth status` and `gh auth status --hostname github.com`
+use the default in that profile.
+The worker refuses `gh auth token` and token display options in all profiles
+with enrolled credentials.
+
 `models` accepts these optional credentials:
 
 | Field | Account | Runtime |
@@ -506,8 +552,12 @@ an ID are refused. Publication still uses only the assigned repository,
 branch, protected paths, owner and draft rules. The client refuses a target
 directory inside any Git work tree so a snapshot cannot be staged by accident.
 
-The provider uses the same enrolled GitHub token for reads. It must be able to
-read each listed repository. The policy cannot widen what the token may do, so
+The provider selects the enrolled token independently for the publish
+repository and each approved source. The optional `github.tokens` map holds
+up to 32 lowercase resource owners. The original `github.token` is the
+fallback and may be null when the map is present. Git sends the repository
+path to the helper. For REST calls use `gh api repos/example-org/project`.
+The relay's Nostr helper remains scoped to the relay. The policy cannot widen what the token may do, so
 a token without access to a private repository simply fails the fetch.
 
 ##### Workflows

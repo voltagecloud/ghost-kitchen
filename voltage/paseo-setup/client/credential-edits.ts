@@ -12,7 +12,7 @@ const modelFields = [
 export type ModelField = typeof modelFields[number];
 type CredentialField = typeof profileFields[number][0];
 type Profile = z.infer<typeof accountProfile>;
-type Draft = Partial<Record<CredentialField, string>>;
+type Draft = Partial<Record<CredentialField | "github_owner" | "paseo_github_owner", string>>;
 
 export function isModelField(key: CredentialField): key is ModelField {
   return modelFields.some(model => model === key);
@@ -27,6 +27,9 @@ export function storedPresence(profile: Profile | null, key: CredentialField) {
 }
 
 export function credentialPairError(draft: Draft, profileStored: boolean) {
+  for (const owner of [draft.github_owner, draft.paseo_github_owner]) {
+    if (owner?.trim() && !/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/.test(owner.trim())) return "Enter a GitHub organization or user name.";
+  }
   // A stored profile updates Git name and email separately; a new one needs both.
   if (!profileStored && Boolean(draft.git_name?.trim()) !== Boolean(draft.git_email?.trim()))
     return "Enter both Git name and email for a new profile.";
@@ -68,12 +71,17 @@ export function previewCredentials(
   for (const [key] of profileFields) {
     const value = draft[key]?.trim();
     if (
+      (key === "github_token" && value === "CLEAR") ||
       (isModelField(key) && options.removeModels.includes(key)) ||
       (key === "paseo_github_read_token" && options.removeDaemonGithub) ||
       ((key === "paseo_via_profile" || key === "paseo_op_token") && options.removeDaemonVia) ||
       (value === "CLEAR" && (isModelField(key) || key.startsWith("paseo_")))
     ) changes.set(key, "remove");
-    else if (value) set(key, storedPresence(profile, key));
+    else if (value) {
+      const owner = key === "github_token" ? draft.github_owner : key === "paseo_github_read_token" ? draft.paseo_github_owner : "";
+      const owners = key === "github_token" ? profile.github_owners : profile.paseo_github_owners;
+      set(key, owner?.trim() ? owners?.includes(owner.trim().toLowerCase()) ?? null : storedPresence(profile, key));
+    }
   }
 
   const replaces = (key: ModelField) => changes.has(key) && changes.get(key) !== "remove";

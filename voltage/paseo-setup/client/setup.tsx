@@ -460,7 +460,10 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       (key === "paseo_github_read_token" && removeDaemonGithub) ||
       (daemonVia && removeDaemonVia) ||
       (useChatgptLogin && (key === "openai_api_key" || key === "codex_access_token"));
-    const presence = storedPresence(current.profile, key);
+    const ownerKey = key === "github_token" ? "github_owner" : key === "paseo_github_read_token" ? "paseo_github_owner" : null;
+    const owners = key === "github_token" ? current.profile?.github_owners : current.profile?.paseo_github_owners;
+    const owner = ownerKey ? credentials[ownerKey]?.trim().toLowerCase() : "";
+    const presence = owner ? owners?.includes(owner) ?? null : storedPresence(current.profile, key);
     const stored = `Stored status is ${presence === null ? "unavailable" : presence ? "configured" : "absent"}.`;
     const hint = [newProfile ? "" : stored, newProfile ? "" : "Blank keeps the stored value.",
       key === "codex_access_token" ? "A ChatGPT workspace admin issues this access token with Codex scope." :
@@ -468,11 +471,21 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
     ].filter(Boolean).join(" ");
     const onChangeText = (value: string) => setCredentials(previous => ({ ...previous, [key]: value }));
     return <SettingsCard key={`${credentialForm}-${key}-${removed}-${daemonVia && removeDaemonVia}-${key === "paseo_github_read_token" && removeDaemonGithub}`}>
+      {ownerKey && <>
+        {!newProfile && <SettingsRow label={`GitHub owners: ${owners?.join(", ") || (owners ? "none" : "unavailable")}`} />}
+        <SettingsInput label={key === "github_token" ? "Agent GitHub owner" : "Paseo GitHub owner"}
+          hint="Enter an organization or user to edit only that owner. Blank targets the default for unmatched repositories."
+          initialValue={credentials[ownerKey] ?? ""} disabled={disabled || (key === "paseo_github_read_token" && removeDaemonGithub)}
+          onChangeText={(value: string) => setCredentials(previous => ({ ...previous, [ownerKey]: value, [key]: "" }))} />
+        {key === "github_token" && presence && <SettingsAction label={owner ? `Agent token for ${owner}` : "Default agent GitHub token"}
+          actionLabel={credentials[key] === "CLEAR" ? "Keep" : "Remove"} disabled={disabled}
+          onPress={() => onChangeText(credentials[key] === "CLEAR" ? "" : "CLEAR")} />}
+      </>}
       {config ? <>
         <Text aria-hidden style={textStyle}>{label}</Text>
         <TextInput accessibilityLabel={label} value={credentials[key] ?? ""} multiline editable={!fieldDisabled} maxLength={16_384} autoCapitalize="none" autoCorrect={false} style={[textStyle, { minHeight: 96, width: "100%", textAlignVertical: "top" }]} onChangeText={onChangeText} />
         <SettingsRow label={`${hint} Paste TOML with providers, services and op:// references. ${key === "via_profile" ? "A new profile uses the built-in Sandbox configuration when this field is blank." : "Enter the dedicated vault token below with this TOML."}`} />
-      </> : <SettingsInput label={label} hint={hint} initialValue={credentials[key] ?? ""} secureTextEntry={secret} disabled={fieldDisabled} onChangeText={onChangeText} />}
+      </> : <SettingsInput key={JSON.stringify([owner, credentials[key] === "CLEAR"])} label={label} hint={hint} initialValue={credentials[key] === "CLEAR" && ownerKey ? "" : credentials[key] ?? ""} secureTextEntry={secret} disabled={fieldDisabled || (!!ownerKey && credentials[key] === "CLEAR")} onChangeText={onChangeText} />}
       {key === "github_token" && !newProfile && <SettingsRow label={`GitHub account: ${current.profile?.github_login ?? "unavailable"}`} />}
       {key === "paseo_github_read_token" && (presence || removeDaemonGithub) && <SettingsAction label={`${removeDaemonGithub ? "Remove" : "Keep"} the separate daemon GitHub read token`} actionLabel={removeDaemonGithub ? "Keep" : "Remove"} disabled={disabled} onPress={() => { setRemoveDaemonGithub(value => !value); onChangeText(""); }} />}
       {!newProfile && isModelField(key) && (presence || removed) && <SettingsAction label={`${removed ? "Remove" : "Keep"} stored ${label}`} actionLabel={removed ? "Keep" : "Remove"} disabled={disabled || !current.profile?.stored} onPress={() => { setRemoveModels(previous => removed ? previous.filter(item => item !== key) : [...previous, key]); onChangeText(""); }} />}

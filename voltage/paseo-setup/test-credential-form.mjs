@@ -574,3 +574,21 @@ test("the permissions summary never says that switching everything off disables 
   assert.match(can(form), /delegation stays active and your agents’ prompts are unchanged/);
   assert.doesNotMatch(can(form), /do nothing|disabled|stops/);
 });
+
+for (const operation of ["add", "replace", "remove"]) {
+  test(`Agent GitHub token: ${operation} one owner without displaying the value`, async t => {
+    const form = await setupFixture(t, { github_owners: operation === "add" ? [] : ["example-org"] });
+    form.current.gatewayState = "ready";
+    form.current.gateway = { pubkey: "d".repeat(64), admitted: true, permissions: ["channel-create"] };
+    await form.refresh();
+    await form.press("Edit enrollment and credentials");
+    if (operation !== "add") assert.ok(form.row("GitHub owners: example-org"));
+    await form.type("Agent GitHub owner", "Example-Org");
+    if (operation === "remove") await form.press("Remove", "Agent token for example-org");
+    else await form.type("Agent GitHub token", "github_pat_fixture");
+    assert.doesNotMatch(form.text(), /github_pat_fixture/);
+    await form.press("Save credential changes");
+    assert.equal(form.requests[0].credentials.github_owner, "Example-Org");
+    assert.ok(form.requests[0].credentials.github_token === (operation === "remove" ? "CLEAR" : "github_pat_fixture"));
+  });
+}
