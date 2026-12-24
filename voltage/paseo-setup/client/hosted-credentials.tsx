@@ -108,7 +108,11 @@ export function HostedCredentials({ targetRevision, disabled, theme }: {
     {editing && <SettingsCard>
       <SettingsInput label="Daemon GitHub owner" initialValue={owner} disabled={locked}
         hint="Enter an organization or user to save or clear just that owner. Blank targets the default for unmatched repositories."
-        error={invalidOwner ? "Enter a GitHub owner name." : undefined} onChangeText={setOwner} />
+        error={invalidOwner ? "Enter a GitHub owner name." : undefined} onChangeText={(value: string) => {
+          setOwner(value);
+          setGitToken("");
+          setGitKey(key => key + 1);
+        }} />
       <SettingsInput key={`git-${gitKey}`} label="Daemon GitHub read token" initialValue="" secureTextEntry disabled={locked}
         hint="Fine-grained read-only token (github_pat_...) belonging to your enrolled GitHub login."
         error={trimmedGit && !gitValid ? "Enter a fine-grained GitHub token starting with github_pat_." : undefined}

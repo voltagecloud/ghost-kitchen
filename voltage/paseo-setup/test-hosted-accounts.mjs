@@ -1415,6 +1415,17 @@ test("Hosted GitHub edits target one read-only owner and refresh the owner list"
   });
   await act(() => view.action("Update daemon credentials").props.onPress());
   await act(() => view.field("Daemon GitHub owner").props.onChangeText("Example-Org"));
+  const tokenField = () => view.field("Daemon GitHub read token");
+  const save = () => view.action("Save GitHub read token");
+  const namedInput = tokenField();
+  await act(() => namedInput.props.onChangeText("github_pat_scoped"));
+  assert.equal(save().props.disabled, false);
+  await act(() => view.field("Daemon GitHub owner").props.onChangeText(""));
+  assert.ok(tokenField() !== namedInput);
+  assert.equal(save().props.disabled, true);
+  await act(() => save().props.onPress());
+  assert.equal(fixture.last("setup.credentials.set"), undefined);
+  await act(() => view.field("Daemon GitHub owner").props.onChangeText("Example-Org"));
   for (const value of ["github_pat_first", "github_pat_next", null]) {
     if (value) await act(() => view.field("Daemon GitHub read token").props.onChangeText(value));
     await act(() => view.action(value ? "Save GitHub read token" : "Clear GitHub read token").props.onPress());
