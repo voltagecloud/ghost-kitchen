@@ -13,7 +13,7 @@ use buzz_backend_kubernetes::lifecycle::{
 use buzz_backend_kubernetes::provider::{
     stop_named_generation, BindObserver, DeployedSandbox, SandboxOptions, StopState, SwarmMeta,
 };
-use buzz_session_control::{swarm::NotifyMode, ManagerError, RefusalCode};
+use buzz_session_control::{swarm::NotifyMode, ManagerError, RefusalCode, ReplyStatus};
 use buzz_ws_client::NostrWsConnection;
 use k8s_openapi::api::core::v1::{Pod, Secret};
 use kube::{api::ListParams, core::DynamicObject, Api, ResourceExt};
@@ -1197,15 +1197,13 @@ pub(super) async fn finalize_worker_launch(
         .map(|d| d.generation.clone())
         .or(observed_generation)
         .or_else(|| response["generation"].as_str().map(str::to_owned));
-    let parsed_error = ManagerError::from_reply_value(&response);
+    let status = ReplyStatus::from_value(&response);
+    let (parsed_error, diagnostic) = launch_failure_details(status.as_ref());
     let refusal_code = parsed_error
-        .as_ref()
         .and_then(ManagerError::code)
         .unwrap_or(&RefusalCode::LaunchFailed);
-    let retryable = parsed_error
-        .as_ref()
-        .is_some_and(is_retryable_launch_failure)
-        && attempts < MAX_LAUNCH_ATTEMPTS;
+    let retryable =
+        parsed_error.is_some_and(is_retryable_launch_failure) && attempts < MAX_LAUNCH_ATTEMPTS;
     let code = refusal_code.as_str().to_owned();
     if !ok {
         tracing::warn!(
@@ -1214,10 +1212,7 @@ pub(super) async fn finalize_worker_launch(
             code = refusal_code.metric_label(),
             retryable,
             attempts,
-            error = parsed_error
-                .as_ref()
-                .and_then(ManagerError::error_message)
-                .unwrap_or(""),
+            error = diagnostic,
             "swarm worker launch failed"
         );
     }
@@ -1377,6 +1372,19 @@ pub(super) async fn finalize_worker_launch(
             )
             .await;
         }
+    }
+}
+
+/// Keep legacy provider diagnostics without using their text to authorize a retry.
+pub(super) fn launch_failure_details(
+    status: Option<&ReplyStatus>,
+) -> (Option<&ManagerError>, &str) {
+    match status {
+        Some(ReplyStatus::Refused(error)) => {
+            (Some(error), error.error_message().unwrap_or_default())
+        }
+        Some(ReplyStatus::UncodedError { error }) => (None, error),
+        Some(ReplyStatus::Ok) | None => (None, ""),
     }
 }
 
