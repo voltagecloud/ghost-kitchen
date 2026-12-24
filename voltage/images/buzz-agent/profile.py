@@ -906,7 +906,7 @@ def start_build_job(worker_events):
     try:
         profile, _ = verified_profile(timeout=min(60, job.remaining()))
         git_env = {name: os.environ[name] for name in ('PATH', 'LANG', 'HOME') if name in os.environ}
-        owner = buzz_job.TRUSTED_REPOSITORY.split('/')[3].lower()
+        owner = job.repo.split('/')[3].lower()
         github = profile['github']
         selected = github.get('tokens', {}).get(owner, github['token'])
         require(selected, 'Missing repository credential')

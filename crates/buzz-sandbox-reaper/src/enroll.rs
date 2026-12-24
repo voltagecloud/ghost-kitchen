@@ -669,10 +669,11 @@ impl Enrollment {
                 ));
             }
             let github_change = partial["github"].clone();
-            let login_changed = stored.as_ref().is_some_and(|old| {
-                github_change.get("login").is_some()
-                    && old["github"]["login"] != github_change["login"]
-            });
+            let login_changed = stored.is_none()
+                || stored.as_ref().is_some_and(|old| {
+                    github_change.get("login").is_some()
+                        && old["github"]["login"] != github_change["login"]
+                });
             let connects_codex = matches!(login, Some(Change::Connect(_)));
             let disconnects_codex = matches!(login, Some(Change::Disconnect));
             let replaces_codex = partial
@@ -709,6 +710,17 @@ impl Enrollment {
                 return Err(refusal(ErrorCode::InvalidProfile, message));
             }
             let github = &profile["github"];
+            if login_changed
+                && github["token"].is_null()
+                && github["tokens"]
+                    .as_object()
+                    .is_none_or(|tokens| tokens.is_empty())
+            {
+                return Err(refusal(
+                    ErrorCode::InvalidProfile,
+                    "A new GitHub login requires a token",
+                ));
+            }
             let changed = if login_changed {
                 github
             } else {

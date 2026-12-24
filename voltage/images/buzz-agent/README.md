@@ -506,8 +506,12 @@ an ID are refused. Publication still uses only the assigned repository,
 branch, protected paths, owner and draft rules. The client refuses a target
 directory inside any Git work tree so a snapshot cannot be staged by accident.
 
-The provider uses the same enrolled GitHub token for reads. It must be able to
-read each listed repository. The policy cannot widen what the token may do, so
+The provider selects the enrolled token independently for the publish
+repository and each approved source. The optional `github.tokens` map holds
+up to 32 lowercase resource owners. The original `github.token` is the
+fallback and may be null when the map is present. Git sends the repository
+path to the helper. For REST calls use `gh api repos/example-org/project`.
+The relay's Nostr helper remains scoped to the relay. The policy cannot widen what the token may do, so
 a token without access to a private repository simply fails the fetch.
 
 ##### Workflows

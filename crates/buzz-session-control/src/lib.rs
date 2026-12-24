@@ -362,7 +362,7 @@ pub struct EnrollRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub codex_login: Option<Option<serde_json::Value>>,
-    /// Optional daemon-only credentials object (`github_read_token`, `via_profile`, `op_token`).
+    /// Optional daemon-only credentials object (`github_owner`, `github_read_token`, `via_profile`, `op_token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paseo: Option<serde_json::Value>,
 }
@@ -391,7 +391,10 @@ pub struct GitHubProfileSummary {
     /// GitHub username, if stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
-    /// Whether a GitHub token is stored.
+    /// Resource owners with separate worker credentials.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<String>,
+    /// Whether a default GitHub token is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<bool>,
 }

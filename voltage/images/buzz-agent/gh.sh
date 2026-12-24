@@ -69,11 +69,16 @@ def main(args):
                 if token:
                     sys.stdout.write(f'username=x-access-token\npassword={token}\n\n')
             return
+        if args[:2] == ['auth', 'token'] or '--show-token' in args:
+            sys.exit('Enrolled GitHub credentials are write-only')
         owner = None
         if args[:1] == ['api']:
             owner = api_owner(args[1:])
-        elif len(args) >= 2 and args[0] in ('-R', '--repo') and REPO.fullmatch(args[1]):
-            owner = args[1].split('/')[0].lower()
+        elif args[:1] and args[0] in ('pr', 'issue', 'release', 'run', 'workflow', 'repo'):
+            # A repository flag selects the context for these commands.
+            repos = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg in ('-R', '--repo')]
+            if len(repos) == 1 and REPO.fullmatch(repos[0]):
+                owner = repos[0].split('/')[0].lower()
         token = tokens.get(owner, tokens.get(''))
         if not token:
             sys.exit('No GitHub credential for this request')

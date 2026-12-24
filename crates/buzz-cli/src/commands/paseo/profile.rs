@@ -689,6 +689,7 @@ pub(super) async fn updated_profile(
         }
     }
     prompt.note(GITHUB_HELP);
+    prompt.note("Enter CLEAR to remove the selected owner token or the default.");
     let owner = resource_owner(prompt, "github_owner")?;
     let replacement = prompt.secret("github_token", "New GitHub token")?;
     if !owner.is_empty() {
@@ -701,6 +702,8 @@ pub(super) async fn updated_profile(
             json!(token)
         };
         profile.insert("github".into(), json!({"tokens":{(owner):change}}));
+    } else if replacement.as_deref() == Some("CLEAR") {
+        profile.insert("github".into(), json!({"token":null,"tokens":{}}));
     } else if let Some(token) = replacement {
         let user = github_user(github_api, &token).await?;
         profile.insert(

@@ -453,7 +453,7 @@ pub fn check_partial(profile: &Value) -> Result<(), Invalid> {
             (github.get("login").is_some() && github.get("token").is_some())
                 || (github.get("tokens").is_some_and(Value::is_object)
                     && github.get("login").is_none()
-                    && github.get("token").is_none()),
+                    && github.get("token").is_none_or(Value::is_null)),
             "A GitHub token needs its login",
         )?;
     }

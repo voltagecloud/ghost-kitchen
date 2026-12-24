@@ -154,7 +154,7 @@ impl GitReadToken {
 // The existing Secret projection carries a single PAT until an owner is
 // added. The empty key is reserved for the optional legacy default.
 fn read_tokens(env: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, Failed> {
-    let Some(raw) = env.get(GIT_READ_TOKEN_KEY).filter(|s| !s.is_empty()) else {
+    let Some(raw) = env.get(GIT_READ_TOKEN_KEY) else {
         return Ok(BTreeMap::new());
     };
     if valid_git_read_token(raw) {
@@ -210,6 +210,10 @@ fn update_git(
 }
 
 fn add_owners(presence: &mut Value, env: &BTreeMap<String, String>) -> Result<(), Failed> {
+    // Status treats an empty legacy field as absent. Writes still require valid credentials.
+    if env.get(GIT_READ_TOKEN_KEY).is_some_and(String::is_empty) {
+        return Ok(());
+    }
     let mut tokens = read_tokens(env)?;
     presence["github_read_token"] = json!(tokens.remove("").is_some());
     if !tokens.is_empty() {

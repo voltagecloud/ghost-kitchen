@@ -101,8 +101,11 @@ const orderUpBaseUrl = (() => {
     return "";
   }
 })();
-const githubSecrets = environment.GITHUB_READ_TOKEN?.startsWith("{")
-  ? Object.values(JSON.parse(environment.GITHUB_READ_TOKEN)) : [];
+const githubSecrets = (() => {
+  if (!environment.GITHUB_READ_TOKEN?.startsWith("{")) return [];
+  try { return Object.values(JSON.parse(environment.GITHUB_READ_TOKEN)).sort((a, b) => b.length - a.length); }
+  catch { throw new Error("invalid GitHub credentials"); }
+})();
 const secrets = [environment.BUZZ_PRIVATE_KEY, environment.GITHUB_READ_TOKEN, ...githubSecrets, orderUpToken, orderUpOriginProof].filter(Boolean);
 const redact = (value) => secrets.reduce((text, secret) => text.split(secret).join("[redacted]"), value);
 const owner = environment.BUZZ_PASEO_OWNER;

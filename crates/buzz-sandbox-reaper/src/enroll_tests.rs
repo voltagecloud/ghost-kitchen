@@ -1109,3 +1109,26 @@ async fn enrollment_needs_no_account_store_and_refuses_only_an_unreadable_one() 
         .1
         .contains_key(paseo::WORK_ACCOUNTS_KEY));
 }
+
+#[tokio::test]
+async fn scoped_credentials_are_verified_and_only_owner_names_are_reported() {
+    let (enrollment, written) = enrollment(&[
+        ("fixture-org", "example-user"),
+        ("fixture-alt", "other-user"),
+    ])
+    .await;
+    let mut initial = profile();
+    initial["github"] =
+        json!({"login":"example-user","token":null,"tokens":{"example-org":"fixture-org"}});
+    let reply = enrollment.run(&developer(), initial).await;
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["profile"]["github"]["owners"], json!(["example-org"]));
+    assert!(!reply.to_string().contains("fixture-org"));
+    let mut patch = json!({"version":1,"developer":"dev","owner_pubkey":"a".repeat(64),
+        "github":{"tokens":{"example-user":"fixture-alt"}}});
+    let refused = enrollment.run(&developer(), patch.clone()).await;
+    assert_eq!(refused["code"], "github_login_mismatch");
+    patch["github"]["tokens"] = json!({"example-org":null});
+    assert_eq!(enrollment.run(&developer(), patch).await["ok"], true);
+    assert_eq!(stored(&written)["github"]["tokens"], json!({}));
+}

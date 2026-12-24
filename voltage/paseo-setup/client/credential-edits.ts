@@ -71,7 +71,7 @@ export function previewCredentials(
   for (const [key] of profileFields) {
     const value = draft[key]?.trim();
     if (
-      (key === "github_token" && value === "CLEAR" && draft.github_owner?.trim()) ||
+      (key === "github_token" && value === "CLEAR") ||
       (isModelField(key) && options.removeModels.includes(key)) ||
       (key === "paseo_github_read_token" && options.removeDaemonGithub) ||
       ((key === "paseo_via_profile" || key === "paseo_op_token") && options.removeDaemonVia) ||

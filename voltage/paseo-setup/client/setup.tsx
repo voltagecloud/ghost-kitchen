@@ -477,7 +477,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
           hint="Enter an organization or user to edit only that owner. Blank targets the default for unmatched repositories."
           initialValue={credentials[ownerKey] ?? ""} disabled={disabled || (key === "paseo_github_read_token" && removeDaemonGithub)}
           onChangeText={(value: string) => setCredentials(previous => ({ ...previous, [ownerKey]: value, [key]: "" }))} />
-        {key === "github_token" && owner && presence && <SettingsAction label={`Agent token for ${owner}`}
+        {key === "github_token" && presence && <SettingsAction label={owner ? `Agent token for ${owner}` : "Default agent GitHub token"}
           actionLabel={credentials[key] === "CLEAR" ? "Keep" : "Remove"} disabled={disabled}
           onPress={() => onChangeText(credentials[key] === "CLEAR" ? "" : "CLEAR")} />}
       </>}
@@ -485,7 +485,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
         <Text aria-hidden style={textStyle}>{label}</Text>
         <TextInput accessibilityLabel={label} value={credentials[key] ?? ""} multiline editable={!fieldDisabled} maxLength={16_384} autoCapitalize="none" autoCorrect={false} style={[textStyle, { minHeight: 96, width: "100%", textAlignVertical: "top" }]} onChangeText={onChangeText} />
         <SettingsRow label={`${hint} Paste TOML with providers, services and op:// references. ${key === "via_profile" ? "A new profile uses the built-in Sandbox configuration when this field is blank." : "Enter the dedicated vault token below with this TOML."}`} />
-      </> : <SettingsInput key={owner || "default"} label={label} hint={hint} initialValue={credentials[key] === "CLEAR" && owner ? "" : credentials[key] ?? ""} secureTextEntry={secret} disabled={fieldDisabled || (!!owner && credentials[key] === "CLEAR")} onChangeText={onChangeText} />}
+      </> : <SettingsInput key={JSON.stringify([owner, credentials[key] === "CLEAR"])} label={label} hint={hint} initialValue={credentials[key] === "CLEAR" && ownerKey ? "" : credentials[key] ?? ""} secureTextEntry={secret} disabled={fieldDisabled || (!!ownerKey && credentials[key] === "CLEAR")} onChangeText={onChangeText} />}
       {key === "github_token" && !newProfile && <SettingsRow label={`GitHub account: ${current.profile?.github_login ?? "unavailable"}`} />}
       {key === "paseo_github_read_token" && (presence || removeDaemonGithub) && <SettingsAction label={`${removeDaemonGithub ? "Remove" : "Keep"} the separate daemon GitHub read token`} actionLabel={removeDaemonGithub ? "Keep" : "Remove"} disabled={disabled} onPress={() => { setRemoveDaemonGithub(value => !value); onChangeText(""); }} />}
       {!newProfile && isModelField(key) && (presence || removed) && <SettingsAction label={`${removed ? "Remove" : "Keep"} stored ${label}`} actionLabel={removed ? "Keep" : "Remove"} disabled={disabled || !current.profile?.stored} onPress={() => { setRemoveModels(previous => removed ? previous.filter(item => item !== key) : [...previous, key]); onChangeText(""); }} />}
