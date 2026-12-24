@@ -314,15 +314,28 @@ under `/home/agent-provider/.config/buzz-agent` when `BUZZ_TOOLS_SOCKET` is set
 Missing profiles, owner mismatches, and unsafe paths refuse startup. A new enrollment takes effect for new sessions; running sessions keep their credentials, so revoke upstream tokens when required.
 Credential files are excluded from checkpoints, including quarantines. The image test uses a Secrets Manager emulator.
 
-With named GitHub credentials, the worker checks the owner across command
-arguments, `GH_REPO`, and all GitHub fetch and push remotes. Use separate
-flags such as `gh pr list --draft --repo example-org/project`,
-`gh secret list --org example-org`, or `gh search repos --owner example-org`.
-Unknown commands, ambiguous options, and conflicting owners stop before
-the worker supplies a token. To target another owner, run outside the
-checkout with `GH_REPO` unset and specify the repository or organization.
-In a single-owner checkout, `gh pr create --fill` and
-`gh api 'repos/{owner}/{repo}/pulls'` use the checkout owner.
+With named GitHub credentials, the worker selects the owner in this order.
+
+1. An explicit target wins, even in another owner's checkout. Examples include
+   `gh pr list --repo example-org/project`, `gh secret list --org example-org`,
+   `gh search repos --owner example-org`, a GitHub PR or issue URL,
+   `gh repo view example-org/project` and `gh api repos/example-org/project`.
+   For `gh pr create --head example-user:branch`, the base repository selects
+   the credential. The head identifies the source branch.
+2. Without an explicit target, the worker uses `GH_REPO=OWNER/REPO` if set.
+3. Otherwise the checkout's GitHub fetch and push URLs must agree on one
+   owner. In a fork checkout, set `GH_REPO=example-org/project` to choose the
+   target for `gh pr create --fill`, `gh stack merge 42 --squash --yes`,
+   `gh api 'repos/{owner}/{repo}/pulls'` or `gh api graphql`. GraphQL uses
+   this context because the endpoint has no owner. Set it for the intended
+   repository before sending a query.
+
+The worker refuses conflicting targets in one command, unsupported commands,
+unknown flags and ambiguous short options. Split `-dR` into
+`--draft -R example-org/project`. For stack operations, a named `--remote`
+must agree with the selected repository owner. Stack checkout and link use
+the repository in an explicit PR URL.
+
 Git fetch and push select independently by each remote's HTTPS path.
 
 `models` accepts these optional credentials:

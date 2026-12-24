@@ -42,12 +42,11 @@ def repository(value):
     return value
 
 
-GUIDANCE = ('Cannot verify a single GitHub owner. Use separate flags such as '
-            '--repo OWNER/REPO or --org OWNER on a supported command. '
-            'Check GH_REPO and all checkout remotes for conflicts.')
+GUIDANCE = ('Unsupported or malformed GitHub arguments. Remove unknown options and use '
+            'separate flags with values, for example gh pr list --draft --repo OWNER/REPO.')
 
 
-def remote_urls():
+def remote_urls(selected=None):
     # Read expanded URLs directly. The human-readable listing can include
     # filter annotations on partial clones. Check every fetch and push URL.
     def remote(*args):
@@ -59,7 +58,12 @@ def remote_urls():
         if 'not a git repository' in names.stderr:
             return
         raise ValueError
-    for name in names.stdout.splitlines():
+    remotes = names.stdout.splitlines()
+    if selected is not None:
+        if selected not in remotes:
+            sys.exit('Use --remote with a configured Git remote name from git remote.')
+        remotes = [selected]
+    for name in remotes:
         for flags in ((), ('--push',)):
             result = remote('get-url', '--all', *flags, '--', name)
             if result.returncode or not result.stdout.strip():
@@ -67,17 +71,24 @@ def remote_urls():
             yield from result.stdout.splitlines()
 
 
-def context_repositories():
-    repos = []
-    if os.environ.get('GH_REPO'):
-        repos.append(repository(os.environ['GH_REPO']))
-    for url in remote_urls():
+def context_owner(remote=None):
+    if remote is None and os.environ.get('GH_REPO'):
+        try:
+            return repository(os.environ['GH_REPO']).split('/')[0].lower()
+        except ValueError:
+            sys.exit('Invalid GH_REPO. Set GH_REPO=OWNER/REPO or unset it.')
+    owners = set()
+    for url in remote_urls(remote):
         if url.lower().startswith(('https://github.com/', 'git@github.com:', 'ssh://git@github.com/')):
-            repos.append(repository(url))
+            owners.add(repository(url).split('/')[0].lower())
         elif 'github.com' in url.lower():
             # Do not silently ignore an unfamiliar GitHub transport or userinfo.
-            raise ValueError
-    return repos
+            sys.exit('Use a GitHub HTTPS or SSH remote without embedded credentials.')
+    if len(owners) != 1:
+        if remote is not None:
+            sys.exit('Choose a --remote with one GitHub owner for both fetch and push.')
+        sys.exit('Cannot select one checkout owner. Set GH_REPO=OWNER/REPO for this command.')
+    return owners.pop()
 
 
 def checked_owner(value):
@@ -139,7 +150,20 @@ COMMAND_VALUES = {
     '--raw-field': ('workflow', 'run'),
     '-p': ('release', 'download'),
     '--pattern': ('release', 'download'),
+    '--ref': ('workflow', 'run'),
+    '-r': ('workflow', 'run'),
+    '--job': ('run', 'view'),
+    '-j': ('run', 'view'),
+    '--notes': ('release', 'create'),
+    '-n': ('release', 'create'),
+    '--notes-file': ('release', 'create'),
+    '--target': ('release', 'create'),
+    '--add-reviewer': ('pr', 'edit'),
+    '--remove-reviewer': ('pr', 'edit'),
 }
+
+
+EDIT_VALUES = {'--add-label', '--remove-label', '--add-assignee', '--remove-assignee'}
 
 
 def options(args, switches, values, attached):
@@ -151,19 +175,81 @@ def options(args, switches, values, attached):
             continue
         flag, equals, value = arg.partition('=')
         if flag in switches and not equals:
+            yield flag, None
             continue
         if flag not in values:
             if arg[:2] not in attached or len(arg) <= 2:
-                raise ValueError
+                sys.exit('Remove unsupported flags or split combined options, for example --draft -R OWNER/REPO.')
             flag, value = arg[:2], arg[2:]
         elif not equals:
             value = next(it, '')
             if not value or (value.startswith('-') and value != '-'):
-                raise ValueError
+                sys.exit('Supply a value for each option. Use --option=value for a value starting with a dash.')
         yield flag, value
 
 
-def api_owner(args, repos, scoped=True):
+# The stack extension has its own grammar. In particular --json is a
+# switch, and -s means --short. It does not implement gh's --repo.
+STACK_FLAGS = {
+    'add': ('-A --all -u --update', '-m --message'),
+    'checkout': ('--print-path', ''),
+    'init': ('', '-b --base'),
+    'modify': ('--abort --continue', ''),
+    'unstack': ('--local', ''),
+    'view': ('--json -s --short', ''),
+    'link': ('--no-atomic --open', '--base --remote'),
+    'merge': ('--merge --rebase --squash -y --yes', '--merge-method'),
+    'push': ('--no-atomic', '--remote'),
+    'rebase': ('--abort --accept-base-change --committer-date-is-author-date --continue '
+               '--downstack --no-trunk --preserve-dates --upstack', '--remote'),
+    'submit': ('--auto --no-atomic --open', '--remote'),
+    'sync': ('--accept-base-change --no-atomic --prune', '--remote'),
+    'switch': ('', ''),
+    **{name: ('--print-path', '') for name in ('bottom', 'down', 'top', 'trunk', 'up')},
+}
+
+
+def stack_owner(args):
+    if not args:
+        return context_owner()
+    action = args[0]
+    if action not in STACK_FLAGS:
+        sys.exit('Unknown stack command. Run gh stack --help to choose a supported action.')
+    switches, values = STACK_FLAGS[action]
+    targets = set()
+    remote_owners = set()
+    for flag, value in options(args[1:], switches.split(), values.split(), set()):
+        if flag == '--remote':
+            remote_owners.add(context_owner(value))
+        elif not flag and '://' in value:
+            if action not in ('checkout', 'link'):
+                sys.exit('Use a numeric PR or stack number and set GH_REPO=OWNER/REPO.')
+            targets.add(url_repository(value, 'pr').lower())
+    if len(targets) > 1:
+        sys.exit('Remove conflicting stack URLs. Use PRs from one repository.')
+    if targets:
+        # gh-stack extracts the PR number but queries the context repository.
+        os.environ['GH_REPO'] = targets.pop()
+    owner = context_owner()
+    if remote_owners - {owner}:
+        sys.exit('Remove the conflicting --remote or select a remote matching the stack repository.')
+    return owner
+
+
+def url_repository(value, group):
+    url = urlsplit(value)
+    if (url.scheme, url.netloc.lower()) != ('https', 'github.com'):
+        raise ValueError
+    parts = url.path.strip('/').split('/')
+    if group == 'repo':
+        return repository('/'.join(parts))
+    if (group not in ('pr', 'issue') or len(parts) != 4 or
+            parts[2] != ('pull' if group == 'pr' else 'issues') or not parts[3].isdigit()):
+        sys.exit('Use a full GitHub PR or issue URL, or supply --repo OWNER/REPO and a number.')
+    return repository('/'.join(parts[:2]))
+
+
+def api_owner(args, scoped=True):
     # The API command has its own grammar. Only its include/silent switches
     # may precede a value-taking short option in a cluster (e.g. -iX GET).
     switches = {'-i', '-s', '--include', '--silent', '--paginate', '--slurp', '--verbose'}
@@ -183,6 +269,8 @@ def api_owner(args, repos, scoped=True):
         raise ValueError
     if not scoped:
         return None
+    if endpoints[0] == 'graphql':
+        return context_owner()
     parts = url.path.removeprefix('/').split('/')
     if '..' in parts or '.' in parts or '\\' in url.path or '%' in url.path:
         raise ValueError
@@ -191,96 +279,89 @@ def api_owner(args, repos, scoped=True):
     if parts in (['user'], ['rate_limit']):
         return None
     if parts[0] != 'repos' or len(parts) < 3:
-        raise ValueError
-    if parts[1] in ('{owner}', ':owner') or parts[2] in ('{repo}', ':repo'):
-        if not repos:
-            raise ValueError
-        owner, name = repos[0].split('/')
-        if parts[1] in ('{owner}', ':owner'):
-            parts[1] = owner
-        if parts[2] in ('{repo}', ':repo'):
-            parts[2] = name
-    return repository('/'.join(parts[1:3])).split('/')[0].lower()
+        sys.exit('Use a supported API path such as repos/OWNER/REPO or set GH_REPO=OWNER/REPO and use graphql.')
+    # A literal owner takes precedence even when only the repository name
+    # is a placeholder. Leave expansion of the name to gh.
+    owner = context_owner() if parts[1] in ('{owner}', ':owner') else checked_owner(parts[1])
+    if parts[2] not in ('{repo}', ':repo'):
+        repository(f'{owner}/{parts[2]}')
+    return owner
 
 
 def command_owner(args):
-    repos = context_repositories()
-    context = {repo.split('/')[0].lower() for repo in repos}
-    if len(context) > 1:
-        raise ValueError
+    if args[0] == 'api':
+        return api_owner(args[1:])
+    if args[0] == 'stack':
+        try:
+            return stack_owner(args[1:])
+        except ValueError:
+            sys.exit('Check the stack arguments with gh stack <command> --help. Set GH_REPO=OWNER/REPO.')
     owners = set()
 
     def add_repo(value):
         owners.add(repository(value).split('/')[0].lower())
 
-    if args[0] == 'api':
-        owner = api_owner(args[1:], repos)
-        if owner is None:
-            return None
-        owners.add(owner)
-    else:
-        selectors = {'-R', '--repo', '--org', '-o', '--owner'}
-        group = action = None
-        positionals = []
-        values = VALUES | selectors | SHORT_VALUES.keys() | COMMAND_VALUES.keys()
-        for flag, value in options(args, SWITCHES, values, {'-R', '-o'}):
-            if flag in COMMAND_VALUES:
-                if (group, action) != COMMAND_VALUES[flag]:
-                    raise ValueError
-                continue
-            if flag in SHORT_VALUES:
-                flag, allowed = SHORT_VALUES[flag]
-                if action not in allowed.split():
-                    raise ValueError
-            if flag in ('-R', '--repo'):
-                for item in value.split(','):
-                    add_repo(item)
-            elif flag in ('--org', '-o', '--owner'):
-                if not (group in ('secret', 'variable') and flag in ('--org', '-o')
-                        or group == 'search' and flag == '--owner'):
-                    raise ValueError
-                for item in value.split(','):
-                    owners.add(checked_owner(item))
-            elif flag == '--head' and ':' in value:
-                owners.add(checked_owner(value.split(':', 1)[0]))
-            elif flag:
-                continue
-            elif group is None:
-                group = value
-            elif action is None:
-                action = value
-            else:
-                positionals.append(value)
-
-        if (group, action) != ('stack', None) and action not in COMMANDS.get(group, '').split():
+    selectors = {'-R', '--repo', '--org', '-o', '--owner'}
+    group = action = None
+    positionals = []
+    values = VALUES | selectors | SHORT_VALUES.keys() | COMMAND_VALUES.keys() | EDIT_VALUES
+    for flag, value in options(args, SWITCHES | {'--generate-notes'}, values, {'-R', '-o'}):
+        if flag == '--generate-notes' and (group, action) != ('release', 'create'):
             raise ValueError
-        listing = group == 'repo' and action in ('list', 'ls')
-        for value in positionals:
-            if listing:
-                owners.add(checked_owner(value))
-            elif group == 'search':
-                for kind, target in re.findall(r'(?i)(?:^|\s)(repo|org|user):(\S+)', value):
-                    target = target.strip('"')
-                    if kind.lower() == 'repo':
-                        add_repo(target)
-                    else:
-                        owners.add(checked_owner(target))
-            elif '://' in value:
-                url = urlsplit(value)
-                if (url.scheme, url.netloc.lower()) != ('https', 'github.com'):
-                    raise ValueError
-                add_repo('/'.join(url.path.removeprefix('/').split('/')[:2]))
-            elif group == 'repo' or (group in ('pr', 'issue') and REPO.fullmatch(value)):
-                add_repo(value)
-        if listing and not owners:
-            return None  # No positional owner lists the authenticated account.
-        if group == 'search' and not owners:
+        if flag in EDIT_VALUES and (group not in ('issue', 'pr') or action != 'edit'):
             raise ValueError
+        if flag in COMMAND_VALUES:
+            if (group, action) != COMMAND_VALUES[flag]:
+                raise ValueError
+            continue
+        if flag in SHORT_VALUES:
+            flag, allowed = SHORT_VALUES[flag]
+            if action not in allowed.split():
+                raise ValueError
+        if flag in ('-R', '--repo'):
+            for item in value.split(','):
+                add_repo(item)
+        elif flag in ('--org', '-o', '--owner'):
+            if not (group in ('secret', 'variable') and flag in ('--org', '-o')
+                    or group == 'search' and flag == '--owner'):
+                raise ValueError
+            for item in value.split(','):
+                owners.add(checked_owner(item))
+        elif flag:
+            # In particular --head other:branch identifies the source only.
+            continue
+        elif group is None:
+            group = value
+        elif action is None:
+            action = value
+        else:
+            positionals.append(value)
 
-    owners.update(context)
-    if len(owners) != 1:
-        raise ValueError
-    return owners.pop()
+    if action not in COMMANDS.get(group, '').split():
+        sys.exit('Unsupported GitHub command. Use a supported subcommand or gh api repos/OWNER/REPO.')
+    listing = group == 'repo' and action in ('list', 'ls')
+    for value in positionals:
+        if listing:
+            owners.add(checked_owner(value))
+        elif group == 'search':
+            for kind, target in re.findall(r'(?i)(?:^|\s)(repo|org|user):(\S+)', value):
+                target = target.strip('"')
+                if kind.lower() == 'repo':
+                    add_repo(target)
+                else:
+                    owners.add(checked_owner(target))
+        elif '://' in value:
+            add_repo(url_repository(value, group))
+        elif group == 'repo':
+            add_repo(value)
+    if listing and not owners:
+        return None  # No positional owner lists the authenticated account.
+    if group == 'search' and not owners:
+        sys.exit('Scope the search with --repo OWNER/REPO or --owner OWNER.')
+
+    if len(owners) > 1:
+        sys.exit('Remove conflicting GitHub targets. Use one owner across flags, URLs and positionals.')
+    return owners.pop() if owners else context_owner()
 
 
 def main(args):
@@ -305,6 +386,8 @@ def main(args):
                 arg == '-t' or arg.partition('=')[0] == '--show-token' for arg in args
             ):
                 sys.exit('Enrolled GitHub credentials are write-only')
+        elif args[:1] == ['stack'] and args[1:2] in (['--version'], ['-v'], ['alias'], ['feedback']):
+            pass  # Local utilities and feedback do not need a repository credential.
         elif args and args[0] not in ('version', '--version', 'help', 'completion', 'extension', 'config', 'alias') and not {'-h', '--help'}.intersection(args):
             try:
                 # Preserve legacy default-only command coverage. A named
@@ -313,13 +396,13 @@ def main(args):
                     owner = command_owner(args)
                 else:
                     if args[0] == 'api':
-                        api_owner(args[1:], [], scoped=False)
+                        api_owner(args[1:], scoped=False)
                     owner = None
             except (ValueError, OSError, subprocess.TimeoutExpired):
                 sys.exit(GUIDANCE)
             token = tokens.get(owner, tokens.get(''))
             if not token and owner:
-                sys.exit('No GitHub credential for this request. Check --repo OWNER/REPO.')
+                sys.exit('No matching GitHub credential. Add the target owner in Setup.')
             if token:
                 os.environ.update(GH_TOKEN=token, GH_HOST='github.com')
     if args[:1] not in (['api'], ['auth']):
