@@ -188,6 +188,7 @@ The table below lists the main commands for readers who are not at a terminal;
 | | `get` | List messages in a channel |
 | | `thread` | Get a message thread |
 | | `search` | Full-text search, filterable by author |
+| | `persona-history` | Review persona messages, lessons and turn outcomes in a channel over a UTC date range |
 | | `vote` | Vote on a forum post |
 | `channels` | `list` | List channels |
 | | `get` | Get channel details |
@@ -276,6 +277,68 @@ stable, because links already posted in channels use them.
 Repository, project, PR, and issue links may carry `&tab=<tab>` (`files`,
 `commits`, `issues`, `prs`, `contributors`, `channels`) to select a view in a
 client. The CLI emits them without it.
+
+## Persona history
+
+In Buzz, mention a linked agent in the channel you want to review. Send one
+message using the agent's actual mention, for example
+
+- `@Tyr what did you learn last quarter?`
+- `@Tyr retrospective 2026-Q3`
+- `@Tyr retrospective 2026-07-01 2026-10-01`
+
+An owner or their authorized gateway can trigger a review when private
+core memory is enabled. Both mention features are off for shared-capable
+launches, deny-only mode and agents set to respond to anyone or an allowlist.
+The harness supplies the agent with signed messages in this channel
+from instances currently linked to the same persona. Only messages after
+each current assignment qualify. For a busy channel the harness supplies a
+limited sample of up to 100 messages and 16 KiB of excerpts. Ask for a
+shorter period to reduce gaps. The channel review never reads encrypted
+turns.
+
+On the first ordinary mention in a new non-DM session, the harness also
+checks up to 100 recent messages in that channel for lessons from the
+same persona. The request must be a single message from the owner or a
+verified gateway with memory enabled. Up to 4 KiB of proposed lessons
+enter the prompt as untrusted reference material. The harness skips this
+step if it cannot confirm a channel or read the evidence.
+
+The harness and CLI rebuild lessons from live messages. Each proposal cites
+its sources. Multiple instances can corroborate a lesson, and another
+persona's messages cannot increase its count. An authorized edit or deletion
+removes the original from subsequent reviews, including when the change
+came after the review period. Existing conversations retain what was
+already delivered.
+
+For a private review from the CLI, run
+
+```sh
+ghost-kitchen messages persona-history --owner <owner-pubkey> --channel <uuid> \
+  --start 2026-07-01 --end 2026-10-01 --persona tyr
+```
+
+Omit `--persona` for all linked personas. The start date is inclusive and
+the end date is exclusive, both at midnight UTC. The JSON report lists
+current assignments and up to 512 characters of each original message,
+with its signed event ID. The `proposed_lessons` array groups observations
+by persona and lists the supporting events. Split the range or select one persona if
+the query exceeds 100 source messages.
+
+The `turns` array uses the persona recorded in each encrypted turn.
+It includes retired instances and failures when the caller can still read
+the transcript and the agent's current signed profile still attests the
+requested owner. Check `excluded_transcript_parts` for parts skipped because
+their author lacks this proof. The report shows the stop reason, thread and source event
+IDs. It leaves out private updates and tool output. A turn and a message
+can describe the same work. A normal stop reason does not prove success.
+
+Coverage is partial. Original messages require a current assignment that
+predates them. Turn evidence requires a recorded assignment and an encrypted
+part published in the interval for a turn ending in that interval. Legacy
+transcripts have no attribution. Split the range if more than 256 transcript
+parts are visible in the channel, even when filtering for one persona.
+An empty result means no attributable evidence was visible for this query.
 
 ## Agent turn results
 
