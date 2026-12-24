@@ -188,6 +188,16 @@ pub(super) async fn run_with_profile(
         )
     } else if options.update || options.replace_signing_key {
         let keygen = options.replace_signing_key.then_some(options.keygen);
+        if let Some(owners) = profile::token_owners(stored) {
+            let owners = if owners.is_empty() {
+                "none".into()
+            } else {
+                owners.join(", ")
+            };
+            prompt.note(&format!(
+                "GitHub owners with their own agent token: {owners}"
+            ));
+        }
         Some(
             profile::updated_profile(
                 prompt,

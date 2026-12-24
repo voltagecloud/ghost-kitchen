@@ -33,8 +33,13 @@ export const profileFields = [
   ["paseo_op_token", "Paseo read-only vault token", true],
 ] as const;
 
+/** One per-owner agent token change; `CLEAR` as the token removes it. */
+export const ownerTokenFields = ["github_owner", "github_owner_token"] as const;
+
+export const githubOwner = z.string().regex(/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$/);
+
 const credentials = z.partialRecord(
-  z.enum(profileFields.map(([key]) => key)),
+  z.enum([...profileFields.map(([key]) => key), ...ownerTokenFields]),
   z.string().trim().max(16_384),
 ).refine(values => Object.entries(values).every(([key, value]) => key === "via_profile" || key === "paseo_via_profile" || value.length <= 2048), "Credential fields must be 2048 characters or smaller.");
 
@@ -182,6 +187,8 @@ export const accountProfile = z.object({
   paseo_via_profile: z.boolean().nullable().default(null),
   paseo_op_token: z.boolean().nullable().default(null),
   github_login: z.string().nullable(),
+  /** Owners with their own agent token; null when unknown or an older manager. */
+  github_token_owners: z.array(githubOwner).nullable().default(null),
   git_name: z.string().nullable(),
   git_email: z.string().nullable(),
   github_token: z.boolean().nullable(),

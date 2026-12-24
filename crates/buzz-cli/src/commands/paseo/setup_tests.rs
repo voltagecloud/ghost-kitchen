@@ -240,6 +240,7 @@ async fn setup_onboards_a_new_developer_then_renews_and_fills_gaps() {
     // 1. A new developer: full profile, daemon token, signing key, grant.
     let mut script = Script::new(&[
         ("GitHub token", Some("ghp_fixture")),
+        ("GitHub owner", None),
         ("Git name", None),
         ("Git email", None),
         ("1Password service account token", Some("ops_fixture")),
@@ -523,6 +524,7 @@ async fn setup_onboards_a_new_developer_then_renews_and_fills_gaps() {
     let grants = fake.lock().unwrap().grants.len();
     let mut refused = Script::new(&[
         ("GitHub token", Some("ghp_fixture")),
+        ("GitHub owner", None),
         ("Git name", None),
         ("Git email", None),
         ("1Password service account token", Some("ops_fixture")),

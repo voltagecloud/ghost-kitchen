@@ -9,7 +9,8 @@
   },
   "github": {
     "login": "dev01",
-    "token": "REPLACE_WITH_SCOPED_GITHUB_TOKEN"
+    "token": "REPLACE_WITH_SCOPED_GITHUB_TOKEN",
+    "owner_tokens": {"tee8z": "github_pat_REPLACE_WITH_OWNER_TOKEN"}
   },
   "via": {
     "profile": "REPLACE_WITH_DEVELOPMENT_VIA_TOML",

@@ -59,6 +59,7 @@ async fn new_profile_prefills_identity_explains_each_credential_and_checks_githu
     let api = github().await;
     let mut steps = vec![
         ("GitHub token", Some("ghp_good")),
+        ("GitHub owner", None),
         ("Git name", None),
         ("Git email", None),
         ("1Password service account token", Some("ops_fixture")),
@@ -115,6 +116,7 @@ async fn new_profile_prefills_identity_explains_each_credential_and_checks_githu
     );
     let mut both = Script::new(&[
         ("GitHub token", Some("ghp_good")),
+        ("GitHub owner", None),
         ("Git name", None),
         ("Git email", None),
         ("1Password service account token", Some("ops_fixture")),
@@ -136,6 +138,7 @@ async fn update_sends_only_the_credentials_typed() {
     let api = github().await;
     let mut steps = vec![
         ("New GitHub token", Some("ghp_good")),
+        ("GitHub owner", None),
         ("New 1Password service account token", None),
         ("Claude subscription token", None),
     ];
@@ -467,4 +470,91 @@ fn pairing_json_carries_the_link_and_its_qr_modules() {
     }
     // Only the link and the modules: no password field of its own.
     assert_eq!(value.as_object().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn owner_token_changes_are_partial_and_need_no_login() {
+    for (value, expected) in [
+        ("github_pat_fixture", json!("github_pat_fixture")),
+        ("CLEAR", Value::Null),
+    ] {
+        let input = json!({"github_owner": "Example-Org", "github_owner_token": value});
+        let mut prompt = Inputs::parse(&input.to_string()).unwrap();
+        // An unreachable GitHub API: an owner-only patch must not look up a login.
+        let change = updated_profile(&mut prompt, base(), "", &local(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            change.profile["github"],
+            json!({"owner_tokens": {"example-org": expected}})
+        );
+    }
+}
+
+#[tokio::test]
+async fn owner_tokens_are_validated_without_echoing_them() {
+    for (owner, token) in [
+        ("example-org", "ghp_classicfixture"),
+        ("example-org", "github_pat_"),
+        ("example-org", "github_pat_bad fixture"),
+        ("-bad", "github_pat_fixture"),
+        ("a/b", "github_pat_fixture"),
+    ] {
+        let input = json!({"github_owner": owner, "github_owner_token": token});
+        let mut prompt = Inputs::parse(&input.to_string()).unwrap();
+        let error = updated_profile(&mut prompt, base(), "", &local(), None)
+            .await
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(!error.contains("fixture"), "{error}");
+    }
+    for input in [
+        json!({"github_owner": "example-org"}),
+        json!({"github_owner_token": "github_pat_fixture"}),
+    ] {
+        assert!(Inputs::parse(&input.to_string()).is_err());
+    }
+}
+
+#[test]
+fn presence_lists_token_owner_names_only() {
+    let shown = presence(&json!({"profile": {"github": {
+        "token_owners": ["example-org", "github_pat_leak", 7],
+        "owner_tokens": {"example-org": "github_pat_leak"},
+    }}}))
+    .unwrap();
+    assert_eq!(shown["github_token_owners"], json!(["example-org"]));
+    assert!(!shown.to_string().contains("github_pat_"));
+    let older = presence(&json!({"profile": {"github": {}}})).unwrap();
+    assert_eq!(older["github_token_owners"], Value::Null);
+}
+
+#[tokio::test]
+async fn the_terminal_update_adds_an_owner_token() {
+    let mut steps = vec![
+        ("New GitHub token", None),
+        ("GitHub owner", Some("Example-Org")),
+        ("Token for that owner", Some("github_pat_fixture")),
+        ("New 1Password service account token", None),
+    ];
+    steps.extend(
+        [
+            "Claude subscription token",
+            "Anthropic API key",
+            "Codex access token",
+            "OpenAI API key",
+            "OpenRouter API key",
+        ]
+        .map(|label| (label, None)),
+    );
+    let mut script = Script::new(&steps);
+    let change = updated_profile(&mut script, base(), "", &local(), None)
+        .await
+        .unwrap();
+    assert!(script.finished());
+    assert_eq!(
+        change.profile["github"],
+        json!({"owner_tokens": {"example-org": "github_pat_fixture"}})
+    );
 }

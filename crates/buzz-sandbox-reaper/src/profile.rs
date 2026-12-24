@@ -73,6 +73,32 @@ fn is_developer_id(value: &str) -> bool {
         && bytes.last().is_some_and(alnum)
 }
 
+fn check_owner_tokens(value: &Value, partial: bool) -> Result<(), Invalid> {
+    let mut names = std::collections::BTreeSet::new();
+    for (owner, pat) in value
+        .as_object()
+        .ok_or(Invalid("Invalid GitHub owner tokens"))?
+    {
+        require(
+            is_github_login(owner)
+                && !owner.ends_with('-')
+                && names.insert(owner.to_ascii_lowercase()),
+            "Invalid or duplicate GitHub owner",
+        )?;
+        if !(partial && pat.is_null()) {
+            require(
+                pat.as_str().is_some_and(|s| {
+                    s.starts_with("github_pat_")
+                        && (12..=4096).contains(&s.len())
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                }),
+                "Invalid GitHub owner token",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn is_github_login(value: &str) -> bool {
     let bytes = value.as_bytes();
     (1..=39).contains(&bytes.len())
@@ -158,7 +184,12 @@ pub fn validate(profile: &Value) -> Result<(), Invalid> {
             .is_some_and(is_ssh_signing_key),
         "Invalid SSH signing key",
     )?;
-    let github = fields(&top["github"], &["login", "token"])?;
+    let github = if let Some(tokens) = top["github"].get("owner_tokens") {
+        check_owner_tokens(tokens, false)?;
+        fields(&top["github"], &["login", "token", "owner_tokens"])?
+    } else {
+        fields(&top["github"], &["login", "token"])?
+    };
     require(
         github["login"].as_str().is_some_and(is_github_login),
         "Invalid GitHub login",
@@ -388,7 +419,7 @@ fn python_string_len(value: &str) -> usize {
 /// The sections of a profile and the keys each holds.
 const SECTIONS: &[(&str, &[&str])] = &[
     ("git", &["name", "email", "ssh_signing_key"]),
-    ("github", &["login", "token"]),
+    ("github", &["login", "token", "owner_tokens"]),
     ("via", &["profile", "op_token"]),
 ];
 
@@ -433,9 +464,17 @@ pub fn check_partial(profile: &Value) -> Result<(), Invalid> {
     // A new token is checked against its login, so the two travel together.
     if let Some(github) = top.get("github") {
         require(
-            github.get("login").is_some() && github.get("token").is_some(),
+            matches!(
+                (github.get("login"), github.get("token")),
+                (Some(_), Some(_))
+            ) || (github.get("login").is_none()
+                && github.get("token").is_none()
+                && github.get("owner_tokens").is_some()),
             "A GitHub token needs its login",
         )?;
+        if let Some(tokens) = github.get("owner_tokens") {
+            check_owner_tokens(tokens, true)?;
+        }
     }
     if let Some(models) = top.get("models") {
         let ok = models.as_object().is_some_and(|models| {
@@ -476,7 +515,24 @@ pub fn merge(stored: Option<Value>, partial: Value) -> Value {
             continue;
         };
         for (key, value) in values {
-            if field != "models" {
+            if field == "github" && key == "owner_tokens" {
+                let mut tokens = Map::new();
+                for entries in [target.get(&key), Some(&value)]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_object)
+                {
+                    for (owner, pat) in entries {
+                        let owner = owner.to_ascii_lowercase();
+                        if pat.is_null() {
+                            tokens.remove(&owner);
+                        } else {
+                            tokens.insert(owner, pat.clone());
+                        }
+                    }
+                }
+                target.insert(key, Value::Object(tokens));
+            } else if field != "models" {
                 target.insert(key, value);
             } else if value.is_null() {
                 target.remove(&key);
@@ -526,6 +582,16 @@ pub fn summary(profile: &Value, version_id: &str, updated_at: Option<String>) ->
         "via": {"profile": present("/via/profile"), "op_token": present("/via/op_token")},
         "models": models,
     });
+    summary["github"]["token_owners"] = Value::Array(
+        profile
+            .pointer("/github/owner_tokens")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|tokens| tokens.keys())
+            .cloned()
+            .map(Value::String)
+            .collect(),
+    );
     if profile.get("codex_login").is_some_and(Value::is_object) {
         summary["codex_login"] = Value::Bool(true);
     }

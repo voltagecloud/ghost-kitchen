@@ -55,6 +55,7 @@ with tempfile.TemporaryDirectory() as temp:
     (repo/'target').mkdir()
     (repo/'target/build-output').write_text('DO-NOT-CHECKPOINT-BUILD-OUTPUT\n')
     (workspace/'.config/buzz-agent').mkdir(parents=True)
+    (workspace/'.config/buzz-agent/github-owner-tokens.json').write_text('DO-NOT-CHECKPOINT-ACCOUNT-CREDENTIAL')
     (workspace/'.config/buzz-agent/github-token').write_text('DO-NOT-CHECKPOINT-ACCOUNT-CREDENTIAL\n')
     (repo/'source-link').symlink_to('source.rs')
     artifact = root/'snapshot.tar.gz'

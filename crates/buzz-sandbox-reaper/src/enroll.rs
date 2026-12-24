@@ -668,7 +668,12 @@ impl Enrollment {
                     "no profile is on file yet; send the complete profile",
                 ));
             }
-            let new_token = stored.is_none() || partial.get("github").is_some();
+            let changed_login = stored.as_ref().is_none_or(|old| {
+                partial
+                    .pointer("/github/login")
+                    .is_some_and(|login| old.pointer("/github/login") != Some(login))
+            });
+            let supplied = partial.get("github").cloned().unwrap_or_default();
             let connects_codex = matches!(login, Some(Change::Connect(_)));
             let disconnects_codex = matches!(login, Some(Change::Disconnect));
             let replaces_codex = partial
@@ -704,13 +709,25 @@ impl Enrollment {
             if let Err(profile::Invalid(message)) = profile::validate(&profile) {
                 return Err(refusal(ErrorCode::InvalidProfile, message));
             }
-            if new_token {
-                // Both are strings: the merged profile passed validation.
-                let github = &profile["github"];
-                let token = github["token"].as_str().unwrap_or_default();
-                let login = github["login"].as_str().unwrap_or_default();
+            // A changed login must also own every retained credential.
+            let check = if changed_login {
+                &profile["github"]
+            } else {
+                &supplied
+            };
+            let expected = profile["github"]["login"].as_str().unwrap_or_default();
+            let owners = check["owner_tokens"]
+                .as_object()
+                .into_iter()
+                .flat_map(|map| map.values());
+            for token in check
+                .get("token")
+                .into_iter()
+                .chain(owners)
+                .filter_map(Value::as_str)
+            {
                 match self.github.login(token).await {
-                    Ok(actual) if actual.eq_ignore_ascii_case(login) => {}
+                    Ok(actual) if actual.eq_ignore_ascii_case(expected) => {}
                     Ok(_) => {
                         return Err(refusal(
                             ErrorCode::GithubLoginMismatch,

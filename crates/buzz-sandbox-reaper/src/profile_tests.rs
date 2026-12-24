@@ -374,3 +374,41 @@ fn enrollment_cannot_set_lific_access_and_keeps_the_stored_one() {
     assert_eq!(merged["lific"], lific());
     validate(&merged).unwrap();
 }
+
+#[test]
+fn owner_tokens_merge_independently() {
+    let mut value = profile();
+    for patch in [
+        json!({"TeE8z":"github_pat_First","other":"github_pat_Other"}),
+        json!({"tee8Z":"github_pat_Second"}),
+        json!({"TEE8Z":null}),
+    ] {
+        let update = json!({"version":1,"developer":"ada","owner_pubkey":"a".repeat(64),"github":{"owner_tokens":patch}});
+        check_partial(&update).unwrap();
+        value = merge(Some(value), update);
+        validate(&value).unwrap();
+        assert_eq!(
+            value["github"]["owner_tokens"]["tee8z"],
+            patch
+                .as_object()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("tee8z"))
+                .unwrap()
+                .1
+                .clone()
+        );
+    }
+    let view = summary(&value, "v", None);
+    assert_eq!(view["github"]["token_owners"], json!(["other"]));
+    assert!(!view.to_string().contains("github_pat_"));
+    for bad in [
+        json!({"owner":null}),
+        json!({"owner":"ghp_bad"}),
+        json!({"../":"github_pat_Test"}),
+        json!({"A":"github_pat_First","a":"github_pat_Second"}),
+    ] {
+        value["github"]["owner_tokens"] = bad;
+        assert!(validate(&value).is_err());
+    }
+}

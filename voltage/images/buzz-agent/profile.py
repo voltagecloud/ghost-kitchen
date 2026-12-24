@@ -114,10 +114,26 @@ def validate(profile, denied=False):
     validate_models(profile)
 
 
+def owner_tokens(github):
+    entries = github.get('owner_tokens', {})
+    require(isinstance(entries, dict), 'Invalid GitHub owner tokens')
+    result = {}
+    for owner, pat in entries.items():
+        require(isinstance(owner, str) and re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9-]{0,38}', owner)
+                and not owner.endswith('-') and owner.lower() not in result, 'Invalid or duplicate GitHub owner')
+        require(isinstance(pat, str) and re.fullmatch('github_pat_[A-Za-z0-9_]{1,4085}', pat),
+                'Invalid GitHub owner token')
+        result[owner.lower()] = pat
+    return result
+
+
 def validate_credentials(profile):
     require(isinstance(profile['git']['ssh_signing_key'], str)
             and SSH_SIGNING_KEY.fullmatch(profile['git']['ssh_signing_key']), 'Invalid SSH signing key')
-    fields(profile['github'], {'login', 'token'})
+    github = profile['github']
+    require(isinstance(github, dict), 'Invalid GitHub section')
+    fields(github, {'login', 'token', 'owner_tokens'} if 'owner_tokens' in github else {'login', 'token'})
+    owner_tokens(github)
     require(isinstance(profile['github']['login'], str)
             and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9-]{0,38}', profile['github']['login']), 'Invalid GitHub login')
     token(profile['github']['token'])
@@ -560,6 +576,7 @@ def start_job_git(profile, events, policy=Path('/etc/buzz-agent/job-repositories
     settings = dict(repository=target['repository'], base=target['base'], expires=int(fields[len(expected):]),
                     branch=f'order-up/pa-{short}-{short}', identity=profile['git'], token=profile['github']['token'],
                     allow_open_revision=(allow_open == '1' or bool(target.get('allow_open_revision'))))
+    settings['owner_tokens'] = owner_tokens(profile['github'])
     # Only launch settings can add pre-signing restrictions, never a tools request.
     if 'ORDER_UP_PUBLISH_POLICY' in os.environ:
         settings['publish_policy'] = json.loads(os.environ['ORDER_UP_PUBLISH_POLICY'])
@@ -643,6 +660,7 @@ def bootstrap(*, gemini, job_events=None, claude_token=None, codex_grant=None):
              'via.toml': profile['via']['profile'],
              'ssh-signing-key': profile['git']['ssh_signing_key'].rstrip('\n') + '\n',
              'profile.json': json.dumps({'developer': developer, 'version_id': version})}
+    files['github-owner-tokens.json'] = json.dumps(owner_tokens(profile['github']))
     step('reading the Depot cache credential')
     cache = depot(profile)
     if cache:
@@ -893,7 +911,9 @@ def start_build_job(worker_events):
     try:
         profile, _ = verified_profile(timeout=min(60, job.remaining()))
         git_env = {name: os.environ[name] for name in ('PATH', 'LANG', 'HOME') if name in os.environ}
-        auth = base64.b64encode(('x-access-token:' + profile['github']['token']).encode()).decode()
+        owner = urlsplit(job.repo).path.split('/')[1].lower()
+        pat = owner_tokens(profile['github']).get(owner, profile['github']['token'])
+        auth = base64.b64encode(('x-access-token:' + pat).encode()).decode()
         git_env.update({
             'GIT_CONFIG_COUNT': '1',
             'GIT_CONFIG_KEY_0': 'http.https://github.com/.extraheader',

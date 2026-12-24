@@ -10,7 +10,8 @@ OWNER = 'a' * 64
 PROFILE = {
     'version': 1, 'developer': 'alice', 'owner_pubkey': OWNER,
     'git': {'name': 'Alice Fixture', 'email': 'alice@example.invalid', 'ssh_signing_key': '-----BEGIN OPENSSH PRIVATE KEY-----\nc3ludGhldGljLWZpeHR1cmUta2V5\n-----END OPENSSH PRIVATE KEY-----\n'},
-    'github': {'login': 'alice', 'token': 'synthetic-profile-github'},
+    'github': {'login': 'alice', 'token': 'synthetic-profile-github',
+               'owner_tokens': {'Example-Org': 'github_pat_SyntheticOwner'}},
     'via': {'profile': '[providers.fixture]\ntype="fixture"\n[services.fixture]\nprovider="fixture"\n'
                        '[services.depot]\nprovider="fixture"\n'
                        'secrets.organization="op://Fixture/Depot/organization"\n'
@@ -256,6 +257,8 @@ else:
     directory = Path('/home/agent/.config/buzz-agent')
     if mode == 'valid':
         require(json.loads((directory/'profile.json').read_text())['version_id'] == os.environ['FIXTURE_VERSION'], 'wrong profile revision')
+    require(json.loads((directory/'github-owner-tokens.json').read_text()) ==
+            {'example-org': 'github_pat_SyntheticOwner'}, 'owner token missing')
     for path in directory.iterdir():
         require(path.stat().st_mode & 0o777 == 0o600, 'credential file permissions too broad')
     require(not list(Path('/home/agent/.gnupg').glob('private-keys-v1.d/*.key')), 'signing key copied to workspace')

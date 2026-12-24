@@ -28,6 +28,18 @@ renames the file, run it by its new name, for example `bash "install (1).sh"`.
 
 For other deployments, use [your operator’s bundle](../onboarding.md#other-deployments).
 
+## Tokens for other GitHub owners
+
+A fine-grained GitHub token covers one user or organization. To give your agents
+a token for another owner, open **Agent credentials**, enter **Token owner** and
+**Owner GitHub token**, and save. Saving the same owner again replaces the token;
+**Remove** on a listed owner deletes it. Only owner names are shown. No GitHub
+sign-in is needed for an owner-only change.
+
+From the CLI, run `buzz paseo setup --update` and answer the owner prompt, or
+pass `github_owner` and `github_owner_token` on stdin with `--input-stdin`
+(`CLEAR` removes). `buzz paseo profile` lists `github_token_owners`.
+
 ## Prepare a deployment
 
 Operators must review the [trusted enrollment target](shared/chatgpt-target.json)

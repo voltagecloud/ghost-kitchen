@@ -191,6 +191,8 @@ impl Inputs {
             if !matches!(
                 field.as_str(),
                 "github_token"
+                    | "github_owner"
+                    | "github_owner_token"
                     | "git_name"
                     | "git_email"
                     | "op_token"
@@ -215,6 +217,12 @@ impl Inputs {
 
     /// Validate credential/configuration semantics only after manager preflight.
     pub(super) fn validate_mode(&mut self, inline: bool) -> Result<(), CliError> {
+        let named = |field| self.0.get(field).is_some_and(|v| !v.trim().is_empty());
+        if named("github_owner") != named("github_owner_token") {
+            return Err(CliError::Usage(
+                "enter both a GitHub owner and its token, or neither".into(),
+            ));
+        }
         for field in ["via_profile", "paseo_via_profile"]
             .into_iter()
             .filter(|_| inline)
@@ -350,6 +358,70 @@ pub(super) fn validate_via(value: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+/// A GitHub user or organization name.
+fn valid_owner(owner: &str) -> bool {
+    (1..=39).contains(&owner.len())
+        && !owner.starts_with('-')
+        && !owner.ends_with('-')
+        && owner
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+/// The owners with a stored agent token; `None` when the manager does not say.
+pub(super) fn token_owners(stored: &Value) -> Option<Vec<&str>> {
+    let owners = stored.pointer("/github/token_owners")?.as_array()?;
+    Some(
+        owners
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|owner| valid_owner(owner))
+            .collect(),
+    )
+}
+
+/// One add, replace or remove of a per-owner agent token, as the partial
+/// `github.owner_tokens` map; `None` when the developer names no owner. No
+/// GitHub lookup: the profile's login stays the default token's.
+fn owner_token_change(prompt: &mut dyn Prompt, update: bool) -> Result<Option<Value>, CliError> {
+    let owner = prompt.line(
+        "github_owner",
+        "GitHub owner that needs its own agent token (Enter to skip)",
+        None,
+    )?;
+    if owner.is_empty() {
+        return Ok(None);
+    }
+    if !valid_owner(&owner) {
+        return Err(CliError::Usage("invalid GitHub owner name".into()));
+    }
+    let label = if update {
+        "Token for that owner (github_pat_..., or CLEAR to remove)"
+    } else {
+        "Token for that owner (github_pat_...)"
+    };
+    let token = prompt
+        .secret("github_owner_token", label)?
+        .ok_or_else(|| CliError::Usage("a token for that owner is required".into()))?;
+    let change = if update && token == "CLEAR" {
+        Value::Null
+    } else if token.len() <= 2048
+        && token.strip_prefix("github_pat_").is_some_and(|rest| {
+            !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })
+    {
+        Value::String(token)
+    } else {
+        return Err(CliError::Usage(
+            "an owner token must be a fine-grained token (github_pat_...)".into(),
+        ));
+    };
+    let mut changes = Map::new();
+    // GitHub owner names are case-insensitive.
+    changes.insert(owner.to_ascii_lowercase(), change);
+    Ok(Some(Value::Object(changes)))
+}
+
 /// Extract only known presence metadata; the manager response also holds pairing secrets.
 pub(super) fn presence(response: &Value) -> Result<Value, CliError> {
     let stored = response
@@ -378,6 +450,7 @@ pub(super) fn presence(response: &Value) -> Result<Value, CliError> {
         "git_name": stored["git"]["name"].as_str(),
         "git_email": stored["git"]["email"].as_str(),
         "github_token": present("github", "token"),
+        "github_token_owners": token_owners(stored),
         "git_signing_key": present("git", "signing_key"),
         "via_profile": present("via", "profile"),
         "op_token": present("via", "op_token"),
@@ -577,6 +650,7 @@ pub(super) async fn new_profile(
         .ok_or_else(|| CliError::Usage("a GitHub token is required".into()))?;
     let user = github_user(github_api, &token).await?;
     prompt.note(&format!("GitHub account: {}", user.login));
+    let owner_tokens = owner_token_change(prompt, false)?;
     let name = prompt.line(
         "git_name",
         "Git name for agent commits",
@@ -598,10 +672,11 @@ pub(super) async fn new_profile(
         "git".into(),
         json!({"name": name, "email": email, "ssh_signing_key": key.private}),
     );
-    profile.insert(
-        "github".into(),
-        json!({"login": user.login, "token": token}),
-    );
+    let mut github = json!({"login": user.login, "token": token});
+    if let Some(changes) = owner_tokens {
+        github["owner_tokens"] = changes;
+    }
+    profile.insert("github".into(), github);
     profile.insert(
         "via".into(),
         json!({"profile": local.via_profile, "op_token": op_token}),
@@ -645,12 +720,17 @@ pub(super) async fn updated_profile(
         }
     }
     prompt.note(GITHUB_HELP);
+    let mut github = Map::new();
     if let Some(token) = prompt.secret("github_token", "New GitHub token")? {
         let user = github_user(github_api, &token).await?;
-        profile.insert(
-            "github".into(),
-            json!({"login": user.login, "token": token}),
-        );
+        github.insert("login".into(), json!(user.login));
+        github.insert("token".into(), json!(token));
+    }
+    if let Some(changes) = owner_token_change(prompt, true)? {
+        github.insert("owner_tokens".into(), changes);
+    }
+    if !github.is_empty() {
+        profile.insert("github".into(), Value::Object(github));
     }
     prompt.note(OP_HELP);
     let mut via = Map::new();

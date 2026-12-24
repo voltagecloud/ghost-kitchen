@@ -1,5 +1,5 @@
 import type { z } from "zod";
-import { accountProfile, profileFields } from "../shared/contracts";
+import { accountProfile, githubOwner, profileFields } from "../shared/contracts";
 
 const modelFields = [
   "claude_oauth_token",
@@ -12,7 +12,7 @@ const modelFields = [
 export type ModelField = typeof modelFields[number];
 type CredentialField = typeof profileFields[number][0];
 type Profile = z.infer<typeof accountProfile>;
-type Draft = Partial<Record<CredentialField, string>>;
+type Draft = Partial<Record<CredentialField | "github_owner" | "github_owner_token", string>>;
 
 export function isModelField(key: CredentialField): key is ModelField {
   return modelFields.some(model => model === key);
@@ -30,6 +30,14 @@ export function credentialPairError(draft: Draft, profileStored: boolean) {
   // A stored profile updates Git name and email separately; a new one needs both.
   if (!profileStored && Boolean(draft.git_name?.trim()) !== Boolean(draft.git_email?.trim()))
     return "Enter both Git name and email for a new profile.";
+  const owner = draft.github_owner?.trim() ?? "";
+  const ownerToken = draft.github_owner_token?.trim() ?? "";
+  if (Boolean(owner) !== Boolean(ownerToken))
+    return "Enter both a GitHub owner and its token, or leave both blank.";
+  if (owner && !githubOwner.safeParse(owner).success)
+    return "Enter a GitHub user or organization name, such as example-org.";
+  if (ownerToken && !(ownerToken === "CLEAR" && profileStored) && !/^github_pat_[A-Za-z0-9_]+$/.test(ownerToken))
+    return "An owner token must be a fine-grained token starting with github_pat_.";
   const via = draft.paseo_via_profile?.trim() ?? "";
   const token = draft.paseo_op_token?.trim() ?? "";
   if (Boolean(via) !== Boolean(token) || (via === "CLEAR") !== (token === "CLEAR"))
@@ -98,9 +106,18 @@ export function previewCredentials(
   }
   if (options.replaceSigningKey) set("git_signing_key", profile.git_signing_key);
 
-  return [
+  const rows: (readonly [string, string])[] = [
     ...profileFields,
     ["codex_login", "ChatGPT device sign-in"],
     ["git_signing_key", "Agent Git signing key"],
   ].map(([key, label]) => [label, changes.get(key) ?? "keep"] as const);
+  const owner = draft.github_owner?.trim().toLowerCase();
+  const ownerToken = draft.github_owner_token?.trim();
+  if (owner && ownerToken) {
+    const owners = profile.github_token_owners;
+    const present = owners ? owners.some(name => name.toLowerCase() === owner) : null;
+    rows.push([`Agent GitHub token for ${owner}`, ownerToken === "CLEAR" ? "remove"
+      : present === null ? "set or replace (stored status unavailable)" : present ? "replace" : "set"]);
+  }
+  return rows;
 }

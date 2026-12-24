@@ -153,7 +153,9 @@ class Forge:
         self.repo = settings['repository']
         self.base = settings['base']
         self.branch = settings['branch']
-        self.token = settings['token']
+        self.owner_tokens = settings.get('owner_tokens', {})
+        self.default_token = settings['token']
+        self.token = self.repo_token(self.repo)
         self.policy_base = None
         self.repair = None
         if 'publish_policy' in settings:
@@ -205,6 +207,9 @@ class Forge:
                             ('protocol.allow', 'never'), ('protocol.https.allow', 'always')]:
             self.git('config', '--local', name, value)
 
+    def repo_token(self, repo):
+        return self.owner_tokens.get(repo.split('/', 1)[0].lower(), self.default_token)
+
     def live(self):
         check(time.time() < self.expires, 'job grant expired')
 
@@ -212,14 +217,17 @@ class Forge:
         self.live()
         env = self.env
         if remote:
-            env = dict(env, GH_TOKEN=self.token, GH_PROMPT_DISABLED='1')
-            args = ('-c', 'credential.helper=!/usr/bin/gh auth git-credential', *args)
+            repo = next((arg.removeprefix('https://github.com/') for arg in args
+                         if isinstance(arg, str) and arg.startswith('https://github.com/')), self.repo)
+            env = dict(env, GH_TOKEN=self.repo_token(repo), GH_PROMPT_DISABLED='1')
+            args = ('-c', 'credential.https://github.com.useHttpPath=true', '-c', 'credential.helper=!/usr/bin/gh auth git-credential', *args)
         return execute(['git', *args], env, cwd or self.root, data, output, timeout=timeout, limit=limit)
 
     def api(self, path, body=None):
         self.live()
         url = 'https://api.github.com/' + path
-        headers = {'Authorization': 'Bearer ' + self.token, 'Accept': 'application/vnd.github+json',
+        token = self.repo_token(path[6:]) if path.startswith('repos/') else self.token
+        headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
                    'Content-Type': 'application/json', 'User-Agent': 'buzz-job-git'}
         req = urllib.request.Request(url, json.dumps(body).encode() if body else None, headers)
         try:

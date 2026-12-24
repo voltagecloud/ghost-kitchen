@@ -440,6 +440,7 @@ with open('calls', 'a') as log:
         jobs = Mock()
         jobs.record.return_value = None
         jobs.Job.return_value.remaining.return_value = 60
+        jobs.Job.return_value.repo = 'https://github.com/voltagecloud/ghost-kitchen'
         denied = {'BUZZ_DENY_ONLY': '1'}
         build = {'BUZZ_WORKER_JOB_REPO': 'fixture'}
         for action, extra, expected in [('run', {}, self.settings), ('run', denied, self.settings),
@@ -484,6 +485,32 @@ class ProjectedProfileFile(unittest.TestCase):
         path.write_text(content)
         path.chmod(mode)
         return path
+
+    def test_merged_owner_credentials(self):
+        github = self.PROFILE['github']
+        self.profile.validate(self.PROFILE)
+        # Replay the manager's merged profiles in one home. Removal must
+        # replace the previous file, even on a return to a legacy profile.
+        home = Path(self.tmp.name)
+        target = home / '.config/buzz-agent/github-owner-tokens.json'
+        for entries in [{'Tee8z': 'github_pat_First', 'other': 'github_pat_Other'},
+                        {'tee8z': 'github_pat_Second', 'other': 'github_pat_Other'},
+                        {'other': 'github_pat_Other'}, {}]:
+            merged = self.PROFILE | {'github': github | {'owner_tokens': entries}} if entries else self.PROFILE
+            self.profile.validate(merged)
+            with (patch.dict(os.environ, {}, clear=True),
+                  patch.object(self.profile, 'verified_profile', return_value=(merged, 'fixture')),
+                  patch.object(self.profile.buzz_env, 'WORKSPACE_HOME', home),
+                  patch.object(self.profile.buzz_env, 'credential_dir', return_value=target.parent),
+                  patch.object(self.profile, 'depot', return_value=None),
+                  patch.object(self.profile, 'configure_models', side_effect=lambda p, env, *a, **kw: env)):
+                env = self.profile.bootstrap(gemini=False)
+            self.assertFalse(any('github_pat_' in value for value in env.values()))
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(target.read_text()),
+                             {name.lower(): value for name, value in entries.items()})
+        with self.assertRaises(self.profile.Refused):
+            self.profile.validate(self.PROFILE | {'github': github | {'owner_tokens': {'tee8z': None}}})
 
     def test_loads_envelope_and_raw_profile_without_spawning_aws(self):
         envelope_path = self.write_secret('envelope.json', json.dumps({'profile': self.PROFILE, 'version_id': 'v42'}), 0o400)

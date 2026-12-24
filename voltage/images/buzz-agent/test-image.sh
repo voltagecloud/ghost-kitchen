@@ -4,6 +4,7 @@
 set -euo pipefail
 IMAGE="${1:-buzz-agent:local}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+python3 -I "$HERE/test-github.py"
 python3 "$HERE/test-silverbullet.py"
 python3 -I "$HERE/test-claude-signin.py"
 python3 -I "$HERE/test-tool-isolation.py"

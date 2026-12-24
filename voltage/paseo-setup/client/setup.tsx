@@ -478,6 +478,24 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
       {!newProfile && isModelField(key) && (presence || removed) && <SettingsAction label={`${removed ? "Remove" : "Keep"} stored ${label}`} actionLabel={removed ? "Keep" : "Remove"} disabled={disabled || !current.profile?.stored} onPress={() => { setRemoveModels(previous => removed ? previous.filter(item => item !== key) : [...previous, key]); onChangeText(""); }} />}
     </SettingsCard>;
   };
+  const removedOwner = credentials.github_owner_token === "CLEAR" ? credentials.github_owner : undefined;
+  const tokenOwners = current.profile?.github_token_owners ?? null;
+  const ownerTokens = <SettingsCard key={`${credentialForm}-owner-tokens`}>
+    <Text accessibilityRole="header" style={textStyle}>Tokens for other GitHub owners</Text>
+    <SettingsRow label="Agents can use a separate fine-grained token for a user or organization. Each save adds, replaces or removes one owner’s token. Stored tokens are never shown." />
+    {!newProfile && <SettingsRow label={`Owners with a stored token: ${tokenOwners === null ? "unavailable" : tokenOwners.join(", ") || "none"}`} />}
+    {!newProfile && tokenOwners?.map(owner => <SettingsAction key={owner} label={`Stored token for ${owner}`} actionLabel="Remove" disabled={disabled || removedOwner === owner}
+      onPress={() => setCredentials(previous => ({ ...previous, github_owner: owner, github_owner_token: "CLEAR" }))} />)}
+    {removedOwner ?
+      <SettingsAction label={`The token for ${removedOwner} will be removed`} actionLabel="Keep" disabled={disabled}
+        onPress={() => setCredentials(({ github_owner, github_owner_token, ...rest }) => rest)} /> :
+      <>
+        <SettingsInput label="Token owner" hint="GitHub user or organization name." initialValue={credentials.github_owner ?? ""} disabled={disabled}
+          onChangeText={value => setCredentials(previous => ({ ...previous, github_owner: value }))} />
+        <SettingsInput label="Owner GitHub token" hint="Adds the token, or replaces the one stored for this owner." initialValue={credentials.github_owner_token ?? ""} secureTextEntry disabled={disabled}
+          onChangeText={value => setCredentials(previous => ({ ...previous, github_owner_token: value }))} />
+      </>}
+  </SettingsCard>;
   const selectedChannel = current.channels.find(
     ({ channel_id }) => channel_id === channelId,
   );
@@ -643,6 +661,7 @@ function SetupSession({ theme, current, stale, refreshStatus }: Pick<PluginSurfa
               ["Register the copied public signing key on GitHub. Choose Signing Key.", "https://github.com/settings/ssh/new"],
             ].map(([label, url]) => <SettingsAction key={label} label={label} actionLabel="Copy provider page link" disabled={disabled} onPress={() => copy(url, "Provider page link copied. Open it in your browser.")} />)}
             {profileFields.filter(([key]) => !key.startsWith("paseo_") && !isModelField(key) && key !== "via_profile").map(renderCredential)}
+            {ownerTokens}
             {newProfile && !sandboxConfig && !credentials.via_profile ?
               <SettingsAction label="Using the built-in Sandbox configuration" actionLabel="Customize Sandbox via"
                 disabled={disabled} onPress={() => setSandboxConfig(true)} /> :

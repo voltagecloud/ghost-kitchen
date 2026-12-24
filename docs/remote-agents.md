@@ -2361,8 +2361,21 @@ schema `voltage/images/buzz-agent/profile.py` validates, or part of it. A partia
 in a section, may be left out, and the stored value is kept. In `models`, a
 string sets a credential and `null` removes it. Setting one of an exclusive
 pair (`openai_api_key` and `codex_access_token`, or `anthropic_api_key` and
-`claude_oauth_token`) removes the other. A `github` section carries both
-`login` and `token`. Enroll Gemini through the manager's named work-account operation. The AWS profile schema rejects Gemini sign-in. On successful profile update, the manager removes the legacy Gemini field written by prerelease builds. If any earlier profile version had a Gemini sign-in, revoke that sign-in at Google before re-enrolling it. AWS version history can remain readable after a profile update.
+`claude_oauth_token`) removes the other. Updating the default GitHub token requires
+both `github.login` and `github.token`. The optional `github.owner_tokens`
+map holds fine-grained tokens for individual repository owners under that
+same login. For example, a partial update may include
+`"github":{"owner_tokens":{"tee8z":"github_pat_EXAMPLE","oldorg":null}}`.
+It sets or replaces one token and removes another, preserving all other
+owners and the default. Names match case-insensitively. Duplicate spellings
+of the same owner in one update are invalid.
+
+Git HTTPS uses the github.com credential path. The gh wrapper uses
+`-R` or `--repo`, then the origin remote. Both fall back to the default
+for an unlisted owner. The Sandbox writes the default and owner map to
+private files in `~/.config/buzz-agent/`, outside checkpoints.
+
+Enroll Gemini through the manager's named work-account operation. The AWS profile schema rejects Gemini sign-in. On successful profile update, the manager removes the legacy Gemini field written by prerelease builds. If any earlier profile version had a Gemini sign-in, revoke that sign-in at Google before re-enrolling it. AWS version history can remain readable after a profile update.
 
 After the authorization steps above, the manager checks, in order:
 
@@ -2381,8 +2394,8 @@ Then, as the request's job, the manager:
 3. Checks that the merged profile passes the port of `profile.py`'s
    `validate()` (`crates/buzz-sandbox-reaper/src/profile.rs`,
    `invalid_profile`).
-4. If the request carries a `github` section, or nothing is stored, checks
-   that `GET <BUZZ_GITHUB_API_URL>/user` with the token reports
+4. Checks that `GET <BUZZ_GITHUB_API_URL>/user` with each supplied token
+   (also every retained token when changing login) reports
    `github.login`, ignoring case (`github_login_mismatch`).
 5. Calls `secretsmanager:PutSecretValue` on the developer's
    `profile_secret_arn` with the merged profile JSON, using the ambient AWS
@@ -2398,11 +2411,13 @@ stored. The summary is:
 ```json
 {"version_id": "<id>", "updated_at": "<RFC 3339>",
  "git": {"name": "<name>", "email": "<email>", "signing_key": true},
- "github": {"login": "<login>", "token": true},
+ "github": {"login": "<login>", "token": true, "token_owners": ["tee8z"]},
  "via": {"profile": true, "op_token": true},
  "models": ["claude_oauth_token"]}
 ```
 
+`github.token_owners` lists owner names without token values. An empty list
+means no extra tokens. Older managers omit this field.
 It names the GitHub login and the Git identity, and only whether each
 credential is present. Replies are encrypted to the owner. Replies, logs and
 refusal messages never contain a credential, except the owner's own Paseo

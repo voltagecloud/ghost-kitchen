@@ -574,3 +574,36 @@ test("the permissions summary never says that switching everything off disables 
   assert.match(can(form), /delegation stays active and your agents’ prompts are unchanged/);
   assert.doesNotMatch(can(form), /do nothing|disabled|stops/);
 });
+
+for (const operation of ["add", "replace", "remove"]) {
+  test(`owner GitHub token: ${operation} one owner without showing the value`, async t => {
+    const form = await setupFixture(t, { github_token_owners: operation === "add" ? [] : ["example-org"] });
+    form.current.gatewayState = "ready";
+    form.current.gateway = { pubkey: "d".repeat(64), admitted: true, permissions: ["channel-create"] };
+    await form.refresh();
+    await form.press("Edit enrollment and credentials");
+    assert.ok(form.row(`Owners with a stored token: ${operation === "add" ? "none" : "example-org"}`));
+    if (operation === "remove") await form.press("Remove", "Stored token for example-org");
+    else {
+      await form.type("Token owner", "Example-Org");
+      assert.equal(form.action("Save credential changes").props.disabled, true);
+      await form.type("Owner GitHub token", "github_pat_fixture");
+    }
+    assert.ok(form.row(`Agent GitHub token for example-org · ${{ add: "set", replace: "replace", remove: "remove" }[operation]}`));
+    assert.doesNotMatch(form.text(), /github_pat_fixture/);
+    await form.press("Save credential changes");
+    assert.deepEqual(form.requests[0].credentials, {
+      github_owner: operation === "remove" ? "example-org" : "Example-Org",
+      github_owner_token: operation === "remove" ? "CLEAR" : "github_pat_fixture",
+    });
+    assert.equal(form.requests[0].update, true);
+  });
+}
+
+test("Keep drops a pending owner token removal", async t => {
+  const form = await setupFixture(t, { github_token_owners: ["example-org"] });
+  await form.press("Remove", "Stored token for example-org");
+  await form.press("Keep", "token for example-org");
+  await form.press("Run setup");
+  assert.deepEqual(form.requests[0].credentials, {});
+});

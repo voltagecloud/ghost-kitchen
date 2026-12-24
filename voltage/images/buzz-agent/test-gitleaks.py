@@ -43,6 +43,9 @@ def findings(files):
             found.setdefault(name, set()).add(finding['RuleID'])
         return found
 
+owner_file = 'github-owner-tokens.json'
+assert owner_file in findings({owner_file: json.dumps({'example': 'github_pat_' + secrets.token_hex(41)})})
+
 def nostr(found):
     return {name: rules for name, rules in found.items()
             if any(rule.startswith('nostr-') for rule in rules)}

@@ -177,7 +177,7 @@ async fn a_verified_profile_is_written_to_the_developers_secret() {
     assert_eq!(response["version_id"], "version-1");
     assert_eq!(
         response["profile"]["github"],
-        json!({"login": "ada-l", "token": true})
+        json!({"login": "ada-l", "token": true, "token_owners": []})
     );
     let written = written.lock().unwrap();
     assert_eq!(written.len(), 1);
@@ -750,7 +750,7 @@ async fn describe_names_what_is_stored_and_no_credential() {
             "version_id": "version-1",
             "updated_at": "2026-10-23T12:00:00Z",
             "git": {"name": "Ada Lovelace", "email": "ada@example.com", "signing_key": true},
-            "github": {"login": "ada-l", "token": true},
+            "github": {"login": "ada-l", "token": true, "token_owners": []},
             "via": {"profile": true, "op_token": true},
             "models": ["anthropic_api_key"],
         }})
@@ -1108,4 +1108,19 @@ async fn enrollment_needs_no_account_store_and_refuses_only_an_unreadable_one() 
         .unwrap()
         .1
         .contains_key(paseo::WORK_ACCOUNTS_KEY));
+}
+
+#[tokio::test]
+async fn every_owner_token_must_match_before_writing() {
+    let (service, written) = enrollment(&[
+        ("ghp_fixtureGitHubTokenDoNotLeak", "ada-l"),
+        ("github_pat_First", "ADA-L"),
+        ("github_pat_Second", "other"),
+    ])
+    .await;
+    let mut sent = profile();
+    sent["github"]["owner_tokens"] = json!({"one":"github_pat_First","two":"github_pat_Second"});
+    let response = service.run(&developer(), sent).await;
+    assert_eq!(response["code"], "github_login_mismatch");
+    assert!(written.lock().unwrap().is_empty());
 }
