@@ -13,6 +13,7 @@ const PROACTIVITY_STATUSES = new Set(["accepted", "declined"]);
 
 export const MEMORY_READ_OPS = [
   "history_search",
+  "persona_history",
   "memory_list",
   "memory_get",
   "memory_hash",
@@ -138,6 +139,20 @@ export function buildMemoryInvocation(operation, args = [], text, owner, recordC
   const expectsText = MEMORY_NEEDS_TEXT.includes(operation);
   if (expectsText !== (text !== undefined)) {
     throw new Error("provide inline text only for memory_set, memory_append, or memory_patch");
+  }
+
+  if (operation === "persona_history") {
+    const [channel, start, end, persona] = args;
+    const date = /^\d{4}-\d{2}-\d{2}$/;
+    if (args.length < 3 || args.length > 4 || !UUID.test(channel) ||
+        !date.test(start) || !date.test(end) || start >= end ||
+        (persona !== undefined && !/^[a-zA-Z0-9][a-zA-Z0-9:_-]{0,127}$/.test(persona))) {
+      throw new Error("persona_history requires [channel UUID, start date, exclusive end date, optional persona ID]");
+    }
+    const flags = ["messages", "persona-history", "--owner", requireOwner(owner),
+      "--channel", channel, "--start", start, "--end", end];
+    if (persona) flags.push("--persona", persona);
+    return ["/usr/local/bin/buzz", flags, undefined];
   }
 
   if (operation === "history_search") {

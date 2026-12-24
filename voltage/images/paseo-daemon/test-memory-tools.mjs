@@ -28,6 +28,7 @@ test("read and write memory operation lists are disjoint and complete", () => {
   }
   assert.deepEqual(MEMORY_READ_OPS, [
     "history_search",
+    "persona_history",
     "memory_list",
     "memory_get",
     "memory_hash",
@@ -317,4 +318,20 @@ test("history_search pins the recording channel and caps the result count", () =
   const config = readFileSync(new URL("./codex-config.toml", import.meta.url), "utf8");
   const env = config.match(/\[mcp_servers\.buzz\][\s\S]*?^env_vars\s*=\s*(\[[^\]]*\])/m);
   assert.ok(JSON.parse(env[1]).includes("BUZZ_PASEO_RECORD_CHANNEL"));
+});
+
+test("persona_history pins the owner and requires a channel and ordered date range", () => {
+  const range = [CHANNEL, "2026-07-01", "2026-10-01"];
+  const read = (args) => buildMemoryInvocation("persona_history", args, undefined, OWNER);
+  const base = ["messages", "persona-history", "--owner", OWNER,
+    "--channel", CHANNEL, "--start", range[1], "--end", range[2]];
+  assert.deepEqual(read(range), ["/usr/local/bin/buzz", base, undefined]);
+  assert.deepEqual(read([...range, "builtin:tyr"]), [
+    "/usr/local/bin/buzz", [...base, "--persona", "builtin:tyr"], undefined,
+  ]);
+  assert.throws(() => buildMemoryInvocation("persona_history", range), /owner/);
+  for (const invalid of [[], ["*", ...range.slice(1)], [CHANNEL, range[2], range[1]],
+    [CHANNEL, range[1], range[1]], [...range, "--owner"], [...range, "tyr", OWNER]]) {
+    assert.throws(() => read(invalid), /persona_history/);
+  }
 });

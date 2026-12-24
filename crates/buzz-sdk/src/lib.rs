@@ -20,6 +20,7 @@ pub mod job_events;
 pub mod mentions;
 pub mod nip_oa;
 pub mod paseo;
+pub mod persona_history;
 pub mod progress;
 pub mod sharing;
 pub mod thread_control;

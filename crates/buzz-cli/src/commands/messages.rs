@@ -1,4 +1,6 @@
+mod persona_history;
 mod transcript;
+pub use persona_history::PersonaHistory;
 
 use buzz_sdk::{DeleteMessageOptions, DiffMeta, ThreadRef, VoteDirection};
 use nostr::PublicKey;
@@ -1227,6 +1229,10 @@ pub async fn dispatch(
                 format,
             )
             .await
+        }
+        MessagesCmd::PersonaHistory(request) => {
+            println!("{}", request.read(client).await?);
+            Ok(())
         }
         MessagesCmd::Search {
             channel,

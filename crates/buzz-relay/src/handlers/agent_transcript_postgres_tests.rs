@@ -20,6 +20,7 @@ use crate::state::AppState;
 
 fn payload(root: EventId) -> TranscriptPayload {
     TranscriptPayload {
+        persona: None,
         triggering_event_ids: vec![],
         v: 1,
         turn_id: "turn-1".into(),

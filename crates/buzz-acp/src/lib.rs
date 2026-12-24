@@ -22,6 +22,7 @@ mod job_env;
 mod job_events;
 mod job_notifications;
 mod observer;
+mod persona_review;
 mod pool;
 mod pool_lifecycle;
 mod progress;

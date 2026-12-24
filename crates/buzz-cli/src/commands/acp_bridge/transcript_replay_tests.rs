@@ -22,6 +22,7 @@ fn root(ids: &Ids) -> Event {
 
 fn payload(root: EventId) -> TranscriptPayload {
     TranscriptPayload {
+        persona: None,
         triggering_event_ids: vec![],
         v: 1,
         turn_id: "turn-replay".into(),

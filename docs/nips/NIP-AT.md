@@ -124,11 +124,19 @@ that part's slice. A reader joins the slices in part order.
 | `v` | `1`. Readers reject other versions. |
 | `turn_seq` | Increases within one harness process. Order turns by `started_at`, then `turn_seq`. |
 | `stop_reason` | The ACP stop reason of the turn's last prompt (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`). It is `error` when that prompt got an error or no answer, and `unknown` for a malformed value. 1 to 32 bytes of `a-z` and `_`. |
+| `persona` | Optional agent-reported assignment at turn start. Includes the owner pubkey (`owner`), linked `persona_id`, signed kind 30177 ID (`assignment_event`) and, when visible, kind 30175 ID (`definition_event`). Keys and event IDs use lowercase hex. This field stays inside the ciphertext. |
 | `usage` | Numeric token counts from the last prompt's response. Each field is a non-negative integer, and is omitted when the agent did not report it. Other fields, such as cost, are dropped. |
 | `context` | `size` and `used` from the turn's latest ACP `usage_update`. |
 | `workspace` | At most 16 entries. See [Workspace](#workspace). |
 | `omitted` | The number of updates dropped to fit the size limits. See [Size limits](#size-limits). |
 | `updates` | Items whose `sessionUpdate` is `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, or `plan`. Tool items have a non-empty string `toolCallId`. |
+
+The harness checks owner signatures and coordinates and skips heads whose
+timestamp is at or after turn start. A missing assignment leaves the turn
+unattributed. The definition ID names the visible projection. Launch
+overrides may change the effective instructions. Readers use this snapshot
+for historical grouping only. It confers no access to the referenced
+events, the channel, or a different agent's private memory.
 
 Readers MUST ignore unknown fields.
 

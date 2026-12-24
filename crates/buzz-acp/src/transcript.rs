@@ -13,6 +13,7 @@
 //! drops in the payload's `omitted`. Known secret values are redacted before
 //! anything is recorded ([`Secrets`]). See `docs/nips/NIP-AT.md`.
 
+mod persona;
 mod secrets;
 
 pub(crate) use secrets::{redact_oauth_value, Secrets};
@@ -748,10 +749,19 @@ struct TurnMeta {
 pub(crate) struct TurnTranscript {
     recorder: SharedRecorder,
     sink: Option<Sink>,
+    persona: Option<persona::Lookup>,
     meta: TurnMeta,
 }
 
 impl TurnTranscript {
+    /// Only read the assignment once dispatch has admitted the turn.
+    pub(crate) fn record_persona(&mut self) {
+        if let Some(sink) = &self.sink {
+            self.persona
+                .get_or_insert_with(|| persona::start(sink, &self.meta.started_at));
+        }
+    }
+
     /// Start recording a thread turn into `acp`. Returns `None` (records
     /// nothing) for turns without a thread root or channel, or without an
     /// owner to encrypt to.
@@ -771,6 +781,7 @@ impl TurnTranscript {
         acp.set_transcript(Some(Arc::clone(&recorder)));
         Some(Self {
             recorder,
+            persona: None,
             sink: Some(sink),
             meta: TurnMeta {
                 triggering_event_ids,
@@ -800,12 +811,13 @@ impl Drop for TurnTranscript {
             return;
         };
         let meta = self.meta.clone();
+        let persona = self.persona.take();
         // Tracked, so harness shutdown waits for it within its grace period.
         let tasks = sink.tasks.clone();
         tasks.spawn_on(
             async move {
                 let turn_id = meta.turn_id.clone();
-                if tokio::time::timeout(PUBLISH_TIMEOUT, publish(sink, meta, finished))
+                if tokio::time::timeout(PUBLISH_TIMEOUT, publish(sink, meta, finished, persona))
                     .await
                     .is_err()
                 {
@@ -818,8 +830,14 @@ impl Drop for TurnTranscript {
     }
 }
 
-async fn publish(sink: Sink, meta: TurnMeta, finished: FinishedTurn) {
+async fn publish(
+    sink: Sink,
+    meta: TurnMeta,
+    finished: FinishedTurn,
+    lookup: Option<persona::Lookup>,
+) {
     let header = TranscriptPayload {
+        persona: persona::resolve(lookup).await,
         triggering_event_ids: meta.triggering_event_ids.clone(),
         v: PAYLOAD_VERSION,
         turn_id: meta.turn_id.clone(),
