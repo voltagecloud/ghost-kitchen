@@ -120,20 +120,22 @@ pub const KIND_PUSH_LEASE: u32 = 30350;
 /// plus exact public projection bindings. See `docs/nips/NIP-PMA.md`.
 pub const KIND_PRIVATE_MANAGED_AGENT: u32 = 30179;
 
+// Backing storage for AUTHOR_ONLY_KINDS, sized and filled from the registry.
+const AUTHOR_ONLY_COUNT: usize = count_matching(DescriptorFilter::AuthorOnly);
+const AUTHOR_ONLY_KINDS_ARR: [u32; AUTHOR_ONLY_COUNT] =
+    collect_matching::<AUTHOR_ONLY_COUNT>(DescriptorFilter::AuthorOnly);
+
 /// Kinds whose stored events are readable only by their author.
+///
+/// Derived at compile time from [`KIND_DESCRIPTORS`]
+/// (`capabilities.author_only`), the single source of truth for every kind
+/// capability. Ascending by kind; every consumer treats it as a set.
 ///
 /// The relay must never reveal the existence, count, tags, content, schedule,
 /// or search matches of these events to anyone but the authenticated author.
 /// Shared across the ingest write path (NIP-ER `not_before` validation) and the
 /// read path (REQ/COUNT/subscription author-only filtering).
-///
-/// Currently a tiny linear set. If this grows past ~4 kinds, convert to a
-/// compile-time bitset or sorted array with binary search for hot-path use.
-pub const AUTHOR_ONLY_KINDS: &[u32] = &[
-    KIND_EVENT_REMINDER,
-    KIND_PUSH_LEASE,
-    KIND_PRIVATE_MANAGED_AGENT,
-];
+pub const AUTHOR_ONLY_KINDS: &[u32] = &AUTHOR_ONLY_KINDS_ARR;
 
 /// Returns `true` if the event is readable only by its author: an
 /// [`AUTHOR_ONLY_KINDS`] event, or a NIP-09 deletion whose `k` tag names one.
@@ -172,10 +174,18 @@ fn parse_canonical_u32(value: &str) -> Option<u32> {
     value.parse::<u32>().ok()
 }
 
+// Backing storage for RESULT_GATED_KINDS, sized and filled from the registry.
+const RESULT_GATED_COUNT: usize = count_matching(DescriptorFilter::ResultGated);
+const RESULT_GATED_KINDS_ARR: [u32; RESULT_GATED_COUNT] =
+    collect_matching::<RESULT_GATED_COUNT>(DescriptorFilter::ResultGated);
+
 /// Kinds that require a result-level read gate beyond the filter-layer
 /// `#p` check: even a reader who knows an event id MUST match the event's
 /// `#p` tag to receive the event. This closes the kindless `{ids:[…]}` read
 /// path for events whose existence must not be leaked.
+///
+/// Derived at compile time from [`KIND_DESCRIPTORS`]
+/// (`capabilities.result_gated`), the single source of truth.
 ///
 /// Membership notices (44100/44101) are here because the relay signs them, so
 /// their id is not author-bound, and they name the target, the channel and
@@ -185,25 +195,18 @@ fn parse_canonical_u32(value: &str) -> Option<u32> {
 /// exemption, `reader_authorized_for_event` (WS/HTTP history, push), live
 /// fan-out (same pod and Redis), and the COUNT fallback
 /// (`filter_can_match_result_gated_kinds`).
-pub const RESULT_GATED_KINDS: &[u32] = &[
-    KIND_DM_VISIBILITY,
-    KIND_AGENT_TURN_METRIC,
-    // NIP-AT: a transcript's cleartext envelope names its thread and channel,
-    // so knowing its id is not authorization.
-    KIND_AGENT_SESSION_TRANSCRIPT,
-    KIND_MEMBER_ADDED_NOTIFICATION,
-    KIND_MEMBER_REMOVED_NOTIFICATION,
-    // Sandbox session control events carry agent keys and launch secrets as
-    // ciphertext. Their ids are not secret (a reply names its request in an
-    // `e` tag), so knowing one is not authorization.
-    KIND_SANDBOX_SESSION_CONTROL,
-    // Scoped job events name a kitchen, run, session, attempt and project in
-    // cleartext tags; knowing an event id is not authorization to see them.
-    KIND_SCOPED_JOB_EVENT,
-];
+pub const RESULT_GATED_KINDS: &[u32] = &RESULT_GATED_KINDS_ARR;
+
+// Backing storage for P_GATED_KINDS, sized and filled from the registry.
+const P_GATED_COUNT: usize = count_matching(DescriptorFilter::PGated);
+const P_GATED_KINDS_ARR: [u32; P_GATED_COUNT] =
+    collect_matching::<P_GATED_COUNT>(DescriptorFilter::PGated);
 
 /// Kinds whose stored events have `#p`-bound read access — readable only by
 /// subscribers whose pubkey appears in the event's `#p` tag.
+///
+/// Derived at compile time from [`KIND_DESCRIPTORS`]
+/// (`capabilities.p_gated`), the single source of truth.
 ///
 /// The relay enforces this at the filter layer (`p_gated_filters_authorized`):
 /// a REQ that can match any kind in this set is closed unless the filter's
@@ -219,31 +222,20 @@ pub const RESULT_GATED_KINDS: &[u32] = &[
 /// Ephemeral kinds (20000–29999, e.g. [`KIND_AGENT_OBSERVER_FRAME`]) are
 /// included for filter-layer enforcement but are never stored, so the
 /// storage-layer search defense does not apply to them.
-pub const P_GATED_KINDS: &[u32] = &[
-    KIND_AGENT_OBSERVER_FRAME,
-    KIND_MEMBER_ADDED_NOTIFICATION,
-    KIND_MEMBER_REMOVED_NOTIFICATION,
-    KIND_GIFT_WRAP,
-    KIND_DM_VISIBILITY,
-    // NIP-AM: agent turn metrics are encrypted to the owner and must not be
-    // readable by any unauthenticated or non-owner party, including via `ids`
-    // filters — see NIP-AM §Relay Behavior.
-    KIND_AGENT_TURN_METRIC,
-    // NIP-AT: agent session transcripts are encrypted to one recipient each
-    // (the owner or a live gateway); only that recipient may read them, even
-    // by `ids`.
-    KIND_AGENT_SESSION_TRANSCRIPT,
-    // Only the `p`-tagged provider or session manager may see that a request
-    // or reply exists.
-    KIND_SANDBOX_SESSION_CONTROL,
-    // Only the `p`-tagged controller owner or producer may see that a scoped
-    // job event or its acknowledgement exists.
-    KIND_SCOPED_JOB_EVENT,
-];
+pub const P_GATED_KINDS: &[u32] = &P_GATED_KINDS_ARR;
+
+// Backing storage for CIPHERTEXT_ONLY_P_GATED_KINDS, from the registry.
+const CIPHERTEXT_P_GATED_COUNT: usize = count_matching(DescriptorFilter::CiphertextOnlyPGated);
+const CIPHERTEXT_P_GATED_ARR: [u32; CIPHERTEXT_P_GATED_COUNT] =
+    collect_matching::<CIPHERTEXT_P_GATED_COUNT>(DescriptorFilter::CiphertextOnlyPGated);
 
 /// Stored [`P_GATED_KINDS`] exempt from the NULL `search_tsv` rule because
 /// relay ingest admits them only with NIP-44 v2 ciphertext content (base64,
 /// version byte `0x02`, NIP-44 length bounds).
+///
+/// Derived at compile time from [`KIND_DESCRIPTORS`]
+/// (`capabilities.p_gated && capabilities.ciphertext_only`), the single
+/// source of truth.
 ///
 /// Indexing such content tokenizes base64 ciphertext, which reveals nothing
 /// about the plaintext, so the kind needs no `search_tsv` schema change (a
@@ -251,7 +243,7 @@ pub const P_GATED_KINDS: &[u32] = &[
 /// `docs/database.md`). The filter-level `#p` gate still guards every read.
 /// Ingest enforces the content rule for every kind listed here, so adding a
 /// kind here is what makes the exemption safe.
-pub const CIPHERTEXT_ONLY_P_GATED_KINDS: &[u32] = &[KIND_AGENT_SESSION_TRANSCRIPT];
+pub const CIPHERTEXT_ONLY_P_GATED_KINDS: &[u32] = &CIPHERTEXT_P_GATED_ARR;
 
 /// NIP-AP: Agent Persona (parameterized replaceable, owner-authored).
 ///
@@ -280,7 +272,15 @@ pub const CIPHERTEXT_ONLY_P_GATED_KINDS: &[u32] = &[KIND_AGENT_SESSION_TRANSCRIP
 /// or more than one `shared` tag) so no ambiguous heads can exist.
 pub const KIND_PERSONA: u32 = 30175;
 
+// Backing storage for SHARED_GATED_KINDS, sized and filled from the registry.
+const SHARED_GATED_COUNT: usize = count_matching(DescriptorFilter::SharedGated);
+const SHARED_GATED_KINDS_ARR: [u32; SHARED_GATED_COUNT] =
+    collect_matching::<SHARED_GATED_COUNT>(DescriptorFilter::SharedGated);
+
 /// Kinds that use the author-only-unless-shared read model.
+///
+/// Derived at compile time from [`KIND_DESCRIPTORS`]
+/// (`capabilities.shared_gated`), the single source of truth.
 ///
 /// Events of these kinds may only be delivered to foreign readers when the
 /// event carries exactly `["shared", "true"]`. Every relay read chokepoint
@@ -297,12 +297,15 @@ pub const KIND_PERSONA: u32 = 30175;
 /// `KIND_TEAM` (30176) is deliberately NOT a member. Its writers never emit
 /// `shared`, so catalog opt-in semantics do not describe it; it needs
 /// owner-private read semantics instead, which is a separate change.
-pub const SHARED_GATED_KINDS: &[u32] = &[KIND_PERSONA, KIND_TEAM_CATALOG];
+pub const SHARED_GATED_KINDS: &[u32] = &SHARED_GATED_KINDS_ARR;
 
 /// Returns `true` if `kind` uses the author-only-unless-shared read model
-/// (see [`SHARED_GATED_KINDS`]).
-pub fn is_shared_gated_kind(kind: u32) -> bool {
-    SHARED_GATED_KINDS.contains(&kind)
+/// (see [`SHARED_GATED_KINDS`] and [`KIND_DESCRIPTORS`]).
+pub const fn is_shared_gated_kind(kind: u32) -> bool {
+    match descriptor(kind) {
+        Some(desc) => desc.capabilities.shared_gated,
+        None => false,
+    }
 }
 
 /// Returns `true` if the event is a shared-gated kind AND the requester is NOT
@@ -827,157 +830,10 @@ pub const KIND_PASEO_WORKSPACE_APPROVAL: u32 = 40719;
 // Outside the ephemeral range for the same reason as the approval above.
 pub const KIND_PASEO_DELEGATED_CHANNEL_ACTION: u32 = 40720;
 
-/// All registered kind constants — used for duplicate detection and iteration.
-pub const ALL_KINDS: &[u32] = &[
-    KIND_DISPATCH_CONTROL,
-    KIND_PROFILE,
-    KIND_TEXT_NOTE,
-    KIND_CONTACT_LIST,
-    KIND_MUTE_LIST,
-    KIND_PIN_LIST,
-    KIND_NIP65_RELAY_LIST_METADATA,
-    KIND_BOOKMARK_LIST,
-    KIND_EMOJI_LIST,
-    KIND_FOLLOW_SET,
-    KIND_BOOKMARK_SET,
-    KIND_EMOJI_SET,
-    KIND_CHANNEL_METADATA,
-    KIND_DELETION,
-    KIND_REACTION,
-    KIND_GIFT_WRAP,
-    KIND_FILE_METADATA,
-    KIND_AGENT_PROFILE,
-    KIND_AGENT_ENGRAM,
-    KIND_EVENT_REMINDER,
-    KIND_PERSONA,
-    KIND_TEAM,
-    KIND_MANAGED_AGENT,
-    KIND_AGENT_CHANNEL_GRANT,
-    KIND_AGENT_GATEWAY_DELEGATION,
-    KIND_SHARED_MEMORY,
-    KIND_AGENT_SHARING_CHOICE,
-    KIND_TEAM_CATALOG,
-    KIND_PRIVATE_MANAGED_AGENT,
-    KIND_REPORT,
-    KIND_PRODUCT_FEEDBACK,
-    KIND_NIP29_PUT_USER,
-    KIND_NIP29_REMOVE_USER,
-    KIND_NIP29_EDIT_METADATA,
-    KIND_NIP29_DELETE_EVENT,
-    KIND_NIP29_CREATE_GROUP,
-    KIND_NIP29_DELETE_GROUP,
-    KIND_NIP29_CREATE_INVITE,
-    KIND_NIP29_JOIN_REQUEST,
-    KIND_NIP29_LEAVE_REQUEST,
-    KIND_MODERATION_BAN,
-    KIND_MODERATION_UNBAN,
-    KIND_MODERATION_TIMEOUT,
-    KIND_MODERATION_UNTIMEOUT,
-    KIND_MODERATION_RESOLVE_REPORT,
-    RELAY_ADMIN_ADD_MEMBER,
-    RELAY_ADMIN_REMOVE_MEMBER,
-    RELAY_ADMIN_CHANGE_ROLE,
-    RELAY_ADMIN_SET_WORKSPACE_PROFILE,
-    KIND_NIP43_MEMBERSHIP_LIST,
-    KIND_NIP43_MEMBER_ADDED,
-    KIND_NIP43_MEMBER_REMOVED,
-    KIND_NIP43_LEAVE_REQUEST,
-    KIND_IA_ARCHIVE_REQUEST,
-    KIND_IA_UNARCHIVE_REQUEST,
-    KIND_IA_ARCHIVED,
-    KIND_IA_UNARCHIVED,
-    KIND_IA_ARCHIVED_LIST,
-    KIND_NIP29_GROUP_METADATA,
-    KIND_NIP29_GROUP_ADMINS,
-    KIND_NIP29_GROUP_MEMBERS,
-    KIND_NIP29_GROUP_ROLES,
-    KIND_THREAD_SUMMARY,
-    KIND_WINDOW_BOUNDS,
-    KIND_THREAD_WINDOW_BOUNDS,
-    KIND_PRESENCE_UPDATE,
-    KIND_TYPING_INDICATOR,
-    KIND_AGENT_PRESENCE,
-    KIND_HUDDLE_REACTION,
-    KIND_BLOSSOM_AUTH,
-    KIND_OPERATOR_LISTENER_REGISTRATION,
-    KIND_PAIRING,
-    KIND_AGENT_OBSERVER_FRAME,
-    KIND_SANDBOX_SESSION_CONTROL,
-    KIND_SCOPED_JOB_EVENT,
-    KIND_HTTP_AUTH,
-    KIND_STREAM_MESSAGE,
-    KIND_STREAM_MESSAGE_V2,
-    KIND_STREAM_MESSAGE_EDIT,
-    KIND_STREAM_MESSAGE_PINNED,
-    KIND_STREAM_MESSAGE_BOOKMARKED,
-    KIND_STREAM_MESSAGE_SCHEDULED,
-    KIND_STREAM_REMINDER,
-    KIND_STREAM_MESSAGE_DIFF,
-    KIND_CANVAS,
-    KIND_SYSTEM_MESSAGE,
-    KIND_CHANNEL_SUMMARY,
-    KIND_PRESENCE_SNAPSHOT,
-    KIND_DM_VISIBILITY,
-    KIND_TEAM_AGENT_STATUS,
-    KIND_DM_OPEN,
-    KIND_DM_ADD_MEMBER,
-    KIND_DM_HIDE,
-    KIND_DM_CREATED,
-    KIND_JOB_REQUEST,
-    KIND_JOB_ACCEPTED,
-    KIND_JOB_PROGRESS,
-    KIND_JOB_RESULT,
-    KIND_JOB_CANCEL,
-    KIND_JOB_ERROR,
-    KIND_MEMBER_ADDED_NOTIFICATION,
-    KIND_MEMBER_REMOVED_NOTIFICATION,
-    KIND_AGENT_TURN_METRIC,
-    KIND_AGENT_SESSION_TRANSCRIPT,
-    KIND_WORKFLOW_DEF,
-    KIND_LONG_FORM,
-    KIND_USER_STATUS,
-    KIND_READ_STATE,
-    KIND_FORUM_POST,
-    KIND_ARTIFACT,
-    KIND_ARTIFACT_REMOVAL,
-    KIND_FORUM_VOTE,
-    KIND_FORUM_COMMENT,
-    KIND_WORKFLOW_TRIGGER,
-    KIND_APPROVAL_GRANT,
-    KIND_APPROVAL_DENY,
-    KIND_WORKFLOW_TRIGGERED,
-    KIND_WORKFLOW_STEP_STARTED,
-    KIND_WORKFLOW_STEP_COMPLETED,
-    KIND_WORKFLOW_STEP_FAILED,
-    KIND_WORKFLOW_COMPLETED,
-    KIND_WORKFLOW_FAILED,
-    KIND_WORKFLOW_CANCELLED,
-    KIND_WORKFLOW_APPROVAL_REQUESTED,
-    KIND_WORKFLOW_APPROVAL_GRANTED,
-    KIND_WORKFLOW_APPROVAL_DENIED,
-    KIND_AUDIT_ENTRY,
-    KIND_HUDDLE_STARTED,
-    KIND_HUDDLE_PARTICIPANT_JOINED,
-    KIND_HUDDLE_PARTICIPANT_LEFT,
-    KIND_HUDDLE_ENDED,
-    KIND_HUDDLE_LIVENESS,
-    KIND_HUDDLE_GUIDELINES,
-    KIND_MEDIA_UPLOAD,
-    KIND_GIT_REPO_ANNOUNCEMENT,
-    KIND_GIT_REPO_STATE,
-    KIND_GIT_PATCH,
-    KIND_GIT_PULL_REQUEST,
-    KIND_GIT_PR_UPDATE,
-    KIND_GIT_ISSUE,
-    KIND_GIT_STATUS_OPEN,
-    KIND_GIT_STATUS_MERGED,
-    KIND_GIT_STATUS_CLOSED,
-    KIND_GIT_STATUS_DRAFT,
-    KIND_PROJECT,
-    KIND_PASEO_WORKSPACE_APPROVAL,
-    KIND_PASEO_DELEGATED_CHANNEL_ACTION,
-    KIND_INTEGRATION_RECORD,
-];
+/// All registered kinds in numeric order, including challenge-only kinds.
+/// Membership describes registration and does not imply persistence.
+pub const ALL_KINDS: &[u32] =
+    &collect_matching::<{ KIND_DESCRIPTORS.len() }>(DescriptorFilter::All);
 
 /// Returns `true` if `kind` is in the ephemeral range (20000–29999).
 pub const fn is_ephemeral(kind: u32) -> bool {
@@ -1000,20 +856,25 @@ pub const fn is_parameterized_replaceable(kind: u32) -> bool {
 
 /// Returns `true` if `kind` is a workflow execution event (46001–46012).
 /// These must not trigger workflows (prevents infinite loops).
+///
+/// This stays a range rather than a [`KIND_DESCRIPTORS`] lookup: 46008 and
+/// 46009 are unallocated holes inside the reserved band, and an event of
+/// either must keep being treated as workflow output. The registry's
+/// [`KindFamily::WorkflowExecution`] entries are pinned to this range by
+/// `workflow_execution_family_matches_reserved_range`.
 pub const fn is_workflow_execution_kind(kind: u32) -> bool {
     kind >= KIND_WORKFLOW_TRIGGERED && kind <= KIND_WORKFLOW_APPROVAL_DENIED
 }
 
 /// Returns `true` if `kind` is a NIP-43 relay membership admin command (9030–9032)
 /// or the Buzz workspace-profile admin command (9033).
+///
+/// Derived from [`KIND_DESCRIPTORS`] (`KindFamily::RelayAdmin`).
 pub const fn is_relay_admin_kind(kind: u32) -> bool {
-    matches!(
-        kind,
-        RELAY_ADMIN_ADD_MEMBER
-            | RELAY_ADMIN_REMOVE_MEMBER
-            | RELAY_ADMIN_CHANGE_ROLE
-            | RELAY_ADMIN_SET_WORKSPACE_PROFILE
-    )
+    match descriptor(kind) {
+        Some(desc) => matches!(desc.family, KindFamily::RelayAdmin),
+        None => false,
+    }
 }
 
 /// Returns `true` if `kind` is a NIP-IA identity archival request (9035–9036).
@@ -1026,17 +887,13 @@ pub const fn is_identity_archive_request_kind(kind: u32) -> bool {
 }
 
 /// Returns `true` if `kind` is a Buzz command kind that requires transactional execution.
+///
+/// Derived from [`KIND_DESCRIPTORS`] (`KindFamily::Command`).
 pub const fn is_command_kind(kind: u32) -> bool {
-    matches!(
-        kind,
-        KIND_WORKFLOW_DEF
-            | KIND_DM_OPEN
-            | KIND_DM_ADD_MEMBER
-            | KIND_DM_HIDE
-            | KIND_WORKFLOW_TRIGGER
-            | KIND_APPROVAL_GRANT
-            | KIND_APPROVAL_DENY
-    )
+    match descriptor(kind) {
+        Some(desc) => matches!(desc.family, KindFamily::Command),
+        None => false,
+    }
 }
 
 /// NIP-85 relay-signed NIP-FI verified profile (output only).
@@ -1044,19 +901,13 @@ pub const KIND_VERIFIED_PROFILE: u32 = 30382;
 
 /// Returns `true` if `kind` may only be authored by the relay.
 /// Client submission of these kinds must be rejected.
+///
+/// Derived from [`KIND_DESCRIPTORS`] (`capabilities.relay_only`).
 pub const fn is_relay_only_kind(kind: u32) -> bool {
-    matches!(
-        kind,
-        KIND_VERIFIED_PROFILE
-            | KIND_ARTIFACT_REMOVAL
-            | KIND_NIP43_MEMBERSHIP_LIST
-            | KIND_CHANNEL_SUMMARY
-            | KIND_PRESENCE_SNAPSHOT
-            | KIND_DM_VISIBILITY
-            | KIND_THREAD_SUMMARY
-            | KIND_WINDOW_BOUNDS
-            | KIND_THREAD_WINDOW_BOUNDS
-    )
+    match descriptor(kind) {
+        Some(desc) => desc.capabilities.relay_only,
+        None => false,
+    }
 }
 
 /// Extract the kind from a nostr Event as u32.
@@ -1070,6 +921,590 @@ pub fn event_kind_u32(event: &nostr::Event) -> u32 {
 pub fn event_kind_i32(event: &nostr::Event) -> i32 {
     event.kind.as_u16() as i32
 }
+
+// ---------------------------------------------------------------------------
+// Kind registry
+//
+// `KIND_DESCRIPTORS` is the single source of truth for every per-kind
+// capability list in this module. The public slices and predicates above are
+// derived from it (at compile time where const-eval allows) or pinned against
+// it by the tests at the end of this file, so a capability can only be added
+// or removed in one place.
+// ---------------------------------------------------------------------------
+
+/// Structural family of a kind: the protocol area it belongs to.
+///
+/// A family answers "what kind of thing is this", not "who may read it"; read
+/// gates live in [`KindCapabilities`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KindFamily {
+    /// Ordinary stored event with no more specific family.
+    Regular,
+    /// NIP-01 replaceable kind (0, 3, 41, 10000–19999).
+    Replaceable,
+    /// NIP-33 parameterized replaceable kind with no more specific family.
+    ParameterizedReplaceable,
+    /// Ephemeral kind (20000–29999) with no more specific family.
+    Ephemeral,
+    /// Channel stream message, a derivative of one, or a channel sidecar.
+    Stream,
+    /// NIP-29 group management command or group state snapshot.
+    Group,
+    /// NIP-43 relay membership admin command (see [`is_relay_admin_kind`]).
+    RelayAdmin,
+    /// Community membership record, request, or notice.
+    Membership,
+    /// NIP-IA identity archival request or record.
+    IdentityArchive,
+    /// Report or moderation command.
+    Moderation,
+    /// Buzz command kind requiring transactional execution (see
+    /// [`is_command_kind`]).
+    Command,
+    /// Workflow execution event (see [`is_workflow_execution_kind`]).
+    WorkflowExecution,
+    /// Agent job protocol event.
+    Job,
+    /// Forum post, vote, comment, or artifact.
+    Forum,
+    /// Huddle lifecycle or reaction event.
+    Huddle,
+    /// NIP-34 / NIP-MP git collaboration event.
+    Git,
+    /// Agent identity, memory, session, or telemetry event.
+    Agent,
+    /// Hosted-Paseo gateway command committed as one relay write.
+    Gateway,
+    /// Not present in [`KIND_DESCRIPTORS`].
+    Unknown,
+}
+
+/// How the relay labels a kind in its metrics.
+///
+/// Metric labels are a published output: dashboards match the exact strings,
+/// and an unbounded label explodes cardinality. The registry pins which kinds
+/// carry their own number and which fold into the shared bucket, so moving an
+/// entry between these variants is a deliberate, reviewable change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricLabel {
+    /// The kind's own decimal value is the label.
+    Numeric,
+    /// Folded into the shared bucket that bounds label cardinality.
+    Other,
+}
+
+/// Read-gate and storage capabilities of one kind.
+///
+/// [`KIND_DESCRIPTORS`] is the single source of truth for every field here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KindCapabilities {
+    /// Readable only by the event's author — see [`AUTHOR_ONLY_KINDS`].
+    pub author_only: bool,
+    /// Needs a result-level `#p` gate — see [`RESULT_GATED_KINDS`].
+    pub result_gated: bool,
+    /// Filter-layer `#p`-bound read access — see [`P_GATED_KINDS`].
+    pub p_gated: bool,
+    /// Ingest admits only NIP-44 v2 ciphertext content, which is what makes
+    /// the search exemption safe — see [`CIPHERTEXT_ONLY_P_GATED_KINDS`].
+    pub ciphertext_only: bool,
+    /// Author-only unless the event carries `["shared", "true"]` — see
+    /// [`SHARED_GATED_KINDS`].
+    pub shared_gated: bool,
+    /// Only the relay may author it — see [`is_relay_only_kind`].
+    pub relay_only: bool,
+    /// Stored content is indexed into `search_tsv`. `false` mirrors the
+    /// NULL-tsvector `kind IN (…)` list in
+    /// `schema/tables/public/events.sql`.
+    pub search_indexed: bool,
+    /// Covered by the legacy-writer push rollback gate in
+    /// `migrations/0059_push_rollback_gate.sql`.
+    pub push_gated: bool,
+    /// Carries a canonical channel roster snapshot, fenced by
+    /// `schema/functions/guard_channel_roster_snapshot.sql`.
+    pub roster_snapshot: bool,
+}
+
+impl KindCapabilities {
+    /// An ordinary kind: no read gate, indexed for search, no SQL fence.
+    const PLAIN: Self = Self {
+        author_only: false,
+        result_gated: false,
+        p_gated: false,
+        ciphertext_only: false,
+        shared_gated: false,
+        relay_only: false,
+        search_indexed: true,
+        push_gated: false,
+        roster_snapshot: false,
+    };
+}
+
+/// One registry entry: everything this module knows about a kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KindDescriptor {
+    /// The NIP-01 kind number.
+    pub kind: u32,
+    /// Stable snake_case name, unique across the registry.
+    pub name: &'static str,
+    /// Structural family.
+    pub family: KindFamily,
+    /// Read-gate and storage capabilities.
+    pub capabilities: KindCapabilities,
+    /// How the relay labels this kind in metrics.
+    pub metric_label: MetricLabel,
+    /// The earlier kind for the same event type. Both versions stay readable.
+    /// Each protocol chooses which kind to write.
+    pub supersedes: Option<u32>,
+}
+
+impl KindDescriptor {
+    /// A plain entry. The builders below name the exceptions, so a reader sees
+    /// only what is unusual about a kind.
+    const fn new(kind: u32, name: &'static str, family: KindFamily, metric: MetricLabel) -> Self {
+        Self {
+            kind,
+            name,
+            family,
+            capabilities: KindCapabilities::PLAIN,
+            metric_label: metric,
+            supersedes: None,
+        }
+    }
+
+    /// Marks [`KindCapabilities::author_only`].
+    const fn author_only(mut self) -> Self {
+        self.capabilities.author_only = true;
+        self
+    }
+
+    /// Marks [`KindCapabilities::result_gated`].
+    const fn result_gated(mut self) -> Self {
+        self.capabilities.result_gated = true;
+        self
+    }
+
+    /// Marks [`KindCapabilities::p_gated`].
+    const fn p_gated(mut self) -> Self {
+        self.capabilities.p_gated = true;
+        self
+    }
+
+    /// Marks [`KindCapabilities::ciphertext_only`].
+    const fn ciphertext_only(mut self) -> Self {
+        self.capabilities.ciphertext_only = true;
+        self
+    }
+
+    /// Marks [`KindCapabilities::shared_gated`].
+    const fn shared_gated(mut self) -> Self {
+        self.capabilities.shared_gated = true;
+        self
+    }
+
+    /// Marks [`KindCapabilities::relay_only`].
+    const fn relay_only(mut self) -> Self {
+        self.capabilities.relay_only = true;
+        self
+    }
+
+    /// Clears [`KindCapabilities::search_indexed`].
+    const fn search_excluded(mut self) -> Self {
+        self.capabilities.search_indexed = false;
+        self
+    }
+
+    /// Marks [`KindCapabilities::push_gated`].
+    const fn push_gated(mut self) -> Self {
+        self.capabilities.push_gated = true;
+        self
+    }
+
+    /// Marks [`KindCapabilities::roster_snapshot`].
+    const fn roster_snapshot(mut self) -> Self {
+        self.capabilities.roster_snapshot = true;
+        self
+    }
+
+    /// Records [`KindDescriptor::supersedes`].
+    const fn supersedes(mut self, kind: u32) -> Self {
+        self.supersedes = Some(kind);
+        self
+    }
+}
+
+/// Expands one `KIND => "name", Family, MetricLabel, capability(), …;` line per
+/// kind into a [`KindDescriptor`] array. Entries must stay sorted by kind; a
+/// compile-time assertion below enforces it for [`descriptor`]'s binary search.
+macro_rules! kind_descriptors {
+    ($(
+        $kind:ident => $name:literal, $family:ident, $metric:ident
+        $(, $cap:ident($($arg:expr),*))*;
+    )*) => {
+        [$(
+            KindDescriptor::new($kind, $name, KindFamily::$family, MetricLabel::$metric)
+                $(.$cap($($arg),*))*,
+        )*]
+    };
+}
+
+/// The kind registry: one [`KindDescriptor`] per registered kind constant,
+/// sorted by `kind`.
+///
+/// This table is the single source of truth. [`AUTHOR_ONLY_KINDS`],
+/// [`RESULT_GATED_KINDS`], [`P_GATED_KINDS`],
+/// [`CIPHERTEXT_ONLY_P_GATED_KINDS`] and [`SHARED_GATED_KINDS`] are built from
+/// it at compile time; [`is_relay_only_kind`], [`is_command_kind`],
+/// [`is_relay_admin_kind`] and [`is_shared_gated_kind`] read it directly. The
+/// tests pin the derived sets, the metric labels, and the kinds named by the
+/// SQL literal lists in `schema/` and `migrations/`, so SQL that drifts from
+/// the registry fails CI.
+///
+/// [`ALL_KINDS`] includes every descriptor in this table.
+pub const KIND_DESCRIPTORS: &[KindDescriptor] = &kind_descriptors! {
+    KIND_PROFILE => "profile", Replaceable, Numeric;
+    KIND_TEXT_NOTE => "text_note", Regular, Numeric;
+    KIND_CONTACT_LIST => "contact_list", Replaceable, Numeric;
+    KIND_DELETION => "deletion", Regular, Numeric;
+    KIND_REACTION => "reaction", Regular, Numeric;
+    KIND_STREAM_MESSAGE => "stream_message", Stream, Numeric, push_gated();
+    KIND_CHANNEL_METADATA => "channel_metadata", Replaceable, Other;
+    KIND_GIFT_WRAP => "gift_wrap", Regular, Numeric, p_gated(), search_excluded();
+    KIND_FILE_METADATA => "file_metadata", Regular, Numeric;
+    KIND_GIT_PATCH => "git_patch", Git, Other;
+    KIND_GIT_PULL_REQUEST => "git_pull_request", Git, Other;
+    KIND_GIT_PR_UPDATE => "git_pr_update", Git, Other;
+    KIND_GIT_ISSUE => "git_issue", Git, Other;
+    KIND_GIT_STATUS_OPEN => "git_status_open", Git, Other;
+    KIND_GIT_STATUS_MERGED => "git_status_merged", Git, Other;
+    KIND_GIT_STATUS_CLOSED => "git_status_closed", Git, Other;
+    KIND_GIT_STATUS_DRAFT => "git_status_draft", Git, Other;
+    KIND_REPORT => "report", Moderation, Other;
+    KIND_NIP43_MEMBER_ADDED => "nip43_member_added", Membership, Numeric;
+    KIND_NIP43_MEMBER_REMOVED => "nip43_member_removed", Membership, Numeric;
+    KIND_IA_ARCHIVED => "ia_archived", IdentityArchive, Numeric;
+    KIND_IA_UNARCHIVED => "ia_unarchived", IdentityArchive, Numeric;
+    KIND_NIP29_PUT_USER => "nip29_put_user", Group, Numeric;
+    KIND_NIP29_REMOVE_USER => "nip29_remove_user", Group, Numeric;
+    KIND_NIP29_EDIT_METADATA => "nip29_edit_metadata", Group, Numeric;
+    KIND_NIP29_DELETE_EVENT => "nip29_delete_event", Group, Numeric;
+    KIND_NIP29_CREATE_GROUP => "nip29_create_group", Group, Numeric;
+    KIND_NIP29_DELETE_GROUP => "nip29_delete_group", Group, Numeric;
+    KIND_NIP29_CREATE_INVITE => "nip29_create_invite", Group, Numeric;
+    KIND_NIP29_JOIN_REQUEST => "nip29_join_request", Group, Numeric;
+    KIND_NIP29_LEAVE_REQUEST => "nip29_leave_request", Group, Numeric;
+    RELAY_ADMIN_ADD_MEMBER => "relay_admin_add_member", RelayAdmin, Numeric;
+    RELAY_ADMIN_REMOVE_MEMBER => "relay_admin_remove_member", RelayAdmin, Numeric;
+    RELAY_ADMIN_CHANGE_ROLE => "relay_admin_change_role", RelayAdmin, Numeric;
+    RELAY_ADMIN_SET_WORKSPACE_PROFILE => "relay_admin_set_workspace_profile", RelayAdmin, Numeric;
+    KIND_IA_ARCHIVE_REQUEST => "ia_archive_request", IdentityArchive, Numeric;
+    KIND_IA_UNARCHIVE_REQUEST => "ia_unarchive_request", IdentityArchive, Numeric;
+    KIND_MODERATION_BAN => "moderation_ban", Moderation, Other;
+    KIND_MODERATION_UNBAN => "moderation_unban", Moderation, Other;
+    KIND_MODERATION_TIMEOUT => "moderation_timeout", Moderation, Other;
+    KIND_MODERATION_UNTIMEOUT => "moderation_untimeout", Moderation, Other;
+    KIND_MODERATION_RESOLVE_REPORT => "moderation_resolve_report", Moderation, Other;
+    KIND_MUTE_LIST => "mute_list", Replaceable, Other;
+    KIND_PIN_LIST => "pin_list", Replaceable, Other;
+    KIND_NIP65_RELAY_LIST_METADATA => "nip65_relay_list_metadata", Replaceable, Other;
+    KIND_BOOKMARK_LIST => "bookmark_list", Replaceable, Other;
+    KIND_EMOJI_LIST => "emoji_list", Replaceable, Other;
+    KIND_AGENT_PROFILE => "agent_profile", Agent, Other;
+    KIND_NIP43_MEMBERSHIP_LIST => "nip43_membership_list", Membership, Numeric, relay_only();
+    KIND_IA_ARCHIVED_LIST => "ia_archived_list", IdentityArchive, Numeric;
+    KIND_PRESENCE_UPDATE => "presence_update", Ephemeral, Numeric;
+    KIND_TYPING_INDICATOR => "typing_indicator", Ephemeral, Numeric;
+    KIND_AGENT_PRESENCE => "agent_presence", Agent, Numeric;
+    KIND_AUTH => "auth", Ephemeral, Numeric;
+    KIND_PAIRING => "pairing", Ephemeral, Numeric;
+    KIND_AGENT_OBSERVER_FRAME => "agent_observer_frame", Agent, Numeric, p_gated();
+    KIND_SANDBOX_SESSION_CONTROL => "sandbox_session_control", Agent, Numeric,
+        p_gated(), result_gated();
+    KIND_SCOPED_JOB_EVENT => "scoped_job_event", Agent, Numeric, p_gated(), result_gated();
+    KIND_BLOSSOM_AUTH => "blossom_auth", Ephemeral, Numeric;
+    KIND_NOSTR_IDENTITY_BINDING => "nostr_identity_binding", Ephemeral, Numeric;
+    KIND_OPERATOR_LISTENER_REGISTRATION => "operator_listener_registration", Ephemeral, Numeric;
+    KIND_HUDDLE_REACTION => "huddle_reaction", Huddle, Numeric;
+    KIND_HTTP_AUTH => "http_auth", Ephemeral, Numeric;
+    KIND_NIP43_LEAVE_REQUEST => "nip43_leave_request", Membership, Numeric;
+    KIND_FOLLOW_SET => "follow_set", ParameterizedReplaceable, Other;
+    KIND_BOOKMARK_SET => "bookmark_set", ParameterizedReplaceable, Other;
+    KIND_LONG_FORM => "long_form", ParameterizedReplaceable, Numeric;
+    KIND_EMOJI_SET => "emoji_set", ParameterizedReplaceable, Other;
+    KIND_READ_STATE => "read_state", ParameterizedReplaceable, Other;
+    KIND_AGENT_ENGRAM => "agent_engram", Agent, Other;
+    KIND_PERSONA => "persona", Agent, Other, shared_gated();
+    KIND_TEAM => "team", Agent, Other;
+    KIND_MANAGED_AGENT => "managed_agent", Agent, Other;
+    KIND_TEAM_CATALOG => "team_catalog", Agent, Other, shared_gated();
+    KIND_PRIVATE_MANAGED_AGENT => "private_managed_agent", Agent, Other,
+        author_only(), search_excluded();
+    KIND_AGENT_CHANNEL_GRANT => "agent_channel_grant", Agent, Other;
+    KIND_AGENT_GATEWAY_DELEGATION => "agent_gateway_delegation", Agent, Other;
+    KIND_SHARED_MEMORY => "shared_memory", Agent, Other;
+    KIND_AGENT_SHARING_CHOICE => "agent_sharing_choice", Agent, Other;
+    KIND_DISPATCH_CONTROL => "dispatch_control", Agent, Other;
+    KIND_EVENT_REMINDER => "event_reminder", ParameterizedReplaceable, Other,
+        author_only(), search_excluded();
+    KIND_USER_STATUS => "user_status", ParameterizedReplaceable, Numeric;
+    KIND_PUSH_LEASE => "push_lease", ParameterizedReplaceable, Other,
+        author_only(), search_excluded();
+    KIND_VERIFIED_PROFILE => "verified_profile", ParameterizedReplaceable, Other, relay_only();
+    KIND_GIT_REPO_ANNOUNCEMENT => "git_repo_announcement", Git, Other;
+    KIND_GIT_REPO_STATE => "git_repo_state", Git, Other;
+    KIND_WORKFLOW_DEF => "workflow_def", Command, Other;
+    KIND_PROJECT => "project", Git, Other;
+    KIND_DM_VISIBILITY => "dm_visibility", Stream, Other,
+        p_gated(), result_gated(), relay_only(), search_excluded();
+    KIND_TEAM_AGENT_STATUS => "team_agent_status", Agent, Other;
+    KIND_INTEGRATION_RECORD => "integration_record", ParameterizedReplaceable, Other;
+    KIND_NIP29_GROUP_METADATA => "nip29_group_metadata", Group, Numeric;
+    KIND_NIP29_GROUP_ADMINS => "nip29_group_admins", Group, Numeric;
+    KIND_NIP29_GROUP_MEMBERS => "nip29_group_members", Group, Numeric, roster_snapshot();
+    KIND_NIP29_GROUP_ROLES => "nip29_group_roles", Group, Numeric;
+    KIND_THREAD_SUMMARY => "thread_summary", Stream, Other, relay_only();
+    KIND_WINDOW_BOUNDS => "window_bounds", Stream, Other, relay_only();
+    KIND_THREAD_WINDOW_BOUNDS => "thread_window_bounds", Stream, Other, relay_only();
+    KIND_STREAM_MESSAGE_V2 => "stream_message_v2", Stream, Numeric,
+        push_gated(), supersedes(KIND_STREAM_MESSAGE);
+    KIND_STREAM_MESSAGE_EDIT => "stream_message_edit", Stream, Numeric;
+    KIND_STREAM_MESSAGE_PINNED => "stream_message_pinned", Stream, Numeric;
+    KIND_STREAM_MESSAGE_BOOKMARKED => "stream_message_bookmarked", Stream, Numeric;
+    KIND_STREAM_MESSAGE_SCHEDULED => "stream_message_scheduled", Stream, Numeric;
+    KIND_STREAM_REMINDER => "stream_reminder", Stream, Numeric;
+    KIND_STREAM_MESSAGE_DIFF => "stream_message_diff", Stream, Numeric;
+    KIND_SYSTEM_MESSAGE => "system_message", Stream, Numeric;
+    KIND_CANVAS => "canvas", Stream, Numeric;
+    KIND_PASEO_WORKSPACE_APPROVAL => "paseo_workspace_approval", Gateway, Other;
+    KIND_PASEO_DELEGATED_CHANNEL_ACTION => "paseo_delegated_channel_action", Gateway, Other;
+    KIND_CHANNEL_SUMMARY => "channel_summary", Stream, Other, relay_only();
+    KIND_PRESENCE_SNAPSHOT => "presence_snapshot", Stream, Other, relay_only();
+    KIND_DM_CREATED => "dm_created", Stream, Numeric;
+    KIND_DM_OPEN => "dm_open", Command, Numeric;
+    KIND_DM_ADD_MEMBER => "dm_add_member", Command, Numeric;
+    KIND_DM_HIDE => "dm_hide", Command, Numeric;
+    KIND_PRODUCT_FEEDBACK => "product_feedback", Regular, Other;
+    KIND_JOB_REQUEST => "job_request", Job, Numeric;
+    KIND_JOB_ACCEPTED => "job_accepted", Job, Numeric;
+    KIND_JOB_PROGRESS => "job_progress", Job, Numeric;
+    KIND_JOB_RESULT => "job_result", Job, Numeric;
+    KIND_JOB_CANCEL => "job_cancel", Job, Numeric;
+    KIND_JOB_ERROR => "job_error", Job, Numeric;
+    KIND_MEMBER_ADDED_NOTIFICATION => "member_added_notification", Membership, Numeric,
+        p_gated(), result_gated(), search_excluded();
+    KIND_MEMBER_REMOVED_NOTIFICATION => "member_removed_notification", Membership, Numeric,
+        p_gated(), result_gated(), search_excluded();
+    KIND_AGENT_TURN_METRIC => "agent_turn_metric", Agent, Numeric,
+        p_gated(), result_gated(), search_excluded();
+    KIND_AGENT_SESSION_TRANSCRIPT => "agent_session_transcript", Agent, Numeric,
+        p_gated(), result_gated(), ciphertext_only();
+    KIND_FORUM_POST => "forum_post", Forum, Numeric, push_gated();
+    KIND_FORUM_VOTE => "forum_vote", Forum, Numeric;
+    KIND_FORUM_COMMENT => "forum_comment", Forum, Numeric, push_gated();
+    KIND_ARTIFACT => "artifact", Forum, Other;
+    KIND_ARTIFACT_REMOVAL => "artifact_removal", Forum, Other, relay_only();
+    KIND_WORKFLOW_TRIGGERED => "workflow_triggered", WorkflowExecution, Numeric;
+    KIND_WORKFLOW_STEP_STARTED => "workflow_step_started", WorkflowExecution, Numeric;
+    KIND_WORKFLOW_STEP_COMPLETED => "workflow_step_completed", WorkflowExecution, Numeric;
+    KIND_WORKFLOW_STEP_FAILED => "workflow_step_failed", WorkflowExecution, Numeric;
+    KIND_WORKFLOW_COMPLETED => "workflow_completed", WorkflowExecution, Numeric;
+    KIND_WORKFLOW_FAILED => "workflow_failed", WorkflowExecution, Numeric;
+    KIND_WORKFLOW_CANCELLED => "workflow_cancelled", WorkflowExecution, Numeric;
+    KIND_WORKFLOW_APPROVAL_REQUESTED => "workflow_approval_requested", WorkflowExecution, Numeric;
+    KIND_WORKFLOW_APPROVAL_GRANTED => "workflow_approval_granted", WorkflowExecution, Numeric;
+    KIND_WORKFLOW_APPROVAL_DENIED => "workflow_approval_denied", WorkflowExecution, Numeric;
+    KIND_WORKFLOW_TRIGGER => "workflow_trigger", Command, Numeric;
+    KIND_APPROVAL_GRANT => "approval_grant", Command, Numeric;
+    KIND_APPROVAL_DENY => "approval_deny", Command, Numeric;
+    KIND_AUDIT_ENTRY => "audit_entry", Regular, Numeric;
+    KIND_HUDDLE_STARTED => "huddle_started", Huddle, Numeric;
+    KIND_HUDDLE_PARTICIPANT_JOINED => "huddle_participant_joined", Huddle, Numeric;
+    KIND_HUDDLE_PARTICIPANT_LEFT => "huddle_participant_left", Huddle, Numeric;
+    KIND_HUDDLE_ENDED => "huddle_ended", Huddle, Numeric;
+    KIND_HUDDLE_LIVENESS => "huddle_liveness", Huddle, Numeric;
+    KIND_HUDDLE_GUIDELINES => "huddle_guidelines", Huddle, Numeric;
+    KIND_MEDIA_UPLOAD => "media_upload", Regular, Numeric;
+};
+
+/// Returns the registry entry for `kind`, or `None` if it is not registered.
+///
+/// Binary search over [`KIND_DESCRIPTORS`], which a compile-time assertion
+/// keeps sorted and duplicate-free.
+pub const fn descriptor(kind: u32) -> Option<&'static KindDescriptor> {
+    let mut low = 0usize;
+    let mut high = KIND_DESCRIPTORS.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let probe = KIND_DESCRIPTORS[mid].kind;
+        if probe == kind {
+            return Some(&KIND_DESCRIPTORS[mid]);
+        }
+        if probe < kind {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    None
+}
+
+/// Structural family of `kind`.
+///
+/// A registered kind reports its [`KIND_DESCRIPTORS`] family. An unregistered
+/// kind in the ephemeral range reports [`KindFamily::Ephemeral`], because that
+/// range is structural rather than a registry fact; anything else reports
+/// [`KindFamily::Unknown`].
+pub const fn kind_family(kind: u32) -> KindFamily {
+    match descriptor(kind) {
+        Some(desc) => desc.family,
+        // The ephemeral band is structural, so unregistered kinds inside it
+        // still report a family rather than falling through to `Unknown`.
+        None => {
+            if is_ephemeral(kind) {
+                KindFamily::Ephemeral
+            } else {
+                KindFamily::Unknown
+            }
+        }
+    }
+}
+
+/// The shared metric bucket every [`MetricLabel::Other`] kind folds into.
+///
+/// Dashboards match this exact string, so it is pinned here rather than spelled
+/// out at each call site.
+pub const OTHER_KIND_LABEL: &str = "other";
+
+/// Reserved numeric metric bands.
+///
+/// A kind inside one of these bands carries its own number as a metric label
+/// even when the registry has no entry for it, so a kind allocated in a band
+/// before its descriptor lands keeps reporting the same label. The bands bound
+/// label cardinality on their own; [`KIND_DESCRIPTORS`] records the per-kind
+/// answer, and `descriptor_metric_labels_match_numeric_bands` pins the two
+/// together.
+const fn in_numeric_metric_band(kind: u32) -> bool {
+    matches!(
+        kind,
+        0..=9
+            | 1059
+            | 1063
+            | 8000..=8003
+            | 9000..=9022
+            | 9030..=9036
+            | 13534..=13535
+            | 20000..=29999
+            | 30023
+            | 30315
+            | 39000..=39003
+            | 40002..=40100
+            | 41001
+            | 41010..=41012
+            | 43001..=43006
+            | 44100..=44101
+            | 44200..=44201
+            | 45001..=45003
+            | 46001..=46012
+            | 46020
+            | 46030..=46031
+            | 48001
+            | 48100..=48104
+            | 48106
+            | 49001
+    )
+}
+
+/// How the relay labels `kind` in its metrics.
+///
+/// A registered kind reports its [`KIND_DESCRIPTORS`] label; an unregistered
+/// kind falls back to the reserved numeric bands. Callers render
+/// [`MetricLabel::Numeric`] as the kind's decimal value and
+/// [`MetricLabel::Other`] as [`OTHER_KIND_LABEL`].
+pub const fn metric_label(kind: u32) -> MetricLabel {
+    match descriptor(kind) {
+        Some(desc) => desc.metric_label,
+        None => {
+            if in_numeric_metric_band(kind) {
+                MetricLabel::Numeric
+            } else {
+                MetricLabel::Other
+            }
+        }
+    }
+}
+
+/// Which capability a derived slice selects from [`KIND_DESCRIPTORS`].
+#[derive(Clone, Copy)]
+enum DescriptorFilter {
+    All,
+    /// [`KindCapabilities::author_only`].
+    AuthorOnly,
+    /// [`KindCapabilities::result_gated`].
+    ResultGated,
+    /// [`KindCapabilities::p_gated`].
+    PGated,
+    /// `p_gated` and `ciphertext_only` together.
+    CiphertextOnlyPGated,
+    /// [`KindCapabilities::shared_gated`].
+    SharedGated,
+}
+
+impl DescriptorFilter {
+    const fn matches(self, desc: &KindDescriptor) -> bool {
+        match self {
+            Self::All => true,
+            Self::AuthorOnly => desc.capabilities.author_only,
+            Self::ResultGated => desc.capabilities.result_gated,
+            Self::PGated => desc.capabilities.p_gated,
+            Self::CiphertextOnlyPGated => {
+                desc.capabilities.p_gated && desc.capabilities.ciphertext_only
+            }
+            Self::SharedGated => desc.capabilities.shared_gated,
+        }
+    }
+}
+
+/// Number of registry entries `filter` selects, for sizing the derived array.
+const fn count_matching(filter: DescriptorFilter) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < KIND_DESCRIPTORS.len() {
+        if filter.matches(&KIND_DESCRIPTORS[i]) {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// Kinds `filter` selects, in registry order (ascending by kind).
+const fn collect_matching<const N: usize>(filter: DescriptorFilter) -> [u32; N] {
+    let mut kinds = [0u32; N];
+    let mut written = 0usize;
+    let mut i = 0usize;
+    while i < KIND_DESCRIPTORS.len() {
+        if filter.matches(&KIND_DESCRIPTORS[i]) {
+            kinds[written] = KIND_DESCRIPTORS[i].kind;
+            written += 1;
+        }
+        i += 1;
+    }
+    kinds
+}
+
+/// `true` when the registry is sorted by kind with no duplicates, which
+/// [`descriptor`]'s binary search requires.
+const fn descriptors_sorted_and_unique() -> bool {
+    let mut i = 1usize;
+    while i < KIND_DESCRIPTORS.len() {
+        if KIND_DESCRIPTORS[i - 1].kind >= KIND_DESCRIPTORS[i].kind {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(descriptors_sorted_and_unique());
 
 // Compile-time: new kinds are in the expected ranges.
 const _: () = assert!(is_replaceable(KIND_AGENT_PROFILE)); // 10100 ∈ 10000–19999
@@ -1429,5 +1864,282 @@ mod tests {
         assert!(!P_GATED_KINDS.contains(&KIND_SHARED_MEMORY));
         assert!(!RESULT_GATED_KINDS.contains(&KIND_SHARED_MEMORY));
         assert!(!is_shared_gated_kind(KIND_SHARED_MEMORY));
+    }
+
+    /// `schema/tables/public/events.sql`.
+    const EVENTS_TABLE_SQL: &str = include_str!("../../../schema/tables/public/events.sql");
+    /// `migrations/0059_push_rollback_gate.sql`.
+    const PUSH_GATE_SQL: &str = include_str!("../../../migrations/0059_push_rollback_gate.sql");
+    /// `schema/functions/guard_channel_roster_snapshot.sql`.
+    const ROSTER_GUARD_SQL: &str =
+        include_str!("../../../schema/functions/guard_channel_roster_snapshot.sql");
+
+    /// Kinds listed in the first `… (<int>, <int>, …)` after `marker`, sorted.
+    ///
+    /// A missing marker is a hard failure, not an empty list: a renamed SQL
+    /// clause must break the drift tests rather than silently pass them.
+    fn sql_kind_list(sql: &str, marker: &str) -> Vec<u32> {
+        let after_marker = sql.split_once(marker);
+        let (_, rest) = after_marker.unwrap_or_else(|| panic!("SQL marker not found: {marker}"));
+        let closed = rest.split_once(')');
+        let (list, _) = closed.unwrap_or_else(|| panic!("unterminated list after: {marker}"));
+        let mut kinds: Vec<u32> = Vec::new();
+        for item in list.split(',') {
+            let parsed = item.trim().parse::<u32>();
+            kinds.push(parsed.unwrap_or_else(|err| panic!("non-numeric kind {item:?}: {err}")));
+        }
+        kinds.sort_unstable();
+        kinds
+    }
+
+    /// Registry kinds whose capability `select` reports `true`, sorted.
+    fn registry_kinds(select: fn(&KindCapabilities) -> bool) -> Vec<u32> {
+        let mut kinds: Vec<u32> = KIND_DESCRIPTORS
+            .iter()
+            .filter(|desc| select(&desc.capabilities))
+            .map(|desc| desc.kind)
+            .collect();
+        kinds.sort_unstable();
+        kinds
+    }
+
+    fn sorted(kinds: &[u32]) -> Vec<u32> {
+        let mut ascending = kinds.to_vec();
+        ascending.sort_unstable();
+        ascending
+    }
+
+    #[test]
+    fn registry_is_sorted_unique_and_named_once() {
+        let mut names = std::collections::HashSet::new();
+        for pair in KIND_DESCRIPTORS.windows(2) {
+            assert!(
+                pair[0].kind < pair[1].kind,
+                "registry out of order at {pair:?}"
+            );
+        }
+        for desc in KIND_DESCRIPTORS {
+            assert!(
+                names.insert(desc.name),
+                "duplicate descriptor name: {}",
+                desc.name
+            );
+            assert_eq!(
+                descriptor(desc.kind),
+                Some(desc),
+                "lookup missed {}",
+                desc.kind
+            );
+        }
+        assert_eq!(descriptor(u32::MAX), None);
+    }
+
+    #[test]
+    fn registry_and_all_kinds_agree() {
+        assert_eq!(ALL_KINDS.len(), KIND_DESCRIPTORS.len());
+        for (&kind, desc) in ALL_KINDS.iter().zip(KIND_DESCRIPTORS) {
+            assert_eq!(kind, desc.kind);
+            assert_eq!(descriptor(kind), Some(desc));
+        }
+        for kind in [
+            KIND_AUTH,
+            KIND_NOSTR_IDENTITY_BINDING,
+            KIND_PUSH_LEASE,
+            KIND_VERIFIED_PROFILE,
+        ] {
+            assert!(ALL_KINDS.contains(&kind));
+        }
+    }
+
+    /// The published capability slices are what gates read, so they are pinned
+    /// to literal kind numbers here rather than re-derived from the registry.
+    #[test]
+    fn capability_slices_match_pinned_kind_sets() {
+        assert_eq!(sorted(AUTHOR_ONLY_KINDS), vec![30179, 30300, 30350]);
+        assert_eq!(
+            sorted(RESULT_GATED_KINDS),
+            vec![24210, 24211, 30622, 44100, 44101, 44200, 44201]
+        );
+        assert_eq!(
+            sorted(P_GATED_KINDS),
+            vec![1059, 24200, 24210, 24211, 30622, 44100, 44101, 44200, 44201]
+        );
+        assert_eq!(sorted(CIPHERTEXT_ONLY_P_GATED_KINDS), vec![44201]);
+        assert_eq!(sorted(SHARED_GATED_KINDS), vec![30175, 30178]);
+        assert_eq!(
+            registry_kinds(|caps| caps.relay_only),
+            vec![13534, 30382, 30622, 39005, 39006, 39007, 40901, 40902, 45011]
+        );
+    }
+
+    /// Every slice is exactly the registry filter it documents, so a capability
+    /// added to the table cannot leave a published slice behind.
+    #[test]
+    fn capability_slices_equal_their_registry_filter() {
+        assert_eq!(sorted(AUTHOR_ONLY_KINDS), registry_kinds(|c| c.author_only));
+        assert_eq!(
+            sorted(RESULT_GATED_KINDS),
+            registry_kinds(|c| c.result_gated)
+        );
+        assert_eq!(sorted(P_GATED_KINDS), registry_kinds(|c| c.p_gated));
+        assert_eq!(
+            sorted(CIPHERTEXT_ONLY_P_GATED_KINDS),
+            registry_kinds(|c| c.p_gated && c.ciphertext_only)
+        );
+        assert_eq!(
+            sorted(SHARED_GATED_KINDS),
+            registry_kinds(|c| c.shared_gated)
+        );
+        for desc in KIND_DESCRIPTORS {
+            assert_eq!(
+                is_relay_only_kind(desc.kind),
+                desc.capabilities.relay_only,
+                "relay-only predicate disagrees for {}",
+                desc.kind
+            );
+            assert_eq!(
+                is_shared_gated_kind(desc.kind),
+                desc.capabilities.shared_gated,
+                "shared-gated predicate disagrees for {}",
+                desc.kind
+            );
+        }
+    }
+
+    #[test]
+    fn family_predicates_match_the_registry() {
+        let family_kinds = |family: KindFamily| {
+            KIND_DESCRIPTORS
+                .iter()
+                .filter(|desc| desc.family == family)
+                .map(|desc| desc.kind)
+                .collect::<Vec<u32>>()
+        };
+        assert_eq!(
+            family_kinds(KindFamily::RelayAdmin),
+            vec![9030, 9031, 9032, 9033]
+        );
+        assert_eq!(
+            family_kinds(KindFamily::Command),
+            vec![30620, 41010, 41011, 41012, 46020, 46030, 46031]
+        );
+        for desc in KIND_DESCRIPTORS {
+            assert_eq!(
+                is_relay_admin_kind(desc.kind),
+                desc.family == KindFamily::RelayAdmin,
+                "relay-admin predicate disagrees for {}",
+                desc.kind
+            );
+            assert_eq!(
+                is_command_kind(desc.kind),
+                desc.family == KindFamily::Command,
+                "command predicate disagrees for {}",
+                desc.kind
+            );
+            assert_eq!(kind_family(desc.kind), desc.family);
+        }
+        assert_eq!(kind_family(24999), KindFamily::Ephemeral);
+        assert_eq!(kind_family(u32::MAX), KindFamily::Unknown);
+    }
+
+    /// `is_workflow_execution_kind` stays a range because 46008 and 46009 are
+    /// unallocated holes the gate must still cover. Every registered workflow
+    /// execution kind has to sit inside it, and nothing outside it may claim
+    /// the family.
+    #[test]
+    fn workflow_execution_family_matches_reserved_range() {
+        for desc in KIND_DESCRIPTORS {
+            assert_eq!(
+                desc.family == KindFamily::WorkflowExecution,
+                is_workflow_execution_kind(desc.kind),
+                "workflow execution range disagrees for {}",
+                desc.kind
+            );
+        }
+        assert!(
+            is_workflow_execution_kind(46008),
+            "reserved hole must stay covered"
+        );
+        assert!(descriptor(46008).is_none(), "46008 is still unallocated");
+        assert!(!is_workflow_execution_kind(KIND_WORKFLOW_TRIGGER));
+    }
+
+    #[test]
+    fn stream_message_v2_supersedes_v1() {
+        let v2 = descriptor(KIND_STREAM_MESSAGE_V2).expect("v2 descriptor");
+        assert_eq!(v2.supersedes, Some(KIND_STREAM_MESSAGE));
+        let v1 = descriptor(KIND_STREAM_MESSAGE).expect("v1 descriptor");
+        assert_eq!(v1.supersedes, None);
+        assert_eq!(v1.family, v2.family);
+        let superseded: Vec<u32> = KIND_DESCRIPTORS
+            .iter()
+            .filter_map(|desc| desc.supersedes)
+            .collect();
+        assert_eq!(superseded, vec![KIND_STREAM_MESSAGE]);
+        for kind in superseded {
+            assert!(
+                descriptor(kind).is_some(),
+                "superseded {kind} must stay registered"
+            );
+        }
+    }
+
+    /// Metric labels are published output: the registry must reproduce the
+    /// reserved numeric bands exactly, for every kind the relay can see.
+    #[test]
+    fn descriptor_metric_labels_match_numeric_bands() {
+        for desc in KIND_DESCRIPTORS {
+            let expected = if in_numeric_metric_band(desc.kind) {
+                MetricLabel::Numeric
+            } else {
+                MetricLabel::Other
+            };
+            assert_eq!(
+                desc.metric_label, expected,
+                "metric label for {}",
+                desc.kind
+            );
+        }
+        assert_eq!(metric_label(25000), MetricLabel::Numeric);
+        assert_eq!(metric_label(KIND_PERSONA), MetricLabel::Other);
+        assert_eq!(metric_label(u32::MAX), MetricLabel::Other);
+        assert_eq!(OTHER_KIND_LABEL, "other");
+    }
+
+    /// `search_tsv` skips exactly the kinds the registry marks unindexed.
+    #[test]
+    fn search_tsv_exclusions_match_registry() {
+        assert_eq!(
+            sql_kind_list(EVENTS_TABLE_SQL, "CASE WHEN kind IN ("),
+            registry_kinds(|caps| !caps.search_indexed)
+        );
+    }
+
+    /// The legacy-writer push rollback gate covers exactly the push-gated kinds.
+    #[test]
+    fn push_rollback_gate_matches_registry() {
+        assert_eq!(
+            sql_kind_list(PUSH_GATE_SQL, "IF NEW.kind IN ("),
+            registry_kinds(|caps| caps.push_gated)
+        );
+    }
+
+    /// The roster snapshot trigger fences exactly one registry kind.
+    #[test]
+    fn roster_snapshot_guard_matches_registry() {
+        let marked = ROSTER_GUARD_SQL.split_once("IF NEW.kind <> ");
+        let (_, rest) = marked.expect("roster guard marker");
+        let (value, _) = rest.split_once(' ').expect("roster guard kind");
+        let guarded: u32 = value.parse().expect("roster guard kind is numeric");
+        assert_eq!(registry_kinds(|caps| caps.roster_snapshot), vec![guarded]);
+        assert_eq!(guarded, KIND_NIP29_GROUP_MEMBERS);
+    }
+
+    /// A renamed SQL clause has to fail the drift tests, not pass them with an
+    /// empty list.
+    #[test]
+    #[should_panic(expected = "SQL marker not found")]
+    fn sql_kind_list_fails_loudly_on_a_renamed_clause() {
+        sql_kind_list("SELECT 1", "kind IN (");
     }
 }

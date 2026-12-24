@@ -8,8 +8,9 @@ use uuid::Uuid;
 
 use buzz_core::kind::{
     event_kind_u32, is_parameterized_replaceable, AUTHOR_ONLY_KINDS, KIND_AGENT_PROFILE,
-    KIND_DM_VISIBILITY, KIND_GIT_REPO_ANNOUNCEMENT, KIND_IA_ARCHIVED, KIND_IA_ARCHIVED_LIST,
-    KIND_IA_UNARCHIVED, KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION,
+    KIND_ARTIFACT_REMOVAL, KIND_DELETION, KIND_DM_VISIBILITY, KIND_GIT_REPO_ANNOUNCEMENT,
+    KIND_IA_ARCHIVED, KIND_IA_ARCHIVED_LIST, KIND_IA_UNARCHIVED, KIND_MEMBER_ADDED_NOTIFICATION,
+    KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT,
     KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS, KIND_NIP29_GROUP_METADATA,
     KIND_NIP43_MEMBERSHIP_LIST, KIND_REACTION, KIND_THREAD_SUMMARY, KIND_VERIFIED_PROFILE,
 };
@@ -395,8 +396,8 @@ pub async fn handle_side_effects(
         // kind:9002 belongs to the atomic persistence path in ingest.
         9002 => Err(anyhow::anyhow!("kind:9002 requires atomic persistence")),
         // kind:9005 belongs to the atomic deletion path in ingest.
-        9005 => Err(anyhow::anyhow!("kind:9005 requires persist_deletion")),
-        9007 => handle_create_group(tenant, event, state).await,
+        KIND_NIP29_DELETE_EVENT => Err(anyhow::anyhow!("kind:9005 requires persist_deletion")),
+        KIND_NIP29_CREATE_GROUP => handle_create_group(tenant, event, state).await,
         9008 => handle_delete_group(tenant, event, state).await,
         9009 => {
             warn!(
@@ -630,7 +631,7 @@ pub async fn validate_admin_event(
 ) -> anyhow::Result<()> {
     // CREATE_GROUP doesn't need an existing channel — skip h-tag extraction.
     // Its initial members get the third-party add check a kind:9000 would.
-    if kind == 9007 {
+    if kind == KIND_NIP29_CREATE_GROUP {
         let members = initial_members(event)?;
         // Ingest confirms a resend of a stored create without writing anything,
         // so a policy changed since then must not refuse it.
@@ -934,7 +935,7 @@ pub async fn validate_admin_event(
                 ))
             }
         }
-        9005 => {
+        KIND_NIP29_DELETE_EVENT => {
             // DELETE_EVENT: event author OR channel owner/admin.
             if let Some(action_id) = extract_tag_value(event, "action_id") {
                 Uuid::parse_str(&action_id)
@@ -984,7 +985,7 @@ pub async fn validate_admin_event(
             {
                 return Err(denied());
             }
-            if target_event.event.kind.as_u16() == 45011 {
+            if event_kind_u32(&target_event.event) == KIND_ARTIFACT_REMOVAL {
                 return Err(anyhow::anyhow!(
                     "artifact removal markers cannot be deleted"
                 ));
@@ -3493,7 +3494,7 @@ impl PlannedDeletionTarget {
 /// kind 5 that names `e` targets. A kind 5 naming only an `a` coordinate stays
 /// a side effect.
 pub(crate) fn is_atomic_deletion(kind: u32, event: &Event) -> bool {
-    kind == 9005 || (kind == 5 && has_e_tag(event))
+    kind == KIND_NIP29_DELETE_EVENT || (kind == KIND_DELETION && has_e_tag(event))
 }
 
 /// Store a kind 5 / 9005 deletion and soft-delete its targets in one commit.
@@ -3514,7 +3515,7 @@ pub(crate) async fn persist_deletion(
     channel_id: Option<Uuid>,
     thread_meta: Option<buzz_db::event::ThreadMetadataParams<'_>>,
 ) -> anyhow::Result<(StoredEvent, bool)> {
-    let is_group_deletion = event_kind_u32(event) == 9005;
+    let is_group_deletion = event_kind_u32(event) == KIND_NIP29_DELETE_EVENT;
     let planned = if is_group_deletion {
         plan_group_deletion_target(tenant, event, state).await?
     } else {

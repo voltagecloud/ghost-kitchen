@@ -12,6 +12,7 @@ use std::time::Duration;
 use axum::extract::ws::Message as WsMessage;
 use buzz_auth::Scope;
 use buzz_core::artifact_sync::{ArtifactSyncFilter, MAX_SYNC_EVENTS};
+use buzz_core::kind::KIND_ARTIFACT_REMOVAL;
 use buzz_core::tenant::CommunityId;
 use buzz_core::StoredEvent;
 use buzz_pubsub::{EventTopic, PubSubManager};
@@ -143,7 +144,7 @@ impl SyncHandle {
         let Some(d) = artifact_id(&stored.event) else {
             return;
         };
-        let removal = (kind == 45011).then(|| stored.event.clone());
+        let removal = (u32::from(kind) == KIND_ARTIFACT_REMOVAL).then(|| stored.event.clone());
         self.update(|pending| pending.hold(d, removal));
     }
 
