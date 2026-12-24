@@ -43,6 +43,22 @@ class GitHubAccount(unittest.TestCase):
                         self.assertEqual(result.returncode, 0 if named else 1)
                         self.assertEqual(result.stdout.strip(), value if named else '')
 
+                # Preserve order and duplicate values across repeated initialization.
+                for key, original in [('http.https://github.com.followRedirects', ['initial']),
+                                      ('http.https://github.com.followRedirects', ['false', 'true', 'initial']),
+                                      ('credential.https://github.com.useHttpPath', ['true', 'false'])]:
+                    for value in original:
+                        account.run('git', 'config', '--global', '--add', key, value)
+                    file.write_text(json.dumps({'example-org': 'named-fixture'}))
+                    account.initialize()
+                    account.initialize()
+                    expected = 'false' if key.startswith('http.') else 'true'
+                    self.assertEqual(account.run('git', 'config', '--global', '--get', key), expected)
+                    file.write_text('default-fixture')
+                    account.initialize()
+                    self.assertEqual(account.run('git', 'config', '--global', '--get-all', key).splitlines(), original)
+                    account.run('git', 'config', '--global', '--unset-all', key)
+
 
 class ToolIsolation(unittest.TestCase):
     def setUp(self):

@@ -137,92 +137,187 @@ def checked_owner(value):
     return value.lower()
 
 
-# Subset of the installed gh help, grouped by command. Each pair lists
+# Checked against installed gh help by test-gh-flags.py. Each pair lists
 # switches first, then options that consume a value. Even long flags such
 # as --comment, --comments and --json change arity across commands.
 COMMAND_FLAGS = {
-    'pr checks': ('--required --watch -w --web', '--interval -R --repo'),
-    'pr checkout': ('-f', '-b --branch -R --repo'),
-    'pr close': ('-d --delete-branch', '-c --comment -R --repo'),
-    'pr comment': ('-e -w --web', '-b --body -F --body-file -R --repo'),
-    'pr create': ('-d --draft -f --fill --fill-first --fill-verbose -w --web', '-a --assignee -B --base -b --body -F --body-file -H --head -l --label --milestone -p --project -r --reviewer --template -t --title -R --repo'),
-    'pr diff': ('--name-only --patch -w --web', '-R --repo'),
-    'pr edit': ('', '--add-assignee --add-label --add-reviewer -B --base -b --body -F --body-file --milestone --remove-assignee --remove-label --remove-reviewer -t --title -R --repo'),
-    'pr list': ('-d --draft -w --web', '--app -a --assignee --author -B --base -H --head -q --jq --json -l --label -L --limit -S --search -s --state -t --template -R --repo'),
-    'pr merge': ('--admin --auto -d --delete-branch --merge -r --rebase -s --squash', '-b --body -F --body-file --match-head-commit -t -R --repo'),
-    'pr ready': ('', '-R --repo'),
-    'pr reopen': ('', '-c --comment -R --repo'),
-    'pr review': ('-a --approve -c --comment -r --request-changes', '-b --body -F --body-file -R --repo'),
-    'pr status': ('-c', '-q --jq --json -t --template -R --repo'),
-    'pr view': ('-c --comments -w --web', '-q --jq --json -t --template -R --repo'),
-    'issue close': ('', '-c --comment -r -R --repo'),
-    'issue comment': ('-e -w --web', '-b --body -F --body-file -R --repo'),
-    'issue create': ('-w --web', '-a --assignee -b --body -F --body-file -l --label --milestone -p --project --template -t --title -R --repo'),
-    'issue delete': ('', '-R --repo'),
-    'issue edit': ('', '--add-assignee --add-label -b --body -F --body-file --milestone --remove-assignee --remove-label -t --title -R --repo'),
-    'issue list': ('-w --web', '--app -a --assignee --author -q --jq --json -l --label -L --limit --milestone -S --search -s --state -t --template -R --repo'),
-    'issue lock': ('', '-r -R --repo'),
-    'issue pin': ('', '-R --repo'),
-    'issue reopen': ('', '-c --comment -R --repo'),
-    'issue status': ('', '-q --jq --json -t --template -R --repo'),
-    'issue unlock': ('', '-R --repo'),
-    'issue unpin': ('', '-R --repo'),
-    'issue view': ('-c --comments -w --web', '-q --jq --json -t --template -R --repo'),
-    'repo clone': ('', ''),
-    'repo list': ('--archived --fork --no-archived --source', '-q --jq --json -l --language -L --limit -t --template --topic --visibility'),
-    'repo ls': ('--archived --fork --no-archived --source', '-q --jq --json -l --language -L --limit -t --template --topic --visibility'),
-    'repo view': ('-w --web', '-b --branch -q --jq --json -t --template'),
-    'run cancel': ('', '-R --repo'),
-    'run delete': ('', '-R --repo'),
-    'run download': ('', '-n -p --pattern -R --repo'),
-    'run list': ('', '-b --branch -c -e -q --jq --json -L --limit -s -t --template -w --workflow -R --repo'),
-    'run rerun': ('-d --failed', '-j --job -R --repo'),
-    'run view': ('--exit-status --log --log-failed --verbose -w --web', '-a -j --job -q --jq --json -t --template -R --repo'),
-    'run watch': ('--exit-status', '--interval -R --repo'),
-    'workflow disable': ('', '-R --repo'),
-    'workflow enable': ('', '-R --repo'),
-    'workflow list': ('-a', '-q --jq --json -L --limit -t --template -R --repo'),
-    'workflow run': ('--json', '-F -f --raw-field -r --ref -R --repo'),
-    'workflow view': ('-w --web', '-r --ref -R --repo'),
-    'release create': ('-d --draft --generate-notes -p', '-n --notes -F --notes-file --target -t --title -R --repo'),
-    'release delete': ('--yes', '-R --repo'),
-    'release download': ('', '-p --pattern -R --repo'),
-    'release edit': ('--draft', '-n --notes -F --notes-file --target -t --title -R --repo'),
-    'release list': ('', '-q --jq --json -L --limit --order -t --template -R --repo'),
-    'release upload': ('', '-R --repo'),
-    'release view': ('-w --web', '-q --jq --json -t --template -R --repo'),
-    'label create': ('-f', '-c -d -R --repo'),
-    'label delete': ('', '-R --repo'),
-    'label edit': ('', '-c -d -n -R --repo'),
-    'label list': ('-w --web', '-q --jq --json -L --limit --order -S --search --sort -t --template -R --repo'),
-    'secret delete': ('', '-a --app -e --env -o --org -R --repo'),
-    'secret list': ('', '-a --app -e --env -q --jq --json -o --org -t --template -R --repo'),
-    'secret set': ('', '-a --app -b --body -e --env -f -o --org -r --visibility -R --repo'),
-    'variable delete': ('', '-e --env -o --org -R --repo'),
-    'variable list': ('', '-e --env -q --jq --json -o --org -t --template -R --repo'),
-    'variable set': ('', '-b --body -e --env -f -o --org -r --visibility -R --repo'),
-    'cache delete': ('-a', '-R --repo'),
-    'cache list': ('', '-q --jq --json -L --limit --order -r --ref -S --sort -t --template -R --repo'),
-    'ruleset check': ('-w --web', '-R --repo'),
-    'ruleset list': ('-p -w --web', '-L --limit -o --org -R --repo'),
-    'ruleset view': ('-p -w --web', '-o --org -R --repo'),
-    'search code': ('-w --web', '-q --jq --json --language -L --limit --owner -R --repo -t --template'),
-    'search commits': ('--merge -w --web', '--author -q --jq --json -L --limit --order --owner -R --repo --sort -t --template --visibility'),
-    'search issues': ('--archived -w --web', '--app --assignee --author --comments -q --jq --json --label --language -L --limit --milestone --order --owner --project -R --repo --sort --state -t --template --visibility'),
-    'search prs': ('--archived --draft -w --web', '--app --assignee --author -B --base --comments -H --head -q --jq --json --label --language -L --limit --milestone --order --owner --project -R --repo --sort --state -t --template --visibility'),
-    'search repos': ('--archived -w --web', '-q --jq --json --language -L --limit --order --owner --sort -t --template --topic --visibility'),
+    'api': (
+        '-i --include --paginate --silent --verbose --help',
+        '--cache -F --field -H --header --hostname --input -q --jq -X --method '
+        '-p --preview -f --raw-field -t --template',
+    ),
+    'pr checks': ('--fail-fast --required --watch -w --web --help', '-i --interval -R --repo'),
+    'pr checkout': ('--detach -f --force --recurse-submodules --help', '-b --branch -R --repo'),
+    'pr close': ('-d --delete-branch --help', '-c --comment -R --repo'),
+    'pr comment': ('--edit-last -e --editor -w --web --help', '-b --body -F --body-file -R --repo'),
+    'pr create': (
+        '-d --draft --dry-run -f --fill --fill-first --fill-verbose --no-maintainer-edit -w --web --help',
+        '-a --assignee -B --base -b --body -F --body-file -H --head -l --label -m --milestone -p --project '
+        '--recover -r --reviewer -T --template -t --title -R --repo',
+    ),
+    'pr diff': ('--name-only --patch -w --web --help', '--color -R --repo'),
+    'pr edit': (
+        '--help',
+        '--add-assignee --add-label --add-project --add-reviewer -B --base -b --body -F --body-file -m '
+        '--milestone --remove-assignee --remove-label --remove-project --remove-reviewer -t --title -R '
+        '--repo',
+    ),
+    'pr list': (
+        '-d --draft -w --web --help',
+        '--app -a --assignee -A --author -B --base -H --head -q --jq --json -l --label -L --limit -S '
+        '--search -s --state -t --template -R --repo',
+    ),
+    'pr merge': (
+        '--admin --auto -d --delete-branch --disable-auto -m --merge -r --rebase -s --squash --help',
+        '-A --author-email -b --body -F --body-file --match-head-commit -t --subject -R --repo',
+    ),
+    'pr ready': ('--undo --help', '-R --repo'),
+    'pr reopen': ('--help', '-c --comment -R --repo'),
+    'pr review': ('-a --approve -c --comment -r --request-changes --help', '-b --body -F --body-file -R --repo'),
+    'pr status': ('-c --conflict-status --help', '-q --jq --json -t --template -R --repo'),
+    'pr view': ('-c --comments -w --web --help', '-q --jq --json -t --template -R --repo'),
+    'issue close': ('--help', '-c --comment -r --reason -R --repo'),
+    'issue comment': ('--edit-last -e --editor -w --web --help', '-b --body -F --body-file -R --repo'),
+    'issue create': (
+        '-w --web --help',
+        '-a --assignee -b --body -F --body-file -l --label -m --milestone -p --project --recover -T '
+        '--template -t --title -R --repo',
+    ),
+    'issue delete': ('--yes --help', '-R --repo'),
+    'issue edit': (
+        '--help',
+        '--add-assignee --add-label --add-project -b --body -F --body-file -m --milestone --remove-assignee '
+        '--remove-label --remove-project -t --title -R --repo',
+    ),
+    'issue list': (
+        '-w --web --help',
+        '--app -a --assignee -A --author -q --jq --json -l --label -L --limit --mention -m --milestone -S '
+        '--search -s --state -t --template -R --repo',
+    ),
+    'issue lock': ('--help', '-r --reason -R --repo'),
+    'issue pin': ('--help', '-R --repo'),
+    'issue reopen': ('--help', '-c --comment -R --repo'),
+    'issue status': ('--help', '-q --jq --json -t --template -R --repo'),
+    'issue unlock': ('--help', '-R --repo'),
+    'issue unpin': ('--help', '-R --repo'),
+    'issue view': ('-c --comments -w --web --help', '-q --jq --json -t --template -R --repo'),
+    'repo clone': ('--help', '-u --upstream-remote-name'),
+    'repo list': (
+        '--archived --fork --no-archived --source --help',
+        '-q --jq --json -l --language -L --limit -t --template --topic --visibility',
+    ),
+    'repo ls': (
+        '--archived --fork --no-archived --source --help',
+        '-q --jq --json -l --language -L --limit -t --template --topic --visibility',
+    ),
+    'repo view': ('-w --web --help', '-b --branch -q --jq --json -t --template'),
+    'run cancel': ('--help', '-R --repo'),
+    'run delete': ('--help', '-R --repo'),
+    'run download': ('--help', '-D --dir -n --name -p --pattern -R --repo'),
+    'run list': (
+        '--help',
+        '-b --branch -c --commit --created -e --event -q --jq --json -L --limit -s --status -t --template -u '
+        '--user -w --workflow -R --repo',
+    ),
+    'run rerun': ('-d --debug --failed --help', '-j --job -R --repo'),
+    'run view': (
+        '--exit-status --log --log-failed -v --verbose -w --web --help',
+        '-a --attempt -j --job -q --jq --json -t --template -R --repo',
+    ),
+    'run watch': ('--exit-status --help', '-i --interval -R --repo'),
+    'workflow disable': ('--help', '-R --repo'),
+    'workflow enable': ('--help', '-R --repo'),
+    'workflow list': ('-a --all --help', '-q --jq --json -L --limit -t --template -R --repo'),
+    'workflow run': ('--json --help', '-F --field -f --raw-field -r --ref -R --repo'),
+    'workflow view': ('-w --web -y --yaml --help', '-r --ref -R --repo'),
+    'release create': (
+        '-d --draft --generate-notes --latest --notes-from-tag -p --prerelease --verify-tag --help',
+        '--discussion-category -n --notes -F --notes-file --notes-start-tag --target -t --title -R --repo',
+    ),
+    'release delete': ('--cleanup-tag -y --yes --help', '-R --repo'),
+    'release download': (
+        '--clobber --skip-existing --help',
+        '-A --archive -D --dir -O --output -p --pattern -R --repo',
+    ),
+    'release edit': (
+        '--draft --latest --prerelease --verify-tag --help',
+        '--discussion-category -n --notes -F --notes-file --tag --target -t --title -R --repo',
+    ),
+    'release list': (
+        '--exclude-drafts --exclude-pre-releases --help',
+        '-q --jq --json -L --limit -O --order -t --template -R --repo',
+    ),
+    'release upload': ('--clobber --help', '-R --repo'),
+    'release view': ('-w --web --help', '-q --jq --json -t --template -R --repo'),
+    'label create': ('-f --force --help', '-c --color -d --description -R --repo'),
+    'label delete': ('--yes --help', '-R --repo'),
+    'label edit': ('--help', '-c --color -d --description -n --name -R --repo'),
+    'label list': (
+        '-w --web --help',
+        '-q --jq --json -L --limit --order -S --search --sort -t --template -R --repo',
+    ),
+    'secret delete': ('-u --user --help', '-a --app -e --env -o --org -R --repo'),
+    'secret list': ('-u --user --help', '-a --app -e --env -q --jq --json -o --org -t --template -R --repo'),
+    'secret set': (
+        '--no-store -u --user --help',
+        '-a --app -b --body -e --env -f --env-file -o --org -r --repos -v --visibility -R --repo',
+    ),
+    'variable delete': ('--help', '-e --env -o --org -R --repo'),
+    'variable list': ('--help', '-e --env -q --jq --json -o --org -t --template -R --repo'),
+    'variable set': ('--help', '-b --body -e --env -f --env-file -o --org -r --repos -v --visibility -R --repo'),
+    'cache delete': ('-a --all --help', '-R --repo'),
+    'cache list': (
+        '--help',
+        '-q --jq --json -k --key -L --limit -O --order -r --ref -S --sort -t --template -R --repo',
+    ),
+    'ruleset check': ('--default -w --web --help', '-R --repo'),
+    'ruleset list': ('-p --parents -w --web --help', '-L --limit -o --org -R --repo'),
+    'ruleset view': ('-p --parents -w --web --help', '-o --org -R --repo'),
+    'search code': (
+        '-w --web --help',
+        '--extension --filename -q --jq --json --language -L --limit --match --owner -R --repo --size -t '
+        '--template',
+    ),
+    'search commits': (
+        '--merge -w --web --help',
+        '--author --author-date --author-email --author-name --committer --committer-date --committer-email '
+        '--committer-name --hash -q --jq --json -L --limit --order --owner --parent -R --repo --sort -t '
+        '--template --tree --visibility',
+    ),
+    'search issues': (
+        '--archived --include-prs --locked --no-assignee --no-label --no-milestone --no-project -w --web '
+        '--help',
+        '--app --assignee --author --closed --commenter --comments --created --interactions --involves -q '
+        '--jq --json --label --language -L --limit --match --mentions --milestone --order --owner --project '
+        '--reactions -R --repo --sort --state --team-mentions -t --template --updated --visibility',
+    ),
+    'search prs': (
+        '--archived --draft --locked --merged --no-assignee --no-label --no-milestone --no-project -w --web '
+        '--help',
+        '--app --assignee --author -B --base --checks --closed --commenter --comments --created -H --head '
+        '--interactions --involves -q --jq --json --label --language -L --limit --match --mentions '
+        '--merged-at --milestone --order --owner --project --reactions -R --repo --review --review-requested '
+        '--reviewed-by --sort --state --team-mentions -t --template --updated --visibility',
+    ),
+    'search repos': (
+        '--archived -w --web --help',
+        '--created --followers --forks --good-first-issues --help-wanted-issues --include-forks -q --jq '
+        '--json --language --license -L --limit --match --number-topics --order --owner --size --sort '
+        '--stars -t --template --topic --updated --visibility',
+    ),
 }
 
 
-def options(args, switches, values, attached):
+def options(args, switches, values):
     """Yield validated (flag, value) pairs. An empty flag is a positional."""
+    attached = {flag for flag in values if len(flag) == 2}
     it = iter(args)
     for arg in it:
         if not arg.startswith('-'):
             yield '', arg
             continue
         flag, equals, value = arg.partition('=')
-        if flag in switches and not equals:
+        if flag in switches and (not equals or value.lower() in ('true', 'false', '1', '0')):
             yield flag, None
             continue
         if flag not in values:
@@ -239,21 +334,28 @@ def options(args, switches, values, attached):
 # The stack extension has its own grammar. In particular --json is a
 # switch, and -s means --short. It does not implement gh's --repo.
 STACK_FLAGS = {
-    'add': ('-A --all -u --update', '-m --message'),
-    'checkout': ('--print-path', ''),
-    'init': ('', '-b --base'),
-    'modify': ('--abort --continue', ''),
-    'unstack': ('--local', ''),
-    'view': ('--json -s --short', ''),
-    'link': ('--no-atomic --open', '--base --remote'),
-    'merge': ('--merge --rebase --squash -y --yes', '--merge-method'),
-    'push': ('--no-atomic', '--remote'),
-    'rebase': ('--abort --accept-base-change --committer-date-is-author-date --continue '
-               '--downstack --no-trunk --preserve-dates --upstack', '--remote'),
-    'submit': ('--auto --no-atomic --open', '--remote'),
-    'sync': ('--accept-base-change --no-atomic --prune', '--remote'),
-    'switch': ('', ''),
-    **{name: ('--print-path', '') for name in ('bottom', 'down', 'top', 'trunk', 'up')},
+    'add': ('-A --all -h --help -u --update', '-m --message'),
+    'checkout': ('-h --help --print-path', ''),
+    'init': ('-h --help', '-b --base'),
+    'modify': ('--abort --continue -h --help', ''),
+    'unstack': ('-h --help --local', ''),
+    'view': ('-h --help --json -s --short', ''),
+    'link': ('-h --help --no-atomic --open', '--base --remote'),
+    'merge': ('-h --help --merge --rebase --squash -y --yes', '--merge-method'),
+    'push': ('-h --help --no-atomic', '--remote'),
+    'rebase': (
+        '--abort --accept-base-change --committer-date-is-author-date --continue --downstack -h --help '
+        '--no-trunk --preserve-dates --upstack',
+        '--remote',
+    ),
+    'submit': ('--auto -h --help --no-atomic --open', '--remote'),
+    'sync': ('--accept-base-change -h --help --no-atomic --prune', '--remote'),
+    'switch': ('-h --help', ''),
+    'bottom': ('-h --help --print-path', ''),
+    'down': ('-h --help --print-path', ''),
+    'top': ('-h --help --print-path', ''),
+    'trunk': ('-h --help --print-path', ''),
+    'up': ('-h --help --print-path', ''),
 }
 
 
@@ -266,7 +368,7 @@ def stack_owner(args):
     switches, values = STACK_FLAGS[action]
     targets = set()
     remote_owners = set()
-    for flag, value in options(args[1:], switches.split(), values.split(), set()):
+    for flag, value in options(args[1:], switches.split(), values.split()):
         if flag == '--remote':
             remote_owners.add(context_owner(value))
         elif not flag and '://' in value:
@@ -298,14 +400,12 @@ def url_repository(value, group):
 
 
 def api_owner(args, scoped=True):
-    # The API command has its own grammar. Only its include/silent switches
-    # may precede a value-taking short option in a cluster (e.g. -iX GET).
-    switches = {'-i', '-s', '--include', '--silent', '--paginate', '--slurp', '--verbose'}
-    short = {'-' + prefix + option for prefix in ('', 'i', 's', 'is', 'si') for option in 'XHFfqtp'}
-    values = short | {'--hostname', '--method', '--header', '--field', '--raw-field',
-                      '--input', '--jq', '--template', '--cache', '--preview'}
+    switches, values = (set(flags.split()) for flags in COMMAND_FLAGS['api'])
+    # Keep the established -iX GET syntax. -i is a switch, so the
+    # following value-taking short option consumes the next argument.
+    values.update({'-i' + flag[1] for flag in values if len(flag) == 2})
     endpoints = []
-    for flag, value in options(args, switches, values, short):
+    for flag, value in options(args, switches, values):
         if not flag:
             endpoints.append(value)
         if flag == '--hostname' and value != 'github.com':
@@ -313,8 +413,11 @@ def api_owner(args, scoped=True):
     if len(endpoints) != 1:
         raise ValueError
     url = urlsplit(endpoints[0])
-    if (url.scheme or url.netloc) and (url.scheme, url.netloc) != ('https', 'api.github.com'):
-        raise ValueError
+    hosts = {'api.github.com', 'uploads.github.com'}
+    if not scoped:
+        hosts.add('github.com')
+    if (url.scheme or url.netloc) and (url.scheme != 'https' or url.netloc.lower() not in hosts):
+        sys.exit('Use HTTPS on api.github.com or uploads.github.com for GitHub API requests.')
     if not scoped:
         return None
     if endpoints[0] == 'graphql':
@@ -378,8 +481,7 @@ def command_owner(args):
     if command == 'repo clone' and '--' in arguments:
         arguments = arguments[:arguments.index('--')]
     positionals = []
-    attached = {'-R', '-o'}.intersection(values.split())
-    for flag, value in options(arguments, switches.split(), values.split(), attached):
+    for flag, value in options(arguments, switches.split(), values.split()):
         if flag in ('-R', '--repo'):
             for item in value.split(','):
                 add_repo(item)
@@ -388,6 +490,8 @@ def command_owner(args):
                 owners.add(checked_owner(item))
         elif not flag:
             positionals.append(value)
+    if command in ('secret list', 'variable list') and positionals:
+        sys.exit('Use --org OWNER or --repo OWNER/REPO instead of a positional target.')
     if command == 'repo clone':
         if len(positionals) not in (1, 2):
             sys.exit('Use gh repo clone OWNER/REPO [DIRECTORY] [-- GIT_FLAGS].')
@@ -439,8 +543,7 @@ def main(args):
             return
         os.environ.pop('GH_TOKEN', None)
         os.environ.pop('GITHUB_TOKEN', None)
-        # Never give display-capable auth modes a credential. Only the
-        # exact, non-displaying status invocation gets a legacy default.
+        # Only allowlisted status arguments may receive the legacy default.
         if args[:1] == ['auth']:
             if args[1:2] == ['token'] or any(
                 arg.partition('=')[0] == '--show-token' or
@@ -448,7 +551,9 @@ def main(args):
                 for arg in args[1:]
             ):
                 sys.exit('Enrolled GitHub credentials are write-only')
-            if args == ['auth', 'status'] and default_only and tokens.get(''):
+            if (default_only and tokens.get('') and args[1:2] == ['status']
+                    and args[2:] in ([], ['-h', 'github.com'], ['--hostname', 'github.com'],
+                                     ['--hostname=github.com'])):
                 os.environ['GH_TOKEN'] = tokens['']
         elif default_only and args[:1] in (['extension'], ['alias'], ['config']):
             if tokens.get(''):

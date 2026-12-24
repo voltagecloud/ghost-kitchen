@@ -84,7 +84,8 @@ with tempfile.TemporaryDirectory() as home:
         'repo clone example-user/p work/p', 'repo clone example-user/p -- --depth=1',
         'secret list --org example-user', 'secret list -o example-user',
         'search repos --owner example-user', 'search prs --repo example-user/p',
-        'api repos/example-user/p/pulls', 'api https://api.github.com/repos/example-user/p',
+        'api https://uploads.github.com/repos/example-user/p/releases/1/assets',
+        'pr list -L5 --repo example-user/p', 'api repos/example-user/p/pulls', 'api https://api.github.com/repos/example-user/p',
         'stack checkout https://github.com/example-user/p/pull/1',
     ] + [command + ' -R example-user/p' for command in
          ['run list', 'workflow list', 'release list', 'label list', 'variable list', 'cache list', 'ruleset list']]

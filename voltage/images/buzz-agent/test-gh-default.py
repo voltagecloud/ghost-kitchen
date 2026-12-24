@@ -30,7 +30,12 @@ with tempfile.TemporaryDirectory() as home:
         return subprocess.run(command, env=settings, cwd=home, text=True, input=data,
                               capture_output=True, timeout=10)
 
-    for args in [['auth', 'status'], ['extension', 'list'], ['alias', 'list'], ['config', 'list']]:
+    for args in [
+        ['auth', 'status'], ['auth', 'status', '-h', 'github.com'],
+        ['auth', 'status', '--hostname', 'github.com'], ['auth', 'status', '--hostname=github.com'],
+        ['api', 'https://uploads.github.com/repos/example-org/p/releases/1/assets'],
+        ['extension', 'list'], ['alias', 'list'], ['config', 'list'],
+    ]:
         original = run([*baseline, *args], original_env)
         for raw in [default, json.dumps({'': default})]:
             file.write_text(raw)
@@ -56,7 +61,8 @@ with tempfile.TemporaryDirectory() as home:
     for raw in [default, json.dumps({'example-org': 'synthetic-named'})]:
         file.write_text(raw)
         for args in [['token'], ['status', '-t'], ['status', '-t=true'], ['status', '--show-token'],
-                     ['status', '--show-token=true'], ['status', '-ht'], ['status', '--show-token=false']]:
+                     ['status', '--show-token=true'], ['status', '-ht'], ['status', '--show-token=false'],
+                     ['status', '-h', 'github.com', '-t'], ['status', '--hostname=github.com', '--show-token']]:
             with patch.dict(os.environ, env, clear=True), patch('os.execv') as dispatch:
                 try:
                     wrapper['main'](['auth', *args])

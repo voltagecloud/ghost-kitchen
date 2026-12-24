@@ -338,6 +338,10 @@ With named GitHub credentials, the worker selects the owner in this order.
    `gh api 'repos/{owner}/{repo}/pulls'` or `gh api graphql`. The wrapper
    selects by context for GraphQL and does not inspect query bodies.
 
+The named-credential wrapper does not support `gh repo fork`,
+`gh repo set-default` or `gh auth setup-git`. It reads existing repository
+defaults. Git authentication is configured by the worker at startup.
+
 The worker refuses conflicting targets in one command, unsupported commands,
 unknown flags and ambiguous short options. Split `-dR` into
 `--draft -R example-org/project`. For stack operations, a named `--remote`
@@ -345,9 +349,14 @@ must agree with the selected repository owner. Stack checkout and link use
 the repository in an explicit PR URL.
 
 With named credentials, Git sends each remote's HTTPS path to the helper
-and the worker disables GitHub redirects. A default-only profile keeps
+and the worker disables GitHub redirects. When the last named grant is
+removed, initialization restores earlier Git settings, including repeated
+values. The API wrapper accepts HTTPS release asset uploads on
+`uploads.github.com` and selects by the owner in the repository path.
+A default-only profile keeps
 Git's usual redirect behavior and accepts pathless HTTPS credentials for
-`github.com`. Plain `gh auth status` uses the default in that profile.
+`github.com`. Both `gh auth status` and `gh auth status --hostname github.com`
+use the default in that profile.
 The worker refuses `gh auth token` and token display options in all profiles
 with enrolled credentials.
 

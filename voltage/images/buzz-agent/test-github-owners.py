@@ -49,7 +49,7 @@ def invoke(args, expected=None, *, refuse=False, guidance=None, **settings):
                 assert guidance in str(error)
             assert str(error)
             return
-        assert not refuse
+        assert not refuse, args
         execute.assert_called_once_with('/usr/bin/gh', ['gh', *args])
         assert os.environ.get('GH_TOKEN') == expected
         assert 'GITHUB_TOKEN' not in os.environ
@@ -91,6 +91,8 @@ with tempfile.TemporaryDirectory() as home:
         invoke(['auth', 'status', '-t'], refuse=True)
         invoke(['api', '--hostname', 'other.invalid', 'repos/example-user/r'], refuse=True)
         invoke(['api', 'https://other.invalid/repos/example-user/r'], refuse=True)
+        invoke(['api', 'https://github.localhost/repos/example-user/p'], refuse=True)
+        invoke(['api', '--hostname', 'github.localhost', 'repos/example-user/p'], refuse=True)
         target = 'example-user/p'
         pr_url = 'https://github.com/example-user/p/pull/1'
         issue_url = 'https://github.com/example-user/p/issues/1'
@@ -106,7 +108,8 @@ with tempfile.TemporaryDirectory() as home:
             ['repo', 'view', target], ['repo', 'list', 'example-user'],
             ['repo', 'ls', '--limit', '2', 'Example-User'],
             ['pr', 'view', pr_url], ['issue', 'view', issue_url],
-            ['pr', 'merge', '-s', pr_url], ['pr', 'review', '-a', pr_url],
+            ['api', 'https://uploads.github.com/repos/Example-User/p/releases/1/assets'],
+            ['pr', 'merge', '-m', pr_url], ['pr', 'merge', '-s', pr_url], ['pr', 'review', '-a', pr_url],
             ['repo', 'clone', target, 'work/p'], ['repo', 'clone', target, '--', '--filter=blob:none'],
             ['repo', 'clone', target, 'work/p', '--', '--depth', '1'],
             ['issue', 'view', issue_url, '-R', 'Example-User/p'],
@@ -116,6 +119,13 @@ with tempfile.TemporaryDirectory() as home:
             ['stack', 'checkout', pr_url],
         ]
         actions = [
+            ['pr', 'list', '-L5'], ['pr', 'ready', '1', '--undo'],
+            ['issue', 'close', '1', '--reason', 'completed'],
+            ['label', 'create', 'demo', '--color', 'aabbcc'],
+            ['pr', 'checks', '1', '--watch', '--fail-fast', '-i5'],
+            ['run', 'download', '1', '--dir', 'work/p', '--name', 'demo'],
+            ['run', 'download', '1', '-Dwork/p', '-ndemo'],
+            ['pr', 'close', '1', '-c' + pr_url],
             ['run', 'view', '--job', '123', '--log'], ['run', 'rerun', '1', '--failed'],
             ['pr', 'merge', '1', '-s'], ['pr', 'review', '1', '-a'], ['pr', 'checks', '1', '--required'],
             ['pr', 'review', '1', '--comment', '-b', 'demo'],

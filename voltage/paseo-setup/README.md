@@ -193,10 +193,12 @@ to load saved changes.
 
 A blank owner selects the default. Existing single tokens stay defaults
 without migration. Git and repository REST requests prefer an exact owner
-match. Unmatched repositories and requests without a repository owner can
-use the default. Removing an owner restores that fallback. Remove the
-default for strict isolation. A rejected owner token is never retried
-with another token.
+match. A known repository owner without a named token uses the default
+if present. Removing an owner restores that fallback. With named tokens,
+the worker refuses repository requests whose owner is missing or ambiguous,
+even when a default exists. Set `GH_REPO=OWNER/REPO` for commands that
+use repository context, including `gh api graphql`. Remove the default for
+strict isolation. A rejected owner token is never retried with another token.
 
 For structured CLI setup input, pair `github_owner` with `github_token`
 or `paseo_github_owner` with `paseo_github_read_token`. Send one edit per

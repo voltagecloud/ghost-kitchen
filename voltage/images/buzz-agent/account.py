@@ -24,27 +24,47 @@ def run(*command, **kwargs):
     return result.stdout.strip()
 
 
+def global_values(key):
+    result = subprocess.run(['git', 'config', '--global', '--null', '--get-all', key],
+                            capture_output=True, timeout=60)
+    if result.returncode == 1:
+        return []
+    if result.returncode:
+        raise ValueError('could not read GitHub settings')
+    return result.stdout.decode().split('\0')[:-1]
+
+
 def configure_github(home):
     file = home / '.config/buzz-agent/github-token'
     raw = file.read_text().strip() if file.is_file() else ''
     named = raw.startswith('{') and any(json.loads(raw))
-    # One provider home can be initialized again after the last named
-    # grant is removed. Only unwind settings managed by this bootstrap.
-    marker = 'buzz.githubOwnerCredentials'
     settings = {'credential.https://github.com.useHttpPath': 'true',
                 'http.https://github.com.followRedirects': 'false'}
+    # Save once per named-mode session, including duplicate values in order.
+    # Store only these two Git options. Never persist the credentials here.
+    marker = 'buzz.githubOwnerCredentials'
+    saved = global_values(marker)
     if named:
-        run('git', 'config', '--global', marker, 'true')
+        if not saved:
+            original = {key: global_values(key) for key in settings}
+            run('git', 'config', '--global', marker, json.dumps(original))
         for key, value in settings.items():
-            run('git', 'config', '--global', key, value)
-    else:
-        managed = subprocess.run(['git', 'config', '--global', '--get', marker], capture_output=True, timeout=60)
-        if managed.stdout.strip() == b'true':
-            for key, value in {**settings, marker: 'true'}.items():
-                result = subprocess.run(['git', 'config', '--global', '--unset-all', key, '^' + value + '$'],
-                                        capture_output=True, timeout=60)
-                if result.returncode not in (0, 5):  # 5 means the value is already absent.
-                    raise ValueError('could not reset managed GitHub settings')
+            run('git', 'config', '--global', '--replace-all', key, value)
+    elif saved:
+        # The old boolean marker recorded no previous values.
+        original = {} if saved == ['true'] else json.loads(saved[-1])
+        if not isinstance(original, dict):
+            raise ValueError('invalid saved GitHub settings')
+        for key, value in settings.items():
+            previous = original.get(key, [])
+            if not isinstance(previous, list) or not all(isinstance(v, str) for v in previous):
+                raise ValueError('invalid saved GitHub settings')
+            if global_values(key) != [value]:
+                continue  # Leave subsequent user edits alone.
+            run('git', 'config', '--global', '--unset-all', key)
+            for item in previous:
+                run('git', 'config', '--global', '--add', key, item)
+        run('git', 'config', '--global', '--unset-all', marker)
 
 
 def initialize():
