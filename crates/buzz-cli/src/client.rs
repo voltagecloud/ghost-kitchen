@@ -590,10 +590,7 @@ impl BuzzClient {
         auth_tag: Option<Tag>,
         auth_tag_json: Option<String>,
     ) -> Result<Self, CliError> {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(env_duration_secs("BUZZ_TIMEOUT_SECS", 30))
-            .connect_timeout(env_duration_secs("BUZZ_CONNECT_TIMEOUT_SECS", 15))
+        let http = Self::relay_http_builder()
             .build()
             .map_err(|e| CliError::Other(e.to_string()))?;
         Ok(Self {
@@ -603,6 +600,13 @@ impl BuzzClient {
             auth_tag,
             auth_tag_json,
         })
+    }
+
+    fn relay_http_builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(env_duration_secs("BUZZ_TIMEOUT_SECS", 30))
+            .connect_timeout(env_duration_secs("BUZZ_CONNECT_TIMEOUT_SECS", 15))
     }
 
     /// Get the keypair.
@@ -1249,6 +1253,46 @@ impl BuzzClient {
         unreachable!("loop exhausts all RETRY_MAX_ATTEMPTS")
     }
 
+    fn event_body(event: &nostr::Event) -> Result<bytes::Bytes, CliError> {
+        serde_json::to_vec(event)
+            .map(bytes::Bytes::from)
+            .map_err(|e| CliError::Other(format!("event serialization failed: {e}")))
+    }
+
+    async fn post_event(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+        body: bytes::Bytes,
+    ) -> Result<String, CliError> {
+        let auth = sign_nip98(&self.keys, "POST", url, Some(&body))?;
+        let resp = self
+            .with_auth_tag(
+                http.post(url)
+                    .header("Authorization", auth)
+                    .header("Content-Type", "application/json")
+                    .body(body),
+            )
+            .send()
+            .await?;
+        self.handle_response(resp).await
+    }
+
+    /// A refusal can unlock the workspace plan only if this was the sole POST.
+    /// After a lost reply, the caller must explicitly retry with the same channel ID.
+    pub(crate) async fn submit_channel_create_once(
+        &self,
+        event: nostr::Event,
+    ) -> Result<String, CliError> {
+        let http = Self::relay_http_builder()
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|e| CliError::Other(e.to_string()))?;
+        let url = format!("{}/events", self.relay_url);
+        self.post_event(&http, &url, Self::event_body(&event)?)
+            .await
+    }
+
     /// Submit a stored event (all non-moderation kinds) with the standard retry policy.
     ///
     /// The full operation — network send AND response body read — is inside the retry
@@ -1265,31 +1309,10 @@ impl BuzzClient {
     /// re-run is safe regardless of the failure kind.
     async fn submit_stored_event(&self, event: nostr::Event) -> Result<String, CliError> {
         let url = format!("{}/events", self.relay_url);
-        let body = bytes::Bytes::from(
-            serde_json::to_vec(&event)
-                .map_err(|e| CliError::Other(format!("event serialization failed: {e}")))?,
-        );
+        let body = Self::event_body(&event)?;
+        // Keep the signed event bytes but refresh NIP-98 for every attempt.
         let result = self
-            .with_retry_body(|| {
-                let body = body.clone();
-                let url = url.clone();
-                async move {
-                    // Re-sign NIP-98 each attempt: the nonce tag generates a fresh
-                    // event ID, keeping retries safe against the relay's replay guard.
-                    let auth = sign_nip98(&self.keys, "POST", &url, Some(&body))?;
-                    let resp = self
-                        .with_auth_tag(
-                            self.http
-                                .post(&url)
-                                .header("Authorization", auth)
-                                .header("Content-Type", "application/json")
-                                .body(body),
-                        )
-                        .send()
-                        .await?;
-                    self.handle_response(resp).await
-                }
-            })
+            .with_retry_body(|| self.post_event(&self.http, &url, body.clone()))
             .await;
 
         // Translate ambiguous final errors to DeliveryUnknown so an outer agent

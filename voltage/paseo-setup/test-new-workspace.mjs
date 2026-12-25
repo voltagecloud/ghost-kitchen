@@ -102,10 +102,12 @@ function fakeRelay() {
       const existing = relay.channels.get(id);
       if (!existing) {
         if (relay.takenNames.has(value("name").toLowerCase()))
-          return { code: 5, stdout: "", stderr: '{"error":"conflict","message":"conflict: channel_name_taken: an open channel named \\"x\\" already exists SECRET_RELAY_TEXT"}' };
-        if (failure) return { code: 1, stdout: "", stderr: failure };
+          return createError(5, "conflict", 'conflict: channel_name_taken: an open channel named "x" already exists SECRET_RELAY_TEXT',
+            { outcome: "refused", code: "name_taken" });
+        if (failure && failure !== "truncated") return { code: 1, stdout: "", stderr: failure };
         relay.channels.set(id, { name: value("name"), visibility: value("visibility") });
         // The create landed, but its reply was lost.
+        if (failure === "truncated") return createError(2, "network_error", "response body lost", { outcome: "unconfirmed" });
         if (relay.fail.landed) { delete relay.fail.landed; throw new Error("Ghost Kitchen timed out. Check your daemon before retrying."); }
       }
       const channel = relay.channels.get(id);
@@ -376,6 +378,31 @@ test("channel create keeps a lost reply locked after a refused retry and restart
   assert.equal(relay.channels.size, 1);
 });
 
+test("channel create keeps a truncated POST locked until an explicit retry after restart", async () => {
+  const relay = fakeRelay();
+  const directory = join(root, "truncated-post");
+  const first = plugin(relay, directory);
+  relay.fail.channel = "truncated";
+  await first.rpc("apply", { plan: newPlan() });
+  await first.settle();
+  assert.match(first.state.job.message, /did not confirm the channel/);
+  const [id] = relay.creates;
+  assert.ok(relay.channels.has(id));
+  const restarted = plugin(relay, directory);
+  const { pending } = await restarted.rpc("read");
+  assert.equal(pending.channel_sent, true);
+  assert.equal(pending.channel_id, id);
+  assert.equal(rules.channelEditable(pending), false);
+  const changed = { ...pending.plan, channel: { ...pending.plan.channel, name: "Renamed" } };
+  await assert.rejects(restarted.rpc("apply", { plan: changed }), /cannot change now/);
+  assert.deepEqual(relay.creates, [id], "restart and refused edits send nothing");
+  await restarted.rpc("apply", { plan: pending.plan });
+  await restarted.settle();
+  assert.equal(restarted.state.job.phase, "done");
+  assert.deepEqual(relay.creates, [id, id]);
+  assert.equal(relay.channels.size, 1);
+});
+
 const misleading = 'conflict: channel_differs: channel already exists as the open channel "channel_name_taken", SECRET_RELAY_TEXT';
 const marker = 'conflict: channel_name_taken: an open channel named "SECRET_RELAY_TEXT" already exists';
 const taken = { outcome: "refused", code: "name_taken" };
@@ -383,6 +410,8 @@ for (const [name, result, guidance] of [
   ["different", createError(5, "conflict", misleading, { outcome: "differs" }), /already created this channel/],
   ["legacy-different", createError(5, "conflict", misleading), /already created this channel/],
   ["readback", createError(3, "auth_error", "relay error 403: relay_membership_required", { outcome: "unconfirmed" })],
+  ["legacy-name", createError(5, "conflict", marker)],
+  ["legacy-refusal", createError(4, "error", "channel_create_refused: the relay refused to create the channel: restricted: relay_membership_required")],
   ["legacy-readback", createError(3, "auth_error", "relay error 403: relay_membership_required")],
   ["unknown", createError(5, "conflict", marker, { outcome: "refused", code: "future_code" })],
   ["malformed", createError(5, "conflict", marker, null)],

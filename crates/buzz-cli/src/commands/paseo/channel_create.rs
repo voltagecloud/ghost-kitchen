@@ -284,7 +284,11 @@ async fn create(client: &BuzzClient, id: Uuid, request: &Request) -> Result<Valu
             false,
         )
         .map_err(|e| CliError::Other(format!("build_create_channel failed: {e}")))?;
-        match classify(client.submit_event(client.sign_event(builder)?).await)? {
+        match classify(
+            client
+                .submit_channel_create_once(client.sign_event(builder)?)
+                .await,
+        )? {
             Submitted::Created => true,
             Submitted::IdTaken => false,
             Submitted::NameTaken => return Err(name_refusal(&request.name)),

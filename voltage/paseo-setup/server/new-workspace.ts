@@ -130,8 +130,10 @@ function createFailure({ code, stdout, stderr }: Result): ChannelReason {
   } else {
     if (record.retryable) return "unconfirmed";
     reason = legacyChannelReason(record.message);
-    // A bare 403 from an older CLI could also be the final readback.
-    if (reason === "membership_required" && !record.message.startsWith("channel_create_refused: ")) return "unconfirmed";
+    // Older CLIs can retry a POST after losing its reply. Even a name
+    // conflict can come from that second POST. Only local checks prove
+    // this invocation never sent the create.
+    if (reason !== "owner_key_required" && refusalCode.safeParse(reason).success) return "unconfirmed";
   }
   const matches = (exit: number, category: string) => code === exit && record.error === category;
   switch (reason) {
