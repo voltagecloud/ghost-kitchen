@@ -305,9 +305,14 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
                 | PaseoCmd::Speakers(..)
         )
     {
-        return Err(CliError::Auth(
-            "Paseo pairing and setup require the owner's direct signing key".into(),
-        ));
+        let error =
+            CliError::Auth("Paseo pairing and setup require the owner's direct signing key".into());
+        return Err(match command {
+            PaseoCmd::Agent {
+                command: agent::AgentCmd::Add { .. },
+            } => error.before_agent_write(crate::error::AddRefusal::OwnerKeyRequired),
+            _ => error,
+        });
     }
     match command {
         PaseoCmd::OrderUp { request } => {

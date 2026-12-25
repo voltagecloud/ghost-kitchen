@@ -26,7 +26,10 @@ use super::channel_agents::{self, Agent, Presence};
 use super::channels::{Channel, SHARED_TYPES};
 use super::team::{self, Journal, Member, Team};
 use super::Manager;
-use crate::{client::BuzzClient, error::CliError};
+use crate::{
+    client::BuzzClient,
+    error::{AddRefusal, CliError},
+};
 
 /// Longest agent name, in characters.
 const MAX_NAME_CHARS: usize = 64;
@@ -174,7 +177,10 @@ pub(super) struct Plan {
 }
 
 pub(super) fn parse_plan(input: &str) -> Result<Plan, CliError> {
-    let invalid = |why: &str| CliError::Usage(format!("invalid_agent_plan: {why}"));
+    let invalid = |why: &str| {
+        CliError::Usage(format!("invalid_agent_plan: {why}"))
+            .before_agent_write(AddRefusal::InvalidAgentPlan)
+    };
     let input: AddInput = serde_json::from_str(input)
         .map_err(|_| invalid("expected name, instructions, harness and channel_id"))?;
     let name = input.name.trim().to_owned();
@@ -232,7 +238,7 @@ pub(super) fn earlier(
         return Ok(None);
     };
     let differs = || {
-        CliError::Usage("agent_add_differs: this add ID already belongs to an agent with another name or channel".into())
+        CliError::Usage("agent_add_differs: this add ID already belongs to an agent with another name or channel".into()).before_agent_write(AddRefusal::AgentAddDiffers)
     };
     if journal
         .channel_id
@@ -273,8 +279,10 @@ async fn channel_ready(
     owner: PublicKey,
     channel: Uuid,
 ) -> Result<(), CliError> {
-    let unknown =
-        |_| CliError::Other("agent_channel_unknown: the channel could not be read; retry".into());
+    let unknown = |_| {
+        CliError::Other("agent_channel_unknown: the channel could not be read; retry".into())
+            .before_agent_write(AddRefusal::AgentChannelUnknown)
+    };
     let relay = channel_agents::relay_key(client).await.map_err(unknown)?;
     let rosters = channel_agents::index_rosters(
         channel_agents::events(
@@ -307,7 +315,8 @@ async fn channel_ready(
         return Err(CliError::Usage(
             "agent_channel_ineligible: choose an active stream or forum channel you can post in"
                 .into(),
-        ));
+        )
+        .before_agent_write(AddRefusal::AgentChannelIneligible));
     }
     Ok(())
 }
@@ -331,6 +340,7 @@ pub(super) async fn add(
                 "agent_names_unknown: your agents could not be read to check the name; retry"
                     .into(),
             )
+            .before_agent_write(AddRefusal::AgentNamesUnknown)
         };
         let mut excluded = Vec::new();
         let owned = channel_agents::owned(client, owner, Timestamp::now().as_secs(), &mut excluded)
@@ -349,11 +359,13 @@ pub(super) async fn add(
         ) {
             return Err(CliError::Usage(
                 "agent_name_taken: another of your unarchived agents already has this name".into(),
-            ));
+            )
+            .before_agent_write(AddRefusal::AgentNameTaken));
         }
         channel_ready(client, owner, plan.channel).await?;
     }
-    let manager = Manager::new(client, manager)?;
+    let manager = Manager::new(client, manager)
+        .map_err(|error| error.before_agent_write(AddRefusal::InvalidManager))?;
     commit(client, &manager, id, &plan, directory).await
 }
 
@@ -388,7 +400,9 @@ pub(super) async fn commit(
         journal_dir: directory.to_owned(),
         existing_channel: Some(plan.channel),
     };
-    team::import(client, manager, &team, options).await
+    team::import(client, manager, &team, options)
+        .await
+        .map_err(CliError::unconfirmed_agent_add)
 }
 
 /// Fail after reporting when the agent did not deploy, so a retry is visibly needed.

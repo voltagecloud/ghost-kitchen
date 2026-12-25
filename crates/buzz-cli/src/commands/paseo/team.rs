@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use super::Manager;
 use crate::client::BuzzClient;
-use crate::error::CliError;
+use crate::error::{AddRefusal, CliError};
 
 /// The app's listing kind and runtime for Remote workspace agents.
 const LISTING_KIND: u16 = 30177;
@@ -862,7 +862,8 @@ pub(super) async fn import(
     {
         return Err(CliError::Usage(
             "agent_add_differs: this add already created an agent with another name".into(),
-        ));
+        )
+        .before_agent_write(AddRefusal::AgentAddDiffers));
     }
 
     let needs_channels = !options.first_channel_only
@@ -877,7 +878,12 @@ pub(super) async fn import(
         let first = options.existing_channel.or(journal.channel_id);
         let count = targets.len() + usize::from(!first.is_some_and(|id| targets.contains_key(&id)));
         if count > super::channel_agents::LAUNCHER_CHANNELS {
-            return Err(CliError::Usage("agent_channel_limit: mentions support up to 64 channels per worker; choose only the first channel, then add individual memberships".into()));
+            let error = CliError::Usage("agent_channel_limit: mentions support up to 64 channels per worker; choose only the first channel, then add individual memberships".into());
+            return Err(if options.existing_channel.is_some() {
+                error.before_agent_write(AddRefusal::AgentChannelLimit)
+            } else {
+                error
+            });
         }
         targets
     } else {
