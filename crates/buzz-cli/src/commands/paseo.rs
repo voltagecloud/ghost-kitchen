@@ -727,6 +727,7 @@ impl Manager {
     ) -> Result<Value, CliError> {
         let request = Request::new(op, uuid::Uuid::new_v4().to_string(), payload);
         refusal(
+            op,
             call(
                 &self.relay,
                 &self.owner,
@@ -752,6 +753,7 @@ impl Manager {
     ) -> Result<Value, CliError> {
         let request = Request::new(op, request_id.to_owned(), payload);
         refusal(
+            op,
             call(
                 &self.relay,
                 agent,
@@ -781,29 +783,41 @@ impl Manager {
 
 /// The manager's response, or its refusal (`ok: false`) as an error naming
 /// the code.
-fn refusal(response: Value) -> Result<Value, CliError> {
-    match ReplyStatus::from_value(&response) {
-        Some(ReplyStatus::Ok) => Ok(response),
-        Some(ReplyStatus::Refused(ManagerError::Indeterminate(_))) => Err(CliError::Other(
+fn refusal(op: Op, response: Value) -> Result<Value, CliError> {
+    use crate::error::WorkAccountFailure;
+
+    let (failure, message) = match ReplyStatus::from_value(&response) {
+        Some(ReplyStatus::Ok) => return Ok(response),
+        Some(ReplyStatus::Refused(ManagerError::Indeterminate(_))) => (
+            WorkAccountFailure::Indeterminate,
             "The profile write could not be confirmed. Check profile status before retrying".into(),
-        )),
+        ),
         Some(ReplyStatus::Refused(ManagerError::Refused(refused))) => {
-            let message = if refused.error.is_empty() {
+            let detail = if refused.error.is_empty() {
                 "unknown"
             } else {
                 &refused.error
             };
-            Err(CliError::Other(format!(
-                "{REFUSED} ({}): {message}",
-                refused.code
-            )))
+            let message = format!("{REFUSED} ({}): {detail}", refused.code);
+            (WorkAccountFailure::Refused(refused.code), message)
         }
         Some(ReplyStatus::UncodedError { error }) => {
-            let message = if error.is_empty() { "unknown" } else { &error };
-            Err(CliError::Other(format!("{REFUSED} (unknown): {message}")))
+            let detail = if error.is_empty() { "unknown" } else { &error };
+            (
+                WorkAccountFailure::Uncoded,
+                format!("{REFUSED} (unknown): {detail}"),
+            )
         }
-        None => Err(CliError::Other(format!("{REFUSED} (unknown): unknown"))),
-    }
+        None => (
+            WorkAccountFailure::InvalidReply,
+            format!("{REFUSED} (unknown): unknown"),
+        ),
+    };
+    Err(if op == Op::WorkAccounts {
+        CliError::WorkAccount { failure, message }
+    } else {
+        CliError::Other(message)
+    })
 }
 
 /// How a definite manager refusal begins, unlike an ambiguous lost reply.
@@ -1046,6 +1060,8 @@ mod team;
 #[cfg(test)]
 mod test_prompt;
 mod thread_control;
+#[cfg(test)]
+mod work_account_error_tests;
 mod work_accounts;
 mod workspace_commands;
 mod workspace_membership;

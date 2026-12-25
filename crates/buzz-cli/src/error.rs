@@ -1,4 +1,16 @@
+use buzz_session_control::RefusalCode;
 use thiserror::Error;
+
+/// Only a definite refusal can authorize code-specific guidance in Setup.
+/// A manager may also attach a code to an indeterminate write.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "outcome", content = "code", rename_all = "snake_case")]
+pub enum WorkAccountFailure {
+    Refused(RefusalCode),
+    Indeterminate,
+    Uncoded,
+    InvalidReply,
+}
 
 #[derive(Debug, Error)]
 pub enum CliError {
@@ -38,6 +50,12 @@ pub enum CliError {
     /// dedup, so a blind re-run can duplicate the mutation.
     #[error("delivery unknown: {0}")]
     DeliveryUnknown(String),
+
+    #[error("{message}")]
+    WorkAccount {
+        failure: WorkAccountFailure,
+        message: String,
+    },
 
     /// Catch-all for unexpected failures
     #[error("{0}")]
@@ -103,13 +121,17 @@ pub fn exit_code(e: &CliError) -> i32 {
         CliError::Conflict(_) => 5,
         CliError::NotFound(_) => 1,
         CliError::DeliveryUnknown(_) => 2,
-        CliError::Other(_) => 4,
+        CliError::WorkAccount { .. } | CliError::Other(_) => 4,
     }
 }
 
 /// Serialize error to JSON and write to stderr.
 /// Format: {"error": "<category>", "message": "<human-readable detail>", "retryable": <bool>}
 pub fn print_error(e: &CliError) {
+    eprintln!("{}", error_json(e));
+}
+
+pub(crate) fn error_json(e: &CliError) -> serde_json::Value {
     let category = match e {
         CliError::Usage(_) => "user_error",
         CliError::Relay { status, .. } => {
@@ -125,14 +147,17 @@ pub fn print_error(e: &CliError) {
         CliError::Conflict(_) => "conflict",
         CliError::NotFound(_) => "not_found",
         CliError::DeliveryUnknown(_) => "delivery_unknown",
-        CliError::Other(_) => "error",
+        CliError::WorkAccount { .. } | CliError::Other(_) => "error",
     };
-    let obj = serde_json::json!({
+    let mut obj = serde_json::json!({
         "error": category,
         "message": e.to_string(),
         "retryable": is_retryable_error(e),
     });
-    eprintln!("{}", obj);
+    if let CliError::WorkAccount { failure, .. } = e {
+        obj["work_account"] = serde_json::json!(failure);
+    }
+    obj
 }
 
 #[cfg(test)]

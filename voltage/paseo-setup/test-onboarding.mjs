@@ -137,6 +137,11 @@ function fixture() {
     // so the test can show where a pasted code travels.
     (state.accountCalls ??= []).push({ args: rest, input }); save();
     const request = JSON.parse(input || "{}");
+    if (rest[0] === "enable-codex" && request.revision === "3") {
+      console.error(JSON.stringify({ error: "error", message: "work_account_busy", retryable: false,
+        work_account: { outcome: "refused", code: "invalid_work_accounts" } }));
+      process.exit(4);
+    }
     if (rest[0] === "enable-codex") print({ enabled:true, revision:"5",
       accounts:[{ id:request.account, provider:"codex", alias:"B", org:null, status:"ready", token:true }] });
     else if (rest[0] === "signin") print({ account: request.account, attempt: "pod-uid-1", state: "starting", needs_code: false });
@@ -669,6 +674,10 @@ process.stdout.write(fs.readFileSync(profile + "/status.json"));
     const sent = (await state()).accountCalls.at(-1);
     assert.deepEqual(sent.args, ["enable-codex"]);
     assert.deepEqual(JSON.parse(sent.input), enableInput);
+    await assert.rejects(client.invokePluginRpc("buzz-setup", "setup.work-accounts.enable-codex",
+      { targetRevision: (await rpc("status")).targetRevision, ...enableInput, revision: "3" }),
+      /Could not enable this subscription.*supports Codex workers/);
+    assert.equal((await state()).accountCalls.filter(call => call.args[0] === "enable-codex").length, 2);
     const currentRegistered = await registered("read");
     assert.equal(currentRegistered.settings.instructions, "Desktop-created fixture");
     const registeredChange = { ...currentRegistered.settings, model:"synthetic-codex-model" };
