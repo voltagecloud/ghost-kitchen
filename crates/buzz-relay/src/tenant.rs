@@ -165,7 +165,10 @@ impl HostResolver for crate::state::AppState {
         let fresh = || {
             self.tenant_host_cache
                 .get(normalized_host)
-                .filter(|(_, read_at)| read_at.elapsed() < crate::state::TENANT_HOST_CACHE_MAX_AGE)
+                .filter(|(_, read_at)| {
+                    crate::shared_reads::cache_age(*read_at)
+                        < crate::state::TENANT_HOST_CACHE_MAX_AGE
+                })
                 .map(|(community, _)| community)
         };
         if let Some(community) = fresh() {

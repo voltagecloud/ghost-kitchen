@@ -2316,9 +2316,9 @@ impl AppState {
     ) -> Result<buzz_db::moderation::RestrictionState, buzz_db::DbError> {
         let key = (community_id, pubkey.to_vec());
         let fresh = || {
-            self.restriction_cache
-                .get(&key)
-                .filter(|cached| cached.read_at.elapsed() < RESTRICTION_CACHE_MAX_AGE)
+            self.restriction_cache.get(&key).filter(|cached| {
+                crate::shared_reads::cache_age(cached.read_at) < RESTRICTION_CACHE_MAX_AGE
+            })
         };
         if let Some(cached) = fresh() {
             metrics::counter!("buzz_restriction_cache_hits_total").increment(1);
@@ -2906,7 +2906,7 @@ impl AppState {
         let fresh = || {
             self.open_channels_cache
                 .get(&community_id)
-                .filter(|open| open.read_at.elapsed() < OPEN_CHANNELS_MAX_AGE)
+                .filter(|open| crate::shared_reads::cache_age(open.read_at) < OPEN_CHANNELS_MAX_AGE)
         };
         if let Some(open) = fresh() {
             metrics::counter!("buzz_open_channels_cache_hits_total").increment(1);
@@ -4013,34 +4013,53 @@ pub(crate) mod tests {
         use super::*;
         use buzz_core::channel::{ChannelType, ChannelVisibility};
 
-        /// Starts `misses` concurrent runs of `read` while the pool's only
-        /// connection is held for `wait`, checks that every one is still
-        /// waiting, then releases the connection.
+        /// Hold the only connection until every reader has started and the
+        /// maximum cache age has passed. Return the earliest possible checkout.
         async fn behind_held_connection<T, F>(
             pool: &sqlx::PgPool,
-            wait: std::time::Duration,
+            wait: Duration,
             misses: usize,
             read: impl Fn() -> F,
-        ) -> Vec<T>
+        ) -> (Instant, Vec<T>)
         where
             T: Send + 'static,
-            F: std::future::Future<Output = T> + Send + 'static,
+            F: Future<Output = T> + Send + 'static,
         {
             let held = pool.acquire().await.unwrap();
+            let release = Arc::new(std::sync::OnceLock::new());
+            let (started, mut arrivals) = mpsc::channel(misses);
             let reads = (0..misses)
-                .map(|_| tokio::spawn(read()))
+                .map(|_| {
+                    let started = started.clone();
+                    let read = read();
+                    tokio::spawn(crate::shared_reads::POOL_RELEASE.scope(
+                        release.clone(),
+                        async move {
+                            // On this current-thread runtime the reader continues
+                            // to its first await before the receiver can resume.
+                            started.try_send(()).expect("one signal per reader");
+                            read.await
+                        },
+                    ))
+                })
                 .collect::<Vec<_>>();
+            drop(started);
+            for _ in 0..misses {
+                arrivals.recv().await.expect("reader started");
+            }
             tokio::time::sleep(wait).await;
             assert!(
                 reads.iter().all(|read| !read.is_finished()),
                 "every miss waits for the connection"
             );
+            let released_at = Instant::now();
+            release.set(released_at).unwrap();
             drop(held);
             let mut results = Vec::with_capacity(misses);
             for read in reads {
                 results.push(read.await.expect("join"));
             }
-            results
+            (released_at, results)
         }
 
         /// The sum of every counter named `name` in `snapshotter`.
@@ -4057,11 +4076,9 @@ pub(crate) mod tests {
                 .sum()
         }
 
-        /// Concurrent misses on each cache that bounds staleness from its
-        /// read, queued behind a held pool connection for longer than the
-        /// cache's max age, share one read, and its entry still lands fresh:
-        /// waiters wait out the leader's pool wait, and the entry is stamped
-        /// at connection checkout, not when the miss began.
+        /// Waiters must share one fresh read even after a long pool wait.
+        /// Check the actual checkout stamp against release independently
+        /// of how long the query and the waiters take to finish.
         /// Mutations: stamp any of the three entries before the pool wait,
         /// or let waiters give up after the cache's max age → RED.
         #[tokio::test(flavor = "current_thread")]
@@ -4094,15 +4111,14 @@ pub(crate) mod tests {
                 + std::time::Duration::from_millis(500);
             let misses = 8;
 
-            behind_held_connection(&pool, wait, misses, || {
+            let (released_at, reads) = behind_held_connection(&pool, wait, misses, || {
                 let (reader, key) = (Arc::clone(&state), pubkey.clone());
                 async move { reader.restriction_state_cached(community, &key).await }
             })
-            .await
-            .into_iter()
-            .for_each(|read| {
+            .await;
+            for read in reads {
                 read.expect("restriction read");
-            });
+            }
             assert_eq!(
                 counted(&snapshotter, "buzz_restriction_cache_misses_total"),
                 1
@@ -4111,9 +4127,9 @@ pub(crate) mod tests {
                 .restriction_cache
                 .get(&(community, pubkey))
                 .expect("restriction entry");
-            assert!(restriction.read_at.elapsed() < RESTRICTION_CACHE_MAX_AGE);
+            assert!((released_at..=Instant::now()).contains(&restriction.read_at));
 
-            let mapped = behind_held_connection(&pool, wait, misses, || {
+            let (released_at, mapped) = behind_held_connection(&pool, wait, misses, || {
                 let (reader, key) = (Arc::clone(&state), host.clone());
                 async move { reader.resolve_host(&key).await }
             })
@@ -4126,17 +4142,16 @@ pub(crate) mod tests {
                 1
             );
             let (_, read_at) = state.tenant_host_cache.get(&host).expect("host entry");
-            assert!(read_at.elapsed() < TENANT_HOST_CACHE_MAX_AGE);
+            assert!((released_at..=Instant::now()).contains(&read_at));
 
-            behind_held_connection(&pool, wait, misses, || {
+            let (released_at, reads) = behind_held_connection(&pool, wait, misses, || {
                 let reader = Arc::clone(&state);
                 async move { reader.open_channels(community).await }
             })
-            .await
-            .into_iter()
-            .for_each(|read| {
+            .await;
+            for read in reads {
                 read.expect("open-set read");
-            });
+            }
             assert_eq!(
                 counted(&snapshotter, "buzz_open_channels_cache_misses_total"),
                 1
@@ -4145,7 +4160,7 @@ pub(crate) mod tests {
                 .open_channels_cache
                 .get(&community)
                 .expect("open-set entry");
-            assert!(open.read_at.elapsed() < OPEN_CHANNELS_MAX_AGE);
+            assert!((released_at..=Instant::now()).contains(&open.read_at));
         }
 
         /// Open-set reads park on a lock on `channels`, where the test counts
@@ -4819,6 +4834,29 @@ pub(crate) mod tests {
             let read = waiter.await.expect("join").expect("the leader's mapping");
             assert_eq!(read, Some(community));
         }
+
+        // A stale row must not mask a failed refresh. Use the normal clock
+        // and check that the failure leaves the same gate free for another read.
+        state.db.pool().close().await;
+        let key = (community, pubkey);
+        let gate = state
+            .restriction_reads
+            .gate(&key)
+            .expect("restriction gate");
+        state.restriction_cache.insert(
+            key.clone(),
+            CachedRestriction {
+                state: muted,
+                read_at: Instant::now()
+                    .checked_sub(RESTRICTION_CACHE_MAX_AGE)
+                    .expect("past max age"),
+            },
+        );
+        assert!(state
+            .restriction_state_cached(community, &key.1)
+            .await
+            .is_err());
+        assert!(gate.try_lock().is_ok());
     }
 
     #[tokio::test]
