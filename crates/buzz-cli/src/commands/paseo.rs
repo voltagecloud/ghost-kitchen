@@ -311,6 +311,11 @@ pub(crate) async fn dispatch(command: PaseoCmd, client: &BuzzClient) -> Result<(
             PaseoCmd::Agent {
                 command: agent::AgentCmd::Add { .. },
             } => error.before_agent_write(crate::error::AddRefusal::OwnerKeyRequired),
+            PaseoCmd::Channel {
+                command: channel_create::ChannelCmd::Create { check: false, .. },
+            } => error.channel_create(crate::error::ChannelCreateFailure::Refused(
+                crate::error::ChannelRefusal::OwnerKeyRequired,
+            )),
             _ => error,
         });
     }

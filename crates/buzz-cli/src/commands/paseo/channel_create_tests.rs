@@ -136,6 +136,71 @@ fn rate_limits_and_relay_errors_are_transient_not_refusals() {
 }
 
 #[test]
+fn membership_denial_before_create_and_during_readback_have_different_outcomes() {
+    use crate::error::{error_json, exit_code};
+    let denied = || CliError::Relay {
+        status: 403,
+        body: "relay_membership_required".into(),
+    };
+    let preflight = create_error(preflight_error(denied()));
+    let readback = create_error(denied());
+    assert_eq!(exit_code(&preflight), 3);
+    assert_eq!(exit_code(&readback), 3);
+    assert_eq!(preflight.to_string(), readback.to_string());
+    assert_eq!(
+        error_json(&preflight)["channel_create"],
+        json!({"outcome": "refused", "code": "membership_required"})
+    );
+    assert_eq!(
+        error_json(&readback),
+        json!({
+            "error": "auth_error", "message": "relay error 403: relay_membership_required",
+            "retryable": false, "channel_create": {"outcome": "unconfirmed"}
+        })
+    );
+}
+
+#[test]
+fn an_invalid_ack_or_lost_reply_never_authorizes_editing_the_channel() {
+    use crate::error::error_json;
+    for result in [
+        Ok(json!({"message":"channel_create_refused"}).to_string()),
+        Ok(json!({"accepted":"false","message":"blocked: no"}).to_string()),
+        Err(CliError::DeliveryUnknown("channel_name_taken".into())),
+        Err(CliError::Relay {
+            status: 503,
+            body: "relay_membership_required".into(),
+        }),
+    ] {
+        let error = create_error(classify(result).unwrap_err());
+        assert_eq!(
+            error_json(&error)["channel_create"],
+            json!({"outcome": "unconfirmed"})
+        );
+        assert_eq!(error_json(&error)["retryable"], false);
+    }
+}
+
+#[test]
+fn a_create_refusal_keeps_its_code_despite_misleading_detail() {
+    for (message, code) in [
+        ("policy: channel_name_taken", "policy"),
+        (
+            "restricted: relay_membership_required",
+            "membership_required",
+        ),
+        ("blocked: policy: relay_membership_required", "not_allowed"),
+    ] {
+        let error = create_error(relay_refusal(message));
+        assert_eq!(crate::error::exit_code(&error), 4);
+        assert_eq!(
+            crate::error::error_json(&error)["channel_create"],
+            json!({"outcome": "refused", "code": code})
+        );
+    }
+}
+
+#[test]
 fn an_existing_channel_must_match_the_request() {
     let request = Request::new("Payments", "private", Some("Work")).unwrap();
     let found = |name: &str, private: bool, description: Option<&str>| Found {
