@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { test } from "node:test";
+import { waitForDaemon } from "./test-daemon-helper.mjs";
 
 // Install Paseo and the matching @getpaseo/client under PASEO_TEST_PREFIX.
 const prefix = process.env.PASEO_TEST_PREFIX;
@@ -368,10 +369,7 @@ process.stdout.write(fs.readFileSync(profile + "/status.json"));
       await closed;
       await rm(home, { recursive: true, force: true });
     });
-    await until(
-      () => exec(paseocli, ["daemon", "status"], options).catch(() => null),
-      Boolean,
-    );
+    await waitForDaemon(daemon, exec, paseocli, options);
     await exec(
       paseocli,
       ["daemon", "config", "set", "pluginsEnabled", "true"],
@@ -984,7 +982,7 @@ test("hosted Ghost Kitchen Setup exports roles saved in stock Paseo Agent Profil
   const closed = once(daemon, "close");
   const client = createHostClient(host, { clientId: "hosted-export", clientType: "cli" });
   t.after(async () => { await client.close(); daemon.kill("SIGTERM"); await closed; await rm(home, { recursive: true, force: true }); });
-  await until(() => exec(paseocli, ["daemon", "status"], { env, timeout: 5000 }).catch(() => null), Boolean);
+  await waitForDaemon(daemon, exec, paseocli, { env, timeout: 5000 });
   await client.connect();
   await until(() => client.listPlugins(), items => items.some(plugin => plugin.id === "buzz-setup" && plugin.status === "running"));
   const status = await client.invokePluginRpc("buzz-setup", "setup.status", {});
@@ -1096,7 +1094,7 @@ else process.exit(2);
   const closed = once(daemon, "close");
   const client = createHostClient(host, { clientId: "hosted-accounts", clientType: "cli" });
   t.after(async () => { await client.close(); daemon.kill("SIGTERM"); await closed; relay.close(); await rm(home, { recursive: true, force: true }); });
-  await until(() => exec(paseocli, ["daemon", "status"], { env, timeout: 5000 }).catch(() => null), Boolean);
+  await waitForDaemon(daemon, exec, paseocli, { env, timeout: 5000 });
   await client.connect();
   await until(() => client.listPlugins(), items => items.some(plugin => plugin.id === "buzz-setup" && plugin.status === "running"));
   const { targetRevision, hosted } = await client.invokePluginRpc("buzz-setup", "setup.status", {});
