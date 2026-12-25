@@ -54,4 +54,8 @@ before you hand in.
   Routing & personas, not Remote agent settings).
 - The guide's first-run path must start at the Ghost Kitchen status sequence
   through Open channels and agents, not jump to an existing workspace.
-- Electron Node has no secp256k1: do not use `node:crypto` EC in plugins.
+- Paseo Desktop runs plugins on Electron Node, which has no secp256k1: do not
+  use `node:crypto` EC in plugins (see `voltage/paseo-setup/server/identity.ts`
+  and `test-identity.mjs`).
+- Before designing host fixtures, search the hosted plugin for `openWorkspace`
+  and its screen registration.

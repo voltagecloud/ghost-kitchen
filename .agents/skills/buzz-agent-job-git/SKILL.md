@@ -1,11 +1,12 @@
 ---
 name: buzz-agent-job-git
-description: Deadline, size and policy rules for voltage/images/buzz-agent (job-git.py, profile.py, terraform-helm.sh, README). Read before changing the job Git provider or tools-image scripts.
+description: Deadline, size, credential and policy rules for voltage/images/buzz-agent (job-git.py, profile.py, gh.sh, terraform-helm.sh, README). Read before changing the job Git provider, tools-image scripts, or any GitHub token selection (including paseo-daemon helpers).
 ---
 
 # buzz-agent job-git and tooling
 
-All of these are review rule 4 (bound every resource) or rule 1 applied here.
+These apply the [review rules](../../../AGENTS.md#review-rules), mainly "bound
+every resource" and "a caught failure is retried durably or propagated".
 
 ## Deadlines
 - Every phase honors the grant and fetch deadline: connect, TLS handshake
@@ -33,6 +34,20 @@ All of these are review rule 4 (bound every resource) or rule 1 applied here.
   the pack; test a head change during fetch.
 - Use `shutil.rmtree(path, ignore_errors=True)` in cleanup so it cannot mask
   the original refusal.
+
+## GitHub credential selection
+Applies to `gh.sh`, the paseo-daemon owner helpers, and startup scripts.
+- One owner's token must never reach another owner's repository. Fail closed on
+  any argument form the wrapper does not parse; do not fall back to the default
+  token.
+- Test every way to name a repository: `-R x`, `-Rx`, `--repo=x`, a positional
+  `OWNER/REPO`, a PR or issue URL (it overrides `-R`), `gh api` paths, and the
+  checkout's remotes.
+- Block every token-printing form, including short flags and `--flag=value`
+  (`gh auth status -t`, `--show-token=true`).
+- When a variable starts carrying a multi-owner map, check each consumer,
+  including pinned binaries and legacy deployments without the new file
+  variable. They must receive one token.
 
 ## Tooling scripts
 - Resolve and validate the destination before creating directories; reject
