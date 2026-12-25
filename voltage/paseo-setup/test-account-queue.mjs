@@ -44,6 +44,7 @@ async function setup(t) {
       const action = args.at(-1);
       calls.push({ action, timeout, signal });
       await state.before?.(action);
+      if (state.result) return state.result;
       const reply = action === "list" ? accounts : { agent, revision: "2", routes, pins: [], pins_truncated: false };
       return { code: 0, stdout: JSON.stringify(reply) };
     },
@@ -56,6 +57,8 @@ async function setup(t) {
   const status = () => handlers.get("setup.status")({});
   const { targetRevision } = await status();
   return { calls, state, status, accounts,
+    token: () => handlers.get("setup.work-accounts.set-token")({ targetRevision, revision: "4", account: id, token: null }),
+    credentials: () => handlers.get("setup.credentials.set")({ targetRevision, github_read_token: "synthetic-token" }),
     save: () => handlers.get("setup.work-accounts.assign")({ targetRevision, agent, revision: "1", routes }),
     read: () => handlers.get("setup.work-accounts.list")({ targetRevision }) };
 }
@@ -154,4 +157,73 @@ test("the manager's fresh list must still authorize every saved route", async t 
   accounts.enabled = false;
   await assert.rejects(save(), /Refresh accounts/);
   assert.ok(calls.every(c => c.action === "list"));
+});
+
+function failure(work_account, message = "synthetic-token work_account_busy") {
+  return JSON.stringify({ error: "error", message, retryable: false, work_account });
+}
+
+test("hosted account guidance uses the final refusal and action, never progress or misleading detail", async t => {
+  const { token, calls, state } = await setup(t);
+  for (const [code, expected] of [
+    ["work_accounts_conflict", "Work accounts changed. Refresh them before trying again."],
+    ["invalid_work_accounts", "This Sandbox manager cannot use accounts in Paseo yet, or it did not accept this token."],
+    ["work_account_delivery_failed", "Saved, but your hosted Paseo daemon was not updated. Retry to update it."],
+  ]) {
+    const record = failure({ outcome: "refused", code });
+    state.result = { code: 4, stderr: `Open the device page and enter ABCD-EFGH. signer_mismatch\n${record}\n` };
+    await assert.rejects(token(), { message: expected });
+  }
+  assert.deepEqual(calls.map(call => call.action), ["set-token", "set-token", "set-token"]);
+});
+
+test("uncertain, unknown or malformed replies require readback and never replay the write", async t => {
+  const { token, calls, state } = await setup(t);
+  const conflict = "work_accounts_conflict";
+  const results = [
+    failure({ outcome: "indeterminate" }),
+    failure({ outcome: "indeterminate", code: conflict }),
+    failure({ outcome: "refused", code: "future_code" }),
+    failure({ outcome: "uncoded" }),
+    failure({ outcome: "invalid_reply" }),
+    "Error: " + failure({ outcome: "refused", code: conflict }),
+    JSON.stringify({ error: "error", message: conflict, retryable: true, work_account: { outcome: "refused", code: conflict } }),
+    failure(null),
+    failure({ outcome: "refused", code: [conflict] }),
+    failure({ outcome: "refused", code: conflict }).slice(0, -1),
+    "work_account_busy\n{",
+  ].map(stderr => ({ code: 4, stderr }));
+  results.push({ code: null, stderr: conflict }, { code: 0, stderr: conflict, stdout: "{}" });
+  for (const result of results) {
+    state.result = result;
+    await assert.rejects(token(), { message: "Work accounts were not confirmed. Refresh them before retrying. This requires the direct owner identity and a matching manager release." });
+  }
+  assert.deepEqual(calls.map(call => call.action), results.map(() => "set-token"));
+});
+
+test("credential refusals expose only fixed guidance for the matching operation", async t => {
+  const { credentials, token, calls, state } = await setup(t);
+  for (const [code, expected] of [
+    ["invalid_daemon_via_pair", "Enter both valid Via TOML configuration and the dedicated vault token, or clear both together."],
+    ["github_login_mismatch", "GitHub rejected this read token or it belongs to a different GitHub account than your enrolled login."],
+    ["invalid_git_read_token", "The daemon GitHub read token must be a fine-grained token starting with github_pat_."],
+    ["daemon_not_enrolled", "No hosted Paseo daemon is enrolled yet. Run setup on your personal host first."],
+  ]) {
+    state.result = { code: 4, stderr: failure({ outcome: "refused", code }) };
+    await assert.rejects(credentials(), { message: expected });
+  }
+  await assert.rejects(token(), /Work accounts were not confirmed/);
+  assert.deepEqual(calls.map(call => call.action), [...Array(4).fill("set-credentials"), "set-token"]);
+});
+
+test("legacy text and JSON still work, while success is read only from stdout", async t => {
+  const { token, read, calls, state, accounts } = await setup(t);
+  const message = "the Sandbox manager refused the request (invalid_work_accounts): invalid";
+  for (const stderr of [message, failure(undefined, message)]) {
+    state.result = { code: 4, stderr };
+    await assert.rejects(token(), /cannot use accounts in Paseo yet/);
+  }
+  state.result = { code: 0, stdout: JSON.stringify(accounts), stderr: failure({ outcome: "refused", code: "signer_mismatch" }) };
+  assert.equal((await read()).revision, accounts.revision);
+  assert.deepEqual(calls.map(call => call.action), ["set-token", "set-token", "list"]);
 });

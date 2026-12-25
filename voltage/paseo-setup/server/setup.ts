@@ -2,7 +2,8 @@ import { registerInvitedTeams } from "./invited-team";
 import { registerBundleUpdates } from "./updates";
 import { registeredAgents, registeredList, registeredRead, registeredApply, registeredSummary } from "../shared/registered-settings";
 import { browserProviders, connectReply, providerConnect, providerConnectCancel, providerConnectCode, providerConnectStatus, providerRenew } from "../shared/provider-connect";
-import { claudeSignin, daemonCredentialPresence, delegationSummary, enableCodex, hostedAccounts, hostedConnect, hostedCredentialsStatus, hostedDiscard, hostedList, hostedPool, hostedRoster, rosterAccounts, hostedRename, hostedRevoke, hostedRouting, hostedSetCredentials, hostedSetDefault, hostedSetLevel, hostedSetMode, hostedSetModelPolicy, hostedProviderModels, hostedSetToken, isAccountRoute, tokenRefusals, hostedSignin, hostedSigninCancel, hostedSigninStatus, routingPreview, routingRow, ownerDefault, workerAccounts, workerAssign, workerShow } from "../shared/hosted-accounts";
+import { accountsUnconfirmed, workAccountFailure } from "./work-account-errors";
+import { claudeSignin, daemonCredentialPresence, delegationSummary, enableCodex, hostedAccounts, hostedConnect, hostedCredentialsStatus, hostedDiscard, hostedList, hostedPool, hostedRoster, rosterAccounts, hostedRename, hostedRevoke, hostedRouting, hostedSetCredentials, hostedSetDefault, hostedSetLevel, hostedSetMode, hostedSetModelPolicy, hostedProviderModels, hostedSetToken, isAccountRoute, hostedSignin, hostedSigninCancel, hostedSigninStatus, routingPreview, routingRow, ownerDefault, workerAccounts, workerAssign, workerShow } from "../shared/hosted-accounts";
 import { agentSettingsRead, agentSettingsSave, agentSettingsApply, agentSettingsSummary } from "../shared/agent-settings";
 import release from "../shared/release.json";
 import chatgptTarget from "../shared/chatgpt-target.json";
@@ -880,27 +881,6 @@ export default function contribute(server: PluginServerContext) {
       return registeredResult(registeredSummary, result.stdout, true);
     } finally { busy = false; }
   });
-  // Hosted work accounts: owner-signed manager requests, with no credential
-  // in any input or output. A manager without routing reports enabled:false.
-  const accountsFailure = (stderr: string) => {
-    if (stderr.includes("signer_mismatch")) return "This change needs your owner key. Make it from Ghost Kitchen Setup on your personal host.";
-    if (stderr.includes("gateway_unavailable")) return "The hosted daemon's enrollment or delegation could not be read. Retry in a minute.";
-    if (stderr.includes("gateway_unverified")) return "Register an agent from Ghost Kitchen Setup on your personal host first, so the manager can confirm this daemon's delegation.";
-    if (stderr.includes("work_accounts_conflict")) return "Work accounts changed. Refresh them before trying again.";
-    // The store write succeeded; repeating the same request repeats the daemon write.
-    if (stderr.includes("work_account_delivery_failed")) return `${tokenRefusals.delivery} Retry to update it.`;
-    if (stderr.includes("work_account_limit")) return "You already have the most work accounts the manager keeps. Revoke one you no longer use.";
-    if (stderr.includes("work_accounts_disabled")) return "Work account routing is not enabled on this Sandbox manager.";
-    if (stderr.includes("work_account_claude_disabled")) return "Claude subscription routing is not enabled on this Sandbox manager.";
-    if (stderr.includes("work_account_busy")) return "This Claude account's runner is in use. Sign in again when its thread ends.";
-    if (stderr.includes("work_account_signin_running")) return "A sign-in for this account is already open. Check it or cancel it first.";
-    if (stderr.includes("work_account_signin_browser")) return "A browser sign-in is open for this account. Select Use the browser instead, then Sign in to resume or cancel it.";
-    if (stderr.includes("work_account_signin_closed")) return "This sign-in has ended. Start it again.";
-    if (stderr.includes("work_account_signin_no_code")) return "This sign-in is not waiting for a code.";
-    if (stderr.includes("work_account_runner_failed")) return "The sign-in runner did not respond. Try again.";
-    if (stderr.includes("work_account_signin_quota")) return "Every session slot is in use. End a session, then sign in again.";
-    return "Work accounts were not confirmed. Refresh them before retrying. This requires the direct owner identity and a matching manager release.";
-  };
   // On the hosted daemon, accounts act for the owner with the daemon's
   // gateway key. The manager decides which operations that key may run;
   // revoke and the pool stay owner-key only.
@@ -909,8 +889,7 @@ export default function contribute(server: PluginServerContext) {
   // for other requests, manager discovery and the final readiness check.
   let hostedTurn: Promise<void> = Promise.resolve();
   const accountsCall = async <Schema extends z.ZodType>(schema: Schema, args: string[], input: unknown, requested: string, read: boolean,
-    { failure = accountsFailure, routes }: {
-      failure?: (stderr: string) => string;
+    { routes }: {
       routes?: readonly { provider: string; account: string }[];
     } = {}): Promise<z.output<Schema>> => {
     const budget = 45_000;
@@ -938,8 +917,9 @@ export default function contribute(server: PluginServerContext) {
             ? await runHostedBuzz(cli, stdin, remaining(), signal, manager)
             : await run(cli, stdin, remaining(), undefined, signal);
           remaining();
-          if (result.code !== 0) throw new Error(failure(result.stderr));
-          try { return output.parse(JSON.parse(result.stdout)); } catch { throw new Error(failure("")); }
+          if (result.code === null) throw new Error(accountsUnconfirmed);
+          if (result.code !== 0) throw new Error(workAccountFailure(command.at(-1) ?? "", result.stderr));
+          try { return output.parse(JSON.parse(result.stdout)); } catch { throw new Error(accountsUnconfirmed); }
         };
         // No other account request can run between this read and the write.
         if (routes) {
@@ -991,10 +971,7 @@ export default function contribute(server: PluginServerContext) {
     accountsCall(workerAccounts, ["--agent=" + agent, "set-level"], { revision, level }, targetRevision, false));
   server.handle(enableCodex, ({ targetRevision, revision, account }) => {
     if (hosted) throw new Error("Enable Codex for workers on your personal host.");
-    return accountsCall(hostedAccounts, ["enable-codex"], { revision, account }, targetRevision, false,
-      { failure: stderr => stderr.includes("invalid_work_accounts") || stderr.includes("work_account_unsupported")
-        ? "Could not enable this subscription. Refresh accounts and check that the manager supports Codex workers."
-        : accountsFailure(stderr) });
+    return accountsCall(hostedAccounts, ["enable-codex"], { revision, account }, targetRevision, false);
   });
   server.handle(hostedRevoke, ({ targetRevision, revision, account }) =>
     accountsCall(hostedAccounts, ["revoke"], { revision, account }, targetRevision, false));
@@ -1002,8 +979,7 @@ export default function contribute(server: PluginServerContext) {
   // stdin only. It is not logged, kept, or part of any reply. A manager
   // that predates tokens refuses the action as an invalid request.
   server.handle(hostedSetToken, ({ targetRevision, revision, account, token }) =>
-    accountsCall(hostedAccounts, ["set-token"], { revision, account, token }, targetRevision, false,
-      { failure: stderr => stderr.includes("invalid_work_accounts") ? tokenRefusals.unsupported : accountsFailure(stderr) }));
+    accountsCall(hostedAccounts, ["set-token"], { revision, account, token }, targetRevision, false));
   server.handle(hostedSignin, ({ targetRevision, account }) =>
     accountsCall(claudeSignin, ["signin"], { account }, targetRevision, false));
   server.handle(hostedSigninStatus, ({ targetRevision, account }) =>
@@ -1096,23 +1072,7 @@ export default function contribute(server: PluginServerContext) {
     if (github_read_token !== undefined) body.github_read_token = github_read_token;
     if (via_profile !== undefined) body.via_profile = via_profile;
     if (op_token !== undefined) body.op_token = op_token;
-    return accountsCall(daemonCredentialPresence, ["set-credentials"], body, targetRevision, false, {
-      failure: stderr => {
-        if (stderr.includes("github_login_mismatch") || stderr.includes("different login") || stderr.includes("GitHub refused")) {
-          return "GitHub rejected this read token or it belongs to a different GitHub account than your enrolled login.";
-        }
-        if (stderr.includes("invalid_git_read_token")) {
-          return "The daemon GitHub read token must be a fine-grained token starting with github_pat_.";
-        }
-        if (stderr.includes("invalid_daemon_via_pair")) {
-          return "Enter both valid Via TOML configuration and the dedicated vault token, or clear both together.";
-        }
-        if (stderr.includes("daemon_not_enrolled")) {
-          return "No hosted Paseo daemon is enrolled yet. Run setup on your personal host first.";
-        }
-        return accountsFailure(stderr);
-      },
-    });
+    return accountsCall(daemonCredentialPresence, ["set-credentials"], body, targetRevision, false);
   });
 
   server.handle(hostedRouting, request => accountsCall(routingPreview, ["routing"], undefined, request.targetRevision, true));
