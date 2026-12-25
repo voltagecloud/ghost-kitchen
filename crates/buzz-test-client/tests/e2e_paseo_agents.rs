@@ -429,8 +429,24 @@ async fn add_checks_names_and_channels_before_any_write() {
     assert!(archived.ok, "{}", archived.stderr);
     let usable = create_channel(&owner).await;
     let run = cli_in(&home, &owner, &args, &add("Reviewer", &usable)).await;
-    refused(&run, "WSS relay");
-    assert!(!run.stderr.contains("agent_"), "{}", run.stderr);
+    assert!(!run.ok, "expected a WSS relay refusal, got {}", run.stdout);
+    let error: Value = serde_json::from_str(
+        run.stderr
+            .trim_end()
+            .lines()
+            .next_back()
+            .expect("CLI error record"),
+    )
+    .expect("final stderr line must be a JSON error");
+    let message = error["message"].as_str().expect("CLI error message");
+    assert!(message.contains("WSS relay"), "{message}");
+    assert!(!message.contains("agent_"), "{message}");
+    assert_eq!(error["error"], "user_error");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(
+        error["agent_add"],
+        json!({"outcome": "before_write", "code": "invalid_manager"})
+    );
 
     assert_eq!(listings().await, listed_before, "no listing was published");
     assert!(
