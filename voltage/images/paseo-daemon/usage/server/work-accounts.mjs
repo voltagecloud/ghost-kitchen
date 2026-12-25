@@ -89,6 +89,19 @@ export function decodeGeminiLogin(login) {
   return text;
 }
 
+/** Compare parsed mounts in memory. Alias changes do not replace a login. */
+export function sameWorkAccountCredential(a, b) {
+  if (!a || !b || a.id !== b.id || a.provider !== b.provider) return false;
+  if (a.provider === "gemini") return typeof a.login === "string" && a.login === b.login;
+  if (a.provider === "codex" && (a.grant || b.grant)) {
+    return Boolean(a.grant && b.grant) &&
+      a.grant.url === b.grant.url &&
+      a.grant.ca_certificate === b.grant.ca_certificate &&
+      a.grant.refresh_token === b.grant.refresh_token;
+  }
+  return typeof a.token === "string" && a.token === b.token;
+}
+
 /** The Paseo provider id of account `id` (`wa_…` becomes `wa-…`). */
 export const providerIdFor = (id) => `wa-${id.slice(3)}`;
 /** Whether `id` is a provider id this image manages for a work account. */
