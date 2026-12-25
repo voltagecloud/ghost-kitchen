@@ -9,9 +9,26 @@
 
 use std::hash::Hash;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Only the readers in the held-connection test share this observation time.
+    pub(crate) static POOL_RELEASE: Arc<std::sync::OnceLock<Instant>>;
+}
+
+/// Age since checkout. The sharing test freezes the observation clock at
+/// pool release so a slow statement cannot consume the entire freshness window.
+/// Database timestamps, pool waits and gate deadlines always use real time.
+pub(crate) fn cache_age(read_at: Instant) -> Duration {
+    #[cfg(test)]
+    if let Ok(Some(released_at)) = POOL_RELEASE.try_with(|release| release.get().copied()) {
+        return released_at.saturating_duration_since(read_at);
+    }
+    read_at.elapsed()
+}
 
 /// One gate per key, held by the caller that is reading that key.
 pub(crate) struct SharedReads<K> {
